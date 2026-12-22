@@ -186,6 +186,9 @@ fn header(g: &Page) -> Vec<Line> {
 
 // ── The keys ───────────────────────────────────────────────────────────
 
+/// What a run does from the interrupt to the end of its turn.
+pub const INTERRUPTING: &str = "interrupting";
+
 /// The keys that do something for the picked run now, most used first.
 pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
     let mut v: Vec<Hint> = Vec::new();
@@ -208,13 +211,22 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
             v.extend([("enter", "look inside"), ("s", "say")]);
             v.extend([("t", "take over"), ("x", "cancel"), ("o", "open")]);
         }
+        (Group::NeedsYou, "interrupted") => {
+            v.extend([("s", "tell it something"), ("c", "go on")]);
+            v.extend([("enter", "look inside"), ("d", "changes")]);
+            v.extend([("t", "take over"), ("x", "cancel"), ("o", "open")]);
+        }
         (Group::NeedsYou, _) => {
             v.extend([("s", "answer"), ("enter", "look inside"), ("o", "open")]);
         }
         (Group::Working, _) => {
             v.extend([("enter", "look inside"), ("s", "say")]);
             if r.since > 0 {
+                if r.state == "running" && r.action != INTERRUPTING {
+                    v.push(("i", "interrupt"));
+                }
                 v.push(("t", "take over"));
+                v.push(("d", "changes"));
             }
             v.push(("x", "cancel"));
             if r.can_move {
@@ -226,6 +238,9 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
             v.extend([("enter", "look inside"), ("s", "say"), ("o", "open")]);
             if !r.pr_url.is_empty() {
                 v.push(("p", "pull request"));
+            }
+            if r.can_retry {
+                v.push(("r", "try again"));
             }
             if r.status == "running" {
                 v.push(("x", "cancel"));
@@ -522,7 +537,7 @@ fn waiting(r: &Row, on: bool, tw: usize, g: &Page) -> Vec<Line> {
     };
     let keys: Vec<Hint> = keys_for(Some(r), g.asks)
         .into_iter()
-        .take_while(|(k, _)| matches!(*k, "y" | "w" | "n" | "s"))
+        .take_while(|(k, _)| matches!(*k, "y" | "w" | "n" | "s" | "c"))
         .collect();
     let keys = hints(&keys, &[], w / 2);
     let lead = || mark(on, p).tone(Tone::Need, "? ");
@@ -1153,6 +1168,7 @@ pub const HELP: [(&str, &[Hint]); 3] = [
             ("up, down", "pick a run (j and k too)"),
             ("enter", "look inside: its plan and its live log"),
             ("page up, page down", "scroll the log"),
+            ("+", "start a ticket on this machine"),
             ("esc", "back to the list"),
             ("q", "leave; your runs go on"),
         ],
@@ -1161,8 +1177,16 @@ pub const HELP: [(&str, &[Hint]); 3] = [
         "The picked run",
         &[
             ("s", "say something to it; it reads it at its next step"),
+            (
+                "ctrl-s",
+                "while you write: it reads it now, not after this step",
+            ),
+            ("i", "interrupt it: it stops where it is and waits for you"),
+            ("c", "after an interrupt: go on without a message"),
             ("t", "take it over: its copy opens here for you"),
             ("x", "cancel it; it asks first and says what that does"),
+            ("r", "try a run again that failed or was cancelled"),
+            ("d", "what it changed so far"),
             ("m", "move it before its coding starts"),
             ("o", "open its page in the browser"),
             ("l", "its whole log, to search and copy"),
@@ -1180,7 +1204,8 @@ pub const HELP: [(&str, &[Hint]); 3] = [
     ),
 ];
 
-pub fn help_page(g: &Page) -> Vec<Line> {
+/// Every key, from line `at` on. `at` stops where the last line shows.
+pub fn help_page(g: &Page, at: &mut usize) -> Vec<Line> {
     let w = inner(g.w);
     let kw = 20.min(w / 3);
     let mut body = Vec::new();
@@ -1201,12 +1226,18 @@ pub fn help_page(g: &Page) -> Vec<Line> {
             }
         }
     }
-    let foot = footer(g, &[("any key", "back")], &[]);
+    let mut foot = footer(g, &[("any key", "back")], &[]);
     let head = vec![Line::new().bold(" CoderHelm").dim("  keys"), rule(w, &g.p)];
     // On a short terminal the keys come without the empty lines.
     if body.len() + head.len() + foot.len() > g.h {
         body.retain(|l| !l.is_empty());
     }
+    let most = (body.len() + head.len() + foot.len()).saturating_sub(g.h);
+    if most > 0 {
+        foot = footer(g, &[("up, down", "more"), ("any other key", "back")], &[]);
+    }
+    *at = (*at).min(most);
+    body.drain(..*at);
     assemble(g, head, body, (0, 1), foot)
 }
 
@@ -1665,7 +1696,7 @@ mod tests {
         let last = |i: usize| pages(100, 30, Paint::PLAIN)[i].1.last().unwrap().plain();
         assert_eq!(
             last(0),
-            " enter look inside   s say   t take over   x cancel   o open   l whole log   ? help   q quit"
+            " enter look inside   s say   i interrupt   t take over   d changes   x cancel   ? help   q quit"
         );
         assert!(last(1).contains("y allow once   w always allow   n deny"));
         assert!(last(2).contains("p pull request"));
@@ -1673,7 +1704,7 @@ mod tests {
         assert_eq!(last(4), " ? help   q quit");
         assert_eq!(
             last(5),
-            " s say   t take over   x cancel   o open   l whole log   L copy link   esc back   ? help"
+            " s say   i interrupt   t take over   d changes   x cancel   o open   esc back   ? help"
         );
     }
 

@@ -2822,6 +2822,17 @@ pub struct RunActionResult {
     pub status: String,
 }
 
+/// The states a run is retried from.
+pub(crate) const RETRIED_FROM: [&str; 7] = [
+    "failed",
+    "needs_input",
+    "needs_outside_change",
+    "covered_by_pr",
+    "no_change",
+    "cancelled",
+    "closed",
+];
+
 /// POST /api/runs/:run_id/retry — re-enqueue a failed run to the ticket queue.
 #[utoipa::path(
     post,
@@ -2905,16 +2916,7 @@ pub async fn retry_run(
             }));
         }
     }
-    if !matches!(
-        status,
-        "failed"
-            | "needs_input"
-            | "needs_outside_change"
-            | "covered_by_pr"
-            | "no_change"
-            | "cancelled"
-            | "closed"
-    ) {
+    if !RETRIED_FROM.contains(&status) {
         return Err(StatusCode::BAD_REQUEST);
     }
 

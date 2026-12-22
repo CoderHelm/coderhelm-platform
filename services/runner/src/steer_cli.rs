@@ -129,6 +129,22 @@ impl Remote {
         }
     }
 
+    /// Starts a ticket on this machine.
+    pub fn start(&self, ticket: &str) -> Result<runner_api::steer::StartAnswer, String> {
+        let post = runner_api::steer::StartPost {
+            ticket: ticket.trim().to_string(),
+        };
+        match self.api.call(&self.dev, "/api/runner/start", &post) {
+            Err(ApiError::Refused {
+                status: 404,
+                ref body,
+                ..
+            }) if body.message.is_empty() => Err(NO_START.into()),
+            Err(ApiError::Bad(404)) => Err(NO_START.into()),
+            r => r.map_err(words),
+        }
+    }
+
     pub fn cancel(&self, run: &str) -> Result<(), String> {
         match self.api.call::<_, runner_api::steer::CancelAnswer>(
             &self.dev,
@@ -534,11 +550,246 @@ pub fn cmd_retry(args: &[String]) -> i32 {
     }
 }
 
+const NO_START: &str =
+    "This CoderHelm can't start a ticket from here yet. Start it from the ticket or the dashboard.";
+
+/// Sends a run a message. One that works on this machine gets it straight
+/// away too, instead of with the server's next answer.
+pub fn tell(
+    r: &dyn Talk,
+    run: &str,
+    text: &str,
+    now: bool,
+    works_here: bool,
+) -> Result<String, String> {
+    let a = r.say(run, text)?;
+    let Some(m) = a.message.clone().filter(|_| works_here && a.run_id == run) else {
+        return Ok(a.said);
+    };
+    let order = crate::orders::Order::Say {
+        message: Box::new(m),
+        now,
+    };
+    match crate::orders::give(run, &order) {
+        Ok(()) if now => Ok("Sent. It reads it now.".into()),
+        Ok(()) => Ok("Sent. It reads it after this step.".into()),
+        // The server holds it: it comes with the next lease.
+        Err(_) => Ok(a.said),
+    }
+}
+
+/// What a run on this machine changed so far, as a diff against where it
+/// started. Its copy, branch and index stay as they are.
+pub fn changes_text(run: &str, colour: bool) -> Result<String, String> {
+    changes(run, colour, true)
+}
+
+/// The files a run on this machine changed so far, one a line.
+pub fn changed_files(run: &str) -> Result<String, String> {
+    changes(run, false, false)
+}
+
+fn changes(run: &str, colour: bool, patch: bool) -> Result<String, String> {
+    let none = || "This machine has no copy of that run to read.".to_string();
+    let j: crate::run::Journal = std::fs::read(crate::run::journal_path(run))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(none)?;
+    let copy = std::path::PathBuf::from(&j.worktree);
+    if j.base_sha.is_empty() || !copy.is_dir() {
+        return Err(none());
+    }
+    let unread = |_| "Its copy couldn't be read just now. Try again.".to_string();
+    let tip = crate::git::snapshot(&copy, &home::runs_state_dir().join(run), "changes")
+        .map_err(unread)?;
+    let mut args = vec![
+        "diff".to_string(),
+        "--no-ext-diff".into(),
+        "--no-textconv".into(),
+        if patch {
+            "--patch-with-stat"
+        } else {
+            "--numstat"
+        }
+        .into(),
+        format!("--color={}", if colour { "always" } else { "never" }),
+        j.base_sha.clone(),
+        tip,
+        "--".into(),
+        ".".into(),
+    ];
+    // The person's own local files in the copy aren't the run's work.
+    for f in crate::project::brought_of(run) {
+        args.push(format!(":(exclude,literal){f}"));
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let text = crate::git::out(&copy, &args).map_err(unread)?;
+    if text.trim().is_empty() {
+        return Err("It hasn't changed any file yet.".into());
+    }
+    Ok(text)
+}
+
+/// The run a command names: its row here or from CoderHelm. Says why not
+/// otherwise, with the exit code.
+pub(crate) fn named(key: Option<&String>, usage: &str) -> Result<crate::runs::Row, i32> {
+    let Some(key) = key else {
+        eprintln!("Which run? {usage} (coderhelm runs lists them)");
+        return Err(2);
+    };
+    let here = crate::runs::rows_with(&crate::runs::known());
+    let team = if here
+        .iter()
+        .any(|r| r.run_id == *key || r.ticket.eq_ignore_ascii_case(key))
+    {
+        Vec::new()
+    } else {
+        remote_of(&home::Config::load())
+            .and_then(|r| r.runs().ok())
+            .unwrap_or_default()
+    };
+    let run = resolve(&team, key);
+    let now = chrono::Utc::now().timestamp();
+    here.into_iter()
+        .find(|r| r.run_id == run)
+        .or_else(|| {
+            let x = team.iter().find(|x| x.run_id == run)?;
+            Some(crate::runs::elsewhere(
+                x,
+                &home::Config::load().server(),
+                now,
+            ))
+        })
+        .ok_or_else(|| {
+            eprintln!("No run {key}. coderhelm runs lists them.");
+            4
+        })
+}
+
+/// Prints how a command on one run went.
+fn answer(row: &crate::runs::Row, json: bool, done: &Result<String, String>, code: i32) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "version": 1,
+                "run_id": row.run_id,
+                "ticket": row.ticket,
+                "done": done.is_ok(),
+                "said": done.as_ref().ok(),
+                "error": done.as_ref().err(),
+            })
+        );
+    } else {
+        match done {
+            Ok(t) => println!("{t}"),
+            Err(t) => eprintln!("{t}"),
+        }
+    }
+    if done.is_ok() {
+        0
+    } else {
+        code
+    }
+}
+
+pub(crate) fn split(args: &[String]) -> (Option<&String>, bool) {
+    (
+        args.iter().find(|a| !a.starts_with('-')),
+        args.iter().any(|a| a == "--json"),
+    )
+}
+
+/// Waits until this machine's entry of `run` is in `state`.
+fn reaches(run: &str, state: &str, most: std::time::Duration) -> bool {
+    let from = std::time::Instant::now();
+    while from.elapsed() < most {
+        if crate::runs::list()
+            .iter()
+            .any(|e| e.run_id == run && e.state == state)
+        {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+/// `coderhelm interrupt <run>`: its turn ends, its work is kept, it waits.
+pub fn cmd_interrupt(args: &[String]) -> i32 {
+    let (key, json) = split(args);
+    let row = match named(key, "coderhelm interrupt FERN-12") {
+        Ok(r) => r,
+        Err(c) => return c,
+    };
+    if row.since == 0 || row.state != "running" {
+        let why = if row.state == "interrupted" {
+            format!("{} is interrupted already.", row.ticket)
+        } else {
+            format!(
+                "{} isn't working on this machine, so there is nothing to interrupt.",
+                row.ticket
+            )
+        };
+        return answer(&row, json, &Err(why), 5);
+    }
+    let done = match crate::orders::give(&row.run_id, &crate::orders::Order::Interrupt) {
+        Err(e) => Err(format!("It couldn't be interrupted: {e}")),
+        Ok(()) if reaches(&row.run_id, "interrupted", std::time::Duration::from_secs(25)) => {
+            Ok(format!(
+                "{0} is interrupted. Its work is kept.\nTell it something: coderhelm say {0} \"...\"\nLet it go on:      coderhelm continue {0}",
+                row.ticket
+            ))
+        }
+        Ok(()) => Err(format!(
+            "{0} hasn't stopped yet. See it: coderhelm watch {0}",
+            row.ticket
+        )),
+    };
+    answer(&row, json, &done, 1)
+}
+
+/// `coderhelm continue <run>`: an interrupted run goes on.
+pub fn cmd_continue(args: &[String]) -> i32 {
+    let (key, json) = split(args);
+    let row = match named(key, "coderhelm continue FERN-12") {
+        Ok(r) => r,
+        Err(c) => return c,
+    };
+    if row.state == "awaiting_start" {
+        return answer(&row, json, &Ok(crate::cli::say_yes(&row.ticket)), 1);
+    }
+    if row.state != "interrupted" {
+        return answer(
+            &row,
+            json,
+            &Err(format!("{} isn't interrupted.", row.ticket)),
+            5,
+        );
+    }
+    let done = crate::orders::give(&row.run_id, &crate::orders::Order::GoOn)
+        .map(|_| format!("{} goes on.", row.ticket))
+        .map_err(|e| format!("It couldn't go on: {e}"));
+    answer(&row, json, &done, 1)
+}
+
+/// `coderhelm diff <run>`.
+pub fn cmd_diff(args: &[String]) -> i32 {
+    let (key, json) = split(args);
+    let row = match named(key, "coderhelm diff FERN-12") {
+        Ok(r) => r,
+        Err(c) => return c,
+    };
+    let colour = !json && crate::style::Paint::stdout().color;
+    let done = changes_text(&row.run_id, colour);
+    answer(&row, json, &done, 5)
+}
+
 /// `coderhelm stop`: says the word for what it does, and does nothing.
 pub fn cmd_stop(args: &[String]) -> i32 {
     let run = args.first().map_or("<run>", String::as_str);
     eprintln!(
-        "To end a run: coderhelm cancel {run}\nTo go on with it yourself: coderhelm takeover {run}"
+        "To make it wait for you: coderhelm interrupt {run}\nTo end a run: coderhelm cancel {run}\nTo go on with it yourself: coderhelm takeover {run}"
     );
     2
 }
@@ -561,6 +812,27 @@ pub fn cmd_say(args: &[String]) -> i32 {
     let mut out = std::io::stdout();
     let rows = r.runs().unwrap_or_default();
     let run = resolve(&rows, key);
+    let has = |f: &str| args.iter().any(|a| a == f);
+    if !text.is_empty() && (has("--now") || has("--json")) {
+        let text = text.join(" ");
+        if let Err(e) = runner_api::steer::check(&text) {
+            eprintln!("{e}");
+            return 2;
+        }
+        let row = match named(Some(&run), "coderhelm say FERN-12 \"...\"") {
+            Ok(r) => r,
+            Err(c) => return c,
+        };
+        if has("--now") && row.since == 0 {
+            let why = format!(
+                "{} doesn't work on this machine, so it reads a message at its next step. Send it without --now.",
+                row.ticket
+            );
+            return answer(&row, has("--json"), &Err(why), 5);
+        }
+        let done = tell(&r, &row.run_id, &text, has("--now"), row.since > 0);
+        return answer(&row, has("--json"), &done, 1);
+    }
     if text.is_empty() {
         let Some(mut tty) = crate::form::Tty::open() else {
             eprintln!("Say what? coderhelm say {key} \"Use the existing helper\"");

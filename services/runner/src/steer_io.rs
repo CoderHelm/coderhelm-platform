@@ -22,6 +22,9 @@ pub enum Heard {
     Close,
     /// Claude's first words after the messages `ids`.
     Reply(Vec<String>, String),
+    /// The person's interrupt ended the turn: the session waits for them,
+    /// its stdin open and its conversation whole.
+    Interrupted,
 }
 
 /// The turns sent to the session.
@@ -33,6 +36,13 @@ pub struct Turns {
     awaiting: Vec<String>,
     /// Stdin is closed: nothing more can be sent.
     pub closed: bool,
+    /// An interrupt was sent and its turn hasn't ended.
+    pub interrupting: bool,
+    /// A message to be read at once was sent, and the turn it cuts short
+    /// hasn't ended.
+    pub cutting: bool,
+    /// The turn was interrupted: nothing goes on until a turn is sent.
+    pub waiting: bool,
 }
 
 impl Turns {
@@ -44,6 +54,7 @@ impl Turns {
     /// Messages `ids` were sent as one turn.
     pub fn sent(&mut self, ids: Vec<String>) {
         self.sent.push_back(ids);
+        self.waiting = false;
     }
 
     /// One stream line.
@@ -80,7 +91,22 @@ impl Turns {
                     runner_api::steer::reply_line(&text),
                 )
             }
+            // A turn cut short, by an interrupt or by a message that was to
+            // be read at once, says so. It never ends the session: what the
+            // person sent, or sends next, does the next turn.
+            Some("result") if (self.interrupting || self.cutting) && aborted(&v) => {
+                self.cutting = false;
+                let ours = std::mem::take(&mut self.interrupting);
+                if ours && self.sent.is_empty() && !self.closed {
+                    self.waiting = true;
+                    return Heard::Interrupted;
+                }
+                Heard::Nothing
+            }
+            // The turn was over before the interrupt reached it.
             Some("result") if self.sent.is_empty() && !self.closed => {
+                self.interrupting = false;
+                self.cutting = false;
                 self.closed = true;
                 Heard::Close
             }
@@ -88,6 +114,52 @@ impl Turns {
         }
     }
 }
+
+fn aborted(result: &serde_json::Value) -> bool {
+    result["terminal_reason"]
+        .as_str()
+        .is_some_and(|r| r.starts_with("aborted"))
+        || result["subtype"] == "error_during_execution"
+}
+
+/// The line that interrupts the session's turn (Claude Code's own control
+/// request; checked with 2.1.354: answered within 0.1 s, the running
+/// command ends, and the next user turn goes on in the same conversation).
+pub fn interrupt_line(id: &str) -> String {
+    serde_json::json!({
+        "type": "control_request",
+        "request_id": id,
+        "request": { "subtype": "interrupt" },
+    })
+    .to_string()
+}
+
+/// A user turn read at once, not after the tool that runs: a running
+/// command goes on in the background.
+pub fn at_once(line: &str) -> String {
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return line.to_string();
+    };
+    let r: [u8; 16] = rand::random();
+    let hex: String = r.iter().map(|b| format!("{b:02x}")).collect();
+    v["uuid"] = format!(
+        "{}-{}-4{}-a{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[13..16],
+        &hex[17..20],
+        &hex[20..]
+    )
+    .into();
+    v["priority"] = "now".into();
+    v["origin"] = serde_json::json!({ "kind": "human" });
+    v.to_string()
+}
+
+/// The turn that goes on after an interrupt, without a message.
+pub const GO_ON: &str =
+    "[FROM THE RUNNER] You were interrupted by the person this run is for. Nothing \
+of your work was undone. Go on with the plan from where you stopped.";
 
 /// `claude` reads its input as stream-json and echoes each turn: the
 /// prompt line argument goes into the first turn instead.
@@ -145,6 +217,70 @@ mod tests {
             Heard::Close
         );
         assert!(t.closed);
+    }
+
+    const CUT: &str = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools"}"#;
+    const DONE: &str = r#"{"type":"result","subtype":"success"}"#;
+
+    #[test]
+    fn an_interrupted_session_waits_and_goes_on() {
+        let mut t = Turns::default();
+        t.prompt();
+        t.on_line(replay());
+        t.interrupting = true;
+        assert_eq!(t.on_line(CUT), Heard::Interrupted);
+        assert!(t.waiting && !t.closed);
+        t.sent(vec!["m1".into()]);
+        assert!(!t.waiting);
+        t.on_line(replay());
+        assert_eq!(t.on_line(DONE), Heard::Close);
+    }
+
+    #[test]
+    fn a_message_already_sent_goes_on_after_an_interrupt() {
+        let mut t = Turns::default();
+        t.prompt();
+        t.on_line(replay());
+        t.sent(vec!["m1".into()]);
+        t.interrupting = true;
+        assert_eq!(t.on_line(CUT), Heard::Nothing);
+        assert!(!t.waiting && !t.interrupting);
+        t.on_line(replay());
+        assert_eq!(t.on_line(DONE), Heard::Close);
+    }
+
+    #[test]
+    fn a_message_read_at_once_is_not_the_end() {
+        // The turn it cut says "success" with nothing in it, before or
+        // after the message is echoed.
+        let cut = r#"{"type":"result","subtype":"success","result":"","terminal_reason":"aborted_tools"}"#;
+        let mut t = Turns::default();
+        t.prompt();
+        t.on_line(replay());
+        t.sent(vec!["m1".into()]);
+        t.cutting = true;
+        t.on_line(replay());
+        assert_eq!(t.on_line(cut), Heard::Nothing);
+        assert!(!t.closed);
+        assert_eq!(t.on_line(DONE), Heard::Close);
+    }
+
+    #[test]
+    fn an_error_nobody_asked_for_ends_the_session() {
+        let mut t = Turns::default();
+        t.prompt();
+        t.on_line(replay());
+        assert_eq!(t.on_line(CUT), Heard::Close);
+    }
+
+    #[test]
+    fn a_turn_that_ended_first_is_no_interrupt() {
+        let mut t = Turns::default();
+        t.prompt();
+        t.on_line(replay());
+        t.interrupting = true;
+        assert_eq!(t.on_line(DONE), Heard::Close);
+        assert!(!t.waiting);
     }
 
     #[test]

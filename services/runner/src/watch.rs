@@ -24,6 +24,7 @@ use runner_api::steer::Conversation;
 
 use crate::daemon::Status;
 use crate::form::Key;
+use crate::orders::Order;
 use crate::runs::{Group, Known, Row};
 use crate::screen::{Event, Screen, Waker};
 use crate::steer_cli::{Remote, Talk};
@@ -50,7 +51,16 @@ pub enum Effect {
     Copy(String),
     /// The run's whole log, in the person's pager.
     Log(Row),
-    Say(String, String),
+    /// To a run: the words, and whether it reads them at once.
+    Say(Row, String, bool),
+    /// The person interrupts it, and lets it go on.
+    Interrupt(Row),
+    GoOn(Row),
+    Retry(Row),
+    /// Starts a ticket on this machine.
+    Begin(String),
+    /// What it changed so far, in the person's pager.
+    Diff(Row),
     Cancel(Row),
     Start(String),
     Answer(Ask, AskAnswer),
@@ -103,6 +113,8 @@ enum Mode {
     #[default]
     Keys,
     Say(Row, Typed),
+    /// A ticket to start.
+    Begin(Typed),
     Cancel(Row),
     Takeover(Row),
     Move(Row),
@@ -200,6 +212,8 @@ pub struct App {
     /// The run looked into.
     inside: Option<String>,
     help: bool,
+    /// Lines scrolled down in the help.
+    help_at: usize,
     mode: Mode,
     note: Option<(Tone, String, Instant)>,
     log: Vec<runlog::Line>,
@@ -291,7 +305,7 @@ impl App {
     }
 
     pub fn on_paste(&mut self, s: &str) {
-        if let Mode::Say(_, t) = &mut self.mode {
+        if let Mode::Say(_, t) | Mode::Begin(t) = &mut self.mode {
             t.put(s.trim_end_matches(['\n', '\r']));
         }
     }
@@ -302,7 +316,7 @@ impl App {
             Mode::Cancel(r) => vec![format!("cancel {}", r.run_id)],
             Mode::Takeover(r) => vec![format!("takeover {}", r.run_id)],
             Mode::Move(r) => vec![format!("move {}", r.run_id)],
-            Mode::Say(..) => Vec::new(),
+            Mode::Say(..) | Mode::Begin(_) => Vec::new(),
             Mode::Keys => self
                 .asks
                 .iter()
@@ -326,7 +340,7 @@ impl App {
     /// One key.
     pub fn on_key(&mut self, k: Key) -> Effect {
         // A key typed before a question could be read isn't its answer.
-        if !matches!(self.mode, Mode::Keys | Mode::Say(..))
+        if !matches!(self.mode, Mode::Keys | Mode::Say(..) | Mode::Begin(_))
             && !matches!(k, Key::Esc | Key::Quit)
             && !self.questions().iter().all(|q| self.read(q))
         {
@@ -335,7 +349,19 @@ impl App {
         // A key answers the last note; the keys come back.
         self.note = None;
         if self.help {
+            match k {
+                Key::Up | Key::Char('k') => {
+                    self.help_at = self.help_at.saturating_sub(1);
+                    return Effect::None;
+                }
+                Key::Down | Key::Char('j') => {
+                    self.help_at += 1;
+                    return Effect::None;
+                }
+                _ => {}
+            }
             self.help = false;
+            self.help_at = 0;
             return if k == Key::Quit {
                 Effect::Leave
             } else {
@@ -353,8 +379,8 @@ impl App {
                         self.say_note(Tone::Dim, "Not sent. s puts back what you wrote.");
                         self.drafts.insert(r.run_id, t);
                     }
-                    Key::Enter => match runner_api::steer::check(&t.string()) {
-                        Ok(text) => return Effect::Say(r.run_id, text),
+                    Key::Enter | Key::Now => match runner_api::steer::check(&t.string()) {
+                        Ok(text) => return Effect::Say(r, text, k == Key::Now),
                         Err(_) if t.string().trim().is_empty() => {
                             self.say_note(Tone::Dim, "Nothing sent.")
                         }
@@ -366,6 +392,20 @@ impl App {
                     k => {
                         t.on_key(&k);
                         self.mode = Mode::Say(r, t);
+                    }
+                }
+                return Effect::None;
+            }
+            Mode::Begin(mut t) => {
+                let ticket = t.string().trim().to_string();
+                match k {
+                    Key::Enter if !ticket.is_empty() => return Effect::Begin(ticket),
+                    Key::Esc | Key::Quit | Key::Enter => {
+                        self.say_note(Tone::Dim, "Nothing started.")
+                    }
+                    k => {
+                        t.on_key(&k);
+                        self.mode = Mode::Begin(t);
                     }
                 }
                 return Effect::None;
@@ -409,6 +449,10 @@ impl App {
                 return Effect::None;
             }
             (Key::Esc | Key::Left | Key::Backspace, true) => return self.look(None),
+            (Key::Char('+'), false) => {
+                self.mode = Mode::Begin(Typed::default());
+                return Effect::None;
+            }
             (Key::Char('?'), _) => {
                 self.help = true;
                 return Effect::None;
@@ -473,6 +517,10 @@ impl App {
         let key = match k {
             Key::Enter | Key::Right => "enter",
             Key::Char('s') => "s",
+            Key::Char('i') => "i",
+            Key::Char('c') => "c",
+            Key::Char('r') => "r",
+            Key::Char('d') => "d",
             Key::Char('t') => "t",
             Key::Char('x') => "x",
             Key::Char('o') => "o",
@@ -496,6 +544,18 @@ impl App {
                     "{} isn't working here, so there is nothing to take over.",
                     r.ticket
                 ),
+                "i" if r.action == view::INTERRUPTING => {
+                    format!("{} is stopping where it is.", r.ticket)
+                }
+                "i" if r.group == Group::Working && r.since == 0 => format!(
+                    "{} works {}: only a run on this machine can be interrupted. s talks to it.",
+                    r.ticket,
+                    runs::place_words(&r.place)
+                ),
+                "i" => format!("{} has no work going on to interrupt.", r.ticket),
+                "c" => format!("{} isn't interrupted.", r.ticket),
+                "r" => format!("{} can't be tried again now.", r.ticket),
+                "d" => format!("{} has no copy on this machine to read.", r.ticket),
                 "x" => format!("{} isn't working.", r.ticket),
                 "m" => format!("{} can't move any more: its coding started.", r.ticket),
                 "p" => format!("{} has no pull request yet.", r.ticket),
@@ -532,6 +592,10 @@ impl App {
                 let t = self.drafts.remove(&r.run_id).unwrap_or_default();
                 self.mode = Mode::Say(r, t);
             }
+            ("i", _) => return Effect::Interrupt(r),
+            ("c", _) => return Effect::GoOn(r),
+            ("r", _) => return Effect::Retry(r),
+            ("d", _) => return Effect::Diff(r),
             ("x", _) => self.mode = Mode::Cancel(r),
             ("t", _) => self.mode = Mode::Takeover(r),
             ("m", _) => self.mode = Mode::Move(r),
@@ -558,7 +622,23 @@ impl App {
                 ask: format!("To {}", r.ticket),
                 text: t.string(),
                 at: t.at,
-                hints: vec![("enter", "send"), ("esc", "don't send")],
+                hints: if r.since > 0 && r.state == "interrupted" {
+                    vec![("enter", "send and go on"), ("esc", "it keeps waiting")]
+                } else if r.since > 0 && r.state == "running" {
+                    vec![
+                        ("enter", "after this step"),
+                        ("ctrl-s", "now"),
+                        ("esc", "don't send"),
+                    ]
+                } else {
+                    vec![("enter", "send"), ("esc", "don't send")]
+                },
+            },
+            Mode::Begin(t) => Foot::Input {
+                ask: "Start which ticket".into(),
+                text: t.string(),
+                at: t.at,
+                hints: vec![("enter", "start it on this machine"), ("esc", "don't start")],
             },
             Mode::Cancel(r) => Foot::Confirm {
                 ask: runs::cancel_words(r),
@@ -622,7 +702,7 @@ impl App {
             p,
         };
         if self.help {
-            return view::help_page(&g);
+            return view::help_page(&g, &mut self.help_at);
         }
         let Some(id) = &self.inside else {
             return view::list_page(&g);
@@ -758,7 +838,12 @@ fn beside(r: Remote, rx: Receiver<Want>, tell: Tell) {
         let busy = here.iter().any(|e| {
             matches!(
                 e.state.as_str(),
-                "running" | "uploading" | "asking" | "setting up" | "awaiting_start"
+                "running"
+                    | "uploading"
+                    | "asking"
+                    | "setting up"
+                    | "interrupted"
+                    | "awaiting_start"
             )
         }) || elsewhere;
         let asking = here.iter().any(|e| e.state == "asking");
@@ -813,7 +898,13 @@ fn act(r: Option<Remote>, e: Effect, tell: Tell, again: Option<Sender<Want>>) {
                     return;
                 };
                 let done = match &e {
-                    Effect::Say(run, text) => r.say(run, text).map(|a| a.said),
+                    Effect::Say(row, text, now) => {
+                        crate::steer_cli::tell(r, &row.run_id, text, *now, row.since > 0)
+                    }
+                    Effect::Retry(row) => r
+                        .retry(&row.run_id, "")
+                        .map(|_| format!("Trying {} again.", row.ticket)),
+                    Effect::Begin(ticket) => r.start(ticket).map(|a| a.said),
                     Effect::Cancel(row) => r
                         .cancel(&row.run_id)
                         .map(|_| format!("Cancelling {}.", row.ticket)),
@@ -825,8 +916,8 @@ fn act(r: Option<Remote>, e: Effect, tell: Tell, again: Option<Sender<Want>>) {
                 };
                 match done {
                     Err(why) if matches!(e, Effect::Say(..)) => {
-                        if let Effect::Say(run, text) = e {
-                            tell.send(News::NotSent(run, text, why));
+                        if let Effect::Say(row, text, _) = e {
+                            tell.send(News::NotSent(row.run_id, text, why));
                         }
                         return;
                     }
@@ -842,16 +933,8 @@ fn act(r: Option<Remote>, e: Effect, tell: Tell, again: Option<Sender<Want>>) {
     });
 }
 
-/// The run's whole log in `$PAGER` (or `less`), where it can be searched
-/// and copied; the screen comes back after.
+/// The run's whole log in the person's pager.
 fn page_log(r: &Row) {
-    use std::io::Write;
-    let pager = std::env::var("PAGER").unwrap_or_default();
-    let pager = if pager.trim().is_empty() {
-        "less -R".to_string()
-    } else {
-        pager
-    };
     let p = Paint::PLAIN;
     let w = crate::style::columns(usize::MAX);
     let (lines, _) = runlog::read_from(&r.run_id, 0);
@@ -863,6 +946,26 @@ fn page_log(r: &Row) {
         text.push_str(&l.plain());
         text.push('\n');
     }
+    page(&text, &format!("coderhelm logs {}", r.ticket));
+}
+
+/// What a run changed so far in the person's pager.
+fn page_diff(r: &Row) -> Result<(), String> {
+    let text = crate::steer_cli::changes_text(&r.run_id, Paint::stdout().color)?;
+    page(&text, &format!("coderhelm diff {}", r.ticket));
+    Ok(())
+}
+
+/// `text` in `$PAGER` (or `less`), where it can be searched and copied; the
+/// screen comes back after. `command` prints the same.
+fn page(text: &str, command: &str) {
+    use std::io::Write;
+    let pager = std::env::var("PAGER").unwrap_or_default();
+    let pager = if pager.trim().is_empty() {
+        "less -R".to_string()
+    } else {
+        pager
+    };
     let shown = std::process::Command::new("sh")
         .args(["-c", &pager])
         .stdin(std::process::Stdio::piped())
@@ -875,16 +978,39 @@ fn page_log(r: &Row) {
             c.wait()
         });
     if !shown.is_ok_and(|s| s.success()) {
-        println!(
-            "Your pager ({pager}) couldn't show it. The log: coderhelm logs {}",
-            r.ticket
-        );
+        println!("Your pager ({pager}) couldn't show it. To print it: {command}");
         println!("Press Enter to go back.");
         let _ = std::io::stdin().read_line(&mut String::new());
     }
 }
 
 /// The screen, on the list or inside `run`, until the person leaves.
+/// The tab's title: how many runs wait for the person, else how many work.
+fn title(rows: &[Row]) -> String {
+    let n = |g: Group| rows.iter().filter(|r| r.group == g).count();
+    match (n(Group::NeedsYou), n(Group::Working)) {
+        (0, 0) => "CoderHelm".into(),
+        (0, 1) => "1 running · CoderHelm".into(),
+        (0, w) => format!("{w} running · CoderHelm"),
+        (1, _) => "1 needs you · CoderHelm".into(),
+        (y, _) => format!("{y} need you · CoderHelm"),
+    }
+}
+
+/// Whether the person asked for less motion, here or in macOS: then no
+/// mark turns.
+fn still() -> bool {
+    if let Some(v) = std::env::var_os("CODERHELM_REDUCE_MOTION") {
+        return !v.is_empty() && v != "0";
+    }
+    cfg!(target_os = "macos")
+        && std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "com.apple.universalaccess", "reduceMotion"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| o.stdout.trim_ascii() == b"1")
+}
+
 pub fn run(run: Option<String>) -> i32 {
     let paint = Paint::stdout();
     let Some(mut s) = Screen::open(paint) else {
@@ -920,19 +1046,22 @@ pub fn run(run: Option<String>) -> i32 {
         app.read_here(&known);
         ask(Want::Look(Some(id)));
     }
+    let still = still();
     let mut read = Instant::now();
     let mut states: Vec<(String, String)> = Vec::new();
     loop {
+        s.title(&title(&app.rows));
         let (w, h) = s.size();
         if !s.draw(&app.page(w, h, paint)) {
             break;
         }
         // The mark turns five times a second while something works; else
         // the screen sleeps until the next look at this machine's files.
-        let moving = app
-            .rows
-            .iter()
-            .any(|r| r.group == Group::Working && r.since > 0);
+        let moving = !still
+            && app
+                .rows
+                .iter()
+                .any(|r| r.group == Group::Working && r.since > 0);
         let step = Duration::from_millis(if moving { 200 } else { 1000 });
         match s.wait(step) {
             Event::Gone => break,
@@ -956,6 +1085,30 @@ pub fn run(run: Option<String>) -> i32 {
                     ask(Want::Again);
                     app.read_here(&known);
                 }
+                Effect::Interrupt(r) => {
+                    let (tone, t) = match crate::orders::give(&r.run_id, &Order::Interrupt) {
+                        Ok(()) => (Tone::Text, format!("Interrupting {}.", r.ticket)),
+                        Err(e) => (Tone::Bad, format!("It couldn't be interrupted: {e}")),
+                    };
+                    app.say_note(tone, t);
+                }
+                Effect::GoOn(r) => {
+                    let (tone, t) = match crate::orders::give(&r.run_id, &Order::GoOn) {
+                        Ok(()) => (Tone::Good, format!("{} goes on.", r.ticket)),
+                        Err(e) => (Tone::Bad, format!("It couldn't go on: {e}")),
+                    };
+                    app.say_note(tone, t);
+                }
+                Effect::Diff(r) => {
+                    s.leave();
+                    let shown = page_diff(&r);
+                    if !s.enter() {
+                        break;
+                    }
+                    if let Err(why) = shown {
+                        app.say_note(Tone::Dim, why);
+                    }
+                }
                 Effect::Log(r) => {
                     s.leave();
                     page_log(&r);
@@ -971,7 +1124,9 @@ pub fn run(run: Option<String>) -> i32 {
                 }
             },
         }
-        app.tick = (chrono::Utc::now().timestamp_millis() / 200) as usize;
+        if !still {
+            app.tick = (chrono::Utc::now().timestamp_millis() / 200) as usize;
+        }
         while let Ok(n) = news.try_recv() {
             match n {
                 News::Known(k) => {
@@ -1133,10 +1288,9 @@ mod tests {
         assert!(text(&mut a).contains("To FERN-12 › use the old helper"));
         a.on_paste(" first\n");
         // The letters are text here, not keys.
-        assert_eq!(
-            a.on_key(Key::Enter),
-            Effect::Say("r1".into(), "use the old helpe firstr".into())
-        );
+        assert!(text(&mut a).contains("after this step"));
+        assert!(matches!(a.on_key(Key::Enter),
+            Effect::Say(r, t, false) if r.run_id == "r1" && t == "use the old helpe firstr"));
         a.on_key(Key::Char('s'));
         assert_eq!(a.on_key(Key::Esc), Effect::None);
         assert!(text(&mut a).contains("Nothing sent."));
@@ -1151,13 +1305,74 @@ mod tests {
         a.on_key(Key::Esc);
         a.on_key(Key::Up);
         a.on_key(Key::Char('s'));
-        assert_eq!(
-            a.on_key(Key::Enter),
-            Effect::Say("r1".into(), "keep the icon".into())
-        );
+        assert!(matches!(a.on_key(Key::Now),
+            Effect::Say(r, t, true) if r.run_id == "r1" && t == "keep the icon"));
         a.not_sent("r1".into(), "keep the icon");
         a.on_key(Key::Char('s'));
         assert!(text(&mut a).contains("To FERN-12 › keep the icon"));
+    }
+
+    #[test]
+    fn the_tab_says_what_waits() {
+        let _h = home::testenv::home("watch-title");
+        let mut a = app();
+        for r in &mut a.rows {
+            r.group = Group::Recent;
+        }
+        assert_eq!(title(&a.rows), "CoderHelm");
+        a.rows[0].group = Group::Working;
+        assert_eq!(title(&a.rows), "1 running · CoderHelm");
+        a.rows[1].group = Group::NeedsYou;
+        assert_eq!(title(&a.rows), "1 needs you · CoderHelm");
+    }
+
+    #[test]
+    fn a_run_is_interrupted_and_goes_on() {
+        let _h = home::testenv::home("watch-interrupt");
+        let mut a = app();
+        assert!(text(&mut a).contains("i interrupt"));
+        assert!(matches!(a.on_key(Key::Char('i')), Effect::Interrupt(r) if r.run_id == "r1"));
+        // Until its turn ends the key says so and sends nothing.
+        let r1 = a.rows.iter_mut().find(|r| r.run_id == "r1").unwrap();
+        r1.action = view::INTERRUPTING.into();
+        assert_eq!(a.on_key(Key::Char('i')), Effect::None);
+        assert!(text(&mut a).contains("is stopping where it is"));
+        assert_eq!(a.on_key(Key::Char('c')), Effect::None);
+        let st = status(vec![held("r1", "FERN-12")]);
+        let rows = runs::rows(
+            &[entry("r1", "FERN-12", "interrupted")],
+            Some(&st),
+            &answered(&[]),
+            SERVER,
+            NOW,
+        );
+        assert_eq!(rows[0].group, Group::NeedsYou);
+        a.set_rows(rows);
+        a.on_key(Key::Up);
+        a.note = None;
+        let t = text(&mut a);
+        assert!(t.contains("Interrupted. Its work is kept"), "{t}");
+        assert!(matches!(a.on_key(Key::Char('c')), Effect::GoOn(r) if r.run_id == "r1"));
+        a.on_key(Key::Char('s'));
+        typed(&mut a, "keep the icon");
+        assert!(text(&mut a).contains("send and go on"));
+    }
+
+    #[test]
+    fn a_ticket_starts_by_its_key_and_an_ended_run_is_tried_again() {
+        let _h = home::testenv::home("watch-begin");
+        let mut a = app();
+        a.on_key(Key::Char('+'));
+        assert_eq!(a.on_key(Key::Enter), Effect::None);
+        assert!(text(&mut a).contains("Nothing started."));
+        a.on_key(Key::Char('+'));
+        typed(&mut a, "FERN-40");
+        assert!(text(&mut a).contains("Start which ticket › FERN-40"));
+        assert_eq!(a.on_key(Key::Enter), Effect::Begin("FERN-40".into()));
+        a.on_key(Key::End);
+        assert_eq!(a.on_key(Key::Char('r')), Effect::None);
+        a.rows.last_mut().unwrap().can_retry = true;
+        assert!(matches!(a.on_key(Key::Char('r')), Effect::Retry(_)));
     }
 
     #[test]

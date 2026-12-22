@@ -38,7 +38,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   t take over   x cancel   o open   l whole log   L copy link   ? help   q quit
+ enter look inside   s say   i interrupt   t take over   d changes   x cancel   o open   l whole log   L copy link   ? help   q quit
 == asked
  CoderHelm  ● Ready  Priya's MacBook · Fernway                                                                                    2 running
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -243,7 +243,7 @@
                                                   │
                                                   │
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- s say   t take over   x cancel   o open   l whole log   L copy link   esc back   ? help
+ s say   i interrupt   t take over   d changes   x cancel   o open   l whole log   L copy link   esc back   ? help
 == typing
  FERN-128  Let shoppers save a cart for later                                                                                       12m 00s
  ⠋ Coding · editing src/cart/SavedItems.tsx

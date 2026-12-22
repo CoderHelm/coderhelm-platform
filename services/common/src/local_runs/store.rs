@@ -1169,6 +1169,7 @@ pub fn state_str(s: LocalState) -> &'static str {
             "refused" => "refused",
             "moved_to_cloud" => "moved_to_cloud",
             "taken_over" => "taken_over",
+            "interrupted" => "interrupted",
             _ => "pushed",
         },
         _ => "",
@@ -1295,6 +1296,10 @@ pub struct Work {
     /// Its line on Your machine ("Team work: ..., routed by ...").
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub team_line: String,
+    /// The person interrupted this round and its session is gone: it goes
+    /// on when they say so, never by itself, here or in the cloud.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask: bool,
 }
 
 impl Work {

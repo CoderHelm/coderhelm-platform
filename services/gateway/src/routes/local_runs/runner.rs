@@ -765,6 +765,24 @@ async fn renew_held(
         {
             Ok(Write::Done) => {
                 let until = t_now + runner_api::LEASE_SECS;
+                // Interrupted at the machine, or going on again: the run's
+                // page says so.
+                let shown = match (h.interrupted, rec.state) {
+                    (true, st) if st != Some(LocalState::Interrupted) => {
+                        Some(LocalState::Interrupted)
+                    }
+                    (false, Some(LocalState::Interrupted)) => Some(LocalState::Running),
+                    _ => None,
+                };
+                if let Some(st) = shown {
+                    let word = common::local_runs::store::state_str(st);
+                    if let Err(e) = t
+                        .set_run(&c.device.team_id, &h.run_id, &[("local_state", s(word))])
+                        .await
+                    {
+                        warn!(error = %e, run = %h.run_id, "Interrupted state not kept");
+                    }
+                }
                 // The data claims are worked out again: an admin who turned
                 // a source off, or a person who lost access, is seen here.
                 // A failed read renews with no data claims for this lease
@@ -945,7 +963,7 @@ async fn make_offers(
                 w2.offer_device = c.device.device_id.clone();
                 w2.offer_until = until;
                 // Held for the person's yes when they ask before each start.
-                let shown = if person.ask_before_start && !w.start_approved {
+                let shown = if (person.ask_before_start || w.ask) && !w.start_approved {
                     "awaiting_start"
                 } else {
                     "offered"
@@ -988,6 +1006,7 @@ fn offer_of(w: &Work) -> Offer {
         repo: w.repo.clone(),
         expires_at: rfc(w.offer_until),
         approved: w.start_approved,
+        ask: w.ask,
         link: common::local_runs::links::Page::Run(&w.run_id).url(),
         team_kind: w.team_kind,
     }
@@ -2184,6 +2203,9 @@ pub async fn finish(
                 _ => ("waiting", LocalState::Limit, None),
             }
         }
+        // Interrupted, and its session is gone (the machine started again):
+        // it stays the person's, on that machine, until they say go on.
+        Outcome::Stopped if req.code == INTERRUPTED => ("waiting", LocalState::AwaitingStart, None),
         Outcome::Stopped => ("cloud", LocalState::MovedToCloud, Some("stopped")),
         Outcome::NotReady => ("cloud", LocalState::MovedToCloud, Some("runner_not_ready")),
         Outcome::Failed => ("cloud", LocalState::MovedToCloud, Some("failed")),
@@ -2218,6 +2240,22 @@ pub async fn finish(
         Err(e) => return unavailable("Lease not released", e),
     }
     match req.outcome {
+        Outcome::Stopped if to_cloud.is_none() => match t.work(&team_id, &person, &run_id).await {
+            Ok(Some(mut w)) => {
+                w.state = "queued".into();
+                w.device.clear();
+                w.target_device = c.device.device_id.clone();
+                w.start_approved = false;
+                w.ask = true;
+                w.fallback_at = 0;
+                w.hold_until = 0;
+                if let Err(e) = t.put_work(&w).await {
+                    return unavailable("Interrupted round not kept", e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return unavailable("Interrupted round not read", e),
+        },
         Outcome::Limit if to_cloud.is_none() => {
             // The round waits for the reset, then is offered again.
             if let Ok(Some(mut w)) = t.work(&team_id, &person, &run_id).await {
@@ -2274,6 +2312,9 @@ pub async fn finish(
     .await;
     ok(Finished { next: next.into() })
 }
+
+/// The finish code of a round the person interrupted.
+const INTERRUPTED: &str = "R-INTERRUPTED";
 
 /// A finish code worth keeping: the runner's `R-` codes, capitals, digits
 /// and dashes, at most 40 characters.

@@ -2284,6 +2284,7 @@ fn line_of(state: Option<LocalState>, machine: &str, task_title: Option<&str>) -
         Some(LocalState::MovedToCloud) => "Moved to CoderHelm's cloud".into(),
         Some(LocalState::Pushed) => "Pushed".into(),
         Some(LocalState::TakenOver) => "You took it over".into(),
+        Some(LocalState::Interrupted) => format!("Interrupted on {on}. It waits for you there"),
     }
 }
 

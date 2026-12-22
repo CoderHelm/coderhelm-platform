@@ -22,7 +22,7 @@
  Recent
  … more below
 ───────────────────────────────────────────────────────────
- enter look inside   s say   t take over   ? help   q quit
+ enter look inside   s say   i interrupt   ? help   q quit
 == asked
  CoderHelm  ● Ready  Priya's MacBook · Fernway    2 running
 ───────────────────────────────────────────────────────────
@@ -147,7 +147,7 @@
  00:00:00 · Task 4 started: Show saved items under the
             cart
 ───────────────────────────────────────────────────────────
- s say   t take over   x cancel   esc back   ? help
+ s say   i interrupt   t take over   esc back   ? help
 == typing
  FERN-128  Let shoppers save a cart for later       12m 00s
  ⠋ Coding · editing src/cart/SavedItems.tsx

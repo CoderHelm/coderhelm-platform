@@ -59,6 +59,8 @@ pub struct Shared {
     pub token: Arc<Mutex<String>>,
     pub signal: Mutex<Option<Signal>>,
     pub alive: AtomicBool,
+    /// The person interrupted the session: it waits for them.
+    pub interrupted: AtomicBool,
     pub done: AtomicBool,
     pub acked_seq: AtomicU64,
     pub started: Instant,
@@ -126,6 +128,9 @@ pub struct Journal {
     /// When the journal was written (epoch seconds).
     #[serde(default)]
     pub written: i64,
+    /// The person interrupted the session and it waits for them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     /// What the round still has to send, when it couldn't (no network).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<crate::checkpoint::Pending>,
@@ -245,6 +250,9 @@ pub fn natural_end(p: &stream::Parser, asked: bool, stderr: &str) -> End {
         ),
     }
 }
+
+/// How long an interrupt waits for Claude Code to end its turn.
+const UNANSWERED: Duration = Duration::from_secs(20);
 
 /// Kills Claude's whole process group.
 fn kill_group(child: &mut Child) {
@@ -1390,6 +1398,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         base_sha: b.base_sha.clone(),
         ticket_key: b.ticket_key.clone(),
         written: 0,
+        interrupted: false,
         pending: None,
     };
     write_journal(&journal);
@@ -1413,10 +1422,16 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // The turns sent to the session: the prompt, then people's messages.
     let mut turns = crate::steer_io::Turns::default();
     turns.prompt();
+    // Time the session waited for the person after an interrupt: none of it
+    // counts against the round's limits.
+    let mut waited = Duration::ZERO;
+    let mut waits_since: Option<Instant> = None;
+    let mut interrupt_sent: Option<Instant> = None;
+    crate::orders::clear(&c.run_id);
 
     loop {
         let minutes = (started.elapsed().as_secs() / 60) as u32;
-        match line_rx.recv_timeout(Duration::from_millis(500)) {
+        match line_rx.recv_timeout(Duration::from_millis(200)) {
             Ok(line) => {
                 match turns.on_line(&line) {
                     crate::steer_io::Heard::Close => {
@@ -1438,6 +1453,24 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                             },
                         );
                     }
+                    crate::steer_io::Heard::Interrupted => {
+                        waits_since = Some(Instant::now());
+                        asks_waiting = 0;
+                        shared.interrupted.store(true, Ordering::SeqCst);
+                        journal.interrupted = true;
+                        write_journal(&journal);
+                        // The work so far is sent before anything else.
+                        shared.checkpoint_now.store(true, Ordering::SeqCst);
+                        crate::runs::update(&c.run_id, |e| {
+                            e.state = "interrupted".into();
+                            e.action.clear();
+                        });
+                        crate::runlog::write(
+                            &c.run_id,
+                            "interrupt",
+                            "Interrupted. Its work is kept; it waits for you",
+                        );
+                    }
                     crate::steer_io::Heard::Nothing => {}
                 }
                 own_usage.feed(&line);
@@ -1446,7 +1479,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 for host in crate::asks::refused_hosts(&line) {
                     asker.learned_domain(&host, &refused_seen);
                 }
-                for mut item in parser.feed(&line, minutes) {
+                let items = parser.feed(&line, minutes);
+                // A turn's end the session goes on from isn't the round's.
+                if !turns.closed && !turns.waiting {
+                    parser.result = None;
+                }
+                for mut item in items {
                     if item.progress {
                         last_progress = Instant::now();
                     }
@@ -1513,7 +1551,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     }
                     crate::asks::Waiting::Settled(_) => {
                         asks_waiting = asks_waiting.saturating_sub(1);
-                        if asks_waiting == 0 {
+                        if asks_waiting == 0 && !turns.waiting {
                             crate::runs::update(&c.run_id, |e| {
                                 e.state = "running".into();
                                 e.action.clear();
@@ -1529,6 +1567,49 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 }
             }
         }
+        // What the person at this machine told it, before the server does.
+        let mut at_once: Vec<String> = Vec::new();
+        for o in crate::orders::take(&c.run_id) {
+            let mut slot = input.lock().unwrap_or_else(|e| e.into_inner());
+            let open = !turns.closed && !asked;
+            match (o, slot.as_mut()) {
+                (crate::orders::Order::Interrupt, Some(stdin))
+                    if open && !turns.waiting && !turns.interrupting =>
+                {
+                    let id = format!("i-{:08x}", rand::random::<u32>());
+                    let line = crate::steer_io::interrupt_line(&id) + "\n";
+                    if stdin
+                        .write_all(line.as_bytes())
+                        .and_then(|_| stdin.flush())
+                        .is_ok()
+                    {
+                        turns.interrupting = true;
+                        interrupt_sent = Some(Instant::now());
+                        crate::runs::update(&c.run_id, |e| {
+                            e.action = "interrupting".into();
+                        });
+                    }
+                }
+                (crate::orders::Order::GoOn, Some(stdin)) if open && turns.waiting => {
+                    let line = runner_api::steer::prompt_line(crate::steer_io::GO_ON) + "\n";
+                    if stdin
+                        .write_all(line.as_bytes())
+                        .and_then(|_| stdin.flush())
+                        .is_ok()
+                    {
+                        turns.sent(Vec::new());
+                        crate::runlog::write(&c.run_id, "interrupt", "It goes on");
+                    }
+                }
+                (crate::orders::Order::Say { message, now }, _) => {
+                    if now {
+                        at_once.push(message.id.clone());
+                    }
+                    shared.hear(std::slice::from_ref(&*message));
+                }
+                _ => {}
+            }
+        }
         // What people told the run: one more user turn for the session,
         // which Claude reads at its next step.
         let new = shared.take_inbox();
@@ -1537,7 +1618,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             if let (Some(stdin), false) = (slot.as_mut(), turns.closed) {
                 let mut ids = Vec::new();
                 for m in &new {
-                    let line = runner_api::steer::input_line(m) + "\n";
+                    let mut line = runner_api::steer::input_line(m);
+                    let cuts = at_once.contains(&m.id) && !turns.waiting;
+                    if cuts {
+                        line = crate::steer_io::at_once(&line);
+                    }
+                    line.push('\n');
                     if stdin
                         .write_all(line.as_bytes())
                         .and_then(|_| stdin.flush())
@@ -1545,6 +1631,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     {
                         ids.push(m.id.clone());
                         turns.sent(vec![m.id.clone()]);
+                        turns.cutting |= cuts;
                         crate::runlog::write(
                             &c.run_id,
                             "said",
@@ -1575,6 +1662,18 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 }
             }
         }
+        // A turn was sent: the session works again.
+        if let (Some(since), false) = (waits_since, turns.waiting) {
+            waits_since = None;
+            waited += since.elapsed();
+            // The interrupted turn's end isn't the round's.
+            parser.result = None;
+            last_progress = Instant::now();
+            shared.interrupted.store(false, Ordering::SeqCst);
+            journal.interrupted = false;
+            write_journal(&journal);
+            crate::runs::update(&c.run_id, |e| e.state = "running".into());
+        }
         // Signals from the daemon.
         if let Some(sig) = shared.current() {
             kill_group(&mut child);
@@ -1592,7 +1691,20 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             break;
         }
         // Local limits.
-        let lim = if started.elapsed() > wall {
+        if !turns.interrupting {
+            interrupt_sent = None;
+        }
+        let lim = if waits_since.is_some() {
+            None
+        } else if interrupt_sent.is_some_and(|t| t.elapsed() > UNANSWERED) {
+            // Claude Code didn't end the turn: its process ends instead. The
+            // work is sent and the run still waits for the person.
+            Some(End::new(
+                Outcome::Stopped,
+                "R-INTERRUPTED",
+                Some(UploadKind::Checkpoint),
+            ))
+        } else if started.elapsed().saturating_sub(waited) > wall {
             Some(End::new(
                 Outcome::Stopped,
                 "R-WALL-TIME",
@@ -1780,7 +1892,21 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     clean_session(&parser.session_id);
 
     let stderr = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut end = stopped.unwrap_or_else(|| natural_end(&parser, asked, &stderr));
+    crate::orders::clear(&c.run_id);
+    shared.interrupted.store(false, Ordering::SeqCst);
+    let mut end = stopped.unwrap_or_else(|| {
+        if turns.waiting {
+            // The session ended while it waited (the machine slept, Claude
+            // Code was closed): the work so far is sent, nothing failed.
+            End::new(
+                Outcome::Stopped,
+                "R-INTERRUPTED",
+                Some(UploadKind::Checkpoint),
+            )
+        } else {
+            natural_end(&parser, asked, &stderr)
+        }
+    });
     // Claude Code changed under the round (an update by hand or by a
     // package manager): say so rather than a bare failure.
     if matches!(end.code, "R-CLAUDE-EXITED" | "R-CLAUDE-ERROR") {

@@ -686,6 +686,7 @@ async fn a_stale_epoch_is_refused_everywhere_after_a_take_over() {
         epoch: 1,
         acked_seq: 0,
         alive: true,
+        interrupted: false,
     }];
     let (_, v) = poll(&state, &tok, b).await;
     assert_eq!(v["leases"][0]["verdict"], "epoch_moved", "{v}");
