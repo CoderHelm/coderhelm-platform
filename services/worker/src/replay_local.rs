@@ -619,13 +619,18 @@ fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
         let again = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
         assert!(again.contains("## Your plan, sent back"), "{}", r.story());
         assert!(again.contains("`tasks.md` is missing"), "{again}");
-        assert!(again.contains(BEFORE_PLANNING));
+        assert!(again.contains("answer with only the files they change"));
+        assert!(!again.contains(BEFORE_PLANNING), "it plans only once");
         assert!(again.contains("The summary never read the note."));
+        assert!(r.story().contains("`tasks.md` is missing"), "{}", r.story());
         assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
 
-        // The whole plan stands, and the code goes to the machine too.
+        // The one file it lacked makes the plan whole, and the code goes to
+        // the machine too.
+        let at = whole.find("```tasks.md").unwrap();
+        let end = at + whole[at..].find("\n```\n").unwrap() + 4;
         let next = r
-            .machine_ends_plan(&whole, RouteReason::AssigneeRunner)
+            .machine_ends_plan(&whole[at..end], RouteReason::AssigneeRunner)
             .await;
         r.step(next).await;
         let code = r.brief(1).await.unwrap_or_else(|| panic!("{}", r.story()));
@@ -636,6 +641,88 @@ fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
         assert_eq!(r.row()["cost_usd"].as_f64().unwrap_or(0.0), 0.0);
     });
 }
+
+/// A plan that shows the work is done already ends the run with its reason:
+/// it owes no tasks, no checklist and no test, and nobody is asked again.
+#[test]
+fn a_plan_that_shows_nothing_needs_changing_ends_the_run() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        let mut t = r.ticket(Some(ANA));
+        // Words a plan of work would owe answers for.
+        t.title = "Fix slow cart page: cache the summary".into();
+        t.body = "The cart page times out under load. Cache the summary for a minute and \
+                  stream the page."
+            .into();
+        r.step(t).await;
+        let next = r
+            .machine_ends_plan(NOTHING_TO_CHANGE, RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        let row = r.row();
+        assert_eq!(row["status"], "no_change", "{}", r.story());
+        assert!(row["plan_asked_again"].is_null(), "{}", r.story());
+        assert!(row.to_string().contains("since 4be1c07"), "{row:#}");
+        assert!(r.brief(1).await.is_none(), "{}", r.story());
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+        assert_eq!(r.sandbox_jobs(), 0);
+    });
+}
+
+/// Without anything that shows it, only that is asked for.
+#[test]
+fn a_plan_that_only_claims_nothing_needs_changing_is_asked_what_shows_it() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        let bare = "```tasks.md\nNO_CHANGES_NEEDED: this works already\n```";
+        let next = r.machine_ends_plan(bare, RouteReason::AssigneeRunner).await;
+        r.step(next).await;
+        let again = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
+        let asked = again.split_once("found only this missing:").unwrap().1;
+        let asked = asked.split_once("Don't plan again").unwrap().0;
+        assert_eq!(asked.matches("\n- ").count(), 1, "{asked}");
+        assert!(asked.contains("without what shows it"), "{asked}");
+        let shown = "```tasks.md\nNO_CHANGES_NEEDED: done in `src/cart/summary.ts:2`\n```";
+        let next = r
+            .machine_ends_plan(shown, RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        assert_eq!(r.row()["status"], "no_change", "{}", r.story());
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+    });
+}
+
+const NOTHING_TO_CHANGE: &str = r#"```proposal.md
+# Slow cart page
+
+## Finding
+Both requested changes are already on `main`, so no pull request is needed.
+```
+
+```design.md
+## Current behaviour
+| Request | Where it is |
+|---|---|
+| Cache the summary | `src/cart/summary.ts:1-3` |
+
+## Smallest change
+No change.
+
+## Non-functional checks
+### Performance
+- hot_path: yes, about 9,000 requests a day (source: the page's metrics)
+```
+
+```tasks.md
+NO_CHANGES_NEEDED: The summary is cached for a minute and the page streams since 4be1c07: `src/cart/summary.ts:1-3`. No request took over 2s this week.
+```
+
+```fix_location.json
+{"fix_location": "code", "cause": "The page the ticket describes was changed already.", "evidence": {"basis": "code", "looked_up": ["[production metrics, 7 days] slowest cart request 1.9s"], "producer": {"kind": "code", "where": "fernway/shop:src/cart/summary.ts:1 summary"}, "environments": [{"env": "production", "proof": "", "proven": true}]}}
+```"#;
 
 /// A first plan with nothing missing stands: the machine isn't asked again.
 #[test]

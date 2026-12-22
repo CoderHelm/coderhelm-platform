@@ -114,6 +114,54 @@ pub fn reason_of(tasks: &str) -> String {
         .to_string()
 }
 
+/// How a machine's planner ends its reason when CoderHelm's own pull request
+/// for the ticket is open (`plan_here::BEFORE_PLANNING`).
+const PR_SAID: &str = "Open pull request:";
+
+/// A machine's plan that finds nothing to change, and what it says of the
+/// open pull request: the tasks without that sentence, and the decision.
+pub fn said_of_pr(tasks: &str) -> (String, Option<(Verdict, String)>) {
+    let Some(at) = tasks.rfind(PR_SAID) else {
+        return (tasks.to_string(), None);
+    };
+    let said = tasks[at + PR_SAID.len()..].trim();
+    let (verdict, why) = match (said.strip_prefix("not needed"), said.strip_prefix("keep")) {
+        (Some(why), _) => (Verdict::NotNeeded, why),
+        (_, Some(why)) => (Verdict::Keep, why),
+        _ => return (tasks.to_string(), None),
+    };
+    let why = why.trim_start_matches([',', ':', '.', ' ']).trim();
+    (
+        tasks[..at].trim_end().to_string(),
+        Some((verdict, why.to_string())),
+    )
+}
+
+/// What a machine's "nothing to change" lacks: only something that shows it.
+/// It plans no work, so nothing else a plan owes applies. A lookup, a file,
+/// a commit or a pull request shows it.
+pub fn proof_gaps(tasks: &str, fix: Option<&fix_location::FixDecision>) -> Vec<String> {
+    let reason = reason_of(tasks);
+    let names = |w: &str| {
+        let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '#');
+        let sha = w.len() >= 7 && w.chars().all(|c| c.is_ascii_hexdigit());
+        let pr = w
+            .strip_prefix('#')
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        let file = w.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty() && ext.starts_with(|c: char| c.is_ascii_alphabetic())
+        });
+        sha || pr || file || w.contains("/pull/")
+    };
+    if !checks_of(fix).is_empty() || reason.split_whitespace().any(names) {
+        return Vec::new();
+    }
+    vec![format!(
+        "tasks.md says `{SENTINEL}` without what shows it. After it, name the commit, the pull \
+         request or the file and lines that already do what the ticket asks."
+    )]
+}
+
 /// What the plan checked: each lookup, the rule the code follows and what
 /// the data shows, as the planner recorded them.
 pub fn checks_of(fix: Option<&fix_location::FixDecision>) -> Vec<String> {
@@ -473,20 +521,29 @@ pub(crate) async fn finish(run: Run<'_>, plan: &super::plan::PlanResult, usage: 
         start,
         mcp_ids,
     } = run;
-    let reason = reason_of(&plan.tasks);
+    // The planner on a person's machine read the open pull request, and its
+    // words are the ticket's: no model is asked here.
+    let machine = provider.on_machine();
+    let (tasks, said) = if machine {
+        said_of_pr(&plan.tasks)
+    } else {
+        (plan.tasks.clone(), None)
+    };
+    let reason = reason_of(&tasks);
     info!(run_id, reason = %reason, "Plan determined no changes needed");
 
     // The open pull request this run was continuing: read it, decide it,
     // and close it when it is no longer needed.
     let open = open_pr_now(github, msg, history).await;
     let verdict = match &open {
+        Some(_) if machine => said,
         Some((pr, body)) => judge(provider, usage, &reason, pr, body).await,
         None => None,
     };
     let origin = origin_of(msg);
     let mut end = decide(
         origin,
-        &plan.tasks,
+        &tasks,
         plan.fix.as_ref(),
         open.as_ref().map(|(p, _)| p),
         verdict.clone(),
@@ -525,7 +582,7 @@ pub(crate) async fn finish(run: Run<'_>, plan: &super::plan::PlanResult, usage: 
         if close && !closed {
             end = decide(
                 origin,
-                &plan.tasks,
+                &tasks,
                 plan.fix.as_ref(),
                 Some(pr),
                 verdict.clone(),
@@ -545,8 +602,11 @@ pub(crate) async fn finish(run: Run<'_>, plan: &super::plan::PlanResult, usage: 
     // The ticket: through its conversation layer, which reads the thread
     // first and answers people who wrote since.
     if let Some(text) = &end.ticket {
-        let mut body =
-            super::formatter::format_with_voice(state, voice, text, provider, usage).await;
+        let mut body = if machine {
+            text.clone()
+        } else {
+            super::formatter::format_with_voice(state, voice, text, provider, usage).await
+        };
         // After the voice: neither can be reworded away.
         if let Some(call) = &end.record.open_pr {
             if !body.contains(&call.line) {
@@ -802,5 +862,39 @@ mod tests {
             first_paragraph("  First line\nwraps here.\n\nSecond."),
             "First line wraps here."
         );
+    }
+
+    #[test]
+    fn a_machine_says_whether_the_open_pull_request_is_needed() {
+        let (t, said) = said_of_pr(
+            "NO_CHANGES_NEEDED: done in #41.\nOpen pull request: not needed, #41 does the same.",
+        );
+        assert_eq!(t, "NO_CHANGES_NEEDED: done in #41.");
+        assert_eq!(
+            said,
+            Some((Verdict::NotNeeded, "#41 does the same.".into()))
+        );
+        let (_, said) = said_of_pr("NO_CHANGES_NEEDED: x. Open pull request: keep, it adds a test");
+        assert_eq!(said.unwrap().0, Verdict::Keep);
+        // Anything else decides nothing, and stays in the reason.
+        let odd = "NO_CHANGES_NEEDED: x. Open pull request: maybe";
+        assert_eq!(said_of_pr(odd), (odd.to_string(), None));
+    }
+
+    #[test]
+    fn a_claim_needs_something_that_shows_it() {
+        for shown in ["see #41", "in 4be1c07", "`src/cart.ts:12` does it"] {
+            assert!(
+                proof_gaps(&format!("{SENTINEL} {shown}"), None).is_empty(),
+                "{shown}"
+            );
+        }
+        for bare in ["", "it works already.", "no need"] {
+            assert_eq!(
+                proof_gaps(&format!("{SENTINEL} {bare}"), None).len(),
+                1,
+                "{bare}"
+            );
+        }
     }
 }
