@@ -524,6 +524,37 @@ pub async fn check_planned_repos(
     missing
 }
 
+/// Writes what the plan still needs in another repository at the top of
+/// every pull request of a run across repositories (`check_planned_repos`
+/// does it for a run with one).
+pub async fn write_elsewhere(
+    github: &crate::clients::github::GitHubClient,
+    prs: &[(String, String, u64)],
+    missing: &[common::plan_repos::Elsewhere],
+) {
+    if missing.is_empty() {
+        return;
+    }
+    let section = common::plan_repos::elsewhere_section(missing);
+    for (owner, name, number) in prs {
+        let Ok(pr) = github.get_pull_request(owner, name, *number).await else {
+            continue;
+        };
+        let body = pr["body"].as_str().unwrap_or("");
+        let new = super::completeness::with_section(
+            body,
+            super::completeness::Section::Elsewhere,
+            section.clone(),
+        );
+        if new == body {
+            continue;
+        }
+        if let Err(e) = super::description::save(github, owner, name, *number, &new).await {
+            tracing::warn!(number, error = %e, "Could not write what the plan still needs in another repository");
+        }
+    }
+}
+
 /// The team's connected repositories with their roles and descriptions.
 pub async fn team_repos(state: &crate::WorkerState, team_id: &str) -> Vec<RepoInfo> {
     use aws_sdk_dynamodb::types::AttributeValue as A;
