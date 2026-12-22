@@ -286,6 +286,15 @@ impl Api {
         }
     }
 
+    /// Whether the server no longer takes this machine's sign-in, though the
+    /// machine wasn't removed (it ran out, or its last answer was lost).
+    pub fn signed_out(&self, device_id: &str) -> bool {
+        matches!(
+            self.token(device_id, None),
+            Err(ApiError::Refused { status: 401, .. })
+        )
+    }
+
     /// An access token; a new one when there is none, or only `stale`.
     fn token(&self, device_id: &str, stale: Option<&str>) -> Result<String, ApiError> {
         if let Some(t) = self.held(stale) {

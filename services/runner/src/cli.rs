@@ -404,7 +404,7 @@ pub fn setup(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if !cfg.enrolled() || !signed_in {
+    if !cfg.enrolled() || !signed_in || api.signed_out(&cfg.device_id) {
         if let Err(e) = connect(&api, &mut cfg) {
             eprintln!("{e}");
             return 1;

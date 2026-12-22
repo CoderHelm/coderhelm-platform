@@ -19,20 +19,26 @@
 //! - **Replaced longer ago, by a token that is still the current one and
 //!   that nobody has ever used**: the answer never arrived. The machine gets
 //!   a new token and the one that got lost stops working, with its access
-//!   token.
+//!   token. The audit log says so and the person is told, in the dashboard
+//!   and on their machines. Once: until the new token has been used, the old
+//!   one gives nothing more, and the machine has to be connected again.
 //! - **Anything else**: a copy. The machine is removed.
 //!
-//! "Used" is exact: the first call with an access token given out together
-//! with the current refresh token marks it (`first_use`), before that call
-//! is answered.
+//! "Used" is any call accepted with an access token given out together with
+//! the current refresh token. The first one is noted before it is answered
+//! (`first_use`), and only the first: it costs one write per refresh. Using
+//! the refresh token itself replaces it, so an older one is a copy then too.
 //!
-//! What somebody with a copied token gets from this: nothing they didn't
-//! have. In the first minute they get a refusal, and the same token a minute
-//! later removes the machine. The third case gives a token only while no one
-//! has used the newer one; whoever holds the copy could as well have used it
-//! before it was replaced. It then goes as it always did: the lost token is
-//! dead, so if the machine did have it, the machine's next refresh is a
-//! replaced token coming back and removes the machine, the copy included.
+//! What somebody with a copied token gets from this:
+//!
+//! - A copy of the current token works, as any copy of a sign-in does, until
+//!   the machine comes back with its own: that one is replaced by then, and
+//!   used, so the machine is removed and the copy's access with it.
+//! - A copy of a replaced token removes the machine, or is refused in the
+//!   first minute. Only while the newer token has never been used does it
+//!   give one more token: the person is told at once, and the machine's own
+//!   next refresh removes the machine and the copy's access with it.
+//!
 //! A token is never good for longer than its own 7 days.
 
 use common::local_runs::store::{Device, Replaced};
@@ -52,6 +58,8 @@ pub enum Given {
     Good { until: i64 },
     /// Replaced a moment ago.
     JustReplaced,
+    /// Its answer was lost, and so was the one given for it again.
+    LostTwice,
     /// Replaced and used again.
     Reused,
 }
@@ -70,7 +78,11 @@ pub fn judge(d: &Device, given: &str, now: i64) -> Given {
     match d.refresh_replaced.iter().find(|r| same(given, &r.hash)) {
         Some(r) if now - r.at < JUST_REPLACED_SECS => Given::JustReplaced,
         Some(r) if same(&r.by, &d.refresh_hash) && d.refresh_used.is_empty() => {
-            Given::Good { until: r.until }
+            if r.again {
+                Given::LostTwice
+            } else {
+                Given::Good { until: r.until }
+            }
         }
         _ => Given::Reused,
     }
@@ -87,13 +99,15 @@ pub fn replaced(d: &Device, given: &str, next: &str, until: i64, now: i64) -> Ve
         .filter(|r| now - r.at < keep && !same(&r.hash, given))
         .cloned()
         .collect();
-    if !same(given, &d.refresh_hash) {
+    let again = !same(given, &d.refresh_hash);
+    if again {
         // The one that never arrived: replaced by nothing, so never good.
         v.push(Replaced {
             hash: d.refresh_hash.clone(),
             by: String::new(),
             at: now,
             until: 0,
+            again: false,
         });
     }
     v.push(Replaced {
@@ -101,6 +115,7 @@ pub fn replaced(d: &Device, given: &str, next: &str, until: i64, now: i64) -> Ve
         by: next.to_string(),
         at: now,
         until,
+        again,
     });
     let over = v.len().saturating_sub(KEPT);
     v.drain(..over);
@@ -200,18 +215,51 @@ mod tests {
         // Hours later (the lid was closed) still, but not past its week.
         let later = T + 6 * 3600;
         assert_eq!(judge(&d, &h("one"), later), Given::Good { until: T + WEEK });
-        turn(&mut d, "one", "lost again", later);
+        turn(&mut d, "one", "three", later);
         assert_eq!(judge(&d, &h("one"), later + 1), Given::JustReplaced);
-        turn(&mut d, "one", "three", later + 60);
+        // Once only: the old token gives nothing more, and removes nothing
+        // while the new one hasn't been used.
+        assert_eq!(judge(&d, &h("one"), later + 60), Given::LostTwice);
+        assert_eq!(judge(&d, &h("one"), later + 86_400), Given::LostTwice);
         used(&mut d);
-        // Neither lost token works, nor its access token.
-        for lost in ["lost", "lost again"] {
-            assert!(never_arrived(&d, &mark(&h(lost))), "{lost}");
-            assert_eq!(judge(&d, &h(lost), later + 200), Given::Reused, "{lost}");
-        }
+        assert_eq!(judge(&d, &h("one"), later + 60), Given::Reused);
+        // The lost token is dead, and its access token with it.
+        assert!(never_arrived(&d, &mark(&h("lost"))));
+        assert_eq!(judge(&d, &h("lost"), later + 200), Given::Reused);
         assert!(!never_arrived(&d, &mark(&h("one"))));
         assert!(!never_arrived(&d, &mark(&h("three"))));
         assert!(!never_arrived(&d, ""));
+    }
+
+    #[test]
+    fn a_lost_answer_after_the_token_was_used_is_given_again_too() {
+        let mut d = machine();
+        turn(&mut d, "one", "lost", T);
+        turn(&mut d, "one", "two", T + 60);
+        used(&mut d);
+        turn(&mut d, "two", "lost too", T + 1000);
+        assert_eq!(
+            judge(&d, &h("two"), T + 1060),
+            Given::Good {
+                until: T + 60 + WEEK
+            }
+        );
+    }
+
+    #[test]
+    fn a_copy_of_the_current_token_used_first_ends_with_the_machines_refresh() {
+        let mut d = machine();
+        turn(&mut d, "one", "the copy's", T);
+        used(&mut d);
+        assert_eq!(judge(&d, &h("one"), T + 5), Given::JustReplaced);
+        assert_eq!(judge(&d, &h("one"), T + 900), Given::Reused);
+        // A copy that keeps quiet gets nothing either: the machine takes
+        // over and the copy's tokens are dead.
+        let mut d = machine();
+        turn(&mut d, "one", "the copy's", T);
+        turn(&mut d, "one", "two", T + 900);
+        assert!(never_arrived(&d, &mark(&h("the copy's"))));
+        assert_eq!(judge(&d, &h("the copy's"), T + 2000), Given::Reused);
     }
 
     #[test]

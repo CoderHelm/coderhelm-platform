@@ -107,6 +107,10 @@ pub struct Replaced {
     pub at: i64,
     /// Epoch seconds it would have lasted to.
     pub until: i64,
+    /// It was already good for a second token, because the first never
+    /// arrived.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
 }
 
 /// A machine.
@@ -1156,6 +1160,7 @@ pub mod action {
     pub const MOVE_ASKED: &str = "local_run_move_asked";
     pub const RUNNER_REGISTERED: &str = "runner_registered";
     pub const RUNNER_REVOKED: &str = "runner_revoked";
+    pub const RUNNER_SIGNIN_RENEWED: &str = "runner_signin_renewed";
     pub const LOCAL_RUN_OFFERED: &str = "local_run_offered";
     pub const LOCAL_RUN_CLAIMED: &str = "local_run_claimed";
     pub const LOCAL_RUN_ROUND: &str = "local_run_round";

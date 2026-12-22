@@ -963,7 +963,7 @@ async fn two_refreshes_at_once_keep_the_machine() {
 
 #[tokio::test]
 async fn an_answer_that_never_arrived_leaves_the_machine_connected() {
-    let (_f, state) = setup().await;
+    let (f, state) = setup().await;
     let (_, old, device) = enrol(&state, "Priya's MacBook").await;
     let (s, lost) = refreshed(&state, &device, &old).await;
     assert_eq!(s, StatusCode::OK);
@@ -981,6 +981,16 @@ async fn an_answer_that_never_arrived_leaves_the_machine_connected() {
     );
     let (s, _) = poll(&state, next["access_token"].as_str().unwrap(), beat()).await;
     assert_eq!(s, StatusCode::OK);
+    // The audit log and the person are told, once.
+    let kept = |what: &str| {
+        f.store
+            .items("settings", TEAM)
+            .iter()
+            .filter(|i| i.to_string().contains(what))
+            .count()
+    };
+    assert_eq!(kept("runner_signin_renewed"), 1);
+    assert_eq!(kept("LOCAL_INBOX#"), 1);
     // Somebody who did have the lost one is found out.
     minutes_pass(&state, &device, 2).await;
     let (s, v) = refreshed(&state, &device, lost["refresh_token"].as_str().unwrap()).await;
@@ -991,6 +1001,77 @@ async fn an_answer_that_never_arrived_leaves_the_machine_connected() {
     // Every token of the machine ends with it.
     let (s, _) = poll(&state, next["access_token"].as_str().unwrap(), beat()).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+/// A copy of a machine's refresh token: of the one it holds or of one it
+/// already replaced, used before the machine or after it.
+#[tokio::test]
+async fn a_copied_sign_in_ends_with_the_machine() {
+    let (_f, state) = setup().await;
+    let access = |v: &Value| v["access_token"].as_str().unwrap().to_string();
+    let next = |v: &Value| v["refresh_token"].as_str().unwrap().to_string();
+    let gone = |r: (StatusCode, Value)| {
+        assert_eq!(
+            (r.0, r.1["reason"].as_str()),
+            (StatusCode::UNAUTHORIZED, Some("refresh_reused")),
+            "{}",
+            r.1
+        )
+    };
+
+    // The current one, the copy first and used: the machine's own refresh
+    // is refused for a minute, then ends both.
+    let (_, token, device) = enrol(&state, "Mac one").await;
+    let (_, copy) = refreshed(&state, &device, &token).await;
+    assert_eq!(poll(&state, &access(&copy), beat()).await.0, StatusCode::OK);
+    let (s, _) = refreshed(&state, &device, &token).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    minutes_pass(&state, &device, 2).await;
+    gone(refreshed(&state, &device, &token).await);
+    gone(poll(&state, &access(&copy), beat()).await);
+    gone(refreshed(&state, &device, &next(&copy)).await);
+
+    // The current one, the copy first and silent: the machine goes on, and
+    // what the copy got is dead.
+    let (_, token, device) = enrol(&state, "Mac two").await;
+    let (_, copy) = refreshed(&state, &device, &token).await;
+    minutes_pass(&state, &device, 2).await;
+    let (s, own) = refreshed(&state, &device, &token).await;
+    assert_eq!(s, StatusCode::OK, "{own}");
+    let (s, _) = poll(&state, &access(&copy), beat()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(poll(&state, &access(&own), beat()).await.0, StatusCode::OK);
+
+    // The one it held, the machine first: any call with the new access
+    // token is enough to make the copy one.
+    let (_, token, device) = enrol(&state, "Mac three").await;
+    let (_, own) = refreshed(&state, &device, &token).await;
+    assert_eq!(poll(&state, &access(&own), beat()).await.0, StatusCode::OK);
+    let (s, v) = refreshed(&state, &device, &token).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(v.get("access_token").is_none());
+    minutes_pass(&state, &device, 2).await;
+    gone(refreshed(&state, &device, &token).await);
+
+    // A replaced one, before the machine used its new one: one token, once.
+    // The machine's next call and refresh end it.
+    let (_, token, device) = enrol(&state, "Mac four").await;
+    let (_, own) = refreshed(&state, &device, &token).await;
+    minutes_pass(&state, &device, 2).await;
+    let (s, copy) = refreshed(&state, &device, &token).await;
+    assert_eq!(s, StatusCode::OK);
+    minutes_pass(&state, &device, 2).await;
+    let (s, v) = refreshed(&state, &device, &token).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("unauthorized")),
+        "a second one: {v}"
+    );
+    assert_eq!(poll(&state, &access(&copy), beat()).await.0, StatusCode::OK);
+    let (s, _) = poll(&state, &access(&own), beat()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    gone(refreshed(&state, &device, &next(&own)).await);
+    gone(poll(&state, &access(&copy), beat()).await);
 }
 
 #[tokio::test]

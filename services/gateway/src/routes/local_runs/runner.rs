@@ -482,6 +482,13 @@ pub async fn refresh(State(state): State<Shared>, Json(req): Json<Refresh>) -> R
             info!(device = %d.device_id, "Two refreshes at once: the second was refused");
             return being_refreshed();
         }
+        signin::Given::LostTwice => {
+            return fail(
+                StatusCode::UNAUTHORIZED,
+                ErrorCode::Unauthorized,
+                "This machine's sign-in was renewed, but it never got the new one. Connect it again: coderhelm setup",
+            )
+        }
         signin::Given::Reused => {
             remove_device(&state, &d, runner_api::REFRESH_REUSED, "system").await;
             return revoked(runner_api::REFRESH_REUSED);
@@ -522,6 +529,23 @@ pub async fn refresh(State(state): State<Shared>, Json(req): Json<Refresh>) -> R
         // try reads which.
         Ok(Write::Refused) => return being_refreshed(),
         Err(e) => return unavailable("Refresh token not rotated", e),
+    }
+    if lost_answer {
+        t.audit(
+            &team,
+            &format!("runner:{}", d.device_id),
+            action::RUNNER_SIGNIN_RENEWED,
+            "",
+            &format!("{} (its last answer never arrived)", d.machine_name),
+        )
+        .await;
+        common::local_runs::send::signin_renewed(
+            &super::dash::send_ctx(&state),
+            &team,
+            &d.person_id,
+            &d.device_id,
+        )
+        .await;
     }
     let team_name = String::new();
     ok(Tokens {
