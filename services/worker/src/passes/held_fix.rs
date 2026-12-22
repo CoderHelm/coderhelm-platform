@@ -406,7 +406,7 @@ mod tests {
         assert!(h.learned[0].contains("contrast 4.1"));
         assert!(!h.learned[0].contains("not read yet"));
         // A new cycle with no work going on keeps them.
-        let kept = h.begin("acme/shop", &[], "", &[], false);
+        let kept = h.clone().begin("acme/shop", &[], "", &[], false);
         assert_eq!(kept.learned.len(), 0, "another repository starts clean");
         let kept = HeldFix {
             repo: "acme/shop".into(),
