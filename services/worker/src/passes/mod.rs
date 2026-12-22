@@ -10702,6 +10702,7 @@ pub(crate) enum GaveUp {
 
 impl GaveUp {
     /// Every way the CI fix loop ends: each is in `common::endings`.
+    #[cfg(test)]
     pub(crate) const ALL: [GaveUp; 11] = [
         GaveUp::Budget,
         GaveUp::Stalled,

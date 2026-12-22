@@ -89,7 +89,7 @@ pub const ENDINGS: &[Ending] = &[
     e(
         "awaits_content",
         Next::Person,
-        "The failing test waits on content only a person can add, named before merge.",
+        "The failing test waits on content its own step adds, named before merge.",
     ),
     e(
         "needs_outside",

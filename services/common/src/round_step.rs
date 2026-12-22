@@ -588,7 +588,9 @@ mod tests {
     }
 
     #[test]
-    fn a_ci_fix_round_takes_three_steps_at_most() {
+    /// Three steps usually; past them only while every step changes what
+    /// fails, up to twice that (`run_round::ci_cycle_goes_on`).
+    fn a_ci_fix_round_goes_past_three_steps_only_while_each_makes_progress() {
         let mut r = Round::start(Kind::CiFix, 1, "", "", true, now());
         for i in 0..10 {
             if !r.may_continue() {
@@ -602,7 +604,31 @@ mod tests {
                 })
                 .parked(true);
         }
-        assert_eq!(r.attempt, crate::run_round::CI_FIX_MAX_STEPS);
+        // The hard bound: never past twice the usual steps, however much
+        // each step changes.
+        assert_eq!(r.attempt, 2 * crate::run_round::CI_FIX_MAX_STEPS);
+        assert!(!r.may_continue());
+        // The cost bound: steps that change nothing end it early.
+        let mut idle = Round::start(Kind::CiFix, 1, "", "", true, now());
+        idle.failing = "assertion 0".into();
+        for _ in 0..10 {
+            if !idle.may_continue() {
+                break;
+            }
+            idle = idle
+                .stepped_on(&Seen {
+                    head: "h",
+                    failing: Some("assertion 0".into()),
+                    written: &[],
+                })
+                .parked(true);
+        }
+        assert!(
+            idle.attempt <= crate::run_round::MAX_IDLE_STEPS + 1,
+            "{}",
+            idle.attempt
+        );
+        assert!(!idle.may_continue());
         assert_eq!(Kind::CiFix.max_steps(), 3);
         assert_eq!(Kind::ReviewFix.max_steps(), 3);
     }

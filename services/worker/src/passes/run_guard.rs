@@ -160,6 +160,7 @@ pub enum Trip {
 
 impl Trip {
     /// Every trip: each is in `common::endings`.
+    #[cfg(test)]
     pub const ALL: [Trip; 4] = [
         Trip::Converged,
         Trip::Continuations,
