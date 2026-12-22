@@ -72,6 +72,18 @@ pub(crate) async fn refresh(
     base_branch: &str,
 ) -> Option<ForRun> {
     let repo = format!("{owner}/{name}");
+    // The planner on the person's machine has the whole clone: it gets the
+    // map as it is kept, and nothing is written again for it.
+    if provider.on_machine() {
+        return load(state, team_id, &repo).await.map(|m| ForRun {
+            block: cm::render(&m),
+            record: RefreshRecord {
+                commit: m.commit.clone(),
+                why: "planned on the person's machine".into(),
+                ..Default::default()
+            },
+        });
+    }
     let base = github.get_ref(owner, name, base_branch).await.ok()?;
     let tree_sha = github
         .get_tree_sha(owner, name, &base)

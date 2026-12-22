@@ -225,8 +225,9 @@ async fn an_api_route_without_a_credential_is_refused_but_the_health_read_goes_o
 #[tokio::test]
 async fn runner_stream_and_mcp_tokens_are_the_installs_own() {
     let a = authorizer(Records::default());
-    let runner =
-        crate::routes::local_runs::token::issue_runner("USER#u-1", "TEAM#t-1", "dev1", SECRET, 1);
+    let runner = crate::routes::local_runs::token::issue_runner(
+        "USER#u-1", "TEAM#t-1", "dev1", "", SECRET, 1,
+    );
     assert_eq!(
         a.decide(&ask(
             "POST /api/{proxy+}",

@@ -285,6 +285,21 @@ pub fn reproduce_gaps(
     out
 }
 
+/// The command and output a plan writes, taken as its own word: what a plan
+/// written on a person's machine ran there, where this server saw nothing.
+/// The plan is still held to writing them down.
+pub fn as_written(design: &str) -> Vec<Attempt> {
+    match read(design) {
+        Some(r) if !r.ran.is_empty() => vec![Attempt {
+            command: r.ran,
+            exit: Some(0),
+            output: r.output,
+            error: String::new(),
+        }],
+        _ => Vec::new(),
+    }
+}
+
 fn wrong_line_gap() -> String {
     format!(
         "`{HEADING}` `Wrong line:` doesn't name where the existing code goes wrong. Write `path:line` and the code on that line (backticked), the one line the reproduction shows is wrong."

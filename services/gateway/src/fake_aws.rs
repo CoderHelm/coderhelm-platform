@@ -621,6 +621,9 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
     if ands.len() > 1 {
         return ands.iter().all(|p| holds(p, item, c));
     }
+    if let Some(not) = e.strip_prefix("NOT ") {
+        return !holds(not, item, c);
+    }
     if let Some((l, r)) = e.split_once(" BETWEEN ") {
         let (lo, hi) = r.split_once(" AND ").expect("BETWEEN has two bounds");
         let have = item.and_then(|i| i.get(&c.name(l.trim())).cloned());
@@ -634,6 +637,11 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
     }
     if e.starts_with('(') && e.ends_with(')') {
         return holds(&e[1..e.len() - 1], item, c);
+    }
+    if let Some((l, r)) = e.split_once(" IN (") {
+        let have = item.and_then(|i| i.get(&c.name(l.trim())).cloned());
+        let r = r.strip_suffix(')').expect("IN has a list");
+        return have.is_some_and(|h| r.split(',').any(|v| c.value(v.trim()) == h));
     }
     let attr = |n: &str| item.and_then(|i| i.get(&c.name(n)).cloned());
     if let Some(args) = e
@@ -723,6 +731,55 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
     panic!("unsupported condition term {e:?}")
 }
 
+/// What a `SET` gives an attribute: a value, `if_not_exists(..)`,
+/// `list_append(..)`, or the sum or difference of two of them.
+fn set_value(item: &Obj, r: &str, c: &Ctx) -> Value {
+    let r = r.trim();
+    for op in [" + ", " - "] {
+        if let [l, more] = split_top(r, op).as_slice() {
+            let (l, more) = (num(&set_value(item, l, c)), num(&set_value(item, more, c)));
+            let n = if op == " + " { l + more } else { l - more };
+            return json!({ "N": n.to_string() });
+        }
+    }
+    let args = |f: &str| {
+        let inner = r.strip_prefix(f)?.strip_suffix(')')?;
+        match split_top(inner, ",").as_slice() {
+            [a, b] => Some((a.trim().to_string(), b.trim().to_string())),
+            _ => panic!("unsupported update value {r:?}"),
+        }
+    };
+    if let Some((a, b)) = args("list_append(") {
+        let list = |e: &str| {
+            set_value(item, e, c)["L"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let all = [list(&a), list(&b)].concat();
+        return json!({ "L": all });
+    }
+    if let Some((a, b)) = args("if_not_exists(") {
+        return item
+            .get(&c.name(&a))
+            .cloned()
+            .unwrap_or_else(|| set_value(item, &b, c));
+    }
+    if r.starts_with(':') {
+        if c.values.get(r).is_some() {
+            return c.value(r);
+        }
+        panic!("unsupported update value {r:?}");
+    }
+    let plain = r
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '#');
+    if !plain {
+        panic!("unsupported update value {r:?}");
+    }
+    item.get(&c.name(r)).cloned().unwrap_or(Value::Null)
+}
+
 /// Applies an update expression to an item.
 fn update(item: &mut Obj, expr: &str, c: &Ctx) {
     let mut clauses: Vec<(String, String)> = Vec::new();
@@ -751,43 +808,7 @@ fn update(item: &mut Obj, expr: &str, c: &Ctx) {
                     };
                     let name = c.name(l);
                     let r = r.trim();
-                    let v = if let Some(args) = r
-                        .strip_prefix("list_append(")
-                        .and_then(|a| a.strip_suffix(')'))
-                    {
-                        // `list_append(if_not_exists(l, :empty), :new)` or
-                        // `list_append(l, :new)`: the list with more on it.
-                        let (a, b) = args.rsplit_once(',').expect("list_append has two lists");
-                        let a = a.trim();
-                        let first = match a
-                            .strip_prefix("if_not_exists(")
-                            .and_then(|x| x.strip_suffix(')'))
-                        {
-                            Some(inner) => {
-                                let (n, d) = inner.split_once(',').unwrap_or((inner, ""));
-                                item.get(&c.name(n)).cloned().unwrap_or_else(|| c.value(d))
-                            }
-                            None => item.get(&c.name(a)).cloned().unwrap_or(json!({ "L": [] })),
-                        };
-                        let mut l = first["L"].as_array().cloned().unwrap_or_default();
-                        l.extend(
-                            c.value(b.trim())["L"]
-                                .as_array()
-                                .cloned()
-                                .unwrap_or_default(),
-                        );
-                        json!({ "L": l })
-                    } else if let Some(args) = r
-                        .strip_prefix("if_not_exists(")
-                        .and_then(|a| a.strip_suffix(')'))
-                    {
-                        let (a, b) = args.split_once(',').unwrap_or((args, ""));
-                        item.get(&c.name(a)).cloned().unwrap_or_else(|| c.value(b))
-                    } else if r.starts_with(':') && c.values.get(r).is_some() {
-                        c.value(r)
-                    } else {
-                        panic!("unsupported update value {r:?}");
-                    };
+                    let v = set_value(item, r, c);
                     item.insert(name, v);
                 }
                 "REMOVE" => {
@@ -798,7 +819,7 @@ fn update(item: &mut Obj, expr: &str, c: &Ctx) {
                     let name = c.name(l);
                     let have = item.get(&name).map(num).unwrap_or(0.0);
                     let add = num(&c.value(r));
-                    item.insert(name, json!({ "N": ((have + add) as i64).to_string() }));
+                    item.insert(name, json!({ "N": (have + add).to_string() }));
                 }
                 other => panic!("unsupported update clause {other}"),
             }
@@ -1361,86 +1382,7 @@ fn kms(store: &Store, op: &str, req: &Value) -> Response {
     }
 }
 
-/// The gateway's state with every AWS client pointed at the stand-in.
-pub fn state(url: &str) -> Arc<crate::AppState> {
-    state_with(url, |_| {})
-}
-
-/// The same, with every table named as its deployment's suffix (`users`,
-/// `plans`, `mcp-configs`; the main table is `main`), so a test can map
-/// each call to the table the infrastructure creates.
-pub fn state_all_tables(url: &str) -> Arc<crate::AppState> {
-    state_with(url, |c| {
-        for (field, name) in [
-            (&mut c.runs_table_name, "runs"),
-            (&mut c.analytics_table_name, "analytics"),
-            (&mut c.events_table_name, "events"),
-            (&mut c.jira_tokens_table_name, "jira-tokens"),
-            (&mut c.jira_events_table_name, "jira-events"),
-            (&mut c.plans_table_name, "plans"),
-            (&mut c.jira_config_table_name, "jira-config"),
-            (&mut c.aws_insights_table_name, "aws-insights"),
-            (&mut c.infra_table_name, "infra"),
-            (&mut c.banners_table_name, "banners"),
-            (&mut c.mcp_configs_table_name, "mcp-configs"),
-            (&mut c.waitlist_table_name, "waitlist"),
-            (&mut c.traces_table_name, "traces"),
-            (&mut c.tests_table_name, "tests"),
-        ] {
-            *field = name.to_string();
-        }
-    })
-}
-
-fn state_with(url: &str, tweak: impl FnOnce(&mut crate::models::Config)) -> Arc<crate::AppState> {
-    use aws_sdk_dynamodb::config::{Credentials, SharedCredentialsProvider};
-    let aws = aws_config::SdkConfig::builder()
-        .behavior_version(aws_config::BehaviorVersion::latest())
-        .region(aws_config::Region::new("us-east-1"))
-        .endpoint_url(url)
-        .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
-            "AKIDTEST", "secret", None, None, "test",
-        )))
-        .build();
-    let secrets: crate::models::Secrets = serde_json::from_value(json!({
-        "jwt_secret": "test-jwt-secret-for-the-okta-rule",
-        // The deployment's own Entra app (no request reaches Microsoft:
-        // the tests stop at the redirect or start after the token).
-        "microsoft_client_id": "ms-client",
-        "microsoft_client_secret": "ms-secret",
-    }))
-    .unwrap();
-    let mut state = crate::AppState {
-        dynamo: aws_sdk_dynamodb::Client::new(&aws),
-        sqs: aws_sdk_sqs::Client::new(&aws),
-        ses: aws_sdk_sesv2::Client::new(&aws),
-        s3: aws_sdk_s3::Client::new(&aws),
-        cognito: aws_sdk_cognitoidentityprovider::Client::new(&aws),
-        lambda: aws_sdk_lambda::Client::new(&aws),
-        kms: aws_sdk_kms::Client::new(&aws),
-        sts: aws_sdk_sts::Client::new(&aws),
-        bedrock: aws_sdk_bedrockruntime::Client::new(&aws),
-        scheduler: common::plugins::schedule::aws_sdk_scheduler::Client::new(&aws),
-        http: reqwest::Client::new(),
-        secrets,
-        config: crate::models::Config {
-            table_name: "main".into(),
-            teams_table_name: "teams".into(),
-            users_table_name: "users".into(),
-            settings_table_name: "settings".into(),
-            repos_table_name: "repos".into(),
-            bucket_name: "bucket".into(),
-            ticket_queue_url: format!("{url}/queue/tickets"),
-            cognito_user_pool_id: "pool".into(),
-            cognito_client_id: "client".into(),
-            secrets_key_id: "key".into(),
-            ..Default::default()
-        },
-        cognito_client_secret: "cognito-secret".into(),
-    };
-    tweak(&mut state.config);
-    Arc::new(state)
-}
+pub use crate::fake_aws_state::*;
 
 #[cfg(test)]
 mod tests {

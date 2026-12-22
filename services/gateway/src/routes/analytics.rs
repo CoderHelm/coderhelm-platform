@@ -23,6 +23,7 @@ use tracing::{error, info, warn};
 use crate::models::Claims;
 use crate::AppState;
 
+pub mod machine_use;
 pub mod token_use;
 
 type Item = HashMap<String, AttributeValue>;
@@ -97,6 +98,11 @@ pub struct RunRow {
     pub tokens_out: f64,
     pub cache_read_tokens: f64,
     pub cache_write_tokens: f64,
+    /// What Claude used on a person's machine, on their own plan: never
+    /// part of `tokens()`, the cost or any limit.
+    pub machine: runner_api::usage::Tokens,
+    /// Whose machine it was (a user id).
+    pub machine_person: String,
     pub duration_s: f64,
     pub pr_number: u64,
     pub pr_url: String,
@@ -176,6 +182,12 @@ impl RunRow {
             tokens_out: n(i, "tokens_out"),
             cache_read_tokens: n(i, "cache_read_tokens"),
             cache_write_tokens: n(i, "cache_write_tokens"),
+            machine: runner_api::usage::Tokens::new(
+                n(i, "machine_input_tokens").max(0.0) as u64,
+                n(i, "machine_cache_read_tokens").max(0.0) as u64,
+                n(i, "machine_output_tokens").max(0.0) as u64,
+            ),
+            machine_person: s(i, "runner_person"),
             duration_s: n(i, "duration_s"),
             pr_number: n(i, "pr_number") as u64,
             pr_url: s(i, "pr_url"),
@@ -2090,6 +2102,7 @@ async fn load_runs(state: &AppState, team: &str, w: Window) -> Result<Vec<RunRow
                 "run_id, created_at, #s, repo, ticket_source, sender, requester_key, requester_name, \
                  requester_email, title, ticket_id, cost_usd, tokens_in, tokens_out, \
                  cache_read_tokens, cache_write_tokens, \
+                 machine_input_tokens, machine_cache_read_tokens, machine_output_tokens, runner_person, \
                  duration_s, pr_number, pr_url, error_message, ci_fix_attempts, ci_fix_commits, ci_last, \
                  pr_outcome, merged_at, pr_opened_at, human_commits, #err, failed_pass, current_pass, \
                  pass_history, ci_end, loop_stop_reason, ci_red_on_base, ci_reruns, ci_flaky, \
@@ -2804,6 +2817,7 @@ pub async fn get_analytics(
         repo,
         &token_use::Since { counted_since },
     );
+    out["machine_use"] = machine_use::machine_use(window, prev, &runs, repo, &claims.sub);
     add_deploys(
         &mut out["comparison"],
         window,
