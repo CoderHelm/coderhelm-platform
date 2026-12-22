@@ -381,6 +381,9 @@ fn daemon_run(once: bool) -> i32 {
         Default::default();
     let mut own_mcp_at: Option<Instant> = None;
     let own_mcp_busy = std::sync::Arc::new(AtomicBool::new(false));
+    // Nothing is listed before the server's first answer: until then the
+    // team's switch and the person's choices aren't known.
+    let mut answered = false;
     // "How this repo runs on your machine": what the runner finds of each
     // repo's own project, every 10 minutes, off the poll's thread (a slow
     // login shell never holds the heartbeat). Old run copies go too.
@@ -514,16 +517,22 @@ fn daemon_run(once: bool) -> i32 {
         if !team.own_mcp.on {
             *own_mcp.lock().unwrap_or_else(|e| e.into_inner()) = None;
             own_mcp_at = None;
-        } else if own_mcp_at.is_none_or(|t| t.elapsed() > Duration::from_secs(600))
+        } else if answered
+            && own_mcp_at.is_none_or(|t| t.elapsed() > Duration::from_secs(600))
             && !own_mcp_busy.swap(true, Ordering::SeqCst)
         {
             own_mcp_at = Some(Instant::now());
             let clones = crate::own_mcp::known_clones(&person.projects);
             let safe = cfg.safe_env.clone();
             let policy = team.own_mcp.clone();
+            let choices = person.mcp.clone();
             let slot = own_mcp.clone();
             let busy = own_mcp_busy.clone();
             std::thread::spawn(move || {
+                let pc = home::PersonClaude::current();
+                if let Err(e) = crate::own_mcp::record_unapproved(&pc, &clones, &choices) {
+                    log::event("mcp_record_failed", &[("error", &e.to_string())]);
+                }
                 let inv = crate::own_mcp::inventory(&clones, &safe, &policy);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(inv);
                 busy.store(false, Ordering::SeqCst);
@@ -694,6 +703,11 @@ fn daemon_run(once: bool) -> i32 {
             plan_folder_read = true;
             plan_folder =
                 crate::plan_space::folder_label(&resp.person.plan_folder, &resp.person.projects);
+        }
+        if !answered || resp.person.mcp != person.mcp {
+            // The first answer, or a server turned on or off: list now.
+            answered = true;
+            own_mcp_at = None;
         }
         person = resp.person.clone();
         if (repos_changed || team_repos_changed) && cfg.repos.is_empty() {

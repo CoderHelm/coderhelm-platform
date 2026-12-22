@@ -994,6 +994,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             run_dir: &run_dir,
             repo: &b.repo,
             clones,
+            tree: &worktree,
             choices: &ctx.person.mcp,
             always: &ctx.person.allowed_tools,
             policy: &ctx.team.own_mcp,
@@ -1298,7 +1299,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         let mut cmd = Command::new(&bin);
         cmd.args(args);
         if !plan_round {
-            cmd.args(own.args()).args(mine.args());
+            let (args, out) = mine.args_now(&cwd);
+            for name in out {
+                let why = runner_api::own_mcp::CONFIG_CHANGED_WHY;
+                crate::runlog::write(&c.run_id, "mcp", &format!("{name} was left out: {why}"));
+            }
+            cmd.args(own.args()).args(args);
         }
         cmd.current_dir(&cwd)
             .env_clear()

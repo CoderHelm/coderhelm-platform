@@ -578,9 +578,13 @@ pub const ACCOUNT_NOT_CONNECTED_WHY: &str = "not connected on claude.ai yet; con
 /// machine was never told to use is off. Turning it on here is the approval
 /// runs need: it goes in the run's own MCP file, not in Claude Code's.
 pub const PROJECT_NOT_USED_WHY: &str = "came with the repo; turn it on to use it in runs";
-/// A project server whose config changed since the person approved it.
+/// A repository's server whose config changed since the person's yes.
 pub const CONFIG_CHANGED_WHY: &str =
-    "its setup changed in the repo since you approved it; turn it on again to approve the change";
+    "it changed in the repo since you approved it; to approve the change, turn it off, wait a minute and turn it on";
+/// A repository's server that is on, with nothing on this machine saying
+/// which config the yes was for.
+pub const APPROVE_AGAIN_WHY: &str =
+    "approve it again on this machine: turn it off, wait a minute and turn it on";
 
 /// The default for one server and why. See the module's notes for the
 /// order; the first that fits decides.
