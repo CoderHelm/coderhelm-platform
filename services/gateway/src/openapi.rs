@@ -93,6 +93,8 @@ pub const PUBLIC_ROUTES: &[PublicRoute] = &[
         "run_messages::post_message",
     ),
     key("POST", "/api/runs/:run_id/cancel", "api::cancel_run"),
+    key("GET", "/api/prs/care", "pr_care::get_care"),
+    key("POST", "/api/prs/care", "pr_care::set_care"),
     key("GET", "/api/plans", "plans::list_plans"),
     key("POST", "/api/plans", "plans::create_plan"),
     key("GET", "/api/plans/:plan_id", "plans::get_plan"),
@@ -452,6 +454,8 @@ are verified by their signatures.";
         crate::routes::run_messages::get_messages,
         crate::routes::run_messages::post_message,
         crate::routes::api::cancel_run,
+        crate::routes::pr_care::get_care,
+        crate::routes::pr_care::set_care,
         crate::routes::plans::list_plans,
         crate::routes::plans::create_plan,
         crate::routes::plans::get_plan,
@@ -528,6 +532,7 @@ are verified by their signatures.";
     tags(
         (name = "Account", description = "Who a key belongs to and what it may do."),
         (name = "Runs", description = "A run is one piece of work by CoderHelm's coder: a ticket or task turned into a pull request. Runs are listed newest first."),
+        (name = "Pull requests", description = "Any pull request in the team's repositories, whoever opened it. CoderHelm can keep one ready to merge: checks green, review comments answered, conflicts resolved."),
         (name = "Plans", description = "A plan is a set of tasks, each of which becomes a run once the plan is executed."),
         (name = "Voyages", description = "A voyage is one outcome too big for one run: CoderHelm breaks an idea, a spec or tickets into milestones and items, puts them in order, and runs them on the cloud, people's machines or by hand. A voyage is a plan with more fields; its items are plan tasks."),
         (name = "Repositories", description = "The repositories connected to the team through the CoderHelm GitHub App."),
@@ -1151,7 +1156,8 @@ mod tests {
         assert!(
             committed == generated,
             "docs/api/openapi.json is out of date with the code. Run \
-             `UPDATE_OPENAPI=1 cargo test -p gateway openapi` in services/ and commit the result."
+             `UPDATE_OPENAPI=1 cargo test -p gateway openapi` in services/ and commit the result.\n{}",
+            crate::doc_diff::diff(&committed, &generated)
         );
     }
 

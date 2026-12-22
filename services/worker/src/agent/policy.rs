@@ -40,6 +40,10 @@ pub struct PolicyScope {
     /// each pass: a fix run started by an alert is the alert fixer's, one
     /// started by a log finding is log auto-fix's.
     pub origin: Option<Agent>,
+    /// The person's own machine thinks for this run: it plans it, on their
+    /// Claude plan. The steps before and around that plan call no model
+    /// here (`ModelProvider::on_machine`).
+    pub on_machine: bool,
 }
 
 impl PolicyScope {

@@ -807,7 +807,7 @@ pub(crate) async fn run_for_branch(
         .table_name(&state.config.runs_table_name)
         .index_name("repo-index")
         .key_condition_expression("team_repo = :tr")
-        .filter_expression("branch = :b")
+        .filter_expression(format!("branch = :b AND {}", common::pr_care::NOT_KEPT))
         .expression_attribute_values(":tr", AttributeValue::S(format!("{team_id}#{repo}")))
         .expression_attribute_values(":b", AttributeValue::S(branch.to_string()))
         .scan_index_forward(false)
@@ -961,6 +961,7 @@ async fn own_pr_failures(
             defer_count: 0,
             model_retries: 0,
             round_attempt: 0,
+            checks_only: String::new(),
             security_ticket: String::new(),
         };
         let queue = if state.config.feedback_queue_url.is_empty() {

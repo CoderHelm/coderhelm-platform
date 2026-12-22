@@ -125,13 +125,23 @@ pub fn check_options(options: &str) -> Result<Vec<(String, String)>, String> {
     Ok(env)
 }
 
-/// Checks `container.volumes`: named volumes, or host folders inside the
-/// worktree; never the Docker socket.
+/// Checks `container.volumes`: host folders inside the worktree, never the
+/// Docker socket. A named volume becomes a fresh one that goes with the
+/// container, so a step never meets a volume this machine already has.
 pub fn check_volumes(volumes: &[String], worktree: &Path) -> Result<Vec<String>, String> {
     let wt = super::compose::canonical(worktree);
     let mut out = Vec::new();
     for v in volumes {
-        let src = v.split(':').next().unwrap_or("");
+        let parts: Vec<&str> = v.split(':').collect();
+        let (src, dst, ro) = match parts.as_slice() {
+            [dst] => ("", *dst, false),
+            [src, dst] => (*src, *dst, false),
+            [src, dst, mode] => (*src, *dst, mode.split(',').any(|m| m == "ro")),
+            _ => return Err("the job's container names a volume the runner can't take".into()),
+        };
+        if !dst.starts_with('/') || dst.contains('$') {
+            return Err("the job's container names a volume the runner can't take".into());
+        }
         let lower = src.to_ascii_lowercase();
         if lower.ends_with(".sock") || lower.contains("docker.sock") {
             return Err("the job's container mounts the Docker socket".into());
@@ -144,13 +154,17 @@ pub fn check_volumes(volumes: &[String], worktree: &Path) -> Result<Vec<String>,
                     "the job's container mounts a host folder outside the repository".into(),
                 );
             }
-        } else if !src
+            let ro = if ro { ":ro" } else { "" };
+            out.push(format!("{}:{dst}{ro}", p.to_string_lossy()));
+            continue;
+        }
+        if !src
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         {
             return Err("the job's container names a volume the runner can't take".into());
         }
-        out.push(v.clone());
+        out.push(dst.to_string());
     }
     Ok(out)
 }
@@ -161,6 +175,10 @@ pub struct Ids<'a> {
     pub round: u32,
     pub epoch: u64,
 }
+
+/// Rights a step's container goes without. Package installs in a CI image
+/// need the other default ones.
+pub const DROPPED: &[&str] = &["AUDIT_WRITE", "MKNOD", "NET_RAW"];
 
 /// `docker run` for the step in the job's container.
 #[allow(clippy::too_many_arguments)]
@@ -230,6 +248,7 @@ pub fn job_container_argv(
         "-w".into(),
         req.cwd.to_string_lossy().into(),
     ];
+    a.extend(DROPPED.iter().map(|c| format!("--cap-drop={c}")));
     for v in volumes {
         a.push("-v".into());
         a.push(v);
@@ -309,13 +328,80 @@ pub fn jsonc(text: &str) -> Option<Value> {
     serde_json::from_str(&cleaned).ok()
 }
 
+/// The dev container settings the runner takes; any other is refused by
+/// name. `features` aren't here: each brings its own container settings.
+const DEV_KEYS: &[&str] = &[
+    "$schema",
+    "capAdd",
+    "containerEnv",
+    "containerUser",
+    "customizations",
+    "forwardPorts",
+    "hostRequirements",
+    "image",
+    "init",
+    "name",
+    "onCreateCommand",
+    "otherPortsAttributes",
+    "overrideCommand",
+    "portsAttributes",
+    "postAttachCommand",
+    "postCreateCommand",
+    "postStartCommand",
+    "privileged",
+    "remoteEnv",
+    "remoteUser",
+    "runArgs",
+    "shutdownAction",
+    "updateContentCommand",
+    "updateRemoteUserUID",
+    "userEnvProbe",
+    "waitFor",
+    "workspaceFolder",
+];
+
+/// Container settings an image can carry in its `devcontainer.metadata`
+/// label, which the dev container tool would apply: refused as in the file.
+pub fn check_metadata(label: &str) -> Result<(), String> {
+    let label = label.trim();
+    if label.is_empty() || label == "<no value>" {
+        return Ok(());
+    }
+    let no = || "the dev container's image brings its own container settings".to_string();
+    let v: Value = serde_json::from_str(label).map_err(|_| no())?;
+    let entries = match v {
+        Value::Array(a) => a,
+        v => vec![v],
+    };
+    for e in &entries {
+        let m = e.as_object().ok_or_else(no)?;
+        for k in [
+            "privileged",
+            "capAdd",
+            "securityOpt",
+            "mounts",
+            "entrypoint",
+        ] {
+            let empty = match m.get(k) {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => true,
+                Some(Value::Array(a)) => a.is_empty(),
+                _ => false,
+            };
+            if !empty {
+                return Err(no());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Checks a dev container definition (the server's copy at `base_sha`).
 pub fn check_devcontainer(d: &Value, g: &Grant) -> Result<(), String> {
     let r = |what: &str| Err(format!("the dev container sets {what}"));
     if d.get("initializeCommand").is_some() {
         return r("initializeCommand, which runs on this machine");
     }
-    if d["privileged"].as_bool() == Some(true) {
+    if !matches!(d["privileged"], Value::Null | Value::Bool(false)) {
         return r("privileged");
     }
     for k in [
@@ -324,6 +410,10 @@ pub fn check_devcontainer(d: &Value, g: &Grant) -> Result<(), String> {
         "mounts",
         "workspaceMount",
         "dockerComposeFile",
+        "features",
+        "build",
+        "dockerFile",
+        "dockerfile",
     ] {
         let v = &d[k];
         if !(v.is_null() || v.as_array().is_some_and(|a| a.is_empty())) {
@@ -340,10 +430,24 @@ pub fn check_devcontainer(d: &Value, g: &Grant) -> Result<(), String> {
         check_options(&joined)
             .map_err(|e| e.replace("the job's container", "the dev container's runArgs"))?;
     }
-    let builds =
-        d.get("build").is_some() || d.get("dockerFile").is_some() || d.get("dockerfile").is_some();
-    if builds && !g.builds {
-        return r("a build (builds aren't allowed by your team)");
+    let Some(all) = d.as_object() else {
+        return Err("the dev container's file can't be read".into());
+    };
+    if let Some(k) = all
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, _)| k)
+        .find(|k| {
+            !DEV_KEYS.contains(&k.as_str())
+                && !d[k.as_str()].as_array().is_some_and(|a| a.is_empty())
+        })
+    {
+        let k: String = k
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(40)
+            .collect();
+        return r(&k);
     }
     if let Some(img) = d["image"].as_str() {
         if !image_allowed(img, &g.registries) {
@@ -352,7 +456,7 @@ pub fn check_devcontainer(d: &Value, g: &Grant) -> Result<(), String> {
                 image_repository(img)
             ));
         }
-    } else if !builds {
+    } else {
         return r("no image");
     }
     Ok(())
@@ -500,7 +604,8 @@ mod tests {
         assert!(s.contains("--network ch-run1-2_default"));
         assert!(s.contains("--security-opt no-new-privileges"));
         assert!(s.contains("-v /w/run_1:/w/run_1 -v /s/run_1:/s/run_1 -w /w/run_1/web"));
-        assert!(s.contains("-v npm-cache:/root/.npm"));
+        assert!(s.contains("-v /root/.npm -e") && !s.contains("npm-cache"));
+        assert!(s.contains("--cap-drop=MKNOD --cap-drop=NET_RAW"));
         assert!(s.contains("-e NODE_ENV=test") && s.contains("-e CI=true"));
         assert!(
             s.ends_with("node:22-bookworm bash --noprofile --norc -eo pipefail /s/run_1/step.sh")
@@ -567,6 +672,24 @@ mod tests {
         })
         .unwrap_err();
         assert!(e.contains("outside your team's registries"));
+        for image in ["--init", "-it", "node:22,x", "node\"22"] {
+            let e = run(JobContainer {
+                image: image.into(),
+                ..base.clone()
+            })
+            .unwrap_err();
+            assert!(e.contains("outside your team's registries"), "{image}: {e}");
+        }
+        for v in ["cache:relative", "a:/b:ro:z", "..:/x", "c:/$HOME"] {
+            assert!(
+                run(JobContainer {
+                    volumes: vec![v.into()],
+                    ..base.clone()
+                })
+                .is_err(),
+                "{v}"
+            );
+        }
         let e = run(JobContainer {
             image: "${{ matrix.image }}".into(),
             ..base
@@ -576,12 +699,32 @@ mod tests {
     }
 
     #[test]
+    fn an_images_own_container_settings_are_refused() {
+        for ok in [
+            "",
+            "<no value>",
+            "[]",
+            r#"[{"remoteUser":"node"},{"privileged":false,"mounts":[]}]"#,
+        ] {
+            assert_eq!(check_metadata(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            r#"[{"privileged":true}]"#,
+            r#"{"capAdd":["SYS_PTRACE"]}"#,
+            r#"[{"remoteUser":"node"},{"mounts":["source=a,target=/a"]}]"#,
+            "not json",
+            "[1]",
+        ] {
+            assert!(check_metadata(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_dev_container_is_checked_and_run_with_its_checked_file() {
         let ok = jsonc(
             r#"{
             // The team's dev container
             "image": "ghcr.io/acme/dev:3", /* pinned */
-            "features": {"ghcr.io/devcontainers/features/node:1": {}},
             "postCreateCommand": "pnpm install",
         }"#,
         )
@@ -604,7 +747,16 @@ mod tests {
                 json!({"image": "node:22", "runArgs": ["--network=host"]}),
                 "runArgs sets --network",
             ),
-            (json!({"build": {"dockerfile": "Dockerfile"}}), "a build"),
+            (json!({"build": {"dockerfile": "Dockerfile"}}), "sets build"),
+            (
+                json!({"image": "node:22", "features": {"ghcr.io/acme/feature:1": {}}}),
+                "sets features",
+            ),
+            (
+                json!({"image": "node:22", "privileged": "true"}),
+                "sets privileged",
+            ),
+            (json!({"image": "node:22", "appPort": 3000}), "sets appPort"),
             (
                 json!({"image": "node:22", "dockerComposeFile": "compose.yml"}),
                 "dockerComposeFile",

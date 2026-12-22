@@ -299,7 +299,7 @@ mod tests {
         );
         assert_eq!(r.failing, "home.spec.ts > hero: screenshot differs");
         assert_eq!(r.ci_only, "against a visual baseline on the preview");
-        assert_eq!(r.max_steps(), 1);
+        assert_eq!(r.max_steps(), run_round::CI_FIX_MAX_STEPS);
         // The first step reads CI's logs whole: no checkpoint yet.
         assert!(r.checkpoint.is_empty());
         with_fact(

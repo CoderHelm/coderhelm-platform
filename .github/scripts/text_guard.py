@@ -38,6 +38,8 @@ JIRA_PREFIX_ALLOW = {
 }
 JIRA_KEY_ALLOW = {
     "ENG-142", "WEB-42", "PROJ-123", "ABC-123", "KEY-123",
+    # A task started in words gets a key like this one: the API reference's example.
+    "ASK-12",
     # The MCP tools' own examples, which docs/api/mcp-tools.json carries.
     "ACME-12", "ACME-412", "ACME-420",
 }

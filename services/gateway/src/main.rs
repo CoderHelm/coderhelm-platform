@@ -18,7 +18,11 @@ mod bedrock_setup;
 mod behind;
 mod clients;
 #[cfg(test)]
+mod doc_diff;
+#[cfg(test)]
 mod fake_aws;
+#[cfg(test)]
+mod fake_aws_state;
 mod identity;
 mod key_reach;
 mod knowledge_keys;
@@ -569,6 +573,15 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::run_activity::activity),
         )
         .route("/runs/:run_id/agent-log", get(routes::api::get_agent_log))
+        // A cloud run's terminal (streamed from /api/runs/terminal/stream).
+        .route(
+            "/runs/:run_id/terminal",
+            get(routes::run_terminal::terminal),
+        )
+        .route(
+            "/runs/terminal/token",
+            post(routes::run_terminal::stream_token),
+        )
         .route("/runs/:run_id/openspec", get(routes::api::get_run_openspec))
         .route(
             "/runs/:run_id/outputs",
@@ -806,6 +819,14 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/reviewer/live", get(routes::reviewer::live_prs))
         .route("/prs", get(routes::prs::list_prs))
         .route("/prs/detail", get(routes::prs::get_pr))
+        // Keeping a pull request ready to merge, whoever opened it
+        .route(
+            "/prs/care",
+            get(routes::pr_care::get_care).post(routes::pr_care::set_care),
+        )
+        .route("/prs/care/settings", get(routes::pr_care::get_settings))
+        .route("/prs/care/mine", put(routes::pr_care::put_mine))
+        .route("/prs/care/repo", put(routes::pr_care::put_repo))
         // For you: the session user's own page and settings. No route takes
         // a user; every read and write is the session's.
         .route("/foryou", get(routes::foryou::get_for_you))
@@ -2792,6 +2813,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::hybrid_install::setup_settings),
         )
         .route("/api/brain/stream", post(routes::brain::brain_stream))
+        .route(
+            "/api/runs/terminal/stream",
+            post(routes::run_terminal::stream),
+        )
         // The updater's probe of Chat after an update: the streaming role's
         // own calls, answered only to a direct invoke (routes::stream_probe).
         .route(

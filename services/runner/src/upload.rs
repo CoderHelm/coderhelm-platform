@@ -51,6 +51,11 @@ pub fn commits_to_without(
             if runner_api::project::is_brought(&ch.path, brought) {
                 continue;
             }
+            if ch.status == 'A' && ch.mode == upload::MODE_GITLINK {
+                // A repository the run put in its copy and committed itself.
+                crate::copies::say_left_out(worktree, std::slice::from_ref(&ch.path));
+                continue;
+            }
             if ch.status == 'D' {
                 files.push(FileChange {
                     path: ch.path,
