@@ -154,7 +154,8 @@ pub(crate) async fn check(
         .unwrap_or(false);
     // The repository's CI decides the rest: `await_merge` comes here only
     // with no check red or running, and `ci_passed` says one of them passed.
-    let there = super::machine_checks::load(state, team, &run_id).await;
+    let there =
+        super::machine_checks::load_in(state, team, &run_id, &format!("{owner}/{repo}")).await;
     let outside = |failed: bool| -> Vec<String> {
         there
             .iter()

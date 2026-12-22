@@ -25,6 +25,7 @@ pub mod inbox;
 pub mod learning;
 pub mod lease;
 pub mod links;
+pub mod lock_check;
 pub mod move_run;
 pub mod notify;
 pub mod proposals;

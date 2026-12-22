@@ -227,6 +227,7 @@ async fn github(git: Arc<Mutex<Git>>) -> reqwest::Client {
     reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .resolve("api.github.com", addr)
+        .resolve("registry.npmjs.org", addr)
         .user_agent("coderhelm-worker/test")
         .build()
         .unwrap()
@@ -464,6 +465,18 @@ impl Replay {
 
     /// The machine sends the finished work of `round`; it lands.
     async fn machine_sends(&self, round: u32, text: &str, recheck: Option<Recheck>) {
+        self.machine_sends_with(round, text, recheck, None).await;
+    }
+
+    /// The same, with a changed `package.json` and the lockfile the machine
+    /// wrote for it.
+    async fn machine_sends_with(
+        &self,
+        round: u32,
+        text: &str,
+        recheck: Option<Recheck>,
+        package: Option<(&str, String)>,
+    ) {
         use base64::Engine;
         let t = self.tables();
         let brief = self.brief(round).await.unwrap();
@@ -479,6 +492,16 @@ impl Replay {
             content_b64: Some(base64::engine::general_purpose::STANDARD.encode(text)),
         };
         let key = Tables::blob_key(TEAM, &self.run, round, "upload-1");
+        let mut lockfiles = std::collections::BTreeMap::new();
+        let mut manifest = Vec::new();
+        if let Some((package, lock)) = package {
+            manifest.push(file("package.json", package));
+            lockfiles.insert("package-lock.json".to_string(), lock);
+        }
+        let regenerate = match manifest.is_empty() {
+            true => vec![],
+            false => vec![String::new()],
+        };
         let work = Accepted {
             base_sha: brief.base_sha.clone(),
             repo: "fernway/shop".into(),
@@ -486,15 +509,19 @@ impl Replay {
             person_id: ANA.into(),
             commits: vec![AcceptedCommit {
                 message: "Show the gift note in the cart summary".into(),
-                files: vec![
+                files: [
                     file("src/cart/summary.ts", text),
                     file(
                         "src/cart/summary.test.ts",
                         "import { summary } from \"./summary\";\ntest(\"names\", () => {});\ntest(\"shows the note\", () => {});\n",
                     ),
-                ],
+                ]
+                .into_iter()
+                .chain(manifest)
+                .collect(),
             }],
             recheck,
+            lockfiles,
         };
         t.put_blob(&key, &work).await.unwrap();
         crate::passes::local_run::land::run(
@@ -505,7 +532,7 @@ impl Replay {
                 round,
                 epoch: lease.epoch,
                 upload_key: key,
-                regenerate: vec![],
+                regenerate,
                 flags: vec![],
             },
         )
@@ -844,4 +871,69 @@ async fn the_teams_switch_checks_again_in_the_cloud() {
         .unwrap();
     r.machine_sends(1, NOTED, Some(all_passed())).await;
     assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
+}
+
+const WITH_ZOD: &str =
+    "{\"name\":\"shop\",\"scripts\":{\"test\":\"vitest run\"},\"dependencies\":{\"zod\":\"3.0.0\"}}\n";
+
+fn zod_lock(hash: &str) -> String {
+    json!({"name": "shop", "lockfileVersion": 3, "packages": {
+        "": {"name": "shop", "dependencies": {"zod": "3.0.0"}},
+        "node_modules/zod": {
+            "version": "3.0.0",
+            "resolved": "https://registry.npmjs.org/zod/-/zod-3.0.0.tgz",
+            "integrity": hash,
+        },
+    }})
+    .to_string()
+}
+
+/// A new dependency: the machine writes the lockfile, code finds each new
+/// package in the public registry, and no sandbox runs.
+#[tokio::test]
+async fn a_machines_lockfile_is_checked_against_the_registry_and_taken() {
+    let mut r = Replay::new().await;
+    r.git
+        .lock()
+        .unwrap()
+        .published
+        .insert("zod/3.0.0", "sha512-real==");
+    r.to_the_code().await;
+    let lock = zod_lock("sha512-real==");
+    r.machine_sends_with(1, NOTED, Some(all_passed()), Some((WITH_ZOD, lock.clone())))
+        .await;
+    assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+    r.go_on().await;
+    let g = r.git.lock().unwrap();
+    let branch = g.pull.as_ref().expect("a pull request").branch.clone();
+    assert_eq!(g.read(&branch, "package-lock.json"), Some(lock));
+    drop(g);
+    assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+    assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
+}
+
+/// A hash the registry doesn't publish is never taken: the lockfile is
+/// written again in the sandbox, and the log says why.
+#[tokio::test]
+async fn a_lockfile_the_registry_doesnt_publish_is_never_taken() {
+    let mut r = Replay::new().await;
+    r.git
+        .lock()
+        .unwrap()
+        .published
+        .insert("zod/3.0.0", "sha512-real==");
+    r.to_the_code().await;
+    let lock = zod_lock("sha512-forged==");
+    r.machine_sends_with(1, NOTED, Some(all_passed()), Some((WITH_ZOD, lock.clone())))
+        .await;
+    assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
+    assert!(
+        r.row()["progress_notes"]
+            .to_string()
+            .contains("isn't what the public registry publishes"),
+        "{}",
+        r.whole_story()
+    );
+    let g = r.git.lock().unwrap();
+    assert!(g.every_text("package-lock.json").iter().all(|t| *t != lock));
 }

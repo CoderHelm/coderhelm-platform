@@ -1922,6 +1922,18 @@ pub async fn upload(
             .clone()
             .filter(|_| req.kind == UploadKind::Final)
             .map(runner_api::recheck::Recheck::clean),
+        // Only the lockfile of a changed manifest is of use.
+        lockfiles: outcome
+            .lockfiles
+            .iter()
+            .filter(|(p, _)| {
+                outcome
+                    .regenerate
+                    .iter()
+                    .any(|f| common::local_runs::lock_check::covers(p, f))
+            })
+            .map(|(p, t)| (p.clone(), t.clone()))
+            .collect(),
     };
     // A part: its final upload is kept for the round's own landing; a
     // checkpoint of a part is never kept (the round's own carries the
@@ -2046,6 +2058,7 @@ async fn parts_only(
         person_id: c.device.person_id.clone(),
         commits: Vec::new(),
         recheck: None,
+        lockfiles: Default::default(),
     };
     if let Err(e) = t.put_blob(&key, &own).await {
         return unavailable("Upload not kept", e);

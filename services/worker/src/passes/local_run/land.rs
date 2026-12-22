@@ -12,6 +12,8 @@
 //! branch move. A first round goes on at the pull request gate, as a cloud
 //! run does; a fix round lands on the pull request through `round::land`.
 
+use std::collections::{BTreeMap, HashMap};
+
 use base64::Engine;
 use common::local_runs::api::machines::{Executor, LocalState, Moment, RouteReason};
 use common::local_runs::api::run::{Brief, RoundKind};
@@ -249,11 +251,6 @@ pub(crate) fn touched(commits: &[AcceptedCommit]) -> Vec<String> {
     out
 }
 
-/// The folder of a path ("" at the root).
-fn dir_of(path: &str) -> &str {
-    path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
-}
-
 /// The sandbox, as every check build of the run uses it.
 async fn sandbox<'a>(
     state: &'a WorkerState,
@@ -289,9 +286,43 @@ async fn allowed(
     )
 }
 
-/// The lockfiles in `folders` written again by their own managers in the
-/// sandbox, committed by CoderHelm on `sha`. Answers the new head (`sha`
-/// when nothing changed) and what happened, in a line.
+/// The lockfiles the machine wrote for `tools`, once every line they add is
+/// what the public registry publishes (`lock_check`): code and lookups, no
+/// model and no sandbox. `Err` says why they are written again here.
+async fn from_the_machine(
+    state: &WorkerState,
+    github: &GitHubClient,
+    ticket: &TicketMessage,
+    sha: &str,
+    tools: &[common::upgrade_notes::LockTool],
+    wrote: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, String> {
+    use common::local_runs::lock_check;
+    let mut out = Vec::new();
+    for t in tools {
+        let new = wrote
+            .get(&t.lockfile)
+            .ok_or_else(|| format!("the machine didn't write {}", t.lockfile))?;
+        let base = github
+            .read_file(&ticket.repo_owner, &ticket.repo_name, &t.lockfile, sha)
+            .await
+            .map_err(|_| format!("{} couldn't be read", t.lockfile))?;
+        let needs = lock_check::needs(&t.lockfile, &base, new)
+            .map_err(|why| format!("{} can't be checked by code: {why}", t.lockfile))?;
+        lock_check::verify(&state.http, &lock_check::Registries::default(), &needs)
+            .await
+            .map_err(|why| format!("{} wasn't taken: {why}", t.lockfile))?;
+        if *new != base {
+            out.push((t.lockfile.clone(), new.clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// The lockfiles of the manifests that changed in `folders`: the machine's
+/// own when code can check them (`from_the_machine`), else written again by
+/// their managers in the sandbox; committed by CoderHelm on `sha`. Answers
+/// the new head (`sha` when nothing changed) and what happened, in a line.
 #[allow(clippy::too_many_arguments)]
 async fn regenerate(
     state: &WorkerState,
@@ -301,6 +332,7 @@ async fn regenerate(
     sha: &str,
     changed: &[String],
     folders: &[String],
+    wrote: &BTreeMap<String, String>,
 ) -> (String, String) {
     let (owner, repo) = (&ticket.repo_owner, &ticket.repo_name);
     if folders.is_empty() {
@@ -321,10 +353,42 @@ async fn regenerate(
     };
     let tools: Vec<_> = crate::passes::generators::lockfiles_to_repair(&tree, changed)
         .into_iter()
-        .filter(|t| folders.iter().any(|f| f == dir_of(&t.lockfile)))
+        .filter(|t| {
+            folders
+                .iter()
+                .any(|f| common::local_runs::lock_check::covers(&t.lockfile, f))
+        })
         .collect();
     if tools.is_empty() {
         return (sha.to_string(), String::new());
+    }
+    match from_the_machine(state, github, ticket, sha, &tools, wrote).await {
+        Ok(files) if files.is_empty() => return (sha.to_string(), String::new()),
+        Ok(files) => {
+            let names: Vec<String> = files.iter().map(|(p, _)| format!("`{p}`")).collect();
+            return commit_lockfiles(
+                github,
+                owner,
+                repo,
+                sha,
+                files,
+                &Default::default(),
+                format!(
+                    "{} from the machine, each new package checked against the public registry",
+                    names.join(", ")
+                ),
+            )
+            .await;
+        }
+        Err(why) => {
+            in_the_cloud(
+                state,
+                &ticket.team_id,
+                run_id,
+                &format!("In CoderHelm's cloud: writing the lockfiles again, because {why}."),
+            )
+            .await;
+        }
     }
     let cmd = common::lockfile_sync::repair_command(&tools);
     let full = format!("{owner}/{repo}");
@@ -382,6 +446,20 @@ async fn regenerate(
     // The modes the build left (`git_mode::archive_sources`): a file it
     // left executable is written executable.
     let modes = git_mode::archive_sources(&o.executable);
+    commit_lockfiles(github, owner, repo, sha, files, &modes, rep.note()).await
+}
+
+/// Commits lockfiles on `sha` as CoderHelm; answers the new head with
+/// `said`, or `sha` with why it wasn't written.
+async fn commit_lockfiles(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    sha: &str,
+    files: Vec<(String, String)>,
+    modes: &HashMap<String, GitEntry>,
+    said: String,
+) -> (String, String) {
     let mut entries = Vec::new();
     for (path, content) in files {
         let mode = modes
@@ -415,7 +493,7 @@ async fn regenerate(
     }
     .await;
     match written {
-        Ok(head) => (head, rep.note()),
+        Ok(head) => (head, said),
         Err(e) => (
             sha.to_string(),
             format!("the lockfile commit wasn't written ({e})"),
@@ -506,12 +584,8 @@ async fn check(
     }
 }
 
-/// The steps of a machine's run the cloud still does, as the run's log
-/// says them.
-const LOCKFILES_HERE: &str =
-    "In CoderHelm's cloud: writing the lockfiles again, because a dependency changed.";
-const PARTS_HERE: &str =
-    "In CoderHelm's cloud: running the checks, because this ticket changes several repositories.";
+/// The step of a machine's run the cloud still does, as the run's log says
+/// it.
 pub(crate) const CONFLICT_HERE: &str =
     "In CoderHelm's cloud: merging the base branch, because it conflicts with this change.";
 
@@ -689,9 +763,6 @@ async fn land(
         .await
         .map_err(|e| format!("the hidden ref wasn't written ({e})"))?;
     let changed = touched(&accepted.commits);
-    if !m.regenerate.is_empty() {
-        in_the_cloud(state, team, run_id, LOCKFILES_HERE).await;
-    }
     let (sha, lock_note) = regenerate(
         state,
         &github,
@@ -700,6 +771,7 @@ async fn land(
         &sha,
         &changed,
         &m.regenerate,
+        &accepted.lockfiles,
     )
     .await;
     let _ = github.set_hidden_ref(&owner, &repo, &hidden, &sha).await;
@@ -917,7 +989,6 @@ async fn land_parts(
         .blob(&super::multi::landings_key(team, run_id, m.round))
         .await?
         .ok_or("where each repository lands is gone")?;
-    in_the_cloud(state, team, run_id, PARTS_HERE).await;
     // Each repository's accepted work: the round's own, then each part's.
     let mut work: Vec<(
         Accepted,
@@ -968,11 +1039,50 @@ async fn land_parts(
             .await
             .map_err(|e| format!("the hidden ref in {} wasn't written ({e})", l.repo))?;
         let changed = touched(&accepted.commits);
-        let (sha, lock_note) =
-            regenerate(state, github, &repo_msg, run_id, &sha, &changed, &regen).await;
+        let (sha, lock_note) = regenerate(
+            state,
+            github,
+            &repo_msg,
+            run_id,
+            &sha,
+            &changed,
+            &regen,
+            &accepted.lockfiles,
+        )
+        .await;
         let _ = github.set_hidden_ref(owner, name, &hidden, &sha).await;
-        let (verdict, _output) = check(state, github, &repo_msg, run_id, &sha, changed).await;
-        let trust = trust_of(&verdict).map_err(|why| format!("{}: {why}", l.repo))?;
+        // Checked on the machine in a fresh copy: no sandbox here
+        // (`land`'s rule, for each repository).
+        let again = again_here(state, team, accepted.recheck.is_some()).await;
+        let kept = accepted
+            .recheck
+            .clone()
+            .filter(|_| again.is_none())
+            .map(|recheck| machine_checks::Kept {
+                person: label.clone(),
+                recheck,
+            });
+        machine_checks::keep_in(state, team, run_id, &l.repo, kept.as_ref()).await?;
+        let trust = match &kept {
+            Some(_) => machine_checks::TRUST,
+            None => {
+                if let Some(why) = again {
+                    in_the_cloud(
+                        state,
+                        team,
+                        run_id,
+                        &format!(
+                            "In CoderHelm's cloud: running the checks in {}, because {why}.",
+                            l.repo
+                        ),
+                    )
+                    .await;
+                }
+                let (verdict, _output) =
+                    check(state, github, &repo_msg, run_id, &sha, changed).await;
+                trust_of(&verdict).map_err(|why| format!("{}: {why}", l.repo))?
+            }
+        };
         point_branch(github, owner, name, &l.branch, &sha).await?;
         crate::passes::save_repo_checkpoint(
             state,
@@ -1001,11 +1111,7 @@ async fn land_parts(
     if landed.is_empty() {
         return Err("the machine changed nothing in any of the run's repositories".into());
     }
-    let trust = if trusts.contains(&MACHINE_ONLY) {
-        MACHINE_ONLY
-    } else {
-        VERIFIED
-    };
+    let trust = trust_of_all(&trusts);
     let gate_json = serde_json::to_string(&flags).unwrap_or_default();
     t.set_route(
         team,
@@ -1048,8 +1154,13 @@ async fn land_parts(
     )
     .await;
     let note = format!(
-        "{label}'s machine finished the work in {}; CoderHelm checked each again and opens one pull request per repository.",
-        super::multi::names(&landed)
+        "{label}'s machine finished the work in {}; {} and opens one pull request per repository.",
+        super::multi::names(&landed),
+        if trust == machine_checks::TRUST {
+            "it checked each in a fresh copy. CoderHelm scanned the change"
+        } else {
+            "CoderHelm checked the change"
+        }
     );
     crate::passes::add_progress_note(state, team, run_id, &note).await;
     match crate::passes::send_next_step(
@@ -1064,6 +1175,18 @@ async fn land_parts(
     {
         crate::passes::Handoff::Continued => Ok(()),
         crate::passes::Handoff::Stopped(why) => Err(format!("the run couldn't go on ({why})")),
+    }
+}
+
+/// The trust of a run across several repositories: the least any of its
+/// repositories has.
+fn trust_of_all(trusts: &[&'static str]) -> &'static str {
+    if trusts.contains(&MACHINE_ONLY) {
+        MACHINE_ONLY
+    } else if trusts.contains(&machine_checks::TRUST) {
+        machine_checks::TRUST
+    } else {
+        VERIFIED
     }
 }
 
@@ -1189,6 +1312,15 @@ mod tests {
             mode: git_mode::FILE.into(),
             content_b64: Some(encode(text.as_bytes())),
         }
+    }
+
+    #[test]
+    fn a_run_across_repositories_has_its_least_trust() {
+        let there = machine_checks::TRUST;
+        assert_eq!(trust_of_all(&[there, there]), there);
+        assert_eq!(trust_of_all(&[VERIFIED, there]), there);
+        assert_eq!(trust_of_all(&[MACHINE_ONLY, there]), MACHINE_ONLY);
+        assert_eq!(trust_of_all(&[VERIFIED]), VERIFIED);
     }
 
     #[test]

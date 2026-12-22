@@ -60,6 +60,8 @@ pub(crate) struct Git {
     /// Who approved the head.
     pub approved_by: Vec<&'static str>,
     pub unknown: Vec<String>,
+    /// What the public npm registry publishes: `zod/3.0.0` and its hash.
+    pub published: BTreeMap<&'static str, &'static str>,
 }
 
 fn b64(bytes: &[u8]) -> String {
@@ -78,6 +80,7 @@ impl Git {
             ci: None,
             approved_by: vec![],
             unknown: vec![],
+            published: BTreeMap::new(),
         };
         let mut files = Files::new();
         for (p, t) in FILES {
@@ -277,6 +280,15 @@ impl Git {
         })
     }
 
+    /// Every version of a file any commit holds.
+    pub fn every_text(&self, path: &str) -> Vec<String> {
+        self.commits
+            .values()
+            .filter_map(|c| self.trees.get(&c.tree)?.get(path))
+            .map(|(_, blob)| self.text(blob))
+            .collect()
+    }
+
     pub fn answer(&mut self, method: &str, path: &str, body: &[u8]) -> (u16, Value) {
         let (p, query) = path.split_once('?').unwrap_or((path, ""));
         let sent: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -295,6 +307,16 @@ impl Git {
         if p.ends_with("/access_tokens") {
             let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
             return Some((201, json!({"token": "t", "expires_at": expires})));
+        }
+        if let Some(hash) = self.published.get(p.trim_start_matches('/')) {
+            let (name, version) = p.trim_start_matches('/').rsplit_once('/')?;
+            return Some((
+                200,
+                json!({"name": name, "version": version, "dist": {
+                    "integrity": hash,
+                    "tarball": format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"),
+                }}),
+            ));
         }
         if p == "/app" {
             return Some((200, json!({"slug": "coderhelm", "id": 1})));

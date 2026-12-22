@@ -193,6 +193,7 @@ pub fn build(b: &Brief) -> String {
         "## How to work\n\n\
 - Call the `report_step` tool of the coderhelm server when you start and when you finish each plan task, with the task id, a status (`started`, `done`, `blocked` or `skipped`) and a plain note of at most {NOTE_MAX} characters. Never put secrets, keys or tokens in a note.\n\
 - Use the repository's own test, build and lint commands to check your work.\n\
+- When you change a package manifest, write its lockfile with the repository's own package manager (never by hand) and commit both.\n\
 - Commit your work locally with `git add` and `git commit` as you finish tasks. Never push: CoderHelm uploads and checks the work itself.\n\
 - Network access, credentials and anything outside this folder are blocked. A blocked action stays blocked: do the work another way, don't retry it.\n\
 - Use the `ask` tool only when a person must decide (the ticket is ambiguous, a product decision, access you lack), with at most {QUESTIONS_MAX} questions. After `ask`, stop: the run waits for the answer.\n\
@@ -464,6 +465,7 @@ mod parts_prompt_tests {
             }],
             scope: vec!["src/refund.ts".into()],
             commands: Vec::new(),
+            recheck: None,
         }];
         let p = build(&b);
         assert!(p.contains("which changes 2 repositories"), "{p}");

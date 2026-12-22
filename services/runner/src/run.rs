@@ -566,6 +566,7 @@ fn upload_parts(
     c: &Claimed,
     shared: &Shared,
     copies: &[crate::parts::Copy],
+    rechecked: &[(String, runner_api::recheck::Recheck)],
     ob: &mut Outbox,
 ) -> Result<Option<usize>, ApiError> {
     let msg = format!("{}: finish the round", c.brief.ticket_key);
@@ -579,6 +580,10 @@ fn upload_parts(
             commits,
         );
         req.repo = repo.clone();
+        req.recheck = rechecked
+            .iter()
+            .find(|(r, _)| *r == repo)
+            .map(|(_, x)| x.clone());
         ob.push(
             Summary::Diff {
                 hash: req.diff_hash.clone(),
@@ -1838,6 +1843,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     // The local self-review before the final upload: advisory, it never
     // changes what uploads.
+    let mut parts_reviewed: Vec<String> = Vec::new();
     let review_end = if review::should_review(end.upload, ctx.person.local_review)
         && end.outcome == Outcome::Done
     {
@@ -1864,11 +1870,40 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         };
         let mut fix_parser = stream::Parser::new(&worktree, &home::user_home());
         let minutes = (started.elapsed().as_secs() / 60) as u32;
-        let r = review::run(&rc, rules, &mut |l: &str| {
+        let r = review::run(&rc, rules.clone(), &mut |l: &str| {
             for item in fix_parser.feed(l, minutes) {
                 ob.push(item.summary, item.urgent);
             }
         });
+        // Each other repository the round changed, in its own copy.
+        for p in &b.parts {
+            let copies = part_copies.borrow();
+            let Some(copy) = copies.iter().find(|k| k.repo == p.repo) else {
+                continue;
+            };
+            let _ = git::commit_all(
+                &copy.worktree,
+                &format!("{}: finish the round", b.ticket_key),
+            );
+            if !crate::parts::changed(&copy.worktree, &p.base_sha) {
+                continue;
+            }
+            let part = crate::parts::brief_of(b, p);
+            let rc = review::ReviewCtx {
+                worktree: &copy.worktree,
+                brief: &part,
+                env: profile::claude_env(&ctx.cfg),
+                ..rc
+            };
+            let end = review::run(&rc, rules.clone(), &mut |l: &str| {
+                for item in fix_parser.feed(l, minutes) {
+                    ob.push(item.summary, item.urgent);
+                }
+            });
+            if matches!(end, review::ReviewEnd::Reviewed(_)) {
+                parts_reviewed.push(p.repo.clone());
+            }
+        }
         shared.alive.store(false, Ordering::SeqCst);
         log::event(
             "local_review",
@@ -1891,39 +1926,52 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // The same commands CI runs, in a fresh copy of the finished change,
     // with a fix session for what fails (`recheck`). Advisory as well: CI
     // on the pull request decides.
-    let rechecked = match &b.recheck {
-        Some(ask)
-            if end.upload == Some(UploadKind::Final) && end.outcome == Outcome::Done && !multi =>
-        {
-            shared.alive.store(true, Ordering::SeqCst);
-            let _ = git::commit_all(&worktree, &format!("{}: finish the round", b.ticket_key));
-            crate::runs::update(&c.run_id, |e| e.state = "checking".into());
+    // A round across several repositories checks each in its own copy.
+    let mut rechecked = None;
+    let mut parts_rechecked: Vec<(String, runner_api::recheck::Recheck)> = Vec::new();
+    if end.upload == Some(UploadKind::Final) && end.outcome == Outcome::Done {
+        let mut fix_parser = stream::Parser::new(&worktree, &home::user_home());
+        let minutes = (started.elapsed().as_secs() / 60) as u32;
+        let copies = part_copies.borrow();
+        let mut asked: Vec<(Brief, &Path)> = vec![(b.clone(), worktree.as_path())];
+        for p in &b.parts {
+            if let Some(copy) = copies.iter().find(|k| k.repo == p.repo) {
+                asked.push((crate::parts::brief_of(b, p), copy.worktree.as_path()));
+            }
+        }
+        shared.alive.store(true, Ordering::SeqCst);
+        crate::runs::update(&c.run_id, |e| e.state = "checking".into());
+        for (one, dir) in &asked {
+            let Some(ask) = &one.recheck else { continue };
+            let _ = git::commit_all(dir, &format!("{}: finish the round", b.ticket_key));
+            // A repository the round left alone has nothing to check.
+            if multi && !crate::parts::changed(dir, &one.base_sha) {
+                continue;
+            }
             let stop = || shared.current().is_some();
             let rc = review::ReviewCtx {
                 claude: &bin,
                 runner_bin: &ctx.runner_bin,
                 run_id: &c.run_id,
-                worktree: &worktree,
+                worktree: dir,
                 run_dir: &run_dir,
                 prof: &prof,
                 settings_file: &settings_file,
                 env: profile::claude_env(&ctx.cfg),
-                brief: b,
+                brief: one,
                 stop: &stop,
                 low_priority: ctx.person.low_priority,
             };
-            let mut fix_parser = stream::Parser::new(&worktree, &home::user_home());
-            let minutes = (started.elapsed().as_secs() / 60) as u32;
             let _ = home::private_dir(&scratch);
             let mut env = ready.env.clone();
             env.extend(crate::project::git_env(false));
             let r = crate::recheck::run(
-                b,
+                one,
                 ask,
-                &worktree,
+                dir,
                 &stop,
-                &mut |dir, cmd| {
-                    let r = crate::recheck::sandboxed(dir, &scratch, &b.base_sha, &env, cmd);
+                &mut |copy, cmd| {
+                    let r = crate::recheck::sandboxed(copy, &scratch, &one.base_sha, &env, cmd);
                     crate::runlog::write(
                         &c.run_id,
                         "check",
@@ -1947,15 +1995,22 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     });
                 },
             );
-            shared.alive.store(false, Ordering::SeqCst);
-            r.map(|mut r| {
-                r.reviewed = matches!(review_end, review::ReviewEnd::Reviewed(_));
-                r.description = runner_api::recheck::description_of(&parser.result_text);
-                r.clean()
-            })
+            let Some(mut r) = r else { continue };
+            r.reviewed = if one.repo == b.repo {
+                matches!(review_end, review::ReviewEnd::Reviewed(_))
+            } else {
+                parts_reviewed.contains(&one.repo)
+            };
+            r.description = runner_api::recheck::description_of(&parser.result_text);
+            let r = r.clean();
+            if one.repo == b.repo {
+                rechecked = Some(r);
+            } else {
+                parts_rechecked.push((one.repo.clone(), r));
+            }
         }
-        _ => None,
-    };
+        shared.alive.store(false, Ordering::SeqCst);
+    }
     let own_items = own_evidence::items(
         c.round,
         match &review_end {
@@ -1992,7 +2047,14 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // Each other repository's work first, then the round's own,
         // which lands them all.
         let parts_sent = if multi && kind == UploadKind::Final {
-            upload_parts(ctx, c, shared, &part_copies.borrow(), &mut ob)
+            upload_parts(
+                ctx,
+                c,
+                shared,
+                &part_copies.borrow(),
+                &parts_rechecked,
+                &mut ob,
+            )
         } else {
             Ok(Some(0))
         };

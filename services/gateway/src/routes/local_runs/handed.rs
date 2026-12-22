@@ -248,6 +248,7 @@ pub async fn handed(
             person_id: person.clone(),
             commits: to_accepted(&outcome),
             recheck: None,
+            lockfiles: Default::default(),
         };
         if let Err(e) = t.put_blob(&key, &kept).await {
             return unavailable("Hand-off copy not kept", e);

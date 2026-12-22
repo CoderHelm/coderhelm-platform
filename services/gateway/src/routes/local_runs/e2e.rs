@@ -1856,6 +1856,7 @@ async fn a_round_across_two_repositories_runs_on_priyas_machine_end_to_end() {
         }],
         scope: Vec::new(),
         commands: vec!["npx vitest".into()],
+        recheck: None,
     }];
     t.put_blob(&key, &brief).await.unwrap();
     w.setup().await;

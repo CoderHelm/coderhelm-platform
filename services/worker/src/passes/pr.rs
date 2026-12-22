@@ -388,7 +388,13 @@ Return ONLY the markdown body text."#,
     };
     // Work its machine checked: the round wrote the description there too
     // (`local_run::machine_checks`), so no model writes it again here.
-    let checked_there = super::local_run::machine_checks::load(state, &msg.team_id, run_id).await;
+    let checked_there = super::local_run::machine_checks::load_in(
+        state,
+        &msg.team_id,
+        run_id,
+        &format!("{}/{}", msg.repo_owner, msg.repo_name),
+    )
+    .await;
     let mut body_text = match &checked_there {
         Some(k) => super::local_run::machine_checks::description(k, &plan.proposal),
         None => {

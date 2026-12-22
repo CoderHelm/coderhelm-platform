@@ -288,6 +288,7 @@ async fn offer(
             scope: plan_scope(&tasks),
             plan: tasks,
             commands: probe.steps.iter().map(|s| s.cmd.clone()).collect(),
+            recheck: super::machine_checks::of(&probe),
         });
         landings.push(Landing {
             repo: p.full(),
@@ -331,7 +332,7 @@ async fn offer(
         my_db: None,
         plan_prompt: None,
         parts: made,
-        recheck: None,
+        recheck: own.recheck.clone(),
     };
     super::brain::fill(
         state,

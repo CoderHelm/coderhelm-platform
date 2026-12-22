@@ -288,6 +288,9 @@ pub struct RepoPart {
     /// This repository's own check commands.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
+    /// Its checks to run again in a fresh copy ([`Brief::recheck`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<crate::recheck::RecheckAsk>,
 }
 
 impl Brief {
