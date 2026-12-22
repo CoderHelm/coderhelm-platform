@@ -30,10 +30,11 @@ pub fn cmd(dir: Option<&Path>) -> Command {
     // In a run's copy, git's folders come from the runner's own record.
     let mut c = match dir.filter(|d| copies::in_work(d)) {
         Some(d) => {
-            let mut c = match copies::of(d) {
+            let mut c = match copies::of(d).filter(|c| !c.moved()) {
                 Some(copy) => copies::command(&copy, d, args),
                 None => {
-                    // Not a copy the runner knows: no repository at all.
+                    // Not a copy the runner knows, or not as it was made: no
+                    // repository at all.
                     let mut c = Command::new("git");
                     c.args(args).env("GIT_DIR", "/dev/null");
                     c

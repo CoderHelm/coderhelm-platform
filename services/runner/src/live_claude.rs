@@ -223,6 +223,7 @@ fn run(name: &str, change: &dyn Fn(&mut Value)) -> Did {
         )
     });
     println!("{name}\n{result}");
+    assert!(!copies::any_moved(&wt));
     let mark = home::work_dir().join("started");
     let mut plain = Command::new("git");
     for kv in git::SAFE_CONFIG {

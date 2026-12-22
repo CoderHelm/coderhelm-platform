@@ -35,6 +35,47 @@ pub struct Copy {
     /// Its submodules' `.git` files and what they say, from before the run.
     #[serde(default)]
     pub links: Vec<(PathBuf, String)>,
+    /// Git's folders as they were made: device and inode ([`Copy::moved`]).
+    #[serde(default)]
+    pub folders: Vec<(PathBuf, u64, u64)>,
+}
+
+/// A folder's device and inode; nothing for a symlink.
+fn identity(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(p).ok()?;
+    m.is_dir().then(|| (m.dev(), m.ino()))
+}
+
+impl Copy {
+    /// Writes down git's folders as they are now.
+    fn note_folders(&mut self) {
+        let of_clone = ["worktrees", "objects", "info", "hooks", "modules"];
+        self.folders = [self.common.clone(), self.own.clone()]
+            .into_iter()
+            .chain(of_clone.iter().map(|d| self.common.join(d)))
+            .chain([self.own.join("modules")])
+            .filter_map(|p| identity(&p).map(|(dev, ino)| (p, dev, ino)))
+            .collect();
+    }
+
+    /// Whether one of git's folders is no longer the one written down, or
+    /// the copy's folder points elsewhere. Files a person's own git
+    /// rewrites in their clone (its config, index, branches) don't count.
+    pub fn moved(&self) -> bool {
+        let points = |f: &str| std::fs::read_to_string(self.own.join(f)).unwrap_or_default();
+        self.folders
+            .iter()
+            .any(|(p, dev, ino)| identity(p) != Some((*dev, *ino)))
+            || (!self.folders.is_empty() && points("commondir").trim() != "../..")
+    }
+}
+
+/// Whether git's folders moved under any copy in `root` during a run.
+pub fn any_moved(root: &Path) -> bool {
+    let copies = all();
+    let mut inside = copies.iter().filter(|c| c.worktree.starts_with(root));
+    inside.any(Copy::moved)
 }
 
 fn file(worktree: &Path) -> PathBuf {
@@ -63,6 +104,7 @@ fn read(worktree: &Path) -> Option<Copy> {
         base: String::new(),
         on_branch: head.starts_with("ref: refs/heads/coderhelm/"),
         links: Vec::new(),
+        folders: Vec::new(),
     })
 }
 
@@ -83,6 +125,7 @@ pub fn remember(worktree: &Path, base: &str) -> Result<(), GitError> {
     if split.is_ok_and(|v| v.trim() == "true") && !mine.exists() {
         std::fs::write(mine, "").map_err(|_| failed())?;
     }
+    c.note_folders();
     save(&c).ok_or_else(failed)
 }
 
@@ -99,6 +142,7 @@ pub fn note_submodules(worktree: &Path) {
             .into_iter()
             .filter_map(|p| Some((p.clone(), link(&p)?)))
             .collect();
+        c.note_folders();
         let _ = save(&c);
     }
 }
@@ -297,7 +341,7 @@ fn submodules(worktree: &Path) -> Result<Vec<String>, GitError> {
 /// uses git in it without the runner. When that can't be done the copy
 /// keeps no `.git`: its files stay, and git finds no repository.
 pub fn put_back_link(worktree: &Path) {
-    let done = of(worktree).is_some_and(|c| link_to(&c).is_ok());
+    let done = of(worktree).is_some_and(|c| !c.moved() && link_to(&c).is_ok());
     if !done && in_work(worktree) {
         home::remove(&worktree.join(".git"));
     }
@@ -551,6 +595,25 @@ mod tests {
         std::fs::write(wt.join("ui/.git"), "gitdir: ../g\n").unwrap();
         drop_nested(&wt);
         assert!(wt.join("lib/.git").is_file() && !wt.join("ui/.git").exists());
+    }
+
+    #[test]
+    fn git_stops_in_a_copy_whose_folders_moved() {
+        let (_h, clone, wt, _) = copy("copies-moved");
+        assert!(!any_moved(&home::work_dir()));
+        // What a person's own git does in their clone is no move.
+        git::out(&clone, &["config", "user.name", "Priya R."]).unwrap();
+        git::out(&clone, &["branch", "priya/total"]).unwrap();
+        assert!(!any_moved(&wt) && git::out(&wt, &["status"]).is_ok());
+        let list = clone.join(".git/worktrees");
+        let aside = clone.join(".git/w2");
+        std::fs::rename(&list, &aside).unwrap();
+        std::fs::create_dir_all(&list).unwrap();
+        std::fs::rename(aside.join("run_1"), list.join("run_1")).unwrap();
+        assert!(any_moved(&wt) && any_moved(&home::work_dir()));
+        assert!(git::out(&wt, &["status"]).is_err());
+        put_back_link(&wt);
+        assert!(!wt.join(".git").exists() && wt.join("a.txt").exists());
     }
 
     #[test]
