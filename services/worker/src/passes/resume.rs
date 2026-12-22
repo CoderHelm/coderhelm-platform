@@ -6388,6 +6388,18 @@ async fn run_conflict_round(
     start: &std::time::Instant,
 ) -> RoundEnd {
     let _ = super::update_pass(state, &msg.team_id, &msg.run_id, "conflict_fix").await;
+    if super::local_run::land::written_by(state, &msg.team_id, &msg.run_id)
+        .await
+        .is_some()
+    {
+        super::local_run::land::in_the_cloud(
+            state,
+            &msg.team_id,
+            &msg.run_id,
+            super::local_run::land::CONFLICT_HERE,
+        )
+        .await;
+    }
     let base = ctx.ticket_msg.base_branch.clone();
     // The run's id rides along, so a refused merge is recorded on this run.
     let mut ticket = ctx.ticket_msg.clone();

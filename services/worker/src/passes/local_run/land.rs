@@ -506,6 +506,19 @@ async fn check(
     }
 }
 
+/// The steps of a machine's run the cloud still does, as the run's log
+/// says them.
+const LOCKFILES_HERE: &str =
+    "In CoderHelm's cloud: writing the lockfiles again, because a dependency changed.";
+const PARTS_HERE: &str =
+    "In CoderHelm's cloud: running the checks, because this ticket changes several repositories.";
+pub(crate) const CONFLICT_HERE: &str =
+    "In CoderHelm's cloud: merging the base branch, because it conflicts with this change.";
+
+pub(crate) async fn in_the_cloud(state: &WorkerState, team: &str, run_id: &str, line: &str) {
+    crate::passes::add_progress_note(state, team, run_id, line).await;
+}
+
 /// Why the cloud runs the checks on landed work, or `None` when the
 /// machine's own are enough.
 pub(crate) fn cloud_checks(sent: bool, cloud_recheck: Option<bool>) -> Option<&'static str> {
@@ -676,6 +689,9 @@ async fn land(
         .await
         .map_err(|e| format!("the hidden ref wasn't written ({e})"))?;
     let changed = touched(&accepted.commits);
+    if !m.regenerate.is_empty() {
+        in_the_cloud(state, team, run_id, LOCKFILES_HERE).await;
+    }
     let (sha, lock_note) = regenerate(
         state,
         &github,
@@ -711,7 +727,7 @@ async fn land(
                     state,
                     team,
                     run_id,
-                    &format!("CoderHelm's cloud runs the checks: {why}."),
+                    &format!("In CoderHelm's cloud: running the checks, because {why}."),
                 )
                 .await;
             }
@@ -901,6 +917,7 @@ async fn land_parts(
         .blob(&super::multi::landings_key(team, run_id, m.round))
         .await?
         .ok_or("where each repository lands is gone")?;
+    in_the_cloud(state, team, run_id, PARTS_HERE).await;
     // Each repository's accepted work: the round's own, then each part's.
     let mut work: Vec<(
         Accepted,
