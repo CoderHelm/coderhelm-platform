@@ -14,7 +14,8 @@
 //! # What is kept
 //!
 //! Output passes [`Cleaner`] before it is stored, never after: credential
-//! shapes are replaced ([`hide`], also inside base64 and hex), a private
+//! shapes are replaced ([`hide`], also inside base64 and hex), every secret
+//! the command was given is replaced by its value ([`Given`]), a private
 //! key's lines are dropped, and only control sequences that draw text
 //! (colours, cursor moves, erasing) are left. Titles, links, clipboard writes and
 //! questions a terminal would answer are removed. A command keeps at most
@@ -173,6 +174,100 @@ fn hide_plain(text: &str) -> String {
     crate::log_findings::scrub(&out)
 }
 
+/// The secrets a command was given, hidden by their exact value whatever
+/// they look like: as they are, and in base64, hex, JSON and a web address.
+/// Lives where the command is started, never in what serves the terminal.
+#[derive(Clone, Default)]
+pub struct Given {
+    /// Longest first, so one inside another leaves nothing of it.
+    forms: std::sync::Arc<Vec<String>>,
+}
+
+/// Never the values: this can end up in a log.
+impl std::fmt::Debug for Given {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Given({} forms)", self.forms.len())
+    }
+}
+
+/// The shortest value hidden: a shorter one would take ordinary words with
+/// it.
+const MIN_GIVEN: usize = 8;
+
+impl Given {
+    pub fn of<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut forms = std::collections::BTreeSet::new();
+        for v in values {
+            let v = v.trim();
+            add_forms(v, &mut forms);
+            v.lines().for_each(|l| add_forms(l.trim(), &mut forms));
+            // An address with a secret in it: that part by itself too.
+            let Ok(u) = url::Url::parse(v) else { continue };
+            if let Some(p) = u.password() {
+                add_forms(p, &mut forms);
+                add_forms(&urlencoding::decode(p).unwrap_or_default(), &mut forms);
+            }
+            // Long enough to be a signature or a key, not a setting.
+            for (_, q) in u.query_pairs().filter(|(_, q)| q.len() >= 20) {
+                add_forms(&q, &mut forms);
+            }
+        }
+        let mut forms: Vec<String> = forms.into_iter().collect();
+        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        Self {
+            forms: std::sync::Arc::new(forms),
+        }
+    }
+
+    pub fn hide(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for f in self.forms.iter() {
+            if out.contains(f.as_str()) {
+                out = out.replace(f.as_str(), "[redacted]");
+            }
+        }
+        out
+    }
+}
+
+/// Every form of one value that is looked for.
+fn add_forms(value: &str, out: &mut std::collections::BTreeSet<String>) {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    if value.chars().count() < MIN_GIVEN {
+        return;
+    }
+    out.insert(value.to_string());
+    let json = serde_json::Value::from(value).to_string();
+    out.insert(json[1..json.len() - 1].to_string());
+    let web = urlencoding::encode(value).into_owned();
+    // The same with small letters in its codes ("%2f").
+    let mut small = String::with_capacity(web.len());
+    let mut code = 0;
+    for c in web.chars() {
+        small.push(if code > 0 { c.to_ascii_lowercase() } else { c });
+        code = if c == '%' { 2 } else { code.max(1) - 1 };
+    }
+    out.insert(web);
+    out.insert(small);
+    let hex: String = value.bytes().map(|b| format!("{b:02x}")).collect();
+    out.insert(hex.to_uppercase());
+    out.insert(hex);
+    // Base64 reads three bytes at a time: for each place the value can
+    // start at, the part that doesn't depend on what stands around it.
+    for before in 0..3 {
+        let mut bytes = vec![0; before];
+        bytes.extend_from_slice(value.as_bytes());
+        let whole = bytes.len() / 3 * 3;
+        let text = STANDARD.encode(&bytes[..whole]);
+        let own = &text[if before == 0 { 0 } else { 4 }..];
+        if own.len() >= MIN_GIVEN {
+            out.insert(own.replace('+', "-").replace('/', "_"));
+            out.insert(own.to_string());
+        }
+    }
+}
+
 /// The shortest run of letters looked into: a token of 18 characters.
 const MIN_ENCODED: usize = 24;
 
@@ -281,9 +376,22 @@ pub struct Cleaner {
     in_key: bool,
     /// The width of the rows of the encoded text the output is inside.
     rows: Option<usize>,
+    given: Given,
 }
 
 impl Cleaner {
+    /// One that also hides the secrets the command was given.
+    pub fn hiding(given: Given) -> Self {
+        Self {
+            given,
+            ..Self::default()
+        }
+    }
+
+    fn hide(&self, text: &str) -> String {
+        hide(&self.given.hide(text))
+    }
+
     /// One line (without its newline), or `None` when the whole line is
     /// left out. A line that held a secret loses its colours with it: the
     /// secret is looked for in the text as a person would read it, so a
@@ -320,7 +428,7 @@ impl Cleaner {
             self.rows = Some(row.len());
             return Some("[encoded text, not shown]".to_string());
         }
-        let hidden = hide(&plain);
+        let hidden = self.hide(&plain);
         if hidden != plain {
             return Some(hidden);
         }
@@ -331,7 +439,7 @@ impl Cleaner {
             if other == plain {
                 continue;
             }
-            let hidden = hide(&other);
+            let hidden = self.hide(&other);
             if hidden != other {
                 return Some(hidden);
             }
@@ -518,6 +626,7 @@ pub struct BuildLog {
     /// One for each step's file: two steps can print at once, and a private
     /// key of one stays hidden while the other prints.
     cleaners: std::collections::HashMap<String, Cleaner>,
+    given: Given,
     /// The start of a line the log handed over in parts.
     part: String,
     /// The log ends its lines with a newline, so one without is a part.
@@ -539,6 +648,18 @@ impl BuildLog {
             steps: step_files(script),
             ..Self::default()
         }
+    }
+
+    /// The secrets the build was given, once they are known: before the
+    /// first line is read.
+    pub fn hiding(&mut self, given: Given) {
+        self.cleaners.clear();
+        self.given = given;
+    }
+
+    /// What CoderHelm itself says about the build, on one line.
+    pub fn said(&self, text: &str) -> String {
+        label(&self.given.hide(text))
     }
 
     pub fn ended(&self) -> bool {
@@ -659,7 +780,10 @@ impl BuildLog {
         if self.cut {
             return;
         }
-        let cleaner = self.cleaners.entry(from.to_string()).or_default();
+        let cleaner = self
+            .cleaners
+            .entry(from.to_string())
+            .or_insert_with(|| Cleaner::hiding(self.given.clone()));
         let Some(line) = cleaner.line(raw) else {
             return;
         };
@@ -1115,6 +1239,69 @@ mod tests {
             got.extend(c.line("3 passed"));
             assert_eq!(got, ["[encoded text, not shown]", "3 passed"]);
         }
+    }
+
+    #[test]
+    fn a_secret_the_command_was_given_is_hidden_in_any_form() {
+        // No shape anybody knows, an accent, and signs each form changes.
+        let v = "fern\u{e9} basket/7+\"q";
+        let small = urlencoding::encode(v)
+            .replace("%C3%A9", "%c3%a9")
+            .replace("%2F", "%2f")
+            .replace("%2B", "%2b");
+        let hex: String = v.bytes().map(|b| format!("{b:02x}")).collect();
+        let mut c = Cleaner::hiding(Given::of([v]));
+        for form in [
+            v.to_string(),
+            v.replace('"', "\\\""),
+            urlencoding::encode(v).into_owned(),
+            small,
+            hex.to_uppercase(),
+            hex,
+            format!("{}\u{1b}[31m{}", &v[..4], &v[4..]),
+            format!("{}\r{}", &v[..4], &v[4..]),
+        ] {
+            let got = c.line(&format!("a {form} b")).unwrap();
+            assert_eq!(got, "a [redacted] b", "{form}");
+        }
+        // In base64, wherever it starts in what was encoded.
+        for before in ["", "x", "xy", "xyz"] {
+            let all = base64(&format!("{before}{v}"));
+            let got = c.line(&all).unwrap();
+            assert!(got.contains("[redacted]"), "{before}: {got}");
+            assert!(got.len() < "[redacted]".len() + 10, "{before}: {got}");
+        }
+        assert!(!format!("{c:?}").contains("basket"), "{c:?}");
+    }
+
+    #[test]
+    fn the_secret_part_of_an_address_is_hidden_by_itself() {
+        let g = Given::of([
+            "postgres://shop:fern%2Fbasket@db.fernway.example/shop",
+            "https://files.fernway.example/x?part=1&sign=fernsignature0123456789",
+        ]);
+        for part in ["fern/basket", "fern%2Fbasket", "fernsignature0123456789"] {
+            assert_eq!(g.hide(&format!("is {part}.")), "is [redacted].");
+        }
+        let fine = "part 1 of the shop at files.fernway.example";
+        assert_eq!(g.hide(fine), fine);
+        // Too short to be told from a word.
+        assert_eq!(Given::of(["shop", " ", ""]).hide("the shop"), "the shop");
+    }
+
+    #[test]
+    fn a_build_hides_what_it_was_given_in_every_step() {
+        let mut log = BuildLog::of("npm test");
+        log.hiding(Given::of(["fern basket seven"]));
+        let one = live("coderhelm-step-1", "one fern basket seven");
+        let out = log.read([
+            format!("{CHECKS_START}\n").as_str(),
+            "two fern bas",
+            "ket seven\n",
+            &format!("{one}\n"),
+        ]);
+        assert_eq!(out, "two [redacted]\none [redacted]\n");
+        assert_eq!(log.said("no fern basket seven"), "no [redacted]");
     }
 
     #[test]

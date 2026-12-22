@@ -1925,6 +1925,9 @@ impl<'a> SandboxClient<'a> {
                 .builds()
                 .first()
                 .ok_or("codebuild returned no build record")?;
+            if let Some(s) = screen {
+                s.knows(build);
+            }
 
             let status = build.build_status();
             let done = !matches!(status, Some(StatusType::InProgress));
@@ -2317,6 +2320,8 @@ struct Screen {
     log: common::terminal::BuildLog,
     command: String,
     token: Option<String>,
+    /// The secrets the build was given are known to `log`.
+    knows: bool,
     /// Not read again before this (after a failed read).
     wait: Duration,
     next: Instant,
@@ -2329,6 +2334,7 @@ impl Screen {
             log: t::BuildLog::of(checks_cmd),
             command: t::new_id(chrono::Utc::now().timestamp_millis()),
             token: None,
+            knows: false,
             wait: Duration::ZERO,
             next: Instant::now(),
             store,
@@ -2342,6 +2348,16 @@ impl Screen {
     async fn keep(&self, kind: common::terminal::Kind, text: &str, exit: Option<i32>) {
         if let Err(e) = self.store.add(&self.command, kind, text, exit).await {
             warn!(run_id = %self.store.run, error = %e, "sandbox: a piece of the run's terminal wasn't kept");
+        }
+    }
+
+    /// Takes what to hide from the build's own record, so a build an earlier
+    /// step started is covered too.
+    fn knows(&mut self, build: &aws_sdk_codebuild::types::Build) {
+        if !self.knows {
+            let vars = build.environment().map(|e| e.environment_variables());
+            self.log.hiding(given(vars.unwrap_or_default()));
+            self.knows = true;
         }
     }
 
@@ -2391,10 +2407,10 @@ impl Screen {
 
     /// Says how the command ended.
     async fn close(self, outcome: Option<&CheckOutcome>) {
-        use common::terminal::{label, Kind};
+        use common::terminal::Kind;
         let why = match outcome {
             Some(o) if o.ran => String::new(),
-            Some(o) => label(&o.reason),
+            Some(o) => self.log.said(&o.reason),
             None => "The build's result could not be read.".to_string(),
         };
         let exit = self
@@ -2403,6 +2419,29 @@ impl Screen {
             .or_else(|| outcome.filter(|o| o.ran).and_then(|o| o.exit_code));
         self.keep(Kind::End, &why, exit).await;
     }
+}
+
+/// The variables of a check build that hold no secret. Any other is hidden
+/// in what the run's terminal keeps: one added later is a secret until it is
+/// named here.
+const PLAIN_VARS: &[&str] = &[
+    "CHECKS_CMD",
+    "CHECK_QUIET_SECS",
+    "QUIET_WATCH_B64",
+    "EGRESS_ALLOW",
+    "EGRESS_PROXY_B64",
+    "NODE_VERSION",
+    "TERRAFORM_VERSION",
+    "NODE_OPTIONS",
+];
+
+/// What a build was given that nobody should read in its output.
+fn given(vars: &[EnvironmentVariable]) -> common::terminal::Given {
+    common::terminal::Given::of(
+        vars.iter()
+            .filter(|v| !PLAIN_VARS.contains(&v.name()))
+            .map(|v| v.value()),
+    )
 }
 
 fn is_reserved_env(name: &str) -> bool {
@@ -2785,6 +2824,20 @@ impl<A: Default, B: Default> UnzipOrDefault<A, B> for Option<(A, B)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_terminal_hides_every_variable_that_is_not_known_to_be_plain() {
+        let link = "https://files.fernway.example/src.tgz?X-Amz-Signature=fern0123456789abcdef01";
+        let vars = [
+            env_var("SANDBOX_GET_URL", link).unwrap(),
+            env_var("ADDED_LATER", "basket of ferns").unwrap(),
+            env_var("CHECKS_CMD", "npm run lint").unwrap(),
+        ];
+        let got = given(&vars).hide(&format!("{link} basket of ferns npm run lint"));
+        assert_eq!(got, "[redacted] [redacted] npm run lint");
+        let alone = given(&vars).hide("sign fern0123456789abcdef01");
+        assert_eq!(alone, "sign [redacted]");
+    }
 
     /// A check build's log as CodeBuild writes it: the whole buildspec
     /// command echoed first (marker text inside `echo`), then the checks.
