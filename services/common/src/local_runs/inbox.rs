@@ -129,6 +129,23 @@ async fn all(
     Ok(items)
 }
 
+/// The moments ([`Line::key`]) the person marked read.
+pub async fn read_keys(
+    dynamo: &Client,
+    table: &str,
+    team: &str,
+    person: &str,
+) -> Result<std::collections::HashSet<String>, String> {
+    let prefix = format!("{INBOX_PREFIX}{person}#");
+    Ok(query_all(dynamo, table, team, &prefix, None)
+        .await?
+        .iter()
+        .filter(|i| i.contains_key("read_at"))
+        .filter_map(|i| serde_json::from_str::<Line>(i.get("data")?.as_s().ok()?).ok())
+        .map(|l| l.key)
+        .collect())
+}
+
 /// The person's inbox: the newest [`INBOX_SHOWN`] lines and the unread
 /// count of all of them. `on` is the team's local runs switch.
 pub async fn read(

@@ -285,6 +285,7 @@ pub async fn machine_answer(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     answer(
         &state,
         &c.device.team_id,

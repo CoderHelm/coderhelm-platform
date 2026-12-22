@@ -228,6 +228,13 @@ async fn finish(state: &Arc<AppState>, claims: &Claims, v: &mut Voyage) {
     for it in v.items.iter_mut() {
         it.accept = common::voyage_assign::answer_now(it);
     }
+    let run_ids: Vec<String> = v
+        .items
+        .iter()
+        .map(|i| i.run_id.clone())
+        .filter(|id| !id.is_empty())
+        .collect();
+    v.run_places = crate::routes::run_places::places_of(state, claims, &run_ids).await;
     run::enrich(state, claims, v).await;
 }
 
