@@ -438,6 +438,17 @@ async fn only_the_bot_frameworks_own_token_is_heard() {
     );
     assert_eq!(t.deliver(&a, &forged).await, StatusCode::FORBIDDEN);
     assert_eq!(t.deliver(&a, "").await, StatusCode::FORBIDDEN);
+    // Without a good token the body isn't even read.
+    let junk = |token: String| {
+        Request::builder()
+            .method("POST")
+            .uri("/webhooks/teams/messages")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from("not json"))
+            .unwrap()
+    };
+    assert_eq!(t.w.ask(junk(forged)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(t.w.ask(junk(good.clone())).await.0, StatusCode::BAD_REQUEST);
     // Another product's key, or another tenant's activity.
     let mut other = a.clone();
     other["channelId"] = json!("webchat");

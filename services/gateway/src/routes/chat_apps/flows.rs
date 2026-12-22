@@ -166,6 +166,11 @@ fn person(id: &str, extra: Value) -> Value {
 
 impl World {
     pub(super) async fn bare() -> World {
+        World::made(false).await
+    }
+
+    /// `shared`: this deployment has registered a Slack app of its own.
+    async fn made(shared: bool) -> World {
         let f = fake_aws::start().await;
         let slack: Shared = Default::default();
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -180,6 +185,12 @@ impl World {
             let s = Arc::get_mut(&mut state).unwrap();
             s.config.slack_url = url;
             s.config.teams_url = ms_url;
+            if shared {
+                s.secrets.slack_app_id = Some(APP.into());
+                s.secrets.slack_client_id = Some(CLIENT.into());
+                s.secrets.slack_client_secret = Some("cs".into());
+                s.secrets.slack_signing_secret = Some(SIGNING.into());
+            }
             s.config.webhook_queue_url = format!("{}/queue/webhooks", f.url);
         }
         for (team, user, email, role) in [
@@ -690,6 +701,46 @@ async fn an_admin_connects_the_workspace_and_its_keys_are_never_shown_again() {
     );
 }
 
+/// Where the deployment has its own Slack app, a team only adds it: no keys
+/// are asked for, none are copied to the team, and events are heard.
+#[tokio::test]
+async fn a_deployments_own_app_is_added_with_one_click() {
+    let w = &World::made(true).await;
+    let admin = w.cookie(TEAM, "USER#mara", "admin");
+    let add = |c: String| async move {
+        w.trip("/auth/chat/slack/install", "/auth/chat/slack/installed", &c)
+            .await
+    };
+    let (_, v) = w.page("GET", "/api/chat-apps", &admin, json!({})).await;
+    assert_eq!(v["slack"]["shared_app"], true);
+    assert_eq!(add(admin).await, "connected");
+    let (conn, _) = store::conn(&w.kv(), TEAM, Platform::Slack)
+        .await
+        .unwrap()
+        .unwrap();
+    let kept = store::open(
+        &super::cipher(&w.state),
+        TEAM,
+        Platform::Slack,
+        &conn.sealed,
+    )
+    .await
+    .unwrap();
+    assert!(kept.client_secret.is_empty() && kept.signing_secret.is_empty());
+    let other = w.cookie(OTHER, "USER#lee", "admin");
+    assert_eq!(add(other).await, "workspace_taken");
+    store::link(
+        &w.kv(),
+        TEAM,
+        Platform::Slack,
+        &linked("UDANA", "USER#dana"),
+    )
+    .await
+    .unwrap();
+    w.started("1.0").await;
+    assert_eq!(w.starts()[0].team_id, TEAM);
+}
+
 /// The workspace of one CoderHelm team can't be claimed, replaced or removed
 /// by another.
 #[tokio::test]
@@ -762,6 +813,17 @@ async fn an_unsigned_old_or_changed_event_does_nothing() {
             StatusCode::UNAUTHORIZED
         );
     }
+    // Headers that can't be Slack's: the body isn't read, not even for
+    // Slack's check of the address.
+    let check = json!({ "type": "url_verification", "challenge": "word" }).to_string();
+    for (ts, sig) in [(old, slack_signature(old, &check)), (now, String::new())] {
+        for uri in [uri, "/webhooks/slack/actions"] {
+            for b in [check.clone(), "not json".into()] {
+                let s = w.from_slack(uri, b, ts, &sig).await;
+                assert_eq!(s, StatusCode::UNAUTHORIZED);
+            }
+        }
+    }
     assert!(w.queued().is_empty());
     // A turn nobody signed is refused too.
     let r = Request::builder()
@@ -803,6 +865,116 @@ async fn guests_people_from_outside_and_viewers_start_nothing() {
         w.reply(u, "9.5", "9.0", "stop").await;
     }
     assert_eq!(w.status(&run), "running");
+}
+
+/// Someone who caught a signed request can't use it again: once taken it
+/// does nothing, and after five minutes it is refused.
+#[tokio::test]
+async fn a_caught_request_does_nothing_the_second_time() {
+    let w = World::connected().await;
+    let (_, run) = w.started("1.0").await;
+    w.run(&run, &[("status", json!("running"))]);
+    let body = |id: &str| {
+        json!({
+            "type": "event_callback", "api_app_id": APP, "team_id": WS, "event_id": id,
+            "event": { "type": "message", "user": "UDANA", "ts": "2.0", "thread_ts": "1.0", "channel": "C1", "text": "keep the old field" },
+        })
+        .to_string()
+    };
+    let uri = "/webhooks/slack/events";
+    let now = chrono::Utc::now().timestamp();
+    let (b, sig) = (body("EvX"), slack_signature(now, &body("EvX")));
+    for _ in 0..2 {
+        let s = w.from_slack(uri, b.clone(), now, &sig).await;
+        assert_eq!(s, StatusCode::OK);
+        w.pump().await;
+    }
+    let kept = common::steer::read(&w.state.dynamo, "runs", TEAM, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.len(), 1);
+    // The same signature under a newer time, or another event id.
+    let s = w.from_slack(uri, b.clone(), now + 1, &sig).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let s = w.from_slack(uri, body("EvY"), now, &sig).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+/// Even in a shared channel an admin turned on, and even with a link on
+/// record, people from outside and guests start nothing.
+#[tokio::test]
+async fn a_shared_channel_that_is_on_is_still_only_for_the_teams_own_people() {
+    let w = World::connected().await;
+    let c = w.cookie(TEAM, "USER#mara", "admin");
+    let uri = "/api/chat-apps/slack/channels/C2";
+    let (s, _) = w.page("PUT", uri, &c, json!({ "on": true })).await;
+    assert_eq!(s, StatusCode::OK);
+    store::link(&w.kv(), TEAM, Platform::Slack, &linked("UOUT", "USER#lee"))
+        .await
+        .unwrap();
+    let ask = |user: &str, ts: &str| {
+        json!({
+            "type": "app_mention", "user": user, "ts": ts, "channel": "C2",
+            "text": "<@U0BOT> fix it in fernway/web",
+        })
+    };
+    w.event(ask("UOUT", "1.0")).await;
+    w.event(ask("UGUEST", "2.0")).await;
+    assert!(w.starts().is_empty());
+    w.event(ask("UDANA", "3.0")).await;
+    assert_eq!(w.starts().len(), 1);
+}
+
+/// The words, the thread and a pick can only name a repository the author
+/// can reach on GitHub, and one they can't isn't shown to them.
+#[tokio::test]
+async fn words_never_reach_a_repository_their_author_cannot() {
+    let w = World::connected().await;
+    w.f.store.put(
+        "users",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("USER#omar")),
+            ("email", json!("omar@fernway.example")),
+            ("role", json!("member")),
+            ("status", json!("active")),
+            ("github_login", json!("omar-fern")),
+        ],
+    );
+    let known = crate::bases::RepoAccess {
+        repos: [("fernway/web", false), ("fernway/api", false)]
+            .map(|(r, ok)| (r.to_string(), ok))
+            .into(),
+        checked_at: chrono::Utc::now().timestamp(),
+    };
+    crate::bases::save_access(&w.state, TEAM, "omar-fern", &known).await;
+    w.slack
+        .lock()
+        .unwrap()
+        .users
+        .insert("UOMAR".into(), person("UOMAR", json!({})));
+    store::link(
+        &w.kv(),
+        TEAM,
+        Platform::Slack,
+        &linked("UOMAR", "USER#omar"),
+    )
+    .await
+    .unwrap();
+    w.mention("UOMAR", "1.0", None, "fix it in fernway/api")
+        .await;
+    assert!(w.starts().is_empty());
+    let shown = format!("{:?}{:?}", w.whispers(), w.messages("1.0"));
+    for r in ["fernway/web", "fernway/api"] {
+        assert!(!shown.contains(r), "{shown}");
+    }
+    // A repository the team doesn't have, picked on a real message.
+    w.started("5.0").await;
+    let before = w.starts().len();
+    w.press("UDANA", "5.0", "ch_repo", Some("larkspur/private"))
+        .await;
+    assert_eq!(w.starts().len(), before);
 }
 
 #[tokio::test]

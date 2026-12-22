@@ -134,56 +134,68 @@ async fn key(
     Ok(found)
 }
 
-/// Whether `bearer` is the Bot Framework's token for `app`, for this very
-/// activity's channel and service address. `Err` when its keys couldn't be
-/// read, which may pass.
-pub async fn from_teams(
+/// A token the Bot Framework signed that hasn't ended. What it is for is
+/// still to be compared ([`Proven::fits`]).
+pub struct Proven {
+    claims: Value,
+    endorsements: Vec<String>,
+}
+
+/// Reads `bearer` when the Bot Framework signed it: signature, issuer and
+/// times. `Err` when its keys couldn't be read, which may pass.
+pub async fn proven(
     http: &reqwest::Client,
     h: &Hosts,
     bearer: &str,
-    app: &str,
-    activity: &Value,
-) -> Result<bool, String> {
+) -> Result<Option<Proven>, String> {
     let Ok(head) = jsonwebtoken::decode_header(bearer) else {
-        return Ok(false);
+        return Ok(None);
     };
-    if head.alg != Algorithm::RS256 || app.is_empty() {
-        return Ok(false);
+    if head.alg != Algorithm::RS256 {
+        return Ok(None);
     }
     let kid = head.kid.unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
     let Some(k) = key(http, &h.metadata, &kid, now).await? else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(token_fits(bearer, &k, app, activity))
-}
-
-fn token_fits(bearer: &str, k: &Key, app: &str, activity: &Value) -> bool {
-    let channel = activity["channelId"].as_str().unwrap_or("");
-    if channel != "msteams" || !k.endorsements.iter().any(|e| e == channel) {
-        return false;
-    }
     let Ok(key) = DecodingKey::from_rsa_components(&k.n, &k.e) else {
-        return false;
+        return Ok(None);
     };
     let mut v = Validation::new(Algorithm::RS256);
     v.set_issuer(&[BOT_ISSUER]);
-    v.set_audience(&[app]);
     v.set_required_spec_claims(&["exp", "iss", "aud"]);
+    // Which bot it is for is known once the activity is read.
+    v.validate_aud = false;
     v.validate_nbf = true;
     v.leeway = 300;
-    let Ok(t) = jsonwebtoken::decode::<Value>(bearer, &key, &v) else {
-        return false;
-    };
-    let said = ["serviceurl", "serviceUrl"]
-        .iter()
-        .find_map(|k| t.claims[*k].as_str())
-        .unwrap_or("");
-    let here = activity["serviceUrl"].as_str().unwrap_or("");
-    let same = said
-        .trim_end_matches('/')
-        .eq_ignore_ascii_case(here.trim_end_matches('/'));
-    !here.is_empty() && same
+    Ok(jsonwebtoken::decode::<Value>(bearer, &key, &v)
+        .ok()
+        .map(|t| Proven {
+            claims: t.claims,
+            endorsements: k.endorsements,
+        }))
+}
+
+impl Proven {
+    /// For `app`, from Teams, and for this activity's service address.
+    pub fn fits(&self, app: &str, activity: &Value) -> bool {
+        let ours = !app.is_empty()
+            && self.claims["aud"]
+                .as_str()
+                .is_some_and(|a| a.eq_ignore_ascii_case(app));
+        let channel = activity["channelId"].as_str().unwrap_or("");
+        let teams = channel == "msteams" && self.endorsements.iter().any(|e| e == channel);
+        let said = ["serviceurl", "serviceUrl"]
+            .iter()
+            .find_map(|k| self.claims[*k].as_str())
+            .unwrap_or("");
+        let here = activity["serviceUrl"].as_str().unwrap_or("");
+        let same = said
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(here.trim_end_matches('/'));
+        ours && teams && !here.is_empty() && same
+    }
 }
 
 // ── The calls CoderHelm makes ───────────────────────────────────────────────

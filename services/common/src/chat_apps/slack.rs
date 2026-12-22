@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::card::{clip, Card, Press};
@@ -90,9 +91,40 @@ fn st(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or("").to_string()
 }
 
-/// The app and workspace an event names, to find whose secret signed it.
-/// Read before the signature is checked and trusted for nothing else.
-pub fn named(v: &Value) -> (String, String) {
+/// The two ids that say whose secret signed a request, and Slack's check of
+/// the address. Every team can have its own app, so these alone are read
+/// before the signature is checked, and trusted for nothing else.
+#[derive(Debug, Default, Deserialize)]
+pub struct Named {
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub challenge: String,
+    #[serde(default, rename = "api_app_id")]
+    pub app: String,
+    #[serde(default)]
+    team_id: Option<String>,
+    #[serde(default)]
+    team: Option<NamedTeam>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NamedTeam {
+    #[serde(default)]
+    id: String,
+}
+
+impl Named {
+    pub fn workspace(&self) -> &str {
+        match (&self.team_id, &self.team) {
+            (Some(t), _) => t,
+            (None, Some(t)) => &t.id,
+            (None, None) => "",
+        }
+    }
+}
+
+fn named(v: &Value) -> (String, String) {
     let ws = match v["team_id"].as_str() {
         Some(t) => t.to_string(),
         None => st(&v["team"], "id"),

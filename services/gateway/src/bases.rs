@@ -822,7 +822,7 @@ async fn load_access(state: &AppState, team_id: &str, login: &str) -> RepoAccess
         .unwrap_or_default()
 }
 
-async fn save_access(state: &AppState, team_id: &str, login: &str, a: &RepoAccess) {
+pub(crate) async fn save_access(state: &AppState, team_id: &str, login: &str, a: &RepoAccess) {
     let ttl = a.checked_at + 86_400;
     if let Err(e) = state
         .dynamo

@@ -330,14 +330,28 @@ fn unverified() -> Response {
     (StatusCode::UNAUTHORIZED, "Not verified").into_response()
 }
 
+fn slack_header<'a>(h: &'a HeaderMap, k: &str) -> &'a str {
+    h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("")
+}
+
+/// A request that can't be Slack's by its headers is turned away with its
+/// body unread.
+fn can_be_slacks(h: &HeaderMap) -> bool {
+    common::plugins::chat::slack_headers_fit(
+        slack_header(h, "x-slack-request-timestamp"),
+        slack_header(h, "x-slack-signature"),
+        chrono::Utc::now().timestamp(),
+    )
+}
+
 /// The team a signed request is for, when its app's secret signed it.
 async fn signed(
     state: &AppState,
     headers: &HeaderMap,
     body: &[u8],
-    named: (&str, &str),
+    named: &slack::Named,
 ) -> Option<(String, Conn)> {
-    let (team, conn, _) = store::conn_for(&kv(state), S, named.0, named.1).await?;
+    let (team, conn, _) = store::conn_for(&kv(state), S, &named.app, named.workspace()).await?;
     let s = match secrets(state, &team, S, &conn).await {
         Ok(s) => s,
         Err(e) => {
@@ -345,12 +359,11 @@ async fn signed(
             return None;
         }
     };
-    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
     common::plugins::chat::verify_slack(
         &s.signing_secret,
-        h("x-slack-request-timestamp"),
+        slack_header(headers, "x-slack-request-timestamp"),
         body,
-        h("x-slack-signature"),
+        slack_header(headers, "x-slack-signature"),
         chrono::Utc::now().timestamp(),
     )
     .then_some((team, conn))
@@ -439,24 +452,28 @@ pub async fn events(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+    if !can_be_slacks(&headers) {
+        return unverified();
+    }
+    let Ok(named) = serde_json::from_slice::<slack::Named>(&body) else {
+        return unverified();
     };
     // Slack checks the address while the app is being made, before its
     // secret could be saved here. Its own word goes back and nothing else.
-    if v["type"].as_str() == Some("url_verification") {
-        let word: String = v["challenge"]
-            .as_str()
-            .unwrap_or("")
+    if named.kind == "url_verification" {
+        let word: String = named
+            .challenge
             .chars()
             .filter(char::is_ascii_graphic)
             .take(200)
             .collect();
         return Json(json!({ "challenge": word })).into_response();
     }
-    let (app, ws) = slack::named(&v);
-    let Some((team, conn)) = signed(&state, &headers, &body, (&app, &ws)).await else {
+    let Some((team, conn)) = signed(&state, &headers, &body, &named).await else {
         return unverified();
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
     let Some(what) = slack::event(&v, &conn.bot_user) else {
         return StatusCode::OK.into_response();
@@ -492,16 +509,19 @@ pub async fn actions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let form = common::plugins::chat::slack_form(&String::from_utf8_lossy(&body));
-    let Some(v) = form
-        .get("payload")
-        .and_then(|p| serde_json::from_str::<Value>(p).ok())
-    else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let (app, ws) = slack::named(&v);
-    let Some((team, _)) = signed(&state, &headers, &body, (&app, &ws)).await else {
+    if !can_be_slacks(&headers) {
         return unverified();
+    }
+    let form = common::plugins::chat::slack_form(&String::from_utf8_lossy(&body));
+    let payload = form.get("payload").map(String::as_str).unwrap_or("");
+    let Ok(named) = serde_json::from_str::<slack::Named>(payload) else {
+        return unverified();
+    };
+    let Some((team, _)) = signed(&state, &headers, &body, &named).await else {
+        return unverified();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(payload) else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
     match slack::press(&v) {
         Some(what) => take(&state, &team, S, what).await,
@@ -517,27 +537,32 @@ pub async fn messages(
     body: Bytes,
 ) -> Response {
     let p = Platform::Teams;
-    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
     let refuse = || (StatusCode::FORBIDDEN, "Not verified").into_response();
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
         .unwrap_or("");
-    let (app, tenant) = teams::named(&v);
-    let Some((team, conn, _)) = store::conn_for(&kv(&state), p, &app, &tenant).await else {
-        return refuse();
-    };
-    let hosts = teams_hosts(&state);
-    match teams_api::from_teams(&state.http, &hosts, bearer, &conn.app_id, &v).await {
-        Ok(true) => {}
-        Ok(false) => return refuse(),
+    // The token is the Bot Framework's own and still good, or the body is
+    // never read.
+    let proven = match teams_api::proven(&state.http, &teams_hosts(&state), bearer).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return refuse(),
         Err(e) => {
             warn!(error = %e, "Teams: the Bot Framework's keys weren't read");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let (app, tenant) = teams::named(&v);
+    let Some((team, conn, _)) = store::conn_for(&kv(&state), p, &app, &tenant).await else {
+        return refuse();
+    };
+    // For this team's bot, and this very activity.
+    if !proven.fits(&conn.app_id, &v) {
+        return refuse();
     }
     match teams::activity(&v) {
         Some(what) => take(&state, &team, p, what).await,
