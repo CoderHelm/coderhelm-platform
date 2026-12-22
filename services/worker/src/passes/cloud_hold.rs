@@ -832,12 +832,9 @@ async fn go_on(state: &WorkerState, h: &Hold, team: &str, run_id: &str) -> Resul
     .await;
     // Its minutes count as build minutes, against the same limits.
     if h.held_at > 0 {
-        common::billing::counter::count_build(
-            &format!("hold-{}", h.id),
-            Some(h.held_at * 1000),
-            Some(h.stage_at * 1000),
-        )
-        .await;
+        let id = format!("hold-{}", h.id);
+        let count = common::billing::counter::count_build(&id, Some(h.held_at), Some(h.stage_at));
+        common::billing::counter::metered(Some(team.to_string()), count).await;
     }
     // An agent that never stopped is still working: it goes on by itself,
     // or says so in `agent_stopped`.
