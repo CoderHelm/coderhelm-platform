@@ -6,10 +6,10 @@
 //! both services call, `common::local_runs::send`), and the test checks:
 //! - each machine gets each desktop notice once, acknowledges it, and is
 //!   not offered it again;
-//! - the mail sink holds exactly the emails the person's choices ask for,
-//!   each with its one-click unsubscribe header and HTML;
+//! - nothing is emailed when it happens; what still needs the person later
+//!   comes in one email, with its one-click unsubscribe header and HTML;
 //! - quiet hours send to the digest, or hold until they end;
-//! - a notice no machine showed falls back to email, once;
+//! - a notice no machine showed counts as undelivered;
 //! - settings changed through the API change what the sender does;
 //! - every link opens a real dashboard page.
 //!
@@ -187,6 +187,28 @@ fn pending(f: &Fake, state: &Arc<AppState>) -> Vec<common::local_runs::notify::P
         .collect()
 }
 
+/// Time passes: what waits for the person is due, and the queued check runs.
+pub(super) async fn half_an_hour_later(state: &Arc<AppState>, who: &str) {
+    let table = &state.config.settings_table_name;
+    for mut p in common::local_runs::notify::pending(&state.dynamo, table, TEAM, who)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.release_at > 0)
+    {
+        p.release_at = chrono::Utc::now().timestamp() - 1;
+        common::local_runs::notify::put_pending(&state.dynamo, table, TEAM, &p)
+            .await
+            .unwrap();
+    }
+    let check = NoticeMessage {
+        team_id: TEAM.into(),
+        person: who.into(),
+        check: NoticeCheck::Release,
+    };
+    send::check(&dash::send_ctx(state), &check).await;
+}
+
 /// The links in an email the sink kept (its HTML and text).
 fn email_links(e: &Value) -> Vec<String> {
     let simple = &e["Content"]["Simple"];
@@ -214,7 +236,8 @@ async fn every_moment_reaches_each_machine_once_and_email_and_digest_as_chosen()
     let (f, state) = setup().await;
     let state = with_mail(state);
     // The person's choices, through the API: quiet hours off for this
-    // test, email on for the pull request too; the rest as the defaults.
+    // test, the digest on, and two steps along the way on the desktop too;
+    // the rest as the defaults.
     let mut n = choices(&state).await;
     assert!(
         n.time_zone.is_empty(),
@@ -222,10 +245,13 @@ async fn every_moment_reaches_each_machine_once_and_email_and_digest_as_chosen()
     );
     n.quiet.on = false;
     n.time_zone = "Europe/Madrid".into();
-    n.grid
-        .get_mut(&Moment::PrReady)
-        .unwrap()
-        .insert(runner_api::notify::Channel::Email, true);
+    n.digest.on = true;
+    for m in [Moment::CiFailed, Moment::ReviewFindings] {
+        n.grid
+            .get_mut(&m)
+            .unwrap()
+            .insert(runner_api::notify::Channel::Desktop, true);
+    }
     let n = save(&state, &n).await;
     assert_eq!(n.version, 1);
 
@@ -287,7 +313,6 @@ async fn every_moment_reaches_each_machine_once_and_email_and_digest_as_chosen()
     .await;
     assert_eq!(s, StatusCode::OK, "{claimed}");
     let epoch = claimed["epoch"].as_u64().unwrap();
-    let started = runner_api::notify::key("RUN1", 1, Moment::Started, epoch);
     for m in [&mut a, &mut b] {
         m.poll(&state, 0).await;
     }
@@ -322,6 +347,14 @@ async fn every_moment_reaches_each_machine_once_and_email_and_digest_as_chosen()
 
     // The worker's moments, through the same sender, in order. Each run
     // its own, so none batch.
+    f.store.put(
+        "runs",
+        &[
+            ("team_id", serde_json::json!(TEAM)),
+            ("run_id", serde_json::json!("RUN10")),
+            ("status", serde_json::json!("failed")),
+        ],
+    );
     let worker: [(Moment, &str, &str); 9] = [
         (Moment::PlanReady, "plan_ready", "RUN2"),
         (Moment::PrReady, "finished", "RUN3"),
@@ -331,14 +364,13 @@ async fn every_moment_reaches_each_machine_once_and_email_and_digest_as_chosen()
         (Moment::MachineOff, "machine_off", "RUN7"),
         (Moment::Limit, "limit", "RUN8"),
         (Moment::MovedToCloud, "moved_to_cloud", "RUN9"),
-        (Moment::Failed, "check_failed", "RUN10"),
+        (Moment::Failed, "failed", "RUN10"),
     ];
-    let mut desktop = vec![started.clone(), asked.clone()];
+    let mut desktop = vec![asked.clone()];
     for (moment, kind, run) in worker {
         let told = tell(&state, moment, kind, run, 1).await;
         assert!(!told.duplicate);
-        let d = runner_api::notify::LocalNotify::defaults()
-            .wants(moment, runner_api::notify::Channel::Desktop);
+        let d = n.wants(moment, runner_api::notify::Channel::Desktop);
         assert_eq!(told.desktop, d, "{moment:?}");
         if d {
             desktop.push(runner_api::notify::key(run, 1, moment, 1));
@@ -384,12 +416,16 @@ async fn every_moment_reaches_each_machine_once_and_email_and_digest_as_chosen()
         .store
         .sent()
         .iter()
-        .filter(|b| b.contains("LocalNotice"))
+        .filter(|b| b.contains("\"check\":\"offered\""))
         .count();
     assert_eq!(checks, desktop.len());
 
-    // The mail sink: a plan, a question and the machine off (the
-    // defaults), and the pull request (chosen above). Exactly those.
+    // Nothing was emailed. Later, the question and the failure still need
+    // her: one email with both, and never again.
+    assert!(f.store.emails().is_empty());
+    for _ in 0..2 {
+        half_an_hour_later(&state, PRIYA).await;
+    }
     let emails = f.store.emails();
     let subjects: Vec<String> = emails
         .iter()
@@ -400,7 +436,7 @@ async fn every_moment_reaches_each_machine_once_and_email_and_digest_as_chosen()
                 .to_string()
         })
         .collect();
-    assert_eq!(emails.len(), 4, "{subjects:?}");
+    assert_eq!(subjects, ["2 runs need you"]);
     for e in &emails {
         assert_eq!(e["Destination"]["ToAddresses"][0], "priya@larkspur.example");
         let u = header(e, "List-Unsubscribe").expect("an unsubscribe header");
@@ -423,15 +459,14 @@ async fn every_moment_reaches_each_machine_once_and_email_and_digest_as_chosen()
             assert!(page_of(&l).is_some(), "{l} is a real page");
         }
     }
-    // The phone got the moments with push on (the urgent ones and the
-    // fix), each once, encrypted and signed with the team's key.
+    // The phone got the moments with push on, each once, encrypted and
+    // signed with the team's key.
     let got = pushes.lock().unwrap().clone();
     let want = [
         Moment::NeedsAnswer,
-        Moment::PlanReady,
-        Moment::Fixed,
         Moment::MachineOff,
         Moment::Limit,
+        Moment::Failed,
     ];
     assert_eq!(got.len(), want.len(), "one push per moment with push on");
     for (h, body) in &got {
@@ -444,13 +479,13 @@ async fn every_moment_reaches_each_machine_once_and_email_and_digest_as_chosen()
             "never in the clear"
         );
     }
-    assert!(got.iter().filter(|(h, _)| h["urgency"] == "high").count() >= 4);
+    assert!(got.iter().filter(|(h, _)| h["urgency"] == "high").count() >= 3);
     // The question's email opens the answer box.
     assert!(emails.iter().any(|e| email_links(e)
         .iter()
         .any(|l| l.contains("/foryou/answer?run=RUN1"))));
 
-    // The digest holds the pull request, the move and the failure.
+    // The digest holds what needs her and the pull request, no progress.
     let mut digest: Vec<(String, Moment)> = pending(&f, &state)
         .into_iter()
         .filter(|p| p.channel == runner_api::notify::Channel::Digest)
@@ -460,9 +495,10 @@ async fn every_moment_reaches_each_machine_once_and_email_and_digest_as_chosen()
     assert_eq!(
         digest,
         vec![
+            ("RUN1".to_string(), Moment::NeedsAnswer),
             ("RUN10".to_string(), Moment::Failed),
             ("RUN3".to_string(), Moment::PrReady),
-            ("RUN9".to_string(), Moment::MovedToCloud),
+            ("RUN7".to_string(), Moment::MachineOff),
         ]
     );
     for p in pending(&f, &state) {
@@ -525,7 +561,7 @@ async fn every_moment_reaches_each_machine_once_and_email_and_digest_as_chosen()
         m.poll(&state, 0).await;
     }
 
-    assert_eq!(pushes.lock().unwrap().len(), 6, "the phone still got it");
+    assert_eq!(pushes.lock().unwrap().len(), 5, "the phone still got it");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -544,6 +580,7 @@ async fn quiet_hours_settings_and_an_unshown_notice_follow_the_persons_choices()
     n.quiet.on = true;
     n.quiet.from = hm(now.hour() + 23);
     n.quiet.to = hm(now.hour() + 2);
+    n.digest.on = true;
     let n = save(&state, &n).await;
     let told = tell(&state, Moment::PrReady, "finished", "RUN1", 1).await;
     assert!(told.digest && !told.desktop && !told.later, "{told:?}");
@@ -554,14 +591,16 @@ async fn quiet_hours_settings_and_an_unshown_notice_follow_the_persons_choices()
     let mut off = n.clone();
     off.digest.on = false;
     let off = save(&state, &off).await;
-    let told = tell(&state, Moment::Fixed, "fixed", "RUN2", 1).await;
+    let told = tell(&state, Moment::PrReady, "finished", "RUN2", 1).await;
     assert!(told.later && !told.digest, "{told:?}");
+    // Progress isn't worth a morning's notice: the bell only.
+    let told = tell(&state, Moment::Started, "started", "RUN2", 1).await;
+    assert!(told.inbox && !told.later && !told.digest, "{told:?}");
     let held: Vec<_> = pending(&f, &state)
         .into_iter()
         .filter(|p| p.release_at > 0)
         .collect();
-    // Desktop and push, the fix's channels.
-    assert_eq!(held.len(), 2);
+    assert_eq!(held.len(), 1);
     assert!(held[0].release_at > now.timestamp());
     assert!(f
         .store
@@ -613,8 +652,8 @@ async fn quiet_hours_settings_and_an_unshown_notice_follow_the_persons_choices()
     assert!(told.desktop && !told.email, "{told:?}");
     assert!(f.store.emails().is_empty());
 
-    // Nobody shows the question for 10 minutes: undelivered, and emailed
-    // instead, once (gap 11).
+    // Nobody shows the question for 10 minutes: undelivered. Email is off
+    // for questions, so nothing else is sent.
     let id = runner_api::notify::key("RUN4", 1, Moment::NeedsAnswer, 1);
     let table = &state.config.settings_table_name;
     let sk = format!("LOCAL_NOTICE#{PRIYA}#{id}");
@@ -632,17 +671,13 @@ async fn quiet_hours_settings_and_an_unshown_notice_follow_the_persons_choices()
     for _ in 0..2 {
         send::offered(&ctx, TEAM, PRIYA, &id).await;
     }
-    let emails = f.store.emails();
-    assert_eq!(emails.len(), 1, "one fallback email");
-    assert!(email_links(&emails[0])
-        .iter()
-        .any(|l| l.contains("/foryou/answer?run=RUN4")));
+    assert!(f.store.emails().is_empty());
     let k = send::kept(&state.dynamo, table, TEAM, PRIYA)
         .await
         .into_iter()
         .find(|k| k.notice.id == id)
         .unwrap();
-    assert_eq!(k.state, "fell_back: email");
+    assert_eq!(k.state, "undelivered");
     // Past its offer, the machine isn't offered it any more (and this
     // poll acknowledges the held notice it showed).
     let before = a.got.len();
@@ -670,14 +705,6 @@ async fn quiet_hours_settings_and_an_unshown_notice_follow_the_persons_choices()
         desk["last_ok_at"].as_str().is_some_and(|v| !v.is_empty()),
         "{desk}"
     );
-    let mail = h["channels"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["channel"] == "email")
-        .unwrap()
-        .clone();
-    assert_eq!(mail["state"], "delivered", "{mail}");
 }
 
 async fn inbox_of(state: &Arc<AppState>, who: &str) -> runner_api::notify::Inbox {
@@ -685,6 +712,7 @@ async fn inbox_of(state: &Arc<AppState>, who: &str) -> runner_api::notify::Inbox
         dash::inbox(
             State(state.clone()),
             Extension(claims(who, "member", Some("priya-raman"))),
+            Default::default(),
         )
         .await,
     )
@@ -912,13 +940,12 @@ async fn a_test_on_an_old_mac_runner_says_it_is_unconfirmed_and_to_update() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
-/// Every machine of Priya's says notifications are off for CoderHelm: what
-/// would show there is emailed at once, never after the desktop's ten
-/// minutes, the question before a start included (it is otherwise only
-/// ever the machine's own notification). One machine that can show them is
-/// enough for the desktop again.
+/// Every machine of Priya's says notifications are off for CoderHelm: the
+/// question before a start can't be asked there, so it waits to be emailed
+/// like any other question. Progress is never emailed. One machine that can
+/// show them is enough for the desktop again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn with_notifications_off_on_every_machine_each_moment_is_emailed_at_once() {
+async fn with_notifications_off_on_every_machine_a_start_that_waits_is_emailed_later() {
     let (f, state) = setup().await;
     let state = with_mail(state);
     let ask_first = runner_api::machines::PersonSettings {
@@ -950,42 +977,36 @@ async fn with_notifications_off_on_every_machine_each_moment_is_emailed_at_once(
     let (s, v) = poll(&state, &token, off(beat())).await;
     assert_eq!(s, StatusCode::OK, "{v}");
 
-    // A round waits for her yes: the machine can't ask, so email does.
+    // A round waits for her yes, and the machine can't ask: an email, once
+    // it waited, however often the machine polls.
     seed_run(&f, &state, "RUN9", "SHOP-412").await;
     let (s, v) = poll(&state, &token, off(beat())).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["offers"][0]["approved"], false, "{v}");
+    assert!(f.store.emails().is_empty(), "nothing at once");
+    for _ in 0..2 {
+        half_an_hour_later(&state, PRIYA).await;
+        poll(&state, &token, off(beat())).await;
+    }
     let emails = f.store.emails();
+    assert_eq!(emails.len(), 1, "the start's question: {emails:?}");
     assert_eq!(
-        emails.len(),
-        1,
-        "the start's question, by email: {emails:?}"
+        emails[0]["Content"]["Simple"]["Subject"]["Data"],
+        "SHOP-412 needs your approval"
     );
-    assert!(emails[0].to_string().contains("SHOP-412"));
-    // Asked once per round, however often the machine polls.
-    poll(&state, &token, off(beat())).await;
-    assert_eq!(f.store.emails().len(), 1);
 
-    // A moment only the desktop would show: emailed now, no notice kept.
-    let told = tell(&state, Moment::CiFailed, "ci_failed_local", "RUN8", 1).await;
-    assert!(told.email && !told.desktop, "{told:?}");
-    assert_eq!(f.store.emails().len(), 2);
+    // A pull request is no email, and no notice where none can show.
+    let told = tell(&state, Moment::PrReady, "finished", "RUN8", 1).await;
+    assert!(told.inbox && !told.email && !told.desktop, "{told:?}");
     let (_, v) = poll(&state, &token, off(beat())).await;
     assert!(v["notices"].as_array().is_none_or(|n| n.is_empty()), "{v}");
 
     // A second machine that can show them: the desktop again.
     let mut other = Machine::new(&state, "Priya's Linux box").await;
     other.poll(&state, 1).await;
-    let told = tell(
-        &state,
-        Moment::ReviewFindings,
-        "review_findings_local",
-        "RUN7",
-        1,
-    )
-    .await;
+    let told = tell(&state, Moment::PrReady, "finished", "RUN7", 1).await;
     assert!(told.desktop && !told.email, "{told:?}");
-    assert_eq!(f.store.emails().len(), 2);
+    assert_eq!(f.store.emails().len(), 1);
 }
 
 async fn open_settings(state: &Arc<AppState>, device_id: &str) -> Value {

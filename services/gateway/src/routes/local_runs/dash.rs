@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::{Extension, Json};
@@ -2744,19 +2744,18 @@ pub async fn digest_off(state: &AppState, team: &str, person: &str) -> Result<()
     change_choices(state, team, person, |n| n.digest.on = false).await
 }
 
-/// Email off for one moment (that moment's email's unsubscribe link); the
-/// digest and the other moments stay as they are.
-pub async fn moment_email_off(
+/// Email off for these moments (an email's unsubscribe link); the digest
+/// and the other moments stay as they are.
+pub async fn moments_email_off(
     state: &AppState,
     team: &str,
     person: &str,
-    moment: Moment,
+    moments: &[Moment],
 ) -> Result<(), String> {
     change_choices(state, team, person, |n| {
-        n.grid
-            .entry(moment)
-            .or_default()
-            .insert(Channel::Email, false);
+        for m in moments {
+            n.grid.entry(*m).or_default().insert(Channel::Email, false);
+        }
     })
     .await
 }
@@ -3202,6 +3201,7 @@ pub fn send_ctx(state: &AppState) -> common::local_runs::send::Ctx<'_> {
         dynamo: &state.dynamo,
         table: &state.config.settings_table_name,
         users_table: &state.config.users_table_name,
+        runs_table: &state.config.runs_table_name,
         mail: crate::routes::email_settings::sender(state),
         sqs: &state.sqs,
         queue_url: &state.config.ticket_queue_url,
@@ -3254,11 +3254,37 @@ async fn local_on(state: &AppState, team: &str) -> Result<bool, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The person uses CoderHelm now, in the dashboard or by a command they
+/// typed: what waits to be emailed to them isn't needed
+/// (`common::local_runs::seen`).
+pub(super) async fn by_hand(state: &AppState, team: &str, person: &str) {
+    let table = &state.config.settings_table_name;
+    let kept = common::local_runs::seen::mark_active(&state.dynamo, table, team, person).await;
+    if let Err(e) = kept {
+        warn!(error = %e, "When a person last used CoderHelm wasn't kept");
+    }
+}
+
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct Here {
+    /// The person is using the dashboard, not only leaving it open.
+    #[serde(default)]
+    pub active: bool,
+}
+
 /// `GET /api/local-runs/inbox`: every moment CoderHelm told the signed-in
 /// person about, newest first, and how many are unread.
-#[utoipa::path(get, path = "/api/local-runs/inbox", tag = "Local runs",
+#[utoipa::path(get, path = "/api/local-runs/inbox", tag = "Local runs", params(Here),
     responses((status = 200, body = runner_api::notify::Inbox)))]
-pub async fn inbox(State(state): State<Shared>, Extension(claims): Extension<Claims>) -> Response {
+pub async fn inbox(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Query(here): Query<Here>,
+) -> Response {
+    if here.active && claims.api_key.is_none() {
+        by_hand(&state, &claims.team_id, &claims.sub).await;
+    }
     let on = match local_on(&state, &claims.team_id).await {
         Ok(on) => on,
         Err(e) => return unavailable("Team policy not read for the inbox", e),
