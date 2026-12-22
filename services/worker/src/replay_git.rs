@@ -291,6 +291,10 @@ impl Git {
     }
 
     fn known(&mut self, method: &str, p: &str, query: &str, sent: &Value) -> Option<(u16, Value)> {
+        // The source a sandbox build is handed; no build runs here.
+        if method == "GET" && p.contains("/tarball/") {
+            return Some((200, json!("source")));
+        }
         let s = |k: &str| sent[k].as_str().unwrap_or("").to_string();
         if p.ends_with("/access_tokens") {
             let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();

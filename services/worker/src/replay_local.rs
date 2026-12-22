@@ -238,7 +238,11 @@ fn deep<F: std::future::Future<Output = ()>>(replay: impl FnOnce() -> F + Send +
     let ran = std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
+            // As the worker's own: a step's end waits on its last writes
+            // (`block_in_place`), which one thread can't do.
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(64 << 20)
                 .enable_all()
                 .build()
                 .unwrap()
