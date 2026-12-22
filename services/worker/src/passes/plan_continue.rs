@@ -171,8 +171,8 @@ pub async fn record(state: &WorkerState, team_id: &str, run_id: &str, plan: &Pla
 }
 
 /// What the run's last step kept as holding each repository back
-/// (`plan_repos::Part::held`).
-pub async fn held(state: &WorkerState, team_id: &str, run_id: &str) -> Vec<String> {
+/// (`plan_repos::Part::held`): the repository and what holds it.
+pub async fn held(state: &WorkerState, team_id: &str, run_id: &str) -> Vec<(String, String)> {
     state
         .dynamo
         .get_item()
@@ -186,7 +186,7 @@ pub async fn held(state: &WorkerState, team_id: &str, run_id: &str) -> Vec<Strin
         .ok()
         .and_then(|o| o.item)
         .and_then(|i| PlanRepos::from_json(s(&i, FIELD)))
-        .map(|p| p.parts.into_iter().map(|p| p.held).collect())
+        .map(|p| p.parts.into_iter().map(|p| (p.repo, p.held)).collect())
         .unwrap_or_default()
 }
 

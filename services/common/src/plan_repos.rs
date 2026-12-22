@@ -71,7 +71,8 @@ pub struct Part {
     pub grantor: String,
     /// What holds this repository back while the rest of the plan is built:
     /// the question a person hasn't answered about it, by its key. Empty
-    /// when nothing does.
+    /// when nothing does. [`LEFT_OUT`] when nothing of it could be built
+    /// with any approach.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub held: String,
 }
@@ -101,6 +102,11 @@ impl Part {
         person_only::admit(Want::Grant(by), &self.no_access).ok()
     }
 }
+
+/// [`Part::held`] of a repository none of whose tasks could be built: every
+/// approach was tried, each task carries its reason in the plan, and the
+/// rest of the plan ships.
+pub const LEFT_OUT: &str = "left_out";
 
 /// What the run does next about its plan.
 #[derive(Debug, Clone, PartialEq, Eq)]

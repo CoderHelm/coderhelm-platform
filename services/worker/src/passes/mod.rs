@@ -6468,7 +6468,20 @@ false,
             // holds that repository only: the rest of the plan is built, and
             // the question is asked once nothing else is left.
             let mut asked: Vec<AskedPr> = Vec::new();
-            let mut held_before: Option<Vec<String>> = None;
+            let held_before = if msg.same_run() {
+                plan_continue::held(state, &msg.team_id, run_id).await
+            } else {
+                Vec::new()
+            };
+            // A repository an earlier step left out stays out: its tasks
+            // carry their reason in the plan.
+            for (repo, held) in &held_before {
+                if held == common::plan_repos::LEFT_OUT {
+                    if let Some(part) = plan_repos.part_mut(repo) {
+                        part.held = held.clone();
+                    }
+                }
+            }
             for (repo_task, branch) in plan_result.repo_tasks.iter().zip(&mut repo_branches) {
                 let pair_heads = match msg.attempt.as_ref() {
                     Some(_) => {
@@ -6508,10 +6521,7 @@ false,
                     _ => {}
                 }
                 // An earlier step of this run judged it already.
-                if held_before.is_none() {
-                    held_before = Some(plan_continue::held(state, &msg.team_id, run_id).await);
-                }
-                let judged = if held_before.iter().flatten().any(|h| *h == other.key()) {
+                let judged = if held_before.iter().any(|(_, h)| *h == other.key()) {
                     None
                 } else {
                     match judge_open_pr(state, msg, run_id, usage, &other).await {
@@ -6533,7 +6543,12 @@ false,
             // An error that isn't about one repository: no other one is
             // tried under it.
             let mut whole_run: Option<Box<dyn std::error::Error + Send + Sync>> = None;
-            for (repo_task, repo_branch) in plan_result.repo_tasks.iter().zip(repo_branches) {
+            for (mut repo_task, repo_branch) in plan_result
+                .repo_tasks
+                .clone()
+                .into_iter()
+                .zip(repo_branches)
+            {
                 let full = format!("{}/{}", repo_task.owner, repo_task.name);
                 if plan_repos
                     .part_mut(&full)
@@ -6613,6 +6628,39 @@ false,
                         test_fix::with_instructions(&repo_msg.team_instructions, ev);
                 }
 
+                // A step that changed nothing here changes approach, as in a
+                // run with one repository.
+                let stall = repo_stall(
+                    state,
+                    msg,
+                    &repo_msg,
+                    run_id,
+                    &github,
+                    &mut plan_result.tasks,
+                    &mut repo_task.tasks,
+                    &repo_branch,
+                )
+                .await;
+                if stall.nothing_left {
+                    if let Some(part) = plan_repos.part_mut(&full) {
+                        part.held = common::plan_repos::LEFT_OUT.into();
+                    }
+                    add_progress_note(
+                        state,
+                        &msg.team_id,
+                        run_id,
+                        &format!(
+                            "Nothing could be built in {full} with any approach, so the rest of the plan ships without it."
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
+                let complexity = if stall.rung == supervisor::Rung::Escalate {
+                    "complex".to_string()
+                } else {
+                    effective_complexity.to_string()
+                };
                 let piped = run_repo_pipeline(
                     state,
                     &repo_msg,
@@ -6623,7 +6671,7 @@ false,
                     &repo_msg.base_branch,
                     &rules,
                     &repo_instr,
-                    &effective_complexity,
+                    &complexity,
                     &voice,
                     &provider,
                     usage,
@@ -6633,6 +6681,7 @@ false,
                     &mut agent_memory,
                     implement_deadline,
                     log_ev.as_ref(),
+                    stall.rung,
                 )
                 .await;
                 // What this repository's branch does of its tasks, whatever
@@ -6671,6 +6720,8 @@ false,
                     // error path as it is, which waits for it and goes on.
                     Err(e) if stops_every_repository(&*e, msg.installation_id) => {
                         info!(run_id, repo = %full, error = %e, "The run stops on this error in every repository");
+                        // The try it cut short says nothing about the task.
+                        stall.take_back(state, &msg.team_id).await;
                         whole_run = Some(e);
                         break;
                     }
@@ -6796,6 +6847,31 @@ false,
                 }
             }
 
+            if pr_results.is_empty()
+                && plan_repos
+                    .parts
+                    .iter()
+                    .all(|p| p.held == common::plan_repos::LEFT_OUT)
+            {
+                let why = "Stopped without a pull request: CoderHelm tried several different \
+                           approaches in every repository of the plan and could build none of its \
+                           tasks. Each task names its reason in the plan.";
+                stop_run(
+                    state,
+                    msg,
+                    run_id,
+                    why,
+                    common::run_ending::Stopped {
+                        reason: common::run_ending::Stop::Guard { why: why.into() },
+                        tried: common::run_ending::Tried::default(),
+                    },
+                    usage,
+                    start.elapsed().as_secs(),
+                )
+                .await;
+                close_memory(state, agent_memory.take()).await;
+                return Ok(());
+            }
             if pr_results.is_empty() {
                 close_memory(state, agent_memory.take()).await;
                 return Err(no_pull_request_error(first_error, &no_step, &plan_repos));
@@ -9484,26 +9560,38 @@ pub(crate) async fn save_checked_tasks(
     }
 }
 
-/// The supervisor's answer to a step that changed nothing, carried out:
-/// the rung for the stuck task (core or not, with the run's spend), and for
+/// The supervisor's answer to a step that changed nothing on `branch`.
+struct StallAnswer {
+    rung: supervisor::Rung,
+    /// The tasks deferred now: each path with its reason.
+    defer: Vec<(String, String)>,
+    /// With those deferred nothing is left to build, and the branch does
+    /// none of the plan's tasks.
+    nothing_left: bool,
+}
+
+/// The rung for the stuck task (core or not, with the run's spend), and for
 /// [`supervisor::Rung::Defer`] and [`supervisor::Rung::Ship`] the task (or
-/// every task left) deferred on the run's checklist with its reason, so the
-/// plan check and the pull request read them as settled. Returns the rung
-/// and whether a task was settled. `ship_now` takes the last rung at once.
+/// every task left) to defer with its reason. `ship_now` takes the last
+/// rung at once.
 #[allow(clippy::too_many_arguments)]
-async fn supervise_stall(
+async fn stall_answer(
     state: &WorkerState,
     run_id: &str,
     github: &GitHubClient,
     msg: &TicketMessage,
-    plan: &mut plan::PlanResult,
+    tasks_md: &str,
     branch: &str,
     stalled: u32,
     ship_now: bool,
-) -> (supervisor::Rung, bool) {
+) -> StallAnswer {
+    let only = |rung| StallAnswer {
+        rung,
+        defer: Vec::new(),
+        nothing_left: false,
+    };
     let tasks =
-        plan_coverage::tasks_for(github, &msg.repo_owner, &msg.repo_name, branch, &plan.tasks)
-            .await;
+        plan_coverage::tasks_for(github, &msg.repo_owner, &msg.repo_name, branch, tasks_md).await;
     let Some(changes) = plan_coverage::plan_changes(
         github,
         &msg.repo_owner,
@@ -9513,12 +9601,12 @@ async fn supervise_stall(
     )
     .await
     else {
-        return (supervisor::next_rung(stalled, true), false);
+        return only(supervisor::next_rung(stalled, true));
     };
     let cov = changes.coverage(&tasks);
     let missing = cov.required_missing();
     let Some(first) = missing.first() else {
-        return (supervisor::Rung::Continue, false);
+        return only(supervisor::Rung::Continue);
     };
     let core = supervisor::is_core(&first.path, &first.task, first.optional);
     let spent = run_ceiling::load(state, &msg.team_id, run_id)
@@ -9548,14 +9636,169 @@ async fn supervise_stall(
                 )
             })
             .collect(),
-        _ => return (rung, false),
+        _ => return only(rung),
     };
-    plan.tasks = plan_coverage::with_deferred(&plan.tasks, &defer);
+    StallAnswer {
+        rung,
+        nothing_left: cov.done.is_empty()
+            && missing
+                .iter()
+                .all(|t| defer.iter().any(|(p, _)| *p == t.path)),
+        defer,
+    }
+}
+
+/// [`stall_answer`] carried out for a run with one repository: the deferred
+/// tasks go on the run's checklist with their reason, so the plan check and
+/// the pull request read them as settled. Returns the rung and whether a
+/// task was settled.
+#[allow(clippy::too_many_arguments)]
+async fn supervise_stall(
+    state: &WorkerState,
+    run_id: &str,
+    github: &GitHubClient,
+    msg: &TicketMessage,
+    plan: &mut plan::PlanResult,
+    branch: &str,
+    stalled: u32,
+    ship_now: bool,
+) -> (supervisor::Rung, bool) {
+    let a = stall_answer(
+        state,
+        run_id,
+        github,
+        msg,
+        &plan.tasks,
+        branch,
+        stalled,
+        ship_now,
+    )
+    .await;
+    if a.defer.is_empty() {
+        return (a.rung, false);
+    }
+    plan.tasks = plan_coverage::with_deferred(&plan.tasks, &a.defer);
     save_checked_tasks(state, msg, run_id, &plan.tasks).await;
-    for (path, why) in &defer {
+    for (path, why) in &a.defer {
         add_progress_note(state, &msg.team_id, run_id, &format!("`{path}` {why}")).await;
     }
-    (rung, true)
+    (a.rung, true)
+}
+
+/// Where one repository of a run stands at the start of a step.
+struct RepoStall {
+    rung: supervisor::Rung,
+    nothing_left: bool,
+    /// Its checkpoint's key and what it held before this step, to put back
+    /// when an outage cuts the step short.
+    before: Option<(String, steps::StepState)>,
+}
+
+impl RepoStall {
+    async fn take_back(&self, state: &WorkerState, team_id: &str) {
+        if let Some((sk, was)) = &self.before {
+            steps::save_mark_at(
+                state,
+                team_id,
+                attr_s(sk),
+                was.mark.as_deref().unwrap_or(""),
+                was.stalled,
+                was.mark_step,
+            )
+            .await;
+        }
+    }
+}
+
+/// The ladder for one repository of a plan across several: its branch as
+/// the last try left it against the one before. A try that changed nothing
+/// changes the approach ([`supervisor::next_rung`]), and the task that
+/// resists them all is deferred on the plan (`plan_tasks`, and `repo_tasks`,
+/// this repository's part) with its reason. The first try is measured from
+/// the base.
+#[allow(clippy::too_many_arguments)]
+async fn repo_stall(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    repo_msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+    plan_tasks: &mut String,
+    repo_tasks: &mut String,
+    branch: &str,
+) -> RepoStall {
+    let mut out = RepoStall {
+        rung: supervisor::Rung::Continue,
+        nothing_left: false,
+        before: None,
+    };
+    let (owner, repo) = (&repo_msg.repo_owner, &repo_msg.repo_name);
+    let own = load_repo_checkpoint(state, &msg.team_id, run_id, owner, repo)
+        .await
+        .filter(|(_, b, _)| b == branch);
+    // Its pull request is open: there is nothing left to try.
+    if own.as_ref().is_some_and(|(pass, _, _)| pass == "pr") {
+        return out;
+    }
+    let started = msg.same_run() && own.is_some();
+    let at = if started {
+        branch
+    } else {
+        &repo_msg.base_branch
+    };
+    let Some(head) = github
+        .get_ref(owner, repo, at)
+        .await
+        .ok()
+        .filter(|h| !h.is_empty())
+    else {
+        return out;
+    };
+    let sk = repo_checkpoint_key(run_id, owner, repo);
+    let was = steps::load_at(state, &msg.team_id, attr_s(&sk)).await;
+    let step = steps::step_number(msg.continuation);
+    // The same step delivered again tried nothing new.
+    if was.mark_step == step {
+        return out;
+    }
+    let mark = steps::progress_mark(&head, "repository");
+    let stalled = if started {
+        steps::stalled_after(was.mark.as_deref(), &mark, was.stalled)
+    } else {
+        0
+    };
+    steps::save_mark_at(state, &msg.team_id, attr_s(&sk), &mark, stalled, step).await;
+    out.before = Some((sk.clone(), was));
+    if stalled == 0 {
+        return out;
+    }
+    let a = stall_answer(
+        state, run_id, github, repo_msg, repo_tasks, branch, stalled, false,
+    )
+    .await;
+    info!(run_id, repo = %format!("{owner}/{repo}"), stalled, rung = a.rung.as_str(), "A try in this repository changed nothing: the approach changes");
+    out.rung = a.rung;
+    out.nothing_left = a.nothing_left;
+    if !a.defer.is_empty() {
+        *plan_tasks =
+            plan_coverage::with_deferred_in(plan_tasks, &format!("{owner}/{repo}"), &a.defer);
+        *repo_tasks = plan_coverage::with_deferred(repo_tasks, &a.defer);
+        // The plan is kept under the repository it was made in.
+        save_checked_tasks(state, msg, run_id, plan_tasks).await;
+        for (path, why) in &a.defer {
+            add_progress_note(
+                state,
+                &msg.team_id,
+                run_id,
+                &format!("`{path}` in {owner}/{repo} {why}"),
+            )
+            .await;
+        }
+        steps::save_mark_at(state, &msg.team_id, attr_s(&sk), &mark, 0, step).await;
+        // Outage or not, what was deferred stays deferred.
+        out.before = None;
+    }
+    out
 }
 
 /// For a continuation: the planned tasks its branch doesn't do yet, as the
@@ -9658,6 +9901,7 @@ async fn run_repo_pipeline(
     _agent_memory: &mut Option<AgentMemory>,
     implement_deadline: Option<std::time::Instant>,
     log_ev: Option<&log_evidence::LogEvidence>,
+    rung: supervisor::Rung,
 ) -> Result<RepoPrResult, Box<dyn std::error::Error + Send + Sync>> {
     let repo_owner = &msg.repo_owner;
     let repo_name = &msg.repo_name;
@@ -9696,7 +9940,9 @@ async fn run_repo_pipeline(
     }
     let implemented_before = own
         .as_ref()
-        .is_some_and(|(pass, _, _)| matches!(pass.as_str(), "implement" | "security" | "pr"));
+        .is_some_and(|(pass, _, _)| matches!(pass.as_str(), "implement" | "security" | "pr"))
+        // Its stuck tasks were just deferred: what is on the branch ships.
+        || matches!(rung, supervisor::Rung::Defer | supervisor::Rung::Ship);
 
     // A later step of this run keeps the branch this run already started
     // here (its own checkpoint names it): the branch holds this run's
@@ -9788,7 +10034,7 @@ async fn run_repo_pipeline(
             msg,
             &repo_plan,
             branch_name,
-            supervisor::Rung::Continue,
+            rung,
             false,
         )
         .await
