@@ -513,6 +513,10 @@ fn the_digest_goes_to_the_owner_unless_set_and_at_its_hour() {
     assert!(!digest_due(Some(11), "America/New_York", "", NOW));
     assert!(!digest_due(Some(9), "America/New_York", "2026-12-14", NOW));
     assert!(!digest_due(None, "UTC", "", NOW));
+    // A voyage started later in the day waits for the next morning.
+    assert!(digest_due(Some(9), "America/New_York", "", NOW + 59 * 60));
+    assert!(!digest_due(Some(9), "America/New_York", "", NOW + 3600));
+    assert!(!worth_a_digest(&[], &[]));
     let (ids, names) = weekly_people(&v);
     assert_eq!(ids, vec!["USER#sam", "USER#dana"]);
     assert_eq!(names, vec!["Dana Ortiz", "Sam Lee"]);
