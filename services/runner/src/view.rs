@@ -215,7 +215,7 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
     match (r.group, r.state.as_str()) {
         (Group::NeedsYou, "awaiting_start") => {
             v.extend([("y", "start it"), ("enter", "look inside")]);
-            v.extend([("m", "move"), ("x", "cancel"), ("o", "open")]);
+            v.extend([("m", "move"), ("x", "cancel"), ("o", "web page")]);
         }
         (Group::NeedsYou, "asking") => {
             if let Some(a) = ask_of(r, asks) {
@@ -226,10 +226,10 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
                 v.push(("n", "deny"));
             }
             v.extend([("enter", "look inside"), ("s", "say")]);
-            v.extend([("t", "take over"), ("x", "cancel"), ("o", "open")]);
+            v.extend([("t", "take over"), ("x", "cancel"), ("o", "web page")]);
         }
         (Group::NeedsYou, _) => {
-            v.extend([("s", "answer"), ("enter", "look inside"), ("o", "open")]);
+            v.extend([("s", "answer"), ("enter", "look inside"), ("o", "web page")]);
         }
         (Group::Working, _) => {
             v.extend([("enter", "look inside"), ("s", "say")]);
@@ -240,10 +240,10 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
             if r.can_move {
                 v.push(("m", "move"));
             }
-            v.push(("o", "open"));
+            v.push(("o", "web page"));
         }
         (Group::Recent, _) => {
-            v.extend([("enter", "look inside"), ("s", "say"), ("o", "open")]);
+            v.extend([("enter", "look inside"), ("s", "say"), ("o", "web page")]);
             if !r.pr_url.is_empty() {
                 v.push(("p", "pull request"));
             }
@@ -481,7 +481,7 @@ fn working(r: &Row, on: bool, tw: usize, repo: &str, g: &Page) -> Vec<Line> {
     let mut out = vec![mark(on, p)
         .join(name(r, tw, w.saturating_sub(width(&secs) + 3), on, p))
         .right(Line::new().text(&secs), w)];
-    let tokens = tokens_words(r.tokens);
+    let tokens = r.new_tokens();
     let mut facts = vec![repo.to_string()];
     if r.place != "here" {
         facts.insert(0, crate::runs::place_words(&r.place));
@@ -511,7 +511,7 @@ fn working(r: &Row, on: bool, tw: usize, repo: &str, g: &Page) -> Vec<Line> {
         lead.dim(p.dot()).dim(cut(&act, room, p))
     };
     out.push(lead.right(facts, w));
-    if r.tasks_total > 0 {
+    if r.tasks_total > 0 && (r.tasks_done > 0 || !r.said.words.starts_with("Planning")) {
         let done = r.tasks_done.min(r.tasks_total);
         let bw = (w / 5).clamp(10, 24);
         let l = mark(on, p)
@@ -704,7 +704,7 @@ fn ended(
             8,
         ),
         (c.time, time_words(r.seconds), 7),
-        (c.tokens, tokens_words(r.tokens), 11),
+        (c.tokens, r.new_tokens(), 11),
     ] {
         if show {
             l = l.to(at + 2).dim(pad_left(&text, w));
@@ -1023,7 +1023,7 @@ pub fn log_head(r: &Row, w: usize, now: i64, p: &Paint) -> Vec<Line> {
         facts.push(ago_words(r.at, now));
     }
     facts.push(time_words(r.seconds));
-    facts.push(tokens_words(r.tokens));
+    facts.push(r.new_tokens());
     facts.retain(|f| !f.is_empty());
     out.push(
         Line::new()
@@ -1183,13 +1183,41 @@ fn item_lines(i: &Item, open: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
     match &i.what {
         What::Said(t) => {
             let mut out: Vec<Line> = Vec::new();
-            let mut code = false;
+            let (mut code, mut data, mut page) = (false, false, false);
             for l in t.lines() {
                 if let Some(of) = l.trim_start().strip_prefix("```") {
-                    // A plan comes whole in a fence, and is words all the same.
-                    let words =
-                        (out.is_empty() && of.is_empty()) || matches!(of.trim(), "markdown" | "md");
-                    code = !code && !words;
+                    // A plan comes as documents, each whole in a fence
+                    // ("```design.md"): words all the same, under its name.
+                    // What a program reads beside them isn't shown.
+                    let of = of.trim();
+                    let doc = of.strip_suffix(".md");
+                    if code || data {
+                        (code, data) = (false, false);
+                    } else if let Some(name) = doc {
+                        if !out.is_empty() {
+                            out.push(Line::new());
+                        }
+                        out.push(
+                            if out.is_empty() {
+                                lead(Tone::Text, p.sym("●", "*"))
+                            } else {
+                                Line::new().to(at)
+                            }
+                            .bold(upper_first(name)),
+                        );
+                        page = true;
+                    } else if of == "fix_locations" {
+                        data = true;
+                    } else if matches!(of, "markdown" | "md") || (of.is_empty() && out.is_empty()) {
+                        page = true;
+                    } else if of.is_empty() && page {
+                        page = false;
+                    } else {
+                        code = true;
+                    }
+                    continue;
+                }
+                if data {
                     continue;
                 }
                 let (head, l) = if code {
@@ -1264,15 +1292,25 @@ fn item_lines(i: &Item, open: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
             lines,
             tail,
             cut: gone,
+            full,
         } => {
             let (tone, m) = mark(*state);
-            let head = lead(tone, m).bold(verb).text(" ");
+            // A command Claude put in words is those words.
+            let said = !full.is_empty();
+            let head = if said {
+                lead(tone, m)
+            } else {
+                lead(tone, m)
+                    .bold(verb)
+                    .text(if on.is_empty() { "" } else { " " })
+            };
             let left = how
                 .w
                 .saturating_sub(head.width() + width(short) + if short.is_empty() { 1 } else { 3 });
             let whole = width(on) <= left;
             let mut out = Vec::new();
-            let first = head.text(cut(on, left.max(4), p));
+            let on1 = cut(on, left.max(4), p);
+            let first = if said { head.bold(on1) } else { head.text(on1) };
             out.push(if short.is_empty() {
                 first
             } else {
@@ -1284,8 +1322,8 @@ fn item_lines(i: &Item, open: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
                 first.text("  ").tone(t, short)
             });
             // The whole command, once it is open.
-            if open && !whole {
-                for l in wrap(on, room) {
+            if open && (said || !whole) {
+                for l in wrap(if said { full } else { on }, room) {
                     out.push(Line::new().to(at).dim(l));
                 }
             }
@@ -1308,7 +1346,7 @@ fn item_lines(i: &Item, open: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
                 &lines[..keep]
             };
             let hidden = lines.len() - shown.len() + if open { *gone } else { 0 };
-            let hides = !whole || lines.len() > keep || open;
+            let hides = said || !whole || lines.len() > keep || open;
             if hidden > 0 && *tail && keep > 0 {
                 out.push(more(hidden));
             }
@@ -1316,8 +1354,10 @@ fn item_lines(i: &Item, open: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
                 let l0 = Line::new().to(at);
                 match l {
                     Under::Text(t) if open => {
-                        let parts = wrap(t, room);
-                        out.extend(parts.into_iter().map(|t| Line::new().to(at).dim(t)));
+                        // Code keeps its indents, on a wrapped line too.
+                        let pad = (t.len() - t.trim_start().len()).min(room / 2);
+                        let parts = wrap(t.trim_start(), room - pad);
+                        out.extend(parts.into_iter().map(|t| Line::new().to(at + pad).dim(t)));
                     }
                     Under::Text(t) => out.push(l0.dim(t).fit(how.w, p)),
                     Under::Added(t) => {
@@ -1454,7 +1494,7 @@ pub fn run_page(g: &Page, r: &Row, s: &Steps) -> (Vec<Line>, usize) {
     let words = ask.as_ref().unwrap_or(&r.said.words);
     let room = w.saturating_sub(3);
     // How it goes and, when they fit, the facts on the same line.
-    let tokens = match tokens_words(r.tokens) {
+    let tokens = match r.new_tokens() {
         t if t.is_empty() => t,
         t => format!(
             "{t} {}",
@@ -1466,6 +1506,10 @@ pub fn run_page(g: &Page, r: &Row, s: &Steps) -> (Vec<Line>, usize) {
         facts.push(crate::runs::place_words(&r.place));
     }
     facts.push(tokens);
+    if r.tokens_reread > 0 {
+        let n = tokens_words(r.tokens_reread);
+        facts.push(n.replace(" tokens", " reread from cache"));
+    }
     if r.since == 0 && r.group != Group::Working {
         facts.push(ago_words(r.at, g.now));
     }
@@ -1923,7 +1967,8 @@ mod tests {
         works.plan = std::mem::take(&mut plan);
         works.task = "4".into();
         works.action = "Editing src/cart/SavedItems.tsx".into();
-        works.tokens = 416_200;
+        works.tokens = 1_216_200;
+        works.reread = 800_000;
         let mut asks = entry("r2", "FERN-131", "asking");
         asks.title = "Load the brand font from our own server".into();
         asks.action = "Claude wants to reach fonts.example.com".into();
@@ -2248,7 +2293,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        let plan = "```markdown\n## Approach\nKeep **both** lists.\n```ts\nlet a = `b`;\n```\n```";
+        let plan = "```design.md\n## Approach\nKeep **both** lists.\n```ts\nlet a = `b`;\n```\n```\n```fix_locations\n[1]\n```";
         let entries = [
             item("s1", What::Said(plan.into())),
             item(
@@ -2261,6 +2306,7 @@ mod tests {
                     lines: vec![Under::Text("one".into()), Under::Text("two".into())],
                     tail: false,
                     cut: 0,
+                    full: String::new(),
                 },
             ),
         ];
@@ -2281,7 +2327,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let all = shown(&[]);
-        assert!(all[0].ends_with("Approach"), "{all:?}");
+        assert!(all[0].ends_with("Design"), "{all:?}");
+        assert!(all.contains(&"Approach".to_string()), "{all:?}");
+        assert!(!all.contains(&"[1]".to_string()), "{all:?}");
         assert!(all.contains(&"Keep both lists.".to_string()), "{all:?}");
         assert!(all.contains(&"let a = `b`;".to_string()), "{all:?}");
         assert!(all.last().unwrap().contains("Read src/a.ts  2 lines"));
@@ -2294,7 +2342,7 @@ mod tests {
         let last = |i: usize| pages(100, 30, Paint::PLAIN)[i].1.last().unwrap().plain();
         assert_eq!(
             last(0),
-            " enter look inside   s say   t take over   x cancel   o open   l log   ? help   q quit"
+            " enter look inside   s say   t take over   x cancel   o web page   l log   ? help   q quit"
         );
         assert!(last(1).contains("y allow once   w always allow   n deny"));
         assert!(last(2).contains("p pull request"));

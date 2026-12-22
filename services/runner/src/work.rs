@@ -57,6 +57,9 @@ pub enum What {
         tail: bool,
         /// Lines left out of `lines`.
         cut: usize,
+        /// The command itself, where `on` is Claude's own words for it: shown
+        /// once the step is open.
+        full: String,
     },
     /// Something about the run itself.
     Note(State, String),
@@ -188,6 +191,76 @@ fn result_text(c: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// A command without the change of folder in front of it.
+fn past_cd(cmd: &str) -> &str {
+    let t = cmd.trim_start();
+    if !t.starts_with("cd ") {
+        return cmd;
+    }
+    let end = [t.find("&& ").map(|i| i + 3), t.find("; ").map(|i| i + 2)];
+    match end.into_iter().flatten().min() {
+        Some(i) if !t[i..].trim().is_empty() => t[i..].trim_start(),
+        _ => cmd,
+    }
+}
+
+/// CoderHelm's own tools by what they look at, never by their names.
+fn own_tool(tool: &str, arg: &str) -> (String, String) {
+    let big = |s: &str| {
+        let mut c = s.chars();
+        c.next()
+            .map(|f| f.to_uppercase().chain(c).collect::<String>())
+            .unwrap_or_default()
+    };
+    // "pull_request" is a word for a program.
+    let id = !arg.is_empty() && arg.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+    let arg = if id { words(arg) } else { arg.to_string() };
+    let known = match tool {
+        "newrelic_nrql" => "New Relic",
+        "history" => {
+            return (
+                format!("{} history", big(arg.trim_end_matches('s')))
+                    .trim()
+                    .into(),
+                String::new(),
+            )
+        }
+        "ticket_details" => "Ticket",
+        "logs_search" => "Logs",
+        "db_query" | "my_db_query" => "Database",
+        "code_search" => "Search the code",
+        "code_symbol" => "Find in the code",
+        "read_file" | "search_read" => "Open",
+        "get_decisions" => "Team decisions",
+        "recall" => "Team memory",
+        "knowledge_search" => "Team knowledge",
+        "get_plan" => "The plan",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return (known.into(), arg);
+    }
+    for (start, name) in [
+        ("newrelic_", "New Relic"),
+        ("map_", "App map"),
+        ("aws_", "AWS"),
+        ("airflow_", "Airflow"),
+        ("metrics_", "Metrics"),
+        ("waf_", "Firewall"),
+    ] {
+        if let Some(rest) = tool.strip_prefix(start) {
+            let rest = words(rest);
+            let on = if arg.is_empty() {
+                rest
+            } else {
+                format!("{rest}: {arg}")
+            };
+            return (name.into(), on);
+        }
+    }
+    (big(&words(tool)), arg)
 }
 
 /// A tool's answer in JSON as lines a person reads: "status: open". Any
@@ -404,6 +477,7 @@ impl Work {
         };
         let mut lines = Vec::new();
         let mut tail = false;
+        let mut full = String::new();
         let (verb, on, doing): (String, String, String) = match name {
             "Read" => ("Read".into(), file(self), format!("Reading {}", file(self))),
             "Edit" | "MultiEdit" | "NotebookEdit" => {
@@ -431,19 +505,15 @@ impl Work {
             "Bash" => {
                 tail = true;
                 let cmd = lines_of(s("command"));
-                // The folder it is in already says nothing.
                 let one = cmd.join(" ");
-                let one = one
-                    .strip_prefix(&format!("cd {} && ", self.cwd))
-                    .unwrap_or(&one)
-                    .to_string();
                 let what = scrub(s("description"));
-                let doing = if what.is_empty() {
-                    format!("Running {one}")
+                if what.trim().is_empty() {
+                    let one = past_cd(&one).to_string();
+                    ("Run".into(), one.clone(), format!("Running {one}"))
                 } else {
-                    what
-                };
-                ("Run".into(), one, doing)
+                    full = one;
+                    ("Run".into(), what.clone(), what)
+                }
             }
             "BashOutput" | "TaskOutput" => (
                 "Run".into(),
@@ -492,6 +562,7 @@ impl Work {
                         lines: Vec::new(),
                         tail: true,
                         cut: 0,
+                        full: String::new(),
                     },
                 );
                 self.tools.insert(id.clone(), n);
@@ -515,24 +586,26 @@ impl Work {
             n if n.starts_with("mcp__") => {
                 let mut p = n.trim_start_matches("mcp__").splitn(2, "__");
                 let server = p.next().unwrap_or("");
-                let tool = words(p.next().unwrap_or(""));
-                let who = if server == "coderhelm" {
-                    "CoderHelm".to_string()
-                } else {
-                    words(server)
-                };
+                let tool = p.next().unwrap_or("");
                 // The first thing it was asked, when that is text.
                 let arg = i
                     .as_object()
                     .and_then(|o| o.values().find_map(Value::as_str))
                     .map(|a| lines_of(a).join(" "))
                     .unwrap_or_default();
-                let on = if arg.is_empty() {
-                    tool.clone()
+                if server == "coderhelm" {
+                    let (what, on) = own_tool(tool, &arg);
+                    let doing = format!("Asking CoderHelm: {}", what.to_lowercase());
+                    (what, on, doing)
                 } else {
-                    format!("{tool}: {arg}")
-                };
-                (who.clone(), on, format!("Asking {who}: {tool}"))
+                    let (who, tool) = (words(server), words(tool));
+                    let on = if arg.is_empty() {
+                        tool.clone()
+                    } else {
+                        format!("{tool}: {arg}")
+                    };
+                    (who.clone(), on, format!("Asking {who}: {tool}"))
+                }
             }
             n => (words(n), String::new(), format!("Using {}", words(n))),
         };
@@ -574,6 +647,7 @@ impl Work {
                 lines,
                 tail,
                 cut,
+                full,
             },
         );
         self.tools.insert(id, n);
@@ -649,6 +723,7 @@ impl Work {
                 lines,
                 tail: false,
                 cut: 0,
+                full: String::new(),
             },
         );
         self.now_does("Thinking", at);
@@ -831,14 +906,33 @@ mod tests {
             [
                 "I'll read the cart first.",
                 "Read src/cart.ts [3 lines] Done",
-                "Run npm test [failed] Failed",
+                "Run Run the tests [failed] Failed",
                 "Search saveCart in src [2 lines] Done",
-                "CoderHelm recall: the wish list [] Running",
+                "Team memory the wish list [] Running",
             ]
         );
-        assert_eq!(w.doing, "Asking CoderHelm: recall");
+        assert_eq!(w.doing, "Asking CoderHelm: team memory");
         assert_eq!(w.doing_at, "2027-01-15T08:00:05.120Z");
         assert!(!format!("{:?}", w.items).contains("hidden thought"));
+    }
+
+    #[test]
+    fn commands_and_tools_are_named_in_words() {
+        assert_eq!(past_cd("cd /w/a && npm test"), "npm test");
+        assert_eq!(past_cd("cd web; ls; cd x"), "ls; cd x");
+        assert_eq!(past_cd("cd web"), "cd web");
+        let t = |tool, arg| {
+            let (a, b) = own_tool(tool, arg);
+            format!("{a} {b}").trim().to_string()
+        };
+        assert_eq!(
+            t("newrelic_nrql", "SELECT count(*) FROM Log_a"),
+            "New Relic SELECT count(*) FROM Log_a"
+        );
+        assert_eq!(t("history", "pull_request"), "Pull request history");
+        assert_eq!(t("history", "commits"), "Commit history");
+        assert_eq!(t("map_screen", "cart"), "App map screen: cart");
+        assert_eq!(t("live_lookup", ""), "Live lookup");
     }
 
     #[test]

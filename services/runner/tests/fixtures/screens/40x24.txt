@@ -127,7 +127,7 @@
  FERN-128  Let shoppers save…   12m 00s
  ⠋ Coding
    fernway/shop · 416k tokens on your
-   Claude plan
+   Claude plan · 800k reread from cache
 ───────────────────────────────────────
  Plan  3 of 7 done
  ✓ Keep saved items after sign in
@@ -137,13 +137,13 @@
 ───────────────────────────────────────
 ▎  +   const items = useSaved();
 ▎  +   return <SavedList items={items}…
- ✗ Run npm test -- cart  failed
+ ✗ Run the cart tests  failed
    RUN  cart
     saved.test.ts
      keeps the order
      moves back
    Tests  2 failed | 41 passed
- ● Run npm run typecheck
+ ● Check the types
 
  ⠋ Checking the types  12s
 ───────────────────────────────────────
@@ -152,7 +152,7 @@
  FERN-128  Let shoppers save…   12m 00s
  ⠋ Coding
    fernway/shop · 416k tokens on your
-   Claude plan
+   Claude plan · 800k reread from cache
 ───────────────────────────────────────
  Plan  3 of 7 done
  ✓ Keep saved items after sign in
@@ -161,13 +161,13 @@
  ○ Say when a saved item is sold out
 ───────────────────────────────────────
 ▎  +   return <SavedList items={items}…
- ✗ Run npm test -- cart  failed
+ ✗ Run the cart tests  failed
    RUN  cart
     saved.test.ts
      keeps the order
      moves back
    Tests  2 failed | 41 passed
- ● Run npm run typecheck
+ ● Check the types
 
  ⠋ Checking the types  12s
 ───────────────────────────────────────
@@ -188,13 +188,13 @@
    -   return null;
    +   const items = useSaved();
    +   return <SavedList items={items}…
- ✗ Run npm test -- cart  failed
+ ✗ Run the cart tests  failed
    RUN  cart
     saved.test.ts
      keeps the order
      moves back
    Tests  2 failed | 41 passed
- ● Run npm run typecheck
+ ● Check the types
 ───────────────────────────────────────
  Find › saved
  enter find   esc don't
@@ -247,4 +247,4 @@
 
 
 ───────────────────────────────────────
- s say   o open   esc back   ? help
+ s say   o web page   esc back   ? help

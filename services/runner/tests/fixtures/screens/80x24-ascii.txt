@@ -22,7 +22,7 @@
  o FERN-126  Keep the gift note when an...     planned      3m ago   58k tokens
  ... more below
 -------------------------------------------------------------------------------
- enter look inside   s say   t take over   x cancel   o open   ? help   q quit
+ enter look inside   s say   t take over   x cancel   ? help   q quit
 == asked
  CoderHelm  * Ready  Priya's MacBook - Fernway                   2 of 2 running
 -------------------------------------------------------------------------------
@@ -72,7 +72,7 @@
 
 
 -------------------------------------------------------------------------------
- enter look inside   s say   o open   p pull request   l log   ? help   q quit
+ enter look inside   s say   o web page   p pull request   ? help   q quit
 == not ready
  CoderHelm  * Not ready  Priya's MacBook - Fernway
 -------------------------------------------------------------------------------
@@ -97,7 +97,7 @@
 
 
 -------------------------------------------------------------------------------
- enter look inside   s say   o open   l log   L copy link   ? help   q quit
+ enter look inside   s say   o web page   l log   L copy link   ? help   q quit
 == nothing yet
  CoderHelm  * Ready  Priya's MacBook - Fernway
 -------------------------------------------------------------------------------
@@ -125,7 +125,8 @@
  ? help   q quit
 == inside
  FERN-128  Let shoppers save a cart for later                           12m 00s
- | Coding - fernway/shop - 416k tokens on your Claude plan
+ | Coding
+   fernway/shop - 416k tokens on your Claude plan - 800k reread from cache
    https://app.coderhelm.com/runs/detail?id=r1
 -------------------------------------------------------------------------------
  Plan  3 of 7 done
@@ -133,24 +134,24 @@
  + Add the save and move back buttons
  * Show saved items under the cart
  o Say when a saved item is sold out
- o Cover the list with tests
 -------------------------------------------------------------------------------
 >  +   const items = useSaved();
 >  +   return <SavedList items={items} />;
- x Run npm test -- cart  failed
+ x Run the cart tests  failed
    RUN  cart
     saved.test.ts
      keeps the order
      moves back
    Tests  2 failed | 41 passed
- * Run npm run typecheck
+ * Check the types
 
  | Checking the types  12s
 -------------------------------------------------------------------------------
  up down pick   enter open   e open all   s say   esc back   ? help
 == typing
  FERN-128  Let shoppers save a cart for later                           12m 00s
- | Coding - fernway/shop - 416k tokens on your Claude plan
+ | Coding
+   fernway/shop - 416k tokens on your Claude plan - 800k reread from cache
    https://app.coderhelm.com/runs/detail?id=r1
 -------------------------------------------------------------------------------
  Plan  3 of 7 done
@@ -159,15 +160,14 @@
  * Show saved items under the cart
  o Say when a saved item is sold out
 -------------------------------------------------------------------------------
->  +   const items = useSaved();
 >  +   return <SavedList items={items} />;
- x Run npm test -- cart  failed
+ x Run the cart tests  failed
    RUN  cart
     saved.test.ts
      keeps the order
      moves back
    Tests  2 failed | 41 passed
- * Run npm run typecheck
+ * Check the types
 
  | Checking the types  12s
 -------------------------------------------------------------------------------
@@ -188,13 +188,13 @@
    -   return null;
    +   const items = useSaved();
    +   return <SavedList items={items} />;
- x Run npm test -- cart  failed
+ x Run the cart tests  failed
    RUN  cart
     saved.test.ts
      keeps the order
      moves back
    Tests  2 failed | 41 passed
- * Run npm run typecheck
+ * Check the types
 -------------------------------------------------------------------------------
  Find > saved
  enter find   esc don't
@@ -247,4 +247,4 @@
 
 
 -------------------------------------------------------------------------------
- s say   o open   l log   L copy link   esc back   ? help
+ s say   o web page   l log   L copy link   esc back   ? help

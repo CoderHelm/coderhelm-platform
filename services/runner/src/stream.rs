@@ -82,6 +82,8 @@ pub struct Parser {
     /// The tokens of each answer so far, by its message id: Claude Code
     /// repeats an answer's count once per block.
     answers: HashMap<String, u64>,
+    /// Of those, the tokens read again from the cache.
+    rereads: HashMap<String, u64>,
 }
 
 /// What one tool call does, in a few words.
@@ -581,7 +583,12 @@ impl Parser {
             ("assistant", _) => {
                 let id = v["message"]["id"].as_str().unwrap_or("");
                 let n = usage_total(&v["message"]["usage"]);
+                let again = v["message"]["usage"]["cache_read_input_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
                 if !id.is_empty() && n > 0 {
+                    let kept = self.rereads.entry(id.to_string()).or_default();
+                    *kept = again.max(*kept);
                     let kept = self.answers.entry(id.to_string()).or_default();
                     *kept = n.max(*kept);
                 }
@@ -808,6 +815,12 @@ impl Parser {
     pub fn tokens_so_far(&self) -> u64 {
         let answers: u64 = self.answers.values().sum();
         answers.max(self.input_tokens + self.output_tokens)
+    }
+
+    /// Of [`Self::tokens_so_far`], the ones read again from the cache.
+    pub fn reread_so_far(&self) -> u64 {
+        let answers: u64 = self.rereads.values().sum();
+        answers.max(self.cache_read_tokens)
     }
 
     /// The highest count of one denial class.

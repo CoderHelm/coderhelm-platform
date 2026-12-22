@@ -1030,8 +1030,17 @@ fn mark(t: &Tty) -> String {
 /// Up and down move the mark, in both ways a terminal sends them.
 fn arrows_work(t: &mut Tty, when: &str) {
     for (up, down) in [("\x1b[A", "\x1b[B"), ("\x1bOA", "\x1bOB")] {
-        // Up twice and down twice: back where it stood.
-        let first = mark(t);
+        // Up twice and down twice: back where it stood, once the keys
+        // before are done with.
+        let mut first = mark(t);
+        let mut since = Instant::now();
+        while since.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(50));
+            let m = mark(t);
+            if m != first {
+                (first, since) = (m, Instant::now());
+            }
+        }
         t.press(up);
         let second = moved(t, when, |m| *m != first && !m.is_empty());
         t.press(up);

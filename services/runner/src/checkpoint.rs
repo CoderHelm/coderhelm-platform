@@ -140,7 +140,7 @@ pub fn send(
 pub enum Next {
     /// Done with it (finished, moved on, or too old): delete the copy.
     Delete,
-    /// No network: keep it for the next try.
+    /// No network, or not signed in: keep it for the next try.
     Keep,
     /// Finished, but the copy stays on this machine: the change held a
     /// value from its local files and was never sent (`crate::secrets`).
@@ -166,7 +166,7 @@ pub fn after_upload(
     };
     match r {
         Err(ApiError::EpochMoved) | Err(ApiError::Wipe(_)) => AfterUpload::Stop(Next::Delete),
-        Err(e) if e.transient() => AfterUpload::Stop(Next::Keep),
+        Err(e) if e.keeps_work() => AfterUpload::Stop(Next::Keep),
         Err(ApiError::SecretInChange(_)) => {
             AfterUpload::Finish(Outcome::Failed, SECRET_CODE.into())
         }
@@ -185,7 +185,7 @@ pub fn after_upload(
 /// What a finish's answer means for a kept round.
 pub fn after_finish<T>(r: &Result<T, ApiError>) -> Next {
     match r {
-        Err(e) if e.transient() => Next::Keep,
+        Err(e) if e.keeps_work() => Next::Keep,
         _ => Next::Delete,
     }
 }
@@ -381,6 +381,16 @@ mod tests {
             outcome: Outcome::Done,
             code: String::new(),
         }
+    }
+
+    #[test]
+    fn work_waits_while_the_sign_in_is_missing() {
+        let up: Result<Option<Verdict>, ApiError> = Err(ApiError::NotEnrolled);
+        for p in [None, Some(pending(UploadKind::Final))] {
+            assert_eq!(after_upload(&up, p.as_ref()), AfterUpload::Stop(Next::Keep));
+        }
+        assert_eq!(after_finish::<()>(&Err(ApiError::NotEnrolled)), Next::Keep);
+        assert_eq!(after_finish::<()>(&Err(ApiError::EpochMoved)), Next::Delete);
     }
 
     #[test]

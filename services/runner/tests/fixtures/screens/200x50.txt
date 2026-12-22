@@ -48,7 +48,7 @@
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   t take over   x cancel   o open   l log   L copy link   ? help   q quit
+ enter look inside   s say   t take over   x cancel   o web page   l log   L copy link   ? help   q quit
 == asked
  CoderHelm  ● Ready  Priya's MacBook · Fernway                                                                                2 of 2 running
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -99,7 +99,7 @@
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- y allow once   w always allow   n deny   enter look inside   s say   t take over   x cancel   o open   l log   ? help   q quit
+ y allow once   w always allow   n deny   enter look inside   s say   t take over   x cancel   o web page   l log   ? help   q quit
 == quiet
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -150,7 +150,7 @@
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   o open   p pull request   l log   L copy link   ? help   q quit
+ enter look inside   s say   o web page   p pull request   l log   L copy link   ? help   q quit
 == not ready
  CoderHelm  ● Not ready  Priya's MacBook · Fernway
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -201,7 +201,7 @@
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   o open   l log   L copy link   ? help   q quit
+ enter look inside   s say   o web page   l log   L copy link   ? help   q quit
 == nothing yet
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -255,7 +255,7 @@
  ? help   q quit
 == inside
  FERN-128  Let shoppers save a cart for later                                                                                        12m 00s
- ⠋ Coding · fernway/shop · 416k tokens on your Claude plan
+ ⠋ Coding · fernway/shop · 416k tokens on your Claude plan · 800k reread from cache
    https://app.coderhelm.com/runs/detail?id=r1
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  ● Coding on this Mac, 7 tasks                                                              │ Plan  3 of 7 done
@@ -276,13 +276,13 @@
 ▎  -   return null;                                                                         │
 ▎  +   const items = useSaved();                                                            │
 ▎  +   return <SavedList items={items} />;                                                  │
- ✗ Run npm test -- cart  failed                                                             │
+ ✗ Run the cart tests  failed                                                               │
    RUN  cart                                                                                │
     saved.test.ts                                                                           │
      keeps the order                                                                        │
      moves back                                                                             │
    Tests  2 failed | 41 passed                                                              │
- ● Run npm run typecheck                                                                    │
+ ● Check the types                                                                          │
                                                                                             │
  ⠋ Checking the types  12s                                                                  │
                                                                                             │
@@ -303,10 +303,10 @@
                                                                                             │
                                                                                             │
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- up down pick   enter open   e open all   s say   t take over   x cancel   o open   l log   L copy link   esc back   ? help
+ up down pick   enter open   e open all   s say   t take over   x cancel   o web page   l log   L copy link   esc back   ? help
 == typing
  FERN-128  Let shoppers save a cart for later                                                                                        12m 00s
- ⠋ Coding · fernway/shop · 416k tokens on your Claude plan
+ ⠋ Coding · fernway/shop · 416k tokens on your Claude plan · 800k reread from cache
    https://app.coderhelm.com/runs/detail?id=r1
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  ● Coding on this Mac, 7 tasks                                                              │ Plan  3 of 7 done
@@ -327,13 +327,13 @@
 ▎  -   return null;                                                                         │
 ▎  +   const items = useSaved();                                                            │
 ▎  +   return <SavedList items={items} />;                                                  │
- ✗ Run npm test -- cart  failed                                                             │
+ ✗ Run the cart tests  failed                                                               │
    RUN  cart                                                                                │
     saved.test.ts                                                                           │
      keeps the order                                                                        │
      moves back                                                                             │
    Tests  2 failed | 41 passed                                                              │
- ● Run npm run typecheck                                                                    │
+ ● Check the types                                                                          │
                                                                                             │
  ⠋ Checking the types  12s                                                                  │
                                                                                             │
@@ -376,13 +376,13 @@
    -   return null;
    +   const items = useSaved();
    +   return <SavedList items={items} />;
- ✗ Run npm test -- cart  failed
+ ✗ Run the cart tests  failed
    RUN  cart
     saved.test.ts
      keeps the order
      moves back
    Tests  2 failed | 41 passed
- ● Run npm run typecheck
+ ● Check the types
 
 
 
@@ -507,4 +507,4 @@
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- s say   o open   l log   L copy link   esc back   ? help
+ s say   o web page   l log   L copy link   esc back   ? help

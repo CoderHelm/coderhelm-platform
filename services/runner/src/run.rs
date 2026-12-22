@@ -1644,7 +1644,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     crate::runs::seen(&c.run_id, &item.summary);
                     ob.push(item.summary, item.urgent);
                 }
-                live.tell(&c.run_id, &parser.doing, parser.tokens_so_far());
+                live.tell(
+                    &c.run_id,
+                    &parser.doing,
+                    parser.tokens_so_far(),
+                    parser.reread_so_far(),
+                );
                 if journal.session_id.is_empty() && !parser.session_id.is_empty() {
                     journal.session_id = parser.session_id.clone();
                     write_journal(&journal);
