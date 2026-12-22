@@ -152,6 +152,21 @@ pub fn drop_settled(items: Vec<String>, settled: &[Refusal]) -> Vec<String> {
         .collect()
 }
 
+/// The check's findings without the planned work in a file a fix settled
+/// ([`drop_settled`]), so the pull request never lists it as not finished.
+pub fn unsettled(
+    findings: Vec<super::proof::Finding>,
+    settled: &[Refusal],
+) -> Vec<super::proof::Finding> {
+    findings
+        .into_iter()
+        .filter(|f| {
+            f.point.trim() != "planned_work"
+                || !drop_settled(vec![format!("{} {}", f.detail, f.settle)], settled).is_empty()
+        })
+        .collect()
+}
+
 /// How a planned-work round ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ran {

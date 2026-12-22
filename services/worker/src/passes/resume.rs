@@ -491,13 +491,26 @@ async fn record_synthetic_ci_failed(
         }
         None => Vec::new(),
     };
+    let payloads = synthetic_payloads(head, &failing);
+    record_synthetic(state, team_id, run_id, "ci_failed", &payloads).await;
+}
+
+/// Writes CI events of `kind` (`ci_failed`, `ci_passed`) the way a webhook
+/// does, for a result read from GitHub.
+async fn record_synthetic(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    kind: &str,
+    payloads: &[Value],
+) {
     let now = chrono::Utc::now();
-    for (i, payload) in synthetic_payloads(head, &failing).iter().enumerate() {
+    for (i, payload) in payloads.iter().enumerate() {
         let stamp = now.format("%Y%m%dT%H%M%S%.3fZ");
         let event_sk = if i == 0 {
-            format!("EVENT#{stamp}#ci_failed")
+            format!("EVENT#{stamp}#{kind}")
         } else {
-            format!("EVENT#{stamp}-{i}#ci_failed")
+            format!("EVENT#{stamp}-{i}#{kind}")
         };
         if let Err(e) = common::run_events::put(
             &state.dynamo,
@@ -506,7 +519,7 @@ async fn record_synthetic_ci_failed(
             run_id,
             &event_sk,
         )
-        .item("event_type", attr_s("ci_failed"))
+        .item("event_type", attr_s(kind))
         .item("payload", attr_s(&payload.to_string()))
         .item("processed", AttributeValue::Bool(false))
         .item("created_at", attr_s(&now.to_rfc3339()))
@@ -518,7 +531,7 @@ async fn record_synthetic_ci_failed(
         .send()
         .await
         {
-            warn!(run_id, error = %e, "Failed to write synthetic ci_failed event");
+            warn!(run_id, kind, error = %e, "Failed to write a synthetic CI event");
         }
     }
 }
@@ -2279,6 +2292,29 @@ pub async fn run(
                     &msg.run_id,
                     branch_head.as_deref(),
                     Some((&github, &repo_owner, &repo_name, &branch)),
+                )
+                .await;
+                send_delayed_resume(state, &msg, 0).await;
+                return Ok(());
+            }
+            CiVerdict::Green
+                if !super::green_fix::read(&github, &repo_owner, &repo_name, pr_number)
+                    .await
+                    .undone
+                    .is_empty() =>
+            {
+                // A round took a check's fix back on this branch: the next
+                // resume takes the passed path, which puts it back.
+                info!(
+                    run_id = msg.run_id,
+                    "CI passed on a branch where a check's fix was taken back"
+                );
+                record_synthetic(
+                    state,
+                    &msg.team_id,
+                    &msg.run_id,
+                    "ci_passed",
+                    &[serde_json::json!({ "head_sha": branch_head.as_deref().unwrap_or("") })],
                 )
                 .await;
                 send_delayed_resume(state, &msg, 0).await;
@@ -4779,11 +4815,42 @@ pub async fn run(
                 // left it red".
                 if verdict == CiVerdict::Green {
                     super::push_checks::clear_ledger(state, &msg.team_id, &msg.run_id).await;
+                    let head = branch_head.as_deref().unwrap_or("");
+                    super::held_fix::passed(state, &msg.team_id, &msg.run_id, head).await;
                 }
                 // A person's pull request ends its round here: its review,
                 // its description and its proof are theirs.
                 if super::pr_care::let_go(state, &msg.run_id, super::pr_care::End::Done).await {
                     mark_events_processed(state, &msg.run_id, &events).await;
+                    return Ok(());
+                }
+                // Green, because an earlier round took a check's fix back
+                // and loosened its test: the fix comes back first, and CI
+                // judges that (`green_fix::put_back`).
+                if super::green_fix::put_back(
+                    state,
+                    &github,
+                    &ticket_msg,
+                    (&msg.run_id, pr_number, &branch),
+                )
+                .await
+                .is_some()
+                {
+                    mark_events_processed(state, &msg.run_id, &events).await;
+                    if set_run_awaiting_ci(
+                        state,
+                        &ticket_msg,
+                        &msg.run_id,
+                        &pr_url,
+                        pr_number,
+                        &branch,
+                        &usage,
+                        wall_clock_secs(created_at, &start),
+                    )
+                    .await?
+                    {
+                        send_delayed_resume(state, &msg, 120).await;
+                    }
                     return Ok(());
                 }
             }
@@ -6329,6 +6396,26 @@ async fn run_fix_round(
                             },
                         ));
                     }
+                    // It would take back a fix the checks passed with: that
+                    // is settled, no step of this round may do it another
+                    // way. Nothing landed, so it counts as no progress, and
+                    // the ticket's owner is asked when the ticket wants the
+                    // other version (`green_fix`).
+                    if why.contains(super::green_fix::GREEN_MARK) {
+                        info!(run_id = %msg.run_id, reason = %why, "The round would take back a fix the checks passed with: it stays");
+                        super::green_fix::after_refusal(
+                            state,
+                            &ctx.github,
+                            &ctx.ticket_msg,
+                            &msg.run_id,
+                            pr.branch,
+                            &why,
+                        )
+                        .await;
+                        super::round::start_clean(&gh, &mut round).await;
+                        super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                        return Ok(RoundEnd::Done { files: 0 });
+                    }
                     round_fault(
                         state,
                         msg,
@@ -6467,7 +6554,7 @@ async fn round_fault(
     // A change refused for undoing an earlier review fix: the next step is
     // told why, so it keeps that fix or says why it must go
     // (`round_agree::undoes`).
-    if why.contains(super::round_agree::UNDO_MARK) {
+    if why.contains(super::round_agree::UNDO_MARK) || why.contains(super::green_fix::LOOSEN_MARK) {
         round
             .feedback
             .push_str(&format!("\n\nYour last change wasn't landed: {why}."));
@@ -7452,19 +7539,54 @@ async fn start_planned_work(
         t.extend(review_settled(state, msg).await);
         t
     };
+    // Nor what a fix the checks passed with replaced: its owner is asked
+    // instead (`green_fix`). The check's own findings are settled there.
+    let listed: Vec<super::proof::Finding> = items
+        .into_iter()
+        .map(|detail| super::proof::Finding {
+            point: "planned_work".into(),
+            detail,
+            ..Default::default()
+        })
+        .collect();
+    let all = listed.len();
+    let kept = if listed.is_empty() {
+        None
+    } else {
+        super::green_fix::for_branch(state, &ctx.github, &ctx.ticket_msg, &msg.run_id, pr.branch)
+            .await
+    };
+    let listed = match &kept {
+        Some(kept) => {
+            super::green_fix::settle(
+                state,
+                &ctx.github,
+                &ctx.ticket_msg,
+                &msg.run_id,
+                kept,
+                listed,
+            )
+            .await
+        }
+        None => listed,
+    };
+    let settled_green = listed.len() < all;
+    let items: Vec<String> = listed.into_iter().map(|f| f.detail).collect();
     let sorted = super::round_agree::sort(
         &items,
         &taken,
         &super::stop_judge::acceptance(&ctx.ticket_msg.body),
     );
-    if !sorted.skipped.is_empty() {
-        super::add_progress_note(
-            state,
-            &msg.team_id,
-            &msg.run_id,
-            &super::round_agree::skipped_note(&sorted.skipped),
-        )
-        .await;
+    if !sorted.skipped.is_empty() || settled_green {
+        if !sorted.skipped.is_empty() {
+            super::add_progress_note(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                &super::round_agree::skipped_note(&sorted.skipped),
+            )
+            .await;
+        }
         let left: Vec<super::proof::Finding> = sorted
             .build
             .iter()
@@ -7564,6 +7686,7 @@ async fn recheck_planned_work(
         &mut evidence,
         &ctx.provider,
         &mut ctx.usage,
+        &msg.run_id,
     )
     .await
     .map(|f| super::proof::drop_settled_generated(f, &settled))?;
@@ -7698,15 +7821,15 @@ async fn after_planned_round(
     };
     let before = finish_planned::listed(&body);
     let _ = super::update_pass(state, &msg.team_id, &msg.run_id, "review").await;
+    let (settled, refused) = finish_planned::split_undone(refused);
     let section = recheck_planned_work(state, msg, ctx, pr)
         .await
-        .map(|f| super::proof::unfinished_section(&f));
+        .map(|f| super::proof::unfinished_section(&finish_planned::unsettled(f, &settled)));
     let after = section.as_deref().map(finish_planned::listed);
     // The files a review fix settled, which this round was refused for
     // undoing: planned work in them is the review's decision, not work left.
     // A plan and a review that disagree end in the review's favour, never in
     // two stalled rounds and a stop.
-    let (settled, refused) = finish_planned::split_undone(refused);
     let after = after.map(|a| finish_planned::drop_settled(a, &settled));
     let refused = refused.as_slice();
     // Work that needs a change still open is not this round's to finish:

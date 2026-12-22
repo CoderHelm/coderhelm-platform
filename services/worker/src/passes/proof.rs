@@ -155,6 +155,9 @@ pub struct RunEvidence {
     /// lockfile, as the settle stage recorded it (`settle::Record`). Empty
     /// when none ran.
     pub audits: Vec<String>,
+    /// The fixes on the pull request that a failing check needed and that
+    /// turned it green, one line each (`green_fix::Kept::for_judge`).
+    pub check_fixes: Vec<String>,
 }
 
 /// What the sandbox came to on the run's last check: the kinds of check it
@@ -386,6 +389,7 @@ impl RunEvidence {
              ## Dependency audit run in the sandbox on this head (recorded by CoderHelm, not the coder)\n{}\n\
              ## Checks the repository's CI runs on this pull request\n{}\n\n\
              ## Environments the diff changes (read from its file paths)\n{}\n\n\
+             ## Fixes a failing check needed (every check passed after each)\n{}\n\n\
              ## The coder's evidence notes (they become the PR description's evidence)\n{}\n",
             list(&sources, "(none connected)"),
             list(&lookups, "(no lookups were made)"),
@@ -395,6 +399,10 @@ impl RunEvidence {
             match self.environments.as_slice() {
                 [] => "(none)".to_string(),
                 e => e.join(", "),
+            },
+            match self.check_fixes.as_slice() {
+                [] => "(none)".to_string(),
+                f => f.join("\n"),
             },
             match self.notes.trim() {
                 "" => "(the coder wrote none)",
@@ -845,7 +853,9 @@ pub const JUDGE_SYSTEM: &str = "You check a code change before its pull request 
      19. planned_work: a task in the plan's task checklist (below the plan) that the diff doesn't \
      do, or does only in part (a file it creates as an empty shell, a step it skips). Name the \
      task and its file. Not a miss for a task the checklist marks optional, nor for a generated \
-     file listed under \"Generated files their generator settled\". Planned work is never a note \
+     file listed under \"Generated files their generator settled\", nor for what a fix listed \
+     under \"Fixes a failing check needed\" changed: a check refused the planned version, so the \
+     fix's version stays and is no deviation. Planned work is never a note \
      for later: it is sent back to the coder, and the pull request stays a draft until it is \
      done.\n\
      20. real_data: the change affects stored data and a read-only data source is connected. A \
@@ -1898,6 +1908,7 @@ pub async fn judge(
     evidence: &mut RunEvidence,
     provider: &ModelProvider,
     usage: &mut TokenUsage,
+    run_id: &str,
 ) -> Option<Vec<Finding>> {
     let diff = match github
         .get_diff(&msg.repo_owner, &msg.repo_name, &msg.base_branch, branch)
@@ -1932,6 +1943,9 @@ pub async fn judge(
             return None;
         }
     };
+    // What a failing check needed is no deviation from the plan.
+    let kept = super::green_fix::for_branch(state, github, msg, run_id, branch).await;
+    evidence.check_fixes = kept.as_ref().map(|k| k.for_judge()).unwrap_or_default();
     let evidence = &*evidence;
     let prompt = judge_prompt(
         &msg.title,
@@ -1958,7 +1972,12 @@ pub async fn judge(
                     "Proof check reply was unreadable"
                 );
             }
-            parsed
+            match (parsed, &kept) {
+                (Some(found), Some(kept)) => {
+                    Some(super::green_fix::settle(state, github, msg, run_id, kept, found).await)
+                }
+                (found, _) => found,
+            }
         }
         Err(e) => {
             warn!(error = %e, "Proof check errored");
@@ -2084,6 +2103,7 @@ pub async fn prove(
                 evidence,
                 w.provider,
                 usage,
+                w.run_id,
             )
             .await
             .map(|f| drop_settled_generated(f, w.generated));
