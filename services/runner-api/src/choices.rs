@@ -187,7 +187,7 @@ impl ChoicesPatch {
         }
         for m in [&self.plan_model, &self.code_model].into_iter().flatten() {
             if !model_ok(m) {
-                return Some("A model is written as its id, like claude-opus-5-5, or team.");
+                return Some("A model is written as its id, like claude-opus-5-6, or team.");
             }
         }
         if self
@@ -471,13 +471,13 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "plan-model",
         label: "Planning model",
-        help: "The model plans here use: team (your team's planning model) or a model id like claude-opus-5-5.",
+        help: "The model plans here use: team (your team's planning model) or a model id like claude-opus-5-6.",
         kind: Kind::Model,
     },
     Setting {
         key: "code-model",
         label: "Coding model",
-        help: "The model coding here uses: team (your team's coding model) or a model id like claude-opus-5-5.",
+        help: "The model coding here uses: team (your team's coding model) or a model id like claude-opus-5-6.",
         kind: Kind::Model,
     },
     Setting {
@@ -599,7 +599,7 @@ pub fn parse(key: &str, value: &str) -> Result<ChoicesPatch, String> {
         }
         Kind::Model => {
             if value.trim().is_empty() || !model_ok(value) {
-                return Err(bad("team or a model id like claude-opus-5-5"));
+                return Err(bad("team or a model id like claude-opus-5-6"));
             }
             let m = Some(value.trim().to_string());
             match s.key {

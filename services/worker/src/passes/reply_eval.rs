@@ -709,7 +709,7 @@ async fn live_model_writes_the_replies() {
             let mut usage = crate::models::TokenUsage::default();
             crate::agent::anthropic::converse_json(
                 &self.0,
-                &std::env::var("REPLY_EVAL_MODEL").unwrap_or_else(|_| "claude-sonnet-5-5".into()),
+                &std::env::var("REPLY_EVAL_MODEL").unwrap_or_else(|_| "claude-sonnet-5-6".into()),
                 system,
                 prompt,
                 schema,

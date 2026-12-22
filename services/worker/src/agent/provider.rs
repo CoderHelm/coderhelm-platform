@@ -128,13 +128,13 @@ impl ModelProvider {
             .get("primary_model")
             .and_then(|v| v.as_s().ok())
             .map(|m| common::model_ids::current(m).to_string())
-            .unwrap_or_else(|| "claude-sonnet-5-5".to_string());
+            .unwrap_or_else(|| "claude-sonnet-5-6".to_string());
         let heavy_saved = item.get("heavy_model").and_then(|v| v.as_s().ok());
         let heavy_model_chosen = heavy_saved.is_some_and(|m| !m.trim().is_empty());
         let heavy_model = heavy_saved
             .filter(|m| !m.trim().is_empty())
             .map(|m| common::model_ids::current(m).to_string())
-            .unwrap_or_else(|| "claude-opus-5-5".to_string());
+            .unwrap_or_else(|| "claude-opus-5-6".to_string());
         let plan_model = common::plan_model::chosen(
             item.get("plan_model")
                 .and_then(|v| v.as_s().ok())
@@ -343,11 +343,14 @@ impl ModelProvider {
     }
 }
 
-/// The model the route below was measured on and held its quality
-/// (`passes/model_route_eval.rs`): medium tickets passed 20/20 on both. Review
-/// writing ran here too until it was counted a judgment step (it decides what
-/// a review holds the merge on); it is back on the strongest model.
-pub const MEASURED_LIGHT_MODEL: &str = "claude-sonnet-5-5";
+/// The lighter model the route below runs on. The route was measured on
+/// Sonnet 5.5 (`passes/model_route_eval.rs`): medium tickets passed 20/20 on
+/// it and on Opus 5.5. It now runs on Sonnet 5.6, the Sonnet that replaced
+/// it at the same price; `route_implement_live` is the measurement to repeat
+/// on it. Review writing ran here too until it was counted a judgment step
+/// (it decides what a review holds the merge on); it is back on the
+/// strongest model.
+pub const MEASURED_LIGHT_MODEL: &str = "claude-sonnet-5-6";
 
 /// Which model writes a team's reviews. `MeasuredLight` (the default, and
 /// what any value but `strongest` reads as) writes them on
@@ -835,39 +838,39 @@ mod client_tests {
     #[test]
     fn a_ticket_triaged_small_still_plans_on_the_planning_model() {
         // A small ticket codes on the primary model; its plan doesn't move.
-        let p = provider("claude-opus-5-5", false);
+        let p = provider("claude-opus-5-6", false);
         assert_eq!(p.implement_model_id("simple"), "claude-haiku-4-5");
-        assert_eq!(p.plan_model_id(), "claude-opus-5-5");
+        assert_eq!(p.plan_model_id(), "claude-opus-5-6");
         // Nor does a model an earned-budget strategy recorded: the code
         // runs on the team's own route, the plan on the planning model.
         assert_eq!(
-            p.implement_model_for(Some("claude-sonnet-5-5"), "complex"),
-            "claude-opus-5-5"
+            p.implement_model_for(Some("claude-sonnet-5-6"), "complex"),
+            "claude-opus-5-6"
         );
-        assert_eq!(p.plan_model_id(), "claude-opus-5-5");
+        assert_eq!(p.plan_model_id(), "claude-opus-5-6");
         // The team's own planning model, with the next best behind it.
         let fable = ModelProvider {
             plan_model: "claude-fable-5-1".into(),
-            ..provider("claude-opus-5-5", false)
+            ..provider("claude-opus-5-6", false)
         };
         assert_eq!(fable.plan_model_id(), "claude-fable-5-1");
         assert_eq!(
             fable.plan_ladder(),
-            vec!["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"]
+            vec!["claude-fable-5-1", "claude-opus-5-6", "claude-sonnet-5-6"]
         );
     }
 
     #[test]
     fn measured_routes_run_light_unless_the_team_chose_its_heavy_model() {
-        let default = provider("claude-opus-5-5", false);
+        let default = provider("claude-opus-5-6", false);
         // Judgment steps are on the strongest configured model always.
-        assert_eq!(default.review_model_id(), "claude-opus-5-5");
-        assert_eq!(default.judgment_model_id(), "claude-opus-5-5");
+        assert_eq!(default.review_model_id(), "claude-opus-5-6");
+        assert_eq!(default.judgment_model_id(), "claude-opus-5-6");
         assert_eq!(default.implement_model_id("medium"), MEASURED_LIGHT_MODEL);
         // Unmeasured routes keep their models: the critic and complex
         // tickets on heavy, simple tickets on primary.
-        assert_eq!(default.heavy_model_id(), "claude-opus-5-5");
-        assert_eq!(default.implement_model_id("complex"), "claude-opus-5-5");
+        assert_eq!(default.heavy_model_id(), "claude-opus-5-6");
+        assert_eq!(default.implement_model_id("complex"), "claude-opus-5-6");
         assert_eq!(default.implement_model_id("simple"), "claude-haiku-4-5");
 
         // A team that set its heavy model keeps it everywhere.
@@ -900,14 +903,14 @@ mod client_tests {
             ReviewRoute::parse(Some("strongest")),
             ReviewRoute::Strongest
         );
-        let mut p = provider("claude-opus-5-5", false);
-        assert_eq!(p.review_model_id(), "claude-opus-5-5");
+        let mut p = provider("claude-opus-5-6", false);
+        assert_eq!(p.review_model_id(), "claude-opus-5-6");
         p.review_route = ReviewRoute::MeasuredLight;
         // The review is written on the measured model; every judgment step,
         // the critic's included (it runs on the heavy model), stays.
         assert_eq!(p.review_model_id(), MEASURED_LIGHT_MODEL);
-        assert_eq!(p.judgment_model_id(), "claude-opus-5-5");
-        assert_eq!(p.heavy_model_id(), "claude-opus-5-5");
+        assert_eq!(p.judgment_model_id(), "claude-opus-5-6");
+        assert_eq!(p.heavy_model_id(), "claude-opus-5-6");
         let src = include_str!("../passes/review_agent.rs");
         assert!(src.contains("provider::converse_simple(\n        state,\n        provider,\n        provider.heavy_model_id(),"));
     }

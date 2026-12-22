@@ -964,7 +964,7 @@ fn key_part(s: &str) -> String {
     }
 }
 
-/// Attribute name of a per-model counter, e.g. `model#claude-opus-5-5#cache_read`.
+/// Attribute name of a per-model counter, e.g. `model#claude-opus-5-6#cache_read`.
 pub fn model_attr(model_id: &str, field: &str) -> String {
     format!("model#{}#{field}", key_part(&normalize_model(model_id)))
 }

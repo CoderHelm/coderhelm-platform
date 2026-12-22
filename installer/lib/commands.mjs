@@ -478,7 +478,7 @@ export function modelCheckVerdict(results, required, skip = false) {
 /** The models to test: the release's, plus the config's own (each with its Bedrock ids). */
 export function modelTargets(manifest, cfg) {
   const names = [...(manifest.calls ?? [])];
-  for (const m of [cfg.models?.primary ?? "claude-opus-5-5", cfg.models?.light ?? "claude-sonnet-5-5"]) {
+  for (const m of [cfg.models?.primary ?? "claude-opus-5-6", cfg.models?.light ?? "claude-sonnet-5-6"]) {
     if (!names.includes(m)) names.push(m);
   }
   return names.map((model) => ({ model, bedrock_ids: manifest.bedrock?.[model] ?? {} }));

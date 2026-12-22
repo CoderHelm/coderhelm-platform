@@ -1288,7 +1288,7 @@ fn replay_live() {
         return;
     }
     let key = std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY");
-    let model = std::env::var("REPLAY_MODEL").unwrap_or_else(|_| "claude-opus-5-5".into());
+    let model = std::env::var("REPLAY_MODEL").unwrap_or_else(|_| "claude-opus-5-6".into());
     let (trials, failures) = replay_all(Some(&LiveModel { key, model }));
     assert!(trials > 0);
     assert!(
@@ -1346,7 +1346,7 @@ fn replay_record() {
         return;
     }
     let key = std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY");
-    let model = std::env::var("REPLAY_MODEL").unwrap_or_else(|_| "claude-opus-5-5".into());
+    let model = std::env::var("REPLAY_MODEL").unwrap_or_else(|_| "claude-opus-5-6".into());
     let live = LiveModel { key, model };
     for entry in std::fs::read_dir(cases_dir()).unwrap().flatten() {
         let path = entry.path();
