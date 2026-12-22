@@ -576,6 +576,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::run_takeover::give_back),
         )
         .route(
+            "/runs/:run_id/takeover/patch",
+            get(routes::run_takeover::patch),
+        )
+        .route(
             "/runs/:run_id/takeover/input",
             post(routes::run_takeover::input),
         )

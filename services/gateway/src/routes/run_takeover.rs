@@ -7,6 +7,7 @@
 //!   person may take it.
 //! - `POST .../takeover`, `POST .../giveback`
 //! - `POST .../takeover/input`: what the holder types.
+//! - `GET .../takeover/patch`: changes that couldn't go on the branch.
 //! - `GET` and `PUT /api/settings/cloud-takeover`: the team's switch and
 //!   times (admins).
 //!
@@ -100,6 +101,8 @@ fn shown(h: &Hold, claims: &Claims, policy: Policy, possible: bool) -> Value {
         "active": h.active(),
         "stage": h.stage,
         "by": h.by_name,
+        "may_end": h.active() && may_end(h, claims),
+        "patch": !h.active() && !h.save_problem.is_empty() && h.held_at > 0,
         "yours": !h.id.is_empty() && h.by == claims.sub,
         "since": h.held_at,
         "ends_at": h.ends_at,
@@ -114,6 +117,11 @@ fn shown(h: &Hold, claims: &Claims, policy: Policy, possible: bool) -> Value {
         "files": h.files,
         "limits": limits,
     })
+}
+
+/// The holder gives it back, or an admin for them.
+fn may_end(h: &Hold, claims: &Claims) -> bool {
+    claims.require_role(1).is_ok() && (h.by == claims.sub || claims.role_level() >= 3)
 }
 
 async fn read(state: &AppState, team: &str, run_id: &str) -> Result<Hold, Refusal> {
@@ -199,6 +207,12 @@ async fn take_with(
             "The team's monthly limit is reached, so no machine can start.",
         ));
     }
+    if common::billing::gate::build_gate(team).await.is_some() {
+        return Err(refuse(
+            StatusCode::TOO_MANY_REQUESTS,
+            "The team's build minutes for this month are used, so no machine can start.",
+        ));
+    }
     let working = matches!(
         common::steer::route_for(text("status"), 0),
         Ok(common::steer::Route::Live)
@@ -262,7 +276,7 @@ pub async fn give_back(
     let team = &claims.team_id;
     let before = read(&state, team, &run_id).await?;
     let theirs = before.by == claims.sub;
-    if before.active() && !theirs && claims.role_level() < 3 {
+    if before.active() && !may_end(&before, &claims) {
         return Err(refuse(
             StatusCode::FORBIDDEN,
             &format!(
@@ -287,6 +301,33 @@ pub async fn give_back(
     tell_worker(&state, team, &run_id).await?;
     let p = policy(&state, team).await;
     Ok(Json(shown(&h, &claims, p, machines(&state).is_some())))
+}
+
+/// GET /api/runs/:run_id/takeover/patch: the changes of the last hold that
+/// couldn't go on the branch.
+pub async fn patch(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(run_id): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    may_steer(&claims)?;
+    let team = &claims.team_id;
+    let h = read(&state, team, &run_id).await?;
+    let gone = || {
+        refuse(
+            StatusCode::NOT_FOUND,
+            "No changes are kept for this takeover.",
+        )
+    };
+    if h.id.is_empty() {
+        return Err(gone());
+    }
+    let key = hold::patch_key(team, &run_id, &h.id);
+    let text: Option<String> = super::local_runs::tables(&state)
+        .blob(&key)
+        .await
+        .map_err(|e| broken("the kept changes weren't read", &run_id, e))?;
+    Ok(Json(json!({ "patch": text.ok_or_else(gone)? })))
 }
 
 #[derive(Debug, Deserialize)]

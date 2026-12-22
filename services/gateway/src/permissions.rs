@@ -467,6 +467,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "run_takeover::take",
             "run_takeover::give_back",
             "run_takeover::input",
+            "run_takeover::patch",
             "api::reset_and_rerun",
             "api::re_review_run",
             "api::cancel_run",

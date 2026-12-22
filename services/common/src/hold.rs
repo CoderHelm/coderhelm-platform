@@ -348,6 +348,11 @@ impl Hold {
     }
 }
 
+/// Where a hold's changes are kept when they couldn't be committed.
+pub fn patch_key(team: &str, run: &str, hold: &str) -> String {
+    crate::local_runs::store::Tables::blob_key(team, run, 0, &format!("hold-{hold}"))
+}
+
 /// The audit log's words.
 pub const AUDIT_TAKEN: &str = "cloud_run_taken_over";
 pub const AUDIT_BACK: &str = "cloud_run_given_back";

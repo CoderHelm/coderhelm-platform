@@ -46,11 +46,6 @@ fn ticket_key(team: &str, run: &str) -> String {
     Tables::blob_key(team, run, 0, "hold-ticket")
 }
 
-/// Where a hold's changes are kept when they couldn't be committed.
-pub(crate) fn patch_key(team: &str, run: &str, hold: &str) -> String {
-    Tables::blob_key(team, run, 0, &format!("hold-{hold}"))
-}
-
 fn next_tick(team: &str, run: &str) -> TickMessage {
     TickMessage {
         team_id: team.into(),
@@ -517,7 +512,7 @@ async fn save(
                 return again(state, holds, h, team, run_id, &why).await;
             }
             // Nobody to ask: kept to download before the machine goes.
-            let key = patch_key(team, run_id, &h.id);
+            let key = common::hold::patch_key(team, run_id, &h.id);
             if let Err(e) = tables(state).put_blob(&key, &c.patch).await {
                 let room =
                     h.ends_at + i64::from(limits.life_secs()) - i64::from(limits.max_min) * 60;
@@ -835,6 +830,15 @@ async fn go_on(state: &WorkerState, h: &Hold, team: &str, run_id: &str) -> Resul
         ),
     )
     .await;
+    // Its minutes count as build minutes, against the same limits.
+    if h.held_at > 0 {
+        common::billing::counter::count_build(
+            &format!("hold-{}", h.id),
+            Some(h.held_at * 1000),
+            Some(h.stage_at * 1000),
+        )
+        .await;
+    }
     // An agent that never stopped is still working: it goes on by itself,
     // or says so in `agent_stopped`.
     if h.held_at == 0 && h.was_working && !h.agent_stopped {
