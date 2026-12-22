@@ -1602,6 +1602,7 @@ mod reproduce;
 mod resolve;
 mod resolved;
 pub mod restack;
+pub mod restart_gate;
 pub mod resume;
 mod review;
 pub mod review_acceptance;
@@ -12564,6 +12565,29 @@ async fn end_with(
         None => cause,
     };
 
+    // Steps that stopped making progress after every try an update gives:
+    // the end says so, and promises no further try.
+    let spent = match &cause {
+        common::run_fail::Cause::Error(e) => {
+            let c = common::run_recovery::classify(e);
+            recover::stall_spent(state, &msg.team_id, run_id, &c).await
+        }
+        _ => None,
+    };
+    let cause = match &spent {
+        Some(why) => {
+            own_problems::alert(state, &msg.team_id, run_id, "run_stalled", why).await;
+            common::run_fail::Cause::Stopped {
+                reason: why,
+                stop: common::run_ending::Stopped {
+                    reason: common::run_ending::Stop::Guard { why: why.clone() },
+                    tried: common::run_ending::Tried::default(),
+                },
+            }
+        }
+        None => cause,
+    };
+
     // The one failed-status write: reason, and the pass the record names.
     // A tooling failure (the run's own environment) also records its kind
     // and the exact command and error, for the run page.
@@ -13244,6 +13268,23 @@ async fn open_pr_for_ticket(
                 .as_str()
                 .is_some_and(|f| f.eq_ignore_ascii_case(&repo)),
         })
+    })
+}
+
+/// The number of an open pull request in `prs` that names the ticket and
+/// isn't on one of the run's own branches (`own_branch`, or that name with a
+/// repository's suffix).
+pub(crate) fn naming_pr(prs: &serde_json::Value, ticket: &str, own_branch: &str) -> Option<u64> {
+    prs.as_array()?.iter().find_map(|p| {
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+        let head = text(&p["head"]["ref"]);
+        let own = !own_branch.is_empty() && head.starts_with(own_branch);
+        (!own
+            && [&head, &text(&p["title"]), &text(&p["body"])]
+                .iter()
+                .any(|t| mentions_ticket(t, ticket)))
+        .then(|| p["number"].as_u64())
+        .flatten()
     })
 }
 
