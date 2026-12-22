@@ -2098,6 +2098,11 @@ async fn handle_pull_request(
         queue_customer_guard(state, payload, installation_id, team_id).await;
     }
 
+    // The simulator proof's label was added: it runs now, not at the next look.
+    if action == "labeled" {
+        super::expo_proof::on_label(state, payload, team_id).await;
+    }
+
     // A security fix's pull request closed or reopened (CoderHelm's, or a
     // bot's it adopted): its findings follow at once, before any return
     // below. The worker's sweep catches a delivery that never arrives.

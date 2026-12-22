@@ -37,7 +37,7 @@ fn internal(context: &str, e: String) -> (StatusCode, Json<Value>) {
     )
 }
 
-fn repo_of(owner: &str, name: &str) -> Result<String, (StatusCode, Json<Value>)> {
+pub(super) fn repo_of(owner: &str, name: &str) -> Result<String, (StatusCode, Json<Value>)> {
     let repo = format!("{owner}/{name}");
     let ok = repo.len() <= 200
         && !repo.contains("..")

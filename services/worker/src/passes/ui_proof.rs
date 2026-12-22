@@ -57,7 +57,7 @@ pub(crate) async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Op
     State::from_json(item.get(ui::FIELD)?.as_s().ok()?)
 }
 
-async fn save(state: &WorkerState, team_id: &str, run_id: &str, st: &State) {
+pub(super) async fn save(state: &WorkerState, team_id: &str, run_id: &str, st: &State) {
     if run_id.is_empty() {
         return;
     }
@@ -182,10 +182,11 @@ async fn ci_job(gh: &GitHubClient, owner: &str, repo: &str, head: &str) -> Optio
         })
 }
 
-/// Asks the team's model for the scenarios.
-async fn write_scenarios(
+/// Asks the team's model for the scenarios, under `system`'s rules.
+pub(super) async fn write_scenarios(
     state: &WorkerState,
     team_id: &str,
+    system: &str,
     prompt: &str,
 ) -> Result<serde_json::Value, String> {
     let provider = crate::agent::provider::ModelProvider::load_for_team(
@@ -199,7 +200,7 @@ async fn write_scenarios(
     crate::agent::anthropic::converse_json(
         &provider.client(),
         provider.judgment_model_id(),
-        scenario::SYSTEM,
+        system,
         prompt,
         &scenario::schema(),
         true,
@@ -277,6 +278,10 @@ pub(crate) async fn prove(
         return (kept, false);
     }
     let repo_full = format!("{}/{}", p.owner, p.repo);
+    // An app proved on a simulator has no page for a browser to open.
+    if super::ui_proof_expo::connected(state, p.team_id, &repo_full).await {
+        return (kept, false);
+    }
     let access = super::preview::load_access(state, p.team_id, &repo_full).await;
     let required = access.as_ref().is_some_and(|(a, _)| a.ui_proof_required);
     let head = pv.head.clone();
@@ -333,7 +338,7 @@ pub(crate) async fn prove(
         .map(|(path, _, patch)| format!("--- {path}\n{patch}\n"))
         .collect();
     let prompt = scenario::prompt(&criteria, &map, &routes, &diff, MAX_DIFF);
-    let answer = match write_scenarios(state, p.team_id, &prompt).await {
+    let answer = match write_scenarios(state, p.team_id, scenario::SYSTEM, &prompt).await {
         Ok(v) => v,
         Err(why) => {
             warn!(run_id = p.run_id, %why, "UI proof: no scenarios");

@@ -935,6 +935,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 "Stalled releases done"
             );
         }
+        models::WorkerMessage::ExpoProof(msg) => {
+            passes::ui_proof_expo::run(&state, &msg).await;
+        }
         models::WorkerMessage::CustomerGuard(msg) => {
             // A check the guard could not set is tried again later; until it
             // is set the pull request is not merged.

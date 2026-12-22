@@ -231,7 +231,7 @@ impl Step {
         }
     }
 
-    fn check(&self) -> Result<(), String> {
+    pub(super) fn check(&self) -> Result<(), String> {
         match self {
             Step::Goto { path } => path_ok(path),
             Step::Click { target } | Step::Check { target } => target.check(),

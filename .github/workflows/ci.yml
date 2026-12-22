@@ -765,7 +765,7 @@ jobs:
       # changes what CoderHelm's adapter relies on fails here. CoderHelm's
       # own detectors (screens, services, calls, infra) are tested beside it,
       # and so are the UI proof driver's own rules (no browser here).
-      - run: node --test services/worker/floorplan/driver.test.mjs services/worker/floorplan/coderhelm.test.mjs services/worker/floorplan/coderhelm/flows.test.mjs services/worker/ui_proof/driver.test.mjs
+      - run: node --test services/worker/floorplan/driver.test.mjs services/worker/floorplan/coderhelm.test.mjs services/worker/floorplan/coderhelm/flows.test.mjs services/worker/ui_proof/driver.test.mjs services/worker/ui_proof/expo.test.mjs
 
   mcp-proxy:
     name: MCP Proxy (Node)
