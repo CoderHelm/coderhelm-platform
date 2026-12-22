@@ -2481,6 +2481,32 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_leaves_a_claude_that_is_not_the_runs_alone() {
+        // Two programs named `claude`: the run's, and one a person has open.
+        let dir = std::env::temp_dir().join(format!("ch-two-claudes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("claude");
+        std::os::unix::fs::symlink("/bin/sleep", &bin).unwrap();
+        let open = || {
+            Command::new(&bin)
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let (mut theirs, mut ours) = (open(), open());
+        kill_group(&mut ours, Duration::from_millis(300));
+        let ended = ours.try_wait().unwrap().is_some();
+        std::thread::sleep(Duration::from_millis(300));
+        let survived = theirs.try_wait().unwrap().is_none();
+        let _ = theirs.kill();
+        let _ = theirs.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ended);
+        assert!(survived);
+    }
+
+    #[test]
     fn a_person_who_stops_a_run_does_not_wait_long() {
         assert_eq!(grace(Signal::Stop), STOP_GRACE);
         assert_eq!(grace(Signal::EpochMoved), STOP_GRACE);
