@@ -97,7 +97,10 @@ fn shown(h: &Hold, claims: &Claims, policy: Policy, possible: bool) -> Value {
         "stage": h.stage,
         "by": h.by_name,
         "may_end": h.active() && may_end(h, claims),
-        "patch": !h.active() && !h.save_problem.is_empty() && h.held_at > 0,
+        "patch": !h.active()
+            && !h.save_problem.is_empty()
+            && h.held_at > 0
+            && may_end(h, claims),
         "yours": !h.id.is_empty() && h.by == claims.sub,
         "since": h.held_at,
         "ends_at": h.ends_at,
@@ -114,7 +117,8 @@ fn shown(h: &Hold, claims: &Claims, policy: Policy, possible: bool) -> Value {
     })
 }
 
-/// The holder gives it back, or an admin for them.
+/// The holder, or an admin for them: who gives it back, and who may read
+/// changes that weren't committed.
 fn may_end(h: &Hold, claims: &Claims) -> bool {
     claims.require_role(1).is_ok() && (h.by == claims.sub || claims.role_level() >= 3)
 }
@@ -316,6 +320,13 @@ pub async fn patch(
     };
     if h.id.is_empty() {
         return Err(gone());
+    }
+    // A secret in them is one of the reasons they weren't committed.
+    if !may_end(&h, &claims) {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Only the person who made these changes or an admin can read them.",
+        ));
     }
     let key = hold::patch_key(team, &run_id, &h.id);
     let text: Option<String> = super::local_runs::tables(&state)

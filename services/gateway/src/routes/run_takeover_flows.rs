@@ -297,3 +297,146 @@ async fn another_teams_machine_answers_nobody_else() {
             .await;
     assert!(got.is_err());
 }
+
+#[tokio::test]
+async fn who_took_it_and_gave_it_back_is_on_record_and_no_secret_is() {
+    let w = world(true).await;
+    let dana = w.who(TEAM, DANA, "member");
+    assert_eq!(w.take_as(&dana).await, StatusCode::OK);
+    let note = format!("The key is {}.", secret());
+    let back = |c: Claims, note: String| {
+        give_back(
+            State(w.state.clone()),
+            Extension(c),
+            Path(RUN.to_string()),
+            Json(GiveBack { note }),
+        )
+    };
+    // Somebody else on the team can't give it back for them.
+    let sam = w.who(TEAM, "USER#sam", "member");
+    let refused = back(sam, String::new()).await.err().unwrap();
+    assert_eq!(refused.0, StatusCode::FORBIDDEN);
+    assert!(read(&w.state, TEAM, RUN).await.unwrap().active());
+    assert!(back(dana, note).await.is_ok());
+
+    let h = read(&w.state, TEAM, RUN).await.unwrap();
+    assert_eq!(h.note, "The key is [redacted].");
+    let settings = json!(w.f.store.rows("settings")).to_string();
+    for action in [hold::AUDIT_TAKEN, hold::AUDIT_BACK] {
+        assert!(settings.contains(action), "{action}: {settings}");
+    }
+    assert!(settings.contains("dana@fernway.example"), "{settings}");
+    for table in ["settings", "runs", "traces"] {
+        let all = json!(w.f.store.rows(table)).to_string();
+        assert!(!all.contains("a1B2c3D4e5"), "{table}: {all}");
+    }
+}
+
+#[tokio::test]
+async fn changes_that_were_not_committed_are_read_by_who_made_them() {
+    let w = world(true).await;
+    w.held().await;
+    store(&w.state)
+        .change(TEAM, RUN, |h| {
+            let ok = h.end(Ending::GivenBack, "", now()) && h.saved("", 0, now());
+            h.save_problem = "One of the files holds a secret.".into();
+            ok
+        })
+        .await
+        .unwrap();
+    let ask = |c: Claims| patch(State(w.state.clone()), Extension(c), Path(RUN.to_string()));
+    let h = read(&w.state, TEAM, RUN).await.unwrap();
+    for (user, role, may) in [
+        (DANA, "member", true),
+        ("USER#ada", "admin", true),
+        ("USER#sam", "member", false),
+        ("USER#vi", "viewer", false),
+    ] {
+        let c = w.who(TEAM, user, role);
+        let v = shown(&h, &c, Policy::default(), true);
+        assert_eq!(v["patch"], json!(may), "{user}");
+        // None is kept in this test: let through, there is nothing to read.
+        let got = ask(c).await.err().map(|e| e.0);
+        assert_eq!(got == Some(StatusCode::FORBIDDEN), !may, "{user}: {got:?}");
+    }
+}
+
+/// Through the real router: an open page or an old link is not enough.
+#[tokio::test]
+async fn every_call_asks_again_who_it_is() {
+    use axum::body::Body;
+    use axum::http::{header, Request};
+    use tower::ServiceExt;
+    let w = world(true).await;
+    w.held().await;
+    let member = |team: &str, user: &str| {
+        w.f.store.put(
+            "users",
+            &[
+                ("pk", json!(team)),
+                ("sk", json!(user)),
+                ("email", json!("dana@fernway.example")),
+                ("role", json!("member")),
+                ("status", json!("active")),
+            ],
+        );
+    };
+    member(TEAM, DANA);
+    member(OTHER, "USER#lee");
+    let app = crate::build_app(w.state.clone());
+    let key = &w.state.secrets.jwt_secret;
+    let proof = SignInProof::new(false, "password");
+    let session = |team: &str, user: &str| {
+        let mail = "dana@fernway.example";
+        jwt::create_session_token(user, team, mail, "member", None, &proof, key, 3600).unwrap()
+    };
+    let call = |method: &'static str, path: &str, cookie: String| {
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("/api/runs/{RUN}/{path}"))
+            .header(header::COOKIE, format!("__Host-coderhelm_session={cookie}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "id": "typed-00000001", "text": "ls\r" }).to_string(),
+            ))
+            .unwrap();
+        let app = app.clone();
+        async move { app.oneshot(req).await.unwrap().status() }
+    };
+    let dana = session(TEAM, DANA);
+    assert_eq!(
+        call("GET", "takeover", dana.clone()).await,
+        StatusCode::OK,
+        "the holder's own page works"
+    );
+    let stream = jwt::create_scoped_token(
+        &jwt::validate_token(&dana, key).unwrap(),
+        &proof,
+        jwt::TERMINAL_AUDIENCE,
+        key,
+        300,
+    )
+    .unwrap();
+    // Another team's member, somebody no longer on the team, a watcher's
+    // token, and nobody.
+    for who in [
+        session(OTHER, "USER#lee"),
+        session(TEAM, "USER#gone"),
+        stream,
+        String::new(),
+    ] {
+        for (method, path) in [
+            ("GET", "takeover"),
+            ("GET", "takeover/patch"),
+            ("POST", "takeover"),
+            ("POST", "giveback"),
+            ("POST", "takeover/input"),
+        ] {
+            let code = call(method, path, who.clone()).await;
+            assert!(code.is_client_error(), "{method} {path}: {code}");
+        }
+    }
+    let h = read(&w.state, TEAM, RUN).await.unwrap();
+    assert!(h.is_held_by(DANA), "still theirs");
+    assert_eq!(w.reached(), 0);
+}

@@ -218,7 +218,12 @@ impl Hold {
         match self.stage {
             Stage::Stopping | Stage::Starting | Stage::Held => {
                 self.ending = Some(why);
-                self.note = note.trim().chars().take(MAX_NOTE).collect();
+                // The agent, the commit and the page all get the note: a
+                // secret pasted into it goes no further than here.
+                self.note = crate::terminal::hide(note.trim())
+                    .chars()
+                    .take(MAX_NOTE)
+                    .collect();
                 self.save_problem.clear();
                 self.to(Stage::Saving, now);
                 true
@@ -670,6 +675,17 @@ mod tests {
         busy.used_at = T + 119 * 60;
         assert_eq!(busy.due(l, T + 119 * 60), Due::Warn(60));
         assert_eq!(busy.due(l, T + 120 * 60), Due::End(Ending::TooLong));
+    }
+
+    #[test]
+    fn a_secret_in_the_note_goes_no_further() {
+        let secret = format!("gh{}_{}", "p", "a1B2c3D4e5".repeat(4));
+        let mut h = held();
+        let note = format!("The key is {secret} for now.");
+        assert!(h.end(Ending::GivenBack, &note, T + 60));
+        assert_eq!(h.note, "The key is [redacted] for now.");
+        let kept = serde_json::to_string(&h).unwrap();
+        assert!(!kept.contains(&secret[4..]), "{kept}");
     }
 
     #[test]

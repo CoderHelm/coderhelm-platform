@@ -824,10 +824,11 @@ async fn go_on(state: &WorkerState, h: &Hold, team: &str, run_id: &str) -> Resul
         common::hold::AUDIT_BACK,
         run_id,
         &format!(
-            "{} minutes, {} files, {}",
+            "{} minutes, {} files, {}, ended: {:?}",
             h.minutes(now()),
             h.files,
-            h.commit
+            h.commit,
+            h.ending
         ),
     )
     .await;
