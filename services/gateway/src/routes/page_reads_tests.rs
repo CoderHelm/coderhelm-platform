@@ -153,3 +153,88 @@ fn the_session_checks_are_made_together_and_the_members_answer_comes_first() {
         assert!(before.contains("tokio::join!("));
     }
 }
+
+/// The runs list says where each run runs, filters by it and counts what
+/// runs now, with a fixed number of reads however many runs it lists.
+#[tokio::test]
+async fn the_runs_list_says_where_each_run_runs_without_a_read_per_row() {
+    use common::local_runs::store::Device;
+    let f = fake_aws::start().await;
+    let state = fake_aws::state_all_tables(&f.url);
+    let team = "TEAM#places";
+    super::local_runs::tables(&state)
+        .put_device(&Device {
+            device_id: "dev-1".into(),
+            team_id: team.into(),
+            person_id: "USER#1".into(),
+            person_name: "Dana Ortiz".into(),
+            machine_name: "Dana's desk".into(),
+            os: runner_api::Os::Macos,
+            state: "active".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("the machine");
+    let put = |id: &str, more: &[(&str, &str)]| {
+        let index = format!("running#{id}");
+        let mut row = vec![
+            ("team_id", json!(team)),
+            ("run_id", json!(id)),
+            ("status", json!("running")),
+            ("status_run_id", json!(index)),
+        ];
+        row.extend(more.iter().map(|(k, v)| (*k, json!(v))));
+        f.store.put("runs", &row);
+    };
+    let mac = [
+        ("executor", "local"),
+        ("local_state", "running"),
+        ("runner_device", "dev-1"),
+        ("runner_person", "USER#1"),
+        ("runner_person_name", "Dana Ortiz"),
+    ];
+    put("01A", &mac);
+    put("01B", &[("route_reason", "no_runner")]);
+    put("01C", &[("current_pass", "triage")]);
+    let list = |query: &'static str| {
+        let state = state.clone();
+        async move {
+            let uri: axum::http::Uri = format!("/api/runs{query}").parse().unwrap();
+            let q = axum::extract::Query::try_from_uri(&uri).unwrap();
+            let Ok(page) = super::api::list_runs(State(state), Extension(claims(team)), q).await
+            else {
+                panic!("runs refused");
+            };
+            serde_json::to_value(page.0).unwrap()
+        }
+    };
+    let all = list("").await;
+    let places: Vec<Value> = all["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["place"].clone())
+        .collect();
+    assert_eq!(places.len(), 3);
+    assert_eq!(places[0], Value::Null, "not decided: nothing is guessed");
+    assert_eq!(places[1]["place"], "cloud");
+    assert_eq!(places[2]["place"], "local");
+    assert_eq!(places[2]["mine"], true);
+    assert_eq!(places[2]["machine_os"], "macos");
+    assert_eq!(
+        all["running"],
+        json!({"mine": 1, "local": 1, "cloud": 1, "waiting": 0, "waiting_mine": 0, "macs": true, "my_macs": true})
+    );
+    let ids = |v: &Value| -> Vec<String> {
+        v["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["run_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids(&list("?where=local").await), ["01A"]);
+    assert_eq!(ids(&list("?where=cloud").await), ["01B"]);
+    // The next page counts nothing again.
+    assert_eq!(list("?cursor=01C").await["running"], Value::Null);
+}

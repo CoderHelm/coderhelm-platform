@@ -748,6 +748,7 @@ fn run_in(r: &super::foryou::Item) -> RunIn {
                 num(r, "run_step") as u32,
                 num(r, "steps_total") as u32,
             ),
+            placed: common::local_runs::place::Placed::of_item(r),
         },
         repo: st(r, "repo").to_string(),
         pr_number: num(r, "pr_number"),
@@ -1591,6 +1592,37 @@ async fn queue_fact_reads(state: &Arc<AppState>, team: &str, read: &TeamRead, in
     }
 }
 
+/// Where each ticket's run runs, in the viewer's own terms (`RunPlace`), and
+/// a machine's own name only to its person and admins.
+async fn say_places(
+    state: &AppState,
+    claims: &Claims,
+    read: &course_wire::TeamRead,
+    v: &mut Value,
+) {
+    let placed: BTreeMap<&str, &common::local_runs::place::Placed> = read
+        .input
+        .runs
+        .iter()
+        .filter_map(|r| Some((r.fact.id.as_str(), r.fact.placed.as_ref()?)))
+        .collect();
+    let who = super::run_places::Who::of(claims);
+    let devices = who.devices_for(state, placed.values().copied()).await;
+    for it in v["items"].as_array_mut().into_iter().flatten() {
+        let place = it["run"]["id"]
+            .as_str()
+            .and_then(|id| placed.get(id))
+            .map(|p| who.sees(p, &devices));
+        if let Some(on) = it["runs_on"].as_object_mut() {
+            match place.as_ref().filter(|p| !p.machine_name.is_empty()) {
+                Some(p) => on.insert("machine_name".into(), json!(p.machine_name)),
+                None => on.remove("machine_name"),
+            };
+        }
+        it["place"] = json!(place);
+    }
+}
+
 /// Reads the board and the brain's inputs and answers: the one call every
 /// surface goes through.
 async fn read_answer(
@@ -1641,6 +1673,7 @@ async fn read_answer(
         ));
     }
     let mut answer = course_wire::answer(&read, now());
+    say_places(state, claims, &read, &mut answer.value).await;
     answer.value["view"] = json!(if wants_mine(p) { "mine" } else { "everyone" });
     answer.value["counts"] = json!({"mine": mine_n, "everyone": everyone});
     // What Mine rests on: the page says it when it is thin.

@@ -695,6 +695,10 @@ pub struct PlanWithTasks {
     /// said so. `POST /api/plans/{plan_id}/voyage` turns it into a voyage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voyage_suggestion: Option<common::voyage::VoyageSuggestion>,
+    /// Where the tasks' runs run, by run id (`tasks[].runs[].run_id`). A run
+    /// whose place isn't decided or known is left out.
+    #[serde(default)]
+    pub run_places: std::collections::BTreeMap<String, runner_api::machines::RunPlace>,
 }
 
 /// GET /api/plans/:plan_id — get plan with all tasks.
@@ -804,6 +808,13 @@ pub async fn get_plan(
         None
     };
 
+    let run_ids: Vec<String> = tasks
+        .iter()
+        .flat_map(|t| t.runs.iter().flatten())
+        .map(|r| r.run_id.clone())
+        .collect();
+    let run_places = super::run_places::places_of(&state, &claims, &run_ids).await;
+
     // Too big for one run? Only from signals CoderHelm already has.
     let voyage_suggestion = if voyage_id.is_some() || plan.state.as_deref() == Some("done") {
         None
@@ -828,6 +839,7 @@ pub async fn get_plan(
         estimate,
         voyage_id,
         voyage_suggestion,
+        run_places,
     }))
 }
 

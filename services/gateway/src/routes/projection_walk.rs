@@ -30,6 +30,10 @@ fn lists() -> Vec<(&'static str, Vec<&'static str>)> {
             super::run_search::LIST_ATTRS.to_vec(),
         ),
         (
+            "local_runs::place::ATTRS",
+            common::local_runs::place::ATTRS.to_vec(),
+        ),
+        (
             "chat_work_runs::projection_attrs",
             super::chat_work_runs::projection_attrs(),
         ),
@@ -65,6 +69,7 @@ const BUILT: &[&str] = &[
     "routes/api.rs",
     "routes/chat_work_needs.rs",
     "routes/chat_work_runs.rs",
+    "routes/run_places.rs",
     "routes/search.rs",
     "routes/security.rs",
 ];
