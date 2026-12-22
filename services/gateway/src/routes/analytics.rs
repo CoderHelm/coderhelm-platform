@@ -24,6 +24,7 @@ use crate::models::Claims;
 use crate::AppState;
 
 pub mod machine_use;
+pub mod pr_cost;
 pub mod token_use;
 
 type Item = HashMap<String, AttributeValue>;
@@ -140,6 +141,10 @@ pub struct RunRow {
     /// on (`common::run_wait::WaitingOn`'s action, else its questions).
     /// Empty when the record names nothing.
     pub waiting_for: String,
+    /// Answers people gave to its questions, and messages they sent it.
+    /// Read only where a page shows them ([`load_runs`]'s `people`).
+    pub answers: u64,
+    pub messages: u64,
 }
 
 /// What a `needs_input` run waits for, from its record.
@@ -151,6 +156,15 @@ fn waiting_for(i: &Item) -> String {
         return "Answer CoderHelm's questions on the run page".to_string();
     }
     String::new()
+}
+
+/// How many of its questions people answered.
+fn answers_on(i: &Item) -> u64 {
+    serde_json::from_str::<Vec<common::run_questions::Answer>>(&s(
+        i,
+        common::run_questions::FIELD_ANSWERS,
+    ))
+    .map_or(0, |a| a.len() as u64)
 }
 
 impl RunRow {
@@ -210,6 +224,8 @@ impl RunRow {
             ci_flaky: b(i, "ci_flaky").unwrap_or(false),
             waiting_for: waiting_for(i),
             pr_fate: None,
+            answers: answers_on(i),
+            messages: common::steer::of_item(i).len() as u64,
         }
     }
     /// The run failed. A failed run a person then retried or started over
@@ -2082,8 +2098,29 @@ fn run_id_bounds(w: Window) -> (String, String) {
     (lo.to_string(), hi.to_string())
 }
 
-async fn load_runs(state: &AppState, team: &str, w: Window) -> Result<Vec<RunRow>, String> {
+const RUN_FIELDS: &str = "run_id, created_at, #s, repo, ticket_source, sender, requester_key, \
+     requester_name, requester_email, title, ticket_id, cost_usd, tokens_in, tokens_out, \
+     cache_read_tokens, cache_write_tokens, \
+     machine_input_tokens, machine_cache_read_tokens, machine_output_tokens, runner_person, \
+     duration_s, pr_number, pr_url, error_message, ci_fix_attempts, ci_fix_commits, ci_last, \
+     pr_outcome, merged_at, pr_opened_at, human_commits, #err, failed_pass, current_pass, \
+     pass_history, ci_end, loop_stop_reason, ci_red_on_base, ci_reruns, ci_flaky, \
+     waiting_on, questions";
+
+/// The runs started in `w`. `people` also reads what people answered and
+/// wrote to them, which can be long and only one page counts.
+async fn load_runs(
+    state: &AppState,
+    team: &str,
+    w: Window,
+    people: bool,
+) -> Result<Vec<RunRow>, String> {
     let (lo, hi) = run_id_bounds(w);
+    let fields = if people {
+        format!("{RUN_FIELDS}, answers, steer")
+    } else {
+        RUN_FIELDS.to_string()
+    };
     let mut out = Vec::new();
     let mut start: Option<Item> = None;
     for _ in 0..MAX_PAGES {
@@ -2095,16 +2132,7 @@ async fn load_runs(state: &AppState, team: &str, w: Window) -> Result<Vec<RunRow
             .expression_attribute_values(":t", av(team))
             .expression_attribute_values(":lo", av(&lo))
             .expression_attribute_values(":hi", av(&hi))
-            .projection_expression(
-                "run_id, created_at, #s, repo, ticket_source, sender, requester_key, requester_name, \
-                 requester_email, title, ticket_id, cost_usd, tokens_in, tokens_out, \
-                 cache_read_tokens, cache_write_tokens, \
-                 machine_input_tokens, machine_cache_read_tokens, machine_output_tokens, runner_person, \
-                 duration_s, pr_number, pr_url, error_message, ci_fix_attempts, ci_fix_commits, ci_last, \
-                 pr_outcome, merged_at, pr_opened_at, human_commits, #err, failed_pass, current_pass, \
-                 pass_history, ci_end, loop_stop_reason, ci_red_on_base, ci_reruns, ci_flaky, \
-                 waiting_on, questions",
-            )
+            .projection_expression(&fields)
             .expression_attribute_names("#s", "status")
             .expression_attribute_names("#err", "error")
             .set_exclusive_start_key(start.take())
@@ -2641,12 +2669,213 @@ async fn repair_review_stats(state: &AppState, team: &str) -> Result<(), String>
     Ok(())
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct AnalyticsQuery {
+    /// The last `7`, `30` (default) or `90` days, against as many before.
+    #[param(example = 30)]
     days: Option<i64>,
-    /// `mtd`: this month so far against the same days of last month.
+    /// `mtd`: this month so far against the same days of last month,
+    /// instead of `days`.
+    #[param(example = "mtd")]
     period: Option<String>,
+    /// Only one repository, `owner/name`.
+    #[param(example = "your-team/web")]
     repo: Option<String>,
+}
+
+/// A checked [`AnalyticsQuery`].
+struct Asked {
+    days: i64,
+    month_to_date: bool,
+    repo: Option<String>,
+    window: Window,
+    prev: Window,
+    previous_full: Option<Window>,
+}
+
+impl AnalyticsQuery {
+    fn read(&self) -> Result<Asked, StatusCode> {
+        let month_to_date = match self.period.as_deref() {
+            None | Some("") | Some("days") => false,
+            Some("mtd") => true,
+            Some(_) => return Err(StatusCode::BAD_REQUEST),
+        };
+        let days = match self.days.unwrap_or(30) {
+            d @ (7 | 30 | 90) => d,
+            _ => return Err(StatusCode::BAD_REQUEST),
+        };
+        let repo = self
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty());
+        if let Some(r) = repo {
+            if r.len() > 200 || !r.contains('/') || r.chars().any(|c| c.is_control()) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        }
+        let (window, prev, previous_full) = if month_to_date {
+            let (w, p, full) = Window::month_to_date(Utc::now());
+            (w, p, Some(full))
+        } else {
+            let (w, p) = Window::last_days(Utc::now(), days);
+            (w, p, None)
+        };
+        Ok(Asked {
+            days,
+            month_to_date,
+            repo: repo.map(str::to_string),
+            window,
+            prev,
+            previous_full,
+        })
+    }
+}
+
+type Fail = (StatusCode, Json<Value>);
+
+/// What [`pr_cost`] reads: the runs, from a while before the period before,
+/// and the scorecard's records of their pull requests.
+async fn pr_cost_records(
+    state: &AppState,
+    team: &str,
+    asked: &Asked,
+) -> Result<
+    (
+        Vec<RunRow>,
+        HashMap<(String, u64), common::scorecard::PrRecord>,
+    ),
+    Fail,
+> {
+    let whole = Window {
+        start: asked.prev.start - Duration::days(pr_cost::LOOK_BACK_DAYS),
+        end: asked.window.end,
+    };
+    let prefix = common::scorecard::PR_PREFIX;
+    let hi = format!("{prefix}~");
+    let (runs, records) = tokio::join!(
+        load_runs(state, team, whole, true),
+        load_settings_range(state, team, prefix, &hi),
+    );
+    let failed = |e: String| {
+        error!(error = %e, "Analytics: merged pull requests");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(
+                json!({"error": "CoderHelm couldn't read the team's runs. Try again.", "code": "internal"}),
+            ),
+        )
+    };
+    let runs = runs.map_err(failed)?;
+    let wanted = pr_cost::pr_keys(&runs);
+    let records = records
+        .map_err(failed)?
+        .iter()
+        .filter_map(common::scorecard::PrRecord::from_item)
+        .map(|r| ((r.repo.to_lowercase(), r.pr), r))
+        .filter(|(k, _)| wanted.contains(k))
+        .collect();
+    Ok((runs, records))
+}
+
+fn asked(q: &AnalyticsQuery) -> Result<Asked, Fail> {
+    q.read().map_err(|c| {
+        (
+            c,
+            Json(json!({
+                "error": "days is 7, 30 or 90, period is mtd, and repo is owner/name.",
+                "code": "bad_request",
+            })),
+        )
+    })
+}
+
+/// GET /api/analytics/merged-prs?days=30&repo=owner/name
+#[utoipa::path(
+    get,
+    path = "/api/analytics/merged-prs",
+    tag = "Usage",
+    operation_id = "getMergedPullRequestCost",
+    summary = "Get what a merged pull request took",
+    description = "Tokens and the times a person had to step in, for each pull request CoderHelm \
+        got merged, with the attempts that failed or were closed counted in: in total, by \
+        repository, by kind of work and by week, against the period before, and the pull requests \
+        that took the most with why. Work still open is reported apart. Tokens on people's own \
+        Claude plans are their own numbers, never added to CoderHelm's. With fewer than 5 merged \
+        pull requests `enough` is false and nothing is compared.",
+    params(AnalyticsQuery),
+    responses(
+        (status = 200, description = "What the period's merged pull requests took.", body = pr_cost::MergedPrCost),
+        (status = 400, description = "An unknown period or repository.", body = crate::openapi::ErrorBody),
+    ),
+    security(("api_key" = ["view"])),
+)]
+pub async fn merged_prs(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Query(q): Query<AnalyticsQuery>,
+) -> Result<Json<pr_cost::MergedPrCost>, Fail> {
+    let asked = asked(&q)?;
+    let ((runs, records), counted_since) =
+        tokio::try_join!(pr_cost_records(&state, &claims.team_id, &asked), async {
+            Ok(first_metered_day(&state, &claims.team_id).await)
+        },)?;
+    Ok(Json(pr_cost::merged_pr_cost(
+        asked.window,
+        asked.prev,
+        &runs,
+        &records,
+        asked.repo.as_deref(),
+        token_use::Since { counted_since }.runs_cover(&asked.prev),
+    )))
+}
+
+/// GET /api/analytics/merged-prs.csv?days=30&repo=owner/name
+#[utoipa::path(
+    get,
+    path = "/api/analytics/merged-prs.csv",
+    tag = "Usage",
+    operation_id = "downloadMergedPullRequestCost",
+    summary = "Download what each pull request took",
+    description = "One CSV row for each pull request, and for each run that opened none, from work \
+        started in the period: how it ended, its runs and the attempts before it, its tokens by \
+        part, tokens on people's own Claude plans, and the times a person had to step in. The rows \
+        with `counted` set to yes add up to the totals of `GET /api/analytics/merged-prs`.",
+    params(AnalyticsQuery),
+    responses(
+        (status = 200, description = "The CSV file.", body = String, content_type = "text/csv"),
+        (status = 400, description = "An unknown period or repository.", body = crate::openapi::ErrorBody),
+    ),
+    security(("api_key" = ["view"])),
+)]
+pub async fn merged_prs_csv(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Query(q): Query<AnalyticsQuery>,
+) -> Result<axum::response::Response, Fail> {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+    let asked = asked(&q)?;
+    let (runs, records) = pr_cost_records(&state, &claims.team_id, &asked).await?;
+    let text = pr_cost::csv(asked.window, &runs, &records, asked.repo.as_deref());
+    let name = format!(
+        "merged-pull-requests-{}-to-{}.csv",
+        asked.window.start.format("%Y-%m-%d"),
+        asked.window.end.format("%Y-%m-%d")
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        text,
+    )
+        .into_response())
 }
 
 /// GET /api/analytics?days=30&repo=owner/name
@@ -2656,29 +2885,16 @@ pub async fn get_analytics(
     Extension(claims): Extension<Claims>,
     Query(q): Query<AnalyticsQuery>,
 ) -> Result<Json<Value>, StatusCode> {
-    let month_to_date = match q.period.as_deref() {
-        None | Some("") | Some("days") => false,
-        Some("mtd") => true,
-        Some(_) => return Err(StatusCode::BAD_REQUEST),
-    };
-    let days = match q.days.unwrap_or(30) {
-        d @ (7 | 30 | 90) => d,
-        _ => return Err(StatusCode::BAD_REQUEST),
-    };
-    let repo = q.repo.as_deref().map(str::trim).filter(|r| !r.is_empty());
-    if let Some(r) = repo {
-        if r.len() > 200 || !r.contains('/') || r.chars().any(|c| c.is_control()) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-    }
+    let Asked {
+        days,
+        month_to_date,
+        repo,
+        window,
+        prev,
+        previous_full,
+    } = q.read()?;
+    let repo = repo.as_deref();
     let team = claims.team_id.clone();
-    let (window, prev, previous_full) = if month_to_date {
-        let (w, p, full) = Window::month_to_date(Utc::now());
-        (w, p, Some(full))
-    } else {
-        let (w, p) = Window::last_days(Utc::now(), days);
-        (w, p, None)
-    };
     let whole = Window {
         start: prev.start,
         end: window.end,
@@ -2750,7 +2966,7 @@ pub async fn get_analytics(
         DeployBackfill::from_items(marker.as_ref(), progress.as_ref())
     };
     let (runs, reviews, lookups, traces, known, deploys, backfilled, metered, counted_since) = tokio::join!(
-        load_runs(&state, &team, whole),
+        load_runs(&state, &team, whole, false),
         load_settings_range(&state, &team, &stat_lo, &stat_hi),
         load_settings_range(&state, &team, &log_lo, &log_hi),
         load_traces(&state, &team),
