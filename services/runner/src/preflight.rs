@@ -545,8 +545,16 @@ pub struct Picture {
     pub unchecked: Vec<runner_api::unchecked::Unchecked>,
 }
 
+/// An update is only installed once cosign has checked it: without cosign
+/// this machine stays on its version, which the person should see.
+fn note_updates(cosign: bool) {
+    let why = (!cosign).then_some("cosign isn't installed, so this machine stays on its version");
+    unknown::set(Check::Updates, "runner updates", why);
+}
+
 pub fn check(team: &TeamState, repos: &[String]) -> Picture {
     let mut r = Vec::new();
+    note_updates(keystore::which("cosign").is_some());
     let mut info = ClaudeInfo::default();
     if is_root() {
         r.push(Readiness::RunningAsRoot);
@@ -700,6 +708,22 @@ pub fn personal(kind: AuthKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_machine_that_cant_update_says_so() {
+        let _h = home::testenv::home("pre-updates");
+        let said = || {
+            unknown::all()
+                .into_iter()
+                .find(|u| u.check == Check::Updates)
+        };
+        note_updates(false);
+        let u = said().unwrap();
+        assert!(u.line().contains("runner updates: cosign isn't installed"));
+        assert!(u.fix().contains("coderhelm update"));
+        note_updates(true);
+        assert!(said().is_none());
+    }
 
     #[test]
     fn repo_tools_are_read_from_the_clone() {

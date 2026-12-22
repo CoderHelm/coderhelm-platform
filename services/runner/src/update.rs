@@ -495,6 +495,7 @@ pub fn latest_tag() -> Result<Option<String>, String> {
                 "https://api.github.com/repos/{REPO}/releases?per_page=100&page={page}"
             ))
             .header("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(30))
             .send()
             .map_err(|e| e.without_url().to_string())?;
         if !r.status().is_success() {
