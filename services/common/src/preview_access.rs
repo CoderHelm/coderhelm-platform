@@ -84,6 +84,10 @@ pub struct PreviewAccess {
     /// The preview's address template, "" when the preview publishes its
     /// own address.
     pub address: String,
+    /// "UI proof required": the "CoderHelm UI proof" check turns red when a
+    /// criterion isn't shown passing on the head (`crate::ui_proof`). Off
+    /// by default: the check is neutral.
+    pub ui_proof_required: bool,
 }
 
 /// Headers a secret may not set: the browser owns them.
@@ -181,7 +185,7 @@ impl PreviewAccess {
             return Err("Pick the repository this is for.".into());
         }
         crate::preview_find::check_template(&self.address)?;
-        if self.kind == Kind::None && self.address.trim().is_empty() {
+        if self.kind == Kind::None && self.address.trim().is_empty() && !self.ui_proof_required {
             return Err(
                 "Set the preview's address, how it is protected, or both. With neither, remove it."
                     .into(),
@@ -199,6 +203,10 @@ impl PreviewAccess {
             ("repo".to_string(), s(&self.repo)),
             ("kind".to_string(), s(self.kind.as_str())),
             ("address".to_string(), s(&self.address)),
+            (
+                "ui_proof_required".to_string(),
+                AttributeValue::Bool(self.ui_proof_required),
+            ),
         ])
     }
 
@@ -214,6 +222,11 @@ impl PreviewAccess {
             repo: s("repo"),
             kind: Kind::parse(&s("kind")).unwrap_or_default(),
             address: s("address"),
+            ui_proof_required: item
+                .get("ui_proof_required")
+                .and_then(|v| v.as_bool().ok())
+                .copied()
+                .unwrap_or(false),
         };
         (!a.repo.is_empty()).then_some(a)
     }
@@ -226,6 +239,7 @@ impl PreviewAccess {
             "kind": self.kind.as_str(),
             "address": self.address,
             "secret_set": secret_set,
+            "ui_proof_required": self.ui_proof_required,
         })
     }
 }
@@ -299,6 +313,7 @@ mod tests {
             repo: "acme/web".into(),
             kind,
             address: address.into(),
+            ..Default::default()
         };
         assert!(a(Kind::None, "").validate().is_err());
         assert!(a(Kind::Header, "").validate().is_ok());
@@ -308,6 +323,12 @@ mod tests {
         assert!(a(Kind::None, "https://staging.example.com")
             .validate()
             .is_err());
+        // "UI proof required" alone is a setting worth keeping.
+        let required = PreviewAccess {
+            ui_proof_required: true,
+            ..a(Kind::None, "")
+        };
+        assert!(required.validate().is_ok());
     }
 
     #[test]
@@ -316,6 +337,7 @@ mod tests {
             repo: "acme/web".into(),
             kind: Kind::Query,
             address: "https://pr-{pr}.preview.example.com".into(),
+            ui_proof_required: true,
         };
         let item = a.item("team-1");
         assert!(!item.contains_key(SECRET_ATTR));
@@ -323,6 +345,7 @@ mod tests {
         let v = a.view(true);
         assert_eq!(v["kind"], "query");
         assert_eq!(v["secret_set"], true);
+        assert_eq!(v["ui_proof_required"], true);
         assert!(v.get("secret").is_none());
     }
 

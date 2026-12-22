@@ -1101,15 +1101,15 @@ mod continuation_tests {
         use common::local_runs::store::RunRecord;
         let mut r = RunRecord::default();
         // Offered, not started: like any run.
-        assert!(!on_a_machine(&r, "mac"));
+        assert!(!super::on_a_machine(&r, "mac"));
         r.lease.epoch = 1;
-        assert!(on_a_machine(&r, "mac"));
-        assert!(!on_a_machine(&r, "cloud"));
+        assert!(super::on_a_machine(&r, "mac"));
+        assert!(!super::on_a_machine(&r, "cloud"));
         // Its code went to the cloud.
         r.cloud_code_started_at = 1;
-        assert!(!on_a_machine(&r, "mac"));
+        assert!(!super::on_a_machine(&r, "mac"));
         r.executor = Executor::Local;
-        assert!(on_a_machine(&r, "cloud"));
+        assert!(super::on_a_machine(&r, "cloud"));
     }
 
     /// The team's usage limit stops a run between steps: the next step is
@@ -1639,6 +1639,7 @@ pub mod review_standards;
 pub mod review_visible;
 pub mod second_reading;
 pub mod ticket_approach;
+pub(crate) mod ui_proof;
 pub mod voyage_digest;
 pub mod voyage_epic_sync;
 pub(crate) mod voyage_run;

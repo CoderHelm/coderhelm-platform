@@ -1,0 +1,258 @@
+{
+  "scenarios": [
+    {
+      "criterion": "The cart shows one total line",
+      "page": "/cart",
+      "steps": [
+        {
+          "do": "goto",
+          "path": "/cart"
+        },
+        {
+          "do": "expect",
+          "target": {
+            "by": "role",
+            "role": "heading",
+            "name": "Your cart",
+            "exact": false
+          },
+          "state": "visible",
+          "says": "The cart opens"
+        },
+        {
+          "do": "expect",
+          "target": {
+            "by": "text",
+            "text": "Total $42.00"
+          },
+          "state": "visible",
+          "says": "The total shows"
+        },
+        {
+          "do": "expect",
+          "target": {
+            "by": "text",
+            "text": "Subtotal"
+          },
+          "state": "hidden",
+          "says": "The cart shows one total line"
+        }
+      ]
+    },
+    {
+      "criterion": "Place order opens the order page",
+      "page": "/checkout",
+      "steps": [
+        {
+          "do": "goto",
+          "path": "/checkout"
+        },
+        {
+          "do": "fill",
+          "target": {
+            "by": "label",
+            "text": "Email"
+          },
+          "value": "buyer@example.com"
+        },
+        {
+          "do": "fill",
+          "target": {
+            "by": "label",
+            "text": "Password"
+          },
+          "value": "made-up-pass-1"
+        },
+        {
+          "do": "click",
+          "target": {
+            "by": "role",
+            "role": "button",
+            "name": "Place order",
+            "exact": false
+          }
+        },
+        {
+          "do": "expect_url",
+          "contains": "/orders/",
+          "says": "The order page opens"
+        },
+        {
+          "do": "expect",
+          "target": {
+            "by": "role",
+            "role": "heading",
+            "name": "Order placed",
+            "exact": false
+          },
+          "state": "visible",
+          "says": "The order is placed"
+        }
+      ]
+    }
+  ],
+  "sides": [
+    {
+      "name": "head",
+      "url": "https://pr-7.preview.shop.example",
+      "how": "preview",
+      "access": true,
+      "why": ""
+    },
+    {
+      "name": "base",
+      "url": "https://staging.shop.example",
+      "how": "staging",
+      "access": false,
+      "why": ""
+    }
+  ],
+  "masks": [
+    "input[type=\"password\" i]",
+    "[data-private]",
+    "input[name*=\"address\" i]",
+    "input[id*=\"address\" i]",
+    "input[autocomplete*=\"address\" i]",
+    "textarea[name*=\"address\" i]",
+    "textarea[id*=\"address\" i]",
+    "textarea[autocomplete*=\"address\" i]",
+    "select[name*=\"address\" i]",
+    "select[id*=\"address\" i]",
+    "select[autocomplete*=\"address\" i]",
+    "input[name*=\"api_key\" i]",
+    "input[id*=\"api_key\" i]",
+    "input[autocomplete*=\"api_key\" i]",
+    "textarea[name*=\"api_key\" i]",
+    "textarea[id*=\"api_key\" i]",
+    "textarea[autocomplete*=\"api_key\" i]",
+    "select[name*=\"api_key\" i]",
+    "select[id*=\"api_key\" i]",
+    "select[autocomplete*=\"api_key\" i]",
+    "input[name*=\"birthday\" i]",
+    "input[id*=\"birthday\" i]",
+    "input[autocomplete*=\"birthday\" i]",
+    "textarea[name*=\"birthday\" i]",
+    "textarea[id*=\"birthday\" i]",
+    "textarea[autocomplete*=\"birthday\" i]",
+    "select[name*=\"birthday\" i]",
+    "select[id*=\"birthday\" i]",
+    "select[autocomplete*=\"birthday\" i]",
+    "input[name*=\"card\" i]",
+    "input[id*=\"card\" i]",
+    "input[autocomplete*=\"card\" i]",
+    "textarea[name*=\"card\" i]",
+    "textarea[id*=\"card\" i]",
+    "textarea[autocomplete*=\"card\" i]",
+    "select[name*=\"card\" i]",
+    "select[id*=\"card\" i]",
+    "select[autocomplete*=\"card\" i]",
+    "input[name*=\"cvv\" i]",
+    "input[id*=\"cvv\" i]",
+    "input[autocomplete*=\"cvv\" i]",
+    "textarea[name*=\"cvv\" i]",
+    "textarea[id*=\"cvv\" i]",
+    "textarea[autocomplete*=\"cvv\" i]",
+    "select[name*=\"cvv\" i]",
+    "select[id*=\"cvv\" i]",
+    "select[autocomplete*=\"cvv\" i]",
+    "input[name*=\"email\" i]",
+    "input[id*=\"email\" i]",
+    "input[autocomplete*=\"email\" i]",
+    "textarea[name*=\"email\" i]",
+    "textarea[id*=\"email\" i]",
+    "textarea[autocomplete*=\"email\" i]",
+    "select[name*=\"email\" i]",
+    "select[id*=\"email\" i]",
+    "select[autocomplete*=\"email\" i]",
+    "input[name*=\"loyalty_id\" i]",
+    "input[id*=\"loyalty_id\" i]",
+    "input[autocomplete*=\"loyalty_id\" i]",
+    "textarea[name*=\"loyalty_id\" i]",
+    "textarea[id*=\"loyalty_id\" i]",
+    "textarea[autocomplete*=\"loyalty_id\" i]",
+    "select[name*=\"loyalty_id\" i]",
+    "select[id*=\"loyalty_id\" i]",
+    "select[autocomplete*=\"loyalty_id\" i]",
+    "input[name*=\"password\" i]",
+    "input[id*=\"password\" i]",
+    "input[autocomplete*=\"password\" i]",
+    "textarea[name*=\"password\" i]",
+    "textarea[id*=\"password\" i]",
+    "textarea[autocomplete*=\"password\" i]",
+    "select[name*=\"password\" i]",
+    "select[id*=\"password\" i]",
+    "select[autocomplete*=\"password\" i]",
+    "input[name*=\"phone\" i]",
+    "input[id*=\"phone\" i]",
+    "input[autocomplete*=\"phone\" i]",
+    "textarea[name*=\"phone\" i]",
+    "textarea[id*=\"phone\" i]",
+    "textarea[autocomplete*=\"phone\" i]",
+    "select[name*=\"phone\" i]",
+    "select[id*=\"phone\" i]",
+    "select[autocomplete*=\"phone\" i]",
+    "input[name*=\"secret\" i]",
+    "input[id*=\"secret\" i]",
+    "input[autocomplete*=\"secret\" i]",
+    "textarea[name*=\"secret\" i]",
+    "textarea[id*=\"secret\" i]",
+    "textarea[autocomplete*=\"secret\" i]",
+    "select[name*=\"secret\" i]",
+    "select[id*=\"secret\" i]",
+    "select[autocomplete*=\"secret\" i]",
+    "input[name*=\"ssn\" i]",
+    "input[id*=\"ssn\" i]",
+    "input[autocomplete*=\"ssn\" i]",
+    "textarea[name*=\"ssn\" i]",
+    "textarea[id*=\"ssn\" i]",
+    "textarea[autocomplete*=\"ssn\" i]",
+    "select[name*=\"ssn\" i]",
+    "select[id*=\"ssn\" i]",
+    "select[autocomplete*=\"ssn\" i]",
+    "input[name*=\"token\" i]",
+    "input[id*=\"token\" i]",
+    "input[autocomplete*=\"token\" i]",
+    "textarea[name*=\"token\" i]",
+    "textarea[id*=\"token\" i]",
+    "textarea[autocomplete*=\"token\" i]",
+    "select[name*=\"token\" i]",
+    "select[id*=\"token\" i]",
+    "select[autocomplete*=\"token\" i]"
+  ],
+  "patterns": {
+    "email": "[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}",
+    "phone": "(?:\\+\\d{1,3}[ .-]?(?:\\(?\\d{1,4}\\)?[ .-]?){2,5}\\d{2,4})|(?:\\(\\d{3}\\)[ .-]?\\d{3}[ .-]\\d{4})|(?:\\b\\d{3}[.-]\\d{3}[.-]\\d{4}\\b)",
+    "reserved": [
+      "example.com",
+      "example.org",
+      "example.net",
+      ".example",
+      ".test",
+      ".invalid",
+      ".localhost"
+    ]
+  },
+  "budget": {
+    "side_ms": 90000,
+    "total_ms": 360000,
+    "step_ms": 10000,
+    "ocr_ms": 240000
+  },
+  "gif": {
+    "width": 640,
+    "max_bytes": 5242880
+  },
+  "trace_max": 26214400,
+  "desktop": [
+    1280,
+    800
+  ],
+  "phone": [
+    390,
+    844
+  ],
+  "access_kind": "header",
+  "ready_ms": 180000,
+  "part_chars": 4800000,
+  "base_ref": ""
+}

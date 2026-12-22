@@ -626,6 +626,90 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
     assert_eq!(me["install_command"], super::dash::install_command());
 }
 
+/// Tokens a person's machine uses on their own Claude plan are kept apart:
+/// a report sent twice counts once, and none of it reaches the run's cost
+/// or its own token counts, which limits, budgets and bills read.
+#[tokio::test]
+async fn a_machines_tokens_are_counted_once_and_never_as_the_clouds() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN1", "SHOP-412").await;
+    let row = || {
+        f.store
+            .rows("runs")
+            .into_iter()
+            .find(|r| r["run_id"] == "RUN1")
+            .unwrap()
+    };
+    const CLOUDS: [&str; 7] = [
+        "cost_usd",
+        "tokens_in",
+        "tokens_out",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "total_tokens",
+        "budget_used",
+    ];
+    let before = row();
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer_id = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let (s, v) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN1".into()),
+            Json(ClaimRequest { offer_id }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let usage = |seq: u64, cache: Option<u64>| Event {
+        seq,
+        at: super::rfc(super::now()),
+        summary: Summary::Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 20_000,
+            turns: 9,
+            minutes: 4,
+            cache_read_tokens: cache,
+        },
+    };
+    for _ in 0..2 {
+        let (s, v) = post_events(&state, &tok, "RUN1", 1, vec![usage(1, Some(900_000))]).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let used = |rec: &Value| {
+        ["input", "cache_read", "output"].map(|k| {
+            rec[format!("machine_{k}_tokens")]
+                .as_f64()
+                .unwrap_or_default() as u64
+        })
+    };
+    assert_eq!(used(&row()), [100_000, 900_000, 20_000]);
+    // A runner that doesn't tell cache reads apart: all of it is input.
+    post_events(&state, &tok, "RUN1", 1, vec![usage(2, None)]).await;
+    assert_eq!(used(&row()), [1_100_000, 900_000, 40_000]);
+    let after = row();
+    for k in CLOUDS {
+        assert_eq!(before[k], after[k], "{k} is the cloud's own");
+    }
+    let (_, view) = read(
+        dash::run_local(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path("RUN1".into()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        view["usage"]["claude_plan"]["output_tokens"], 40_000,
+        "{view}"
+    );
+    assert_eq!(view["usage"]["cloud"]["total_tokens"], 0, "{view}");
+}
+
 #[tokio::test]
 async fn a_stale_epoch_is_refused_everywhere_after_a_take_over() {
     let (f, state) = setup().await;
