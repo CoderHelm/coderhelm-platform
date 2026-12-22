@@ -11,11 +11,11 @@ fi
 docker version >/dev/null
 docker compose version
 log="$1/services.log"
-CODERHELM_REAL_DOCKER=1 cargo test -p coderhelm-runner --lib -- \
-	--ignored --nocapture --test-threads=1 services::tests::real_docker_ >"$log" 2>&1 || {
+CODERHELM_REAL_DOCKER=1 CODERHELM_REAL_COMPOSE=$(command -v docker) cargo test -p coderhelm-runner --lib -- \
+	--ignored --nocapture --test-threads=1 services::tests::real_ >"$log" 2>&1 || {
 	tail -120 "$log"
 	exit 1
 }
 tail -60 "$log"
 # A test that never ran is not a pass.
-grep -q "test result: ok. 3 passed" "$log"
+grep -q "test result: ok. 4 passed" "$log"

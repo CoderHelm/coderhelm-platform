@@ -547,6 +547,23 @@ fn search_pattern(args: &[String]) -> Option<String> {
     None
 }
 
+/// One read-only command as file tools, in order, or `None`: `cat a b`
+/// reads each file, the way the shell prints them one after another.
+fn as_reads(prog: &str, args: &[String], dir: Option<&str>) -> Option<Vec<Shell>> {
+    let ops = operands(args);
+    if matches!(prog, "cat" | "less" | "more" | "bat" | "nl") && ops.len() > 1 {
+        return Some(
+            ops.iter()
+                .map(|f| Shell::Read {
+                    path: repo_path(dir, f),
+                    lines: None,
+                })
+                .collect(),
+        );
+    }
+    as_read(prog, args, dir).map(|s| vec![s])
+}
+
 /// One read-only command as a file tool, or `None`.
 fn as_read(prog: &str, args: &[String], dir: Option<&str>) -> Option<Shell> {
     match prog {
@@ -1315,12 +1332,12 @@ pub fn classify(line: &str) -> Shell {
         let as_tool = if !c.only_filters() {
             None
         } else if let Some(Ok(f)) = fetch_of(&prog, &args) {
-            Some(Shell::Fetch(f))
+            Some(vec![Shell::Fetch(f)])
         } else {
-            as_read(&prog, &args, read_dir.as_deref())
+            as_reads(&prog, &args, read_dir.as_deref())
         };
         match as_tool {
-            Some(t) => tooled.push(t),
+            Some(t) => tooled.extend(t),
             None => {
                 all_tools = false;
                 break;
@@ -1745,6 +1762,16 @@ mod tests {
         assert_eq!(
             classify("cd web && cat a.ts && cat b.ts"),
             Shell::Steps(vec![read("web/a.ts", None), read("web/b.ts", None)])
+        );
+        // Several files on one `cat` are read from the repository's copy,
+        // each in turn, never sent to the sandbox.
+        assert_eq!(
+            classify("cat src/a.ts src/b.ts; cat src/c.ts"),
+            Shell::Steps(vec![
+                read("src/a.ts", None),
+                read("src/b.ts", None),
+                read("src/c.ts", None)
+            ])
         );
     }
 

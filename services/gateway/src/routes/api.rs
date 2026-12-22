@@ -1730,6 +1730,7 @@ pub(crate) fn round_incomplete_of(item: &run_search::Item) -> Option<RoundIncomp
         .and_then(|v| v.as_n().ok())
         .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(0);
+    let can_resume = common::run_round::may_resume_kept(status, pr_number, &inc);
     Some(RoundIncomplete {
         kind: inc.kind.map(|k| k.as_str().to_string()),
         number: inc.number,
@@ -1746,7 +1747,7 @@ pub(crate) fn round_incomplete_of(item: &run_search::Item) -> Option<RoundIncomp
         files: inc.files,
         wip_branch: inc.wip_branch,
         at: inc.at,
-        can_resume: common::run_round::may_resume(status, pr_number, true),
+        can_resume,
     })
 }
 
@@ -2965,7 +2966,7 @@ pub async fn retry_run(
             .and_then(|v| v.as_n().ok())
             .and_then(|n| n.parse::<u64>().ok())
             .unwrap_or(0);
-        if common::run_round::may_resume(status, pr_number, true) {
+        if common::run_round::may_resume_kept(status, pr_number, &inc) {
             resume_round(&state, &claims, &run_id, item, &inc, pr_number).await?;
             return Ok(Json(RunActionResult {
                 status: "resuming".into(),

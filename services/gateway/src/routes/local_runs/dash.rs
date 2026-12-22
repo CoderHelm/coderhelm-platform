@@ -1656,12 +1656,42 @@ pub(crate) async fn run_view(
         },
         follow: super::follow::for_run(state, claims, team, &rec, &item, is_admin(claims)).await,
         placement: Some(super::placement::of_run(state, claims, &item, &rec).await),
+        usage: usage_of(&item, &rec),
         team: rec.team_kind.map(|kind| runner_api::machines::TeamRun {
             kind,
             line: rec.team_line().unwrap_or_default(),
             routed_by: rec.team_by.clone(),
         }),
     })
+}
+
+/// The run's tokens where they were used: the person's Claude plan, and
+/// CoderHelm's cloud. Two numbers, never one.
+fn usage_of(item: &Item, rec: &RunRecord) -> Option<runner_api::usage::RunUsage> {
+    let n = |k: &str| {
+        item.get(k)
+            .and_then(|v| v.as_n().ok())
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0)
+            .max(0.0) as u64
+    };
+    let (input, read, write, output) = (
+        n("tokens_in"),
+        n("cache_read_tokens"),
+        n("cache_write_tokens"),
+        n("tokens_out"),
+    );
+    let usage = runner_api::usage::RunUsage {
+        claude_plan: rec.machine_usage.clone(),
+        cloud: runner_api::usage::CloudTokens {
+            input_tokens: input,
+            cache_read_tokens: read,
+            cache_write_tokens: write,
+            output_tokens: output,
+            total_tokens: input + read + write + output,
+        },
+    };
+    (!usage.claude_plan.is_empty() || usage.cloud.total_tokens > 0).then_some(usage)
 }
 
 /// Local runs touched the run: it went to (or waited for) a machine, or

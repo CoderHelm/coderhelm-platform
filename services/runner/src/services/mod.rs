@@ -654,9 +654,9 @@ impl Round {
             ),
             60,
         );
-        let last = serde_json::from_str::<Value>(&merged.stdout).ok();
-        let Some(last) = last.filter(|_| merged.ok()) else {
-            return self.answer_refused("The checked compose file couldn't be read back.".into());
+        let last = match compose::read_back(&merged) {
+            Ok(v) => v,
+            Err(line) => return self.answer_refused(line),
         };
         if let Err(r) = compose::check_final(&last, &ctx, &self.project) {
             return self.answer_refused(r.line());
