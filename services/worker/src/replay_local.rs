@@ -323,12 +323,15 @@ impl Replay {
                 version: "2.1.345".into(),
                 auth: common::local_runs::api::AuthKind::OrgPlan,
             },
-            repos: vec![RepoReadiness {
-                repo: "fernway/shop".into(),
-                ready: true,
-                code: None,
-                tool: String::new(),
-            }],
+            repos: ["fernway/shop", "fernway/mail"]
+                .into_iter()
+                .map(|repo| RepoReadiness {
+                    repo: repo.into(),
+                    ready: true,
+                    code: None,
+                    tool: String::new(),
+                })
+                .collect(),
             free_slots: 1,
             ..Default::default()
         };
@@ -1066,7 +1069,8 @@ async fn a_merge_the_machine_left_open_is_never_pushed() {
     let before = r.git.lock().unwrap().head();
     let open = format!("<<<<<<< HEAD\n{NOTED}=======\n{TRIMMED}>>>>>>> base\n");
     let _ = r.machine_settles(2, &open).await;
-    assert_eq!(r.git.lock().unwrap().head(), before, "{}", r.whole_story());
+    let head = r.git.lock().unwrap().head();
+    assert_eq!(head, before, "{}", r.whole_story());
 }
 
 /// A runner from before these rounds is never offered one: the cloud
@@ -1085,4 +1089,128 @@ async fn an_older_runners_conflict_is_settled_in_the_cloud() {
         "{}",
         r.whole_story()
     );
+}
+
+/// The same plan, its tasks in two repositories.
+fn plan_of_two() -> String {
+    let both = "```tasks.md\n## fernway/shop\n- [ ] `src/cart/summary.ts`: [modify] Add the gift note under the item's name in `summary`\n- [ ] `src/cart/summary.test.ts`: [modify] Cover an item with a gift note and one without\n\n## fernway/mail\n- [ ] `src/cart/summary.ts`: [modify] Add the gift note under the item's name in `summary`\n- [ ] `src/cart/summary.test.ts`: [modify] Cover an item with a gift note and one without\n```";
+    let p = good_plan();
+    let from = p.find("```tasks.md").unwrap();
+    let to = from + p[from + 3..].find("```").unwrap() + 6;
+    format!("{}{both}{}", &p[..from], &p[to..])
+}
+
+/// A ticket across two repositories: each was checked in its own fresh copy
+/// on the machine, so the cloud opens both pull requests with no model and
+/// no sandbox.
+#[tokio::test]
+async fn a_ticket_across_two_repositories_is_checked_on_the_machine_in_each() {
+    use base64::Engine;
+    use common::local_runs::store::PartUpload;
+    let mut r = Replay::new().await;
+    r.git.lock().unwrap().mail = Some(Box::new(Git::named("mail")));
+    r.aws.store.put(
+        "repos",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("REPO#fernway/mail")),
+            ("enabled", json!(true)),
+        ],
+    );
+    r.ready_machine().await;
+    r.step(r.ticket(Some(ANA))).await;
+    let next = r
+        .machine_ends_plan(&plan_of_two(), RouteReason::AssigneeRunner)
+        .await;
+    r.step(next).await;
+    let brief = r
+        .brief(1)
+        .await
+        .unwrap_or_else(|| panic!("no code round\n{}", r.whole_story()));
+    assert_eq!(brief.repo, "fernway/shop");
+    assert_eq!(brief.parts.len(), 1);
+    assert!(brief.recheck.is_some() && brief.parts[0].recheck.is_some());
+
+    let t = r.tables();
+    let now = chrono::Utc::now().timestamp();
+    let lease = t
+        .claim_lease(TEAM, &r.run, "device:mbp", 1, brief.kind, now, &[])
+        .await
+        .unwrap()
+        .expect("the machine takes the round");
+    let work = |repo: &str, base: &str| {
+        Accepted {
+        base_sha: base.into(),
+        repo: repo.into(),
+        installation_id: 7,
+        person_id: ANA.into(),
+        commits: vec![AcceptedCommit {
+            message: "Show the gift note".into(),
+            files: [
+                ("src/cart/summary.ts", NOTED),
+                (
+                    "src/cart/summary.test.ts",
+                    "import { summary } from \"./summary\";\ntest(\"names\", () => {});\ntest(\"shows the note\", () => {});\n",
+                ),
+            ]
+            .into_iter()
+            .map(|(path, text)| FileChange {
+                path: path.into(),
+                mode: "100644".into(),
+                content_b64: Some(base64::engine::general_purpose::STANDARD.encode(text)),
+            })
+            .collect(),
+        }],
+        recheck: Some(all_passed()),
+        lockfiles: Default::default(),
+    }
+    };
+    let part = &brief.parts[0];
+    t.put_blob(
+        &Tables::part_key(TEAM, &r.run, 1, &part.repo),
+        &PartUpload {
+            accepted: work(&part.repo, &part.base_sha),
+            regenerate: vec![],
+            flags: vec![],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let key = Tables::blob_key(TEAM, &r.run, 1, "upload-1");
+    t.put_blob(&key, &work("fernway/shop", &brief.base_sha))
+        .await
+        .unwrap();
+    crate::passes::local_run::land::run(
+        &r.state,
+        LandMessage {
+            team_id: TEAM.into(),
+            run_id: r.run.clone(),
+            round: 1,
+            epoch: lease.epoch,
+            upload_key: key,
+            regenerate: vec![],
+            flags: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    r.go_on().await;
+    let story = r.whole_story();
+    {
+        let g = r.git.lock().unwrap();
+        let mail = g.mail.as_ref().unwrap();
+        for (name, of) in [("shop", &*g), ("mail", &**mail)] {
+            let pull = of
+                .pull
+                .as_ref()
+                .unwrap_or_else(|| panic!("no pull request in {name}\n{story}"));
+            assert_eq!(
+                of.read(&pull.branch, "src/cart/summary.ts").as_deref(),
+                Some(NOTED)
+            );
+        }
+    }
+    assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+    assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
 }

@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, HashMap};
 use base64::Engine;
 use serde_json::{json, Value};
 
-const REPO: &str = "/repos/fernway/shop";
 /// The commit the default branch starts on.
 pub(crate) const BASE: &str = "1111111111111111111111111111111111111111";
 
@@ -49,6 +48,10 @@ pub(crate) struct Pull {
 }
 
 pub(crate) struct Git {
+    /// The repository's name: `shop`.
+    name: &'static str,
+    /// The ticket's second repository, when it has one.
+    pub mail: Option<Box<Git>>,
     commits: HashMap<String, Commit>,
     trees: HashMap<String, Files>,
     blobs: HashMap<String, Vec<u8>>,
@@ -70,7 +73,13 @@ fn b64(bytes: &[u8]) -> String {
 
 impl Git {
     pub fn new() -> Git {
+        Git::named("shop")
+    }
+
+    pub fn named(name: &'static str) -> Git {
         let mut g = Git {
+            name,
+            mail: None,
             commits: HashMap::new(),
             trees: HashMap::new(),
             blobs: HashMap::new(),
@@ -360,14 +369,15 @@ impl Git {
 
     fn pull_json(&self) -> Value {
         let p = self.pull.as_ref().expect("a pull request");
-        let repo = json!({"full_name": "fernway/shop", "name": "shop", "id": 5});
+        let name = self.name;
+        let repo = json!({"full_name": format!("fernway/{name}"), "name": name, "id": 5});
         let clean = self.merged_files(&self.head(), "main").1.is_empty();
         json!({
             "number": 1, "id": 11, "node_id": "PR_1", "title": p.title, "body": p.body,
             "state": if p.merged { "closed" } else { "open" }, "draft": p.draft,
             "merged": p.merged, "merged_at": p.merged.then_some("2030-01-02T00:00:00Z"),
             "mergeable": clean, "mergeable_state": if clean { "clean" } else { "dirty" }, "rebaseable": true,
-            "html_url": "https://github.com/fernway/shop/pull/1",
+            "html_url": format!("https://github.com/fernway/{name}/pull/1"),
             "user": {"login": "coderhelm[bot]", "type": "Bot", "id": 7},
             "head": {"ref": p.branch, "sha": self.head(), "repo": repo},
             "base": {"ref": "main", "sha": self.refs["heads/main"], "repo": repo},
@@ -388,6 +398,11 @@ impl Git {
     }
 
     pub fn answer(&mut self, method: &str, path: &str, body: &[u8]) -> (u16, Value) {
+        if let Some(mail) = self.mail.as_mut() {
+            if path.starts_with("/repos/fernway/mail") {
+                return mail.answer(method, path, body);
+            }
+        }
         let (p, query) = path.split_once('?').unwrap_or((path, ""));
         let sent: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let found = self.known(method, p, query, &sent);
@@ -444,12 +459,12 @@ impl Git {
                 }}}}),
             ));
         }
-        let rest = p.strip_prefix(REPO)?;
+        let rest = p.strip_prefix(&format!("/repos/fernway/{}", self.name))?;
         let parts: Vec<&str> = rest.split('/').skip(1).collect();
         match (method, parts.as_slice()) {
             ("GET", []) => Some((
                 200,
-                json!({"id": 5, "name": "shop", "full_name": "fernway/shop", "default_branch": "main",
+                json!({"id": 5, "name": self.name, "full_name": format!("fernway/{}", self.name), "default_branch": "main",
                        "language": "TypeScript", "description": "The shop", "private": true,
                        "allow_squash_merge": true, "allow_merge_commit": true, "allow_rebase_merge": true}),
             )),
