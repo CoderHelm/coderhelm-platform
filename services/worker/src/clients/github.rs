@@ -1033,6 +1033,9 @@ pub struct GitHubClient {
     /// A CI workflow may be written: only the setup pull request a person
     /// asked for ([`Self::allow_workflow_writes`]).
     workflow_writes: std::sync::atomic::AtomicBool,
+    /// The person's pull request the round this client was made in works on
+    /// (`clients::kept`): what it may push there.
+    kept: Option<std::sync::Arc<super::kept::Kept>>,
 }
 
 /// The most of CoderHelm's newest commits [`GitHubClient::fold_own_churn`]
@@ -1215,7 +1218,75 @@ impl GitHubClient {
             person_asked: std::sync::atomic::AtomicBool::new(false),
             person_kept: Mutex::new(HashMap::new()),
             workflow_writes: std::sync::atomic::AtomicBool::new(false),
+            kept: super::kept::current(),
         })
+    }
+
+    /// The kept pull request, when `branch` is its branch.
+    fn kept_branch(&self, owner: &str, repo: &str, branch: &str) -> Option<&super::kept::Kept> {
+        self.kept
+            .as_deref()
+            .filter(|k| k.is_branch(owner, repo, branch))
+    }
+
+    /// Whether `branch` is a person's, on a pull request CoderHelm keeps
+    /// ready.
+    pub fn keeps(&self, owner: &str, repo: &str, branch: &str) -> bool {
+        self.kept_branch(owner, repo, branch).is_some()
+    }
+
+    /// Whether `number` is a person's pull request CoderHelm keeps ready:
+    /// its title, description, labels, state and merge are theirs, and its
+    /// one status comment is all CoderHelm posts in the conversation.
+    fn is_kept_pr(&self, owner: &str, repo: &str, number: u64) -> bool {
+        self.kept
+            .as_deref()
+            .is_some_and(|k| k.is_pr(owner, repo, number))
+    }
+
+    /// On a kept pull request a change that asks less of a check is refused
+    /// before it is written, read against the pull request's own branch, so
+    /// a check loosened in two steps is seen as well
+    /// (`common::pr_care::weakened`).
+    async fn check_not_weaker(
+        &self,
+        owner: &str,
+        repo: &str,
+        files: &[FileOp],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some(kept) = self.kept.as_deref().filter(|k| k.is_repo(owner, repo)) else {
+            return Ok(());
+        };
+        let mut changed = Vec::new();
+        for f in files {
+            let (path, new) = match f {
+                FileOp::Write { path, content } => (path, Some(content.as_str())),
+                FileOp::Delete { path } => (path, None),
+            };
+            let old = match self.read_file_live(owner, repo, path, &kept.branch).await {
+                Ok(c) => Some(c),
+                Err(e) if is_not_found(&*e) => None,
+                Err(e) => return Err(e),
+            };
+            changed.push(match (old, new) {
+                (None, None) => continue,
+                (Some(_), None) => (path.clone(), "removed".to_string(), String::new()),
+                (old, Some(new)) => (
+                    path.clone(),
+                    if old.is_some() { "modified" } else { "added" }.to_string(),
+                    super::kept::patch(path, old.as_deref().unwrap_or(""), new),
+                ),
+            });
+        }
+        let found = common::pr_care::weakened(&changed);
+        if found.is_empty() {
+            return Ok(());
+        }
+        tracing::warn!(
+            pr = kept.number,
+            "a change that weakens a check was refused"
+        );
+        Err(common::pr_care::weakened_refusal(&found).into())
     }
 
     /// Lets this client write a CI workflow file. Only a setup pull request
@@ -1247,7 +1318,7 @@ impl GitHubClient {
                 FileOp::Write { path, .. } | FileOp::Delete { path } => path,
             };
             match out::guarded_path(path) {
-                Some(Guarded::Workflow) if workflows => {}
+                Some(Guarded::Workflow) if workflows && self.kept.is_none() => {}
                 Some(guarded) => {
                     tracing::warn!(path, ?guarded, "push gate: a guarded path refused");
                     return Err(Box::new(out::PathRefused {
@@ -1258,6 +1329,7 @@ impl GitHubClient {
                 None => {}
             }
         }
+        self.check_not_weaker(owner, repo, files).await?;
         let mut hits = Vec::new();
         for f in files {
             let FileOp::Write { path, content } = f else {
@@ -1390,7 +1462,10 @@ impl GitHubClient {
         ops: Vec<FileOp>,
     ) -> Result<Vec<FileOp>, String> {
         use common::person_lines as pl;
-        if self.person_asked.load(std::sync::atomic::Ordering::SeqCst) {
+        // On a person's own pull request every line is theirs: a round fixes
+        // them because they asked, and a fix they took back out is never
+        // made again (`pr_care::took_back`).
+        if self.person_asked.load(std::sync::atomic::Ordering::SeqCst) || self.kept.is_some() {
             return Ok(ops);
         }
         let Some((pr, edits)) = self.people_on(owner, repo, branch).await else {
@@ -2876,6 +2951,11 @@ impl GitHubClient {
         branch: &str,
         sha: &str,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let kept = self.kept_branch(owner, repo, branch);
+        if let Some(k) = kept {
+            k.may_push(&self.get_ref(owner, repo, branch).await?)
+                .await?;
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/git/refs/heads/{branch}");
         let headers = self.auth_headers().await?;
         let mut req = self
@@ -2887,7 +2967,12 @@ impl GitHubClient {
         }
         let resp = self.send_tracked(req).await?;
         match resp.status().as_u16() {
-            200 => Ok(true),
+            200 => {
+                if let Some(k) = kept {
+                    k.pushed(sha).await;
+                }
+                Ok(true)
+            }
             409 | 422 => Ok(false), // non-fast-forward — someone advanced the ref
             _ => {
                 let status = resp.status();
@@ -2911,6 +2996,9 @@ impl GitHubClient {
         base_branch: &str,
         message: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.kept_branch(owner, repo, branch).is_some() {
+            return Err(super::kept::no_force());
+        }
         let base_sha = self.get_ref(owner, repo, base_branch).await?;
         let branch_sha = self.get_ref(owner, repo, branch).await?;
         if branch_sha == base_sha {
@@ -3102,6 +3190,9 @@ impl GitHubClient {
         repo: &str,
         branch: &str,
     ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+        if self.kept_branch(owner, repo, branch).is_some() {
+            return Ok(None);
+        }
         let prs = self
             .get(&format!(
                 "{API_BASE}/repos/{owner}/{repo}/pulls?head={owner}:{branch}&state=open&per_page=1"
@@ -3186,6 +3277,9 @@ impl GitHubClient {
         branch: &str,
         from_ref: &str,
     ) -> Result<(String, BranchStart), Box<dyn std::error::Error + Send + Sync>> {
+        if self.kept_branch(owner, repo, branch).is_some() {
+            return Err(super::kept::no_force());
+        }
         let sha = self.get_ref(owner, repo, from_ref).await?;
         let url = format!("{API_BASE}/repos/{owner}/{repo}/git/refs");
         let headers = self.auth_headers().await?;
@@ -3463,6 +3557,9 @@ impl GitHubClient {
         branch: &str,
         sha: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.kept_branch(owner, repo, branch).is_some() {
+            return Err(super::kept::no_force());
+        }
         self.patch(
             &format!("{API_BASE}/repos/{owner}/{repo}/git/refs/heads/{branch}"),
             &serde_json::json!({"sha": sha, "force": true}),
@@ -4042,11 +4139,18 @@ impl GitHubClient {
         if self.get_ref(owner, repo, branch).await? != lease {
             return Ok(false);
         }
+        let kept = self.kept_branch(owner, repo, branch);
+        if let Some(k) = kept {
+            k.may_push(lease).await?;
+        }
         self.patch(
             &format!("{API_BASE}/repos/{owner}/{repo}/git/refs/heads/{branch}"),
             &serde_json::json!({"sha": to, "force": false}),
         )
         .await?;
+        if let Some(k) = kept {
+            k.pushed(to).await;
+        }
         self.invalidate_snapshot(owner, repo, branch).await;
         Ok(true)
     }
@@ -4349,6 +4453,11 @@ impl GitHubClient {
         // real conflict and errors out for the caller to re-read.
         let mut cur_sha = sha.map(|s| s.to_string());
         let mut retried = false;
+        let kept = self.kept_branch(owner, repo, branch);
+        if let Some(k) = kept {
+            k.may_push(&self.get_ref(owner, repo, branch).await?)
+                .await?;
+        }
         loop {
             let mut body = serde_json::json!({
                 "message": message,
@@ -4373,6 +4482,9 @@ impl GitHubClient {
                 let result: serde_json::Value = resp.json().await?;
                 self.mirror_write(owner, repo, branch, path, content).await;
                 if let Some(new_sha) = result.pointer("/commit/sha").and_then(|v| v.as_str()) {
+                    if let Some(k) = kept {
+                        k.pushed(new_sha).await;
+                    }
                     self.advance_snapshot_base(owner, repo, branch, new_sha)
                         .await;
                 }
@@ -4661,6 +4773,11 @@ impl GitHubClient {
 
         let paths: Vec<&str> = changes.iter().map(|(p, _)| p.as_str()).collect();
         let before = self.entries_at(owner, repo, branch_sha, &paths).await?;
+        if self.kept_branch(owner, repo, branch).is_some() {
+            let theirs = self.entries_at(owner, repo, base_sha, &paths).await?;
+            self.merge_not_weaker(owner, repo, changes, [&before, &theirs])
+                .await?;
+        }
         let modes = git_mode::changes(|p| before.get(p), changes);
         let tree_entries = changes
             .iter()
@@ -4716,6 +4833,56 @@ impl GitHubClient {
         note_mode_changes(branch, &modes);
 
         Ok((commit_sha, modes))
+    }
+
+    /// A merge on a kept pull request may take either side as it is; a file
+    /// resolved into something new must keep the checks both sides had.
+    async fn merge_not_weaker(
+        &self,
+        owner: &str,
+        repo: &str,
+        changes: &[(String, Option<GitEntry>)],
+        sides: [&HashMap<String, GitEntry>; 2],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let text = |sha: String| async move {
+            self.blob_bytes(owner, repo, &sha)
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        };
+        let mut found: Vec<String> = Vec::new();
+        for (path, entry) in changes {
+            let now = entry.as_ref().map(|e| e.sha.as_str());
+            let had: Vec<Option<&str>> = sides
+                .iter()
+                .map(|s| s.get(path).map(|e| e.sha.as_str()))
+                .collect();
+            let Some(now) = now.filter(|_| !had.contains(&now)) else {
+                continue;
+            };
+            let new = text(now.to_string()).await?;
+            let mut both: Option<Vec<String>> = None;
+            for old in had {
+                let old = match old {
+                    Some(sha) => text(sha.to_string()).await?,
+                    None => String::new(),
+                };
+                let weaker = common::pr_care::weakened(&[(
+                    path.clone(),
+                    "modified".to_string(),
+                    super::kept::patch(path, &old, &new),
+                )]);
+                both = Some(match both {
+                    None => weaker,
+                    Some(b) => b.into_iter().filter(|w| weaker.contains(w)).collect(),
+                });
+            }
+            found.extend(both.unwrap_or_default());
+        }
+        if found.is_empty() {
+            Ok(())
+        } else {
+            Err(common::pr_care::weakened_refusal(&found).into())
+        }
     }
 
     // ─── Diff ───────────────────────────────────────────────────
@@ -4805,8 +4972,30 @@ impl GitHubClient {
         issue_number: u64,
         body: &str,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, issue_number)
+            && !self.kept.as_deref().is_some_and(|k| k.takes_answer())
+        {
+            return Ok(serde_json::Value::Null);
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/issues/{issue_number}/comments");
         self.post(&url, &serde_json::json!({"body": body})).await
+    }
+
+    /// Deletes a comment of CoderHelm's own on an issue or pull request.
+    pub async fn delete_issue_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{API_BASE}/repos/{owner}/{repo}/issues/comments/{comment_id}");
+        let headers = self.auth_headers().await?;
+        let mut req = self.http.delete(&url);
+        for (k, v) in &headers {
+            req = req.header(k.clone(), v.clone());
+        }
+        ok_or_body(self.send_tracked(req).await?).await?;
+        Ok(())
     }
 
     /// Edit an existing issue comment by comment ID.
@@ -4863,6 +5052,9 @@ impl GitHubClient {
         issue_number: u64,
         labels: &[String],
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, issue_number) {
+            return Ok(serde_json::Value::Null);
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/issues/{issue_number}/labels");
         self.post(&url, &serde_json::json!({ "labels": labels }))
             .await
@@ -4876,6 +5068,9 @@ impl GitHubClient {
         issue_number: u64,
         label: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, issue_number) {
+            return Ok(());
+        }
         let url = format!(
             "{API_BASE}/repos/{owner}/{repo}/issues/{issue_number}/labels/{}",
             urlencoding::encode(label)
@@ -5224,6 +5419,9 @@ impl GitHubClient {
         repo: &str,
         pr_number: u64,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, pr_number) {
+            return Ok(serde_json::Value::Null);
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}");
         self.patch(&url, &serde_json::json!({"state": "closed"}))
             .await
@@ -5241,6 +5439,9 @@ impl GitHubClient {
         event: &str,
         body: &str,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, pr_number) {
+            return Ok(serde_json::Value::Null);
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews");
         self.post(&url, &serde_json::json!({ "event": event, "body": body }))
             .await
@@ -5263,6 +5464,9 @@ impl GitHubClient {
         body: &str,
         comments: &[InlineComment],
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, pr_number) {
+            return Ok(serde_json::Value::Null);
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews");
         let comments_json: Vec<serde_json::Value> = comments
             .iter()
@@ -5313,6 +5517,12 @@ impl GitHubClient {
         merge_method: &str,
         judged_base: Option<&str>,
     ) -> Result<MergeOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, pr_number) {
+            return Err(
+                "The team's own auto-merge setting merges this pull request, never a round on it."
+                    .into(),
+            );
+        }
         let pr = self.get_pull_request(owner, repo, pr_number).await?;
         if let Some(why) = self.guard_refusal(owner, repo, &pr, sha).await? {
             return Ok(MergeOutcome::NotMergeable(why));
@@ -5409,6 +5619,12 @@ impl GitHubClient {
         pr_number: u64,
         sha: &str,
     ) -> Result<MergeOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, pr_number) {
+            return Err(
+                "The team's own auto-merge setting merges this pull request, never a round on it."
+                    .into(),
+            );
+        }
         let pr = self.get_pull_request(owner, repo, pr_number).await?;
         if let Some(why) = self.guard_refusal(owner, repo, &pr, sha).await? {
             return Ok(MergeOutcome::NotMergeable(why));
@@ -5806,6 +6022,9 @@ impl GitHubClient {
         review_id: u64,
         message: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, pr_number) {
+            return Ok(());
+        }
         let url = format!(
             "{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}/dismissals"
         );
@@ -6128,6 +6347,10 @@ impl GitHubClient {
         &self,
         node_id: &str,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        // By node id, so any pull request: a kept round changes no draft state.
+        if self.kept.is_some() {
+            return Ok(serde_json::Value::Null);
+        }
         let query = serde_json::json!({
             "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }",
             "variables": { "id": node_id }
@@ -6146,6 +6369,10 @@ impl GitHubClient {
         &self,
         node_id: &str,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        // By node id, so any pull request: a kept round changes no draft state.
+        if self.kept.is_some() {
+            return Ok(serde_json::Value::Null);
+        }
         let query = serde_json::json!({
             "query": "mutation($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { isDraft } } }",
             "variables": { "id": node_id }
@@ -6755,6 +6982,9 @@ impl GitHubClient {
         pr_number: u64,
         title: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, pr_number) {
+            return Ok(());
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}");
         self.patch(&url, &serde_json::json!({"title": title}))
             .await?;
@@ -6769,6 +6999,9 @@ impl GitHubClient {
         pr_number: u64,
         body: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, pr_number) {
+            return Ok(());
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}");
         let body = common::description_lint::clean(&crate::passes::outcome::guard_body(body));
         self.patch(&url, &serde_json::json!({"body": body})).await?;
@@ -6783,6 +7016,9 @@ impl GitHubClient {
         pr_number: u64,
         base: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, pr_number) {
+            return Ok(());
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}");
         self.patch(&url, &serde_json::json!({"base": base})).await?;
         Ok(())
@@ -6795,6 +7031,9 @@ impl GitHubClient {
         repo: &str,
         pr_number: u64,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, pr_number) {
+            return Ok(());
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}");
         self.patch(&url, &serde_json::json!({"state": "open"}))
             .await?;
@@ -6983,6 +7222,9 @@ impl GitHubClient {
         repo: &str,
         branch: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.kept_branch(owner, repo, branch).is_some() {
+            return Err("A person's branch is never deleted.".into());
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/git/refs/heads/{branch}");
         let headers = self.auth_headers().await?;
         let mut req = self.http.delete(&url);
@@ -7111,6 +7353,9 @@ impl GitHubClient {
         issue_number: u64,
         label: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.is_kept_pr(owner, repo, issue_number) {
+            return Ok(());
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/issues/{issue_number}/labels");
         let payload = serde_json::json!({ "labels": [label] });
         self.post(&url, &payload).await?;

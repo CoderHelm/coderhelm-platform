@@ -7492,7 +7492,7 @@ pub(crate) async fn lookup_run_by_pr(
         .table_name(&state.config.runs_table_name)
         .index_name("repo-index")
         .key_condition_expression("team_repo = :tr")
-        .filter_expression("pr_number = :pn")
+        .filter_expression(format!("pr_number = :pn AND {}", common::pr_care::NOT_KEPT))
         .expression_attribute_values(":tr", attr_s(&team_repo))
         .expression_attribute_values(":pn", attr_n(pr_number))
         .scan_index_forward(false)

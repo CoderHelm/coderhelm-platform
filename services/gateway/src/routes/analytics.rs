@@ -2080,6 +2080,9 @@ async fn load_runs(state: &AppState, team: &str, w: Window) -> Result<Vec<RunRow
             .query()
             .table_name(&state.config.runs_table_name)
             .key_condition_expression("team_id = :t AND run_id BETWEEN :lo AND :hi")
+            // Work on a person's own pull request delivers none of
+            // CoderHelm's; its tokens are in the metered days.
+            .filter_expression(common::pr_care::NOT_KEPT)
             .expression_attribute_values(":t", av(team))
             .expression_attribute_values(":lo", av(&lo))
             .expression_attribute_values(":hi", av(&hi))

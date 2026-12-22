@@ -1410,7 +1410,7 @@ pub async fn audit_system(state: &AppState, team_id: &str, detail: String) {
     .await;
 }
 
-fn system_actor(team_id: &str, sub: &str, name: &str) -> Claims {
+pub(crate) fn system_actor(team_id: &str, sub: &str, name: &str) -> Claims {
     Claims {
         sub: sub.into(),
         team_id: team_id.to_string(),

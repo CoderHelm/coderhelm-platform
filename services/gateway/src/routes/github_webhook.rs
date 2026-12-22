@@ -534,6 +534,8 @@ async fn dispatch(
     ) {
         super::prs::on_webhook(state, team_id, event_type, payload).await;
     }
+    // A pull request CoderHelm keeps ready is looked at again.
+    super::pr_care::on_webhook(state, team_id, installation_id, event_type, payload).await;
     // The run's check wait follows each check (a start, a hold for an
     // approval, a finish), so it never names a check that has ended.
     if event_type == "check_run" {
@@ -953,6 +955,11 @@ async fn handle_review_comment(
         )
         .await;
     }
+    if ask.as_ref().is_some_and(|a| !a.rereview)
+        && super::pr_care::takes(state, team_id, payload, &pr["number"]).await
+    {
+        return ignored("said to the round that keeps this pull request ready");
+    }
     let bot_pr = is_coderhelm_user(&pr["user"])
         || pr["user"]["login"]
             .as_str()
@@ -1337,6 +1344,24 @@ async fn handle_issue_comment(
         .await;
     }
 
+    // `@coderhelm keep this ready` / `@coderhelm stop` on any PR
+    // (`common::pr_care`): its author or someone with write access.
+    if payload["issue"]["pull_request"].is_object() {
+        let body = payload["comment"]["body"].as_str().unwrap_or("");
+        let said = match &ask {
+            Some(a) => a.question.as_deref(),
+            // "stop" by itself needs no mention while CoderHelm is on it.
+            None => body.trim().eq_ignore_ascii_case("stop").then_some(body),
+        };
+        if let Some(said) = said {
+            if let Some(done) =
+                super::pr_care::on_comment(state, team_id, installation_id, payload, said).await
+            {
+                return done;
+            }
+        }
+    }
+
     // `@coderhelm stop auto-merge` / `@coderhelm resume auto-merge` on any PR
     // (people's and CoderHelm's own): only from someone with write access.
     if payload["issue"]["pull_request"].is_object() {
@@ -1419,6 +1444,17 @@ async fn handle_issue_comment(
             )
             .await;
         }
+        return Ok(StatusCode::OK);
+    }
+
+    // On a pull request CoderHelm keeps ready, what a person says to it is
+    // work for the round that is on it (`pr_care::on_webhook` asks for the
+    // next look), never answered a second time here.
+    if payload["issue"]["pull_request"].is_object()
+        && ask.as_ref().is_some_and(|a| !a.rereview)
+        && super::pr_care::takes(state, team_id, payload, &payload["issue"]["number"]).await
+    {
+        see_comment(state, installation_id, payload).await;
         return Ok(StatusCode::OK);
     }
 
@@ -4242,7 +4278,7 @@ async fn run_on_branch_exists(
         .table_name(&state.config.runs_table_name)
         .index_name("repo-index")
         .key_condition_expression("team_repo = :tr")
-        .filter_expression("branch = :b")
+        .filter_expression(format!("branch = :b AND {}", common::pr_care::NOT_KEPT))
         .expression_attribute_values(":tr", attr_s(&team_repo))
         .expression_attribute_values(":b", attr_s(branch))
         .scan_index_forward(false)
@@ -4285,7 +4321,10 @@ async fn find_run_by_branch(
         .table_name(&state.config.runs_table_name)
         .index_name("repo-index")
         .key_condition_expression("team_repo = :tr")
-        .filter_expression("branch = :b AND (#s = :s1 OR #s = :s2)")
+        .filter_expression(format!(
+            "branch = :b AND (#s = :s1 OR #s = :s2) AND {}",
+            common::pr_care::NOT_KEPT
+        ))
         .expression_attribute_names("#s", "status")
         .expression_attribute_values(":tr", attr_s(&team_repo))
         .expression_attribute_values(":b", attr_s(branch))
@@ -5729,7 +5768,7 @@ pub(super) async fn lookup_run_item_by_pr(
         .table_name(&state.config.runs_table_name)
         .index_name("repo-index")
         .key_condition_expression("team_repo = :tr")
-        .filter_expression("pr_number = :pn")
+        .filter_expression(format!("pr_number = :pn AND {}", common::pr_care::NOT_KEPT))
         .expression_attribute_values(":tr", attr_s(&team_repo))
         .expression_attribute_values(":pn", attr_n(pr_number))
         .scan_index_forward(false)

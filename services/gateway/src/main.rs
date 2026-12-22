@@ -803,6 +803,14 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/reviewer/live", get(routes::reviewer::live_prs))
         .route("/prs", get(routes::prs::list_prs))
         .route("/prs/detail", get(routes::prs::get_pr))
+        // Keeping a pull request ready to merge, whoever opened it
+        .route(
+            "/prs/care",
+            get(routes::pr_care::get_care).post(routes::pr_care::set_care),
+        )
+        .route("/prs/care/settings", get(routes::pr_care::get_settings))
+        .route("/prs/care/mine", put(routes::pr_care::put_mine))
+        .route("/prs/care/repo", put(routes::pr_care::put_repo))
         // For you: the session user's own page and settings. No route takes
         // a user; every read and write is the session's.
         .route("/foryou", get(routes::foryou::get_for_you))

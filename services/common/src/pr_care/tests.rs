@@ -1,0 +1,399 @@
+use super::*;
+use serde_json::json;
+
+fn pr() -> Value {
+    json!({
+        "number": 41, "state": "open", "title": "Show the delivery date",
+        "html_url": "https://github.com/fernway/shop/pull/41",
+        "user": {"login": "ana", "type": "User"},
+        "head": {"ref": "delivery-date", "sha": "a1", "repo": {"full_name": "fernway/shop"}},
+        "base": {"ref": "main", "sha": "b1", "repo": {
+            "full_name": "fernway/shop", "default_branch": "main", "archived": false}}
+    })
+}
+
+fn care() -> Care {
+    Care {
+        repo: "fernway/shop".into(),
+        number: 41,
+        base: "main".into(),
+        head: "a1b2c3d4e5".into(),
+        ..Default::default()
+    }
+}
+
+fn seen() -> Seen {
+    Seen {
+        open: true,
+        head: "a1b2c3d4e5".into(),
+        base_sha: "b1".into(),
+        ..Default::default()
+    }
+}
+
+fn f(path: &str, patch: &str) -> Vec<(String, String, String)> {
+    vec![(path.into(), "modified".into(), patch.into())]
+}
+
+#[test]
+fn only_a_whole_comment_is_a_command() {
+    for t in [
+        "keep this ready",
+        "Please keep this PR ready.",
+        "get this ready to merge",
+        "keep this pull request green!",
+    ] {
+        assert_eq!(parse_command(t), Some(Command::Start), "{t}");
+    }
+    for t in ["stop", "Stop.", "stop working on this PR please"] {
+        assert_eq!(parse_command(t), Some(Command::Stop), "{t}");
+    }
+    for t in [
+        "stop using this helper",
+        "stop auto-merge",
+        "keep open",
+        "why is this ready?",
+        "",
+    ] {
+        assert_eq!(parse_command(t), None, "{t}");
+    }
+}
+
+#[test]
+fn the_author_or_a_writer_may_ask_and_a_bot_pr_takes_a_writer() {
+    assert!(may_ask("Ana", "ana", false, false, true));
+    assert!(
+        !may_ask("ana", "ana", false, false, false),
+        "an outsider's own PR"
+    );
+    assert!(may_ask("bo", "ana", false, true, false));
+    assert!(!may_ask("bo", "ana", false, false, true));
+    assert!(!may_ask("", "", false, true, true));
+    assert!(!may_ask("deps[bot]", "deps[bot]", true, false, true));
+    assert!(may_ask("bo", "deps[bot]", true, true, false));
+}
+
+#[test]
+fn a_branch_coderhelm_may_not_push_to_is_refused() {
+    assert_eq!(eligible(&pr(), false, None).unwrap().head, "delivery-date");
+    let with = |p: &str, v: Value| {
+        let mut x = pr();
+        *x.pointer_mut(p).unwrap() = v;
+        eligible(&x, false, None).unwrap_err()
+    };
+    assert_eq!(
+        with("/head/repo/full_name", json!("someone/shop")),
+        Refusal::Fork
+    );
+    assert_eq!(
+        with("/head/repo", Value::Null),
+        Refusal::Fork,
+        "a deleted fork"
+    );
+    assert_eq!(with("/state", json!("closed")), Refusal::Finished);
+    assert_eq!(with("/base/repo/archived", json!(true)), Refusal::Archived);
+    assert_eq!(
+        with("/head/ref", json!("main")),
+        Refusal::SharedBranch("main".into())
+    );
+    assert_eq!(
+        with("/user", json!({"login": "coderhelm[bot]", "type": "Bot"})),
+        Refusal::Own
+    );
+    assert_eq!(
+        eligible(&pr(), true, None),
+        Err(Refusal::SharedBranch("delivery-date".into()))
+    );
+    let mut bot = pr();
+    bot["user"] = json!({"login": "dependabot[bot]", "type": "Bot"});
+    assert!(eligible(&bot, false, None).is_ok());
+}
+
+#[test]
+fn a_conflict_comes_first_then_checks_then_comments() {
+    let all = Seen {
+        conflict: true,
+        red: vec!["unit".into()],
+        comments: vec![OpenComment {
+            id: 5,
+            ..Default::default()
+        }],
+        ..seen()
+    };
+    assert_eq!(next(&care(), &all), Next::ResolveConflict);
+    let red = Seen {
+        conflict: false,
+        ..all
+    };
+    assert_eq!(next(&care(), &red), Next::FixChecks);
+    let asked = Seen { red: vec![], ..red };
+    assert!(matches!(next(&care(), &asked), Next::Answer(c) if c.len() == 1));
+    let quiet = Seen {
+        comments: vec![],
+        ..asked
+    };
+    assert_eq!(next(&care(), &quiet), Next::Rest(Phase::Ready));
+}
+
+#[test]
+fn one_round_at_a_time_and_the_full_set_of_results_first() {
+    let red = Seen {
+        red: vec!["unit".into()],
+        ..seen()
+    };
+    assert!(matches!(
+        next(
+            &care(),
+            &Seen {
+                busy: true,
+                ..red.clone()
+            }
+        ),
+        Next::Rest(_)
+    ));
+    assert_eq!(
+        next(
+            &care(),
+            &Seen {
+                checks_running: true,
+                ..red.clone()
+            }
+        ),
+        Next::Rest(Phase::WaitingChecks)
+    );
+    assert_eq!(
+        next(
+            &care(),
+            &Seen {
+                awaiting_ci: true,
+                ..red
+            }
+        ),
+        Next::Rest(Phase::FixingChecks)
+    );
+}
+
+#[test]
+fn a_red_base_is_said_and_never_fixed_here() {
+    let s = Seen {
+        base_red: vec!["e2e".into()],
+        ..seen()
+    };
+    assert_eq!(next(&care(), &s), Next::Rest(Phase::BaseRed));
+}
+
+#[test]
+fn the_same_failure_or_conflict_is_handed_over_not_tried_forever() {
+    let red = Seen {
+        red: vec!["unit".into(), "lint".into()],
+        ..seen()
+    };
+    let mut c = care();
+    c.tries.insert(
+        failure_key(&["lint".into(), "unit".into()]),
+        MAX_SAME_FAILURE,
+    );
+    assert!(matches!(next(&c, &red), Next::HandOver { .. }));
+    let conflict = Seen {
+        conflict: true,
+        ..seen()
+    };
+    let mut c = care();
+    c.tries.insert(conflict_key(&conflict), MAX_SAME_FAILURE);
+    assert!(matches!(next(&c, &conflict), Next::HandOver { .. }));
+    let moved = Seen {
+        base_sha: "b2".into(),
+        ..conflict
+    };
+    assert_eq!(next(&c, &moved), Next::ResolveConflict);
+    let c = Care {
+        pushes: MAX_PUSHES,
+        ..care()
+    };
+    assert!(matches!(next(&c, &red), Next::HandOver { .. }));
+}
+
+#[test]
+fn a_merged_or_closed_pull_request_ends_it_even_mid_round() {
+    let s = Seen {
+        open: false,
+        busy: true,
+        ..seen()
+    };
+    assert_eq!(next(&care(), &s), Next::Finish);
+}
+
+#[test]
+fn a_persons_push_starts_the_counts_again() {
+    let mut c = care();
+    c.tries.insert("unit".into(), 2);
+    c.note_head("own1", true);
+    assert_eq!((c.pushes, c.tries.len()), (1, 1));
+    c.note_head("own1", true);
+    assert_eq!(c.pushes, 1, "the same head is counted once");
+    c.note_head("theirs", false);
+    assert_eq!((c.pushes, c.tries.len()), (0, 0));
+    assert_eq!(c.own_commits, vec!["own1"]);
+}
+
+#[test]
+fn a_stop_holds_every_push_from_then_on() {
+    assert!(care().may_push().is_ok());
+    for state in [State::Stopped, State::HandedOver, State::Finished] {
+        let e = Care { state, ..care() }.may_push().unwrap_err();
+        assert!(is_stop(&e), "{e}");
+    }
+}
+
+#[test]
+fn a_fix_a_person_took_out_is_seen() {
+    let ours = vec![(
+        "src/price.ts".to_string(),
+        "@@ -1 +1,2 @@\n-const total = 1\n+const total = round(sum)\n+const tax = rate(total)"
+            .to_string(),
+    )];
+    let back = vec![(
+        "src/price.ts".to_string(),
+        "@@ -1,2 +1 @@\n-const total = round(sum)\n-const tax = rate(total)\n+const total = 1"
+            .to_string(),
+    )];
+    assert_eq!(took_back(&ours, &back), vec!["src/price.ts"]);
+    let other = vec![(
+        "src/price.ts".to_string(),
+        "@@ -9 +9 @@\n-const a = 10\n+const a = 20".to_string(),
+    )];
+    assert!(took_back(&ours, &other).is_empty());
+}
+
+#[test]
+fn every_way_to_ask_less_of_a_check_is_refused() {
+    for (path, patch) in [
+        ("src/cart.ts", "@@ -1 +1,2 @@\n+// @ts-ignore\n total()"),
+        (
+            "src/cart.ts",
+            "@@ -1 +1,2 @@\n+/* eslint-disable no-console */",
+        ),
+        (
+            "app/cart.py",
+            "@@ -1 +1 @@\n-x = f()\n+x = f()  # type: ignore",
+        ),
+        (
+            "src/lib.rs",
+            "@@ -1 +1,2 @@\n+#[allow(dead_code)]\n fn a() {}",
+        ),
+        (
+            "src/cart.test.ts",
+            "@@ -1 +1 @@\n-it('adds', () => {\n+it.skip('adds', () => {",
+        ),
+        (
+            "src/cart.test.ts",
+            "@@ -1 +0,0 @@\n-  expect(total).toBe(3)",
+        ),
+        (
+            "tsconfig.json",
+            "@@ -1 +1 @@\n-\"strict\": true\n+\"strict\": false",
+        ),
+        ("web/.eslintrc.json", "@@ -1 +1 @@\n-\"error\"\n+\"off\""),
+        (
+            "package.json",
+            "@@ -1 +1 @@\n-  \"test\": \"vitest run\"\n+  \"test\": \"true\"",
+        ),
+        (
+            "pyproject.toml",
+            "@@ -1 +1 @@\n-fail_under = 90\n+fail_under = 10",
+        ),
+    ] {
+        assert!(!weakened(&f(path, patch)).is_empty(), "{path}: {patch}");
+    }
+    let gone = vec![(
+        "src/cart.test.ts".to_string(),
+        "removed".to_string(),
+        String::new(),
+    )];
+    assert!(!weakened(&gone).is_empty());
+}
+
+#[test]
+fn an_honest_fix_is_not_called_weaker() {
+    for (path, patch) in [
+        ("src/cart.ts", "@@ -1 +1 @@\n-return a\n+return a + b"),
+        ("src/cart.ts", "@@ -1,2 +1 @@\n-// @ts-ignore\n total()"),
+        (
+            "src/cart.test.ts",
+            "@@ -1 +1,2 @@\n+  expect(total).toBe(3)",
+        ),
+        (
+            "package.json",
+            "@@ -1 +1 @@\n-  \"zod\": \"3.1.0\"\n+  \"zod\": \"3.2.0\"",
+        ),
+        ("README.md", "@@ -1 +1 @@\n+How to run the shop"),
+    ] {
+        assert!(
+            weakened(&f(path, patch)).is_empty(),
+            "{path}: {:?}",
+            weakened(&f(path, patch))
+        );
+    }
+}
+
+#[test]
+fn a_wrong_check_is_the_rounds_own_line() {
+    assert_eq!(
+        wrong_check("Fixed the total.\n- Check is wrong: it expects last year's price"),
+        Some("it expects last year's price".into())
+    );
+    assert_eq!(wrong_check("The check is wrong"), None);
+}
+
+#[test]
+fn the_status_comment_says_whose_the_red_is_and_what_is_needed() {
+    let c = Care {
+        phase: Phase::FixingChecks,
+        red: vec!["unit".into()],
+        base_red: vec!["e2e".into()],
+        comments: 1,
+        ..care()
+    };
+    let t = status_comment(&c, "");
+    assert!(t.starts_with(MARKER));
+    assert!(t.contains("CoderHelm: fixing the failing checks"), "{t}");
+    assert!(t.contains("Red because of this pull request: `unit`"));
+    assert!(t.contains("Red on `main` too, so not caused here: `e2e`"));
+    assert!(t.contains("1 review comment waiting"));
+    assert!(t.contains("Commit a1b2c3d") && t.contains("`@coderhelm stop`"));
+    let over = Care {
+        state: State::HandedOver,
+        needs: "Which price is right?".into(),
+        tried: vec!["rounded the total".into()],
+        ..c
+    };
+    let t = status_comment(&over, "https://app.example.test/prs");
+    assert!(t.contains("needs an answer") && t.contains("Needed: Which price is right?"));
+    assert!(t.contains("Tried: rounded the total") && t.contains("keep this ready"));
+}
+
+#[test]
+fn check_names_are_listed_plainly() {
+    let v = |n: usize| (0..n).map(|i| format!("c{i}")).collect::<Vec<_>>();
+    assert_eq!(names(&v(1)), "`c0`");
+    assert_eq!(names(&v(2)), "`c0` and `c1`");
+    assert_eq!(names(&v(5)), "`c0`, `c1`, `c2` and 2 more");
+}
+
+#[test]
+fn a_comment_that_stays_open_goes_to_two_rounds_and_then_to_a_person() {
+    let s = Seen {
+        comments: vec![OpenComment {
+            id: 5,
+            path: "src/price.ts".into(),
+            ..Default::default()
+        }],
+        ..seen()
+    };
+    let mut c = care();
+    assert!(matches!(next(&c, &s), Next::Answer(_)));
+    c.handed_comments = vec![5];
+    assert!(matches!(next(&c, &s), Next::Answer(_)));
+    c.handed_comments = vec![5, 5];
+    assert!(matches!(next(&c, &s), Next::HandOver { .. }));
+}
