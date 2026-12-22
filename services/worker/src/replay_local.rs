@@ -507,7 +507,7 @@ impl Replay {
             .expect("the machine takes the round");
         let file = |path: &str, text: &str| FileChange {
             path: path.into(),
-            mode: "100644".into(),
+            mode: crate::clients::git_mode::FILE.into(),
             content_b64: Some(base64::engine::general_purpose::STANDARD.encode(text)),
         };
         let key = Tables::blob_key(TEAM, &self.run, round, "upload-1");
@@ -869,7 +869,7 @@ fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
         );
         assert!(
             pull.body
-                .contains("On Ana Moreau's machine, in a fresh copy"),
+                .contains("`npm test` (Ana Moreau's machine) | Passed"),
             "{}",
             pull.body
         );

@@ -82,7 +82,7 @@ impl Git {
         let mut files = Files::new();
         for (p, t) in FILES {
             let sha = g.blob(t.as_bytes().to_vec());
-            files.insert(p.to_string(), ("100644".into(), sha));
+            files.insert(p.to_string(), (crate::clients::git_mode::FILE.into(), sha));
         }
         let tree = g.tree(files);
         g.commits.insert(
@@ -358,7 +358,10 @@ impl Git {
                 let mut files = self.trees.get(&s("base_tree")).cloned().unwrap_or_default();
                 for e in sent["tree"].as_array().into_iter().flatten() {
                     let path = e["path"].as_str().unwrap_or("").to_string();
-                    let mode = e["mode"].as_str().unwrap_or("100644").to_string();
+                    let mode = e["mode"]
+                        .as_str()
+                        .unwrap_or(crate::clients::git_mode::FILE)
+                        .to_string();
                     let sha = match (e["sha"].as_str(), e["content"].as_str()) {
                         (Some(sha), _) => sha.to_string(),
                         (None, Some(text)) => self.blob(text.as_bytes().to_vec()),

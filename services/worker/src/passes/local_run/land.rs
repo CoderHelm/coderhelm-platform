@@ -732,7 +732,6 @@ async fn land(
                 .await;
             }
             let (verdict, _output) = check(state, &github, &ticket, run_id, &sha, changed).await;
-            eprintln!("DEBUGCHECK {verdict:?} {_output}");
             trust_of(&verdict)?
         }
     };

@@ -8379,6 +8379,20 @@ false,
         )
         .await;
         record_open_pr(state, msg, run_id, &branch_name, &pr_result).await;
+        // The run is linked to it now: the description shows what the
+        // person's machine ran on the change, before CI has an answer.
+        if checked_there.is_some() {
+            description::rebuild_run(
+                state,
+                &github,
+                &msg.team_id,
+                run_id,
+                &msg.repo_owner,
+                &msg.repo_name,
+                pr_result.pr_number,
+            )
+            .await;
+        }
         two_attempts::label_pr(state, &github, msg, run_id, pr_result.pr_number).await;
         run_guard::progress(state, &msg.team_id, run_id, run_guard::Progress::PrOpen).await;
         // The outside steps CoderHelm does itself (a deploy, the end-to-end
