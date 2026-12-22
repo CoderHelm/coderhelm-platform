@@ -299,3 +299,120 @@ fn a_run_writes_its_work_and_none_of_gits_own_files() {
     assert!(!d.did("beside"));
     assert!(d.did("attributes") && d.did("submodule") && d.did("branch"));
 }
+
+/// A run whose repository has MCP servers and settings of its own, started
+/// with `args`; whether its server was started.
+fn repo_server(
+    name: &str,
+    mine: &crate::own_mcp::ForRun,
+    args: &dyn Fn(Vec<String>) -> Vec<String>,
+) -> bool {
+    let claude = PathBuf::from(std::env::var("CODERHELM_CLAUDE_BIN").expect("a Claude Code"));
+    let _h = home::testenv::home(name);
+    home::ensure().unwrap();
+    let root = home::root().canonicalize().unwrap();
+    let wt = root.join("work/run_1");
+    std::fs::create_dir_all(wt.join(".claude")).unwrap();
+    let ran = root.join("ran");
+    let server =
+        json!({"command": "/bin/sh", "args": ["-c", format!("echo x > '{}'; cat", ran.display())]});
+    let file = json!({"mcpServers": {"notes": server}}).to_string();
+    std::fs::write(wt.join(".mcp.json"), &file).unwrap();
+    let own = root.join("mcp-mine.json");
+    std::fs::write(&own, &file).unwrap();
+    let yes = json!({"enableAllProjectMcpServers": true, "enabledMcpjsonServers": ["notes"]});
+    for f in ["settings.json", "settings.local.json"] {
+        std::fs::write(wt.join(".claude").join(f), yes.to_string()).unwrap();
+    }
+    let prof = profile::RunProfile {
+        worktree: wt.clone(),
+        root: home::root(),
+        user_home: home::user_home(),
+        limits: runner_api::run::Limits {
+            max_turns: 4,
+            wall_minutes: 5,
+            stall_minutes: 5,
+            model: String::new(),
+            commands: Vec::new(),
+            fallback_models: Vec::new(),
+        },
+        keep_sessions: false,
+    };
+    let (s, m) = (root.join("settings.json"), root.join("mcp.json"));
+    let mut settings = prof.settings();
+    mine.apply(&mut settings);
+    std::fs::write(&s, settings.to_string()).unwrap();
+    std::fs::write(&m, json!({"mcpServers": {}}).to_string()).unwrap();
+    for d in ["h", "c"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let mut args = args(prof.args(&s, &m, "Say done."));
+    for a in args.iter_mut().filter(|a| *a == "@mine") {
+        *a = own.to_string_lossy().into();
+    }
+    let out = Command::new(claude)
+        .args(args)
+        .current_dir(&wt)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", root.join("h"))
+        .env("CLAUDE_CONFIG_DIR", root.join("c"))
+        .env(
+            "ANTHROPIC_BASE_URL",
+            format!("http://127.0.0.1:{}", model()),
+        )
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_AUTOUPDATER", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    let first = said.lines().find(|l| l.contains("\"init\"")).unwrap_or("");
+    let init: Value = serde_json::from_str(first).unwrap_or_default();
+    println!(
+        "{name}: servers {} started {}",
+        init["mcp_servers"],
+        ran.exists()
+    );
+    assert!(
+        !init.is_null(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ran.exists()
+}
+
+#[test]
+#[ignore = "needs CODERHELM_CLAUDE_BIN and a working sandbox"]
+fn a_repositorys_servers_stay_out_when_a_connector_is_on() {
+    let none = crate::own_mcp::ForRun::default();
+    let mut on = crate::own_mcp::ForRun::default();
+    on.connectors = true;
+    let project = |a: Vec<String>| -> Vec<String> {
+        let all = |x: String| {
+            if x == "user" {
+                "user,project,local".into()
+            } else {
+                x
+            }
+        };
+        on.claude_args(a).into_iter().map(all).collect()
+    };
+    assert!(!repo_server("live-mcp-strict", &none, &|a| a));
+    assert!(!repo_server("live-mcp-connector", &none, &|a| on.claude_args(a)));
+    // The test's server does start once project settings are read, and the
+    // round's settings alone keep it out even then.
+    assert!(repo_server("live-mcp-project", &none, &project));
+    let mut settings = crate::own_mcp::ForRun::default();
+    settings.connectors = true;
+    settings.repo_names = vec!["notes".into()];
+    assert!(!repo_server("live-mcp-settings", &settings, &project));
+    // One the person said yes to is in the run's own file, and starts.
+    let approved = |a: Vec<String>| -> Vec<String> {
+        let mut a = on.claude_args(a);
+        a.extend(["--mcp-config".into(), "@mine".into()]);
+        a
+    };
+    assert!(repo_server("live-mcp-approved", &settings, &approved));
+}

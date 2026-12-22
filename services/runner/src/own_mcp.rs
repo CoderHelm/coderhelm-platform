@@ -52,7 +52,8 @@
 //! runs' own Claude folder would load (a server or plugin someone added
 //! there). The repository's `.mcp.json` stays out either way: rounds load
 //! only user settings (`--setting-sources user`), and a project server a run
-//! uses is in the run's own file. When no connector is on, the round keeps
+//! uses is in the run's own file. The round's settings also turn off, by
+//! name, every server that file has (`disabledMcpjsonServers`). When no connector is on, the round keeps
 //! `--strict-mcp-config` as before. A connector's tools are never listed
 //! on the machine, so each call asks the person (Allow once, Always in this
 //! repo, Deny); plan rounds don't get connectors.
@@ -1212,6 +1213,10 @@ pub struct ForRun {
     /// it goes without `--strict-mcp-config`: the connectors that are off
     /// (`claude.ai Gmail`) and what else the runs' own folder would load.
     pub deny: Vec<String>,
+    /// Every server the `.mcp.json` in the run's copy names. With a
+    /// connector on, the round's settings turn them off there too: one the
+    /// person said yes to comes from `file`, never from the repository.
+    pub repo_names: Vec<String>,
     /// The repository's servers in `file`, looked at again at each start.
     checked: Vec<Checked>,
 }
@@ -1277,6 +1282,10 @@ impl ForRun {
                     a.push(json!(r));
                 }
             }
+        }
+        if self.connectors {
+            settings["enableAllProjectMcpServers"] = json!(false);
+            settings["disabledMcpjsonServers"] = json!(self.repo_names);
         }
         if self.connectors && !self.deny.is_empty() {
             settings["deniedMcpServers"] = Value::Array(
@@ -1365,6 +1374,10 @@ pub fn for_run_at(
             why: "they couldn't be listed on this machine; the run went on without them".into(),
         }),
     }
+    r.repo_names = read_json(&input.tree.join(".mcp.json"), 8 << 20)["mcpServers"]
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
     let all = entries(pc, &input.clones);
     let mut servers = serde_json::Map::new();
     let bound = load_bound();
