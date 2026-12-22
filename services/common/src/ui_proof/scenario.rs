@@ -1,0 +1,625 @@
+//! The scenario a model writes for one criterion, and the checks that keep
+//! it a scenario and nothing else.
+//!
+//! A scenario is data: a page to open and 3 to 12 steps, each an action or
+//! an assertion on an element found the way a person finds it, through the
+//! page's accessibility tree (a role and its accessible name, a label, a
+//! visible text, a placeholder, an image's alternative text, a title). No
+//! CSS selector, no XPath, no script: [`check`] refuses a step that isn't
+//! one of the kinds below, and the driver builds each locator itself from
+//! these fields (`getByRole`, `getByLabel`, ...). Every address is a path
+//! on the side's own host: a scenario can't send the browser anywhere else.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::{MAX_SCENARIOS, MAX_STEPS, MIN_STEPS};
+use crate::e2e_proof::{Criterion, MapLine};
+
+/// The roles a locator may name (WAI-ARIA roles Playwright resolves).
+pub const ROLES: &[&str] = &[
+    "alert",
+    "alertdialog",
+    "article",
+    "banner",
+    "button",
+    "cell",
+    "checkbox",
+    "columnheader",
+    "combobox",
+    "complementary",
+    "contentinfo",
+    "dialog",
+    "form",
+    "grid",
+    "gridcell",
+    "heading",
+    "img",
+    "link",
+    "list",
+    "listbox",
+    "listitem",
+    "main",
+    "menu",
+    "menubar",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "navigation",
+    "option",
+    "paragraph",
+    "progressbar",
+    "radio",
+    "radiogroup",
+    "region",
+    "row",
+    "rowheader",
+    "search",
+    "searchbox",
+    "slider",
+    "spinbutton",
+    "status",
+    "switch",
+    "tab",
+    "table",
+    "tablist",
+    "tabpanel",
+    "textbox",
+    "toolbar",
+    "tooltip",
+    "tree",
+    "treeitem",
+];
+
+/// Keys a `press` step may send.
+pub const KEYS: &[&str] = &[
+    "Enter",
+    "Escape",
+    "Tab",
+    "Space",
+    "ArrowDown",
+    "ArrowUp",
+    "ArrowLeft",
+    "ArrowRight",
+    "Backspace",
+    "Home",
+    "End",
+    "PageDown",
+    "PageUp",
+];
+
+/// Characters a text field of a step holds at most.
+pub const MAX_TEXT: usize = 200;
+
+/// How an element is found: through the accessibility tree only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum Locator {
+    /// `getByRole(role, { name, exact })`.
+    Role {
+        role: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
+        #[serde(default)]
+        exact: bool,
+    },
+    Label {
+        text: String,
+    },
+    Text {
+        text: String,
+    },
+    Placeholder {
+        text: String,
+    },
+    AltText {
+        text: String,
+    },
+    Title {
+        text: String,
+    },
+}
+
+impl Locator {
+    /// The locator in words, for the run page ("the button "Place order"").
+    pub fn words(&self) -> String {
+        match self {
+            Locator::Role { role, name, .. } if name.is_empty() => format!("the {role}"),
+            Locator::Role { role, name, .. } => format!("the {role} \"{name}\""),
+            Locator::Label { text } => format!("the field labelled \"{text}\""),
+            Locator::Text { text } => format!("the text \"{text}\""),
+            Locator::Placeholder { text } => format!("the field with placeholder \"{text}\""),
+            Locator::AltText { text } => format!("the image \"{text}\""),
+            Locator::Title { text } => format!("the element titled \"{text}\""),
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let text = match self {
+            Locator::Role { role, name, .. } => {
+                if !ROLES.contains(&role.as_str()) {
+                    return Err(format!("`{role}` isn't an accessibility role"));
+                }
+                name
+            }
+            Locator::Label { text }
+            | Locator::Text { text }
+            | Locator::Placeholder { text }
+            | Locator::AltText { text }
+            | Locator::Title { text } => {
+                if text.trim().is_empty() {
+                    return Err("a locator's text is empty".into());
+                }
+                text
+            }
+        };
+        text_ok(text)
+    }
+}
+
+/// Whether an element must be visible or hidden.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shown {
+    #[default]
+    Visible,
+    Hidden,
+}
+
+/// One step: an action, or an assertion (`expect`, `expect_url`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum Step {
+    /// Open a path on the side's own host (`/cart`).
+    Goto {
+        path: String,
+    },
+    Click {
+        target: Locator,
+    },
+    Fill {
+        target: Locator,
+        value: String,
+    },
+    Select {
+        target: Locator,
+        option: String,
+    },
+    Check {
+        target: Locator,
+    },
+    Press {
+        key: String,
+    },
+    /// An element is visible (or hidden), and holds `text` when given.
+    Expect {
+        target: Locator,
+        #[serde(default)]
+        state: Shown,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        /// What a person sees, in a few words: the assertion's name in the
+        /// pull request.
+        says: String,
+    },
+    /// The address now holds `contains` (`/orders/`).
+    ExpectUrl {
+        contains: String,
+        says: String,
+    },
+}
+
+impl Step {
+    pub fn is_assertion(&self) -> bool {
+        matches!(self, Step::Expect { .. } | Step::ExpectUrl { .. })
+    }
+
+    /// The step in words, for the run page.
+    pub fn words(&self) -> String {
+        match self {
+            Step::Goto { path } => format!("Open `{path}`"),
+            Step::Click { target } => format!("Click {}", target.words()),
+            Step::Fill { target, value } => format!("Type \"{value}\" in {}", target.words()),
+            Step::Select { target, option } => {
+                format!("Choose \"{option}\" in {}", target.words())
+            }
+            Step::Check { target } => format!("Tick {}", target.words()),
+            Step::Press { key } => format!("Press {key}"),
+            Step::Expect { says, .. } | Step::ExpectUrl { says, .. } => {
+                format!("Expect: {says}")
+            }
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Step::Goto { path } => path_ok(path),
+            Step::Click { target } | Step::Check { target } => target.check(),
+            Step::Fill { target, value } => {
+                target.check()?;
+                text_ok(value)
+            }
+            Step::Select { target, option } => {
+                target.check()?;
+                text_ok(option)
+            }
+            Step::Press { key } => KEYS
+                .contains(&key.as_str())
+                .then_some(())
+                .ok_or_else(|| format!("`{key}` isn't a key a scenario may press")),
+            Step::Expect {
+                target, text, says, ..
+            } => {
+                target.check()?;
+                text_ok(text)?;
+                says_ok(says)
+            }
+            Step::ExpectUrl { contains, says } => {
+                if contains.trim().is_empty() || contains.contains("://") {
+                    return Err("an address check names a path on the page's own host".into());
+                }
+                text_ok(contains)?;
+                says_ok(says)
+            }
+        }
+    }
+}
+
+fn text_ok(t: &str) -> Result<(), String> {
+    if t.chars().count() > MAX_TEXT {
+        return Err(format!(
+            "a step's text is longer than {MAX_TEXT} characters"
+        ));
+    }
+    if t.chars().any(|c| c.is_control()) {
+        return Err("a step's text holds a control character".into());
+    }
+    Ok(())
+}
+
+fn says_ok(s: &str) -> Result<(), String> {
+    if s.trim().is_empty() {
+        return Err("an assertion doesn't say what a person sees".into());
+    }
+    text_ok(s)
+}
+
+/// A path on the side's own host: starts with `/`, no scheme, no `//`.
+fn path_ok(p: &str) -> Result<(), String> {
+    let p = p.trim();
+    if !p.starts_with('/') || p.starts_with("//") || p.contains("://") || p.contains('\\') {
+        return Err(format!(
+            "`{p}` isn't a path on the page's own host (a scenario never leaves it)"
+        ));
+    }
+    text_ok(p)
+}
+
+/// One criterion's scenario.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scenario {
+    pub criterion: String,
+    /// The page it starts on (`/cart`).
+    pub page: String,
+    pub steps: Vec<Step>,
+}
+
+impl Scenario {
+    /// The steps in words.
+    pub fn words(&self) -> Vec<String> {
+        self.steps.iter().map(Step::words).collect()
+    }
+
+    /// Its assertions' words, in order.
+    pub fn assertions(&self) -> Vec<String> {
+        self.steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Expect { says, .. } | Step::ExpectUrl { says, .. } => Some(says.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Checks a scenario as the model wrote it: 3 to 12 steps (more are cut
+/// and the cut is said, fewer is refused), the first opens a page on the
+/// side's own host, at least one assertion, every step of a known kind on
+/// the accessibility tree. Returns the scenario to run and what was cut.
+pub fn check(mut s: Scenario) -> Result<(Scenario, Option<String>), String> {
+    if s.criterion.trim().is_empty() {
+        return Err("the scenario names no criterion".into());
+    }
+    if s.steps.len() < MIN_STEPS {
+        return Err(format!(
+            "the scenario has {} steps; a scenario has {MIN_STEPS} to {MAX_STEPS}",
+            s.steps.len()
+        ));
+    }
+    let mut cut = None;
+    if s.steps.len() > MAX_STEPS {
+        cut = Some(format!(
+            "\"{}\": the steps after the {MAX_STEPS}th were left out ({} written)",
+            s.criterion,
+            s.steps.len()
+        ));
+        s.steps.truncate(MAX_STEPS);
+    }
+    match s.steps.first() {
+        Some(Step::Goto { .. }) => {}
+        _ => return Err("the scenario's first step doesn't open a page".into()),
+    }
+    for (i, st) in s.steps.iter().enumerate() {
+        st.check().map_err(|e| format!("step {}: {e}", i + 1))?;
+    }
+    if !s.steps.iter().any(Step::is_assertion) {
+        return Err("the scenario asserts nothing a person sees".into());
+    }
+    if let Some(Step::Goto { path }) = s.steps.first() {
+        if s.page.trim().is_empty() {
+            s.page = path.clone();
+        }
+    }
+    Ok((s, cut))
+}
+
+// ── what the model is asked ──────────────────────────────────────────────
+
+/// The system prompt of the scenario writer.
+pub const SYSTEM: &str = "You write browser scenarios that show, step by step, that a web change does what one acceptance criterion asks. A driver runs each scenario in a real browser on the pull request's head and on the base branch: the scenario must pass on the head; on the base it is expected to fail where the change shows. You never run anything yourself; you only write the steps.\n\
+Rules:\n\
+- One scenario per criterion given, 3 to 12 steps. The first step opens the criterion's page with `goto` and a path on the site (`/cart`), never a full address.\n\
+- Find elements only the way a person does, through the accessibility tree: `role` with the accessible `name`, `label`, `text`, `placeholder`, `alt_text`, `title`. Never CSS, XPath, test ids or scripts.\n\
+- Use the names and labels the changed code gives the elements; read them in the diff.\n\
+- End with the assertion that decides the criterion (`expect` or `expect_url`), and give each assertion `says`: what a person sees, in a few plain words (\"The cart shows one total line\").\n\
+- Type only invented values (a made-up name, `buyer@example.com`); never a real person's details, never a password you were not given.\n\
+- If a criterion can't be shown in a browser, leave it out and say why in `skipped`.";
+
+/// The prompt: the criteria with their pages and the plan's assertions,
+/// the pages the change touches, and the diff (cut to `max_diff` chars).
+pub fn prompt(
+    criteria: &[Criterion],
+    map: &[MapLine],
+    routes: &[String],
+    diff: &str,
+    max_diff: usize,
+) -> String {
+    let mut out = String::from("Criteria:\n");
+    for (i, c) in criteria.iter().take(MAX_SCENARIOS).enumerate() {
+        out.push_str(&format!("{}. {}", i + 1, c.text.trim()));
+        if let Some(p) = &c.page {
+            out.push_str(&format!(" (page: {p})"));
+        }
+        if let Some(m) = crate::e2e_proof::line_for(c, map) {
+            if !m.asserts.trim().is_empty() {
+                out.push_str(&format!(" (the plan asserts: {})", m.asserts.trim()));
+            }
+            if c.page.is_none() && !m.page.trim().is_empty() {
+                out.push_str(&format!(" (page: {})", m.page.trim()));
+            }
+        }
+        out.push('\n');
+    }
+    if !routes.is_empty() {
+        out.push_str(&format!(
+            "\nPages the change touches: {}\n",
+            routes.join(", ")
+        ));
+    }
+    let diff = crate::truncate_str(diff, max_diff);
+    if !diff.trim().is_empty() {
+        out.push_str("\nThe change (diff):\n<diff>\n");
+        out.push_str(diff);
+        out.push_str("\n</diff>\n");
+    }
+    out
+}
+
+fn locator_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "by": {"type": "string", "enum": ["role", "label", "text", "placeholder", "alt_text", "title"]},
+            "role": {"type": "string"},
+            "name": {"type": "string"},
+            "exact": {"type": "boolean"},
+            "text": {"type": "string"}
+        },
+        "required": ["by"],
+        "additionalProperties": false
+    })
+}
+
+/// The answer's JSON schema.
+pub fn schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "scenarios": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "criterion": {"type": "integer"},
+                        "page": {"type": "string"},
+                        "steps": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "do": {"type": "string", "enum": ["goto", "click", "fill", "select", "check", "press", "expect", "expect_url"]},
+                                    "path": {"type": "string"},
+                                    "target": locator_schema(),
+                                    "value": {"type": "string"},
+                                    "option": {"type": "string"},
+                                    "key": {"type": "string"},
+                                    "state": {"type": "string", "enum": ["visible", "hidden"]},
+                                    "text": {"type": "string"},
+                                    "contains": {"type": "string"},
+                                    "says": {"type": "string"}
+                                },
+                                "required": ["do"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "required": ["criterion", "steps"],
+                    "additionalProperties": false
+                }
+            },
+            "skipped": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "criterion": {"type": "integer"},
+                        "why": {"type": "string"}
+                    },
+                    "required": ["criterion", "why"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["scenarios"],
+        "additionalProperties": false
+    })
+}
+
+/// One criterion's scenario as read from the answer, or why there is none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Written {
+    Ok(Scenario),
+    No(String),
+}
+
+/// Reads the model's answer: per criterion (in the order given) its checked
+/// scenario or why there is none, and the cuts made. A criterion the answer
+/// leaves out, or whose scenario fails [`check`], gets the plan's own
+/// fallback ([`fallback`]) when the plan says what it asserts, else the
+/// reason.
+pub fn read(v: &Value, criteria: &[Criterion], map: &[MapLine]) -> (Vec<Written>, Vec<String>) {
+    let n = criteria.len().min(MAX_SCENARIOS);
+    let mut out: Vec<Option<Written>> = vec![None; n];
+    let mut cuts: Vec<String> = Vec::new();
+    for s in v["scenarios"].as_array().into_iter().flatten() {
+        let Some(i) = s["criterion"]
+            .as_u64()
+            .and_then(|i| (i as usize).checked_sub(1))
+            .filter(|i| *i < n)
+        else {
+            continue;
+        };
+        if matches!(out[i], Some(Written::Ok(_))) {
+            continue;
+        }
+        let steps: Result<Vec<Step>, String> = s["steps"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .enumerate()
+                    .map(|(k, st)| {
+                        serde_json::from_value::<Step>(st.clone())
+                            .map_err(|e| format!("step {}: {e}", k + 1))
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| Err("no steps".into()));
+        let made = steps.and_then(|steps| {
+            check(Scenario {
+                criterion: criteria[i].text.clone(),
+                page: s["page"].as_str().unwrap_or("").trim().to_string(),
+                steps,
+            })
+        });
+        out[i] = Some(match made {
+            Ok((sc, cut)) => {
+                cuts.extend(cut);
+                Written::Ok(sc)
+            }
+            Err(e) => Written::No(format!("the scenario written for it was refused ({e})")),
+        });
+    }
+    for sk in v["skipped"].as_array().into_iter().flatten() {
+        if let Some(i) = sk["criterion"]
+            .as_u64()
+            .and_then(|i| (i as usize).checked_sub(1))
+            .filter(|i| *i < n)
+        {
+            if out[i].is_none() {
+                let why = crate::truncate_str(sk["why"].as_str().unwrap_or("").trim(), 200);
+                out[i] = Some(Written::No(format!(
+                    "it can't be shown in a browser: {why}"
+                )));
+            }
+        }
+    }
+    let written =
+        out.into_iter()
+            .enumerate()
+            .map(|(i, w)| match w {
+                Some(Written::Ok(s)) => Written::Ok(s),
+                other => match fallback(&criteria[i], map) {
+                    Some(s) => Written::Ok(s),
+                    None => other
+                        .unwrap_or_else(|| Written::No("no scenario was written for it".into())),
+                },
+            })
+            .collect();
+    if criteria.len() > MAX_SCENARIOS {
+        cuts.push(format!(
+            "{} criteria past the first {MAX_SCENARIOS} weren't run (at most {MAX_SCENARIOS} scenarios per head)",
+            criteria.len() - MAX_SCENARIOS
+        ));
+    }
+    (written, cuts)
+}
+
+/// The plan's own scenario for a criterion: open its page, check the
+/// address, and expect the text the plan's criteria map says it asserts.
+/// `None` without a page or an assertion to look for.
+pub fn fallback(c: &Criterion, map: &[MapLine]) -> Option<Scenario> {
+    let m = crate::e2e_proof::line_for(c, map);
+    let page = c.page.clone().or_else(|| {
+        m.map(|m| m.page.trim().to_string())
+            .filter(|p| p.starts_with('/'))
+    })?;
+    let asserts = m
+        .map(|m| m.asserts.trim().to_string())
+        .filter(|a| !a.is_empty())?;
+    let quoted = quoted(&asserts).unwrap_or(asserts.clone());
+    check(Scenario {
+        criterion: c.text.clone(),
+        page: page.clone(),
+        steps: vec![
+            Step::Goto { path: page.clone() },
+            Step::ExpectUrl {
+                contains: page.clone(),
+                says: format!("The page `{page}` opens"),
+            },
+            Step::Expect {
+                target: Locator::Text {
+                    text: crate::truncate_str(&quoted, super::scenario::MAX_TEXT).to_string(),
+                },
+                state: Shown::Visible,
+                text: String::new(),
+                says: crate::truncate_str(&asserts, MAX_TEXT).to_string(),
+            },
+        ],
+    })
+    .ok()
+    .map(|(s, _)| s)
+}
+
+/// The first text in quotes in `s`.
+fn quoted(s: &str) -> Option<String> {
+    for q in ['"', '\'', '`'] {
+        let mut parts = s.split(q);
+        parts.next();
+        if let Some(t) = parts.next().filter(|t| !t.trim().is_empty()) {
+            if s.matches(q).count() >= 2 {
+                return Some(t.trim().to_string());
+            }
+        }
+    }
+    None
+}

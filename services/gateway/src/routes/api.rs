@@ -1625,6 +1625,11 @@ pub struct Run {
     /// address and captured pages. Null when nothing was recorded.
     #[schema(example = json!(null))]
     pub preview: Option<RunPreview>,
+    /// The UI proof of the pull request's head: each criterion's scenario
+    /// on the head and the base, its frames, video, GIF and trace, and
+    /// what wasn't verified and why. Null before one ran.
+    #[schema(example = json!(null))]
+    pub ui_proof: Option<super::run_ui_proof::RunUiProof>,
     /// The CI checks on the head of the run's open pull request, read from
     /// GitHub (reused for up to a minute). Null when the run has no open
     /// pull request or GitHub can't be read.
@@ -2354,6 +2359,7 @@ pub(crate) fn run_of(
         round_incomplete,
         codegen_env_missing,
         own_review,
+        ui_proof,
     } = super::run_facts::of_item(item);
     let (models, plan_where) = super::local_runs::plan_on::run_facts(item);
     Run {
@@ -2486,6 +2492,7 @@ pub(crate) fn run_of(
         merge_standing,
         waiting_line,
         preview,
+        ui_proof,
         own_review,
         checks: None,
         pr_review: None,
