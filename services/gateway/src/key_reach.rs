@@ -1,6 +1,7 @@
 //! An API key held to chosen repositories is held for everything it can do
 //! that starts or changes work: starting a run, trying one again, answering
-//! or cancelling it, plans and voyages. The middleware asks here before any
+//! or cancelling it, keeping a pull request
+//! ready, plans and voyages. The middleware asks here before any
 //! route that isn't a read, so a public route added later is held too: one
 //! this module doesn't know is refused.
 //!
@@ -27,6 +28,8 @@ pub enum Target {
     Plan,
     NewPlan,
     NewVoyage,
+    /// A pull request, by the repository its body names.
+    Pull,
     /// Work of the whole team at once.
     Team,
     /// No work: a webhook endpoint's own settings.
@@ -39,6 +42,7 @@ pub fn target(path: &str) -> Option<Target> {
         "/api/runs/start" => Target::Start,
         "/api/plans" => Target::NewPlan,
         "/api/voyages" => Target::NewVoyage,
+        "/api/prs/care" => Target::Pull,
         "/api/voyages/priority" => Target::Team,
         p if p.starts_with("/api/runs/:run_id/") => Target::Run,
         p if p.starts_with("/api/plans/:plan_id/") || p.starts_with("/api/voyages/:voyage_id/") => {
@@ -212,6 +216,9 @@ pub async fn check(
                 .unwrap_or_default();
             hold(only, &Found::of_parts(&repos, &[]), "voyage")
         }
+        // Its repository was held with the body above.
+        Target::Pull if text(&body["repo"]).is_empty() => Err(No::Unsaid("pull request")),
+        Target::Pull => Ok(()),
         Target::Run => hold(only, &run(state, team, &id).await?, "run"),
         Target::Plan => hold(only, &plan(state, team, &id).await?, "plan"),
     }
@@ -471,6 +478,16 @@ mod tests {
         assert_eq!(
             go("/api/voyages/priority", json!({"ids": ["v1"]})).await,
             Err(No::Team)
+        );
+        let care = |repo: &str| json!({"repo": repo, "number": 7, "keep": true});
+        assert_eq!(go("/api/prs/care", care(mine)).await, Ok(()));
+        assert_eq!(
+            go("/api/prs/care", care("fernway/orders-api")).await,
+            outside
+        );
+        assert_eq!(
+            go("/api/prs/care", care(" ")).await,
+            Err(No::Unsaid("pull request"))
         );
         assert_eq!(go("/api/webhooks/endpoints", json!({})).await, Ok(()));
         assert_eq!(go("/api/something/new", json!({})).await, Err(No::Team));

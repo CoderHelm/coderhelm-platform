@@ -163,7 +163,7 @@ pub fn works(scope: &str) -> bool {
 pub fn scope_words(c: &Capability) -> &'static str {
     match c.key {
         BASE_SCOPE => "Read runs, plans, voyages, reviews, repositories and usage",
-        "runs" => "Retry or cancel runs, answer their questions and send them messages",
+        "runs" => "Retry or cancel runs, answer their questions, send them messages, and keep pull requests ready to merge",
         "plans" => "Create plans and voyages, change them and run them",
         _ => c.label,
     }
@@ -832,6 +832,7 @@ pub(crate) mod tests {
         assert_eq!(
             reached,
             BTreeSet::from([
+                "/api/prs/care",
                 "/api/runs/:run_id/answer",
                 "/api/runs/:run_id/cancel",
                 "/api/runs/:run_id/messages",
@@ -840,7 +841,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             scope_words(runs),
-            "Retry or cancel runs, answer their questions and send them messages"
+            "Retry or cancel runs, answer their questions, send them messages, and keep pull requests ready to merge"
         );
     }
 

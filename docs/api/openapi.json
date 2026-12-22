@@ -2675,7 +2675,7 @@
         "examples": [
           {
             "code": "missing_scope",
-            "error": "This API key doesn't have the \"runs\" scope (Retry or cancel runs, answer their questions and send them messages).",
+            "error": "This API key doesn't have the \"runs\" scope (Retry or cancel runs, answer their questions, send them messages, and keep pull requests ready to merge).",
             "scope": "runs"
           }
         ],
@@ -2690,7 +2690,7 @@
           "error": {
             "description": "A sentence to show a person.",
             "examples": [
-              "This API key doesn't have the \"runs\" scope (Retry or cancel runs, answer their questions and send them messages)."
+              "This API key doesn't have the \"runs\" scope (Retry or cancel runs, answer their questions, send them messages, and keep pull requests ready to merge)."
             ],
             "type": "string"
           },
@@ -16353,7 +16353,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -16486,7 +16486,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
