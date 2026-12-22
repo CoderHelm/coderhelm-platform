@@ -17,7 +17,6 @@ use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use runner_api::asks::{Ask, AskAnswer, AskAnswerBody, AskList};
 use runner_api::steer::{Conversation, RunRow, RunRows, SayAnswer, SayPost};
 
 use crate::api::{Api, ApiError};
@@ -92,23 +91,6 @@ impl Talk for Remote {
 }
 
 impl Remote {
-    /// The person's own newest runs and these, as the server has them now.
-    /// An older server answers the team's newest runs, none marked `mine`.
-    pub fn runs_of(&self, ids: &[String]) -> Result<Vec<RunRow>, String> {
-        let ids: Vec<String> = ids
-            .iter()
-            .take(runner_api::steer::MAX_IDS)
-            .map(|i| clean(i))
-            .collect();
-        self.api
-            .get::<RunRows>(
-                &self.dev,
-                &format!("/api/runner/team-runs?mine=1&ids={}", ids.join(",")),
-            )
-            .map(|r| r.runs)
-            .map_err(words)
-    }
-
     /// The newest runs a word finds, as on the runs page. A server from
     /// before the search answers the team's newest.
     pub fn matching(&self, word: &str) -> Result<Vec<RunRow>, String> {
@@ -140,62 +122,6 @@ impl Remote {
             Err(e) => Err(words(e)),
         }
     }
-
-    pub fn cancel(&self, run: &str) -> Result<(), String> {
-        match self.api.call::<_, runner_api::steer::CancelAnswer>(
-            &self.dev,
-            &format!("/api/runner/runs/{}/cancel", clean(run)),
-            &serde_json::json!({}),
-        ) {
-            Ok(_) => Ok(()),
-            // A server from before this key has no such route.
-            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err(
-                "This CoderHelm can't cancel a run from here yet. Open the run's page and cancel it there."
-                    .into(),
-            ),
-            Err(e) => Err(words(e)),
-        }
-    }
-
-    pub fn asks(&self) -> Result<Vec<Ask>, String> {
-        self.api
-            .call::<_, AskList>(&self.dev, "/api/runner/asks", &serde_json::json!({}))
-            .map(|l| l.asks)
-            .map_err(words)
-    }
-
-    /// Answers what Claude asks; says what that did.
-    pub fn answer(&self, a: &Ask, answer: AskAnswer) -> Result<String, String> {
-        let done: Ask = self
-            .api
-            .call(
-                &self.dev,
-                &format!(
-                    "/api/runner/runs/{}/asks/{}/answer",
-                    clean(&a.run_id),
-                    clean(&a.ask_id)
-                ),
-                &AskAnswerBody { answer },
-            )
-            .map_err(words)?;
-        let said = crate::asks::answered(done.answer);
-        Ok(if done.note.is_empty() {
-            said.to_string()
-        } else {
-            format!("{said} {}", done.note)
-        })
-    }
-}
-
-/// The server for this machine's person, when the machine is set up.
-pub fn remote_of(cfg: &home::Config) -> Option<Remote> {
-    if !cfg.enrolled() {
-        return None;
-    }
-    Some(Remote {
-        api: Arc::new(Api::new(cfg).ok()?),
-        dev: cfg.device_id.clone(),
-    })
 }
 
 fn remote() -> Result<Remote, i32> {
@@ -350,117 +276,6 @@ impl Follow {
     }
 }
 
-/// `coderhelm runs`: this machine's runs as before, then the team's.
-pub fn cmd_runs(args: &[String]) -> i32 {
-    if args.iter().any(|a| a == "--here") {
-        return crate::runs::cmd_runs(args);
-    }
-    let json = args.iter().any(|a| a == "--json");
-    let local = crate::runs::current_rows();
-    let team = remote().ok().map(|r| r.runs());
-    if json {
-        let team = match &team {
-            Some(Ok(rows)) => serde_json::to_value(rows).unwrap_or_default(),
-            _ => serde_json::Value::Null,
-        };
-        println!("{}", serde_json::json!({ "runs": local, "team": team }));
-        return 0;
-    }
-    let trouble = match &team {
-        Some(Err(e)) => Some(e.clone()),
-        _ => None,
-    };
-    let rows = team.and_then(Result::ok);
-    // What the server just said of this machine's runs is the newest word.
-    let local = match &rows {
-        Some(rows) => crate::runs::rows_with(&crate::runs::learn(rows, false)),
-        None => local,
-    };
-    let cfg = home::Config::load();
-    let server = cfg.server();
-    let p = crate::style::Paint::stdout();
-    let page = crate::view::runs_page(
-        &local,
-        rows.as_ref()
-            .map(|r| crate::view::Team {
-                runs: r,
-                server: &server,
-            })
-            .as_ref(),
-        crate::style::columns(120),
-        chrono::Utc::now().timestamp(),
-        &p,
-    );
-    crate::style::print(&page, &p);
-    if let Some(e) = trouble {
-        eprintln!("{e}");
-    }
-    0
-}
-
-/// `coderhelm cancel <run> [--yes] [--json]`.
-pub fn cmd_cancel(args: &[String]) -> i32 {
-    let has = |f: &str| args.iter().any(|a| a == f);
-    let json = has("--json");
-    let Some(key) = args.iter().find(|a| !a.starts_with('-')) else {
-        eprintln!("Which run? coderhelm cancel FERN-12 (coderhelm runs lists them)");
-        return 2;
-    };
-    let r = match remote() {
-        Ok(r) => r,
-        Err(c) => return c,
-    };
-    let team = r.runs().unwrap_or_default();
-    let run = resolve(&team, key);
-    if !has("--yes") && !has("-y") {
-        let now = chrono::Utc::now().timestamp();
-        let row = crate::runs::rows_with(&crate::runs::learn(&team, false))
-            .into_iter()
-            .find(|x| x.run_id == run)
-            .or_else(|| {
-                let x = team.iter().find(|x| x.run_id == run)?;
-                Some(crate::runs::elsewhere(
-                    x,
-                    &home::Config::load().server(),
-                    now,
-                ))
-            })
-            .unwrap_or_else(|| crate::runs::Row {
-                ticket: key.clone(),
-                ..Default::default()
-            });
-        eprintln!("{}", crate::runs::cancel_words(&row));
-        if json || !std::io::stdin().is_terminal() {
-            eprintln!("Nothing was cancelled. To cancel it: coderhelm cancel {key} --yes");
-            return 2;
-        }
-        eprint!("Cancel it? [y/N] ");
-        let mut a = String::new();
-        let _ = std::io::stdin().read_line(&mut a);
-        if !matches!(a.trim(), "y" | "Y" | "yes") {
-            eprintln!("Not cancelled.");
-            return 1;
-        }
-    }
-    let done = r.cancel(&run);
-    if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "run_id": run,
-                "cancelled": done.is_ok(),
-                "error": done.as_ref().err(),
-            })
-        );
-    } else {
-        match &done {
-            Ok(()) => println!("Cancelling {key}."),
-            Err(e) => eprintln!("{e}"),
-        }
-    }
-    i32::from(done.is_err())
-}
-
 /// The newest run `key` names: a run id, its start, or a ticket.
 fn newest_of(rows: &[RunRow], key: &str) -> Option<RunRow> {
     let k = key.trim().to_lowercase();
@@ -543,13 +358,39 @@ pub fn cmd_retry(args: &[String]) -> i32 {
     }
 }
 
-/// `coderhelm stop`: says the word for what it does, and does nothing.
-pub fn cmd_stop(args: &[String]) -> i32 {
-    let run = args.first().map_or("<run>", String::as_str);
-    eprintln!(
-        "To end a run: coderhelm cancel {run}\nTo go on with it yourself: coderhelm takeover {run}"
-    );
-    2
+/// `coderhelm runs`: this machine's runs as before, then the team's.
+pub fn cmd_runs(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--here") {
+        return crate::runs::cmd_runs(args);
+    }
+    let json = args.iter().any(|a| a == "--json");
+    let local = crate::runs::current_rows();
+    let team = remote().ok().map(|r| r.runs());
+    if json {
+        let team = match &team {
+            Some(Ok(rows)) => serde_json::to_value(rows).unwrap_or_default(),
+            _ => serde_json::Value::Null,
+        };
+        println!("{}", serde_json::json!({ "runs": local, "team": team }));
+        return 0;
+    }
+    if !local.is_empty() {
+        println!("On this machine");
+        print!("{}", crate::runs::text(&local));
+        println!();
+    }
+    match team {
+        Some(Ok(rows)) => {
+            println!("Your team's runs");
+            print!("{}", rows_text(&rows));
+            println!();
+            println!("coderhelm attach <run> follows one and talks to it; coderhelm say <run> \"...\" sends one message.");
+        }
+        Some(Err(e)) => eprintln!("{e}"),
+        None if local.is_empty() => print!("{}", crate::runs::text(&local)),
+        None => {}
+    }
+    0
 }
 
 /// `coderhelm say <run> "message"`.
@@ -652,23 +493,6 @@ pub fn cmd_attach(args: &[String]) -> i32 {
         return 1;
     };
     let look = Look::detect(args.iter().any(|a| a == "--plain"), tty.width());
-    if !look.plain {
-        // The same screen `coderhelm watch` opens a run in.
-        let rows = r.runs().unwrap_or_default();
-        let run = match &key {
-            Some(k) => resolve(&rows, k),
-            None => {
-                let mut ui = Ui::new(&mut tty, &mut out, look);
-                ui.intro("coderhelm attach");
-                match pick(&mut ui, &rows) {
-                    Ok(run) => run,
-                    Err(code) => return code,
-                }
-            }
-        };
-        drop(tty);
-        return crate::watch::run(Some(run));
-    }
     attach_with(
         &r,
         &mut tty,
@@ -722,38 +546,7 @@ pub fn stream_plain(
     0
 }
 
-/// Which run, with the arrow keys; `Err` is the exit code.
-fn pick(ui: &mut Ui, rows: &[RunRow]) -> Result<String, i32> {
-    if rows.is_empty() {
-        ui.outro("No runs on your team yet.");
-        return Err(0);
-    }
-    let opts: Vec<Opt> = rows
-        .iter()
-        .map(|r| {
-            Opt::new(format!(
-                "{} {}",
-                r.ticket,
-                crate::style::cut(&r.title, 50, &crate::style::Paint::PLAIN)
-            ))
-            .hint(status_word(&r.status))
-        })
-        .collect();
-    match ui.select(
-        "Which run?",
-        "Arrow keys to move, Enter to follow it.",
-        &opts,
-        0,
-    ) {
-        Ok(i) => Ok(rows[i].run_id.clone()),
-        Err(_) => {
-            ui.cancelled("Nothing followed.");
-            Err(1)
-        }
-    }
-}
-
-/// The plain session: a line at a time, for a terminal that can't redraw.
+/// The interactive session.
 pub fn attach_with(
     t: &dyn Talk,
     keys: &mut dyn Keys,
@@ -767,10 +560,35 @@ pub fn attach_with(
     ui.intro("coderhelm attach");
     let run = match key {
         Some(k) => resolve(&rows, k),
-        None => match pick(&mut ui, &rows) {
-            Ok(run) => run,
-            Err(code) => return code,
-        },
+        None => {
+            if rows.is_empty() {
+                ui.outro("No runs on your team yet.");
+                return 0;
+            }
+            let opts: Vec<Opt> = rows
+                .iter()
+                .map(|r| {
+                    Opt::new(format!(
+                        "{} {}",
+                        r.ticket,
+                        r.title.chars().take(50).collect::<String>()
+                    ))
+                    .hint(status_word(&r.status))
+                })
+                .collect();
+            match ui.select(
+                "Which run?",
+                "Arrow keys to move, Enter to follow it.",
+                &opts,
+                0,
+            ) {
+                Ok(i) => rows[i].run_id.clone(),
+                Err(_) => {
+                    ui.cancelled("Nothing followed.");
+                    return 1;
+                }
+            }
+        }
     };
     let mut follow = Follow::default();
     let first = match t.conversation(&run, "") {
