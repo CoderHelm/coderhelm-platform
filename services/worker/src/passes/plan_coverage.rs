@@ -189,9 +189,26 @@ pub async fn tasks_for(
     tasks
 }
 
+/// The `[create]`, `[modify]`, `[delete]` or `[replace]` tag a plan may write
+/// before the path instead of after it, and the rest.
+fn tag_before_path(rest: &str) -> (Option<&str>, &str) {
+    let r = rest.trim_start();
+    let tagged = r.strip_prefix('[').and_then(|t| t.split_once(']'));
+    match tagged {
+        Some((tag, after))
+            if ["create", "modify", "delete", "replace"]
+                .contains(&tag.trim().to_lowercase().as_str()) =>
+        {
+            (Some(tag.trim()), after)
+        }
+        _ => (None, rest),
+    }
+}
+
 /// Every task of the checklist that names a file, in order. Lines that don't
 /// follow the `- [ ] path: description` format are not tasks this check can
-/// hold the change to, and are skipped.
+/// hold the change to, and are skipped. A tag before the path reads as the
+/// same tag after it.
 pub fn plan_tasks(tasks_md: &str) -> Vec<PlanTask> {
     let mut out = Vec::new();
     for line in tasks_md.lines() {
@@ -204,6 +221,7 @@ pub fn plan_tasks(tasks_md: &str) -> Vec<PlanTask> {
         else {
             continue;
         };
+        let (tag, rest) = tag_before_path(rest);
         let Some((head, desc)) = rest.split_once(':') else {
             continue;
         };
@@ -216,7 +234,11 @@ pub fn plan_tasks(tasks_md: &str) -> Vec<PlanTask> {
         if !looks_like_path {
             continue;
         }
-        let d = desc.to_lowercase();
+        let task = match tag {
+            Some(tag) => format!("[{tag}] {}", desc.trim()),
+            None => desc.trim().to_string(),
+        };
+        let d = task.to_lowercase();
         let is_new = d.contains("create")
             || d.contains("new file")
             || d.contains("(new)")
@@ -224,7 +246,7 @@ pub fn plan_tasks(tasks_md: &str) -> Vec<PlanTask> {
             || d.trim_start().starts_with("add new");
         out.push(PlanTask {
             path: norm(path),
-            task: desc.trim().to_string(),
+            task,
             is_new,
             optional: is_optional(desc),
             generated: is_generated_desc(desc),
@@ -957,6 +979,21 @@ pub async fn close_gaps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tag_before_the_path_is_the_same_task() {
+        let before = plan_tasks(
+            "- [ ] [create] `src/gift/note.ts`: the gift note\n- [ ] [modify] src/cart.ts: show it\n",
+        );
+        let after = plan_tasks(
+            "- [ ] src/gift/note.ts: [create] the gift note\n- [ ] src/cart.ts: [modify] show it\n",
+        );
+        assert_eq!(before.len(), 2);
+        assert_eq!(before, after);
+        assert!(before[0].is_new && !before[1].is_new);
+        // Any other words in brackets are no tag, and no path.
+        assert!(plan_tasks("- [ ] [later] src/cart.ts: show it").is_empty());
+    }
 
     /// The production run: 32 of 33 tasks done, the open one the generated
     /// types the studio's typegen writes to `../web/...`. Once the
