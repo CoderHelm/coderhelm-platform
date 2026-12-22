@@ -621,6 +621,9 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
     if ands.len() > 1 {
         return ands.iter().all(|p| holds(p, item, c));
     }
+    if let Some(not) = e.strip_prefix("NOT ") {
+        return !holds(not, item, c);
+    }
     if let Some((l, r)) = e.split_once(" BETWEEN ") {
         let (lo, hi) = r.split_once(" AND ").expect("BETWEEN has two bounds");
         let have = item.and_then(|i| i.get(&c.name(l.trim())).cloned());
@@ -634,6 +637,11 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
     }
     if e.starts_with('(') && e.ends_with(')') {
         return holds(&e[1..e.len() - 1], item, c);
+    }
+    if let Some((l, r)) = e.split_once(" IN (") {
+        let have = item.and_then(|i| i.get(&c.name(l.trim())).cloned());
+        let r = r.strip_suffix(')').expect("IN has a list");
+        return have.is_some_and(|h| r.split(',').any(|v| c.value(v.trim()) == h));
     }
     let attr = |n: &str| item.and_then(|i| i.get(&c.name(n)).cloned());
     if let Some(args) = e
@@ -723,6 +731,55 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
     panic!("unsupported condition term {e:?}")
 }
 
+/// What a `SET` gives an attribute: a value, `if_not_exists(..)`,
+/// `list_append(..)`, or the sum or difference of two of them.
+fn set_value(item: &Obj, r: &str, c: &Ctx) -> Value {
+    let r = r.trim();
+    for op in [" + ", " - "] {
+        if let [l, more] = split_top(r, op).as_slice() {
+            let (l, more) = (num(&set_value(item, l, c)), num(&set_value(item, more, c)));
+            let n = if op == " + " { l + more } else { l - more };
+            return json!({ "N": n.to_string() });
+        }
+    }
+    let args = |f: &str| {
+        let inner = r.strip_prefix(f)?.strip_suffix(')')?;
+        match split_top(inner, ",").as_slice() {
+            [a, b] => Some((a.trim().to_string(), b.trim().to_string())),
+            _ => panic!("unsupported update value {r:?}"),
+        }
+    };
+    if let Some((a, b)) = args("list_append(") {
+        let list = |e: &str| {
+            set_value(item, e, c)["L"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let all = [list(&a), list(&b)].concat();
+        return json!({ "L": all });
+    }
+    if let Some((a, b)) = args("if_not_exists(") {
+        return item
+            .get(&c.name(&a))
+            .cloned()
+            .unwrap_or_else(|| set_value(item, &b, c));
+    }
+    if r.starts_with(':') {
+        if c.values.get(r).is_some() {
+            return c.value(r);
+        }
+        panic!("unsupported update value {r:?}");
+    }
+    let plain = r
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '#');
+    if !plain {
+        panic!("unsupported update value {r:?}");
+    }
+    item.get(&c.name(r)).cloned().unwrap_or(Value::Null)
+}
+
 /// Applies an update expression to an item.
 fn update(item: &mut Obj, expr: &str, c: &Ctx) {
     let mut clauses: Vec<(String, String)> = Vec::new();
@@ -751,43 +808,7 @@ fn update(item: &mut Obj, expr: &str, c: &Ctx) {
                     };
                     let name = c.name(l);
                     let r = r.trim();
-                    let v = if let Some(args) = r
-                        .strip_prefix("list_append(")
-                        .and_then(|a| a.strip_suffix(')'))
-                    {
-                        // `list_append(if_not_exists(l, :empty), :new)` or
-                        // `list_append(l, :new)`: the list with more on it.
-                        let (a, b) = args.rsplit_once(',').expect("list_append has two lists");
-                        let a = a.trim();
-                        let first = match a
-                            .strip_prefix("if_not_exists(")
-                            .and_then(|x| x.strip_suffix(')'))
-                        {
-                            Some(inner) => {
-                                let (n, d) = inner.split_once(',').unwrap_or((inner, ""));
-                                item.get(&c.name(n)).cloned().unwrap_or_else(|| c.value(d))
-                            }
-                            None => item.get(&c.name(a)).cloned().unwrap_or(json!({ "L": [] })),
-                        };
-                        let mut l = first["L"].as_array().cloned().unwrap_or_default();
-                        l.extend(
-                            c.value(b.trim())["L"]
-                                .as_array()
-                                .cloned()
-                                .unwrap_or_default(),
-                        );
-                        json!({ "L": l })
-                    } else if let Some(args) = r
-                        .strip_prefix("if_not_exists(")
-                        .and_then(|a| a.strip_suffix(')'))
-                    {
-                        let (a, b) = args.split_once(',').unwrap_or((args, ""));
-                        item.get(&c.name(a)).cloned().unwrap_or_else(|| c.value(b))
-                    } else if r.starts_with(':') && c.values.get(r).is_some() {
-                        c.value(r)
-                    } else {
-                        panic!("unsupported update value {r:?}");
-                    };
+                    let v = set_value(item, r, c);
                     item.insert(name, v);
                 }
                 "REMOVE" => {
@@ -798,7 +819,7 @@ fn update(item: &mut Obj, expr: &str, c: &Ctx) {
                     let name = c.name(l);
                     let have = item.get(&name).map(num).unwrap_or(0.0);
                     let add = num(&c.value(r));
-                    item.insert(name, json!({ "N": ((have + add) as i64).to_string() }));
+                    item.insert(name, json!({ "N": (have + add).to_string() }));
                 }
                 other => panic!("unsupported update clause {other}"),
             }
