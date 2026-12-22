@@ -16,6 +16,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::models::TicketMessage;
 
+// Shared with any other test that needs the stand-in state.
+#[allow(clippy::duplicate_mod)]
+#[path = "../../fake_aws_state.rs"]
+mod fake_aws_state;
+
 const TEAM: &str = "TEAM#fernway";
 const RUN: &str = "run-two-repositories";
 const TASKS: &str = "## fernway/shop\n\n- [ ] [modify] `src/cart/summary.ts`: show the gift note\n\n## fernway/mail\n\n- [ ] [modify] `src/order/receipt.ts`: show the gift note\n";
@@ -107,7 +112,7 @@ async fn the_next_step_reads_the_plan_back_with_every_repository() {
         ("spec.md", String::new()),
     ]);
     let url = storage(files, HashMap::new()).await;
-    let state = crate::fake_aws_state::state(&url);
+    let state = fake_aws_state::state(&url);
     let own = crate::passes::load_run_plan(&state, &message(2), RUN)
         .await
         .expect("the run's own plan is read back");
@@ -132,7 +137,7 @@ async fn a_later_step_stays_on_the_branch_the_machine_wrote() {
         )
     };
     let url = storage(HashMap::new(), HashMap::from([row("shop"), row("mail")])).await;
-    let state = crate::fake_aws_state::state(&url);
+    let state = fake_aws_state::state(&url);
     for repo in ["shop", "mail"] {
         assert_eq!(
             crate::passes::repo_branch_of_run(&state, &message(2), RUN, "fernway", repo).await,
