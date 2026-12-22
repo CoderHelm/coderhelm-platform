@@ -159,6 +159,15 @@ pub enum Trip {
 }
 
 impl Trip {
+    /// Every trip: each is in `common::endings`.
+    #[cfg(test)]
+    pub const ALL: [Trip; 4] = [
+        Trip::Converged,
+        Trip::Continuations,
+        Trip::Transitions,
+        Trip::Spend,
+    ];
+
     pub fn code(self) -> &'static str {
         match self {
             Trip::Converged => CONVERGED,
@@ -903,6 +912,46 @@ pub async fn person_acted(state: &WorkerState, team_id: &str, run_id: &str) {
         .await
     {
         warn!(run_id, error = %e, "Run guard: could not start its counts over");
+    }
+}
+
+/// What the guard's stop on a run's record means for resuming it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hold {
+    /// No stop: a step starts.
+    None,
+    /// A stop that ends the steps' loop and nothing more ([`ships_code`]):
+    /// a resume takes it back with the counts started over (`counts`), in
+    /// the write that claims the run. The lifetime ceilings stand.
+    Lifts { code: String, counts: String },
+    /// Its spend, its moves between steps or a lifetime ceiling: no step
+    /// starts until a person acts, so nothing resumes it or says it does.
+    Stands,
+}
+
+/// Reads [`Hold`] from a run's record.
+pub fn hold_of(item: &std::collections::HashMap<String, AttributeValue>) -> Hold {
+    if !item.contains_key("guard_open") {
+        return Hold::None;
+    }
+    let text = |k: &str| {
+        item.get(k)
+            .and_then(|v| v.as_s().ok())
+            .map(String::as_str)
+            .unwrap_or("")
+    };
+    let code = text("loop_stop_reason");
+    if !ships_code(code) {
+        return Hold::Stands;
+    }
+    let mut guard: GuardState = serde_json::from_str(text("run_guard")).unwrap_or_default();
+    guard.shipped();
+    match serde_json::to_string(&guard) {
+        Ok(counts) => Hold::Lifts {
+            code: code.to_string(),
+            counts,
+        },
+        Err(_) => Hold::Stands,
     }
 }
 

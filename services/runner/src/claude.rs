@@ -26,6 +26,71 @@ pub fn bin() -> Option<PathBuf> {
     })
 }
 
+/// Whether `p` is a version manager's stand-in: it picks the program from
+/// files in the folder it starts in.
+fn stand_in(p: &Path) -> Option<&'static str> {
+    let real = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let name = |x: &Path| x.file_name().map(|n| n.to_string_lossy().to_string());
+    let real_name = name(&real).unwrap_or_default();
+    let shims = [p, &real]
+        .iter()
+        .any(|x| x.parent().and_then(name).as_deref() == Some("shims"));
+    let text = |w: &str| p.to_string_lossy().contains(w) || real.to_string_lossy().contains(w);
+    match real_name.as_str() {
+        "mise" => Some("mise"),
+        "volta-shim" => Some("volta"),
+        _ if !shims => None,
+        _ if text("mise") => Some("mise"),
+        _ if text("nodenv") => Some("nodenv"),
+        _ => Some("asdf"),
+    }
+}
+
+/// The program behind `p`, asked of its version manager in the person's
+/// home folder. `None` when it gives none.
+fn behind(name: &str, p: &Path, path: &str) -> Option<PathBuf> {
+    let Some(manager) = stand_in(p) else {
+        return Some(p.to_path_buf());
+    };
+    let mut c = Command::new(crate::project::which(manager, path)?);
+    c.args(["which", name])
+        .env("PATH", path)
+        .current_dir(home::user_home());
+    let a = crate::unknown::probe(c, crate::unknown::LIMIT).ok()?;
+    let said = PathBuf::from(a.stdout.trim());
+    (a.code == Some(0) && said.is_absolute() && said.is_file() && stand_in(&said).is_none())
+        .then_some(said)
+}
+
+/// What to start for `bin` in a run's copy: the program itself, with the
+/// Node that runs it when it is a Node script. Settled here, so files in
+/// the copy have no say in it. `path` is the PATH Claude gets.
+pub fn program(bin: &Path, path: &str) -> Option<Vec<PathBuf>> {
+    let bin = behind("claude", bin, path)?;
+    let mut head = Vec::new();
+    let file = std::fs::File::open(&bin).ok()?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, 200), &mut head).ok()?;
+    let head = String::from_utf8_lossy(&head).to_string();
+    let Some(line) = head.strip_prefix("#!").and_then(|h| h.lines().next()) else {
+        return Some(vec![bin]);
+    };
+    let node = crate::project::which("node", path);
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if let Some(i) = words.iter().position(|w| *w == "node") {
+        let mut out = vec![behind("node", &node?, path)?];
+        out.extend(words[i + 1..].iter().map(PathBuf::from));
+        out.push(bin);
+        return Some(out);
+    }
+    // A script that starts one beside it (a local install), or its own.
+    let beside = bin.parent()?.join("node_modules/.bin/claude");
+    if beside.is_file() && beside != bin {
+        return program(&beside, path);
+    }
+    node.is_none_or(|n| stand_in(&n).is_none())
+        .then(|| vec![bin])
+}
+
 /// `claude --version`, trimmed (`2.1.352 (Claude Code)`), or why it gave
 /// no version: a `claude` that is there but didn't start, hung, failed or
 /// printed nothing is "couldn't check", not "not installed".
@@ -209,6 +274,56 @@ pub fn login(bin: &Path) -> Login {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_program_is_settled_away_from_the_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = home::testenv::home("claude-program");
+        let put = |p: &str, text: &str| {
+            let p = h.dir.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let of = |dirs: &[&str]| {
+            let dirs: Vec<String> = dirs
+                .iter()
+                .map(|d| h.dir.join(d).display().to_string())
+                .collect();
+            dirs.join(":")
+        };
+        // A program, and a Node script with a Node of its own.
+        let native = put("native/claude", "\u{7f}ELF");
+        assert_eq!(program(&native, ""), Some(vec![native.clone()]));
+        let node = put("node/node", "x");
+        let script = put("npm/claude", "#!/usr/bin/env node\n");
+        assert_eq!(
+            program(&script, &of(&["node"])),
+            Some(vec![node.clone(), script.clone()])
+        );
+        assert_eq!(program(&script, ""), None);
+        // A version manager's stand-ins: the manager is asked, once each.
+        let shim = put("asdf/shims/claude", "#!/bin/sh\n");
+        put("asdf/shims/node", "#!/bin/sh\n");
+        put(
+            "asdf/bin/asdf",
+            &format!(
+                "#!/bin/sh\ncase $2 in node) echo {} ;; *) echo {} ;; esac\n",
+                node.display(),
+                script.display()
+            ),
+        );
+        let path = of(&["asdf/shims", "asdf/bin"]);
+        assert_eq!(program(&shim, &path), Some(vec![node, script]));
+        // One that gives no answer, or its stand-in again: nothing starts.
+        assert_eq!(program(&shim, &of(&["asdf/shims"])), None);
+        put(
+            "asdf/bin/asdf",
+            &format!("#!/bin/sh\necho {}\n", shim.display()),
+        );
+        assert_eq!(program(&shim, &path), None);
+    }
 
     #[test]
     fn auth_kinds() {

@@ -317,7 +317,7 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
 pub fn forget(j: &Journal) {
     crate::run::clean_session(&j.session_id);
     home::remove(&home::runs_state_dir().join(&j.run_id));
-    home::remove(&home::run_dir().join(&j.run_id));
+    home::remove_run_files(&j.run_id);
 }
 
 /// Deletes a kept round's copy, buffer and journal.
@@ -330,7 +330,7 @@ pub fn delete(j: &Journal) {
     );
     crate::run::clean_session(&j.session_id);
     home::remove(&home::runs_state_dir().join(&j.run_id));
-    home::remove(&home::run_dir().join(&j.run_id));
+    home::remove_run_files(&j.run_id);
 }
 
 /// The kept rounds on this machine, except those named in `skip` (held

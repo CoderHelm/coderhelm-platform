@@ -193,7 +193,9 @@ fn the_tickets_branch_in_the_named_repo_is_the_one_continued() {
     assert_eq!((own.number, own.branch.as_str()), (5, "coderhelm/infra-5"));
     let src = mod_src();
     let run = fn_src(src, "\nasync fn run_passes(");
-    let branch = run.find("let branch_name = if can_skip_implement").unwrap();
+    let branch = run
+        .find("let mut branch_name = if can_skip_implement")
+        .unwrap();
     let own_open = run[..branch]
         .rfind("history\n        .own_open_pr(&format!(\"{}/{}\", msg.repo_owner, msg.repo_name))")
         .unwrap();

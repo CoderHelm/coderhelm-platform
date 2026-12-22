@@ -21,8 +21,11 @@ pub fn wipe(reason: &str, everything: bool) {
     let _turn = crate::signin::take(std::time::Duration::from_secs(5));
     for d in [
         home::work_dir(),
+        home::root().join("fresh"),
+        home::state_dir().join("history"),
         home::repos_dir(),
         home::run_dir(),
+        home::setup_dir(),
         home::runs_state_dir(),
         home::claude_dir(),
         home::reports_dir(),

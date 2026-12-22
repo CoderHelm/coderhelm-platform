@@ -471,10 +471,12 @@ fn a_teammates_branch_is_left_as_it_is_and_the_run_starts_on_a_new_one() {
     assert!(!line.contains("Retry") && !line.contains("Open a pull request"));
 
     // The ticket's branch is resolved clear of a teammate's work before any
-    // branch is started, in both the one-repository and per-repository runs.
+    // branch is started, and the run says so, in each place a run picks a
+    // branch: a one-repository run, a run that moved to the repository its
+    // files are in, and each repository of a run with several.
     let resolve = fn_body(MOD, "\nasync fn resolve_run_branch(");
     assert!(resolve.contains(".branch_clear_of_others(owner, name, &branch, base)"));
-    assert_eq!(MOD.matches("left.filter(|l| l.first)").count(), 2);
+    assert_eq!(MOD.matches("left.filter(|l| l.first)").count(), 3);
     let say = fn_body(MOD, "\nasync fn say_left_branch(");
     assert!(say.contains("add_progress_note(") && say.contains("post_ticket_notice("));
     // Only a branch that is free or CoderHelm's own is taken.

@@ -988,8 +988,10 @@ pub fn login_shell() -> String {
 /// The environment the person's terminal has in `dir`: their login,
 /// interactive shell started there (so `.nvmrc`, mise and asdf versions
 /// for the folder apply), then direnv when the folder has an `.envrc` they
-/// allowed. Within [`pj::SHELL_SECS`]; an error says why in plain words.
-pub fn capture(dir: &Path) -> Result<(Vec<(String, String)>, bool), String> {
+/// allowed. `clone` is the repository `dir` is in, if any: its own programs
+/// are left out of PATH ([`without_repo_programs`]). Within
+/// [`pj::SHELL_SECS`]; an error says why in plain words.
+pub fn capture(dir: &Path, clone: Option<&Path>) -> Result<(Vec<(String, String)>, bool), String> {
     let shell = login_shell();
     let name = Path::new(&shell)
         .file_name()
@@ -1022,7 +1024,11 @@ pub fn capture(dir: &Path) -> Result<(Vec<(String, String)>, bool), String> {
         .windows(marker.len())
         .rposition(|w| w == marker.as_bytes())
         .ok_or_else(|| format!("Your {name} started but gave no environment back."))?;
-    let mut env = parse_env0(&text[at + marker.len()..]);
+    let ours = |env| match clone {
+        Some(c) => without_repo_programs(env, c),
+        None => env,
+    };
+    let mut env = ours(parse_env0(&text[at + marker.len()..]));
     if env.iter().all(|(k, _)| k != "PATH") {
         return Err(format!("Your {name} gave no PATH back."));
     }
@@ -1043,7 +1049,7 @@ pub fn capture(dir: &Path) -> Result<(Vec<(String, String)>, bool), String> {
             if let Some(o) = run_for(d, pj::SHELL_SECS).filter(|o| o.status.success()) {
                 let more = parse_env0(&o.stdout);
                 if more.iter().any(|(k, _)| k == "PATH") {
-                    env = more;
+                    env = ours(more);
                     direnv = true;
                 }
             }
@@ -1064,6 +1070,54 @@ fn parse_env0(bytes: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `env` with the folders `clone` tracks left out of PATH: a program there
+/// came with the repository, and the runner and Claude Code start programs
+/// from PATH outside the sandbox. A folder the repository doesn't track (a
+/// virtual environment) stays.
+pub fn without_repo_programs(env: Vec<(String, String)>, clone: &Path) -> Vec<(String, String)> {
+    let root = clone.canonicalize().unwrap_or_else(|_| clone.to_path_buf());
+    env.into_iter()
+        .map(|(k, v)| {
+            if k != "PATH" {
+                return (k, v);
+            }
+            let kept: Vec<&str> = v
+                .split(':')
+                .filter(|d| !from_repo(Path::new(d), clone, &root))
+                .collect();
+            (k, kept.join(":"))
+        })
+        .collect()
+}
+
+/// Whether `dir` is in the clone and may have come with the repository.
+/// `root` is the clone's resolved path. In doubt, it did.
+fn from_repo(dir: &Path, clone: &Path, root: &Path) -> bool {
+    // A relative entry is looked up from wherever a program starts.
+    if !dir.is_absolute() {
+        return true;
+    }
+    let named = dir.starts_with(clone) || dir.starts_with(root);
+    let Ok(real) = dir.canonicalize() else {
+        // Not there now; it may be once a branch is checked out.
+        return named;
+    };
+    let Ok(rel) = real.strip_prefix(root) else {
+        // A link in the clone that leads out of it is the repository's word.
+        return named;
+    };
+    let as_named = dir.strip_prefix(root).or_else(|_| dir.strip_prefix(clone));
+    let linked = as_named.is_ok_and(|n| n != rel);
+    let nested = rel.ancestors().any(|a| {
+        !a.as_os_str().is_empty() && std::fs::symlink_metadata(root.join(a).join(".git")).is_ok()
+    });
+    if rel.as_os_str().is_empty() || linked || nested {
+        return true;
+    }
+    let rel = format!(":(literal){}", rel.to_string_lossy());
+    git_text(root, &["ls-files", "--", &rel], 15).is_none_or(|t| !t.trim().is_empty())
+}
+
 /// A program's full path on `path`.
 pub fn which(prog: &str, path: &str) -> Option<PathBuf> {
     path.split(':')
@@ -1072,7 +1126,9 @@ pub fn which(prog: &str, path: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn versions_on(path: &str, dir: &Path) -> Vec<String> {
+/// The versions of the tools on `path`, asked with nothing but PATH set and
+/// never from a clone, where a file can say which program answers.
+fn versions_on(path: &str) -> Vec<String> {
     let mut out = Vec::new();
     for (tool, flag) in [
         ("node", "--version"),
@@ -1085,7 +1141,10 @@ fn versions_on(path: &str, dir: &Path) -> Vec<String> {
             continue;
         };
         let mut c = Command::new(bin);
-        c.arg(flag).current_dir(dir).env_clear().env("PATH", path);
+        c.arg(flag)
+            .current_dir(home::NO_REPO)
+            .env_clear()
+            .env("PATH", path);
         if let Some(o) = run_for(c, 5).filter(|o| o.status.success()) {
             let t = String::from_utf8_lossy(&o.stdout).to_string()
                 + &String::from_utf8_lossy(&o.stderr);
@@ -1097,13 +1156,15 @@ fn versions_on(path: &str, dir: &Path) -> Vec<String> {
     out
 }
 
-fn shell_found(dir: &Path) -> ShellFound {
+/// What the person's shell has. This runs in the background for every
+/// clone found, so it never starts anything in one.
+fn shell_found() -> ShellFound {
     let shell = login_shell();
     let name = Path::new(&shell)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    match capture(dir) {
+    match capture(Path::new(home::NO_REPO), None) {
         Ok((env, direnv)) => {
             let kept = pj::toolchain_env(&env);
             let path = kept
@@ -1118,7 +1179,7 @@ fn shell_found(dir: &Path) -> ShellFound {
                 managers: pj::managers_in(&kept),
                 direnv,
                 path_dirs: path.split(':').filter(|d| !d.is_empty()).count() as u32,
-                versions: versions_on(&path, dir),
+                versions: versions_on(&path),
             }
         }
         Err(note) => ShellFound {
@@ -1191,12 +1252,7 @@ pub fn found_for(
     if server {
         f.port_var = "PORT".into();
     }
-    let shell_dir = chosen
-        .filter(|p| !p.workdir.is_empty())
-        .map(|p| dir.join(&p.workdir))
-        .filter(|d| d.is_dir())
-        .unwrap_or(dir);
-    f.shell = shell_found(&shell_dir);
+    f.shell = shell_found();
     f
 }
 
@@ -1357,7 +1413,8 @@ impl Drop for CloneLock {
 
 /// A worktree of the person's clone at `base_sha`: the commit fetched
 /// into the clone's objects with the run's token (no branch, tag or
-/// FETCH_HEAD written), then a detached worktree outside the clone.
+/// FETCH_HEAD written), then a detached worktree outside the clone. LFS
+/// files wait for [`fetch_extras`] unless `lfs`.
 pub fn worktree_from_clone(
     clone: &Path,
     worktree: &Path,
@@ -1365,6 +1422,7 @@ pub fn worktree_from_clone(
     pass: &git::Askpass,
     base_sha: &str,
     env: &[(String, String)],
+    lfs: bool,
 ) -> Result<(), String> {
     let _lock = CloneLock::take(clone, Duration::from_secs(300))
         .ok_or("Another run was using your clone for 5 minutes.")?;
@@ -1396,11 +1454,15 @@ pub fn worktree_from_clone(
     }
     home::remove(worktree);
     let mut c = person_git(clone, env);
+    if !lfs {
+        c.env("GIT_LFS_SKIP_SMUDGE", "1");
+    }
     c.args(["worktree", "add", "--detach", "--force"])
         .arg(worktree)
         .arg(base_sha);
     match run_for(c, 600) {
-        Some(o) if o.status.success() => Ok(()),
+        Some(o) if o.status.success() => crate::copies::remember(worktree, base_sha)
+            .map_err(|_| "The run's copy couldn't be written down.".to_string()),
         Some(o) => {
             let err = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
             Err(if err.contains("operation not permitted") {
@@ -1416,6 +1478,7 @@ pub fn worktree_from_clone(
 /// Removes a worktree from the clone it belongs to (the person's or
 /// CoderHelm's), never the clone.
 pub fn remove_worktree_of(clone: &Path, worktree: &Path) {
+    crate::copies::forget(worktree);
     if !clone.join(".git").is_dir() {
         home::remove(worktree);
         return;
@@ -1433,6 +1496,12 @@ pub fn remove_worktree_of(clone: &Path, worktree: &Path) {
 /// The git folders a worktree of the person's clone writes to when it
 /// commits: the clone's objects, and its own folder under `worktrees/`.
 pub fn worktree_git_dirs(worktree: &Path) -> Vec<PathBuf> {
+    if crate::copies::in_work(worktree) {
+        // From the runner's record, never from what a run left there.
+        return crate::copies::of(worktree)
+            .map(|c| vec![c.own.clone(), c.common.join("objects")])
+            .unwrap_or_default();
+    }
     let gitfile = read(&worktree.join(".git"));
     let Some(own) = gitfile.trim().strip_prefix("gitdir: ").map(PathBuf::from) else {
         return Vec::new();
@@ -1484,8 +1553,8 @@ pub fn bring(clone: &Path, worktree: &Path, files: &[String]) -> (Vec<String>, V
         }
         let src = clone.join(rel);
         let dst = worktree.join(rel);
-        if dst.exists() {
-            // Never over a file of the copy.
+        if dst.exists() || through_link(worktree, rel) {
+            // Never over a file of the copy, or to where a link leads.
             missing.push(rel.to_string());
             continue;
         }
@@ -1508,6 +1577,15 @@ pub fn bring(clone: &Path, worktree: &Path, files: &[String]) -> (Vec<String>, V
         }
     }
     (brought, missing)
+}
+
+/// `rel` is, or goes through, a link in `root`.
+fn through_link(root: &Path, rel: &str) -> bool {
+    let mut at = root.to_path_buf();
+    Path::new(rel).components().any(|c| {
+        at.push(c);
+        std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
+    })
 }
 
 fn copy_into(src: &Path, dst: &Path, from: &str, to: &str) -> std::io::Result<()> {
@@ -1577,6 +1655,11 @@ pub struct Ready {
     pub git_dirs: Vec<PathBuf>,
     /// The working folder, absolute.
     pub workdir: Option<PathBuf>,
+    /// Setup ran with the default branch's files (`crate::mainline`): what
+    /// this round's work changed that may need installing.
+    pub to_install: String,
+    /// `run_setup` is there for the round (`crate::again`).
+    pub again: bool,
 }
 
 impl Ready {
@@ -1602,6 +1685,9 @@ impl Ready {
                     "- Setup ran before you started: `{}` passed.\n",
                     r.command
                 ));
+                if !self.to_install.is_empty() {
+                    s.push_str(&format!("- It ran with the default branch's files, and this branch changes {}. If a package is missing, install it yourself, in your sandbox.\n", self.to_install));
+                }
             } else {
                 s.push_str(&format!(
                     "- Setup `{}` didn't pass ({}). Dependencies may be missing.\n",
@@ -1613,6 +1699,9 @@ impl Ready {
                     }
                 ));
             }
+        }
+        if self.again {
+            s.push_str("- If packages can't be installed in your sandbox (a private registry, for example), call the `run_setup` tool: it asks the person. Don't work around a refusal.\n");
         }
         if u.port > 0 {
             s.push_str(&format!(
@@ -1735,6 +1824,7 @@ pub fn fetch_extras(
             Some(o) if o.status.success() => done.push("submodules".to_string()),
             _ => notes.push("Submodules couldn't be fetched with your git access.".to_string()),
         }
+        crate::copies::note_submodules(worktree);
     }
     let attrs = read(&worktree.join(".gitattributes"));
     if attrs.contains("filter=lfs") {
@@ -1924,8 +2014,9 @@ pub fn sweep_copies(held: &[String]) -> u32 {
         remove_worktree_of(&clone.unwrap_or_default(), &e.path());
         n += 1;
     }
-    let scratch = work.join(".scratch");
-    for e in std::fs::read_dir(&scratch).into_iter().flatten().flatten() {
+    let more = [work.join(".scratch"), home::root().join("fresh")];
+    let more = more.iter().filter_map(|d| std::fs::read_dir(d).ok());
+    for e in more.flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if !held.contains(&name) {
             home::remove(&e.path());
@@ -1934,12 +2025,9 @@ pub fn sweep_copies(held: &[String]) -> u32 {
     n
 }
 
-/// The clone a worktree belongs to, from its `.git` file.
+/// The clone a run's copy was made from ([`crate::copies`]).
 pub fn owner_clone(worktree: &Path) -> Option<PathBuf> {
-    let own = worktree_git_dirs(worktree).into_iter().next()?;
-    // `<clone>/.git/worktrees/<name>`
-    let git_dir = own.parent()?.parent()?;
-    Some(git_dir.parent()?.to_path_buf())
+    Some(crate::copies::of(worktree)?.common.parent()?.to_path_buf())
 }
 
 #[cfg(test)]
@@ -2153,6 +2241,7 @@ mod tests {
             &pass,
             &base,
             &[],
+            false,
         )
         .unwrap();
         // The copy is at the base, not the person's changed tree.
@@ -2255,6 +2344,21 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_not_brought_through_a_link() {
+        let h = home::testenv::home("proj-links");
+        home::ensure().unwrap();
+        let (clone, _) = persons_clone(&user_home(&h));
+        let (wt, out) = (h.dir.join("copy"), h.dir.join("out"));
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&out, wt.join("config")).unwrap();
+        std::os::unix::fs::symlink(out.join("new"), wt.join(".env.local")).unwrap();
+        let files = vec![".env.local".to_string(), "config/app.local.json".into()];
+        assert_eq!(bring(&clone, &wt, &files), (vec![], files));
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+    }
+
+    #[test]
     fn brought_names_outlive_a_restart() {
         let _h = home::testenv::home("proj-brought");
         home::ensure().unwrap();
@@ -2337,12 +2441,75 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_the_repository_tracks_is_left_out_of_path() {
+        let _h = home::testenv::home("proj-path");
+        home::ensure().unwrap();
+        let c = home::root().join("clone");
+        for d in ["tracked/bin", ".venv/bin", "sub/.git", "sub/bin"] {
+            std::fs::create_dir_all(c.join(d)).unwrap();
+        }
+        std::fs::write(c.join("tracked/bin/node"), "x").unwrap();
+        std::fs::write(c.join(".gitignore"), ".venv\nsub\n").unwrap();
+        let outside = home::root().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, c.join("link")).unwrap();
+        std::os::unix::fs::symlink(".venv", c.join("into")).unwrap();
+        std::os::unix::fs::symlink(c.join("tracked"), home::root().join("in")).unwrap();
+        git::out(&c, &["init", "-q", "-b", "main"]).unwrap();
+        git::out(&c, &["add", "."]).unwrap();
+        let at = |p: &str| c.join(p).to_string_lossy().to_string();
+        let keep = [
+            "/usr/bin".to_string(),
+            outside.to_string_lossy().to_string(),
+            at(".venv/bin"),
+        ];
+        let mut path = keep.to_vec();
+        path.extend([
+            at("tracked/bin"),
+            at("sub/bin"),
+            at("link"),
+            at("into/bin"),
+            at("later/bin"),
+            at(""),
+            home::root().join("in/bin").to_string_lossy().to_string(),
+            ".".into(),
+            String::new(),
+        ]);
+        let env = vec![
+            ("PATH".to_string(), path.join(":")),
+            ("A".to_string(), "b".to_string()),
+        ];
+        assert_eq!(
+            without_repo_programs(env, &c),
+            [
+                ("PATH".to_string(), keep.join(":")),
+                ("A".to_string(), "b".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn looking_at_a_clone_starts_nothing_in_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let _h = home::testenv::home("proj-where");
+        let bin = home::root().join("bin-where");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A tool that answers with the folder it was started in.
+        let node = bin.join("node");
+        std::fs::write(&node, "#!/bin/sh\n[ \"$(pwd)\" = / ] && echo v1.2.3\n").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = bin.to_string_lossy().to_string();
+        assert_eq!(versions_on(&path), ["node 1.2.3"]);
+        assert_eq!(crate::repro::have_version("node", &path), "1.2.3");
+    }
+
+    #[test]
     fn the_shell_answers_or_says_why() {
         let h = home::testenv::home("proj-shell");
         home::ensure().unwrap();
         let dir = user_home(&h);
         // The machine's own shell, whatever it is, answers with a PATH.
-        match capture(&dir) {
+        match capture(&dir, None) {
             Ok((env, _)) => assert!(env.iter().any(|(k, _)| k == "PATH")),
             Err(why) => assert!(!why.is_empty()),
         }

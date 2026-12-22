@@ -867,7 +867,12 @@ impl World {
         if cfg!(target_os = "linux") {
             for tool in ["bwrap", "socat"] {
                 if on_path(tool).is_none() {
-                    write_exec(&self.bin_dir().join(tool), "#!/bin/sh\nexit 0\n");
+                    // The runner's git in a copy goes through bwrap: the
+                    // stand-in starts what follows `--`.
+                    write_exec(
+                        &self.bin_dir().join(tool),
+                        "#!/bin/sh\nwhile [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n[ $# -gt 1 ] || exit 0\nshift\nexec \"$@\"\n",
+                    );
                 }
             }
         }
@@ -3123,7 +3128,10 @@ async fn the_install_command_works_in_a_new_terminal() {
     let mut agent = w.runner_at(&installed, &["daemon"]).spawn().unwrap();
     let status_file = w.home().join(".coderhelm/state/status.json");
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(30)
+    // The first report comes after the agent's update check, its first look
+    // at the machine and one long poll (`LONG_POLL_SECS`): a slow machine
+    // needs room beyond those.
+    while started.elapsed() < Duration::from_secs(runner_api::LONG_POLL_SECS + 95)
         && !std::fs::read_to_string(&status_file)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -3268,7 +3276,10 @@ async fn send_a_test_reaches_the_real_runner_and_says_what_macos_did() {
     let mut agent = daemon.spawn().unwrap();
     let status_file = w.home().join(".coderhelm/state/status.json");
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(30)
+    // The first report comes after the agent's update check, its first look
+    // at the machine and one long poll (`LONG_POLL_SECS`): a slow machine
+    // needs room beyond those.
+    while started.elapsed() < Duration::from_secs(runner_api::LONG_POLL_SECS + 95)
         && !std::fs::read_to_string(&status_file)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())

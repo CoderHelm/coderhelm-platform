@@ -294,6 +294,9 @@ pub mod fake {
         /// match answers; unmatched calls answer code 0 with no output.
         pub script: Script,
         pub calls: Arc<Mutex<Vec<Vec<String>>>>,
+        /// A real `docker` that answers `compose config` (which needs no
+        /// engine, and is given none); nothing else reaches it.
+        pub compose: Option<PathBuf>,
     }
 
     impl FakeCli {
@@ -327,9 +330,68 @@ pub mod fake {
         words.iter().all(|w| it.any(|a| a == w))
     }
 
+    fn merge(a: &mut Value, b: Value) {
+        match (a, b) {
+            (Value::Object(a), Value::Object(b)) => {
+                for (k, v) in b {
+                    merge(a.entry(k).or_insert(Value::Null), v);
+                }
+            }
+            (a, b) => *a = b,
+        }
+    }
+
+    /// What `docker compose config` makes of the two files it is given:
+    /// the second over the first, volumes named after the project.
+    fn merged(args: &[String]) -> Option<Out> {
+        let files: Vec<&String> = args
+            .windows(2)
+            .filter(|w| w[0] == "-f")
+            .map(|w| &w[1])
+            .collect();
+        if files.len() != 2 || !args.iter().any(|a| a == "config") {
+            return None;
+        }
+        let project = &args[args.iter().position(|a| a == "-p")? + 1];
+        let mut out = Value::Null;
+        for f in files {
+            merge(
+                &mut out,
+                serde_json::from_slice(&std::fs::read(f).ok()?).ok()?,
+            );
+        }
+        for (k, v) in out["volumes"].as_object_mut().into_iter().flatten() {
+            v["name"] = Value::String(format!("{project}_{k}"));
+        }
+        Some(Out {
+            code: 0,
+            stdout: out.to_string(),
+            stderr: String::new(),
+        })
+    }
+
     impl DockerCli for FakeCli {
-        fn run(&self, args: &[String], _timeout: Duration) -> Out {
+        fn run(&self, args: &[String], timeout: Duration) -> Out {
             self.calls.lock().unwrap().push(args.to_vec());
+            if let Some(bin) = &self.compose {
+                let at = args.iter().position(|a| a == "compose");
+                if let Some(at) = at.filter(|_| args.iter().any(|a| a == "config")) {
+                    return RealCli {
+                        bin: bin.clone(),
+                        env: [
+                            ("PATH", "/usr/bin:/bin"),
+                            ("HOME", &std::env::temp_dir().to_string_lossy()),
+                            ("DOCKER_HOST", "unix:///nonexistent"),
+                        ]
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .to_vec(),
+                    }
+                    .run(&args[at..], timeout);
+                }
+            }
+            if let Some(out) = merged(args) {
+                return out;
+            }
             self.script
                 .lock()
                 .unwrap()

@@ -920,6 +920,43 @@ pub fn item_fields(w: &Write) -> Vec<(&'static str, AttributeValue)> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Every stop's code is decided in `crate::endings`.
+    #[test]
+    fn every_stop_is_in_the_endings_table() {
+        let s = |x: &str| x.to_string();
+        for stop in [
+            Stop::RedCi(RedCi::default()),
+            Stop::Error {
+                kind: s("x"),
+                plain: s("x"),
+            },
+            Stop::ReviewOpen { items: s("x") },
+            Stop::Guard { why: s("x") },
+            Stop::CancelledBy { who: s("x") },
+            Stop::ClosedBy {
+                who: s("x"),
+                why: s("x"),
+            },
+            Stop::Superseded { by: s("x") },
+            Stop::SiblingLost {
+                winner_pr: 1,
+                winner_run: s("x"),
+            },
+            Stop::Unproven {
+                wanted: s("x"),
+                missing: s("x"),
+            },
+        ] {
+            let code = stop.code();
+            // An error's code carries its kind, read by `run_recovery`.
+            if code.starts_with("error:") {
+                continue;
+            }
+            assert!(crate::endings::of(&code).is_some(), "{code}");
+        }
+    }
+
     use super::*;
 
     fn field(w: &Write, k: &str) -> String {
