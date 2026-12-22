@@ -1979,7 +1979,7 @@ async fn team_model(state: &AppState, team_id: &str) -> (Option<String>, String)
     };
     (
         get("api_key"),
-        get("primary_model").unwrap_or_else(|| "claude-sonnet-5-6".to_string()),
+        common::team_models::resolve(item.as_ref(), common::team_models::PRIMARY).model,
     )
 }
 

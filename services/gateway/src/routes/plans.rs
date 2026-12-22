@@ -3678,17 +3678,10 @@ pub async fn plan_chat(
             StatusCode::BAD_REQUEST
         })?;
 
-    let model_id = provider_result
-        .as_ref()
-        .and_then(|item| {
-            // Prefer heavy_model for plan chat (better reasoning for planning)
-            item.get("heavy_model")
-                .and_then(|v| v.as_s().ok())
-                .filter(|s| !s.is_empty())
-                .or_else(|| item.get("primary_model").and_then(|v| v.as_s().ok()))
-        })
-        .cloned()
-        .unwrap_or_else(|| "claude-sonnet-5-6".to_string());
+    // Plan chat runs on the team's model for writing code (better
+    // reasoning for planning): picked, or the recommended one.
+    let model_id =
+        common::team_models::resolve(provider_result.as_ref(), common::team_models::HEAVY).model;
 
     // Agentic loop — up to 5 tool-use turns for plan chat (gateway has 30s timeout)
     let max_turns = 5;
@@ -4402,17 +4395,10 @@ pub async fn plan_chat_stream(
         .cloned()
         .or_else(|| common::model_provider::is_bedrock().then(String::new));
 
-    let model_id = provider_result
-        .as_ref()
-        .and_then(|item| {
-            // Prefer heavy_model for plan chat (better reasoning for planning)
-            item.get("heavy_model")
-                .and_then(|v| v.as_s().ok())
-                .filter(|s| !s.is_empty())
-                .or_else(|| item.get("primary_model").and_then(|v| v.as_s().ok()))
-        })
-        .cloned()
-        .unwrap_or_else(|| "claude-sonnet-5-6".to_string());
+    // Plan chat runs on the team's model for writing code (better
+    // reasoning for planning): picked, or the recommended one.
+    let model_id =
+        common::team_models::resolve(provider_result.as_ref(), common::team_models::HEAVY).model;
 
     // Move everything into the streaming task
     let team_id = claims.team_id.clone();

@@ -43,6 +43,9 @@ pub struct AnthropicClient {
     meter: common::usage::UsageMeter,
     /// Another Messages endpoint (tests: a local fake server).
     url: Option<String>,
+    /// For each model a team's role follows by default: the model run in its
+    /// place when a call on it is refused (`common::team_models`).
+    model_fallbacks: Vec<(String, String)>,
 }
 
 impl AnthropicClient {
@@ -56,7 +59,22 @@ impl AnthropicClient {
             bedrock: None,
             meter,
             url: None,
+            model_fallbacks: Vec::new(),
         }
+    }
+
+    /// Calls on a model a team's role follows by default go to the model
+    /// before it when the key or the Bedrock account refuses the new one.
+    pub fn with_model_fallbacks(mut self, fallbacks: Vec<(String, String)>) -> Self {
+        self.model_fallbacks = fallbacks;
+        self
+    }
+
+    fn fallback_for(&self, model: &str) -> Option<&str> {
+        self.model_fallbacks
+            .iter()
+            .find(|(m, _)| m == model)
+            .map(|(_, f)| f.as_str())
     }
 
     /// The same client against another Messages endpoint (tests).
@@ -81,7 +99,7 @@ impl AnthropicClient {
 
 // --- Request/Response types ---
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct MessagesRequest {
     model: String,
     max_tokens: i32,
@@ -371,7 +389,7 @@ fn beta_header(request: &MessagesRequest) -> String {
     betas.join(",")
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(tag = "type")]
 enum SystemBlock {
     #[serde(rename = "text")]
@@ -1686,6 +1704,30 @@ pub(crate) fn shared_prefix_bytes(
 /// replies cut off mid-stream) are retried with backoff by status, not by
 /// error text; the error returned after that is final for this call.
 async fn send_request(
+    client: &AnthropicClient,
+    request: &MessagesRequest,
+    usage: &mut TokenUsage,
+) -> Result<MessagesResponse, Box<dyn std::error::Error + Send + Sync>> {
+    match send_once(client, request, usage).await {
+        Err(e) if common::plan_model::refuses_model(&e.to_string()) => {
+            let Some(fallback) = client.fallback_for(&request.model) else {
+                return Err(e);
+            };
+            tracing::warn!(
+                model = %request.model,
+                fallback,
+                error = %e,
+                "The recommended model was refused; this call runs on the one before it"
+            );
+            let mut again = request.clone();
+            again.model = fallback.to_string();
+            send_once(client, &again, usage).await
+        }
+        other => other,
+    }
+}
+
+async fn send_once(
     client: &AnthropicClient,
     request: &MessagesRequest,
     usage: &mut TokenUsage,
@@ -3290,6 +3332,87 @@ mod accounting_tests {
             calls.lock().unwrap().is_empty(),
             "a refused request is not billed"
         );
+    }
+
+    /// A key that can't use the recommended model: a role that follows it
+    /// runs the call on the model before it, and the answer comes back.
+    #[tokio::test]
+    async fn a_refused_recommended_model_runs_on_the_one_before_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = asked.clone();
+        let ok = answer_turn(0, 0);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = vec![0u8; 1 << 16];
+                let model = loop {
+                    let Ok(k) = sock.read(&mut chunk).await else {
+                        break String::new();
+                    };
+                    if k == 0 {
+                        break String::new();
+                    }
+                    buf.extend_from_slice(&chunk[..k]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(i) = text.find("\"model\":\"") {
+                        let rest = &text[i + 9..];
+                        if let Some(j) = rest.find('"') {
+                            break rest[..j].to_string();
+                        }
+                    }
+                };
+                seen.lock().unwrap().push(model.clone());
+                if model == "claude-opus-5-6" {
+                    let body = r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-opus-5-6"}}"#;
+                    let head = format!(
+                        "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                } else {
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(ok.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+        let url = format!("http://{addr}/v1/messages");
+        let fallbacks = vec![("claude-opus-5-6".to_string(), "claude-opus-5-5".to_string())];
+        let (meter, _) = UsageMeter::memory("team-1");
+        let client = AnthropicClient::new("k".into(), meter)
+            .at(&url)
+            .with_model_fallbacks(fallbacks);
+        let text = converse_simple(
+            &client,
+            "claude-opus-5-6",
+            "s",
+            "u",
+            &mut TokenUsage::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(text, "done");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec!["claude-opus-5-6".to_string(), "claude-opus-5-5".to_string()]
+        );
+        // A model a person picked has no fall back: its refusal stands.
+        let (meter, _) = UsageMeter::memory("team-1");
+        let picked = AnthropicClient::new("k".into(), meter).at(&url);
+        assert!(converse_simple(
+            &picked,
+            "claude-opus-5-6",
+            "s",
+            "u",
+            &mut TokenUsage::default()
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]
