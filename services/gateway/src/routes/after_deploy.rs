@@ -91,24 +91,32 @@ pub struct AfterDeployAnswer {
     #[schema(example = "yes")]
     pub is: String,
     /// Why, in a sentence or two.
+    #[schema(example = "It hasn't happened since the deploy, in 48,210 lines logged.")]
     pub why: String,
 }
 
 /// Where the change went live.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AfterDeployed {
+    /// When the deploy finished.
+    #[schema(example = "2026-01-05T11:00:00Z")]
     pub at: String,
     /// The environment, as the repository names it.
     #[schema(example = "production")]
     pub environment: String,
     /// The deploy on GitHub, when it has a page.
+    #[schema(example = "https://github.com/fernway/shop/actions/runs/7")]
     pub url: String,
 }
 
 /// Another change of the same hours. It may be part of what changed.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AlsoChanged {
+    /// The change, by its title.
+    #[schema(example = "Move the cart total into its own module (#40)")]
     pub what: String,
+    /// Its page on GitHub.
+    #[schema(example = "https://github.com/fernway/shop/pull/40")]
     pub url: String,
 }
 
@@ -116,27 +124,42 @@ pub struct AlsoChanged {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AfterDeployAsk {
     /// `fix` or `revert`.
+    #[schema(example = "fix")]
     pub op: String,
+    /// Who asked.
+    #[schema(example = "@dana")]
     pub by: String,
+    /// What came of it.
+    #[schema(example = "a fix run is working on it")]
     pub what: String,
+    /// Where to see it.
+    #[schema(example = "/runs")]
     pub url: String,
 }
 
 /// A merged change and what became of it after its deploy.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AfterDeploy {
+    /// The repository, `owner/name`.
+    #[schema(example = "fernway/shop")]
     pub repo: String,
+    /// The pull request's number.
+    #[schema(example = 41)]
     pub pr: u64,
     /// `written` while the pull request is open, `merged` until it is in
     /// production, `watching` while the hours after it pass, then `done`.
     #[schema(example = "watching")]
     pub stage: String,
     /// What should change, written before the merge.
+    #[schema(example = "\"no such column: discount\" stops in the `/ecs/shop-api` logs.")]
     pub expected: String,
     /// How many hours after the deploy are watched.
+    #[schema(example = 24)]
     pub hours: u64,
+    /// Where and when it went live. Null until it has.
     pub deployed: Option<AfterDeployed>,
     /// When the last look is due, while it is being watched.
+    #[schema(example = "2026-01-06T11:00:00Z")]
     pub answer_due_at: Option<String>,
     /// `fixed`, `not_fixed`, `got_worse` or `could_not_tell`. Null until
     /// there is an answer.
@@ -147,19 +170,24 @@ pub struct AfterDeploy {
     /// Did anything get worse?
     pub worse: Option<AfterDeployAnswer>,
     /// The error lines or alerts that show it, with secrets removed.
+    #[schema(example = json!(["/ecs/shop-api: ERROR checkout: discount must be a number (64 lines)"]))]
     pub evidence: Vec<String>,
     /// What couldn't be looked at, and what would let CoderHelm look.
+    #[schema(example = json!(["No AWS account is connected, so CoderHelm can't read the service's logs."]))]
     pub missing: Vec<String>,
     /// What else merged or was deployed close to it.
     pub also_changed: Vec<AlsoChanged>,
+    /// What people already asked CoderHelm to do about it.
     pub asked: Vec<AfterDeployAsk>,
     /// Whether a fix run or a revert can be asked for now.
+    #[schema(example = false)]
     pub can_ask: bool,
 }
 
 /// The record of one pull request, or null when it isn't watched.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AfterDeployResponse {
+    /// The record, or null.
     pub watch: Option<AfterDeploy>,
 }
 
@@ -255,13 +283,14 @@ async fn load(
 #[utoipa::path(
     get,
     path = "/api/after-deploy",
+    operation_id = "get_after_deploy",
     tag = "Pull requests",
     params(WhichPr),
     responses(
         (status = 200, description = "The record, or null when the pull request isn't watched", body = AfterDeployResponse),
         (status = 401, description = "Missing or invalid API key"),
     ),
-    security(("api_key" = []))
+    security(("api_key" = ["view"]))
 )]
 pub async fn get(
     State(state): State<Arc<AppState>>,
@@ -299,6 +328,12 @@ pub async fn post(
     Extension(claims): Extension<Claims>,
     Json(body): Json<AskBody>,
 ) -> Result<Json<Value>, Refusal> {
+    claims.require_role(1).map_err(|c| {
+        refuse(
+            c,
+            "Your role can't start runs. Ask an admin for member access.",
+        )
+    })?;
     super::foryou_signals::may_start(&state, &claims).await?;
     ask(&state, &claims, &body.repo, body.pr, &body.op, None).await
 }

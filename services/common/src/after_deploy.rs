@@ -114,8 +114,8 @@ impl Who {
     }
 }
 
-/// The windows a team can pick, in hours.
-pub const HOURS: [u64; 3] = [6, 24, 72];
+/// The shortest and longest watch, in hours. Settings offers 6, 24 and 72.
+pub const HOURS: std::ops::RangeInclusive<u64> = 6..=72;
 pub const DEFAULT_HOURS: u64 = 24;
 
 pub fn hours(v: u64) -> u64 {
@@ -1676,7 +1676,8 @@ mod tests {
         assert_eq!(person("coderhelm[bot]", "coderhelm[bot]"), None);
         assert!(Who::parse("").takes(true) && !Who::parse("").takes(false));
         assert!(Who::parse("every").takes(false) && !Who::parse("off").takes(true));
-        assert_eq!((hours(72), hours(5)), (72, 24));
+        assert_eq!((hours(72), hours(8), hours(5)), (72, 8, 24));
+        assert_eq!((hours(0), hours(73)), (24, 24));
     }
 
     #[test]

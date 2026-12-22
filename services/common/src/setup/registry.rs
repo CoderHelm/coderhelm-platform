@@ -537,7 +537,7 @@ pub static REGISTRY: &[Entry] = &[
         "tags.after_deploy_hours",
         F::Tags,
         "Hours to watch after a deploy",
-        "How long the logs after a deploy are held against the same hours of earlier days: 6, 24 or 72.",
+        "How long the logs after a deploy are held against the same hours of earlier days, from 6 to 72.",
         Repo,
         (REVIEW_KEY, "after_deploy_hours"),
         V07,
