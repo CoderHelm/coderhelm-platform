@@ -221,7 +221,7 @@ impl Readiness {
             Readiness::ClaudePlanNotAllowed => {
                 "Your team doesn't allow CoderHelm runs on this kind of Claude account."
             }
-            Readiness::ClaudeTooOld => "Claude Code is older than your team needs.",
+            Readiness::ClaudeTooOld => "Claude Code is too old for runs on this machine.",
             Readiness::ClaudeTooNew => {
                 "This Claude Code version has a known issue with CoderHelm runs."
             }

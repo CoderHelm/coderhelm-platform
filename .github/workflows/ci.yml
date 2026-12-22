@@ -511,6 +511,40 @@ jobs:
           cargo build -p coderhelm-runner --bin coderhelm
           cargo test -p coderhelm-runner --test setup_terminal
           sh ../scripts/runner/test_install.sh
+      # A real mise, pinned by its checksum, for this one test only.
+      - name: Toolchains install with a real mise
+        if: steps.changes.outputs.run == 'true'
+        timeout-minutes: 15
+        env:
+          MISE_VERSION: v2026.12.15
+          MISE_SHA256: 9dc994017cf6af3c8f73cd9ab06539bc76282561259d6b34af4577e36a08eaec
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/mise.tar.gz" "https://github.com/jdx/mise/releases/download/$MISE_VERSION/mise-$MISE_VERSION-linux-x64.tar.gz"
+          echo "$MISE_SHA256  $RUNNER_TEMP/mise.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/mise-x"
+          tar -xzf "$RUNNER_TEMP/mise.tar.gz" -C "$RUNNER_TEMP/mise-x"
+          PATH="$RUNNER_TEMP/mise-x/mise/bin:$PATH" cargo test -p coderhelm-runner --lib -- --ignored --exact setup::tests::mise_installs_a_plain_version_and_nothing_else | tee "$RUNNER_TEMP/mise.log"
+          grep -q "1 passed" "$RUNNER_TEMP/mise.log"
+      # What a run can write, with real Claude Code clients. Its sandbox is
+      # bubblewrap, which Ubuntu's AppArmor setting stops by default; its own
+      # profile for bwrap, where there is one, stops the sandbox's inner step.
+      # Both are lifted on this throwaway machine only: Claude's sandbox, the
+      # runner's rules and the test stay as they are on a person's computer.
+      - name: A run's sandbox with a real Claude Code
+        if: steps.changes.outputs.run == 'true'
+        timeout-minutes: 15
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap socat ripgrep
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          profile=/etc/apparmor.d/bwrap-userns-restrict
+          if [ -f "$profile" ]; then sudo apparmor_parser -R "$profile"; fi
+          bwrap --ro-bind / / true
+          sh ../scripts/runner/test_live_claude.sh "$RUNNER_TEMP"
+      - name: Local services with a real Docker
+        if: steps.changes.outputs.run == 'true'
+        timeout-minutes: 15
+        run: sh ../scripts/runner/test_services.sh "$RUNNER_TEMP"
       - name: The install command in a new terminal, against a local gateway
         if: steps.changes.outputs.run == 'true'
         timeout-minutes: 40

@@ -1146,6 +1146,12 @@ fn own_mcp_safe_runner(runner_version: &str) -> bool {
     runner_api::at_least(runner_version, runner_api::own_mcp::MIN_SAFE_VERSION)
 }
 
+/// Whether a runner of this version may start local services. An unreadable
+/// version is treated as old.
+pub fn services_runner(runner_version: &str) -> bool {
+    runner_api::at_least(runner_version, runner_api::services::MIN_RUNNER)
+}
+
 /// The long poll and heartbeat.
 #[utoipa::path(post, path = "/api/runner/poll", tag = "Runner", request_body = PollRequest,
     responses((status = 200, body = PollResponse), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody)))]
@@ -1213,6 +1219,11 @@ pub async fn poll(
     // servers and tools all follow from `own_mcp.on`.
     if !own_mcp_safe_runner(&req.runner_version) {
         team.policy.local_runs.own_mcp.on = false;
+    }
+    // Local services need a runner that checks the merged file: an older one
+    // gets none until it updates, and its rounds go on without them.
+    if !services_runner(&req.runner_version) {
+        team.policy.local_runs.services.on = false;
     }
     if !team.on() {
         // Turned off for the team: the machine wipes.
@@ -2823,6 +2834,23 @@ mod services_tests {
         assert_eq!(g[0].repo, "acme/web");
         assert_eq!(g[0].cpus, 4);
         assert_eq!(person_state(&set, &device, &team).services, g);
+    }
+
+    #[test]
+    fn local_services_wait_for_a_runner_that_checks_the_merged_file() {
+        for old in ["", "not a version", "0.1.0", "0.1.14", "0.1.16"] {
+            assert!(!services_runner(old), "{old}");
+        }
+        for new in ["0.1.17", "0.1.20", "0.2.0"] {
+            assert!(services_runner(new), "{new}");
+        }
+        // The poll turns them off before the person's choices are read.
+        let src = include_str!("runner.rs");
+        let poll = src.split("pub async fn poll(").nth(1).unwrap();
+        let gate = poll
+            .find("if !services_runner(&req.runner_version)")
+            .unwrap();
+        assert!(gate < poll.find("person_state(&settings").unwrap());
     }
 
     #[test]

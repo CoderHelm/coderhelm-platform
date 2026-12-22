@@ -120,6 +120,10 @@ pub enum Measure {
 /// How `round` is judged.
 pub fn measure(round: &Round) -> Measure {
     match round.kind {
+        // A check only CI runs can't change in the sandbox: inside the
+        // round its progress is the work it saves, and CI judges each
+        // pushed fix between cycles.
+        Kind::CiFix if !round.ci_only.trim().is_empty() => Measure::Head,
         Kind::CiFix => Measure::Failing,
         _ if !round.open.is_empty() => Measure::Findings,
         _ => Measure::Head,
@@ -180,31 +184,16 @@ pub fn assertion(failing: &str) -> String {
     crate::truncate_str(first.unwrap_or(""), 300).to_string()
 }
 
-/// The one plain line a round ends with when it stops making progress (or
-/// used its one step on a check the sandbox can't run): the exact failing
-/// assertion, handed to a person. `None` for a round that stopped while
+/// The one plain line a round ends with when it stops making progress: the
+/// exact failing assertion. A check the sandbox can't run is no reason on
+/// its own: CI judges a pushed fix for it, so it goes on like any other. `None` for a round that stopped while
 /// still making progress, or one judged only by its branch moving.
 pub fn hand_off_line(round: &Round) -> Option<String> {
-    let stuck = round.idle >= MAX_IDLE_STEPS;
-    let ci_only = !round.ci_only.trim().is_empty() && round.attempt >= round.max_steps();
-    if !stuck && !ci_only {
+    if round.idle < MAX_IDLE_STEPS {
         return None;
     }
     let what = assertion(&round.failing);
     match measure(round) {
-        Measure::Failing if ci_only => Some(if what.is_empty() || what == ALL_PASS {
-            format!(
-                "the failing check runs only {}, which the sandbox can't do; CoderHelm made one \
-                 attempt and hands it to a person",
-                round.ci_only.trim()
-            )
-        } else {
-            format!(
-                "`{what}` runs only {}, which the sandbox can't do; CoderHelm made one attempt and \
-                 hands it to a person",
-                round.ci_only.trim()
-            )
-        }),
         Measure::Failing if !what.is_empty() && what != ALL_PASS => Some(format!(
             "the failing check didn't change in the last {} steps: `{what}`; a person takes it \
              from here",
@@ -483,12 +472,18 @@ pub fn doing(kind: Kind) -> &'static str {
 /// (`round.attempt`), saying what the step before changed: "Fixing CI, step
 /// 2 of 3: the failing check hasn't changed since step 1".
 pub fn status(round: &Round) -> String {
-    let head = format!(
-        "{}, step {} of {}",
-        doing(round.kind),
-        round.attempt,
-        round.max_steps()
-    );
+    // Past its usual count, a CI fix round that still saves work goes on
+    // (`Round::may_continue`): "step 4 of 3" would read as a mistake.
+    let head = if round.attempt > round.max_steps() {
+        format!("{}, step {}", doing(round.kind), round.attempt)
+    } else {
+        format!(
+            "{}, step {} of {}",
+            doing(round.kind),
+            round.attempt,
+            round.max_steps()
+        )
+    };
     let last = round.attempt.saturating_sub(1);
     if last == 0 {
         return format!("{head}: started");
@@ -593,7 +588,9 @@ mod tests {
     }
 
     #[test]
-    fn a_ci_fix_round_takes_three_steps_at_most() {
+    /// Three steps usually; past them only while every step changes what
+    /// fails, up to twice that (`run_round::ci_cycle_goes_on`).
+    fn a_ci_fix_round_goes_past_three_steps_only_while_each_makes_progress() {
         let mut r = Round::start(Kind::CiFix, 1, "", "", true, now());
         for i in 0..10 {
             if !r.may_continue() {
@@ -607,7 +604,31 @@ mod tests {
                 })
                 .parked(true);
         }
-        assert_eq!(r.attempt, crate::run_round::CI_FIX_MAX_STEPS);
+        // The hard bound: never past twice the usual steps, however much
+        // each step changes.
+        assert_eq!(r.attempt, 2 * crate::run_round::CI_FIX_MAX_STEPS);
+        assert!(!r.may_continue());
+        // The cost bound: steps that change nothing end it early.
+        let mut idle = Round::start(Kind::CiFix, 1, "", "", true, now());
+        idle.failing = "assertion 0".into();
+        for _ in 0..10 {
+            if !idle.may_continue() {
+                break;
+            }
+            idle = idle
+                .stepped_on(&Seen {
+                    head: "h",
+                    failing: Some("assertion 0".into()),
+                    written: &[],
+                })
+                .parked(true);
+        }
+        assert!(
+            idle.attempt <= crate::run_round::MAX_IDLE_STEPS + 1,
+            "{}",
+            idle.attempt
+        );
+        assert!(!idle.may_continue());
         assert_eq!(Kind::CiFix.max_steps(), 3);
         assert_eq!(Kind::ReviewFix.max_steps(), 3);
     }
@@ -709,17 +730,15 @@ mod tests {
         let mut r = Round::start(Kind::CiFix, 1, "", "", true, now());
         r.ci_only = why;
         r.failing = "home.spec.ts > hero matches the baseline".into();
-        assert_eq!(r.max_steps(), 1);
+        // A check only CI runs takes the usual steps: CI judges a pushed fix.
+        assert_eq!(r.max_steps(), Kind::CiFix.max_steps());
         let r = r.stepped_on(&Seen {
             head: "h",
             failing: None,
             written: &[],
         });
-        assert!(!r.may_continue());
-        assert_eq!(
-            out_of_time(&r, ""),
-            "`home.spec.ts > hero matches the baseline` runs only against a visual baseline on the preview, which the sandbox can't do; CoderHelm made one attempt and hands it to a person"
-        );
+        assert!(r.may_continue());
+        assert_eq!(hand_off_line(&r), None);
     }
 
     #[test]

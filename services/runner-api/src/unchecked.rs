@@ -41,6 +41,8 @@ pub enum Check {
     /// A Claude Code settings file that lists MCP servers (`detail` names
     /// the file, as `.claude.json`).
     McpServers,
+    /// Whether a newer runner can be installed.
+    Updates,
     /// A check a newer runner knows and this server doesn't yet.
     #[serde(other)]
     Other,
@@ -87,6 +89,7 @@ impl Unchecked {
                 format!("the MCP servers in {}", self.detail)
             }
             Check::McpServers => "your MCP servers".into(),
+            Check::Updates => "runner updates".into(),
             Check::Other if !self.detail.is_empty() => self.detail.clone(),
             Check::Other => "something on this machine".into(),
         }
@@ -122,6 +125,7 @@ impl Unchecked {
             Check::SshKeys | Check::GitSigning => "Nothing to do: runs don't depend on it.".into(),
             Check::Settings => "Run coderhelm status in a terminal. CoderHelm keeps the settings it last read until the file reads again.".into(),
             Check::McpServers => "Check the file is valid JSON (claude mcp list reads it too). Its servers aren't shown or offered until it reads.".into(),
+            Check::Updates => "Install cosign (on a Mac: brew install cosign; elsewhere: https://docs.sigstore.dev/cosign/system_config/installation/), then run coderhelm update.".into(),
             Check::Keychain => "Unlock your login keychain (log in to this Mac once after a restart). CoderHelm keeps its sign-in and tries again; it doesn't sign this machine out.".into(),
             Check::Other => "CoderHelm checks again within 10 minutes.".into(),
         }

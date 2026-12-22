@@ -1217,6 +1217,81 @@
       "title": "Ask for a review"
     },
     {
+      "access": "act",
+      "capabilities": [
+        "runs"
+      ],
+      "description": "Asks CoderHelm to work on any pull request, whoever opened it, until it is ready to merge: checks green, review comments answered, conflicts with the base branch resolved. It only adds commits, never makes a check ask less and never merges. You must have write access to the repository. Pull requests from forks are refused. When it is handed over with a question (get_pr_care shows it as needs), pass the person's answer to go on.",
+      "inputs": [
+        {
+          "description": "The person's own answer to what CoderHelm asked, in their words. Only when it is handed over with a question.",
+          "name": "answer",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "The pull request's URL, or owner/name#number.",
+          "name": "pr_url",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "name": "keep_pr_ready",
+      "role": "member",
+      "role_by_kind": false,
+      "role_max": "member",
+      "scopes": [
+        "runs:write"
+      ],
+      "title": "Keep a pull request ready"
+    },
+    {
+      "access": "act",
+      "capabilities": [
+        "runs"
+      ],
+      "description": "Stops CoderHelm on a pull request it keeps ready, at once. What it already pushed stays.",
+      "inputs": [
+        {
+          "description": "The pull request's URL, or owner/name#number.",
+          "name": "pr_url",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "name": "stop_keeping_pr",
+      "role": "member",
+      "role_by_kind": false,
+      "role_max": "member",
+      "scopes": [
+        "runs:write"
+      ],
+      "title": "Stop work on a pull request"
+    },
+    {
+      "access": "read",
+      "capabilities": [
+        "view"
+      ],
+      "description": "What CoderHelm is doing on a pull request it keeps ready: the checks red because of it, the ones red on the base branch too, what it needs from a person and what it tried.",
+      "inputs": [
+        {
+          "description": "The pull request's URL, or owner/name#number.",
+          "name": "pr_url",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "name": "get_pr_care",
+      "role": "viewer",
+      "role_by_kind": false,
+      "role_max": "viewer",
+      "scopes": [
+        "runs:read"
+      ],
+      "title": "Read a kept pull request"
+    },
+    {
       "access": "read",
       "capabilities": [
         "view"

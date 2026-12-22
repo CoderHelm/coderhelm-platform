@@ -53,10 +53,14 @@ pub fn spawn_reason(name: &str, absolute: bool, e: &std::io::Error) -> String {
 }
 
 /// Runs `cmd` (stdin and stderr closed) for at most `limit`: its answer,
-/// or why there is none.
+/// or why there is none. Started away from any repository unless `cmd` says
+/// where: `coderhelm fix` may be typed inside one.
 pub fn probe(mut cmd: Command, limit: Duration) -> Result<Answer, String> {
     let name = name_of(&cmd);
     let absolute = Path::new(cmd.get_program()).is_absolute();
+    if cmd.get_current_dir().is_none() {
+        cmd.current_dir(crate::home::NO_REPO);
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

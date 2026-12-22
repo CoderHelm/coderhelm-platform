@@ -11,6 +11,7 @@
     "react": "^18.3.1"
   },
   "overrides": {
+    "@forge/manifest": "^13.11.0",
     "glob": "^14.0.2",
     "parse5": "^8.1.1",
     "parse5-htmlparser2-tree-adapter": "^8.0.2",

@@ -341,8 +341,9 @@ pub fn run_note(s: &Standing) -> String {
 /// the record has them. A round that changed no code is never called an
 /// attempt that didn't get it green, and a round whose fix wasn't pushed is
 /// never called one that changed no code: `held` says what keeps that fix
-/// ("" when none is held).
-pub fn rounds_said(rounds: u32, pushed: u32, held: &str) -> String {
+/// ("" when none is held). `short`: a round ran out of time before it had
+/// a fix, never said as one that found nothing to change.
+pub fn rounds_said(rounds: u32, pushed: u32, held: &str, short: bool) -> String {
     let r = |n: u32| if n == 1 { "round" } else { "rounds" };
     let held = held.trim().trim_end_matches('.');
     if !held.is_empty() {
@@ -359,6 +360,17 @@ pub fn rounds_said(rounds: u32, pushed: u32, held: &str) -> String {
     }
     match (rounds, pushed) {
         (0, 0) => String::new(),
+        (n, 0) if short => format!(
+            "CoderHelm ran {n} CI fix {} and ran out of time before it had a fix",
+            r(n)
+        ),
+        (n, p) if short => format!(
+            "CoderHelm ran {} CI fix {} and pushed {p} fix{}; the check still fails, and the last \
+             round ran out of time before it had another",
+            n.max(1),
+            r(n.max(1)),
+            if p == 1 { "" } else { "es" }
+        ),
         (n, 0) => format!(
             "CoderHelm's {n} CI fix {} changed no code: each read the failure and found no change \
              to make on this branch",
@@ -495,25 +507,34 @@ mod tests {
 
     #[test]
     fn rounds_are_counted_as_the_record_has_them() {
-        assert_eq!(rounds_said(0, 0, ""), "");
-        let none = rounds_said(2, 0, "");
+        assert_eq!(rounds_said(0, 0, "", false), "");
+        let none = rounds_said(2, 0, "", false);
         assert!(
             none.starts_with("CoderHelm's 2 CI fix rounds changed no code"),
             "{none}"
         );
         assert!(!none.contains("without getting it green"));
         assert_eq!(
-            rounds_said(2, 1, ""),
+            rounds_said(2, 1, "", false),
             "CoderHelm ran 2 CI fix rounds and pushed 1 fix; the check still fails"
         );
-        assert!(rounds_said(1, 0, "").contains("1 CI fix round changed"));
+        assert!(rounds_said(1, 0, "", false).contains("1 CI fix round changed"));
         // A fix that was made and held is said, with what holds it.
-        let held = rounds_said(1, 0, "the type check failed.");
+        let held = rounds_said(1, 0, "the type check failed.", false);
         assert_eq!(
             held,
             "CoderHelm ran 1 CI fix round and made a fix that isn't pushed: the type check failed"
         );
         assert!(!held.contains("changed no code"));
-        assert!(rounds_said(3, 1, "x").contains("pushed 1 fix; the last fix it made isn't pushed"));
+        assert!(rounds_said(3, 1, "x", false)
+            .contains("pushed 1 fix; the last fix it made isn't pushed"));
+        let short = rounds_said(1, 0, "", true);
+        assert!(
+            short.contains("ran out of time before it had a fix"),
+            "{short}"
+        );
+        assert!(!short.contains("no change"), "{short}");
+        assert!(rounds_said(1, 0, "the checks hadn't run", true).contains("isn't pushed"));
+        assert!(rounds_said(2, 1, "", true).contains("ran out of time"));
     }
 }
