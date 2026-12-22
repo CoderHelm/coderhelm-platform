@@ -1129,7 +1129,7 @@ async fn hand_over(
 async fn say(state: &WorkerState, team: &str, gh: &GitHubClient, c: &mut Care, anew: bool) {
     let (owner, repo) = c.repo.split_once('/').unwrap_or_default();
     let page = common::review_check::pr_page(
-        &common::public_urls::app_url_from_env(),
+        common::public_urls::app_url_from_env(),
         owner,
         repo,
         c.number,
