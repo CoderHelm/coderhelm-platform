@@ -164,6 +164,21 @@ test("boundary: fits IAM's managed policy limit (6,144 characters without whites
   assert.ok(size < 6125, `boundary is ${size} characters`);
 });
 
+test("boundary: machine images are changed and deleted under the install's own name only", () => {
+  const everything: PolicyDocument = { Version: "2012-10-17", Statement: [{ Sid: "All", Effect: "Allow", Action: "*", Resource: "*" }] };
+  const can = (action: string, resource: string) => allowed([everything], BOUNDARY, { action, resource });
+  const image = (name: string) => `arn:aws:lambda:us-west-2:111122223333:microvm-image:${name}`;
+  for (const a of ["lambda:DeleteMicrovmImage", "lambda:UpdateMicrovmImage"]) {
+    assert.ok(can(a, image("coderhelm-prod-machine")), a);
+    assert.ok(!can(a, image("someone-elses")), a);
+  }
+  // The short patterns still refuse what the long ones did.
+  const other = "arn:aws:lambda:us-west-2:111122223333:function:someone-elses";
+  for (const a of ["DeleteFunction", "UpdateFunctionCode", "InvokeFunction", "InvokeFunctionUrl", "PublishVersion", "PutFunctionConcurrency", "AddPermission"]) {
+    assert.ok(!can(`lambda:${a}`, other), a);
+  }
+});
+
 test("boundary: only the deploy role may set or remove the gateway and worker tag", () => {
   const everything: PolicyDocument = { Version: "2012-10-17", Statement: [{ Sid: "All", Effect: "Allow", Action: "*", Resource: "*" }] };
   const can = (action: string, keys: string[], principal: string) =>

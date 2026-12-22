@@ -357,17 +357,20 @@ export function guardrails(n: AccessNames, otherBoundaries: string[] = []): Stat
       // Changes only to the install's own functions, stacks, buckets, secret
       // and parameters (another function's code or a stack with an admin
       // role would be a way out of this boundary). Reads and tags aside.
+      // Short patterns (IAM's 6,144 characters): De* Delete, Up* Update, In*
+      // Invoke, Pu* Publish and Put, Ex* Execute, Con* Continue; e* is an
+      // event source mapping, m* a machine image (cloud environments).
       Sid: "OnlyTheInstallsOwn",
       Effect: "Deny",
       Action: [
-        "lambda:CreateF*", "lambda:CreateAlias", "lambda:Delete*", "lambda:Update*", "lambda:Invoke*", "lambda:Put*", "lambda:*Permission", "lambda:Publish*",
-        "cloudformation:Create*", "cloudformation:Update*", "cloudformation:Delete*", "cloudformation:Execute*", "cloudformation:Set*", "cloudformation:Continue*",
+        "lambda:CreateF*", "lambda:CreateAlias", "lambda:De*", "lambda:Up*", "lambda:In*", "lambda:Pu*", "lambda:*Permission",
+        "cloudformation:Create*", "cloudformation:Update*", "cloudformation:Delete*", "cloudformation:Ex*", "cloudformation:Set*", "cloudformation:Con*",
         "s3:Put*", "s3:Delete*",
         "secretsmanager:GetSecretValue", "secretsmanager:Put*", "secretsmanager:Update*", "secretsmanager:Delete*",
         "ssm:Put*", "ssm:Delete*",
       ],
       NotResource: [
-        `arn:*:lambda:*:*:function:${n.prefix}-*`, `arn:*:lambda:*:*:layer:${n.prefix}-*`, "arn:*:lambda:*:*:event-source-mapping:*",
+        `arn:*:lambda:*:*:function:${n.prefix}-*`, `arn:*:lambda:*:*:layer:${n.prefix}-*`, "arn:*:lambda:*:*:e*", `arn:*:lambda:*:*:m*:${n.prefix}-*`,
         `arn:*:cloudformation:*:*:stack/${n.prefix}*`, "arn:*:cloudformation:*:aws:transform/*",
         `arn:*:s3:::${n.prefix}-*`, "arn:*:s3:::coderhelm-setup-*",
         `arn:*:secretsmanager:*:*:secret:${n.secretName.replace(/\/secrets$/, "")}/*`,
@@ -487,6 +490,16 @@ export function deployPolicy(n: AccessNames): PolicyDocument {
       Action: "lambda:*",
       Resource: [`${a.at("lambda")}:function:${p}-*`, `${a.at("lambda")}:layer:${p}-*`],
     },
+    // Machine images (cloud runs a person takes over), under the install's own
+    // names. AWS checks a new image and the network connector it names against
+    // no resource; the boundary still holds changes to the install's own.
+    {
+      Sid: "MachineImages",
+      Effect: "Allow",
+      Action: ["lambda:GetMicrovmImage*", "lambda:ListMicrovmImage*", "lambda:UpdateMicrovmImage*", "lambda:DeleteMicrovmImage*", "lambda:TagResource*", "lambda:UntagResource*", "lambda:ListTags"],
+      Resource: `${a.at("lambda")}:microvm-image:${p}-*`,
+    },
+    { Sid: "MachineImagesCreate", Effect: "Allow", Action: ["lambda:CreateMicrovmImage", "lambda:PassNetworkConnector"], Resource: "*" },
     {
       Sid: "FunctionEvents",
       Effect: "Allow",
