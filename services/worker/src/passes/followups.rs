@@ -1126,16 +1126,18 @@ async fn same_topic(
         .filter_map(|(i, c)| Some((drafts.get(*i)?, c.iter().collect())))
         .collect();
     let answer = match judge {
-        Some(Judge { provider, usage }) if !provider.on_machine() => crate::agent::provider::converse_simple(
-            state,
-            provider,
-            provider.primary_model_id(),
-            ft::SAME_TOPIC_SYSTEM,
-            &ft::same_topic_prompt(&pairs),
-            usage,
-        )
-        .await
-        .ok(),
+        Some(Judge { provider, usage }) if !provider.on_machine() => {
+            crate::agent::provider::converse_simple(
+                state,
+                provider,
+                provider.primary_model_id(),
+                ft::SAME_TOPIC_SYSTEM,
+                &ft::same_topic_prompt(&pairs),
+                usage,
+            )
+            .await
+            .ok()
+        }
         _ => None,
     };
     ft::read_same_topic(answer.as_deref(), &pairs)

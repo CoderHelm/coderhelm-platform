@@ -264,6 +264,10 @@ pub struct Brief {
     /// opened as its own pull request. Empty: the round is `repo` alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<RepoPart>,
+    /// Run the change's checks again in a fresh copy before the final
+    /// upload, and send what came of it with it (`crate::recheck`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<crate::recheck::RecheckAsk>,
 }
 
 /// One more repository of a round across several ([`Brief::parts`]).

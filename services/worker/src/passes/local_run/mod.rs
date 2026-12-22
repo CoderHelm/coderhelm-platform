@@ -16,6 +16,7 @@ pub(crate) mod fix_brief;
 pub(crate) mod fix_route;
 pub(crate) mod hand_off;
 pub(crate) mod land;
+pub(crate) mod machine_checks;
 pub(crate) mod merge_rule;
 pub(crate) mod move_run;
 pub(crate) mod multi;

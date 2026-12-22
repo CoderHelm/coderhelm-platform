@@ -20,7 +20,7 @@ use common::local_runs::store::{state_str, Tables, Write};
 use common::local_runs::LandMessage;
 use tracing::{info, warn};
 
-use super::{n, now, s, tables};
+use super::{machine_checks, n, now, s, tables};
 use crate::clients::git_mode;
 use crate::clients::github::{GitEntry, GitHubClient};
 use crate::models::TicketMessage;
@@ -506,6 +506,29 @@ async fn check(
     }
 }
 
+/// Why the cloud runs the checks on landed work, or `None` when the
+/// machine's own are enough.
+pub(crate) fn cloud_checks(sent: bool, cloud_recheck: Option<bool>) -> Option<&'static str> {
+    match (sent, cloud_recheck) {
+        (false, _) => Some(
+            "this runner doesn't check in a fresh copy yet, and an update does it on the machine",
+        ),
+        (true, Some(true)) => Some("your team has \"Check again in the cloud\" on"),
+        (true, None) => Some("the team's settings couldn't be read"),
+        (true, Some(false)) => None,
+    }
+}
+
+async fn again_here(state: &WorkerState, team: &str, sent: bool) -> Option<&'static str> {
+    let on = match sent {
+        true => super::team_policy(state, team)
+            .await
+            .map(|p| p.local_runs.cloud_recheck),
+        false => None,
+    };
+    cloud_checks(sent, on)
+}
+
 /// The trust a verdict gives the landed work; `Err` with why when red.
 pub(crate) fn trust_of(v: &common::push_gate::Verdict) -> Result<&'static str, String> {
     use common::push_gate::Verdict;
@@ -664,10 +687,39 @@ async fn land(
     )
     .await;
     let _ = github.set_hidden_ref(&owner, &repo, &hidden, &sha).await;
-    let (verdict, _output) = check(state, &github, &ticket, run_id, &sha, changed).await;
-    let trust = trust_of(&verdict)?;
-    let gate_json = serde_json::to_string(&m.flags).unwrap_or_default();
     let label = super::person_label(&person);
+    // Checked on the machine in a fresh copy: no sandbox here, the
+    // repository's CI decides (`machine_checks`). The team's "Check again
+    // in the cloud", or a runner that sent no re-check, runs it here.
+    let again = again_here(state, team, accepted.recheck.is_some()).await;
+    let kept = accepted
+        .recheck
+        .clone()
+        .filter(|_| again.is_none())
+        .map(|recheck| machine_checks::Kept {
+            person: label.clone(),
+            recheck,
+        });
+    let trust = match &kept {
+        Some(k) => {
+            machine_checks::keep(state, team, run_id, k).await?;
+            machine_checks::TRUST
+        }
+        None => {
+            if let Some(why) = again {
+                crate::passes::add_progress_note(
+                    state,
+                    team,
+                    run_id,
+                    &format!("CoderHelm's cloud runs the checks: {why}."),
+                )
+                .await;
+            }
+            let (verdict, _output) = check(state, &github, &ticket, run_id, &sha, changed).await;
+            trust_of(&verdict)?
+        }
+    };
+    let gate_json = serde_json::to_string(&m.flags).unwrap_or_default();
     let mut sets = vec![
         ("local_state", s(state_str(LocalState::Pushed))),
         ("local_trust", s(trust)),
@@ -796,7 +848,10 @@ async fn land(
                 state,
                 team,
                 run_id,
-                &format!("{label}'s machine finished the work; CoderHelm checked it again and opens the pull request."),
+                &match &kept {
+                    Some(k) => machine_checks::note(k),
+                    None => format!("{label}'s machine finished the work; CoderHelm checked it again and opens the pull request."),
+                },
             )
             .await;
             let usage = crate::models::TokenUsage::default();
@@ -1086,6 +1141,11 @@ pub(crate) fn lead_line(person: &str) -> String {
 /// The description with the lead line first, and an open item when a step
 /// could only run on the machine.
 pub(crate) fn with_lead(body: &str, person: &str, trust: &str) -> String {
+    if trust == machine_checks::TRUST {
+        return format!(
+            "Written and checked on {person}'s machine with their Claude account.\n\n{body}"
+        );
+    }
     let mut out = format!("{}\n\n{body}", lead_line(person));
     if trust == MACHINE_ONLY {
         let item = "- The repository's checks could not run on CoderHelm for this work; they ran only on the machine it was written on.";
@@ -1112,6 +1172,16 @@ mod tests {
             mode: git_mode::FILE.into(),
             content_b64: Some(encode(text.as_bytes())),
         }
+    }
+
+    #[test]
+    fn the_cloud_checks_again_only_for_an_older_runner_or_the_teams_switch() {
+        assert_eq!(cloud_checks(true, Some(false)), None);
+        assert!(cloud_checks(true, Some(true))
+            .unwrap()
+            .contains("Check again in the cloud"));
+        assert!(cloud_checks(false, None).unwrap().contains("an update"));
+        assert!(cloud_checks(true, None).is_some(), "unread is never a no");
     }
 
     #[test]

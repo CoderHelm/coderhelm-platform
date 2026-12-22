@@ -1288,8 +1288,9 @@ pub struct RunLocal {
     /// What the upload gate said (refusals, held files, flags).
     #[serde(default)]
     pub gate: Vec<GateNote>,
-    /// `verified_on_coderhelm`, `checked_on_machine_only`, or empty before
-    /// the check.
+    /// `checked_in_fresh_copy` (the machine ran the checks again in a fresh
+    /// copy, and the repository's CI decides), `verified_on_coderhelm`,
+    /// `checked_on_machine_only`, or empty before the check.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub trust: String,
     #[serde(default)]

@@ -386,28 +386,36 @@ Return ONLY the markdown body text."#,
         deadline: None,
         effort: Some("low"),
     };
-    let mut body_text = provider::converse(
-        state,
-        provider,
-        common::agent_policy::Agent::Coder,
-        model_id,
-        &system,
-        &mut messages,
-        &[],
-        &super::triage::NoOpExecutor,
-        usage,
-        write_opts,
-        None,
-        None,
-    )
-    .await?;
+    // Work its machine checked: the round wrote the description there too
+    // (`local_run::machine_checks`), so no model writes it again here.
+    let checked_there = super::local_run::machine_checks::load(state, &msg.team_id, run_id).await;
+    let mut body_text = match &checked_there {
+        Some(k) => super::local_run::machine_checks::description(k, &plan.proposal),
+        None => {
+            provider::converse(
+                state,
+                provider,
+                common::agent_policy::Agent::Coder,
+                model_id,
+                &system,
+                &mut messages,
+                &[],
+                &super::triage::NoOpExecutor,
+                usage,
+                write_opts,
+                None,
+                None,
+            )
+            .await?
+        }
+    };
 
     // The team's prose-review agents read the draft (at most two, each
     // with a time limit); with gaps, the writer gets one revision on the
     // same conversation. Fails open: the draft stands.
     if let Some(s) = standards
         .as_ref()
-        .filter(|s| !s.reviewers_for("prose").is_empty())
+        .filter(|s| checked_there.is_none() && !s.reviewers_for("prose").is_empty())
     {
         let started = std::time::Instant::now();
         let before = usage.clone();
@@ -497,7 +505,7 @@ Return ONLY the markdown body text."#,
 
     // A fix from a log finding: the description is checked against the
     // run's evidence, sent back once, and rewritten where it still fails.
-    let body_text = match proof.log {
+    let body_text = match proof.log.filter(|_| checked_there.is_none()) {
         Some(ev) => {
             super::log_fix_checks::enforce(
                 state,
@@ -518,17 +526,21 @@ Return ONLY the markdown body text."#,
     };
 
     // The description names only entries and files the diff contains.
-    let body_text = super::link_checks::enforce_claims(
-        state,
-        provider,
-        &system,
-        &mut messages,
-        write_opts,
-        usage,
-        &diff,
-        body_text,
-    )
-    .await;
+    let body_text = if checked_there.is_some() {
+        body_text
+    } else {
+        super::link_checks::enforce_claims(
+            state,
+            provider,
+            &system,
+            &mut messages,
+            write_opts,
+            usage,
+            &diff,
+            body_text,
+        )
+        .await
+    };
 
     // A Verification step never asks a person to run what CI runs on the PR.
     let body_text = ci_verification(&body_text, proof.ci);

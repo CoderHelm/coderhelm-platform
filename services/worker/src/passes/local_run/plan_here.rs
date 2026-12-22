@@ -744,6 +744,7 @@ async fn offer(
             repos,
         }),
         parts: Vec::new(),
+        recheck: None,
     };
     // A short wait: a plan never holds a run for the coding round's wait.
     let d = Decision {

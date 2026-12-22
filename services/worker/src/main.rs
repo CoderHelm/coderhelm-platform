@@ -17,6 +17,8 @@ mod fake_aws;
 #[cfg(test)]
 mod fake_aws_state;
 #[cfg(test)]
+mod replay_git;
+#[cfg(test)]
 mod replay_local;
 
 pub struct WorkerState {

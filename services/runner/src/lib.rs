@@ -42,6 +42,7 @@ pub mod profile;
 pub mod project;
 pub mod project_cli;
 pub mod prompt;
+pub mod recheck;
 pub mod repos_cli;
 pub mod repro;
 pub mod review;

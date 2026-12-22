@@ -62,6 +62,8 @@ pub struct Store {
     /// resource being the table's name, or `table/index/name` for a query of
     /// an index (a transaction is one action per item it writes).
     dynamo_calls: Mutex<Vec<(String, String)>>,
+    /// Sandbox builds asked for (CodeBuild `StartBuild` requests).
+    builds: Mutex<Vec<Value>>,
     /// Milliseconds every AWS call is held before it is answered (0: none),
     /// and how many calls were waiting at once at most: lets a test pin that
     /// reads which don't depend on each other are made together.
@@ -144,6 +146,12 @@ impl Store {
             .iter()
             .map(|(_, b)| b.clone())
             .collect()
+    }
+
+    /// The sandbox builds asked for so far. The stand-in runs none.
+    #[allow(dead_code)]
+    pub fn builds(&self) -> Vec<Value> {
+        self.builds.lock().unwrap().clone()
     }
 
     /// The DynamoDB calls made so far, as `(action, resource)` (see
@@ -398,6 +406,19 @@ async fn handle(
     } else {
         None
     };
+    // CodeBuild: a build is counted, and refused.
+    if target.starts_with("CodeBuild_") {
+        if target.ends_with(".StartBuild") {
+            let req = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            store.builds.lock().unwrap().push(req);
+        }
+        return (
+            StatusCode::BAD_REQUEST,
+            [("content-type", "application/x-amz-json-1.1")],
+            json!({"__type": "InvalidInputException", "message": "no builds here"}).to_string(),
+        )
+            .into_response();
+    }
     // SES v2: every email is kept, none goes anywhere.
     if target.is_empty() && method == Method::POST && uri.path() == "/v2/email/outbound-emails" {
         let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);

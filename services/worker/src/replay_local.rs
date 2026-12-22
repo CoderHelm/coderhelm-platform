@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use base64::Engine;
 use common::local_runs::api::machines::RouteReason;
 use common::local_runs::api::plan_here::PLAN_ROUND;
 use common::local_runs::api::poll::{ClaudeInfo, PollRequest, RepoReadiness};
@@ -17,13 +16,20 @@ use common::local_runs::store::{Device, Tables};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use common::local_runs::api::evidence::RunResult;
+use common::local_runs::api::recheck::{Recheck, StepResult, Without};
+use common::local_runs::api::upload::FileChange;
+use common::local_runs::store::{Accepted, AcceptedCommit};
+use common::local_runs::LandMessage;
+use common::messages::{AwaitMergeMessage, WorkerMessage};
+
 use crate::models::{TicketMessage, TicketSource};
 use crate::passes::local_run::plan_here::{after_round, Draft, BEFORE_PLANNING};
+use crate::replay_git::{Git, BASE};
 use crate::WorkerState;
 
 const TEAM: &str = "TEAM#fernway";
 const ANA: &str = "USER#ana";
-const BASE: &str = "1111111111111111111111111111111111111111";
 
 // ── The model ──────────────────────────────────────────────────────────
 
@@ -156,82 +162,6 @@ async fn model(key: &str) -> Arc<Mutex<Vec<Call>>> {
 
 // ── GitHub ─────────────────────────────────────────────────────────────
 
-const FILES: &[(&str, &str)] = &[
-    (
-        "src/cart/summary.ts",
-        "export function summary(cart: Cart): string[] {\n  return cart.lines.map((l) => l.name);\n}\n",
-    ),
-    (
-        "src/cart/summary.test.ts",
-        "import { summary } from \"./summary\";\ntest(\"names\", () => {});\n",
-    ),
-    ("package.json", "{\"name\":\"shop\",\"scripts\":{\"test\":\"vitest\"}}\n"),
-];
-
-fn github_answer(method: &str, path: &str) -> (u16, Value) {
-    let p = path.split('?').next().unwrap_or(path);
-    let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-    if p.ends_with("/access_tokens") {
-        return (201, json!({"token": "t", "expires_at": expires}));
-    }
-    if method != "GET" {
-        return (201, json!({"id": 1, "number": 1}));
-    }
-    if p == "/app" {
-        return (200, json!({"slug": "coderhelm", "id": 1}));
-    }
-    if let Some(login) = p.strip_prefix("/users/") {
-        return (200, json!({"id": 7, "login": login}));
-    }
-    if p.starts_with("/search/") {
-        return (200, json!({"total_count": 0, "items": []}));
-    }
-    let Some(rest) = p.strip_prefix("/repos/fernway/shop") else {
-        return (404, json!({"message": "Not Found"}));
-    };
-    if rest.is_empty() {
-        return (
-            200,
-            json!({"id": 5, "name": "shop", "full_name": "fernway/shop", "default_branch": "main",
-                   "language": "TypeScript", "description": "The shop", "private": true}),
-        );
-    }
-    if rest.starts_with("/git/ref/heads/main") {
-        return (200, json!({"ref": "refs/heads/main", "object": {"sha": BASE}}));
-    }
-    if rest.starts_with("/git/commits/") || rest.starts_with("/commits/") {
-        return (
-            200,
-            json!({"sha": BASE, "tree": {"sha": "tree"}, "parents": [],
-                   "commit": {"message": "Base", "tree": {"sha": "tree"}}}),
-        );
-    }
-    if rest.starts_with("/git/trees/") {
-        let tree: Vec<Value> = FILES
-            .iter()
-            .map(|(p, t)| json!({"path": p, "type": "blob", "mode": "100644", "sha": "b", "size": t.len()}))
-            .collect();
-        return (200, json!({"sha": "tree", "tree": tree, "truncated": false}));
-    }
-    if let Some(file) = rest.strip_prefix("/contents/") {
-        return match FILES.iter().find(|(p, _)| *p == file) {
-            Some((p, t)) => (
-                200,
-                json!({"path": p, "type": "file", "encoding": "base64", "size": t.len(),
-                       "content": base64::engine::general_purpose::STANDARD.encode(t)}),
-            ),
-            None => (404, json!({"message": "Not Found"})),
-        };
-    }
-    if rest.ends_with("/permission") {
-        return (200, json!({"permission": "write", "role_name": "write"}));
-    }
-    match rest {
-        "/pulls" | "/branches" | "/issues" | "/commits" => (200, json!([])),
-        _ => (404, json!({"message": "Not Found"})),
-    }
-}
-
 /// A key and certificate made for this test run alone.
 fn self_signed() -> (String, String) {
     static KEYS: OnceLock<(String, String)> = OnceLock::new();
@@ -240,7 +170,9 @@ fn self_signed() -> (String, String) {
         std::fs::create_dir_all(&dir).unwrap();
         let (key, cert) = (dir.join("key.pem"), dir.join("cert.pem"));
         let made = std::process::Command::new("openssl")
-            .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2"])
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+            ])
             .args(["-subj", "/CN=api.github.com", "-keyout"])
             .arg(&key)
             .arg("-out")
@@ -260,7 +192,7 @@ fn self_signed() -> (String, String) {
 
 /// GitHub's stand-in: the HTTP client that reaches it at GitHub's own
 /// address.
-async fn github() -> reqwest::Client {
+async fn github(git: Arc<Mutex<Git>>) -> reqwest::Client {
     use tokio_rustls::rustls;
     use tokio_rustls::rustls::pki_types::pem::PemObject;
     let (key, cert) = self_signed();
@@ -280,13 +212,13 @@ async fn github() -> reqwest::Client {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
-            let tls = tls.clone();
+            let (tls, git) = (tls.clone(), git.clone());
             tokio::spawn(async move {
                 let Ok(mut s) = tls.accept(sock).await else {
                     return;
                 };
-                if let Some((method, path, _)) = read_request(&mut s).await {
-                    let (status, body) = github_answer(&method, &path);
+                if let Some((method, path, sent)) = read_request(&mut s).await {
+                    let (status, body) = git.lock().unwrap().answer(&method, &path, &sent);
                     answer(&mut s, status, "application/json", &body.to_string()).await;
                 }
             });
@@ -305,6 +237,7 @@ async fn github() -> reqwest::Client {
 struct Replay {
     aws: crate::fake_aws::Fake,
     state: WorkerState,
+    git: Arc<Mutex<Git>>,
     calls: Arc<Mutex<Vec<Call>>>,
     run: String,
     /// Queue messages already taken.
@@ -315,9 +248,14 @@ impl Replay {
     async fn new() -> Replay {
         std::env::set_var("ANALYTICS_TABLE_NAME", "analytics");
         let aws = crate::fake_aws::start().await;
+        let git = Arc::new(Mutex::new(Git::new()));
         let key = format!("replay-{}", ulid::Ulid::new());
         let calls = model(&key).await;
-        let state = crate::fake_aws_state::state_with(&aws.url, github().await, &self_signed().0);
+        let state = crate::fake_aws_state::state_with(
+            &aws.url,
+            github(git.clone()).await,
+            &self_signed().0,
+        );
         aws.store.put(
             "settings",
             &[
@@ -349,6 +287,7 @@ impl Replay {
         Replay {
             aws,
             state,
+            git,
             calls,
             run: ulid::Ulid::new().to_string(),
             taken: 0,
@@ -463,7 +402,7 @@ impl Replay {
 
     /// Sandbox jobs the cloud started.
     fn sandbox_jobs(&self) -> usize {
-        self.row()["sandbox_minutes"].as_f64().unwrap_or(0.0) as usize
+        self.aws.store.builds().len()
     }
 
     async fn brief(&self, round: u32) -> Option<Brief> {
@@ -488,6 +427,168 @@ impl Replay {
         let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
         after_round(&self.state, &t, TEAM, &self.run, &rec, why).await;
         self.next()
+    }
+}
+
+const NOTED: &str = "export function summary(cart: Cart): string[] {\n  return cart.lines.flatMap((l) => (l.note ? [l.name, l.note] : [l.name]));\n}\n";
+
+/// What Ana's machine found in its fresh copy: everything passed.
+fn all_passed() -> Recheck {
+    Recheck {
+        steps: vec![StepResult {
+            label: "tests".into(),
+            command: "npm test".into(),
+            in_ci: true,
+            result: Some(RunResult::default()),
+            ..Default::default()
+        }],
+        without: Without::Failed,
+        reviewed: true,
+        description: "## Summary\nThe cart summary shows an item's gift note under its name."
+            .into(),
+        ..Default::default()
+    }
+}
+
+impl Replay {
+    /// The machine plans, and the run offers it the code round.
+    async fn to_the_code(&mut self) {
+        self.ready_machine().await;
+        self.step(self.ticket(Some(ANA))).await;
+        let next = self
+            .machine_ends_plan(&good_plan(), RouteReason::AssigneeRunner)
+            .await;
+        self.step(next).await;
+        assert!(self.brief(1).await.is_some(), "{}", self.story());
+    }
+
+    /// The machine sends the finished work of `round`; it lands.
+    async fn machine_sends(&self, round: u32, text: &str, recheck: Option<Recheck>) {
+        use base64::Engine;
+        let t = self.tables();
+        let brief = self.brief(round).await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let lease = t
+            .claim_lease(TEAM, &self.run, "device:mbp", round, brief.kind, now, &[])
+            .await
+            .unwrap()
+            .expect("the machine takes the round");
+        let file = |path: &str, text: &str| FileChange {
+            path: path.into(),
+            mode: "100644".into(),
+            content_b64: Some(base64::engine::general_purpose::STANDARD.encode(text)),
+        };
+        let key = Tables::blob_key(TEAM, &self.run, round, "upload-1");
+        let work = Accepted {
+            base_sha: brief.base_sha.clone(),
+            repo: "fernway/shop".into(),
+            installation_id: 7,
+            person_id: ANA.into(),
+            commits: vec![AcceptedCommit {
+                message: "Show the gift note in the cart summary".into(),
+                files: vec![
+                    file("src/cart/summary.ts", text),
+                    file(
+                        "src/cart/summary.test.ts",
+                        "import { summary } from \"./summary\";\ntest(\"names\", () => {});\ntest(\"shows the note\", () => {});\n",
+                    ),
+                ],
+            }],
+            recheck,
+        };
+        t.put_blob(&key, &work).await.unwrap();
+        crate::passes::local_run::land::run(
+            &self.state,
+            LandMessage {
+                team_id: TEAM.into(),
+                run_id: self.run.clone(),
+                round,
+                epoch: lease.epoch,
+                upload_key: key,
+                regenerate: vec![],
+                flags: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Works through what the run queued for itself, as the worker does,
+    /// until it queues nothing more.
+    async fn go_on(&mut self) {
+        for _ in 0..40 {
+            let sent = self.aws.store.sent();
+            let Some(body) = sent.get(self.taken) else {
+                return;
+            };
+            self.taken += 1;
+            match serde_json::from_str::<WorkerMessage>(body) {
+                Ok(WorkerMessage::Ticket(m)) => self.step(m).await,
+                Ok(WorkerMessage::Resume(m)) => {
+                    if let Err(e) = Box::pin(crate::passes::resume::run(&self.state, m)).await {
+                        panic!("the resume failed: {e}\n{}", self.story());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The team merges approved pull requests by itself and its Reviewer
+    /// approved the head; the merge gate reads it.
+    async fn merge_gate(&self) {
+        self.aws.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("REVIEW_CONFIG#REPO#fernway/shop")),
+                ("auto_merge", json!(true)),
+            ],
+        );
+        let head = self.git.lock().unwrap().head();
+        self.aws.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("REVIEW#fernway/shop#000001#1")),
+                ("verdict", json!("APPROVE")),
+                ("head_sha", json!(head)),
+            ],
+        );
+        let msg = AwaitMergeMessage {
+            team_id: TEAM.into(),
+            installation_id: 7,
+            repo_owner: "fernway".into(),
+            repo_name: "shop".into(),
+            pr_number: 1,
+            head_sha: head,
+            base_branch: "main".into(),
+            self_authored: true,
+            ..Default::default()
+        };
+        crate::passes::await_merge::run(&self.state, msg)
+            .await
+            .unwrap();
+    }
+
+    fn merged(&self) -> bool {
+        self.git
+            .lock()
+            .unwrap()
+            .pull
+            .as_ref()
+            .is_some_and(|p| p.merged)
+    }
+
+    /// The story with what GitHub was asked and doesn't know.
+    fn whole_story(&self) -> String {
+        let g = self.git.lock().unwrap();
+        format!(
+            "{}\npull {:#?}\nunknown {:#?}",
+            self.story(),
+            g.pull,
+            g.unknown
+        )
     }
 }
 
@@ -545,7 +646,9 @@ async fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
     // What the cloud would have read is asked of the machine, with the
     // ticket and the planner's own instructions.
     let p = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap();
-    assert!(p.system.contains("You are the planning engineer for the fernway/shop"));
+    assert!(p
+        .system
+        .contains("You are the planning engineer for the fernway/shop"));
     assert!(p.ask.contains("Add the gift note to the cart summary"));
     assert!(p.ask.contains("shows the gift note under"));
     assert!(p.ask.contains(BEFORE_PLANNING));
@@ -563,7 +666,9 @@ async fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
     assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
 
     // The whole plan stands, and the code goes to the machine too.
-    let next = r.machine_ends_plan(&whole, RouteReason::AssigneeRunner).await;
+    let next = r
+        .machine_ends_plan(&whole, RouteReason::AssigneeRunner)
+        .await;
     r.step(next).await;
     let code = r.brief(1).await.unwrap_or_else(|| panic!("{}", r.story()));
     assert_eq!(code.kind, RoundKind::Initial);
@@ -579,10 +684,14 @@ async fn a_second_plan_that_still_lacks_something_stands_with_its_gaps() {
     r.ready_machine().await;
     r.step(r.ticket(Some(ANA))).await;
     let thin = good_plan().replace("## Smallest change", "## Change");
-    let next = r.machine_ends_plan(&thin, RouteReason::AssigneeRunner).await;
+    let next = r
+        .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
+        .await;
     r.step(next).await;
     assert_eq!(r.row()["plan_asked_again"], "1", "{}", r.story());
-    let next = r.machine_ends_plan(&thin, RouteReason::AssigneeRunner).await;
+    let next = r
+        .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
+        .await;
     r.step(next).await;
     assert!(r.brief(1).await.is_some(), "{}", r.story());
     assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
@@ -594,7 +703,9 @@ async fn a_machine_that_goes_away_before_planning_leaves_the_reading_to_the_clou
     r.ready_machine().await;
     r.step(r.ticket(Some(ANA))).await;
     assert!(r.steps().is_empty());
-    let next = r.machine_ends_plan("", RouteReason::AssigneeOfflineWaited).await;
+    let next = r
+        .machine_ends_plan("", RouteReason::AssigneeOfflineWaited)
+        .await;
     assert_eq!(next.plan_on.as_deref(), Some("cloud:mac_busy"));
     r.step(next).await;
     let steps = r.steps();
@@ -610,9 +721,13 @@ async fn a_machine_asked_again_that_goes_away_keeps_its_first_plan() {
     r.ready_machine().await;
     r.step(r.ticket(Some(ANA))).await;
     let thin = good_plan().replace("## Smallest change", "## Change");
-    let next = r.machine_ends_plan(&thin, RouteReason::AssigneeRunner).await;
+    let next = r
+        .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
+        .await;
     r.step(next).await;
-    let next = r.machine_ends_plan("", RouteReason::AssigneeOfflineWaited).await;
+    let next = r
+        .machine_ends_plan("", RouteReason::AssigneeOfflineWaited)
+        .await;
     assert_eq!(next.plan_on.as_deref(), Some("draft"));
     r.step(next).await;
     assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
@@ -650,4 +765,83 @@ async fn planning_in_the_cloud_and_coding_on_the_machine_is_as_before() {
         "{}",
         r.story()
     );
+}
+
+/// The whole way, from the ticket to the merged pull request: the machine
+/// plans, codes, checks and reviews. The cloud asks no model and starts no
+/// sandbox; the repository's CI and a person's approval decide the merge.
+#[tokio::test]
+async fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
+    let mut r = Replay::new().await;
+    r.to_the_code().await;
+    assert!(r.brief(1).await.unwrap().recheck.is_some());
+    r.machine_sends(1, NOTED, Some(all_passed())).await;
+    r.go_on().await;
+    let (head, pull) = {
+        let g = r.git.lock().unwrap();
+        (g.head(), g.pull.clone())
+    };
+    let pull = pull.unwrap_or_else(|| panic!("no pull request\n{}", r.whole_story()));
+    assert_eq!(r.git.lock().unwrap().author(&head), "Ana Moreau");
+    assert!(
+        pull.body.contains("shows an item's gift note"),
+        "{}",
+        pull.body
+    );
+    assert!(
+        pull.body
+            .contains("On Ana Moreau's machine, in a fresh copy"),
+        "{}",
+        pull.body
+    );
+    assert!(
+        !pull.body.contains("checked again by CoderHelm"),
+        "{}",
+        pull.body
+    );
+
+    // CI passes, someone else approves: it merges, and not before.
+    r.git.lock().unwrap().approved_by = vec!["devon-li"];
+    r.merge_gate().await;
+    assert!(!r.merged(), "CI is still running\n{}", r.whole_story());
+    r.git.lock().unwrap().ci = Some("success");
+    r.go_on().await;
+    r.git.lock().unwrap().pull.as_mut().unwrap().draft = false;
+    r.merge_gate().await;
+    assert!(r.merged(), "{}", r.whole_story());
+
+    assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
+    assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+    assert_eq!(r.row()["cost_usd"].as_f64().unwrap_or(0.0), 0.0);
+}
+
+/// A runner from before the fresh copy sends no re-check: the cloud's
+/// sandbox checks the work, as it did.
+#[tokio::test]
+async fn an_older_runners_work_is_checked_in_the_cloud() {
+    let mut r = Replay::new().await;
+    r.to_the_code().await;
+    r.machine_sends(1, NOTED, None).await;
+    assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
+    assert!(r.row()["progress_notes"]
+        .to_string()
+        .contains("an update does it on the machine"));
+}
+
+/// "Check again in the cloud": the team's switch brings the sandbox back.
+#[tokio::test]
+async fn the_teams_switch_checks_again_in_the_cloud() {
+    let mut r = Replay::new().await;
+    r.to_the_code().await;
+    let store = common::agent_policy::store::DynamoStore::new(
+        r.state.dynamo.clone(),
+        r.state.config.settings_table_name.clone(),
+    );
+    let mut p = common::agent_policy::TeamPolicy::starting();
+    p.local_runs.cloud_recheck = true;
+    common::agent_policy::store::PolicyStore::save(&store, TEAM, &p, 0)
+        .await
+        .unwrap();
+    r.machine_sends(1, NOTED, Some(all_passed())).await;
+    assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
 }

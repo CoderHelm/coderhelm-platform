@@ -2887,7 +2887,11 @@ pub async fn run(
             None => None,
         };
         if !repro_head.is_empty() {
-            if let Some(ev) = evidence.as_ref().filter(|e| !e.tests.is_empty()) {
+            // The machine reproduces the failing check itself in its round.
+            let there = super::local_run::machine_checks::load(state, &msg.team_id, &msg.run_id)
+                .await
+                .is_some();
+            if let Some(ev) = evidence.as_ref().filter(|e| !there && !e.tests.is_empty()) {
                 if super::round::may_start(start, std::time::Instant::now()) {
                     super::ci_repro::compare(
                         state,
@@ -3445,7 +3449,12 @@ pub async fn run(
             ci_round.feedback = run_round::cut_feedback(&feedback);
             super::round_step::with_fact(&mut ci_round, &p.line);
         }
-        if !super::round::may_start(start, std::time::Instant::now()) {
+        // Work a person's machine wrote: the round is offered there first
+        // (`run_fix_round`), so it starts from a step of its own.
+        let theirs = super::local_run::land::written_by(state, &msg.team_id, &msg.run_id)
+            .await
+            .is_some();
+        if theirs || !super::round::may_start(start, std::time::Instant::now()) {
             mark_events_processed(state, &msg.run_id, &events).await;
             park_round(
                 state,
@@ -4472,20 +4481,36 @@ pub async fn run(
 
         let pass_start = std::time::Instant::now();
         let usage_before = usage.clone();
-        let review_result = match review::run(
-            state,
-            &ticket_msg,
-            &github,
-            &plan_result,
-            &branch,
-            &rules,
-            &review_repo_instructions,
-            &provider,
-            &mut usage,
-            &file_cache,
-        )
-        .await
-        {
+        // The person's machine reviewed the change before it sent it, with
+        // the team's rules (`local_run::machine_checks`): the run's own
+        // review isn't made a second time here. The team's Reviewer, when
+        // it is on, reviews the pull request as it does any other.
+        let reviewed_there =
+            super::local_run::machine_checks::load(state, &msg.team_id, &msg.run_id)
+                .await
+                .filter(|k| k.recheck.reviewed && review_feedback.is_empty());
+        let review_result = match reviewed_there {
+            Some(k) => Ok(review::ReviewResult {
+                passed: true,
+                summary: format!("Reviewed on {}'s machine before it was sent.", k.person),
+            }),
+            None => {
+                review::run(
+                    state,
+                    &ticket_msg,
+                    &github,
+                    &plan_result,
+                    &branch,
+                    &rules,
+                    &review_repo_instructions,
+                    &provider,
+                    &mut usage,
+                    &file_cache,
+                )
+                .await
+            }
+        };
+        let review_result = match review_result {
             Ok(r) => r,
             Err(e) => {
                 warn!(run_id = msg.run_id, error = %e, "Review pass errored, treating as pass");

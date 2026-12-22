@@ -615,7 +615,7 @@ async fn brief_for(
     // The fixer reads the plan and the rules the first round and the
     // reviewer read, and may run the repository's own check commands.
     let (plan_summary, plan) = fix_brief::plan_for_fix(state, t, ticket, run_id).await;
-    let commands = fix_brief::commands(github, ticket, head, &scope).await;
+    let (commands, recheck) = fix_brief::commands(github, ticket, head, &scope).await;
     Some(Brief {
         run_id: run_id.to_string(),
         round,
@@ -639,6 +639,7 @@ async fn brief_for(
         my_db: None,
         plan_prompt: None,
         parts: Vec::new(),
+        recheck,
     })
 }
 

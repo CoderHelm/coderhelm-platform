@@ -418,19 +418,22 @@ async fn s3_text(state: &WorkerState, key: &str) -> String {
 }
 
 /// The repository's own test, build and lint commands for a fix round at
-/// `head`, as the first round gets them.
+/// `head`, as the first round gets them, and what the machine runs again
+/// in a fresh copy before it uploads.
 pub(crate) async fn commands(
     github: &GitHubClient,
     msg: &TicketMessage,
     head: &str,
     scope: &[String],
-) -> Vec<String> {
-    crate::passes::dep_fix::probe_steps(github, msg, head, scope.to_vec())
-        .await
-        .steps
-        .iter()
-        .map(|s| s.cmd.clone())
-        .collect()
+) -> (
+    Vec<String>,
+    Option<common::local_runs::api::recheck::RecheckAsk>,
+) {
+    let probe = crate::passes::dep_fix::probe_steps(github, msg, head, scope.to_vec()).await;
+    (
+        probe.steps.iter().map(|s| s.cmd.clone()).collect(),
+        super::machine_checks::of(&probe),
+    )
 }
 
 #[cfg(test)]

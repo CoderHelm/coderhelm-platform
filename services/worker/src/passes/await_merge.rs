@@ -98,6 +98,9 @@ pub(crate) struct CheckSummary {
     pub failing: Vec<String>,
     /// Latest `started_at` across the kept runs (RFC 3339), if any.
     pub latest_start: Option<String>,
+    /// How many checks passed on the ref, CoderHelm's own left out: green
+    /// with none of them means no CI has said anything.
+    pub passed: usize,
 }
 
 impl CheckSummary {
@@ -161,6 +164,12 @@ pub(crate) fn classify_check_runs(runs: &[serde_json::Value]) -> CheckSummary {
             "failure" | "timed_out" | "startup_failure" | "action_required"
         ) {
             out.failing.push(name.to_string());
+        } else if r["conclusion"].as_str() == Some("success")
+            && !r["app"]["slug"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("coderhelm"))
+        {
+            out.passed += 1;
         }
     }
     out.pending.sort();
@@ -183,6 +192,7 @@ fn add_commit_statuses(summary: &mut CheckSummary, status: &serde_json::Value) {
         match st["state"].as_str().unwrap_or("") {
             "failure" | "error" => summary.failing.push(ctx),
             "pending" => summary.pending.push(ctx),
+            "success" => summary.passed += 1,
             _ => {}
         }
     }
@@ -1905,6 +1915,7 @@ async fn evaluate(
             repo,
             msg.pr_number,
             &view.approvals.approved_by,
+            quarantined.is_some() || view.ci.as_ref().is_some_and(|c| c.passed > 0),
         )
         .await
         {

@@ -3392,8 +3392,9 @@ async fn run_passes(
     // person's machine plans calls no model here to triage it, to read the
     // code for context or to compare it with other work. The machine's
     // planner does all of it in the clone (`plan_here::BEFORE_PLANNING`).
-    let provider = provider
-        .planned_on_machine(local_run::plan_here::goes_to_machine(state, msg, run_id, &github).await);
+    let provider = provider.planned_on_machine(
+        local_run::plan_here::goes_to_machine(state, msg, run_id, &github).await,
+    );
     // Planning that ran out of time before its first plan keeps this run's
     // own triage (and what it resolved and recalled).
     let own_triage = if own_plan.is_none() && plan_resume.is_some() {
@@ -8076,6 +8077,22 @@ false,
     let mut known_open: Vec<proof::Finding> = plan_optional;
     known_open.extend(outside_open.iter().cloned());
     known_open.extend(security_items);
+    // The machine's own checks, when it made them (`machine_checks`): what
+    // failed there, what no CI job covers, and planned files it left alone.
+    let checked_there = local_run::machine_checks::load(state, &msg.team_id, run_id).await;
+    if let Some(k) = &checked_there {
+        known_open.extend(local_run::machine_checks::open_items(k));
+        known_open.extend(
+            covering::unfinished_tasks(&github, msg, &branch_name, &plan_result.tasks)
+                .await
+                .into_iter()
+                .map(|t| proof::Finding {
+                    point: "optional_task".into(),
+                    detail: format!("Planned and not in the change: {t}"),
+                    ..Default::default()
+                }),
+        );
+    }
 
     // --- The draft pull request, as soon as the work is built ---
     // It opens before the proof check, the rules and the review: they work on
@@ -8374,70 +8391,77 @@ false,
     // repeats nothing. What they leave goes under Open items: nothing here can
     // stop the pull request, which is already there.
     update_pass(state, &msg.team_id, run_id, PASS_CHECKS).await?;
-    let mut evidence = impl_result.evidence.clone();
-    let work = proof::Work {
-        state,
-        msg,
-        github: &github,
-        plan: &plan_result,
-        branch: &branch_name,
-        rules: &rules,
-        repo_instructions: &repo_instructions,
-        provider: &provider,
-        file_cache: &file_cache,
-        run_id,
-        deadline: implement_deadline,
-        generated: &settled_generated,
-        ledger: &ledger,
-    };
-    let has_time = || has_time_for_remediation(start);
-    // A check not yet run on this head needs time for its fix round: without
-    // it, a fresh step takes it from there.
-    macro_rules! hand_off_unless_time_for {
-        ($record:ident, $why:expr) => {
-            let head = work.head().await;
-            if !has_time() && !ledger.update(|l| l.$record.unchanged(&head)) {
-                close_memory(state, agent_memory.take()).await;
-                return hand_off_at(
-                    state,
-                    msg,
-                    &github,
-                    run_id,
-                    &branch_name,
-                    steps::Gate::Checks,
-                    Some(&carry),
-                    $why,
-                    usage,
-                    false,
-                )
-                .await;
-            }
-        };
-    }
-    // Sandbox runs a step owed this one run first, with its whole budget,
-    // never after the other checks spent it.
-    habits_check::run_owed(&work, || remaining_secs(start)).await;
-    hand_off_unless_time_for!(
-        proof,
-        "The proof check needs more time than this step has left"
-    );
-    let mut gaps = proof::prove(&work, &mut evidence, usage, has_time).await;
-    // A sentence the run wrote into a file that says a check passes stays
-    // only on a recorded passing result.
-    let unproven_claims = file_claims::settle(state, msg, &github, work.branch, &evidence).await;
-    if !unproven_claims.is_empty() {
-        add_progress_note(
+    // The person's machine checked the change in a fresh copy, reviewed it
+    // and ran its tests without it (`machine_checks`): nothing here asks a
+    // model or starts a sandbox for it again. The repository's CI decides.
+    let unfinished = if checked_there.is_some() {
+        String::new()
+    } else {
+        let mut evidence = impl_result.evidence.clone();
+        let work = proof::Work {
             state,
-            &msg.team_id,
+            msg,
+            github: &github,
+            plan: &plan_result,
+            branch: &branch_name,
+            rules: &rules,
+            repo_instructions: &repo_instructions,
+            provider: &provider,
+            file_cache: &file_cache,
             run_id,
-            &file_claims::note(&unproven_claims),
-        )
-        .await;
-    }
-    // Planned work the check found not done is never an Open item: it goes at
-    // the top of the pull request, which stays a draft until it's done.
-    if !proof::planned_work(&gaps).is_empty() {
-        add_progress_note(
+            deadline: implement_deadline,
+            generated: &settled_generated,
+            ledger: &ledger,
+        };
+        let has_time = || has_time_for_remediation(start);
+        // A check not yet run on this head needs time for its fix round: without
+        // it, a fresh step takes it from there.
+        macro_rules! hand_off_unless_time_for {
+            ($record:ident, $why:expr) => {
+                let head = work.head().await;
+                if !has_time() && !ledger.update(|l| l.$record.unchanged(&head)) {
+                    close_memory(state, agent_memory.take()).await;
+                    return hand_off_at(
+                        state,
+                        msg,
+                        &github,
+                        run_id,
+                        &branch_name,
+                        steps::Gate::Checks,
+                        Some(&carry),
+                        $why,
+                        usage,
+                        false,
+                    )
+                    .await;
+                }
+            };
+        }
+        // Sandbox runs a step owed this one run first, with its whole budget,
+        // never after the other checks spent it.
+        habits_check::run_owed(&work, || remaining_secs(start)).await;
+        hand_off_unless_time_for!(
+            proof,
+            "The proof check needs more time than this step has left"
+        );
+        let mut gaps = proof::prove(&work, &mut evidence, usage, has_time).await;
+        // A sentence the run wrote into a file that says a check passes stays
+        // only on a recorded passing result.
+        let unproven_claims =
+            file_claims::settle(state, msg, &github, work.branch, &evidence).await;
+        if !unproven_claims.is_empty() {
+            add_progress_note(
+                state,
+                &msg.team_id,
+                run_id,
+                &file_claims::note(&unproven_claims),
+            )
+            .await;
+        }
+        // Planned work the check found not done is never an Open item: it goes at
+        // the top of the pull request, which stays a draft until it's done.
+        if !proof::planned_work(&gaps).is_empty() {
+            add_progress_note(
             state,
             &msg.team_id,
             run_id,
@@ -8447,155 +8471,158 @@ false,
             ),
         )
         .await;
-    }
-    let unfinished = proof::unfinished_section(&gaps);
-    gaps.extend(known_open);
-    // Every redirect and link the change adds or changes, checked live.
-    hand_off_unless_time_for!(
-        links,
-        "The link and redirect check needs more time than this step has left"
-    );
-    let links = match link_checks::gate(&work, &mut evidence, usage, has_time).await {
-        Ok(l) => l,
-        Err(why) => {
-            gaps.push(proof::check_item("The link and redirect check", &why));
-            String::new()
         }
-    };
-    // A failing- or flaky-test fix: no waits without evidence, no helper
-    // that walks every row, test packages checked where they live.
-    hand_off_unless_time_for!(
-        test_fix,
-        "The failing-test rules need more time than this step has left"
-    );
-    let test_pr = match test_fix::gate(&work, &mut evidence, usage, has_time).await {
-        Ok(t) => t,
-        Err(why) => {
-            gaps.push(proof::check_item("The failing-test rules", &why));
-            None
+        let unfinished = proof::unfinished_section(&gaps);
+        gaps.extend(known_open);
+        // Every redirect and link the change adds or changes, checked live.
+        hand_off_unless_time_for!(
+            links,
+            "The link and redirect check needs more time than this step has left"
+        );
+        let links = match link_checks::gate(&work, &mut evidence, usage, has_time).await {
+            Ok(l) => l,
+            Err(why) => {
+                gaps.push(proof::check_item("The link and redirect check", &why));
+                String::new()
+            }
+        };
+        // A failing- or flaky-test fix: no waits without evidence, no helper
+        // that walks every row, test packages checked where they live.
+        hand_off_unless_time_for!(
+            test_fix,
+            "The failing-test rules need more time than this step has left"
+        );
+        let test_pr = match test_fix::gate(&work, &mut evidence, usage, has_time).await {
+            Ok(t) => t,
+            Err(why) => {
+                gaps.push(proof::check_item("The failing-test rules", &why));
+                None
+            }
+        };
+        // New-feature rules: nothing carried over from an earlier attempt,
+        // every registration, reuse, staging content, the verification
+        // checklist and open product questions (see feature).
+        hand_off_unless_time_for!(
+            rules,
+            "The new-feature rules need more time than this step has left"
+        );
+        let feature_pr = match feature::gate(
+            &work,
+            &mut evidence,
+            usage,
+            triage_result.intent,
+            &history.prior,
+            has_time,
+        )
+        .await
+        {
+            Ok(f) => f,
+            Err(why) => {
+                gaps.push(proof::check_item("The new-feature rules", &why));
+                None
+            }
+        };
+        if let Some(f) = &feature_pr {
+            gaps.extend(feature::open_findings(f));
         }
-    };
-    // New-feature rules: nothing carried over from an earlier attempt,
-    // every registration, reuse, staging content, the verification
-    // checklist and open product questions (see feature).
-    hand_off_unless_time_for!(
-        rules,
-        "The new-feature rules need more time than this step has left"
-    );
-    let feature_pr = match feature::gate(
-        &work,
-        &mut evidence,
-        usage,
-        triage_result.intent,
-        &history.prior,
-        has_time,
-    )
-    .await
-    {
-        Ok(f) => f,
-        Err(why) => {
-            gaps.push(proof::check_item("The new-feature rules", &why));
-            None
+        // Each new or changed test run with and without the change, and the
+        // changed files held to the plan (see habits_check). Its sandbox runs
+        // take a step of their own when this one is short.
+        let habits_pr = match habits_check::gate(&work, &mut evidence, usage, has_time, || {
+            remaining_secs(start)
+        })
+        .await
+        {
+            Ok(h) => h,
+            Err(habits_check::GateStop::NeedsTime) => {
+                close_memory(state, agent_memory.take()).await;
+                return hand_off_at(
+                    state,
+                    msg,
+                    &github,
+                    run_id,
+                    &branch_name,
+                    steps::Gate::Checks,
+                    Some(&carry),
+                    "Running the changed tests with and without the change needs a step of its own",
+                    usage,
+                    true,
+                )
+                .await;
+            }
+            Err(habits_check::GateStop::Why(why)) => {
+                gaps.push(proof::check_item("The tests and scope check", &why));
+                None
+            }
+        };
+        if let Some(h) = &habits_pr {
+            gaps.extend(habits_check::open_findings(h, &plan_result));
         }
-    };
-    if let Some(f) = &feature_pr {
-        gaps.extend(feature::open_findings(f));
-    }
-    // Each new or changed test run with and without the change, and the
-    // changed files held to the plan (see habits_check). Its sandbox runs
-    // take a step of their own when this one is short.
-    let habits_pr = match habits_check::gate(&work, &mut evidence, usage, has_time, || {
-        remaining_secs(start)
-    })
-    .await
-    {
-        Ok(h) => h,
-        Err(habits_check::GateStop::NeedsTime) => {
-            close_memory(state, agent_memory.take()).await;
-            return hand_off_at(
-                state,
-                msg,
-                &github,
-                run_id,
-                &branch_name,
-                steps::Gate::Checks,
-                Some(&carry),
-                "Running the changed tests with and without the change needs a step of its own",
-                usage,
-                true,
-            )
-            .await;
-        }
-        Err(habits_check::GateStop::Why(why)) => {
-            gaps.push(proof::check_item("The tests and scope check", &why));
-            None
-        }
-    };
-    if let Some(h) = &habits_pr {
-        gaps.extend(habits_check::open_findings(h, &plan_result));
-    }
-    // What the stop judge proceeded on: through the settle stage's person
-    // gate, a note with what settled or decided it, a person's item only
-    // for a listed reason (`common::person_gate`).
-    gaps.extend(stop_judge::assumptions(state, &msg.team_id, run_id).await);
-    // --- Settle: what CoderHelm can run itself is run, never listed ---
-    // A check an item waits on, the package manager's audit after a change
-    // to the dependencies, a check the coder's step had no time for: each
-    // runs in the sandbox with a full window, in a fresh step when this one
-    // has too little left. Only what a result didn't settle is written.
-    let (gaps, settled) = match settle::run(
-        &work,
-        &gaps,
-        triage_result.intent,
-        pr_result.pr_number,
-        &mut evidence,
-        usage,
-        has_time,
-    )
-    .await
-    {
-        settle::Ran::Settled(s, rec) => (s.open.clone(), settle::settled_section(&s, &rec)),
-        settle::Ran::Again(why) => {
-            match settle_in_fresh_step(state, msg, run_id, &branch_name, &carry, &why, usage).await
-            {
-                Handoff::Continued => {
-                    close_memory(state, agent_memory.take()).await;
-                    return Ok(());
-                }
-                Handoff::Stopped(reason) => {
-                    warn!(run_id, reason = %reason, "Settle: the run couldn't go on in a fresh step; what is open is written as it stands");
-                    let (s, rec) =
-                        settle::finish(&work, &gaps, triage_result.intent, &mut evidence).await;
-                    (s.open.clone(), settle::settled_section(&s, &rec))
+        // What the stop judge proceeded on: through the settle stage's person
+        // gate, a note with what settled or decided it, a person's item only
+        // for a listed reason (`common::person_gate`).
+        gaps.extend(stop_judge::assumptions(state, &msg.team_id, run_id).await);
+        // --- Settle: what CoderHelm can run itself is run, never listed ---
+        // A check an item waits on, the package manager's audit after a change
+        // to the dependencies, a check the coder's step had no time for: each
+        // runs in the sandbox with a full window, in a fresh step when this one
+        // has too little left. Only what a result didn't settle is written.
+        let (gaps, settled) = match settle::run(
+            &work,
+            &gaps,
+            triage_result.intent,
+            pr_result.pr_number,
+            &mut evidence,
+            usage,
+            has_time,
+        )
+        .await
+        {
+            settle::Ran::Settled(s, rec) => (s.open.clone(), settle::settled_section(&s, &rec)),
+            settle::Ran::Again(why) => {
+                match settle_in_fresh_step(state, msg, run_id, &branch_name, &carry, &why, usage)
+                    .await
+                {
+                    Handoff::Continued => {
+                        close_memory(state, agent_memory.take()).await;
+                        return Ok(());
+                    }
+                    Handoff::Stopped(reason) => {
+                        warn!(run_id, reason = %reason, "Settle: the run couldn't go on in a fresh step; what is open is written as it stands");
+                        let (s, rec) =
+                            settle::finish(&work, &gaps, triage_result.intent, &mut evidence).await;
+                        (s.open.clone(), settle::settled_section(&s, &rec))
+                    }
                 }
             }
-        }
+        };
+        let items_head = work.head().await;
+        pr::apply_checks(
+            state,
+            msg,
+            &github,
+            run_id,
+            &plan_result,
+            pr_result.pr_number,
+            &pr::Proof {
+                evidence: &evidence.for_pr(),
+                gaps: &settle::stamp(&proof::gaps_section(&gaps), &items_head),
+                settled: &settled,
+                unfinished: &unfinished,
+                manual: &proof::manual_steps(&gaps),
+                ci: &evidence.ci_commands,
+                mirrors: &completeness::parse_mirrors(&evidence.notes),
+                log: log_ev.as_ref(),
+                links: &links,
+                test_fix: test_pr.as_ref(),
+                feature: feature_pr.as_ref(),
+                habits: habits_pr.as_ref(),
+                keep_commits: false,
+            },
+        )
+        .await;
+        unfinished
     };
-    let items_head = work.head().await;
-    pr::apply_checks(
-        state,
-        msg,
-        &github,
-        run_id,
-        &plan_result,
-        pr_result.pr_number,
-        &pr::Proof {
-            evidence: &evidence.for_pr(),
-            gaps: &settle::stamp(&proof::gaps_section(&gaps), &items_head),
-            settled: &settled,
-            unfinished: &unfinished,
-            manual: &proof::manual_steps(&gaps),
-            ci: &evidence.ci_commands,
-            mirrors: &completeness::parse_mirrors(&evidence.notes),
-            log: log_ev.as_ref(),
-            links: &links,
-            test_fix: test_pr.as_ref(),
-            feature: feature_pr.as_ref(),
-            habits: habits_pr.as_ref(),
-            keep_commits: false,
-        },
-    )
-    .await;
     // Every change the plan puts in another connected repository has its
     // pull request in this run; one that has none is said at the top and
     // keeps this one a draft (`infra_repo::check_planned_repos`).
@@ -12277,7 +12304,10 @@ async fn over_limit(state: &WorkerState, team_id: &str, run_id: &str) -> Option<
         .flatten()
         .is_some_and(|r| on_a_machine(&r, &plan_on))
     {
-        info!(run_id, team_id, "The token limit is reached; the run goes on, on a person's machine");
+        info!(
+            run_id,
+            team_id, "The token limit is reached; the run goes on, on a person's machine"
+        );
         return None;
     }
     Some(reason)

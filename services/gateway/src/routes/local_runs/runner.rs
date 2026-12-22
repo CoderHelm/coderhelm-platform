@@ -1917,6 +1917,11 @@ pub async fn upload(
         installation_id: w.installation_id,
         person_id: c.device.person_id.clone(),
         commits: to_accepted(&outcome),
+        recheck: req
+            .recheck
+            .clone()
+            .filter(|_| req.kind == UploadKind::Final)
+            .map(runner_api::recheck::Recheck::clean),
     };
     // A part: its final upload is kept for the round's own landing; a
     // checkpoint of a part is never kept (the round's own carries the
@@ -2040,6 +2045,7 @@ async fn parts_only(
         installation_id: w.installation_id,
         person_id: c.device.person_id.clone(),
         commits: Vec::new(),
+        recheck: None,
     };
     if let Err(e) = t.put_blob(&key, &own).await {
         return unavailable("Upload not kept", e);

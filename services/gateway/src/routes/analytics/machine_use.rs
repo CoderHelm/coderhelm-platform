@@ -54,11 +54,10 @@ pub fn machine_use(
     let (cur, before) = (pick(window), pick(prev));
     let (count, total) = sum(cur.iter().copied());
     let (_, was) = sum(before.into_iter());
-    let (my_runs, mine) = sum(
-        cur.iter()
-            .copied()
-            .filter(|r| !viewer.is_empty() && r.machine_person == viewer),
-    );
+    let (my_runs, mine) = sum(cur
+        .iter()
+        .copied()
+        .filter(|r| !viewer.is_empty() && r.machine_person == viewer));
     let mut by_day: BTreeMap<String, Tokens> = BTreeMap::new();
     // Per month: the machines' tokens, and the cloud's beside them.
     let mut by_month: BTreeMap<String, (Tokens, f64)> = BTreeMap::new();
@@ -66,9 +65,7 @@ pub fn machine_use(
         let Some(d) = day(&r.created_at) else {
             continue;
         };
-        let month = by_month
-            .entry(d.chars().take(7).collect())
-            .or_default();
+        let month = by_month.entry(d.chars().take(7).collect()).or_default();
         month.0.add(&r.machine);
         month.1 += r.tokens();
         by_day.entry(d).or_default().add(&r.machine);

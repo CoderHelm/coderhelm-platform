@@ -1074,6 +1074,7 @@ async fn tidy_status(ch: &dyn Channel, view: &View, written: &str, meta: &Meta) 
             outdated: true,
             hidden: true,
             parts: Vec::new(),
+            recheck: None,
             asks: Vec::new(),
             ..old.meta.clone()
         };

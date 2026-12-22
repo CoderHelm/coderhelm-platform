@@ -99,6 +99,10 @@ pub struct UploadRequest {
     /// kept and lands with the round's own final upload.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repo: String,
+    /// The machine's re-check of exactly this change (`crate::recheck`),
+    /// with a final upload, when the brief asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<crate::recheck::Recheck>,
 }
 
 /// Why the gate refused an upload, or held one of its files. The words

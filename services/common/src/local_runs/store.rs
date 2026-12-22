@@ -1217,6 +1217,9 @@ pub struct Accepted {
     pub installation_id: u64,
     pub person_id: String,
     pub commits: Vec<AcceptedCommit>,
+    /// The machine's own re-check of this change, when it sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<runner_api::recheck::Recheck>,
 }
 
 /// One part's accepted final upload in a round across several

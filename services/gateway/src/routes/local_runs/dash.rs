@@ -1968,8 +1968,11 @@ pub fn drop_held(a: &Accepted, drop: &BTreeSet<String>) -> Option<Accepted> {
         })
         .filter(|c| !c.files.is_empty())
         .collect();
+    // The machine checked the change with the dropped files in it.
+    let recheck = a.recheck.clone().filter(|_| commits == a.commits);
     (!commits.is_empty()).then(|| Accepted {
         commits,
+        recheck,
         ..a.clone()
     })
 }
