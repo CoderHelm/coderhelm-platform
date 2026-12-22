@@ -901,6 +901,15 @@ fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
         r.git.lock().unwrap().pull.as_mut().unwrap().draft = false;
         r.merge_gate().await;
         assert!(r.merged(), "{}", r.whole_story());
+        assert_eq!(
+            r.git
+                .lock()
+                .unwrap()
+                .read("main", "src/cart/summary.ts")
+                .as_deref(),
+            Some(NOTED),
+            "main holds what the machine wrote"
+        );
 
         assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
         assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
