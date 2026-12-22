@@ -870,6 +870,7 @@ pub fn phrase(kind: &str) -> &'static str {
         "upload_refused" => "the upload was refused",
         "check_failed" => "didn't pass CoderHelm's checks",
         "removed" => "this machine was removed",
+        "signin_renewed" => "a machine's sign-in was renewed",
         "ready" => "set up on this machine",
         "test" => "a test",
         _ => "an update",
@@ -904,6 +905,7 @@ pub const KINDS: &[&str] = &[
     "upload_refused",
     "check_failed",
     "removed",
+    "signin_renewed",
     "ready",
     "test",
 ];
@@ -1047,6 +1049,10 @@ pub fn words(kind: &str, ticket_key: &str) -> (String, String) {
             "This machine was removed".into(),
             "CoderHelm deleted its repo copies.",
         ),
+        "signin_renewed" => (
+            "Your machine's sign-in was renewed".into(),
+            "Its connection dropped the last time. If none of your machines was offline, remove it on Your machine.",
+        ),
         "ready" => (
             "CoderHelm is set up on this machine".into(),
             "Notifications about your runs show here.",
@@ -1097,7 +1103,7 @@ mod tests {
             let (t, b) = words(k, "ACME-412");
             assert!(!t.contains("an update") && b != "Open CoderHelm.", "{k}");
             assert_ne!(phrase(k), "an update", "{k}");
-            if !matches!(*k, "removed" | "ready" | "test") {
+            if !matches!(*k, "removed" | "signin_renewed" | "ready" | "test") {
                 assert!(moment_of(k).is_some(), "{k}");
             }
         }

@@ -421,7 +421,10 @@ fn use_cmd(args: &[String]) -> i32 {
     };
     let cfg = home::Config::load();
     if !cfg.enrolled() {
-        eprintln!("This machine isn't connected. Run: coderhelm setup");
+        eprintln!(
+            "{}",
+            cfg.not_connected("This machine isn't connected. Run: coderhelm setup")
+        );
         return 1;
     }
     let st = LocalState::load();
