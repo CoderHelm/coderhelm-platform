@@ -12,6 +12,7 @@ mod passes;
 mod team_installation;
 
 #[cfg(test)]
+#[allow(dead_code)]
 #[path = "../../gateway/src/fake_aws.rs"]
 mod fake_aws;
 #[cfg(test)]

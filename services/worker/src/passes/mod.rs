@@ -1101,15 +1101,15 @@ mod continuation_tests {
         use common::local_runs::store::RunRecord;
         let mut r = RunRecord::default();
         // Offered, not started: like any run.
-        assert!(!on_a_machine(&r, "mac"));
+        assert!(!super::on_a_machine(&r, "mac"));
         r.lease.epoch = 1;
-        assert!(on_a_machine(&r, "mac"));
-        assert!(!on_a_machine(&r, "cloud"));
+        assert!(super::on_a_machine(&r, "mac"));
+        assert!(!super::on_a_machine(&r, "cloud"));
         // Its code went to the cloud.
         r.cloud_code_started_at = 1;
-        assert!(!on_a_machine(&r, "mac"));
+        assert!(!super::on_a_machine(&r, "mac"));
         r.executor = Executor::Local;
-        assert!(on_a_machine(&r, "cloud"));
+        assert!(super::on_a_machine(&r, "cloud"));
     }
 
     /// The team's usage limit stops a run between steps: the next step is
@@ -3392,8 +3392,9 @@ async fn run_passes(
     // person's machine plans calls no model here to triage it, to read the
     // code for context or to compare it with other work. The machine's
     // planner does all of it in the clone (`plan_here::BEFORE_PLANNING`).
-    let provider = provider
-        .planned_on_machine(local_run::plan_here::goes_to_machine(state, msg, run_id, &github).await);
+    let provider = provider.planned_on_machine(
+        local_run::plan_here::goes_to_machine(state, msg, run_id, &github).await,
+    );
     // Planning that ran out of time before its first plan keeps this run's
     // own triage (and what it resolved and recalled).
     let own_triage = if own_plan.is_none() && plan_resume.is_some() {
@@ -12277,7 +12278,10 @@ async fn over_limit(state: &WorkerState, team_id: &str, run_id: &str) -> Option<
         .flatten()
         .is_some_and(|r| on_a_machine(&r, &plan_on))
     {
-        info!(run_id, team_id, "The token limit is reached; the run goes on, on a person's machine");
+        info!(
+            run_id,
+            team_id, "The token limit is reached; the run goes on, on a person's machine"
+        );
         return None;
     }
     Some(reason)

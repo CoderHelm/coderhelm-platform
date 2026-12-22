@@ -197,7 +197,10 @@ fn github_answer(method: &str, path: &str) -> (u16, Value) {
         );
     }
     if rest.starts_with("/git/ref/heads/main") {
-        return (200, json!({"ref": "refs/heads/main", "object": {"sha": BASE}}));
+        return (
+            200,
+            json!({"ref": "refs/heads/main", "object": {"sha": BASE}}),
+        );
     }
     if rest.starts_with("/git/commits/") || rest.starts_with("/commits/") {
         return (
@@ -211,7 +214,10 @@ fn github_answer(method: &str, path: &str) -> (u16, Value) {
             .iter()
             .map(|(p, t)| json!({"path": p, "type": "blob", "mode": "100644", "sha": "b", "size": t.len()}))
             .collect();
-        return (200, json!({"sha": "tree", "tree": tree, "truncated": false}));
+        return (
+            200,
+            json!({"sha": "tree", "tree": tree, "truncated": false}),
+        );
     }
     if let Some(file) = rest.strip_prefix("/contents/") {
         return match FILES.iter().find(|(p, _)| *p == file) {
@@ -240,7 +246,9 @@ fn self_signed() -> (String, String) {
         std::fs::create_dir_all(&dir).unwrap();
         let (key, cert) = (dir.join("key.pem"), dir.join("cert.pem"));
         let made = std::process::Command::new("openssl")
-            .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2"])
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+            ])
             .args(["-subj", "/CN=api.github.com", "-keyout"])
             .arg(&key)
             .arg("-out")
@@ -545,7 +553,9 @@ async fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
     // What the cloud would have read is asked of the machine, with the
     // ticket and the planner's own instructions.
     let p = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap();
-    assert!(p.system.contains("You are the planning engineer for the fernway/shop"));
+    assert!(p
+        .system
+        .contains("You are the planning engineer for the fernway/shop"));
     assert!(p.ask.contains("Add the gift note to the cart summary"));
     assert!(p.ask.contains("shows the gift note under"));
     assert!(p.ask.contains(BEFORE_PLANNING));
@@ -563,7 +573,9 @@ async fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
     assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
 
     // The whole plan stands, and the code goes to the machine too.
-    let next = r.machine_ends_plan(&whole, RouteReason::AssigneeRunner).await;
+    let next = r
+        .machine_ends_plan(&whole, RouteReason::AssigneeRunner)
+        .await;
     r.step(next).await;
     let code = r.brief(1).await.unwrap_or_else(|| panic!("{}", r.story()));
     assert_eq!(code.kind, RoundKind::Initial);
@@ -579,10 +591,14 @@ async fn a_second_plan_that_still_lacks_something_stands_with_its_gaps() {
     r.ready_machine().await;
     r.step(r.ticket(Some(ANA))).await;
     let thin = good_plan().replace("## Smallest change", "## Change");
-    let next = r.machine_ends_plan(&thin, RouteReason::AssigneeRunner).await;
+    let next = r
+        .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
+        .await;
     r.step(next).await;
     assert_eq!(r.row()["plan_asked_again"], "1", "{}", r.story());
-    let next = r.machine_ends_plan(&thin, RouteReason::AssigneeRunner).await;
+    let next = r
+        .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
+        .await;
     r.step(next).await;
     assert!(r.brief(1).await.is_some(), "{}", r.story());
     assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
@@ -594,7 +610,9 @@ async fn a_machine_that_goes_away_before_planning_leaves_the_reading_to_the_clou
     r.ready_machine().await;
     r.step(r.ticket(Some(ANA))).await;
     assert!(r.steps().is_empty());
-    let next = r.machine_ends_plan("", RouteReason::AssigneeOfflineWaited).await;
+    let next = r
+        .machine_ends_plan("", RouteReason::AssigneeOfflineWaited)
+        .await;
     assert_eq!(next.plan_on.as_deref(), Some("cloud:mac_busy"));
     r.step(next).await;
     let steps = r.steps();
@@ -610,9 +628,13 @@ async fn a_machine_asked_again_that_goes_away_keeps_its_first_plan() {
     r.ready_machine().await;
     r.step(r.ticket(Some(ANA))).await;
     let thin = good_plan().replace("## Smallest change", "## Change");
-    let next = r.machine_ends_plan(&thin, RouteReason::AssigneeRunner).await;
+    let next = r
+        .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
+        .await;
     r.step(next).await;
-    let next = r.machine_ends_plan("", RouteReason::AssigneeOfflineWaited).await;
+    let next = r
+        .machine_ends_plan("", RouteReason::AssigneeOfflineWaited)
+        .await;
     assert_eq!(next.plan_on.as_deref(), Some("draft"));
     r.step(next).await;
     assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());

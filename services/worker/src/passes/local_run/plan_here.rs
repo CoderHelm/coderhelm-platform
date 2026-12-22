@@ -505,12 +505,6 @@ pub(crate) async fn goes_to_machine(
     }
 }
 
-/// The cloud plans this run because its machine didn't
-/// (`cloud:<reason>`): what the cloud skipped for the machine is due now.
-pub(crate) fn fell_to_cloud(plan_on: Option<&str>) -> bool {
-    plan_on.is_some_and(|p| p.trim().starts_with(CLOUD_AFTER))
-}
-
 /// What the cloud reads before it plans, as the machine's planner's own
 /// first steps. The cloud does none of it for a machine that plans.
 pub(crate) const BEFORE_PLANNING: &str = "\n\n## Read this first, in the code\n\

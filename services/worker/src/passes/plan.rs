@@ -1197,13 +1197,12 @@ Then the ```fix_location.json block described above."#,
             files,
         )
     };
-    let judged = if from_machine.is_none()
-        && super::plan_judge::worth_judging(ticket_history, lookups())
-    {
-        super::plan_judge::judge(state, provider, usage, &judge_prompt(&draft)).await
-    } else {
-        Vec::new()
-    };
+    let judged =
+        if from_machine.is_none() && super::plan_judge::worth_judging(ticket_history, lookups()) {
+            super::plan_judge::judge(state, provider, usage, &judge_prompt(&draft)).await
+        } else {
+            Vec::new()
+        };
     let judge_found = !judged.is_empty();
     let plan_findings = super::plan_judge::merge(
         super::plan_judge::structural(&draft, ticket_history, can_look_up),
@@ -1401,7 +1400,12 @@ Then the ```fix_location.json block described above."#,
             return Err(Box::new(super::local_run::plan_here::OfferedToMac));
         }
         let files = machine_plan_stands(draft, intent, back);
-        if let Some(left) = files.fix.as_ref().map(|d| d.open_gaps.len()).filter(|n| *n > 0) {
+        if let Some(left) = files
+            .fix
+            .as_ref()
+            .map(|d| d.open_gaps.len())
+            .filter(|n| *n > 0)
+        {
             super::add_progress_note(
                 state,
                 &msg.team_id,
