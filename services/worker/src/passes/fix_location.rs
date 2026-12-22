@@ -564,6 +564,19 @@ fn rests_on_opened_code(d: &FixDecision, read_paths: &[String]) -> bool {
         })
 }
 
+/// What the decision itself says it opened: the file it names as writing
+/// the wrong value. For a plan written on a person's machine, whose reads
+/// this server doesn't see; the plan still has to name it.
+pub fn opened_as_written(d: Option<&FixDecision>) -> Vec<String> {
+    d.map(|d| d.evidence.producer.where_.trim())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let path = w.split_whitespace().next().unwrap_or(w).trim_matches('`');
+            vec![path.to_string()]
+        })
+        .unwrap_or_default()
+}
+
 /// Whether the decision rests on data it never looked up: its basis is
 /// data, it could look things up and it made no lookup.
 pub fn needs_lookup(

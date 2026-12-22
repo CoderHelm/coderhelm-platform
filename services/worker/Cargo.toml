@@ -95,3 +95,10 @@ url = "2"
 regex = "1"
 serde_yaml = "0.9"
 toml = "0.8"
+
+[dev-dependencies]
+# the AWS stand-in the gateway's tests use too (fake_aws), for the replays
+axum = { version = "0.7", features = ["json"] }
+# GitHub's address answered by a local stand-in, over TLS as the client asks
+tokio-rustls = "0.26"
+md5 = "0.7"

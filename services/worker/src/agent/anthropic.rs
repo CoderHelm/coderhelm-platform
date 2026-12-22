@@ -52,10 +52,13 @@ impl AnthropicClient {
                 .timeout(std::time::Duration::from_secs(300))
                 .build()
                 .unwrap_or_else(|_| Client::new()),
+            #[cfg(test)]
+            url: crate::replay_local::model_url(&api_key),
+            #[cfg(not(test))]
+            url: None,
             api_key,
             bedrock: None,
             meter,
-            url: None,
         }
     }
 

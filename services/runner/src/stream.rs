@@ -73,6 +73,8 @@ pub struct Parser {
     pub model_refused: bool,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// The part of `input_tokens` read again from Claude's cache.
+    pub cache_read_tokens: u64,
 }
 
 /// A command's class and the test framework it names.
@@ -658,6 +660,7 @@ impl Parser {
                     + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)
                     + usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
                 self.output_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
+                self.cache_read_tokens = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
                 let turns = v["num_turns"].as_u64().unwrap_or(0) as u32;
                 let text = v["result"].as_str().unwrap_or("").to_ascii_lowercase();
                 let errors = v["errors"]
@@ -717,6 +720,7 @@ impl Parser {
                         output_tokens: self.output_tokens,
                         turns,
                         minutes,
+                        cache_read_tokens: Some(self.cache_read_tokens),
                     },
                     urgent: true,
                     progress: false,

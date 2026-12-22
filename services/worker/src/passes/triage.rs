@@ -474,6 +474,28 @@ pub fn settle_intent(
     }
 }
 
+/// The triage of a run a person's machine plans: what the ticket says of
+/// itself, with no model. The planner there sizes the work and reads what the
+/// ticket means (`plan_here::BEFORE_PLANNING`).
+pub fn by_rule(msg: &TicketMessage) -> TriageResult {
+    let first = if asks_for_new_work(&msg.title, &msg.body) {
+        TicketIntent::Feature
+    } else {
+        TicketIntent::Bug
+    };
+    TriageResult {
+        complexity: "medium".into(),
+        summary: msg.title.trim().to_string(),
+        branch_slug: common::git_conventions::slug(&msg.title),
+        clarity: "clear".into(),
+        questions: Vec::new(),
+        intent: match msg.ticket_type.as_deref().and_then(intent_of_type) {
+            Some(typed) if first != TicketIntent::Feature => typed,
+            _ => settle_intent(first, &msg.title, &msg.body, msg.ticket_type.as_deref()),
+        },
+    }
+}
+
 /// No-op tool executor for passes that don't need tools.
 pub(crate) struct NoOpExecutor;
 

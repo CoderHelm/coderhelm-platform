@@ -1581,6 +1581,9 @@ pub async fn events(
     let mut diff = None;
     let mut limit = None;
     let mut started = None;
+    // The machine's tokens, taken in the same write as the `seq` that says
+    // this summary was taken: a post sent twice adds nothing.
+    let mut used = rec.machine_usage.clone();
     let mut taken = 0u32;
     for e in req.events.iter().filter(|e| keep.contains(&e.seq)) {
         if let Err(err) = t.put_event(&c.device.team_id, &run_id, req.round, e).await {
@@ -1594,7 +1597,25 @@ pub async fn events(
             }
             Summary::Started {
                 model, model_note, ..
-            } => started = Some((model.clone(), model_note.clone())),
+            } => {
+                used.started(req.round, rec.kind, model);
+                started = Some((model.clone(), model_note.clone()))
+            }
+            Summary::Usage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                ..
+            } => used.take(
+                req.round,
+                rec.kind,
+                &runner_api::usage::Report {
+                    input_tokens: *input_tokens,
+                    cache_read_tokens: *cache_read_tokens,
+                    output_tokens: *output_tokens,
+                    model: String::new(),
+                },
+            ),
             _ => {}
         }
     }
@@ -1609,6 +1630,9 @@ pub async fn events(
     }
     if let Some(r) = &limit {
         sets.push(("local_resets_at", s(r)));
+    }
+    if used != rec.machine_usage {
+        sets.extend(common::local_runs::store::machine_usage_sets(&used));
     }
     match t
         .fenced(

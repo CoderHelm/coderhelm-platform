@@ -11,6 +11,14 @@ mod models;
 mod passes;
 mod team_installation;
 
+#[cfg(test)]
+#[path = "../../gateway/src/fake_aws.rs"]
+mod fake_aws;
+#[cfg(test)]
+mod fake_aws_state;
+#[cfg(test)]
+mod replay_local;
+
 pub struct WorkerState {
     pub dynamo: aws_sdk_dynamodb::Client,
     pub s3: aws_sdk_s3::Client,

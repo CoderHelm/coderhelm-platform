@@ -103,12 +103,30 @@ pub async fn decide(
         }
     }
     let picture = picture.with_ids();
-    let judged = judge::judge(&model, picture.clone()).await;
+    // The person's machine decided to ask, with the code in front of it: the
+    // rules read its question here, and no model second-guesses it.
+    let judged = if provider.on_machine() {
+        judge::judge(&NoModel(ON_MACHINE.into()), picture.clone()).await
+    } else {
+        judge::judge(&model, picture.clone()).await
+    };
     if let Ok(u) = model.usage.lock() {
         usage.merge(&u);
     }
     keep(state, team_id, subject, head_sha, &picture, &judged).await;
     judged
+}
+
+/// Why no model reads a question a person's machine asks.
+const ON_MACHINE: &str = "planned on the person's machine";
+
+/// Decides by the rules alone.
+struct NoModel(String);
+
+impl JudgeModel for NoModel {
+    async fn answer(&self, _: &str, _: &str, _: &Value) -> Result<Value, String> {
+        Err(self.0.clone())
+    }
 }
 
 /// The repository's memories that bear on the decision, as lines for the
@@ -274,12 +292,6 @@ pub async fn decide_for_team(
     {
         Ok(provider) => decide(state, &provider, usage, team_id, subject, head_sha, picture).await,
         Err(e) => {
-            struct NoModel(String);
-            impl JudgeModel for NoModel {
-                async fn answer(&self, _: &str, _: &str, _: &Value) -> Result<Value, String> {
-                    Err(self.0.clone())
-                }
-            }
             let picture = picture.with_ids();
             let judged = judge::judge(&NoModel(e.to_string()), picture.clone()).await;
             keep(state, team_id, subject, head_sha, &picture, &judged).await;

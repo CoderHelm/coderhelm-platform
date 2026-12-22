@@ -19,6 +19,8 @@ mod behind;
 mod clients;
 #[cfg(test)]
 mod fake_aws;
+#[cfg(test)]
+mod fake_aws_state;
 mod identity;
 mod knowledge_keys;
 mod lookups;
