@@ -45,6 +45,15 @@ pub(crate) struct HeldFix {
     /// A fix whose red steps still wait to be compared with the code before
     /// it: its result, as the last step left it.
     pub waiting: Option<Waiting>,
+    /// The fix in `waiting` was written and its checks never ran on its
+    /// last edit: the round's next step runs them and the push gate alone,
+    /// with no model call (`round::TimeUp::Check`).
+    pub checks_owed: bool,
+    /// Steps this fix had for its checks alone: one.
+    pub check_steps: u32,
+    /// A round ran out of time before it had a fix: what the run says
+    /// instead of "found no change to make" (`ci_unrelated::rounds_said`).
+    pub out_of_time: bool,
 }
 
 /// The last step's result on a held fix.
@@ -81,6 +90,7 @@ impl HeldFix {
             // The words stay (a fix was made and held); the work is gone.
             Self {
                 why: kept.why,
+                out_of_time: kept.out_of_time,
                 ..Self::default()
             }
         };
@@ -103,6 +113,36 @@ impl HeldFix {
         }
         self.why = why.trim().to_string();
         self.waiting = waiting;
+        self.checks_owed = false;
+        self
+    }
+
+    /// The fix in `waiting` was written and not checked on its last edit:
+    /// the next step runs its checks and the push gate, no model call.
+    pub fn owe_checks(mut self, why: &str, waiting: Waiting) -> Self {
+        self.why = why.trim().to_string();
+        self.waiting = Some(waiting);
+        self.checks_owed = true;
+        self.check_steps += 1;
+        self
+    }
+
+    /// The fix in `waiting` passed its checks and the invocation had no
+    /// time left to push it: the next step pushes it, no model call.
+    pub fn owe_push(mut self, waiting: Waiting) -> Self {
+        self.waiting = Some(waiting);
+        self.checks_owed = false;
+        self
+    }
+
+    /// The round may still take its one step for the checks alone.
+    pub fn check_left(&self) -> bool {
+        self.check_steps == 0
+    }
+
+    /// A round ran out of time before it had a fix.
+    pub fn ran_out(mut self) -> Self {
+        self.out_of_time = true;
         self
     }
 
@@ -237,6 +277,32 @@ mod tests {
         // Checks owed for time name no failure and are bounded by the round.
         let o = HeldFix::default().held("o", &[], None).held("o", &[], None);
         assert!(!o.stuck());
+    }
+
+    /// A fix owed its checks gets one step for them; a hold after it
+    /// clears the owed checks, and the words of a round out of time stay
+    /// across rounds like the held words.
+    #[test]
+    fn owed_checks_get_one_step_and_the_words_stay() {
+        let w = Waiting {
+            head: "abc".into(),
+            ..Default::default()
+        };
+        let h = HeldFix::default();
+        assert!(h.check_left());
+        let owed = h.owe_checks("its checks hadn't run on its last edit", w.clone());
+        assert!(owed.checks_owed && !owed.check_left());
+        let held = owed.clone().held("the unit tests fail", &fails(), None);
+        assert!(!held.checks_owed);
+        let pushed = owed.owe_push(w);
+        assert!(!pushed.checks_owed && pushed.waiting.is_some());
+        let short = HeldFix {
+            repo: "acme/shop".into(),
+            ..HeldFix::default()
+        }
+        .ran_out()
+        .begin("acme/shop", &[], "", &[], false);
+        assert!(short.out_of_time);
     }
 
     #[test]

@@ -725,6 +725,18 @@ pub fn may_resume(status: &str, pr_number: u64, incomplete: bool) -> bool {
     incomplete && pr_number > 0 && matches!(status, "completed" | "success")
 }
 
+/// Whether Retry goes on from the round `inc` instead of starting the
+/// ticket over: [`may_resume`], or a fix the round made and kept on its WIP
+/// branch (`inc.held`) on a run that ended waiting on a person or failed.
+/// Starting over threw that fix away.
+pub fn may_resume_kept(status: &str, pr_number: u64, inc: &Incomplete) -> bool {
+    may_resume(status, pr_number, true)
+        || (inc.held
+            && !inc.wip_branch.is_empty()
+            && pr_number > 0
+            && matches!(status, "needs_input" | "failed"))
+}
+
 /// The commits a round pushed and the files they changed, from a GitHub
 /// compare (`base...head`) response.
 pub fn pushed_from_compare(compare: &serde_json::Value) -> (Vec<Pushed>, Vec<String>) {
@@ -918,6 +930,25 @@ fn settled_of(section: &str) -> (Vec<String>, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    /// A fix a round made and kept on its WIP branch is gone on from by
+    /// Retry, whether the run ended waiting on a person or failed; a run
+    /// with nothing kept starts over as before.
+    #[test]
+    fn retry_goes_on_from_a_kept_fix() {
+        let now = chrono::Utc::now();
+        let mut round = Round::start(Kind::CiFix, 1, "abc", "Fix CI.", true, now);
+        round.wip_branch = wip_branch("feat/cart");
+        let kept = Incomplete::held(&round, "its checks hadn't run on its last edit", "t");
+        assert!(may_resume_kept("needs_input", 7, &kept));
+        assert!(may_resume_kept("failed", 7, &kept));
+        assert!(!may_resume_kept("needs_input", 0, &kept));
+        let left = Incomplete::of(&round, "out of time", "t");
+        assert!(!may_resume_kept("needs_input", 7, &left));
+        assert!(may_resume_kept("completed", 7, &left));
+        let resumed = kept.resume_round(now).expect("a round");
+        assert_eq!(resumed.wip_branch, "coderhelm-wip/feat/cart");
+    }
+
     use super::*;
     use chrono::TimeZone;
 

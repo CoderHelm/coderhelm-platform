@@ -16,7 +16,7 @@ use runner_api::{ErrorBody, ErrorCode, VERSION_HEADER};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::{home, keystore, log};
+use crate::{home, keystore, log, signin};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
@@ -76,6 +76,9 @@ impl ApiError {
 /// What a refusal means for the machine, by code.
 pub fn classify(status: u16, body: ErrorBody) -> ApiError {
     match body.code {
+        ErrorCode::DeviceRevoked if body.reason == runner_api::REFRESH_REUSED => {
+            ApiError::Wipe(WipeReason::SignInReused)
+        }
         ErrorCode::DeviceRevoked => ApiError::Wipe(WipeReason::DeviceRevoked),
         ErrorCode::MemberRemoved => ApiError::Wipe(WipeReason::MemberRemoved),
         ErrorCode::LocalRunsOff if status == 403 => ApiError::Wipe(WipeReason::LocalRunsOff),
@@ -176,9 +179,17 @@ impl Api {
         self.post_open("/api/runner/enrol/token", b)
     }
 
-    /// Keeps new tokens: the access token in memory, the refresh token in
-    /// the keystore.
+    /// Keeps the tokens of a new sign-in (`coderhelm setup`), in turn with
+    /// any refresh another program is still making.
     pub fn keep(&self, t: &Tokens) -> Result<(), String> {
+        let _turn = signin::take(signin::WAIT)
+            .map_err(|e| format!("CoderHelm's folder can't be written: {e}"))?
+            .ok_or(signin::BUSY)?;
+        self.keep_in_turn(t)
+    }
+
+    /// The access token in memory, the refresh token in the keystore.
+    fn keep_in_turn(&self, t: &Tokens) -> Result<(), String> {
         keystore::set(keystore::REFRESH, &t.refresh_token)?;
         let until = Instant::now() + Duration::from_secs(t.expires_in.saturating_sub(30).max(30));
         *self.access.lock().unwrap_or_else(|e| e.into_inner()) = Some(Access {
@@ -188,51 +199,111 @@ impl Api {
         Ok(())
     }
 
-    fn refresh(&self, device_id: &str) -> Result<String, ApiError> {
-        // A keychain that can't be read now (locked after a restart) isn't
-        // "not enrolled": the poll fails and is tried again, and says why.
-        let rt = match keystore::try_get(keystore::REFRESH) {
-            Ok(Some(rt)) => {
-                crate::unknown::set(crate::unknown::Check::Keychain, "", None);
-                rt
+    /// A new access token, in turn with every other CoderHelm program and
+    /// thread on the machine. `stale` is the access token just refused.
+    fn refresh(&self, device_id: &str, stale: Option<&str>) -> Result<String, ApiError> {
+        let _turn = match signin::take(signin::WAIT) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                return Err(ApiError::Refused {
+                    status: 503,
+                    body: ErrorBody::new(ErrorCode::Unavailable, signin::BUSY),
+                })
             }
-            Ok(None) => return Err(ApiError::NotEnrolled),
-            Err(why) => {
-                crate::unknown::set(crate::unknown::Check::Keychain, "", Some(&why));
-                return Err(ApiError::Net(format!(
-                    "CoderHelm's sign-in couldn't be read: {why}"
-                )));
+            Err(e) => {
+                return Err(ApiError::Refused {
+                    status: 503,
+                    body: ErrorBody::new(
+                        ErrorCode::Unavailable,
+                        format!("CoderHelm's folder can't be written: {e}"),
+                    ),
+                })
             }
         };
-        let t: Tokens = self.post_open(
-            "/api/runner/token/refresh",
-            &Refresh {
-                device_id: device_id.to_string(),
-                refresh_token: rt,
-            },
-        )?;
-        self.keep(&t).map_err(ApiError::Net)?;
+        // Another thread refreshed while this one waited.
+        if let Some(t) = self.held(stale) {
+            return Ok(t);
+        }
+        // Read only now: the program ahead saved a new one.
+        let mut sent = self.refresh_token()?;
+        let mut tries = 0;
+        let t: Tokens = loop {
+            let r = self.post_open(
+                "/api/runner/token/refresh",
+                &Refresh {
+                    device_id: device_id.to_string(),
+                    refresh_token: sent.clone(),
+                },
+            );
+            match r {
+                // Refused for now: an older CoderHelm program, which takes
+                // no turns, was first. Go on with the token it saves.
+                Err(e) if e.is(ErrorCode::Unavailable) && tries < 3 => {
+                    tries += 1;
+                    let saved = (0..4).find_map(|_| {
+                        std::thread::sleep(Duration::from_millis(250));
+                        self.refresh_token().ok().filter(|t| *t != sent)
+                    });
+                    match saved {
+                        Some(t) => sent = t,
+                        None => return Err(e),
+                    }
+                }
+                r => break r?,
+            }
+        };
+        self.keep_in_turn(&t).map_err(ApiError::Net)?;
         log::event("token_refreshed", &[]);
         Ok(t.access_token)
     }
 
-    fn token(&self, device_id: &str, fresh: bool) -> Result<String, ApiError> {
-        if !fresh {
-            if let Some(a) = self
-                .access
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
-                if a.until > Instant::now() {
-                    return Ok(a.token.clone());
-                }
+    /// The access token in memory, unless it ran out or is `stale`.
+    fn held(&self, stale: Option<&str>) -> Option<String> {
+        self.access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|a| a.until > Instant::now() && Some(a.token.as_str()) != stale)
+            .map(|a| a.token.clone())
+    }
+
+    /// The refresh token as saved.
+    fn refresh_token(&self) -> Result<String, ApiError> {
+        // A keychain that can't be read now (locked after a restart) isn't
+        // "not enrolled": the poll fails and is tried again, and says why.
+        match keystore::try_get(keystore::REFRESH) {
+            Ok(Some(rt)) => {
+                crate::unknown::set(crate::unknown::Check::Keychain, "", None);
+                Ok(rt)
             }
+            Ok(None) => Err(ApiError::NotEnrolled),
+            Err(why) => {
+                crate::unknown::set(crate::unknown::Check::Keychain, "", Some(&why));
+                Err(ApiError::Net(format!(
+                    "CoderHelm's sign-in couldn't be read: {why}"
+                )))
+            }
+        }
+    }
+
+    /// Whether the server no longer takes this machine's sign-in, though the
+    /// machine wasn't removed (it ran out, or its last answer was lost).
+    pub fn signed_out(&self, device_id: &str) -> bool {
+        matches!(
+            self.token(device_id, None),
+            Err(ApiError::Refused { status: 401, .. })
+        )
+    }
+
+    /// An access token; a new one when there is none, or only `stale`.
+    fn token(&self, device_id: &str, stale: Option<&str>) -> Result<String, ApiError> {
+        if let Some(t) = self.held(stale) {
+            return Ok(t);
         }
         if device_id.is_empty() {
             return Err(ApiError::NotEnrolled);
         }
-        self.refresh(device_id)
+        self.refresh(device_id, stale)
     }
 
     /// A runner route with the access token; refreshes once on 401. Every
@@ -258,9 +329,9 @@ impl Api {
         path: &str,
         body: &B,
     ) -> Result<T, ApiError> {
-        let mut fresh = false;
+        let mut stale: Option<String> = None;
         loop {
-            let tok = self.token(device_id, fresh)?;
+            let tok = self.token(device_id, stale.as_deref())?;
             let r = self
                 .http
                 .post(self.url(path))
@@ -271,9 +342,9 @@ impl Api {
                 .map_err(|e| ApiError::Net(e.without_url().to_string()))?;
             match Self::read::<T>(r) {
                 Err(ApiError::Refused { status: 401, body })
-                    if body.code == ErrorCode::Unauthorized && !fresh =>
+                    if body.code == ErrorCode::Unauthorized && stale.is_none() =>
                 {
-                    fresh = true;
+                    stale = Some(tok);
                 }
                 other => return other,
             }
@@ -283,9 +354,9 @@ impl Api {
     /// A runner route read with GET and the access token; refreshes once
     /// on 401.
     pub fn get<T: DeserializeOwned>(&self, device_id: &str, path: &str) -> Result<T, ApiError> {
-        let mut fresh = false;
+        let mut stale: Option<String> = None;
         loop {
-            let tok = self.token(device_id, fresh)?;
+            let tok = self.token(device_id, stale.as_deref())?;
             let r = self
                 .http
                 .get(self.url(path))
@@ -295,9 +366,9 @@ impl Api {
                 .map_err(|e| ApiError::Net(e.without_url().to_string()))?;
             match Self::read::<T>(r) {
                 Err(ApiError::Refused { status: 401, body })
-                    if body.code == ErrorCode::Unauthorized && !fresh =>
+                    if body.code == ErrorCode::Unauthorized && stale.is_none() =>
                 {
-                    fresh = true;
+                    stale = Some(tok);
                 }
                 other => return other,
             }
@@ -351,9 +422,9 @@ impl Api {
             Err(e) => e.into_bytes(),
         };
         let path = format!("/api/runner/runs/{}/evidence", seg(run_id));
-        let mut fresh = false;
+        let mut stale: Option<String> = None;
         loop {
-            let tok = self.token(dev, fresh)?;
+            let tok = self.token(dev, stale.as_deref())?;
             let r = self
                 .http
                 .post(self.url(&path))
@@ -365,9 +436,9 @@ impl Api {
                 .map_err(|e| ApiError::Net(e.without_url().to_string()))?;
             match Self::read(r) {
                 Err(ApiError::Refused { status: 401, body })
-                    if body.code == ErrorCode::Unauthorized && !fresh =>
+                    if body.code == ErrorCode::Unauthorized && stale.is_none() =>
                 {
-                    fresh = true;
+                    stale = Some(tok);
                 }
                 other => return other,
             }
@@ -484,6 +555,16 @@ mod tests {
         assert_eq!(
             classify(401, b(ErrorCode::DeviceRevoked)),
             ApiError::Wipe(WipeReason::DeviceRevoked)
+        );
+        // Ended by the server on its own: the person is told why. A server
+        // that says nothing more is read as before.
+        let ended: ErrorBody = serde_json::from_str(
+            r#"{"code":"device_revoked","message":"x","reason":"refresh_reused"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            classify(401, ended),
+            ApiError::Wipe(WipeReason::SignInReused)
         );
         assert_eq!(
             classify(403, b(ErrorCode::MemberRemoved)),
