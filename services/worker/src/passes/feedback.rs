@@ -3773,6 +3773,9 @@ async fn handle_wrong_repo(
         merged_note: None,
         attempt: None,
         voyage_item: Some(field(common::voyage_run::FIELD_VOYAGE_ITEM)).filter(|v| !v.is_empty()),
+        // A new run: the one step settles who it is for.
+        route_from: None,
+        started_by: None,
     });
 
     if state.config.ticket_queue_url.is_empty() {
@@ -4398,6 +4401,9 @@ fn run_ticket_message(
         merged_note: None,
         attempt: None,
         voyage_item: None,
+        // A new run: the one step settles who it is for.
+        route_from: None,
+        started_by: None,
     }
 }
 
