@@ -162,7 +162,7 @@ impl Again {
                 }
                 Err(why) => {
                     run.ok = false;
-                    run.note = why.into();
+                    run.note = why;
                 }
             }
         }
@@ -171,7 +171,7 @@ impl Again {
 
     /// Copies what git ignores in `fresh` (installed packages, builds) over
     /// the same places in the copy. In the sandbox: Claude writes there.
-    fn take_over(&self, fresh: &Path, brought: &[String]) -> Result<(), &'static str> {
+    fn take_over(&self, fresh: &Path, brought: &[String]) -> Result<(), String> {
         let args = [
             "ls-files",
             "-z",
@@ -203,6 +203,10 @@ impl Again {
         inner.push(copy.to_string_lossy().into());
         inner.extend(made.iter().map(|p| p.to_string()));
         let _ = home::private_dir(&self.scratch);
+        // Readable by name: on Linux the sandbox has a `/tmp` of its own,
+        // and the home folder may be in there.
+        let mut keep = crate::copies::guarded(&self.copy);
+        keep.push(fresh.clone());
         let argv = repro::wrap(
             &repro::Sandbox::detect(),
             &inner,
@@ -211,15 +215,40 @@ impl Again {
             &home::user_home(),
             &real(&home::root()),
             &[],
-            &crate::copies::guarded(&self.copy),
+            &keep,
         )
-        .ok_or("what it installed wasn't copied: there is no sandbox here")?;
+        .ok_or("what it installed wasn't copied: there is no sandbox here (bubblewrap isn't installed)")?;
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..]).current_dir(home::NO_REPO);
-        project::run_for(c, 900)
-            .is_some_and(|o| o.status.success())
-            .then_some(())
-            .ok_or("what it installed couldn't be copied into the run's copy")
+        match project::run_for(c, 900) {
+            Some(o) if o.status.success() => Ok(()),
+            Some(o) => Err(not_copied(&String::from_utf8_lossy(&o.stderr))),
+            None => Err("what it installed took over 15 minutes to copy".into()),
+        }
+    }
+}
+
+/// Why the copy step failed, from what it said: a sandbox this computer
+/// doesn't let start is told apart from a file that couldn't be copied.
+fn not_copied(said: &str) -> String {
+    // The run page takes short plain text, without the person's folders.
+    let home = home::user_home().to_string_lossy().to_string();
+    let plain = |l: &str| -> String {
+        let l = l.replace(&home, "~");
+        let shown = l.chars().filter(|c| c.is_ascii() && !c.is_control());
+        shown.take(120).collect()
+    };
+    let mut lines = said.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.clone().next().map(plain).unwrap_or_default();
+    match lines.find(|l| l.starts_with("bwrap:") || l.starts_with("sandbox-exec:")) {
+        Some(l) => format!(
+            "what it installed wasn't copied: this computer didn't let the sandbox start ({})",
+            plain(l)
+        ),
+        None if first.is_empty() => {
+            "what it installed couldn't be copied into the run's copy".into()
+        }
+        None => format!("what it installed couldn't be copied into the run's copy ({first})"),
     }
 }
 
@@ -263,6 +292,17 @@ mod tests {
         assert!(f.read("setup.sh").contains("edited"));
         assert_eq!(f.read("kept.txt"), "kept\n");
         assert!(!mainline::fresh_dir("run_1").exists());
+    }
+
+    #[test]
+    fn why_the_copy_failed_is_said() {
+        let refused = "bwrap: setting up uid map: Permission denied\n";
+        let why = not_copied(refused);
+        assert!(why.contains("didn't let the sandbox start"), "{why}");
+        assert!(why.contains("setting up uid map: Permission denied"));
+        let why = not_copied("cp: deps: No space left on device\n");
+        assert!(why.contains("No space left") && !why.contains("sandbox"));
+        assert!(not_copied("").ends_with("into the run's copy"));
     }
 
     #[test]

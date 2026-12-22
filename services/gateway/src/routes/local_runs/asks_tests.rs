@@ -231,6 +231,8 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
         v["person"]["allowed_commands"][0]["shape"], "pnpm test:e2e *",
         "{v}"
     );
+    let kept = v["person"]["allowed_commands"].as_array().unwrap().len();
+    assert_eq!(kept, 1, "the setup command isn't kept: {v}");
     assert_eq!(
         v["person"]["allowed_domains"][0]["host"], "npm.registry.larkspur.example",
         "{v}"
@@ -245,7 +247,8 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
         .await,
     )
     .await;
-    assert_eq!(mine["asks"].as_array().unwrap().len(), 2);
+    // The setup command's, the test command's and the host's.
+    assert_eq!(mine["asks"].as_array().unwrap().len(), 3);
     // A production-looking host can't be added for good.
     let (_, prod) = read(
         asks::ask(

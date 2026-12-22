@@ -386,6 +386,8 @@ fn a_later_round_that_adds_a_package_installs_it_in_the_session() {
     let prompt = r.did["prompt"].as_str().unwrap();
     assert!(prompt.contains("this branch changes package-lock.json, package.json"));
     assert!(prompt.contains("run_setup") && r.offers_setup());
+    // The sandbox opens only a cache folder that is there from the start.
+    assert_eq!(r.did["cache"], json!({"there": true, "open": true}));
     assert!(r.asks.is_empty());
 }
 

@@ -194,8 +194,8 @@ fn run(name: &str, change: &dyn Fn(&mut Value)) -> Did {
         .collect();
     settings["sandbox"]["filesystem"]["allowWrite"] = json!(dirs);
     let scratch = home::work_dir().join(".scratch/run_1");
-    home::private_dir(&scratch).unwrap();
-    profile::with_caches(&mut settings, &scratch);
+    let caches = profile::caches(&scratch).unwrap();
+    profile::with_caches(&mut settings, &caches);
     change(&mut settings);
     let (s, m) = (root.join("settings.json"), root.join("mcp.json"));
     std::fs::write(&s, settings.to_string()).unwrap();
@@ -210,7 +210,7 @@ fn run(name: &str, change: &dyn Fn(&mut Value)) -> Did {
         .env("PATH", path_with(&wt.join("bin")))
         .env("HOME", root.join("h"))
         .env("CLAUDE_CONFIG_DIR", root.join("c"))
-        .envs(profile::cache_env(&scratch))
+        .envs(profile::cache_env(&caches))
         .env(
             "ANTHROPIC_BASE_URL",
             format!("http://127.0.0.1:{}", model()),

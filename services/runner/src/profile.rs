@@ -565,9 +565,20 @@ pub fn plan_args(args: Vec<String>) -> Vec<String> {
 /// answered by asking the person (`crate::asks`).
 pub const PROMPT_TOOL: &str = "mcp__coderhelm__permission_prompt";
 
-/// Where package managers keep what they download, for a round that installs
-/// in Claude's sandbox: the person's own caches can't be written there.
-pub fn cache_env(dir: &Path) -> Vec<(String, String)> {
+/// The folder in a run's `scratch` for what package managers download, made
+/// now: the sandbox on Linux only opens a folder that is there when Claude
+/// starts. Its real path, as the sandbox compares it.
+pub fn caches(scratch: &Path) -> std::io::Result<PathBuf> {
+    let dir = scratch.join("cache");
+    crate::home::private_dir(scratch)?;
+    crate::home::private_dir(&dir)?;
+    dir.canonicalize()
+}
+
+/// Package managers keep their downloads in [`caches`]' folder, for a round
+/// that installs in Claude's sandbox: the person's own caches can't be
+/// written there.
+pub fn cache_env(caches: &Path) -> Vec<(String, String)> {
     [
         ("npm_config_cache", "npm"),
         ("npm_config_store_dir", "pnpm"),
@@ -580,20 +591,15 @@ pub fn cache_env(dir: &Path) -> Vec<(String, String)> {
         ("BUNDLE_USER_CACHE", "bundle"),
     ]
     .iter()
-    .map(|(k, d)| {
-        (
-            k.to_string(),
-            dir.join("cache").join(d).display().to_string(),
-        )
-    })
+    .map(|(k, d)| (k.to_string(), caches.join(d).display().to_string()))
     .collect()
 }
 
-/// The sandbox may write [`cache_env`]'s folders.
-pub fn with_caches(s: &mut Value, dir: &Path) {
+/// The sandbox may write [`caches`]' folder.
+pub fn with_caches(s: &mut Value, caches: &Path) {
     let fs = &mut s["sandbox"]["filesystem"];
     let mut w = fs["allowWrite"].as_array().cloned().unwrap_or_default();
-    w.push(json!(dir.join("cache").to_string_lossy()));
+    w.push(json!(caches.to_string_lossy()));
     fs["allowWrite"] = json!(w);
 }
 

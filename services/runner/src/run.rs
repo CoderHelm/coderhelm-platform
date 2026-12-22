@@ -1208,6 +1208,19 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             &run_allow,
         )
     };
+    // Where package managers keep what the session downloads.
+    let caches = match &again {
+        None => None,
+        Some(a) => match profile::caches(&a.scratch) {
+            Ok(dir) => Some(dir),
+            Err(_) => {
+                cleanup(&worktree);
+                let e = End::new(Outcome::NotReady, "R-DISK", None);
+                finish(ctx, c, shared, &e);
+                return e;
+            }
+        },
+    };
     let run_settings = if plan_round {
         profile::with_asks(prof.plan_settings(), &[])
     } else {
@@ -1220,10 +1233,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
         mine.apply(&mut s);
         crate::project::apply_settings(&mut s, &worktree, &ready);
-        if again.is_some() {
-            // Package managers keep their caches here, not in the person's.
-            let caches = home::work_dir().join(".scratch").join(&c.run_id);
-            profile::with_caches(&mut s, &caches);
+        if let Some(dir) = &caches {
+            profile::with_caches(&mut s, dir);
         }
         // Permission asks: what the rules don't settle is put to the
         // person, with their own hosts for this repository allowed.
@@ -1334,12 +1345,6 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         finish(ctx, c, shared, &e);
         return e;
     };
-    let caches = if ready.again {
-        let _ = home::private_dir(&scratch);
-        profile::cache_env(&scratch)
-    } else {
-        Vec::new()
-    };
     // Which program that is, asked away from the copy.
     let path = ready
         .env
@@ -1416,7 +1421,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             .env_clear()
             .envs(claude_env.clone())
             .envs(ready.env.iter().cloned())
-            .envs(caches.iter().cloned())
+            .envs(caches.iter().flat_map(|d| profile::cache_env(d)))
             .envs(crate::project::git_env(true))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -26,7 +26,17 @@ const packages = () =>
       }
     }),
   );
-const did = { before: packages(), said: [] };
+// Where npm keeps its downloads: there already, and open to the sandbox.
+const settings = JSON.parse(fs.readFileSync(args[args.indexOf("--settings") + 1], "utf8"));
+const caches = path.dirname(process.env.npm_config_cache || "/");
+const did = {
+  before: packages(),
+  said: [],
+  cache: {
+    there: caches !== "/" && fs.existsSync(caches),
+    open: (settings.sandbox.filesystem.allowWrite || []).includes(caches),
+  },
+};
 
 async function bridge() {
   const file = args[args.indexOf("--mcp-config") + 1];
