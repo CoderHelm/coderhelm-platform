@@ -867,7 +867,12 @@ impl World {
         if cfg!(target_os = "linux") {
             for tool in ["bwrap", "socat"] {
                 if on_path(tool).is_none() {
-                    write_exec(&self.bin_dir().join(tool), "#!/bin/sh\nexit 0\n");
+                    // The runner's git in a copy goes through bwrap: the
+                    // stand-in starts what follows `--`.
+                    write_exec(
+                        &self.bin_dir().join(tool),
+                        "#!/bin/sh\nwhile [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n[ $# -gt 1 ] || exit 0\nshift\nexec \"$@\"\n",
+                    );
                 }
             }
         }

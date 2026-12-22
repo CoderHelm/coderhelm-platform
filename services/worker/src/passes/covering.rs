@@ -425,7 +425,10 @@ pub async fn runs_for_pr(
             .table_name(&state.config.runs_table_name)
             .index_name("repo-index")
             .key_condition_expression("team_repo = :tr")
-            .filter_expression("pr_number = :n OR contains(pr_urls, :u)")
+            .filter_expression(format!(
+                "(pr_number = :n OR contains(pr_urls, :u)) AND {}",
+                common::pr_care::NOT_KEPT
+            ))
             .expression_attribute_values(":tr", attr_s(&format!("{team_id}#{repo_full}")))
             .expression_attribute_values(":n", attr_n(number))
             .expression_attribute_values(":u", attr_s(&url))

@@ -8,6 +8,8 @@
 //! - [`jira`]: a Jira ticket, through the team's Jira app, with a ledger of
 //!   what CoderHelm said there.
 //! - [`edit_own`]: a status comment a pass keeps by its own id.
+//! - [`keep_card`]: the one status comment of a pull request CoderHelm keeps
+//!   ready to merge.
 //! - [`reply_github`], [`reply_jira`], [`reply_review`]: a reply to a
 //!   person (their comment, their review comment, their question, their
 //!   instruction, a refusal). The words are written by the composer
@@ -350,6 +352,34 @@ pub async fn edit_own_asking(
         Say::status(slot, body).asks(asks.to_vec()),
     )
     .await
+}
+
+/// The one comment that says how a kept pull request stands
+/// (`common::pr_care::status_comment`), edited in place and never turned
+/// into a reply: people talk on that pull request, and each of their
+/// comments would otherwise bring a new one. `anew`: posted again in place
+/// of the old one, so the people on it hear of it once. The rounds of a
+/// kept pull request write no status of their own beside it
+/// (`clients::kept`). Returns the comment's id.
+pub async fn keep_card(
+    gh: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    old: u64,
+    body: &str,
+    anew: bool,
+) -> Result<u64, Error> {
+    if old != 0 && !anew && gh.edit_issue_comment(owner, repo, old, body).await.is_ok() {
+        return Ok(old);
+    }
+    // The comment is gone, or never was.
+    let v = gh.create_issue_comment(owner, repo, number, body).await?;
+    let id = v["id"].as_u64().unwrap_or(0);
+    if old != 0 && old != id {
+        let _ = gh.delete_issue_comment(owner, repo, old).await;
+    }
+    Ok(id)
 }
 
 /// Whether a login is CoderHelm's app (`coderhelm[bot]`, an install's own

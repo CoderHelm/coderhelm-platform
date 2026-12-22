@@ -152,10 +152,15 @@ pub enum Summary {
     },
     /// Tokens and time so far (self-reported: a label, never a score).
     Usage {
+        /// All input, cache reads included.
         input_tokens: u64,
         output_tokens: u64,
         turns: u32,
         minutes: u32,
+        /// The part of `input_tokens` read again from the cache. Absent
+        /// from a runner that doesn't tell them apart.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_tokens: Option<u64>,
     },
     /// The work so far, hashed as [`crate::upload::diff_hash`] does. The
     /// last one of the round must match the upload.

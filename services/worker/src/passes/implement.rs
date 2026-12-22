@@ -146,6 +146,10 @@ pub struct ImplementResult {
     /// The pass reached its deadline before the agent finished: what it
     /// wrote is committed on the branch, the rest of the work is not done.
     pub timed_out: bool,
+    /// The coder closed the step with its own account, not cut off by the
+    /// loop's deadline marker: a step that ended in its wrap-up window this
+    /// way finished what it was doing (`round::time_up`).
+    pub ended_by_itself: bool,
     pub conversation_log: Vec<serde_json::Value>,
     /// What the pass could read, looked up, and wrote as its evidence.
     pub evidence: super::proof::RunEvidence,
@@ -1055,6 +1059,36 @@ pub async fn run(
                 .get_ref(&msg.repo_owner, &msg.repo_name, branch)
                 .await
                 .unwrap_or_default();
+            // A fix written and never checked on its last edit: this step
+            // runs its checks and hands it to the push gate, no model call
+            // (`round::TimeUp::Check`). The one-attempt limit of a round on
+            // a check the sandbox can't run counts model attempts.
+            if !head.is_empty() && head == waiting.head && held.checks_owed {
+                tracing::info!(
+                    run_id,
+                    "The fix's checks run on its last edit before the push gate"
+                );
+                let _ = executor.write_executor.run_checks_impl().await;
+                let mut sandbox = executor
+                    .write_executor
+                    .sandbox_record
+                    .lock()
+                    .unwrap()
+                    .clone();
+                if !sandbox.refused_for_time {
+                    executor
+                        .write_executor
+                        .compare_with_before(&mut sandbox, held)
+                        .await;
+                }
+                let checks = executor
+                    .write_executor
+                    .check_results
+                    .lock()
+                    .unwrap()
+                    .clone();
+                return Ok(checked_alone(waiting.notes, checks, sandbox));
+            }
             if !head.is_empty() && head == waiting.head {
                 let mut sandbox = waiting.sandbox;
                 executor
@@ -1066,23 +1100,7 @@ pub async fn run(
                         run_id,
                         "The held fix's red checks were red before it: it goes to the push gate"
                     );
-                    return Ok(ImplementResult {
-                        files_modified: Vec::new(),
-                        timed_out: false,
-                        conversation_log: Vec::new(),
-                        evidence: super::proof::RunEvidence {
-                            notes: waiting.notes,
-                            checks: waiting.checks,
-                            sandbox,
-                            ..Default::default()
-                        },
-                        writes: Default::default(),
-                        outside_plan: Vec::new(),
-                        refused: Vec::new(),
-                        guarded: Vec::new(),
-                        owed: Vec::new(),
-                        description_rebuild: false,
-                    });
+                    return Ok(checked_alone(waiting.notes, waiting.checks, sandbox));
                 }
             }
         }
@@ -1472,6 +1490,7 @@ pub async fn run(
     let owed = std::mem::take(&mut *executor.write_executor.owed.lock().unwrap());
     let timed_out =
         reached_deadline(&closing, deadline, std::time::Instant::now()) || !owed.is_empty();
+    let ended_by_itself = ended_by_itself(&closing);
     if closing == crate::agent::anthropic::TIMED_OUT_REPLY {
         closing.clear();
     }
@@ -1570,6 +1589,7 @@ pub async fn run(
     Ok(ImplementResult {
         files_modified: files,
         timed_out,
+        ended_by_itself,
         conversation_log: conv_log,
         writes,
         outside_plan,
@@ -1592,6 +1612,41 @@ pub async fn run(
         },
         description_rebuild,
     })
+}
+
+/// A step on a held fix that made no model call: the fix's own account,
+/// the check lines and the sandbox's result, for the push gate.
+pub(crate) fn checked_alone(
+    notes: String,
+    checks: Vec<String>,
+    sandbox: super::proof::SandboxRecord,
+) -> ImplementResult {
+    ImplementResult {
+        files_modified: Vec::new(),
+        timed_out: false,
+        ended_by_itself: true,
+        conversation_log: Vec::new(),
+        evidence: super::proof::RunEvidence {
+            notes,
+            checks,
+            sandbox,
+            ..Default::default()
+        },
+        writes: Default::default(),
+        outside_plan: Vec::new(),
+        refused: Vec::new(),
+        guarded: Vec::new(),
+        owed: Vec::new(),
+        description_rebuild: false,
+    }
+}
+
+/// Whether a pass that ended with `closing` closed with its own account,
+/// rather than being cut off by the loop's deadline marker or saying
+/// nothing.
+pub(crate) fn ended_by_itself(closing: &str) -> bool {
+    let c = closing.trim();
+    !c.is_empty() && c != crate::agent::anthropic::TIMED_OUT_REPLY
 }
 
 /// How close to its deadline a pass that ended counts as cut short by it:
@@ -3800,15 +3855,21 @@ impl<'a> WriteToolExecutor<'a> {
         };
         let script = command_script_with(setup.as_deref(), command, dir);
         let started = std::time::Instant::now();
-        let ran = sandbox
-            .run_checks(
+        let shown = match dir {
+            Some(d) => format!("cd {d} && {command}"),
+            None => command.to_string(),
+        };
+        let ran = common::terminal::shown_as(
+            &shown,
+            sandbox.run_checks(
                 &source,
                 &script,
                 self.node_version.as_deref(),
                 self.terraform_version.as_deref(),
                 crate::clients::sandbox::step_deadline(self.deadline),
-            )
-            .await;
+            ),
+        )
+        .await;
         let secs = started.elapsed().as_secs();
         match ran {
             Ok(o) if o.ran => {

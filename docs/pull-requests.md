@@ -49,3 +49,32 @@ Both need the "view" capability. The team is always the session's; a record of a
 - Reading the list costs no GitHub requests: it reads the team's records, its runs on them (one batched read) and the reviewer's records, and reuses them for 10 seconds per installation and team.
 - The sync spends from the installation's shared GitHub budget as `sweep:dashboard_prs`: at most 60 requests an hour: at most 10 pages of 30 open pull requests and 5 pages of closed ones per organization each time, once an hour per team, once at install, and once when the page finds the team's first read never finished (an install from before this view): that ask is claimed so one goes out per ten minutes, and the page shows the read's progress, repositories read of all. It runs only while the budget leaves the runs their share.
 - Each webhook costs one read and one write of its record.
+
+## Getting any pull request ready to merge
+
+`common::pr_care` keeps one record per pull request (`PRCARE#<repo>#<number>` in the settings
+table): whether it is on, what CoderHelm is doing, what is red and whose fault that is, the tries
+per failure and the status comment's id.
+
+- **Start and stop** (`gateway/src/routes/pr_care.rs`): the dashboard, the API, the MCP tools and a
+  comment all go through `start` and `stop`. GitHub answers whether the person may: only
+  someone with write access can start it; who started it and the author can always stop it.
+  An answer (from the page, the API, the MCP tools or `@coderhelm <answer>`) passes the same checks
+  and goes on from where CoderHelm handed over; every later round is told it, under the rules. Forks, default and protected branches and archived repositories are
+  refused with the reason. A stop marks the record first, then cancels the run.
+- **Looks** (`worker/src/passes/pr_care.rs`): a webhook only queues a look. The look reads GitHub and
+  `pr_care::next` picks one thing: resolve the conflict, fix the checks, answer the review comments,
+  wait, or hand over. A sweep makes up for a webhook that never came.
+- **The work** is the same as on CoderHelm's own pull requests: the CI, feedback and conflict rounds,
+  on a run record marked `kept_pr`. Queries that look for CoderHelm's own pull requests leave those
+  records out (`pr_care::NOT_KEPT`).
+- **The gate** (`worker/src/clients/kept.rs` and `GitHubClient`): while such a run works, every write
+  to GitHub passes one check. Right before a push it reads the pull request, the
+  branch's protection, the head and last the record, and refuses when it is a fork or a protected
+  branch, when someone pushed, when the care is off, or when any of it can't be read. It also refuses
+  any forced update, a workflow file, and a change that makes a check ask less. Titles, labels, reviews, merges
+  and other branches can't be touched at all.
+- **Limits**: eight pushes, three tries at the same failure, two rounds over the same comments. Then
+  it hands over with what it tried. A person's push gives it a fresh start.
+- **Settings**: `PRCARE_MINE#<login>` (off until the person turns it on) and `PRCARE_REPO#<repo>`
+  (allowed until an admin forbids it).

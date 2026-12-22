@@ -788,7 +788,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             let dir = Some(t.join(&p.workdir))
                 .filter(|d| !p.workdir.is_empty() && d.is_dir())
                 .unwrap_or_else(|| t.clone());
-            match crate::project::capture(&dir) {
+            match crate::project::capture(&dir, Some(t)) {
                 Ok((env, _)) => {
                     ready.used.shell = runner_api::project::ShellChoice::Login;
                     ready.used.managers =
@@ -1912,6 +1912,16 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             natural_end(&parser, asked, &stderr)
         }
     });
+    // Nothing of a copy whose git folders moved goes anywhere.
+    if !matches!(end.code, "R-EPOCH-MOVED" | "R-WIPE") && crate::copies::any_moved(&run_root) {
+        crate::runlog::write(
+            &c.run_id,
+            "git",
+            "The copy's git folder isn't the one this run started with, so nothing was sent.",
+        );
+        log::event("git_moved", &[("run", &c.run_id)]);
+        end = End::new(Outcome::Failed, "R-GIT-MOVED", None);
+    }
     // Claude Code changed under the round (an update by hand or by a
     // package manager): say so rather than a bare failure.
     if matches!(end.code, "R-CLAUDE-EXITED" | "R-CLAUDE-ERROR") {

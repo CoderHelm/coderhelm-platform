@@ -1467,6 +1467,10 @@ pub struct RunRecord {
     /// Where the run may still move before coding (`can_move`, kept at
     /// the hand-off): `any`, `machine` (only a chosen machine) or empty.
     pub can_move: String,
+    /// What Claude used on the person's machine, on their own plan
+    /// (`machine_usage`): apart from the run's own tokens and cost, which
+    /// count the cloud alone and which every limit and bill reads.
+    pub machine_usage: runner_api::usage::MachineUsage,
 }
 
 impl RunRecord {
@@ -1540,8 +1544,28 @@ impl RunRecord {
             move_ask: serde_json::from_str(&gs(i, "move_ask")).ok(),
             cloud_code_started_at: gn(i, "cloud_code_started_at"),
             can_move: gs(i, "can_move"),
+            machine_usage: serde_json::from_str(&gs(i, "machine_usage")).unwrap_or_default(),
         }
     }
+}
+
+/// The run record's fields for a machine's tokens: the rounds as JSON, and
+/// their sums as numbers for lists and Analytics. None of them is a name a
+/// limit, a budget or a bill reads (`tokens_in`, `tokens_out`,
+/// `cache_read_tokens`, `cache_write_tokens`, `cost_usd`).
+pub fn machine_usage_sets(
+    u: &runner_api::usage::MachineUsage,
+) -> Vec<(&'static str, AttributeValue)> {
+    let num = |v: u64| AttributeValue::N(v.to_string());
+    vec![
+        (
+            "machine_usage",
+            s(&serde_json::to_string(u).unwrap_or_default()),
+        ),
+        ("machine_input_tokens", num(u.total.input_tokens)),
+        ("machine_cache_read_tokens", num(u.total.cache_read_tokens)),
+        ("machine_output_tokens", num(u.total.output_tokens)),
+    ]
 }
 
 /// A person's saved settings: none saved reads as the defaults; a saved

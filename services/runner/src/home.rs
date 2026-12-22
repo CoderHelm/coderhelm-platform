@@ -131,6 +131,10 @@ pub fn bin_dir() -> PathBuf {
 pub fn empty_gitconfig() -> PathBuf {
     state_dir().join("empty.gitconfig")
 }
+/// Where the runner asks programs about themselves: tools look for settings
+/// in the folder they start in and every folder above it, and here there is
+/// no repository and nothing above.
+pub const NO_REPO: &str = "/";
 /// The pause flag (`coderhelm pause`), read by the daemon every loop.
 pub fn pause_flag() -> PathBuf {
     state_dir().join("paused")

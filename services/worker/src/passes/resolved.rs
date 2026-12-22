@@ -208,6 +208,10 @@ pub async fn judge(
     if questions.is_empty() || settled.is_empty() {
         return vec![Verdict::Open; questions.len()];
     }
+    // The person's machine wrote these questions: compared by their words.
+    if provider.on_machine() {
+        return by_words(questions, settled);
+    }
     match crate::agent::anthropic::converse_json(
         &provider.client(),
         provider.judgment_model_id(),

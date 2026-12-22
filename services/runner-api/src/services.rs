@@ -392,12 +392,28 @@ pub fn image_registry(image: &str) -> String {
         .to_string()
 }
 
+/// An image reference in plain form: it starts with a letter or a digit (so
+/// it is never read as an option of a command) and holds only what a
+/// reference may.
+pub fn image_name_ok(image: &str) -> bool {
+    let i = image.trim();
+    i.len() <= 500
+        && i.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && i.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':' | '@'))
+}
+
+/// The first runner that starts local services through the allow list and
+/// the second check of the merged file. The server gives older ones no
+/// services (`gateway`'s poll).
+pub const MIN_RUNNER: &str = "0.1.17";
+
 /// The image is inside one of the team's registry patterns.
 pub fn image_allowed(image: &str, registries: &[String]) -> bool {
-    let repo = image_repository(image);
-    if repo.is_empty() || image.contains(char::is_whitespace) || image.contains('$') {
+    if !image_name_ok(image) {
         return false;
     }
+    let repo = image_repository(image);
     registries.iter().any(|p| {
         let p = p.trim().to_ascii_lowercase();
         if let Some(prefix) = p.strip_suffix('*') {

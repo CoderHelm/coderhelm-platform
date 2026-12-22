@@ -91,6 +91,9 @@ pub enum WorkerMessage {
     /// rides on the review-reminder tick.
     #[serde(rename = "stale_prs_preview")]
     StalePrsPreview(StalePrsPreviewMessage),
+    /// Look at a pull request CoderHelm keeps ready and start what it needs
+    /// next (`crate::pr_care`).
+    PrCare(PrCareMessage),
     /// A person asked, from For you, for CoderHelm's revert pull request of
     /// a merge that turned the default branch red or failed a deploy
     /// (`worker::passes::foryou_revert`). Never merged by CoderHelm.
@@ -602,7 +605,8 @@ impl WorkerMessage {
             | WorkerMessage::ReviewSweep
             | WorkerMessage::ReviewTidy(_)
             | WorkerMessage::CustomerGuard(_)
-            | WorkerMessage::StalePrsPreview(_) => f::REVIEW,
+            | WorkerMessage::StalePrsPreview(_)
+            | WorkerMessage::PrCare(_) => f::REVIEW,
             WorkerMessage::ForYouRevert(_) => f::RUN,
             WorkerMessage::SecurityEvent(_) => f::SECURITY,
             WorkerMessage::SkillSync(_) => f::SKILL_SYNC,
@@ -715,6 +719,7 @@ impl WorkerMessage {
             | WorkerMessage::ReviewTidy(_)
             | WorkerMessage::CustomerGuard(_)
             | WorkerMessage::StalePrsPreview(_)
+            | WorkerMessage::PrCare(_)
             | WorkerMessage::ForYouRevert(_)
             | WorkerMessage::SetupAnalyze(_)
             | WorkerMessage::SecurityEvent(_)
@@ -922,6 +927,16 @@ pub struct StalePrsPreviewMessage {
     /// What the activity was, in plain words ("a review").
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub activity: String,
+}
+
+/// One look at a kept pull request (`crate::pr_care`).
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct PrCareMessage {
+    pub team_id: String,
+    pub installation_id: u64,
+    /// `owner/name`.
+    pub repo: String,
+    pub number: u64,
 }
 
 /// A revert pull request asked for from For you.
@@ -1881,6 +1896,12 @@ pub struct FeedbackMessage {
     /// the next step (see `run_round`).
     #[serde(default)]
     pub round_attempt: u32,
+    /// The account of a feedback round's last step, which ended at its time
+    /// with no step left and its work on the WIP branch: this step checks
+    /// that work and lands it with these words, with no model call. Empty
+    /// for any other step.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checks_only: String,
     /// Set when the round adds fixes to (or takes major bumps out of) a
     /// security bundle's pull request: its tokens count as that security
     /// ticket's fix run (`crate::security_fixes`).

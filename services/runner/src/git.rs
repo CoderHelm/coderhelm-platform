@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use crate::home;
+use crate::{copies, home};
 
 /// The `-c` settings every runner git command carries.
 pub const SAFE_CONFIG: &[&str] = &[
@@ -23,20 +23,44 @@ pub const SAFE_CONFIG: &[&str] = &[
 
 /// A git command with the safe flags and environment.
 pub fn cmd(dir: Option<&Path>) -> Command {
-    let mut c = Command::new("git");
+    let mut args: Vec<String> = Vec::new();
     for kv in SAFE_CONFIG {
-        c.arg("-c").arg(kv);
+        args.extend(["-c".into(), kv.to_string()]);
     }
-    if let Some(d) = dir {
-        c.arg("-C").arg(d);
-    }
-    c.env("GIT_CONFIG_GLOBAL", home::empty_gitconfig())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+    // In a run's copy, git's folders come from the runner's own record.
+    let mut c = match dir.filter(|d| copies::in_work(d)) {
+        Some(d) => {
+            let mut c = match copies::of(d).filter(|c| !c.moved()) {
+                Some(copy) => copies::command(&copy, d, args),
+                None => {
+                    // Not a copy the runner knows, or not as it was made: no
+                    // repository at all.
+                    let mut c = Command::new("git");
+                    c.args(args).env("GIT_DIR", "/dev/null");
+                    c
+                }
+            };
+            // The runner's own folder isn't readable in the sandbox.
+            c.env("GIT_CONFIG_GLOBAL", "/dev/null");
+            c
+        }
+        None => {
+            let mut c = Command::new("git");
+            c.args(args);
+            if let Some(d) = dir {
+                c.arg("-C").arg(d);
+            }
+            c.env("GIT_CONFIG_GLOBAL", home::empty_gitconfig())
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_WORK_TREE");
+            c
+        }
+    };
+    c.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "/bin/false")
         .env("SSH_ASKPASS", "/bin/false")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_CONFIG")
         .env_remove("GIT_CONFIG_PARAMETERS")
@@ -234,13 +258,14 @@ pub fn add_worktree(
         clone,
         &["worktree", "add", "--force", "-B", branch, &wt, base_sha],
     )?;
-    Ok(())
+    copies::remember(worktree, base_sha)
 }
 
 pub fn remove_worktree(clone: &Path, worktree: &Path) -> Result<(), GitError> {
     let wt = worktree.to_string_lossy().to_string();
     let r = out(clone, &["worktree", "remove", "--force", &wt]);
     home::remove(worktree);
+    copies::forget(worktree);
     let _ = out(clone, &["worktree", "prune"]);
     r.map(|_| ())
 }
@@ -269,12 +294,41 @@ pub fn uncommitted(worktree: &Path) -> bool {
     !out(worktree, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty())
 }
 
+/// `git add -A` through `git`, without the repositories the run put in its
+/// copy ([`copies::nested`]).
+fn add_all(
+    worktree: &Path,
+    git: &dyn Fn(&[&str]) -> Result<String, GitError>,
+) -> Result<(), GitError> {
+    let nested = copies::nested(worktree)?;
+    copies::say_left_out(worktree, &nested);
+    for n in &nested {
+        git(&["update-index", "--force-remove", "--", n])?;
+    }
+    let left: Vec<String> = nested
+        .iter()
+        .map(|n| format!(":(top,exclude,literal){n}"))
+        .collect();
+    let mut args = vec!["add", "-A", "--", ":(top)"];
+    args.extend(left.iter().map(String::as_str));
+    git(&args).map(|_| ())
+}
+
 /// Commits whatever Claude left uncommitted (a checkpoint, or the end of a
 /// round). Returns whether a commit was made.
 pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, GitError> {
-    out(worktree, &["add", "-A"])?;
-    let status = out(worktree, &["status", "--porcelain"])?;
-    if status.trim().is_empty() {
+    add_all(worktree, &|args| out(worktree, args))?;
+    let staged = out(
+        worktree,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-ext-diff",
+            "--ignore-submodules=dirty",
+        ],
+    )?;
+    if staged.trim().is_empty() {
         return Ok(false);
     }
     let mut c = committing(worktree);
@@ -313,8 +367,12 @@ pub fn commits_between(worktree: &Path, base: &str, tip: &str) -> Result<Vec<Str
 pub fn snapshot(worktree: &Path, index_dir: &Path, message: &str) -> Result<String, GitError> {
     let fail = || GitError { class: "failed" };
     home::private_dir(index_dir).map_err(|_| fail())?;
-    let index = index_dir.join(format!("snapshot-{}.index", std::process::id()));
-    home::remove(&index);
+    // In a copy, git may write only the copy's own folder.
+    let own = copies::of(worktree).map(|c| c.own);
+    let index = own
+        .as_deref()
+        .unwrap_or(index_dir)
+        .join(format!("snapshot-{:016x}.index", rand::random::<u64>()));
     let with_index = |args: &[&str]| -> Result<String, GitError> {
         let mut c = cmd(Some(worktree));
         c.env("GIT_INDEX_FILE", &index).args(args);
@@ -330,14 +388,14 @@ pub fn snapshot(worktree: &Path, index_dir: &Path, message: &str) -> Result<Stri
         )
         .map(|s| PathBuf::from(s.trim()))
         .ok()
-        .filter(|p| p.is_file());
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()));
         match real.map(|r| std::fs::copy(r, &index)) {
             Some(Ok(_)) => {}
             _ => {
                 with_index(&["read-tree", "HEAD"])?;
             }
         }
-        with_index(&["add", "-A"])?;
+        add_all(worktree, &with_index)?;
         let tree = with_index(&["write-tree"])?;
         let head_tree = out(worktree, &["rev-parse", "HEAD^{tree}"])?
             .trim()
@@ -400,7 +458,7 @@ pub fn changes(worktree: &Path, commit: &str) -> Result<Vec<Change>, GitError> {
 
 /// A file's bytes at `commit`.
 pub fn blob(worktree: &Path, commit: &str, path: &str) -> Result<Vec<u8>, GitError> {
-    out_bytes(worktree, &["show", &format!("{commit}:{path}")])
+    out_bytes(worktree, &["cat-file", "blob", &format!("{commit}:{path}")])
 }
 
 /// A commit of everything in `repo` now (its HEAD, plus staged,

@@ -79,11 +79,6 @@ pub const REVIEW_FIX_MAX_STEPS: u32 = 3;
 /// unchanged failing assertion, each rebuilding the sandbox and reading
 /// its whole context again.
 pub const CI_FIX_MAX_STEPS: u32 = 3;
-/// The most invocations a round on a check the sandbox can't run (a
-/// preview, a browser, a visual comparison, a content service's data) may
-/// use: one attempt, then the failing assertion goes to a person
-/// ([`crate::round_step::sandbox_reach`]).
-pub const CI_ONLY_MAX_STEPS: u32 = 1;
 /// Steps in a row that saved nothing new on the round's WIP branch: a
 /// round with this many is at a dead end and stops.
 pub const MAX_IDLE_STEPS: u32 = 2;
@@ -377,20 +372,25 @@ impl Round {
         }
     }
 
-    /// Whether another invocation may continue this round: it is under its
-    /// ceiling and its steps still save work.
+    /// Whether another invocation may continue this round: under its
+    /// ceiling while its steps still save work. A CI fix round goes by the
+    /// same rule as the CI fix loop's cycles ([`ci_cycle_goes_on`]): past
+    /// its usual count (up to twice) while the last step saved work, so a
+    /// step's time running out never ends one that is getting somewhere.
+    /// Two steps in a row that saved nothing end any round.
     pub fn may_continue(&self) -> bool {
+        if self.kind == Kind::CiFix {
+            return ci_cycle_goes_on(self.attempt, self.max_steps(), self.idle);
+        }
         self.attempt < self.max_steps() && self.idle < MAX_IDLE_STEPS
     }
 
-    /// The most invocations this round may use: its kind's, or one for a
-    /// check the sandbox can't run.
+    /// The usual count of invocations for this round: its kind's. A check
+    /// the sandbox can't run (a preview, a browser, a visual comparison, a
+    /// content service's data) is judged by CI on a pushed fix, not by a
+    /// smaller count of steps: before, it had one step and went to a person.
     pub fn max_steps(&self) -> u32 {
-        if self.ci_only.trim().is_empty() {
-            self.kind.max_steps()
-        } else {
-            CI_ONLY_MAX_STEPS
-        }
+        self.kind.max_steps()
     }
 
     /// This round after a step that ended with its WIP branch at `head`: a
@@ -696,7 +696,7 @@ pub fn out_of_time(round: &Round, owed: &str) -> String {
         format!(
             "the {} used all {} steps a round may take",
             round.kind.label(),
-            round.max_steps()
+            round.attempt.max(round.max_steps())
         )
     };
     match owed.trim() {
@@ -723,6 +723,32 @@ pub fn errored(kind: Kind, error: &str) -> String {
 /// pull request open and says its last round didn't finish.
 pub fn may_resume(status: &str, pr_number: u64, incomplete: bool) -> bool {
     incomplete && pr_number > 0 && matches!(status, "completed" | "success")
+}
+
+/// Whether Retry goes on from the round `inc` instead of starting the
+/// ticket over: [`may_resume`], or a fix the round made and kept on its WIP
+/// branch (`inc.held`) on a run that ended waiting on a person or failed.
+/// Starting over threw that fix away.
+pub fn may_resume_kept(status: &str, pr_number: u64, inc: &Incomplete) -> bool {
+    may_resume(status, pr_number, true)
+        || (inc.held
+            && !inc.wip_branch.is_empty()
+            && pr_number > 0
+            && matches!(status, "needs_input" | "failed"))
+}
+
+/// Set on a run when a person's Retry sends it back to its red check: the
+/// worker gives the fix loop a fresh count of cycles and stalls once, and
+/// removes it. What the earlier fixes learned (`held_fix`) stays.
+pub const RETRY_RED_CI_FIELD: &str = "ci_retry_fresh";
+
+/// Whether Retry goes straight back to the red check on the run's own pull
+/// request, instead of starting the ticket over: the run stopped on red CI
+/// (`run_ending::Stop::RedCi`, code `red_ci`) with its pull request open.
+/// The checks already run on the head are read, not run again, and nothing
+/// is planned, built or reviewed again: only what was red is fixed.
+pub fn may_retry_red_ci(status: &str, pr_number: u64, ending_reason: &str) -> bool {
+    pr_number > 0 && status == "failed" && ending_reason.trim() == "red_ci"
 }
 
 /// The commits a round pushed and the files they changed, from a GitHub
@@ -918,6 +944,36 @@ fn settled_of(section: &str) -> (Vec<String>, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+
+    /// Retry of a run that stopped on red CI goes back to that check on the
+    /// same run; any other stop starts the ticket over as before.
+    #[test]
+    fn retry_of_a_red_ci_stop_goes_back_to_the_red_check() {
+        assert!(may_retry_red_ci("failed", 12, "red_ci"));
+        assert!(!may_retry_red_ci("failed", 0, "red_ci"), "no pull request");
+        assert!(!may_retry_red_ci("failed", 12, "error:timeout"));
+        assert!(!may_retry_red_ci("cancelled", 12, "red_ci"));
+    }
+
+    /// A fix a round made and kept on its WIP branch is gone on from by
+    /// Retry, whether the run ended waiting on a person or failed; a run
+    /// with nothing kept starts over as before.
+    #[test]
+    fn retry_goes_on_from_a_kept_fix() {
+        let now = chrono::Utc::now();
+        let mut round = Round::start(Kind::CiFix, 1, "abc", "Fix CI.", true, now);
+        round.wip_branch = wip_branch("feat/cart");
+        let kept = Incomplete::held(&round, "its checks hadn't run on its last edit", "t");
+        assert!(may_resume_kept("needs_input", 7, &kept));
+        assert!(may_resume_kept("failed", 7, &kept));
+        assert!(!may_resume_kept("needs_input", 0, &kept));
+        let left = Incomplete::of(&round, "out of time", "t");
+        assert!(!may_resume_kept("needs_input", 7, &left));
+        assert!(may_resume_kept("completed", 7, &left));
+        let resumed = kept.resume_round(now).expect("a round");
+        assert_eq!(resumed.wip_branch, "coderhelm-wip/feat/cart");
+    }
+
     use super::*;
     use chrono::TimeZone;
 
@@ -975,6 +1031,27 @@ mod tests {
         // doesn't spend a step.
         let fresh = Round::start(Kind::ReviewFix, 1, "", "", true, now());
         assert_eq!(fresh.parked(false).attempt, 1);
+    }
+
+    #[test]
+    fn a_ci_fix_round_goes_past_its_usual_steps_while_they_save_work() {
+        let mut r = Round::start(Kind::CiFix, 1, "", "", true, now());
+        r.ci_only = "on the preview in a browser".into();
+        r.last_head = "h0".into();
+        let mut steps = 1;
+        while r.may_continue() {
+            r = r.stepped(&format!("h{steps}")).parked(true).resumed(now());
+            steps += 1;
+            if steps > 20 {
+                break;
+            }
+        }
+        // Every step saved work: twice the usual count, never one step.
+        assert_eq!(r.attempt, CI_FIX_MAX_STEPS * 2);
+        let mut idle = Round::start(Kind::CiFix, 1, "", "", true, now());
+        idle.last_head = "h0".into();
+        idle = idle.stepped("h0").parked(true).resumed(now()).stepped("h0");
+        assert!(!idle.may_continue(), "two steps that saved nothing");
     }
 
     #[test]
