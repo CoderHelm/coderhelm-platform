@@ -14297,6 +14297,26 @@ mod at_time_tests {
         }
     }
 
+    /// A person's Retry of a red CI stop removes the fields this loop
+    /// counts by: the last failure's signature and the test ledger. With
+    /// the signature kept, the first cycle after Retry was already a
+    /// repeat, and one push with the same error ended it as stalled.
+    #[test]
+    fn after_a_retry_the_same_failure_is_not_yet_a_repeat() {
+        let removes = run_round::RETRY_RED_CI_REMOVES;
+        assert!(removes.contains(&crate::passes::push_checks::LEDGER_FIELD));
+        assert!(removes.contains(&"last_error_sig"));
+        assert!(include_str!("resume.rs")
+            .contains(".projection_expression(\"last_error_sig, stall_count, last_fix_noop\")"));
+        let sig = ci_failure_signature("Error: heading contrast 3.1 is below 4.5");
+        // As the record is after Retry: no signature, no count.
+        assert_eq!(stall_decision("", 0, &sig, false), (0, false));
+        // As it was with only the count reset: a repeat at once, and the
+        // next cycle with the same error stopped the loop.
+        assert_eq!(stall_decision(&sig, 0, &sig, false), (1, false));
+        assert_eq!(stall_decision(&sig, 1, &sig, false), (2, true));
+    }
+
     /// Every ending of the CI fix loop and of the run guard is decided in
     /// `common::endings`: who acts next and what a person reads. A new
     /// variant fails here until it is.
