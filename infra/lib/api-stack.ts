@@ -19,11 +19,15 @@ import * as ses from "aws-cdk-lib/aws-ses";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as scheduler from "aws-cdk-lib/aws-scheduler";
+import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
 import { ResolvedConfig } from "./config";
 import { repoPath } from "./paths";
 import { grantOwnAccountRead } from "./own-account-read";
 import { Hybrid } from "./hybrid";
+import { FrontDoor, originDistributions, originKeyHeader, originParameters, useFrontDoor } from "./edge/front-door";
+import { ApiFront } from "./edge/api-front";
+import { FirewallStack } from "./edge/firewall-stack";
 import { ApiRoute, apiRoutesFor, GITHUB_OIDC_AUDIENCE, GITHUB_OIDC_ISSUER } from "./api-routes";
 import { serviceEnvironment, modelPolicyStatements, publicUrlReadStatement, recordNameIn, setupEnvironment, setupStatements, updaterInvokeStatement, weeklySummaryScheduled, reachStatements, REACH_PREFIX_ENV } from "./service-env";
 import { MailRelay, relaySendStatement } from "./mail-relay";
@@ -48,6 +52,8 @@ interface ApiStackProps extends cdk.StackProps {
   testsTable: dynamodb.TableV2;
   waitlistTable: dynamodb.TableV2;
   bucket: s3.Bucket;
+  /** The firewall for the API's domain and the fallback site (lib/edge), when it is attached. */
+  firewall?: FirewallStack;
 }
 
 export class ApiStack extends cdk.Stack {
@@ -1028,10 +1034,29 @@ export class ApiStack extends cdk.Stack {
       });
     }
 
+    // The front door's key (lib/edge/front-door.ts). A self-hosted install has
+    // the function and nothing else until an AWS admin adds the firewall; the
+    // hosted deployment has it once its origin lock is on.
+    const originLock = cfg.edge.originLock;
+    let frontDoor: FrontDoor | undefined;
+    if (!cfg.split || originLock !== "off") {
+      frontDoor = new FrontDoor(this, "FrontDoor", cfg);
+      useFrontDoor(this.gatewayFunction, cfg, "api");
+    }
+    if (originLock !== "off") {
+      new ssm.StringParameter(this, "OriginMode", {
+        parameterName: `${originParameters(cfg.prefix)}mode`,
+        stringValue: originLock,
+        description: "CoderHelm: what the gateway does with a request that didn't come through CloudFront",
+      });
+      originKeyHeader(this, cfg);
+      this.node.findChild("OriginKey").node.addDependency(frontDoor!);
+    }
+
     // The hosted side of hybrid: Route 53 rights for {name}.<zone> and the
     // fallback page for every unclaimed name (lib/hybrid.ts).
     if (cfg.hybrid) {
-      this.hybrid = new Hybrid(this, "Hybrid", { cfg, httpApi, gatewayFunction: this.gatewayFunction });
+      this.hybrid = new Hybrid(this, "Hybrid", { cfg, httpApi, gatewayFunction: this.gatewayFunction, webAclArn: props.firewall?.arnFor(this) });
       // Every 15 min: each {name}.<zone> still points only where CoderHelm
       // put it and still reaches its own install; the worker parks any that
       // don't (common::hybrid::name_check).
@@ -1089,16 +1114,34 @@ export class ApiStack extends cdk.Stack {
         domainName: customDomain,
       });
 
+      // CloudFront in front of the API (lib/edge/api-front.ts). The domain's
+      // record is one record either way: moving it, and moving it back, is
+      // one change, and API Gateway's own custom domain stays for the way back.
+      const front =
+        cfg.edge.apiFront === "none"
+          ? undefined
+          : new ApiFront(this, "ApiFront", { cfg, httpApi, certificate, domainName: apiDomain, webAclArn: props.firewall?.arnFor(this) });
+      const live = front && cfg.edge.apiFront === "live";
       new route53.ARecord(this, "ApiAliasRecord", {
         zone: hostedZone,
         recordName: recordNameIn(apiDomain, cfg.split.zone),
         target: route53.RecordTarget.fromAlias(
-          new route53Targets.ApiGatewayv2DomainProperties(
-            customDomain.regionalDomainName,
-            customDomain.regionalHostedZoneId
-          )
+          live
+            ? new route53Targets.CloudFrontTarget(front.distribution)
+            : new route53Targets.ApiGatewayv2DomainProperties(
+                customDomain.regionalDomainName,
+                customDomain.regionalHostedZoneId
+              )
         ),
       });
+      // Only once the domain points at it may a request be refused for not
+      // having come through it.
+      if (live && originLock !== "off") {
+        originDistributions(this, cfg, "api", [
+          front.distribution.distributionId,
+          ...(this.hybrid ? [this.hybrid.fallback.distributionId] : []),
+        ]);
+      }
 
       new cdk.CfnOutput(this, "ApiCustomDomainUrl", {
         value: `https://${apiDomain}`,

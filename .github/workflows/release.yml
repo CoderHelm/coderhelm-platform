@@ -363,7 +363,9 @@ jobs:
           export CODERHELM_COMMIT CODERHELM_RELEASED_AT
           CODERHELM_DASHBOARD_DIR="$RUNNER_TEMP/dash" node dist/lib/native/build.js "$TAG" "$RUNNER_TEMP/native"
           pip install --quiet cfn-lint==1.58.0
-          cfn-lint -i W3005 -i W2531 -- "$RUNNER_TEMP/native/coderhelm.json" "$RUNNER_TEMP/native/access.json" "$RUNNER_TEMP/native"/stacks/*.json
+          # The optional firewall an AWS admin adds beside an install (lib/edge/addon.ts).
+          node dist/lib/edge/addon.js ../dist
+          cfn-lint -i W3005 -i W2531 -- ../dist/coderhelm-firewall.json "$RUNNER_TEMP/native/coderhelm.json" "$RUNNER_TEMP/native/access.json" "$RUNNER_TEMP/native"/stacks/*.json
           cp "$RUNNER_TEMP/native/coderhelm.json" ../dist/coderhelm.json
           tar -czf ../dist/coderhelm-native.tar.gz -C "$RUNNER_TEMP/native" access.json stacks assets
       # The release notes say what this release changes about permissions:
@@ -396,7 +398,7 @@ jobs:
           extra=""
           [ -f dist/whats-new.json ] && extra="whats-new.json"
           # shellcheck disable=SC2086 # extra is one name or none
-          (cd dist && sha256sum gateway.zip worker.zip mcp-proxy.zip dashboard.tar.gz source.tar.gz coderhelm-selfhost.tgz install.sh coderhelm.json coderhelm-native.tar.gz models.json coderhelm-log-reader.yaml coderhelm-log-reader-update.yaml coderhelm-aws-access.yaml coderhelm-bedrock-export.yaml $extra > SHA256SUMS)
+          (cd dist && sha256sum gateway.zip worker.zip mcp-proxy.zip dashboard.tar.gz source.tar.gz coderhelm-selfhost.tgz install.sh coderhelm.json coderhelm-native.tar.gz models.json coderhelm-log-reader.yaml coderhelm-log-reader-update.yaml coderhelm-aws-access.yaml coderhelm-bedrock-export.yaml coderhelm-firewall.json $extra > SHA256SUMS)
           cat dist/SHA256SUMS
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -476,6 +478,7 @@ jobs:
             dist/coderhelm-log-reader-update.yaml
             dist/coderhelm-aws-access.yaml
             dist/coderhelm-bedrock-export.yaml
+            dist/coderhelm-firewall.json
 
       # A published release's files are never replaced (and with immutable
       # releases on, GitHub refuses any upload to one): a re-run confirms the
@@ -543,6 +546,7 @@ jobs:
           # file, in parallel, the parent coderhelm.json last).
           L="$RUNNER_TEMP/publish-list" && : > "$L"
           for f in coderhelm-log-reader.yaml coderhelm-log-reader-update.yaml coderhelm-aws-access.yaml coderhelm-bedrock-export.yaml; do printf '%s\t%s\t%s\n' "dist/$f" "launch/$TAG/$f" text/yaml >> "$L"; done
+          printf '%s\t%s\t%s\n' dist/coderhelm-firewall.json "launch/$TAG/coderhelm-firewall.json" application/json >> "$L"
           # The native files, each checked against the sha256 coderhelm.json pins, then the parent last.
           mkdir -p "$RUNNER_TEMP/native" && tar -xzf dist/coderhelm-native.tar.gz -C "$RUNNER_TEMP/native"
           # shellcheck disable=SC2016 # JavaScript, not shell

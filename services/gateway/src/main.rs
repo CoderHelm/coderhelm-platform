@@ -112,6 +112,9 @@ async fn main() -> Result<(), Error> {
     // Where this deployment's dashboard and API are (config, or SSM).
     common::public_urls::init(timed!(common::public_urls::ssm)).await;
 
+    // The key CloudFront adds to what it forwards (middleware::origin).
+    middleware::origin::init(timed!(common::public_urls::ssm), lambda_client.clone());
+
     // Load secrets from Secrets Manager
     let secrets_name =
         std::env::var("SECRETS_NAME").unwrap_or_else(|_| "coderhelm/prod/secrets".to_string());
@@ -2832,9 +2835,12 @@ fn build_app(state: Arc<AppState>) -> Router {
                 next.run(req).await
             },
         ))
-        // Cross-origin answers for browsers (middleware::cors): outermost,
-        // so preflights are answered before routing.
+        // Cross-origin answers for browsers (middleware::cors): outside the
+        // routes, so preflights are answered before routing.
         .layer(axum_middleware::from_fn(middleware::cors::cors))
+        // Did it come through CloudFront (middleware::origin)? Before
+        // anything reads the request, and the key goes no further.
+        .layer(axum_middleware::from_fn(middleware::origin::guard))
         // Outermost: every request runs within its invocation's deadline,
         // and one that runs out of time logs its route and where the time
         // went, and answers 503 (middleware::deadline).

@@ -14,6 +14,8 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as sqs from "aws-cdk-lib/aws-sqs";
 import { Construct } from "constructs";
 import { ResolvedConfig } from "./config";
+import { FirewallStack } from "./edge/firewall-stack";
+import { originDistributions, originKeyHeader, useFrontDoor } from "./edge/front-door";
 import { repoPath } from "./paths";
 import { serviceEnvironment, modelPolicyStatements, publicUrlReadStatement, recordNameIn } from "./service-env";
 
@@ -34,6 +36,8 @@ interface StreamingStackProps extends cdk.StackProps {
   ticketQueue: sqs.IQueue;
   /** Outbound webhook events (a route this function serves may emit one). */
   webhookQueue: sqs.IQueue;
+  /** The firewall for the stream's domain (lib/edge), when it is attached. */
+  firewall?: FirewallStack;
 }
 
 export class StreamingStack extends cdk.Stack {
@@ -301,10 +305,12 @@ export class StreamingStack extends cdk.Stack {
         {
           domainNames: [streamDomain],
           certificate,
+          webAclId: props.firewall?.arnFor(this),
           defaultBehavior: {
             origin: new origins.HttpOrigin(fnUrlDomain, {
               protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY,
               originSslProtocols: [cloudfront.OriginSslPolicy.TLS_V1_2],
+              customHeaders: originKeyHeader(this, cfg),
             }),
             viewerProtocolPolicy:
               cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
@@ -317,6 +323,12 @@ export class StreamingStack extends cdk.Stack {
           httpVersion: cloudfront.HttpVersion.HTTP2_AND_3,
         }
       );
+
+      // Requests that didn't come through this distribution (lib/edge/front-door.ts).
+      if (cfg.edge.originLock !== "off") {
+        useFrontDoor(this.streamingFunction, cfg, "stream");
+        originDistributions(this, cfg, "stream", [distribution.distributionId]);
+      }
 
       // DNS: the stream domain → CloudFront
       new route53.ARecord(this, "StreamAliasRecord", {

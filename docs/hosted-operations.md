@@ -37,6 +37,10 @@ To move it (once):
 
 Rotating the master key changes every install's derived keys, so it needs key versioning first. Don't rotate it by replacing the value.
 
+## Edge protection
+
+The firewall, CloudFront in front of the API, and the check that requests came through it: [edge protection](./edge-protection.md).
+
 ## Stack termination protection
 
 Every hosted stack has termination protection. To delete one on purpose, turn it off first:
