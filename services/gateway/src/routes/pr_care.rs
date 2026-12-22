@@ -820,7 +820,8 @@ pub struct CareAnswer {
     pub reason: Option<String>,
     /// The care in full: the run that works on it, the checks red because of
     /// the pull request (`red`) and on the base branch too (`red_on_base`),
-    /// what it needs from a person (`needs`) and what it tried.
+    /// what it needs from a person (`needs`), what it tried, and why a fix
+    /// that is written isn't pushed yet (`unpushed`).
     #[schema(value_type = Option<Object>, example = json!({
         "state": "on",
         "status": "Fixing the failing checks",
