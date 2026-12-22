@@ -32,7 +32,7 @@ use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use common::chat_apps::store::{self, AppSource, Channel, Conn, Group, Secrets, Status};
+use common::chat_apps::store::{self, AppSource, Channel, Conn, Secrets, Status};
 use common::chat_apps::turn::{Turn, What};
 use common::chat_apps::{slack, teams, Platform};
 use common::plugins::kv;
@@ -189,7 +189,7 @@ pub async fn client<'a>(
     };
     if let Err(e) = store::save_conn(&kv, team, S, &c, Some(rev)).await {
         // Both tokens work until they end; the next call renews again.
-        warn!(error = %e.message, "Slack: the renewed token wasn't kept");
+        warn!(error = %e.error, "Slack: the renewed token wasn't kept");
     }
     Ok(slack(new.token))
 }
@@ -279,7 +279,7 @@ pub async fn set_group(state: &AppState, team: &str, what: &What) -> Result<(), 
         }
         match store::save_conn(&kv, team, Platform::Teams, &c, Some(rev)).await {
             Err(e) if e.code == common::plugins::code::CONFLICT => continue,
-            r => return r.map_err(|e| e.message),
+            r => return r.map_err(|e| e.error),
         }
     }
     Err("the connection kept changing".into())
@@ -315,7 +315,7 @@ pub async fn mark_removed(state: &AppState, team: &str, p: Platform, app: &str, 
         ..c
     };
     if let Err(e) = store::save_conn(&kv, team, p, &c, Some(rev)).await {
-        warn!(error = %e.message, "Chat apps: an ended connection wasn't marked");
+        warn!(error = %e.error, "Chat apps: an ended connection wasn't marked");
     }
     info!(
         team_id = team,
@@ -581,12 +581,12 @@ fn store_down(e: impl std::fmt::Display) -> Refusal {
 }
 
 fn refused(r: common::plugins::Refusal) -> Refusal {
-    let status = match r.code.as_str() {
+    let status = match r.code {
         c if c == common::plugins::code::CONFLICT => StatusCode::CONFLICT,
-        c if c == common::plugins::code::STORE => return store_down(r.message),
+        c if c == common::plugins::code::STORE => return store_down(r.error),
         _ => StatusCode::CONFLICT,
     };
-    refuse(status, &r.message)
+    refuse(status, &r.error)
 }
 
 pub async fn audit(state: &AppState, claims: &Claims, action: &str, detail: String) {

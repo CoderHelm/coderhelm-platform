@@ -763,7 +763,7 @@ async fn another_team_cannot_take_the_workspace() {
 
 #[tokio::test]
 async fn a_person_links_the_account_they_sign_in_to_and_no_other() {
-    let w = World::bare().await;
+    let w = &World::bare().await;
     w.connect(TEAM, "USER#mara").await;
     let link = |c: String| async move {
         w.trip("/auth/chat/slack/link", "/auth/chat/slack/linked", &c)
