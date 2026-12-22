@@ -25,6 +25,7 @@ pub fn wipe(reason: &str, everything: bool) {
         home::state_dir().join("history"),
         home::repos_dir(),
         home::run_dir(),
+        home::setup_dir(),
         home::runs_state_dir(),
         home::claude_dir(),
         home::reports_dir(),

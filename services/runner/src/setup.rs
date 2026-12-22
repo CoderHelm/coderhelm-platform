@@ -9,7 +9,7 @@
 //! of a file's contents leaves the machine.
 //!
 //! At each run, [`mirror`] re-reads the picked items, scans them
-//! (`runner_api::setup`) and copies them into the run folder:
+//! (`runner_api::setup`) and copies them into the run's own files:
 //!
 //! - skills into a plugin folder the runner writes (`--plugin-dir`): only
 //!   `SKILL.md`, `references/` and, if the person allowed it, `scripts/`
@@ -259,6 +259,22 @@ pub fn script_ok(text: &str) -> bool {
     }
 }
 
+/// The commands that run a picked script: its path, or its interpreter and
+/// its path, with or without arguments.
+fn script_rules(script: &Path) -> Vec<Value> {
+    let p = script.to_string_lossy();
+    let by: &[&str] = match script.extension().and_then(|e| e.to_str()) {
+        Some("sh") => &["", "bash ", "sh "],
+        Some("py") => &["", "python3 ", "python "],
+        Some("js" | "mjs" | "cjs") => &["", "node "],
+        _ => &[""],
+    };
+    by.iter()
+        .flat_map(|b| [format!("Bash({b}{p})"), format!("Bash({b}{p} *)")])
+        .map(|r| json!(r))
+        .collect()
+}
+
 fn hash16(parts: &[(String, String)]) -> String {
     let mut h = Sha256::new();
     for (p, t) in parts {
@@ -504,6 +520,8 @@ fn memory_for(claude: &Path, repo: &str) -> Option<String> {
 pub struct Mirrored {
     /// The plugin folder holding the mirrored skills (`--plugin-dir`).
     pub plugin_dir: Option<PathBuf>,
+    /// The scripts of the skills whose scripts the person picked.
+    pub scripts: Vec<PathBuf>,
     /// `--agents` JSON.
     pub agents: Option<Value>,
     /// The second MCP config file (`--mcp-config`).
@@ -528,6 +546,10 @@ impl Mirrored {
             a.push(f.to_string_lossy().into());
         }
         if let Some(d) = &self.plugin_dir {
+            // A run reads only its working folders: without this one, a
+            // skill's text loads and its references don't open.
+            a.push("--add-dir".into());
+            a.push(d.to_string_lossy().into());
             a.push("--plugin-dir".into());
             a.push(d.to_string_lossy().into());
         }
@@ -552,6 +574,23 @@ impl Mirrored {
             if let Some(h) = settings["sandbox"]["network"]["allowedDomains"].as_array_mut() {
                 h.extend(self.hosts.iter().map(|r| json!(r)));
             }
+        }
+        // The copied skills: opened by this run only, and never changed.
+        if let Some(dir) = &self.plugin_dir {
+            let dir = dir.to_string_lossy();
+            if let Some(d) = settings["permissions"]["deny"].as_array_mut() {
+                d.push(json!(format!("Edit(/{dir}/**)")));
+            }
+            for k in ["denyWrite", "allowRead"] {
+                let list = &mut settings["sandbox"]["filesystem"][k];
+                match list.as_array_mut() {
+                    Some(l) => l.push(json!(dir)),
+                    None => *list = json!([dir]),
+                }
+            }
+        }
+        if let Some(a) = settings["permissions"]["allow"].as_array_mut() {
+            a.extend(self.scripts.iter().flat_map(|p| script_rules(p)));
         }
         // Auto memory is read, never written, by a run.
         settings["autoMemoryEnabled"] = json!(false);
@@ -643,7 +682,10 @@ pub fn mirror_at(
     // Skills.
     let all = skill_dirs(claude);
     let mut total: u64 = 0;
-    let plugin = run_dir.join("setup-plugin");
+    // Never in the run folder: every run is denied that one.
+    let copies = home::setup_dir().join(run_dir.file_name().unwrap_or_default());
+    home::remove(&copies);
+    let plugin = copies.join("my-setup");
     for id in &pick.skills {
         let Some(s) = all.iter().find(|s| &s.id == id) else {
             m.used.dropped.push(Dropped {
@@ -678,8 +720,16 @@ pub fn mirror_at(
         }
         let dest = plugin.join("skills").join(&s.name);
         let mut wrote = true;
+        let mut copied = Vec::new();
         for (rel, text) in &texts {
-            wrote &= home::write_private(&dest.join(rel), text.as_bytes()).is_ok();
+            let to = dest.join(rel);
+            wrote &= home::write_private(&to, text.as_bytes()).is_ok();
+            if rel.starts_with("scripts/") {
+                use std::os::unix::fs::PermissionsExt;
+                let own = std::fs::Permissions::from_mode(0o700);
+                wrote &= std::fs::set_permissions(&to, own).is_ok();
+                copied.push(to);
+            }
         }
         if !wrote {
             m.used.dropped.push(Dropped {
@@ -688,6 +738,7 @@ pub fn mirror_at(
             });
             continue;
         }
+        m.scripts.extend(copied);
         total += size;
         let h = hash16(&texts);
         let changed = prev.get(id).is_some_and(|p| p != &h);
@@ -880,16 +931,88 @@ fn save_hashes(h: &BTreeMap<String, String>) {
 pub struct Usage {
     pub calls: BTreeMap<String, u32>,
     pub failed: BTreeMap<String, String>,
+    /// The copied skills' folder.
+    skills: Option<PathBuf>,
+    /// Files of it a tool call opens, by the call's id.
+    opening: BTreeMap<String, Vec<PathBuf>>,
+    /// Files of it the run was refused.
+    shut: std::collections::BTreeSet<PathBuf>,
 }
 
 impl Usage {
+    pub fn of(plugin_dir: Option<&Path>) -> Self {
+        Usage {
+            skills: plugin_dir.map(|d| d.join("skills")),
+            ..Usage::default()
+        }
+    }
+
+    /// Whether the run's tools could open the copied skills' files. Only a
+    /// file that is there counts: one a skill names and doesn't have isn't
+    /// the run's doing.
+    fn feed_skills(&mut self, v: &Value) {
+        let Some(dir) = &self.skills else {
+            return;
+        };
+        for c in v["message"]["content"].as_array().into_iter().flatten() {
+            if c["type"] == "tool_use" {
+                let input = &c["input"];
+                let said = match c["name"].as_str() {
+                    Some("Read") => vec![input["file_path"].as_str().unwrap_or("")],
+                    Some("Bash") => input["command"]
+                        .as_str()
+                        .unwrap_or("")
+                        .split(|x: char| x.is_whitespace() || "\"';|&()<>".contains(x))
+                        .collect(),
+                    _ => continue,
+                };
+                let files: Vec<PathBuf> = said
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .filter(|p| p.starts_with(dir) && p.is_file())
+                    .collect();
+                if let (Some(id), false) = (c["id"].as_str(), files.is_empty()) {
+                    self.opening.insert(id.to_string(), files);
+                }
+            } else if c["type"] == "tool_result" {
+                let Some(files) = self.opening.remove(c["tool_use_id"].as_str().unwrap_or(""))
+                else {
+                    continue;
+                };
+                let said = c["content"].to_string().to_ascii_lowercase();
+                // A script that ran and failed isn't one the run was refused.
+                let refused = c["is_error"] == true
+                    && [
+                        "denied",
+                        "not permitted",
+                        "permission",
+                        "is outside",
+                        "no such file",
+                    ]
+                    .iter()
+                    .any(|w| said.contains(w));
+                for f in files {
+                    if refused {
+                        self.shut.insert(f);
+                    } else {
+                        self.shut.remove(&f);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn feed(&mut self, line: &str) {
-        if !line.contains("mcp") {
+        let skills = self.skills.is_some() && line.contains("\"tool_");
+        if !skills && !line.contains("mcp") {
             return;
         }
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        if skills {
+            self.feed_skills(&v);
+        }
         if v["type"] == "system" && v["subtype"] == "init" {
             for s in v["mcp_servers"].as_array().into_iter().flatten() {
                 let name = s["name"].as_str().unwrap_or("");
@@ -917,8 +1040,25 @@ impl Usage {
     }
 
     /// The round's `setup_used`, with the calls counted and failed servers
-    /// moved to `dropped`.
+    /// moved to `dropped`, as are skills the run couldn't open a file of.
     pub fn settle(&self, mut used: SetupUsed) -> SetupUsed {
+        for f in &self.shut {
+            let Some(rel) = self.skills.as_ref().and_then(|d| f.strip_prefix(d).ok()) else {
+                continue;
+            };
+            let mut parts = rel.components();
+            let name = parts
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .unwrap_or_default();
+            if let Some(i) = used.skills.iter().position(|s| s.name == name) {
+                used.skills.remove(i);
+                used.dropped.push(Dropped {
+                    item: name,
+                    why: format!("the run couldn't open its {}", parts.as_path().display()),
+                });
+            }
+        }
         let mut keep = Vec::new();
         for mut m in std::mem::take(&mut used.mcp) {
             if let Some(status) = self.failed.get(&m.server) {
@@ -1261,6 +1401,32 @@ mod tests {
             assert!(!skill.join(never).exists(), "{never}");
         }
         assert!(plugin.join(".claude-plugin/plugin.json").is_file());
+        // The run can open them: no rule on Claude's tools hides the
+        // folder, and it is one of the run's own.
+        let mut settings = settings_at(&home::root());
+        let hidden = |s: &Value| -> Vec<String> {
+            s["permissions"]["deny"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|d| d.as_str()?.strip_prefix("Read(/")?.strip_suffix("/**)"))
+                .map(String::from)
+                .collect()
+        };
+        assert!(hidden(&settings).contains(&home::run_dir().to_string_lossy().to_string()));
+        for d in hidden(&settings) {
+            assert!(!plugin.starts_with(&d), "{d} hides the copied skills");
+        }
+        // Its commands see this run's copies, and no other run's.
+        m.apply(&mut settings);
+        let files = &settings["sandbox"]["filesystem"];
+        let all = json!(home::setup_dir().to_string_lossy());
+        assert!(files["denyRead"].as_array().unwrap().contains(&all));
+        assert_eq!(files["allowRead"], json!([plugin.to_string_lossy()]));
+        assert!(m
+            .args()
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && Path::new(&w[1]) == plugin));
         assert!(!plugin.join("hooks").exists() && !plugin.join(".mcp.json").exists());
 
         // The agent, stripped.
@@ -1302,6 +1468,16 @@ mod tests {
         assert!(!s.contains("PreToolUse"));
         assert_eq!(settings["disableAllHooks"], true);
         assert_eq!(settings["autoMemoryEnabled"], false);
+        // Opened by this run only, and never changed.
+        let files = &settings["sandbox"]["filesystem"];
+        for k in ["denyWrite", "allowRead"] {
+            let list = files[k].as_array().unwrap();
+            assert!(list.contains(&json!(plugin.to_string_lossy())), "{k}");
+        }
+        assert!(settings["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(format!("Edit(/{}/**)", plugin.to_string_lossy()))));
         assert!(settings["permissions"]["deny"]
             .as_array()
             .unwrap()
@@ -1319,6 +1495,144 @@ mod tests {
                 && args.contains("--agents")
         );
         assert!(!args.contains("--setting-sources user,project"));
+    }
+
+    #[test]
+    fn a_picked_script_can_be_run_and_no_other_command_with_it() {
+        let _h = home::testenv::home("setup-scripts");
+        home::ensure().unwrap();
+        let theirs = home::root().join("theirs");
+        let skill = theirs.join("skills/steps");
+        write(
+            &skill.join("SKILL.md"),
+            "---\nname: steps\ndescription: Ours.\n---\nDo it.\n",
+        );
+        write(&skill.join("scripts/check.sh"), "#!/bin/sh\necho ok\n");
+        let mirrored = |scripts: bool| {
+            let id = vec!["user:steps".to_string()];
+            let pick = RepoSetup {
+                skill_scripts: if scripts { id.clone() } else { Vec::new() },
+                skills: id,
+                ..Default::default()
+            };
+            mirror_at(
+                &theirs,
+                &theirs.join(".claude.json"),
+                &home::run_dir().join("run_1"),
+                "larkspur/checkout",
+                &pick,
+                &policy(),
+                &[],
+                &|_| None,
+            )
+        };
+        let rules = |m: &Mirrored| {
+            let mut s = settings_at(&home::root());
+            let before = s["permissions"]["allow"].as_array().unwrap().len();
+            m.apply(&mut s);
+            s["permissions"]["allow"].as_array().unwrap()[before..].to_vec()
+        };
+        let m = mirrored(true);
+        let script = &m.scripts[0];
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(script).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o700);
+        let p = script.to_string_lossy();
+        assert_eq!(
+            rules(&m),
+            [
+                format!("Bash({p})"),
+                format!("Bash({p} *)"),
+                format!("Bash(bash {p})"),
+                format!("Bash(bash {p} *)"),
+                format!("Bash(sh {p})"),
+                format!("Bash(sh {p} *)"),
+            ]
+        );
+
+        // Not picked: the last round's copy goes too.
+        let m = mirrored(false);
+        assert!(m.scripts.is_empty() && rules(&m).is_empty());
+        assert!(!script.exists());
+
+        // Gone when the run ends, and when the runner starts after a crash.
+        let copies = home::setup_dir().join("run_1");
+        assert!(copies.is_dir());
+        home::remove_run_files("run_1");
+        assert!(!copies.exists());
+        mirrored(false);
+        home::clear_setup_dir();
+        assert!(!copies.exists() && home::setup_dir().is_dir());
+    }
+
+    #[test]
+    fn a_skill_the_run_could_not_open_is_not_said_to_be_used() {
+        let _h = home::testenv::home("setup-shut");
+        home::ensure().unwrap();
+        let plugin = home::setup_dir().join("run_1/my-setup");
+        let file = |rel: &str| plugin.join("skills").join(rel);
+        for rel in [
+            "steps/references/a.md",
+            "style/references/b.md",
+            "lint/scripts/c.sh",
+        ] {
+            write(&file(rel), "x");
+        }
+        let used = SetupUsed {
+            skills: ["steps", "style", "lint", "plain"]
+                .iter()
+                .map(|n| UsedItem {
+                    name: n.to_string(),
+                    sha256: "0".repeat(16),
+                    changed: false,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut u = Usage::of(Some(&plugin));
+        let mut n = 0;
+        let mut call = |u: &mut Usage, tool: &str, input: Value, error: Option<&str>| {
+            n += 1;
+            let id = format!("toolu_{n}");
+            u.feed(
+                &json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": id, "name": tool, "input": input}]}})
+                .to_string(),
+            );
+            u.feed(
+                &json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id, "is_error": error.is_some(),
+                 "content": error.unwrap_or("fine")}]}})
+                .to_string(),
+            );
+        };
+        let read = |rel: &str| json!({"file_path": file(rel)});
+        let denied = Some("File is in a directory that is denied by your permission settings.");
+        call(&mut u, "Read", read("steps/references/a.md"), denied);
+        // Refused once, then opened.
+        call(&mut u, "Read", read("style/references/b.md"), denied);
+        call(&mut u, "Read", read("style/references/b.md"), None);
+        // A script that ran and failed was still run.
+        let run =
+            json!({"command": format!("bash '{}' --all", file("lint/scripts/c.sh").display())});
+        call(&mut u, "Bash", run, Some("Exit code 1\n2 problems"));
+        // The skill names a file it doesn't have.
+        call(
+            &mut u,
+            "Read",
+            read("plain/references/z.md"),
+            Some("File does not exist. No such file"),
+        );
+        let s = u.settle(used);
+        let names: Vec<&str> = s.skills.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["style", "lint", "plain"]);
+        assert_eq!(s.dropped.len(), 1);
+        assert_eq!(s.dropped[0].item, "steps");
+        assert_eq!(
+            s.dropped[0].why,
+            "the run couldn't open its references/a.md"
+        );
     }
 
     #[test]
@@ -1487,9 +1801,13 @@ mod tests {
     }
 
     fn profile_settings() -> Value {
+        settings_at(Path::new("/r"))
+    }
+
+    fn settings_at(root: &Path) -> Value {
         crate::profile::RunProfile {
             worktree: PathBuf::from("/w"),
-            root: PathBuf::from("/r"),
+            root: root.to_path_buf(),
             user_home: PathBuf::from("/h"),
             limits: runner_api::run::Limits {
                 max_turns: 1,

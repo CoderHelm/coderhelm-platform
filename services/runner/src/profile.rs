@@ -383,9 +383,12 @@ impl RunProfile {
         ] {
             cred_files.push(json!({"path": self.root.join(sub).to_string_lossy(), "mode": "deny"}));
         }
+        // `setup` holds the copied skills of every run going on; a run gets
+        // its own back (`setup::Mirrored::apply`).
         let deny_read: Vec<String> = [
             "state",
             "run",
+            "setup",
             "logs",
             "reports",
             "bin",
