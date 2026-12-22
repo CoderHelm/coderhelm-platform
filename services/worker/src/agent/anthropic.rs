@@ -1290,10 +1290,18 @@ pub async fn converse_tool_loop(
                 // text or call can't be sent back. Dropping the last turn
                 // leaves the history before it untouched, so every earlier
                 // thinking block still round-trips. The note goes on the
-                // last user turn instead (a system message may stand after
-                // it, and no user turn may follow that one).
+                // last user turn instead. A system message sent with this
+                // request comes off and goes with the next: a user turn may
+                // not follow it.
                 messages.pop();
-                match messages.iter_mut().rev().find(|(role, _)| role != "system") {
+                if messages.last().is_some_and(|(role, _)| role == "system") {
+                    messages.pop();
+                    slow = SlowNotes {
+                        due: true,
+                        told: None,
+                    };
+                }
+                match messages.last_mut() {
                     Some((role, content)) if role == "user" => {
                         content.push(json!({"type": "text", "text": note}));
                     }
@@ -3779,20 +3787,18 @@ mod accounting_tests {
         }
     }
 
-    /// One coder's loop with `run_checks`, where a command is slow after a
-    /// millisecond: what it came to, the conversation it left, and the
-    /// requests it sent.
+    type Said = Result<String, Box<dyn std::error::Error + Send + Sync>>;
+    type Talk = Vec<(String, Vec<Value>)>;
+
+    /// One coder's loop with `run_checks`, held to so many turns and output
+    /// tokens, where a command is slow after a millisecond: what it came to,
+    /// the conversation it left, and the requests it sent.
     async fn coder_loop(
         model: &str,
-        max_tokens: i32,
+        (max_turns, max_tokens): (usize, i32),
         replies: Vec<String>,
         executor: &Command,
-    ) -> (
-        Result<String, Box<dyn std::error::Error + Send + Sync>>,
-        Vec<(String, Vec<Value>)>,
-        Vec<Value>,
-        TokenUsage,
-    ) {
+    ) -> (Said, Talk, Vec<Value>, TokenUsage) {
         let (url, bodies) = server(replies).await;
         let (meter, _) = UsageMeter::memory("team-1");
         let client = AnthropicClient::new("k".into(), meter).at(&url);
@@ -3823,7 +3829,7 @@ mod accounting_tests {
                     executor,
                     &gate,
                     &mut usage,
-                    10,
+                    max_turns,
                     max_tokens,
                     None,
                     None,
@@ -3858,7 +3864,7 @@ mod accounting_tests {
     async fn a_slow_command_is_answered_with_the_note_once_a_minute() {
         let (out, _, sent, _) = coder_loop(
             "claude-opus-5-6",
-            1024,
+            (10, 1024),
             vec![
                 check_turn("a"),
                 check_turn("b"),
@@ -3894,7 +3900,7 @@ mod accounting_tests {
         for model in ["claude-opus-5-5", "claude-sonnet-5-6", "claude-haiku-4-5"] {
             let (out, _, sent, _) = coder_loop(
                 model,
-                1024,
+                (10, 1024),
                 vec![check_turn("a"), text_turn("done", "end_turn")],
                 &Command::default(),
             )
@@ -3939,7 +3945,7 @@ mod accounting_tests {
     async fn a_failed_turn_leaves_a_conversation_that_can_go_on() {
         let (out, messages, sent, _) = coder_loop(
             "claude-opus-5-6",
-            1024,
+            (10, 1024),
             vec![check_turn("a"), text_turn("", "refusal")],
             &Command::default(),
         )
@@ -3950,12 +3956,13 @@ mod accounting_tests {
     }
 
     /// A turn that only thought to its limit after a slow command: the note
-    /// that asks for less joins the results, before the system message.
+    /// that asks for less joins the results, and whatever the next turn adds
+    /// goes before the system message, which must stay last.
     #[tokio::test]
     async fn a_cut_turn_after_the_note_adds_nothing_behind_it() {
         let (out, _, sent, _) = coder_loop(
             "claude-opus-5-6",
-            1024,
+            (5, 1024),
             vec![
                 check_turn("a"),
                 text_turn("", "max_tokens"),
@@ -3967,21 +3974,26 @@ mod accounting_tests {
         assert_eq!(out.unwrap(), "done");
         assert_eq!(
             sent_roles(&sent[2]),
-            ["user", "assistant", "user", "system"]
+            ["user", "assistant", "user", "user", "system"],
+            "the note on turns left goes before it"
         );
+        let told = sent[2]["messages"].to_string();
+        assert_eq!(told.matches("One of your commands was slow").count(), 1);
     }
 
     /// The API's own words for a reply that broke its schema: its tool call
     /// never runs, it is in no later request, and its tokens are counted.
     #[tokio::test]
     async fn a_reply_that_failed_its_schema_runs_no_tool_and_leaves_no_trace() {
-        let broken =
-            check_turn("broken").replace("\"tool_use\"}", "\"schema_enforcement_failed\"}");
+        let broken = check_turn("broken").replace(
+            "\"stop_reason\":\"tool_use\"",
+            "\"stop_reason\":\"schema_enforcement_failed\"",
+        );
         assert!(broken.contains("schema_enforcement_failed"));
         let ran = Command::default();
         let (out, messages, sent, usage) = coder_loop(
             "claude-opus-5-5",
-            1024,
+            (10, 1024),
             vec![broken.clone(), text_turn("done", "end_turn")],
             &ran,
         )
@@ -3994,7 +4006,7 @@ mod accounting_tests {
         assert_eq!(usage.output_tokens, 40 + 64);
 
         // Every time: an error with its kind, after a bounded number.
-        let (out, _, sent, _) = coder_loop("claude-opus-5-5", 1024, vec![broken], &ran).await;
+        let (out, _, sent, _) = coder_loop("claude-opus-5-5", (10, 1024), vec![broken], &ran).await;
         let e = out.unwrap_err();
         let e = e.downcast_ref::<ModelCallError>().expect("a typed error");
         assert_eq!(e.kind, ModelErrorKind::BadOutput);
@@ -4073,7 +4085,7 @@ mod accounting_tests {
         ] {
             let (_, _, bodies, _) = coder_loop(
                 model,
-                256_000,
+                (10, 256_000),
                 vec![text_turn("done", "end_turn")],
                 &Command::default(),
             )
