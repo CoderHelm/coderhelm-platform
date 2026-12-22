@@ -375,14 +375,14 @@ pub fn is_key_route(method: &str, handler: Option<&str>) -> bool {
 /// The body of every error an API key request gets.
 #[derive(Debug, Serialize, ToSchema)]
 #[schema(example = json!({
-    "error": "This API key doesn't have the \"runs\" scope (Retry, re-run, re-review, cancel, close or reopen runs).",
+    "error": "This API key doesn't have the \"runs\" scope (Retry or cancel runs, answer their questions and send them messages).",
     "code": "missing_scope",
     "scope": "runs"
 }))]
 pub struct ErrorBody {
     /// A sentence to show a person.
     #[schema(
-        example = "This API key doesn't have the \"runs\" scope (Retry, re-run, re-review, cancel, close or reopen runs)."
+        example = "This API key doesn't have the \"runs\" scope (Retry or cancel runs, answer their questions and send them messages)."
     )]
     pub error: String,
     /// What went wrong, for programs. One of: `bad_request`,

@@ -2570,7 +2570,7 @@
         "examples": [
           {
             "code": "missing_scope",
-            "error": "This API key doesn't have the \"runs\" scope (Retry, re-run, re-review, cancel, close or reopen runs).",
+            "error": "This API key doesn't have the \"runs\" scope (Retry or cancel runs, answer their questions and send them messages).",
             "scope": "runs"
           }
         ],
@@ -2585,7 +2585,7 @@
           "error": {
             "description": "A sentence to show a person.",
             "examples": [
-              "This API key doesn't have the \"runs\" scope (Retry, re-run, re-review, cancel, close or reopen runs)."
+              "This API key doesn't have the \"runs\" scope (Retry or cancel runs, answer their questions and send them messages)."
             ],
             "type": "string"
           },
