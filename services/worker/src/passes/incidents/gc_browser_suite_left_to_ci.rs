@@ -258,6 +258,7 @@ fn the_run_says_whether_no_fix_was_made_held_or_pushed() {
                 rounds,
                 pushed,
                 held: held.into(),
+                short: false,
             },
         )
     };
