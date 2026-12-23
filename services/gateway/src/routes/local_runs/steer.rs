@@ -103,7 +103,7 @@ fn typed(active: Option<&str>) -> bool {
 }
 
 /// The fields a [`RunRow`] is made of.
-pub(crate) const ROW_FIELDS: [&str; 31] = [
+pub(crate) const ROW_FIELDS: [&str; 33] = [
     "run_id",
     "status",
     "ticket_id",
@@ -117,6 +117,8 @@ pub(crate) const ROW_FIELDS: [&str; 31] = [
     "current_pass",
     "error_message",
     "error",
+    "no_change",
+    "covered_by",
     "waiting_on",
     "assignee_id",
     "route_assignee",
@@ -161,8 +163,15 @@ fn row_of(i: &Item, person: &str) -> RunRow {
         let l = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
         common::truncate_str(l.trim(), 200).to_string()
     };
+    // What the plan wrote when there was nothing to change.
+    let found = |k: &str| {
+        let v: serde_json::Value = serde_json::from_str(&text(i, k)).unwrap_or_default();
+        first(v["reason"].as_str().unwrap_or_default().to_string())
+    };
     let reason = match status.as_str() {
-        "failed" => first(match text(i, "error_message") {
+        "no_change" => found("no_change"),
+        "covered_by_pr" => found("covered_by"),
+        "failed" | "retried" => first(match text(i, "error_message") {
             m if m.trim().is_empty() => text(i, "error"),
             m => m,
         }),
@@ -177,7 +186,15 @@ fn row_of(i: &Item, person: &str) -> RunRow {
     ]
     .contains(&person)
         || (rec.assignee_id.is_empty() && rec.person == person);
-    let interrupted = rec.state == Some(runner_api::machines::LocalState::Interrupted);
+    use runner_api::machines::{Executor, LocalState};
+    let interrupted = rec.state == Some(LocalState::Interrupted);
+    let waits_there = rec.executor == Executor::Local
+        && matches!(
+            rec.state,
+            Some(LocalState::Queued | LocalState::Offered | LocalState::WaitingForMachine)
+        );
+    let queued =
+        matches!(status.as_str(), "pending" | "queued") || (status == "running" && waits_there);
     RunRow {
         run_id: rec.run_id.clone(),
         ticket: rec.ticket_key.clone(),
@@ -198,12 +215,13 @@ fn row_of(i: &Item, person: &str) -> RunRow {
         step: text(i, "current_pass"),
         reason,
         mine,
-        machine: if rec.executor == runner_api::machines::Executor::Local {
+        machine: if rec.executor == Executor::Local {
             rec.machine_name.clone()
         } else {
             String::new()
         },
         interrupted,
+        queued,
         can_retry: crate::routes::api::RETRIED_FROM.contains(&status.as_str()),
         can_move: mine && move_run::may_move(&rec, &status, move_run::MoveTo::Assignee).is_ok(),
         status,

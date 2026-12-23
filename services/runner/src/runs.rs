@@ -11,7 +11,7 @@
 //! in `state/run_answers.json` ([`Known`]), so the words are right from the
 //! first look and without a network.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -497,6 +497,18 @@ pub struct Row {
     pub logged: bool,
     /// Whether it ended in a way it can be tried again from.
     pub can_retry: bool,
+    /// Why it ended as it did, in one line, when that is known.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// Nothing works on it yet: it waits for its turn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
+    /// The runs its ticket has, on the ticket's one row ([`by_ticket`]).
+    #[serde(skip)]
+    pub runs: usize,
+    /// An earlier run of the ticket on the row above it.
+    #[serde(skip)]
+    pub earlier: bool,
 }
 
 fn unix(at: &str) -> Option<i64> {
@@ -635,7 +647,9 @@ fn ending(e: &Entry, server: Option<&RunRow>) -> Said {
         "cancelled" => say(Tone::Dim, "cancelled", ""),
         "closed" => say(Tone::Dim, "closed", ""),
         "archived" => say(Tone::Dim, "archived", ""),
-        "retried" => say(Tone::Dim, "started again as a new run", "started again"),
+        // What this run came to; the ticket's newest run says the rest.
+        "retried" if matches!(e.state.as_str(), "failed" | "stopped" | "not_ready") => here,
+        "retried" => say(Tone::Dim, "tried again", ""),
         "failed" => {
             let reason = if s.reason.is_empty() {
                 why(&e.code).to_string()
@@ -726,6 +740,18 @@ fn over(status: &str) -> bool {
             | "retried"
             | "failed"
     )
+}
+
+/// Why a run ended as it did: CoderHelm's word, else this machine's.
+fn reason_of(e: &Entry, server: Option<&RunRow>) -> String {
+    let theirs = server.map(|s| s.reason.trim()).unwrap_or_default();
+    if !theirs.is_empty() {
+        return theirs.to_string();
+    }
+    match e.state.as_str() {
+        "failed" | "stopped" | "not_ready" => why(&e.code).to_string(),
+        _ => String::new(),
+    }
 }
 
 /// Whether CoderHelm's word on a run can't change any more by itself.
@@ -861,6 +887,14 @@ pub fn rows(
                 e.title.clone()
             };
             Row {
+                reason: if group == Group::Recent {
+                    reason_of(e, says)
+                } else {
+                    String::new()
+                },
+                queued: false,
+                runs: 1,
+                earlier: false,
                 run_id: e.run_id.clone(),
                 ticket: e.ticket.clone(),
                 title,
@@ -903,22 +937,93 @@ pub fn rows(
         .filter(|r| r.mine && !history.iter().any(|e| e.run_id == r.run_id))
         .collect();
     others.sort_by(|a, b| b.run_id.cmp(&a.run_id));
-    out.extend(others.into_iter().map(|r| elsewhere(r, server, now)));
+    let this = status.map(|s| s.machine.as_str()).unwrap_or_default();
+    out.extend(others.into_iter().map(|r| {
+        let mut r = elsewhere(r, server, now);
+        // It waits for its turn on this machine.
+        if !this.is_empty() && r.place == this {
+            r.place = "here".into();
+        }
+        r
+    }));
     // What waits longest is first, what ended last is first; runs that work
     // keep their places.
     out.sort_by_key(|r| match r.group {
         Group::NeedsYou => (r.group, r.at),
-        Group::Working => (r.group, 0),
+        Group::Working => (r.group, i64::from(r.queued)),
         Group::Recent => (r.group, -r.at),
     });
     out
+}
+
+/// One row for each ticket: the runs that work or wait, else the newest one
+/// and how it went, which says how many runs the ticket had. The earlier
+/// ones come under it for the tickets in `open` (lower case). A run that
+/// was only started again never stands for its ticket.
+pub fn by_ticket(all: &[Row], open: &HashSet<String>) -> Vec<Row> {
+    let key = |r: &Row| r.ticket.to_lowercase();
+    let mut out: Vec<Row> = Vec::new();
+    let mut done: HashSet<String> = HashSet::new();
+    let active: Vec<&Row> = all.iter().filter(|r| r.group != Group::Recent).collect();
+    for r in all {
+        let k = key(r);
+        if r.group == Group::Recent && active.iter().any(|a| key(a) == k) {
+            continue;
+        }
+        let first = done.insert(k.clone());
+        let mut rest: Vec<&Row> = all
+            .iter()
+            .filter(|x| x.group == Group::Recent && key(x) == k)
+            .collect();
+        // Run ids sort by when their run began.
+        rest.sort_by(|a, b| b.run_id.cmp(&a.run_id));
+        let mut head = r.clone();
+        if r.group == Group::Recent {
+            if !first {
+                continue;
+            }
+            let Some(i) = rest.iter().position(|x| x.status != "retried") else {
+                continue;
+            };
+            head = rest.remove(i).clone();
+        } else if !first {
+            // Two at once: the first one has the earlier ones.
+            rest.clear();
+        }
+        head.runs = 1 + rest.len();
+        head.earlier = false;
+        out.push(head);
+        if open.contains(&k) {
+            out.extend(rest.into_iter().map(|x| Row {
+                earlier: true,
+                runs: 1,
+                ..x.clone()
+            }));
+        }
+    }
+    // The newest run of a ticket gives it its place among the ended ones.
+    let mut blocks: Vec<Vec<Row>> = Vec::new();
+    for r in out {
+        match blocks.last_mut() {
+            Some(b) if r.earlier => b.push(r),
+            _ => blocks.push(vec![r]),
+        }
+    }
+    blocks.sort_by_key(|b| match b[0].group {
+        Group::Recent => (Group::Recent, -b[0].at),
+        g => (g, 0),
+    });
+    blocks.concat()
 }
 
 /// A run that isn't this machine's, from what CoderHelm says of it.
 pub fn elsewhere(r: &RunRow, server: &str, now: i64) -> Row {
     let going = matches!(r.status.as_str(), "running" | "pending" | "queued");
     let step = step_words(&r.step);
-    let said = if going {
+    let queued = going && !r.interrupted && (r.queued || r.status != "running");
+    let said = if queued {
+        say(Tone::Dim, "Waiting for its turn", "queued")
+    } else if going {
         let mut w = if step.is_empty() { "working" } else { step }.to_string();
         if let Some(c) = w.get_mut(0..1) {
             c.make_ascii_uppercase();
@@ -971,6 +1076,13 @@ pub fn elsewhere(r: &RunRow, server: &str, now: i64) -> Row {
         },
         can_move: r.can_move,
         can_retry: r.can_retry,
+        reason: if going {
+            String::new()
+        } else {
+            reason_of(&Entry::default(), Some(r))
+        },
+        queued,
+        runs: 1,
         ..Default::default()
     }
 }
@@ -1192,7 +1304,7 @@ pub fn cmd_watch_plain() -> i32 {
     loop {
         let now = chrono::Utc::now();
         let mut lines = vec![machine_line(read_status().as_ref(), now.timestamp())];
-        lines.extend(watch_lines(&current_rows()));
+        lines.extend(watch_lines(&by_ticket(&current_rows(), &HashSet::new())));
         for l in lines.iter().filter(|l| !last.contains(l)) {
             let at = now.with_timezone(&chrono::Local).format("%H:%M:%S");
             if writeln!(std::io::stdout(), "{at}  {l}").is_err() {
