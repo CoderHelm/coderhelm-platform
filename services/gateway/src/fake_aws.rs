@@ -743,10 +743,10 @@ fn at(item: &Obj, path: &str, c: &Ctx) -> Option<Value> {
     let mut here = json!({ "M": item });
     for part in path.split('.') {
         here = match place(part, c) {
-            Some((list, i)) => here["M"].get(&list)?["L"]
+            Some((list, i)) => here["M"].get(list)?["L"]
                 .get(i.parse::<usize>().ok()?)?
                 .clone(),
-            None => here["M"].get(&c.name(part))?.clone(),
+            None => here["M"].get(c.name(part))?.clone(),
         };
     }
     Some(here)
