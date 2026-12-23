@@ -1,6 +1,7 @@
 //! The commands a person types.
 
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use runner_api::enrol::{EnrolStart, EnrolToken};
@@ -1251,6 +1252,23 @@ fn remove_path_lines() {
     }
 }
 
+/// Lists the copies people took over, whatever is in them, and answers
+/// whether they may be deleted: `yes` said so already, or `ask` does.
+fn copies_may_go(copies: &[PathBuf], yes: bool, ask: impl FnOnce() -> bool) -> bool {
+    if copies.is_empty() {
+        return true;
+    }
+    println!("You took these over. Your work in them may be only here:");
+    for p in copies {
+        println!("  {}", p.display());
+    }
+    if yes || ask() {
+        return true;
+    }
+    println!("Nothing was changed. Give them back, or copy what you need out of those folders first. To delete them too: coderhelm uninstall --yes");
+    false
+}
+
 pub fn uninstall(args: &[String]) -> i32 {
     // A development build never uninstalls the person's real CoderHelm
     // (its folder, login item, PATH lines): only a throwaway home.
@@ -1258,20 +1276,12 @@ pub fn uninstall(args: &[String]) -> i32 {
         eprintln!("{why}.");
         return 1;
     }
-    // Before anything is touched: what a person changed after they took a
-    // run over may be nowhere else.
-    let mine = crate::handover::changed();
-    if !mine.is_empty() {
-        println!("You took these over and changed them. Your changes may be only here:");
-        for p in &mine {
-            println!("  {}", p.display());
-        }
-        let yes = args.iter().any(|a| a == "--yes" || a == "-y")
-            || interactive(args) && ask("Delete them too? [y/N] ").eq_ignore_ascii_case("y");
-        if !yes {
-            println!("Nothing was changed. Give them back, or copy what you need out of those folders first. To delete them too: coderhelm uninstall --yes");
-            return 1;
-        }
+    // Before anything is touched: a person's work in a copy they took over
+    // may be nowhere else.
+    let yes = args.iter().any(|a| a == "--yes" || a == "-y");
+    let asked = || interactive(args) && ask("Delete them too? [y/N] ").eq_ignore_ascii_case("y");
+    if !copies_may_go(&crate::handover::copies(), yes, asked) {
+        return 1;
     }
     unit::uninstall();
     if let Some(place) = crate::onpath::Place::here() {
@@ -1682,6 +1692,30 @@ mod tests {
             !l.contains("Remove it") && !l.contains("Your machine"),
             "{l}"
         );
+    }
+
+    #[test]
+    fn uninstall_asks_before_a_copy_somebody_took_over_goes() {
+        let _h = home::testenv::home("unasks");
+        home::ensure().unwrap();
+        let copy = home::work_dir().join("run_8");
+        std::fs::create_dir_all(&copy).unwrap();
+        let (shop, base) = ("larkspur/shop", "0".repeat(40));
+        let none = || panic!("nothing to ask about");
+        assert!(copies_may_go(&crate::handover::copies(), false, none));
+        crate::handover::keep("run_8", "SHOP-8", shop, 1, &base, &copy, "", false);
+        let mine = crate::handover::copies();
+        assert_eq!(mine, std::slice::from_ref(&copy));
+        for answer in [false, true] {
+            let mut asked = false;
+            let go = copies_may_go(&mine, false, || {
+                asked = true;
+                answer
+            });
+            assert_eq!((go, asked), (answer, true));
+        }
+        assert!(copies_may_go(&mine, true, || panic!("--yes was said")));
+        assert!(copy.is_dir());
     }
 
     #[test]

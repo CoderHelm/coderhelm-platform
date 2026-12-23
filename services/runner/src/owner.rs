@@ -148,26 +148,17 @@ fn clear() -> Result<(), String> {
 }
 
 /// Stops, before anything is deleted, when somebody else took a run over
-/// here and changed it since: their work may be nowhere else, and only a
-/// person deletes it.
+/// here: their work may be nowhere else, whatever the copy looks like, and
+/// only a person deletes it.
 fn others_copies(t: &Tokens) -> Result<(), String> {
-    let changed = crate::handover::changed();
-    let mut left = crate::handover::of_others(&t.person_id, &t.team_id);
-    left.retain(|p| changed.contains(p));
-    let Some(first) = left.first() else {
-        crate::handover::drop_unchanged();
-        let stays = crate::handover::of_others(&t.person_id, &t.team_id);
-        return match stays.iter().find(|p| p.exists()) {
-            Some(p) => Err(format!(
-                "Somebody took a run over on this machine and their copy couldn't be deleted: {}. Delete that folder and run coderhelm setup again.",
-                p.display()
-            )),
-            None => Ok(()),
-        };
-    };
+    let left = crate::handover::of_others(&t.person_id, &t.team_id);
+    if left.is_empty() {
+        return Ok(());
+    }
+    let left: Vec<String> = left.iter().map(|p| p.display().to_string()).collect();
     Err(format!(
-        "Somebody took a run over on this machine and their changes may be only here: {}. Copy what is needed out of that folder, delete it, and run coderhelm setup again.",
-        first.display()
+        "Somebody took a run over on this machine and their work may be only here: {}. Copy what is needed out, delete it, and run coderhelm setup again.",
+        left.join(", ")
     ))
 }
 
@@ -441,35 +432,20 @@ mod tests {
         assert!(!settle(&mut none, &dana).unwrap());
     }
 
-    /// The server has all of it, but the folder can't be deleted: setup says
-    /// so and doesn't leave it to whoever connects next.
+    /// Nothing looks changed in the copy: what is in it isn't guessed at.
     #[test]
-    fn a_copy_that_cant_be_deleted_stops_anybody_elses_setup() {
-        use std::os::unix::fs::PermissionsExt;
-        let _h = home::testenv::home("ownlocked");
+    fn a_copy_whose_only_work_is_a_stash_stops_anybody_elses_setup() {
+        let _h = home::testenv::home("ownstash");
         home::ensure().unwrap();
         let copy = home::work_dir().join("r4");
         let base = edited("fernway/shop", &copy);
-        std::fs::write(copy.join(".gitignore"), "built\n").unwrap();
         priya().save().unwrap();
-        let h = crate::handover::keep("r4", "FERN-14", "fernway/shop", 1, &base, &copy, "", false);
-        let head = crate::git::out(&copy, &["rev-parse", "HEAD"]).unwrap();
-        crate::handover::save(&crate::handover::Handed {
-            sent: head.trim().to_string(),
-            ..h
-        });
-        let built = copy.join("built");
-        std::fs::create_dir(&built).unwrap();
-        std::fs::write(built.join("app.js"), "x").unwrap();
-        let mode = |m| std::fs::set_permissions(&built, std::fs::Permissions::from_mode(m));
-        mode(0o555).unwrap();
-
+        crate::handover::tests::stashed(&copy);
+        crate::handover::keep("r4", "FERN-14", "fernway/shop", 1, &base, &copy, "", false);
         let dana = sign_in("person_dana", "Dana", "team_fernway");
-        let said = settle(&mut priya(), &dana);
-        mode(0o755).unwrap();
-        let said = said.unwrap_err();
-        assert!(said.contains("couldn't be deleted"), "{said}");
-        home::remove_now(&copy);
-        assert!(!settle(&mut priya(), &dana).unwrap());
+        let said = settle(&mut priya(), &dana).unwrap_err();
+        assert!(said.contains(&copy.display().to_string()), "{said}");
+        crate::git::out(&copy, &["stash", "pop"]).unwrap();
+        assert!(crate::git::uncommitted(&copy));
     }
 }

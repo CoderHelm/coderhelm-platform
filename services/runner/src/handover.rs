@@ -49,10 +49,6 @@ pub struct Handed {
     /// stays, and the run page no longer asks for it.
     #[serde(default)]
     pub given: bool,
-    /// The copy's commit the server has: with nothing after it, the copy
-    /// holds nothing that is only here.
-    #[serde(default)]
-    pub sent: String,
     /// Who took it over: the person's and the team's id.
     #[serde(default)]
     pub person_id: String,
@@ -218,25 +214,6 @@ pub fn of_others(person: &str, team: &str) -> Vec<PathBuf> {
         .into_iter()
         .filter(|p| !mine.iter().any(|h| Path::new(&h.worktree).starts_with(p)))
         .collect()
-}
-
-/// Whether the server has everything in the copy.
-fn sent_whole(h: &Handed) -> bool {
-    !h.sent.is_empty() && Path::new(&h.worktree).is_dir() && !left_behind(h, &h.sent)
-}
-
-/// The copies with something in them that may be nowhere else.
-pub fn changed() -> Vec<PathBuf> {
-    let whole: Vec<Handed> = all().into_iter().filter(sent_whole).collect();
-    copies()
-        .into_iter()
-        .filter(|p| !whole.iter().any(|h| Path::new(&h.worktree).starts_with(p)))
-        .collect()
-}
-
-/// Removes the copies whose every change the server has.
-pub fn drop_unchanged() {
-    all().iter().filter(|h| sent_whole(h)).for_each(drop_copy);
 }
 
 /// Removes a copy its person gave back, with the same run's copies of other
@@ -443,7 +420,6 @@ pub fn keep(
         session_id: session_id.to_string(),
         session_kept: kept,
         given: false,
-        sent: String::new(),
         person_id: cfg.person_id,
         team_id: cfg.team_id,
         resume: resume_command(worktree, session_id, copied, kept),
@@ -529,18 +505,10 @@ pub fn send(
 /// Sends the copy's work as it is at the takeover, so the run page and the
 /// cloud have it. A refusal is said in the log; the copy stays either way.
 pub fn send_copy(api: &Api, dev: &str, h: &Handed) {
-    let Ok((p, sent)) = post_of(h, HandedKind::Copy, &format!("{}: work so far", h.ticket)) else {
+    let Ok((p, _)) = post_of(h, HandedKind::Copy, &format!("{}: work so far", h.ticket)) else {
         return;
     };
     let r = send(api, dev, &h.run_id, Path::new(&h.worktree), &p);
-    if r.as_ref().is_ok_and(|a| a.verdict != Verdict::Refused) {
-        // As the record is now: the person may have given the copy back
-        // while this was on its way.
-        let now = all().into_iter().find(|n| n.worktree == h.worktree);
-        if let Some(now) = now.filter(|n| !n.given) {
-            save(&Handed { sent, ..now });
-        }
-    }
     log::event(
         "handed_copy_sent",
         &[
@@ -932,7 +900,7 @@ pub fn cmd_from_here(ticket: &str, here: &Path, ask: bool) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1162,6 +1130,18 @@ mod tests {
         );
     }
 
+    /// Puts everything changed in the copy in a stash.
+    pub(crate) fn stashed(wt: &Path) {
+        let name = [
+            "-c",
+            "user.name=Priya",
+            "-c",
+            "user.email=priya@larkspur.example",
+        ];
+        git::out(wt, &[&name[..], &["stash", "push", "-u"]].concat()).unwrap();
+        assert!(!git::uncommitted(wt));
+    }
+
     fn days_old(p: &Path) {
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(9 * 86400);
         std::fs::File::open(p).unwrap().set_modified(old).unwrap();
@@ -1215,24 +1195,20 @@ mod tests {
         }
     }
 
-    /// What the server has whole isn't asked about; one edit later it is.
+    /// A stash is no change git shows in the copy: it stays all the same,
+    /// and can be taken out again.
     #[test]
-    fn a_copy_counts_as_changed_when_something_in_it_is_only_here() {
-        let _h = home::testenv::home("handsent");
+    fn clean_up_leaves_a_copy_whose_only_work_is_a_stash() {
+        let _h = home::testenv::home("handstash");
         home::ensure().unwrap();
-        let (wt, _) = mine("run_sent");
-        git::commit_all(&wt, "work so far").unwrap();
-        let mut h = load("run_sent").unwrap();
-        (_, h.sent) = post_of(&h, HandedKind::Copy, "work so far").unwrap();
-        save(&h);
-        assert!(changed().is_empty());
-        std::fs::write(wt.join("note.md"), "one more\n").unwrap();
-        assert_eq!(changed(), std::slice::from_ref(&wt));
-        drop_unchanged();
-        assert!(wt.is_dir());
-        std::fs::remove_file(wt.join("note.md")).unwrap();
-        drop_unchanged();
-        assert!(!wt.exists() && copies().is_empty());
+        let (wt, _) = mine("run_stash");
+        stashed(&wt);
+        days_old(&wt);
+        crate::project::sweep_copies(&[]);
+        home::remove(&home::clone_dir("larkspur/shop"));
+        assert_eq!(copies(), std::slice::from_ref(&wt));
+        git::out(&wt, &["stash", "pop"]).unwrap();
+        whole(&wt, "a stash");
     }
 
     /// CoderHelm works on the same run here again: its round gets a folder
