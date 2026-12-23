@@ -76,6 +76,11 @@ pub struct Entry {
     /// Of those, the ones earlier rounds used.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tokens_before: u64,
+    /// Of `tokens`, the ones Claude read again from its cache.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reread: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reread_before: u64,
     /// Seconds earlier rounds worked here.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub secs_before: u64,
@@ -165,9 +170,13 @@ pub fn seen(run_id: &str, s: &runner_api::progress::Summary) {
         Summary::Usage {
             input_tokens,
             output_tokens,
+            cache_read_tokens,
             ..
         } => update(run_id, |e| {
-            e.tokens = e.tokens_before + input_tokens + output_tokens
+            e.tokens = e.tokens_before + input_tokens + output_tokens;
+            if let Some(n) = cache_read_tokens {
+                e.reread = e.reread_before + n;
+            }
         }),
         _ => {}
     }
@@ -187,7 +196,7 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn tell(&mut self, run_id: &str, doing: &str, tokens: u64) {
+    pub fn tell(&mut self, run_id: &str, doing: &str, tokens: u64, reread: u64) {
         if self.doing == doing && self.tokens == tokens {
             return;
         }
@@ -202,6 +211,7 @@ impl Live {
                 e.action = runlog::clean(doing);
             }
             e.tokens = e.tokens.max(e.tokens_before + tokens);
+            e.reread = e.reread.max(e.reread_before + reread);
         });
     }
 }
@@ -238,19 +248,27 @@ pub fn started(run_id: &str, b: &runner_api::run::Brief) {
         started_at: now(),
         tokens: before.tokens,
         tokens_before: before.tokens,
+        reread: before.reread,
+        reread_before: before.reread,
         secs_before: before.secs_before + worked(&before.started_at, &before.ended_at),
         ..Default::default()
     });
     runlog::write(run_id, "start", &{
-        let what = doing(b.kind).to_lowercase();
         let n = match tasks {
             0 => String::new(),
             1 => ", 1 task".to_string(),
             n => format!(", {n} tasks"),
         };
-        format!("Round {} started on this machine: {what}{n}", b.round)
+        format!("{} on {}{n}", doing(b.kind), crate::view::here())
     });
     runlog::rotate();
+}
+
+/// What the runner does for a run before Claude starts (getting the code,
+/// the setup command): said as it begins, so a slow one is seen.
+pub fn preparing(run_id: &str, what: &str) {
+    runlog::write(run_id, "prep", what);
+    update(run_id, |e| e.action = runlog::clean(what));
 }
 
 /// The state a round's end leaves its row in.
@@ -277,15 +295,15 @@ pub fn ended(run_id: &str, outcome: runner_api::run::Outcome, code: &str) {
         kind = e.kind;
     });
     let here = here_words(kind, state, code);
-    runlog::write(
-        run_id,
-        "end",
-        &if code.is_empty() || state == "done" {
-            format!("The round ended: {}", here.words)
-        } else {
-            format!("The round ended: {} ({code})", here.words)
-        },
-    );
+    // With the code for whoever looks into it; the screens leave it out.
+    let mut words = here.words;
+    if let Some(a) = words.get(..1).map(str::to_uppercase) {
+        words.replace_range(..1, &a);
+    }
+    if !code.is_empty() && state != "done" {
+        words.push_str(&format!(" ({code})"));
+    }
+    runlog::write(run_id, "end", &words);
 }
 
 /// An offer waits for the person's yes (they ask before each start).
@@ -322,6 +340,8 @@ pub fn awaiting(o: &runner_api::poll::Offer) {
         tasks_total: known.tasks_total,
         tokens: known.tokens,
         tokens_before: known.tokens,
+        reread: known.reread,
+        reread_before: known.reread,
         ..Default::default()
     });
 }
@@ -462,6 +482,8 @@ pub struct Row {
     pub seconds: u64,
     pub minutes: u64,
     pub tokens: u64,
+    /// Of those, the ones Claude read again from its cache.
+    pub tokens_reread: u64,
     pub link: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub pr_url: String,
@@ -864,6 +886,7 @@ pub fn rows(
                 seconds,
                 minutes: seconds / 60,
                 tokens: e.tokens,
+                tokens_reread: e.reread,
                 link: link(server, &e.run_id),
                 pr_url: says.map(|s| s.pr_url.clone()).unwrap_or_default(),
                 can_move: group == Group::NeedsYou && state_waits,
@@ -976,6 +999,14 @@ pub fn cancel_words(r: &Row) -> String {
         "Cancel {}? The run ends and can't go on. {work} {pr}, and its branch and ticket stay as they are.",
         r.ticket
     )
+}
+
+impl Row {
+    /// "160k tokens": the new ones. What Claude reads again from its cache
+    /// is most of the total and costs little of a plan.
+    pub fn new_tokens(&self) -> String {
+        tokens_words(self.tokens.saturating_sub(self.tokens_reread))
+    }
 }
 
 /// "416k tokens", empty for none.
@@ -1571,11 +1602,11 @@ pub(crate) mod tests {
         seen("r1", &step("2", StepStatus::Done));
         assert_eq!((list()[0].tasks_done, list()[0].task.as_str()), (2, ""));
         let mut live = Live::default();
-        live.tell("r1", "Editing src/date.ts", 1_000);
+        live.tell("r1", "Editing src/date.ts", 1_000, 0);
         assert_eq!(list()[0].tokens, 41_000);
         assert_eq!(list()[0].action, "Editing src/date.ts");
         // Within two seconds nothing more is written.
-        live.tell("r1", "Running the tests", 2_000);
+        live.tell("r1", "Running the tests", 2_000, 0);
         assert_eq!(list()[0].action, "Editing src/date.ts");
         seen(
             "r1",
@@ -1584,10 +1615,11 @@ pub(crate) mod tests {
                 output_tokens: 1_000,
                 turns: 3,
                 minutes: 2,
-                cache_read_tokens: None,
+                cache_read_tokens: Some(6_000),
             },
         );
-        assert_eq!(list()[0].tokens, 50_000);
+        let e = &list()[0];
+        assert_eq!((e.tokens, e.reread), (50_000, 6_000));
     }
 
     #[test]

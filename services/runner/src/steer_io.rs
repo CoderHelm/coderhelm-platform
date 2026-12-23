@@ -43,6 +43,9 @@ pub struct Turns {
     pub cutting: bool,
     /// The turn was interrupted: nothing goes on until a turn is sent.
     pub waiting: bool,
+    /// The last turn came to its end and Claude did nothing since: a session
+    /// that ends here ended with that turn's result.
+    pub over: bool,
 }
 
 impl Turns {
@@ -65,6 +68,13 @@ impl Turns {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             return Heard::Nothing;
         };
+        match v["type"].as_str() {
+            Some("result") => {
+                self.over = !((self.interrupting || self.cutting) && aborted(&v));
+            }
+            Some("assistant" | "user") => self.over = false,
+            _ => {}
+        }
         match v["type"].as_str() {
             Some("user") if v["isReplay"].as_bool() == Some(true) => {
                 if let Some(ids) = self.sent.pop_front() {
@@ -191,6 +201,29 @@ mod tests {
 
     fn replay() -> &'static str {
         r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"x"}}"#
+    }
+
+    #[test]
+    fn a_turn_is_over_until_claude_goes_on() {
+        let end = r#"{"type":"result","subtype":"success"}"#;
+        let says = r#"{"type":"assistant","message":{"content":[]}}"#;
+        // An older Claude Code that echoes nothing: its result still counts.
+        let mut t = Turns::default();
+        t.prompt();
+        t.on_line(says);
+        assert!(!t.over);
+        assert_eq!(t.on_line(end), Heard::Nothing);
+        assert!(t.over && !t.closed);
+        // It goes on with a message: the earlier result isn't the end.
+        t.on_line(replay());
+        assert!(!t.over);
+        t.on_line(end);
+        t.on_line(says);
+        assert!(!t.over);
+        // A turn cut short isn't over.
+        t.interrupting = true;
+        t.on_line(r#"{"type":"result","subtype":"error_during_execution"}"#);
+        assert!(!t.over);
     }
 
     #[test]

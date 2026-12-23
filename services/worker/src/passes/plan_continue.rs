@@ -170,6 +170,26 @@ pub async fn record(state: &WorkerState, team_id: &str, run_id: &str, plan: &Pla
     }
 }
 
+/// What the run's last step kept as holding each repository back
+/// (`plan_repos::Part::held`): the repository and what holds it.
+pub async fn held(state: &WorkerState, team_id: &str, run_id: &str) -> Vec<(String, String)> {
+    state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .projection_expression("#p")
+        .expression_attribute_names("#p", FIELD)
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item)
+        .and_then(|i| PlanRepos::from_json(s(&i, FIELD)))
+        .map(|p| p.parts.into_iter().map(|p| (p.repo, p.held)).collect())
+        .unwrap_or_default()
+}
+
 /// Claims one continuation: the run goes back to running, once per
 /// decider. False when another decision took it, or the bound is reached.
 /// A claim whose step can't be queued is put back ([`release`]). A

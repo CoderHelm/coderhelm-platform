@@ -274,6 +274,7 @@ impl World {
             token: Arc::new(Mutex::new("rt".into())),
             signal: Mutex::new(None),
             alive: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
             done: AtomicBool::new(false),
             acked_seq: AtomicU64::new(0),
             started: Instant::now(),

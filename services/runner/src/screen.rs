@@ -32,9 +32,11 @@ pub enum Event {
 }
 
 // The tab's own title is kept on the terminal's stack, and put back.
-const ENTER: &str = "\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[2J\x1b[H";
+// 1007: the wheel moves as the arrows do. The mouse itself isn't taken, so
+// text is selected and copied as anywhere else.
+const ENTER: &str = "\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[?1007h\x1b[2J\x1b[H";
 const LEAVE: &str =
-    "\x1b[?2026l\x1b[0m\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l\x1b]0;\x07\x1b[23;0t";
+    "\x1b[?2026l\x1b[0m\x1b[?1007l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l\x1b]0;\x07\x1b[23;0t";
 
 /// Told to stop.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -396,7 +398,7 @@ mod tests {
 
     #[test]
     fn leaving_undoes_what_entering_did() {
-        for on in ["?1049h", "?2004h"] {
+        for on in ["?1049h", "?2004h", "?1007h"] {
             assert!(ENTER.contains(on));
             assert!(LEAVE.contains(&on.replace('h', "l")));
         }

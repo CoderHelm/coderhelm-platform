@@ -140,6 +140,19 @@ pub fn journal_path(run_id: &str) -> PathBuf {
     home::runs_state_dir().join(run_id).join("journal.json")
 }
 
+/// Whether a round on this machine still has its Claude working: one this
+/// service holds, or one an earlier service left.
+pub fn any_working() -> bool {
+    let Ok(rd) = std::fs::read_dir(home::runs_state_dir()) else {
+        return false;
+    };
+    rd.flatten()
+        .filter_map(|e| std::fs::read(e.path().join("journal.json")).ok())
+        .filter_map(|b| serde_json::from_slice::<Journal>(&b).ok())
+        // SAFETY: signal 0 only asks whether the group is there.
+        .any(|j| j.pgid > 1 && unsafe { libc::kill(-j.pgid, 0) } == 0)
+}
+
 pub fn write_journal(j: &Journal) {
     let mut j = j.clone();
     j.written = chrono::Utc::now().timestamp();
@@ -681,8 +694,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let part_copies: std::cell::RefCell<Vec<crate::parts::Copy>> =
         std::cell::RefCell::new(Vec::new());
     let run_dir = home::run_dir().join(&c.run_id);
-    let siblings: std::cell::RefCell<Vec<(PathBuf, PathBuf, crate::plan_space::Made)>> =
-        std::cell::RefCell::new(Vec::new());
+    let siblings: std::cell::RefCell<Option<crate::plan_space::Copying>> =
+        std::cell::RefCell::new(None);
     let key = match keystore::buffer_key() {
         Ok(k) => k,
         Err(_) => {
@@ -700,14 +713,16 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // The clone and the worktree.
     let cleanup = |worktree: &Path| {
         // A plan's other repositories' worktrees first, then the ticket's.
-        crate::plan_space::remove_siblings(&siblings.borrow());
+        if let Some(c) = siblings.take() {
+            crate::plan_space::remove_siblings(&c.finish());
+        }
         // The worktree goes from the clone it belongs to (the person's or
         // CoderHelm's); the person's clone itself is never removed.
         let owner =
             crate::project::owner_clone(worktree).unwrap_or_else(|| home::clone_dir(&b.repo));
         crate::project::remove_worktree_of(&owner, worktree);
         crate::project::remember_brought(&c.run_id, &[]);
-        home::remove(&home::run_dir().join(&c.run_id));
+        home::remove_run_files(&c.run_id);
         home::remove(&home::runs_state_dir().join(&c.run_id));
         if !ctx.team.keep_clones {
             home::remove(&home::clone_dir(&b.repo));
@@ -818,6 +833,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // The person's shell, in their clone's folder (where direnv and
         // mise trust it), before anything runs.
         if p.shell == runner_api::project::ShellChoice::Login && theirs_ok {
+            crate::runs::preparing(&c.run_id, "Reading your shell's setup");
             let dir = Some(t.join(&p.workdir))
                 .filter(|d| !p.workdir.is_empty() && d.is_dir())
                 .unwrap_or_else(|| t.clone());
@@ -836,10 +852,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
     }
     let mut from_clone = false;
+    let mut stalled = false;
     if let (Some(p), Some(t), true) = (&choice, &theirs, theirs_ok) {
         // A plan always reads a worktree of the person's clone: it is
         // theirs to read, at the run's base.
         if p.copy == runner_api::project::CopyFrom::YourClone || plan_round {
+            crate::runs::preparing(
+                &c.run_id,
+                "Getting the newest code and making this run's copy",
+            );
             match crate::project::worktree_from_clone(
                 t,
                 &worktree,
@@ -856,6 +877,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     ready.used.clone = p.clone.clone();
                     ready.git_dirs = crate::project::worktree_git_dirs(&worktree);
                 }
+                // The same silence would meet a second try.
+                Err(why) if why == git::STALLED => stalled = true,
                 Err(why) => ready
                     .used
                     .notes
@@ -863,10 +886,17 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             }
         }
     }
+    if !from_clone && !stalled {
+        crate::runs::preparing(&c.run_id, "Getting the code from GitHub");
+    }
     let mut clone = Err(git::GitError { class: "failed" });
     for i in 0..3 {
         if from_clone {
             clone = Ok(ready.clone.clone());
+            break;
+        }
+        if stalled {
+            clone = Err(git::GitError { class: "stalled" });
             break;
         }
         clone = git::ensure_clone(&b.repo, &c.clone.url, &pass, &b.base_sha);
@@ -896,12 +926,18 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 e.code = "R-CLONE-403";
                 e.readiness = Some(Readiness::RepoNoAccess);
             }
+            if err.class == "stalled" {
+                crate::runlog::write(&c.run_id, "guard", git::STALLED);
+            }
             log::event("clone_failed", &[("run", &c.run_id), ("class", err.class)]);
             finish(ctx, c, shared, &e);
             return e;
         }
     };
     let branch = format!("coderhelm/{}", c.run_id);
+    if !from_clone {
+        crate::runs::preparing(&c.run_id, "Making this run's copy");
+    }
     if !from_clone && git::add_worktree(&clone, &worktree, &branch, &b.base_sha).is_err() {
         let e = End::new(Outcome::Failed, "R-WORKTREE", None);
         finish(ctx, c, shared, &e);
@@ -909,6 +945,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     // The other repositories' copies, beside it.
     if multi {
+        crate::runs::preparing(&c.run_id, "Getting the other repositories' code");
         match crate::parts::make(c, &run_root) {
             Ok(v) => {
                 crate::runlog::write(
@@ -935,25 +972,35 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             }
         }
     }
-    // A plan's other repositories, each in its own worktree beside it.
-    if let Some(l) = &plan_layout {
-        *siblings.borrow_mut() = crate::plan_space::make_siblings(l);
-        let missed: Vec<String> = siblings
-            .borrow()
-            .iter()
-            .filter(|(_, _, m)| *m == crate::plan_space::Made::Not)
-            .map(|(c, _, _)| crate::project::label(c))
-            .collect();
-        if !missed.is_empty() {
-            crate::runlog::write(
-                &c.run_id,
-                "plan",
-                &format!(
+    // A plan's other repositories, each in its own worktree beside it:
+    // copied while Claude starts on the ticket's own.
+    let others = plan_layout.as_ref().map_or(0, |l| l.siblings.len());
+    if let Some(l) = plan_layout.as_ref().filter(|_| others > 0) {
+        let run_id = c.run_id.clone();
+        let copying = crate::plan_space::Copying::start(l.clone(), move |made| {
+            let missed: Vec<String> = made
+                .iter()
+                .filter(|(_, _, m)| *m == crate::plan_space::Made::Not)
+                .map(|(c, _, _)| crate::project::label(c))
+                .collect();
+            let here = match made.len() - missed.len() {
+                0 => String::new(),
+                1 => "The code of 1 other repository is here to read too.".into(),
+                n => format!("The code of {n} other repositories is here to read too."),
+            };
+            let missed = if missed.is_empty() {
+                String::new()
+            } else {
+                format!(
                     "Not read in this plan (no commit to read): {}",
                     missed.join(", ")
-                ),
-            );
-        }
+                )
+            };
+            for t in [here, missed].iter().filter(|t| !t.is_empty()) {
+                crate::runlog::write(&run_id, "plan", t);
+            }
+        });
+        siblings.replace(Some(copying));
     }
     // "Continue from my current work": the person's snapshot, when they
     // asked for this ticket to start from it here.
@@ -1000,6 +1047,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             ready.full_env.clone()
         };
         if begin.sources_kept(&worktree) {
+            if crate::mainline::has_sources(&worktree) {
+                crate::runs::preparing(&c.run_id, "Getting submodules and large files");
+            }
             let (fetched, notes) =
                 crate::project::fetch_extras(&worktree, from_clone, &env_for_git);
             ready.used.fetched = fetched;
@@ -1060,6 +1110,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // The Claude account's connectors, when the team allows the
         // person's own servers at all (listing them starts Claude Code).
         let account = if ctx.team.own_mcp.on {
+            crate::runs::preparing(&c.run_id, "Checking your Claude connectors");
             crate::own_mcp::connectors_for_run()
         } else {
             Some(Vec::new())
@@ -1137,6 +1188,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 not_run("it isn't one of the commands allowed for this repo here yet")
             } else {
                 crate::runs::update(&c.run_id, |e| e.state = "setting up".into());
+                crate::runs::preparing(&c.run_id, &format!("Running your setup: {}", p.setup));
                 let mut env = env_for_git.clone();
                 env.retain(|(k, _)| !ready.env.iter().any(|(n, _)| n == k));
                 env.extend(ready.env.iter().cloned());
@@ -1379,6 +1431,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             local: local.clone(),
             asker: Some(asker.clone()),
             again: again.map(Arc::new),
+            plan: plan_round,
         },
     );
     if bridge.is_err() {
@@ -1396,6 +1449,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         finish(ctx, c, shared, &e);
         return e;
     };
+    crate::runs::preparing(&c.run_id, "Starting Claude");
     // Which program that is, asked away from the copy.
     let path = ready
         .env
@@ -1436,7 +1490,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             .as_ref()
             .map(|l| l.label.clone())
             .unwrap_or_default();
-        prompt::build_plan(b, &label, &ticket)
+        let mut text = prompt::build_plan(b, &label, &ticket);
+        if others > 0 {
+            text.push_str("\nThe other repositories are copied in while you start. One that isn't in the folder yet may come in the next minutes: begin with the ticket's repository and look again when you need it.\n");
+        }
+        text
     } else {
         let mut text = prompt::build(b) + &own.prompt_tail(&b.team_rules);
         if choice.is_some() {
@@ -1554,7 +1612,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     write_journal(&journal);
 
     let mut parser = stream::Parser::new(&cwd, &home::user_home());
-    let mut own_usage = setup::Usage::default();
+    let mut own_usage = setup::Usage::of(own.plugin_dir.as_deref());
     // What `coderhelm watch` shows of the round, as it goes.
     let mut live = crate::runs::Live::default();
     let started = Instant::now();
@@ -1577,6 +1635,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let mut waited = Duration::ZERO;
     let mut waits_since: Option<Instant> = None;
     let mut interrupt_sent: Option<Instant> = None;
+    // How the last turn ended, while something sent wasn't echoed yet.
+    let mut turn_end = None;
     crate::orders::clear(&c.run_id);
 
     loop {
@@ -1632,7 +1692,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 let items = parser.feed(&line, minutes);
                 // A turn's end the session goes on from isn't the round's.
                 if !turns.closed && !turns.waiting {
-                    parser.result = None;
+                    turn_end = parser.result.take().or(turn_end);
                 }
                 for mut item in items {
                     if item.progress {
@@ -1652,7 +1712,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     crate::runs::seen(&c.run_id, &item.summary);
                     ob.push(item.summary, item.urgent);
                 }
-                live.tell(&c.run_id, &parser.doing, parser.tokens_so_far());
+                live.tell(
+                    &c.run_id,
+                    &parser.doing,
+                    parser.tokens_so_far(),
+                    parser.reread_so_far(),
+                );
                 if journal.session_id.is_empty() && !parser.session_id.is_empty() {
                     journal.session_id = parser.session_id.clone();
                     write_journal(&journal);
@@ -1945,6 +2010,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
         if eof {
             if let Ok(Some(_)) = child.try_wait() {
+                // Claude did nothing after its last turn: that turn's end
+                // is the round's, echoed or not.
+                if parser.result.is_none() && turns.over && !turns.waiting {
+                    parser.result = turn_end.take();
+                }
                 // The person's plan can't use this model: the next one.
                 let stderr_now = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let refused = parser.model_refused
@@ -1985,6 +2055,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                             journal.session_id.clear();
                             write_journal(&journal);
                             parser = stream::Parser::new(&cwd, &home::user_home());
+                            turn_end = None;
                             eof = false;
                             last_progress = Instant::now();
                             continue;
@@ -2024,6 +2095,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
     }
     home::remove(&mcp::socket_path(&c.run_id));
+    // Only Claude reads the copied skills; a round kept to send later
+    // leaves none behind.
+    home::remove(&home::setup_dir().join(&c.run_id));
     if stopped.as_ref().is_some_and(|e| e.code == "R-HANDED-OVER") {
         // The copy and Claude's conversation are the person's now.
         let h = crate::handover::keep(
@@ -2037,7 +2111,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             ctx.team.keep_sessions,
         );
         ob.buffer.delete();
-        home::remove(&home::run_dir().join(&c.run_id));
+        home::remove_run_files(&c.run_id);
         home::remove(&home::runs_state_dir().join(&c.run_id));
         home::remove(&scratch);
         crate::handover::send_copy(&ctx.api, &ctx.device_id, &h);

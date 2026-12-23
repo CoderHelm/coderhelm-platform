@@ -323,6 +323,56 @@ impl Line {
         self.to(w - need).join(right)
     }
 
+    /// `mark` in place of the empty first column.
+    pub fn marked(mut self, mark: Line) -> Line {
+        if let Some(s) = self.segs.first_mut() {
+            if let Some(rest) = s.text.strip_prefix(' ') {
+                s.text = rest.to_string();
+                return mark.join(self);
+            }
+        }
+        self
+    }
+
+    /// The same line with each `word` in it standing out.
+    pub fn found(self, word: &str) -> Line {
+        let word = word.to_lowercase();
+        if word.is_empty() {
+            return self;
+        }
+        let mut out = Line::new();
+        for s in self.segs {
+            let low = s.text.to_lowercase();
+            // Lower case can be longer; then the piece stays as it is.
+            if low.len() != s.text.len() || !low.contains(&word) {
+                out.segs.push(s);
+                continue;
+            }
+            let mut from = 0;
+            for (i, _) in low.match_indices(&word) {
+                let (a, b) = (s.text.get(from..i), s.text.get(i..i + word.len()));
+                let (Some(a), Some(b)) = (a, b) else { continue };
+                for (t, swap) in [(a, s.swap), (b, true)] {
+                    if !t.is_empty() {
+                        out.segs.push(Seg {
+                            text: t.to_string(),
+                            swap,
+                            ..s.clone()
+                        });
+                    }
+                }
+                from = i + word.len();
+            }
+            if let Some(t) = s.text.get(from..).filter(|t| !t.is_empty()) {
+                out.segs.push(Seg {
+                    text: t.to_string(),
+                    ..s.clone()
+                });
+            }
+        }
+        out
+    }
+
     pub fn join(mut self, other: Line) -> Line {
         self.segs.extend(other.segs);
         self
@@ -375,7 +425,7 @@ impl Line {
                 out.push_str(&format!("\x1b]8;;{}\x1b\\", s.link));
             }
             let mut on = p.sgr(s.tone, s.bold);
-            if s.swap {
+            if s.swap && p.attrs {
                 on.push_str("\x1b[7m");
             }
             if on.is_empty() {

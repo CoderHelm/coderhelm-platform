@@ -75,13 +75,15 @@ pub struct Parser {
     pub output_tokens: u64,
     /// The part of `input_tokens` read again from Claude's cache.
     pub cache_read_tokens: u64,
-    /// What Claude does now, in a few words made here (a tool, a file of
-    /// the repository, a kind of command): for this machine's own screen,
-    /// never sent.
+    /// What Claude does now, in a few words (a tool, a file of the
+    /// repository, what Claude says a command is for): for this machine's
+    /// own screen, never sent.
     pub doing: String,
     /// The tokens of each answer so far, by its message id: Claude Code
     /// repeats an answer's count once per block.
     answers: HashMap<String, u64>,
+    /// Of those, the tokens read again from the cache.
+    rereads: HashMap<String, u64>,
 }
 
 /// What one tool call does, in a few words.
@@ -581,7 +583,12 @@ impl Parser {
             ("assistant", _) => {
                 let id = v["message"]["id"].as_str().unwrap_or("");
                 let n = usage_total(&v["message"]["usage"]);
+                let again = v["message"]["usage"]["cache_read_input_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
                 if !id.is_empty() && n > 0 {
+                    let kept = self.rereads.entry(id.to_string()).or_default();
+                    *kept = again.max(*kept);
                     let kept = self.answers.entry(id.to_string()).or_default();
                     *kept = n.max(*kept);
                 }
@@ -632,7 +639,11 @@ impl Parser {
                         }
                         _ => {}
                     }
-                    self.doing = doing(&t, self.rel(&t.path));
+                    self.doing = match input["description"].as_str().map(str::trim) {
+                        // Claude says what a command is for.
+                        Some(d) if name == "Bash" && !d.is_empty() => d.to_string(),
+                        _ => doing(&t, self.rel(&t.path)),
+                    };
                     self.tools.insert(id, t);
                 }
             }
@@ -804,6 +815,12 @@ impl Parser {
     pub fn tokens_so_far(&self) -> u64 {
         let answers: u64 = self.answers.values().sum();
         answers.max(self.input_tokens + self.output_tokens)
+    }
+
+    /// Of [`Self::tokens_so_far`], the ones read again from the cache.
+    pub fn reread_so_far(&self) -> u64 {
+        let answers: u64 = self.rereads.values().sum();
+        answers.max(self.cache_read_tokens)
     }
 
     /// The highest count of one denial class.

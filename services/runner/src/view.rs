@@ -6,6 +6,9 @@
 //! `coderhelm runs`, `logs` and `status` print the same parts without the
 //! keys.
 
+use std::collections::HashSet;
+use std::rc::Rc;
+
 use runner_api::asks::Ask;
 use runner_api::verdict::VerdictState;
 use runner_api::AuthKind;
@@ -14,6 +17,7 @@ use crate::daemon::Status;
 use crate::runlog;
 use crate::runs::{ago_words, repo_names, time_words, tokens_words, Group, Row, Said, Task};
 use crate::style::{cut, width, wrap, Line, Paint, Tone};
+use crate::work::{Item, State, Under, What};
 
 /// The widest a page gets: past this a title and its outcome are too far
 /// apart to read as one line.
@@ -59,6 +63,8 @@ pub struct Page<'a> {
     pub w: usize,
     pub h: usize,
     pub p: Paint,
+    /// The newest steps of the picked run, under it on the list.
+    pub peek: &'a [Line],
 }
 
 /// A line of a run's log, from this machine or from CoderHelm.
@@ -67,6 +73,27 @@ pub struct Entry {
     pub at: String,
     pub kind: String,
     pub text: String,
+    /// A step of Claude's, read from its stream.
+    pub item: Option<Rc<Item>>,
+}
+
+impl Entry {
+    /// The same for the same step, however many come before it.
+    pub fn id(&self) -> String {
+        match &self.item {
+            Some(i) => i.id.clone(),
+            None => format!("{} {} {}", self.at, self.kind, self.text),
+        }
+    }
+}
+
+/// This computer, as a person calls it.
+pub fn here() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "this Mac"
+    } else {
+        "this machine"
+    }
 }
 
 fn spin(tick: usize, p: &Paint) -> &'static str {
@@ -106,19 +133,12 @@ pub fn machine_state(status: Option<&Status>, now: i64) -> (Tone, &'static str, 
 }
 
 fn slots(status: Option<&Status>, busy: usize) -> (String, String) {
-    let n = status.map_or(0, |s| s.slots) as usize;
+    let n = (status.map_or(0, |s| s.slots) as usize).max(busy);
     match (busy, n) {
         (0, 0) => (String::new(), String::new()),
-        (b, 0) => (format!("{b} running"), format!("{b} running")),
-        (0, 1) => ("1 slot free".into(), "1 free".into()),
-        (0, n) => (format!("{n} slots free"), format!("{n} free")),
-        (b, n) => {
-            let n = n.max(b);
-            (
-                format!("{b} of {n} slot{} in use", if n == 1 { "" } else { "s" }),
-                format!("{b} of {n}"),
-            )
-        }
+        (0, 1) => ("room for 1 run".into(), "1 free".into()),
+        (0, n) => (format!("room for {n} runs"), format!("{n} free")),
+        (b, n) => (format!("{b} of {n} running"), format!("{b} of {n}")),
     }
 }
 
@@ -198,7 +218,7 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
     match (r.group, r.state.as_str()) {
         (Group::NeedsYou, "awaiting_start") => {
             v.extend([("y", "start it"), ("enter", "look inside")]);
-            v.extend([("m", "move"), ("x", "cancel"), ("o", "open")]);
+            v.extend([("m", "move"), ("x", "cancel"), ("o", "web page")]);
         }
         (Group::NeedsYou, "asking") => {
             if let Some(a) = ask_of(r, asks) {
@@ -209,7 +229,7 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
                 v.push(("n", "deny"));
             }
             v.extend([("enter", "look inside"), ("s", "say")]);
-            v.extend([("t", "take over"), ("x", "cancel"), ("o", "open")]);
+            v.extend([("t", "take over"), ("x", "cancel"), ("o", "web page")]);
         }
         (Group::NeedsYou, "interrupted") => {
             v.extend([("s", "tell it something"), ("c", "go on")]);
@@ -217,7 +237,7 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
             v.extend([("t", "take over"), ("x", "cancel"), ("o", "open")]);
         }
         (Group::NeedsYou, _) => {
-            v.extend([("s", "answer"), ("enter", "look inside"), ("o", "open")]);
+            v.extend([("s", "answer"), ("enter", "look inside"), ("o", "web page")]);
         }
         (Group::Working, _) => {
             v.extend([("enter", "look inside"), ("s", "say")]);
@@ -232,10 +252,10 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
             if r.can_move {
                 v.push(("m", "move"));
             }
-            v.push(("o", "open"));
+            v.push(("o", "web page"));
         }
         (Group::Recent, _) => {
-            v.extend([("enter", "look inside"), ("s", "say"), ("o", "open")]);
+            v.extend([("enter", "look inside"), ("s", "say"), ("o", "web page")]);
             if !r.pr_url.is_empty() {
                 v.push(("p", "pull request"));
             }
@@ -248,7 +268,7 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
         }
     }
     if r.logged && r.state != "awaiting_start" {
-        v.push(("l", "whole log"));
+        v.push(("l", "log"));
     }
     v.push(("L", "copy link"));
     v
@@ -476,7 +496,7 @@ fn working(r: &Row, on: bool, tw: usize, repo: &str, g: &Page) -> Vec<Line> {
     let mut out = vec![mark(on, p)
         .join(name(r, tw, w.saturating_sub(width(&secs) + 3), on, p))
         .right(Line::new().text(&secs), w)];
-    let tokens = tokens_words(r.tokens);
+    let tokens = r.new_tokens();
     let mut facts = vec![repo.to_string()];
     if r.place != "here" {
         facts.insert(0, crate::runs::place_words(&r.place));
@@ -506,7 +526,7 @@ fn working(r: &Row, on: bool, tw: usize, repo: &str, g: &Page) -> Vec<Line> {
         lead.dim(p.dot()).dim(cut(&act, room, p))
     };
     out.push(lead.right(facts, w));
-    if r.tasks_total > 0 {
+    if r.tasks_total > 0 && (r.tasks_done > 0 || !r.said.words.starts_with("Planning")) {
         let done = r.tasks_done.min(r.tasks_total);
         let bw = (w / 5).clamp(10, 24);
         let l = mark(on, p)
@@ -521,6 +541,10 @@ fn working(r: &Row, on: bool, tw: usize, repo: &str, g: &Page) -> Vec<Line> {
             _ => l,
         };
         out.push(l);
+    }
+    if on && g.h >= 20 {
+        let bar = mark(true, p);
+        out.extend(g.peek.iter().map(|l| bar.clone().join(l.clone())));
     }
     out
 }
@@ -695,7 +719,7 @@ fn ended(
             8,
         ),
         (c.time, time_words(r.seconds), 7),
-        (c.tokens, tokens_words(r.tokens), 11),
+        (c.tokens, r.new_tokens(), 11),
     ] {
         if show {
             l = l.to(at + 2).dim(pad_left(&text, w));
@@ -841,13 +865,52 @@ fn plan_lines(r: &Row, w: usize, most: usize, p: &Paint) -> Vec<Line> {
     out
 }
 
+fn upper_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(a) => a.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
 /// A log line's words for a person: the mark beside it says whether it
-/// passed, and a plan task is named by its title.
+/// passed, a plan task is named by its title, and what only the runner
+/// needs (which round, the reason's code) stays in the file.
 fn plainly(text: &str, plan: &[Task]) -> String {
-    let t = text
+    let mut t = text
         .replace(" (exit 0)", "")
         .replace(" (failed)", "")
         .replace(", 0 skipped", "");
+    if let Some(i) = t.rfind(" (R-") {
+        if t.ends_with(')') {
+            t.truncate(i);
+        }
+    }
+    if let Some(r) = t.strip_prefix("The round ended: ") {
+        return upper_first(r);
+    }
+    if let Some((_, r)) = t
+        .strip_prefix("Round ")
+        .and_then(|r| r.split_once(" started on this machine: "))
+    {
+        let (what, tasks) = r.split_once(',').unwrap_or((r, ""));
+        let what = format!("{} on {}", upper_first(what), here());
+        return if tasks.is_empty() {
+            what
+        } else {
+            format!("{what},{tasks}")
+        };
+    }
+    if let Some(r) = t.strip_prefix("Claude Code ") {
+        if let Some((_, m)) = r.split_once(" started") {
+            let m = m.trim_start_matches(", model ");
+            return if m.is_empty() {
+                "Claude started".into()
+            } else {
+                format!("Claude started ({m})")
+            };
+        }
+    }
     let Some((id, rest)) = t.strip_prefix("Plan task ").and_then(|r| r.split_once(' ')) else {
         return t;
     };
@@ -883,6 +946,7 @@ fn log_words(
             format!("Claude: {t}"),
         ),
         "ask" => (Tone::Need, "?", Tone::Need, t),
+        "prep" => (Tone::Dim, dot, Tone::Dim, t),
         "start" => (Tone::Run, p.sym("●", "*"), Tone::Text, t),
         "end" if t.contains("failed") || t.contains("couldn't") => (Tone::Bad, bad, Tone::Bad, t),
         "end" => (Tone::Good, good, Tone::Text, t),
@@ -948,6 +1012,7 @@ pub fn log_line(l: &runlog::Line, plan: &[Task], w: usize, p: &Paint) -> Vec<Lin
             at: l.at.clone(),
             kind: l.kind.clone(),
             text: l.text.clone(),
+            item: None,
         },
         plan,
         w,
@@ -968,12 +1033,12 @@ pub fn log_head(r: &Row, w: usize, now: i64, p: &Paint) -> Vec<Line> {
             w.saturating_sub(width(&r.ticket) + 4),
             p,
         ))];
-    let mut facts = vec![format!("round {}", r.round), r.repo.clone()];
+    let mut facts = vec![r.repo.clone()];
     if r.since == 0 {
         facts.push(ago_words(r.at, now));
     }
     facts.push(time_words(r.seconds));
-    facts.push(tokens_words(r.tokens));
+    facts.push(r.new_tokens());
     facts.retain(|f| !f.is_empty());
     out.push(
         Line::new()
@@ -992,18 +1057,432 @@ pub fn log_head(r: &Row, w: usize, now: i64, p: &Paint) -> Vec<Line> {
     out
 }
 
-/// The log's lines on a run's page, and how far it can scroll.
-pub struct Log<'a> {
-    pub entries: &'a [Entry],
-    /// Lines up from the newest; 0 follows.
-    pub up: usize,
+/// How steps are laid out.
+pub struct How<'a> {
+    pub w: usize,
+    pub plan: &'a [Task],
+    /// The steps opened by hand ([`Entry::id`]).
+    pub open: &'a HashSet<String>,
+    /// Every step is open.
+    pub all: bool,
+    /// Each step says when.
+    pub times: bool,
+    /// The run goes on: what is being prepared isn't over.
+    pub live: bool,
+}
+
+/// Steps as lines, and where each one's are.
+#[derive(Debug, Default)]
+pub struct Laid {
+    pub lines: Vec<Line>,
+    pub spans: Vec<(usize, usize)>,
+    pub ids: Vec<String>,
+    /// Whether opening it shows more (or closing it, less).
+    pub opens: Vec<bool>,
+}
+
+/// The widest Claude's own sentences get, to stay easy to read.
+const READS: usize = 110;
+/// The most lines an opened step takes.
+const OPEN_LINES: usize = 200;
+
+fn secs_between(a: &str, b: &str) -> Option<u64> {
+    let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    u64::try_from((t(b)? - t(a)?).num_seconds()).ok()
+}
+
+/// Lays `entries` out.
+pub fn lay(entries: &[Entry], how: &How, p: &Paint) -> Laid {
+    let mut out = Laid::default();
+    let mut apart = false;
+    for (n, e) in entries.iter().enumerate() {
+        let next = entries.get(n + 1);
+        if e.kind == "prep" && next.is_none() && how.live {
+            // It is what goes on now, said below the steps.
+            continue;
+        }
+        let id = e.id();
+        // A file Claude read opens only by itself: a log of whole files says
+        // less than their names.
+        let read = matches!(e.item.as_deref().map(|i| &i.what),
+            Some(What::Tool { verb, .. }) if verb == "Read");
+        let open = how.open.contains(&id) || (how.all && !read);
+        let (lines, opens) = match &e.item {
+            Some(i) => item_lines(i, open, how, p),
+            None => {
+                let mut e = e.clone();
+                if e.kind == "prep" {
+                    let took = next.and_then(|n| secs_between(&e.at, &n.at)).unwrap_or(0);
+                    if took > 0 {
+                        e.text = format!("{}, {}", e.text, clock(took));
+                    }
+                }
+                (
+                    if how.times {
+                        entry_lines(&e, how.plan, how.w, p)
+                    } else {
+                        said_here(&e, how, p)
+                    },
+                    false,
+                )
+            }
+        };
+        // Claude's own words stand apart from what it did.
+        let talks = matches!(
+            e.item.as_deref(),
+            Some(Item {
+                what: What::Said(_),
+                ..
+            })
+        ) || matches!(e.kind.as_str(), "said" | "answer" | "end");
+        if (talks || apart) && !out.lines.is_empty() {
+            out.lines.push(Line::new());
+        }
+        apart = talks;
+        let from = out.lines.len();
+        out.lines.extend(lines);
+        out.spans.push((from, out.lines.len()));
+        out.ids.push(id);
+        out.opens.push(opens);
+    }
+    out
+}
+
+/// A line of the run's own log among Claude's steps.
+fn said_here(e: &Entry, how: &How, p: &Paint) -> Vec<Line> {
+    let (mt, m, tt, words) = log_words(&e.kind, &crate::style::clean(&e.text), how.plan, p);
+    wrap(&words, how.w.saturating_sub(4).clamp(12, READS))
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let l = Line::new().text(" ");
+            if i == 0 { l.tone(mt, m) } else { l }.to(3).tone(tt, t)
+        })
+        .collect()
+}
+
+/// Claude writes markdown; the marks that only style it go.
+fn unmarked(l: &str) -> (bool, String) {
+    let t = l.trim_start();
+    let head = t.starts_with('#') && t.trim_start_matches('#').starts_with(' ');
+    let t = if head {
+        t.trim_start_matches('#').trim_start().to_string()
+    } else {
+        l.to_string()
+    };
+    (head, t.replace("**", "").replace('`', ""))
+}
+
+fn item_lines(i: &Item, open: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
+    // " ● words", or " 12:34:56 ● words" where each step says when.
+    let time = if !how.times {
+        String::new()
+    } else if how.w >= 56 {
+        format!("{} ", hms(&i.at))
+    } else {
+        format!("{} ", &hms(&i.at)[..5])
+    };
+    let at = 3 + width(&time);
+    let room = how.w.saturating_sub(at + 1).max(8);
+    let lead = |tone, m: &str| Line::new().text(" ").dim(&time).tone(tone, m).to(at);
+    let more = |n: usize| {
+        Line::new()
+            .to(at)
+            .dim(format!("{} {}", p.sym("…", "..."), count(n, "more line")))
+    };
+    let mark = |s: State| match s {
+        State::Running => (Tone::Run, p.sym("●", "*")),
+        State::Done => (Tone::Good, p.sym("●", "*")),
+        State::Failed => (Tone::Bad, p.sym("✗", "x")),
+    };
+    match &i.what {
+        What::Said(t) => {
+            let mut out: Vec<Line> = Vec::new();
+            let (mut code, mut data, mut page) = (false, false, false);
+            for l in t.lines() {
+                if let Some(of) = l.trim_start().strip_prefix("```") {
+                    // A plan comes as documents, each whole in a fence
+                    // ("```design.md"): words all the same, under its name.
+                    // What a program reads beside them isn't shown.
+                    let of = of.trim();
+                    let doc = of.strip_suffix(".md");
+                    if code || data {
+                        (code, data) = (false, false);
+                    } else if let Some(name) = doc {
+                        if !out.is_empty() {
+                            out.push(Line::new());
+                        }
+                        out.push(
+                            if out.is_empty() {
+                                lead(Tone::Text, p.sym("●", "*"))
+                            } else {
+                                Line::new().to(at)
+                            }
+                            .bold(upper_first(name)),
+                        );
+                        page = true;
+                    } else if of == "fix_locations" {
+                        data = true;
+                    } else if matches!(of, "markdown" | "md") || (of.is_empty() && out.is_empty()) {
+                        page = true;
+                    } else if of.is_empty() && page {
+                        page = false;
+                    } else {
+                        code = true;
+                    }
+                    continue;
+                }
+                if data {
+                    continue;
+                }
+                let (head, l) = if code {
+                    (false, l.to_string())
+                } else {
+                    unmarked(l)
+                };
+                // What continues a list item stays under it.
+                let pad = l.len() - l.trim_start().len();
+                let hang = pad
+                    + if l.trim_start().starts_with("- ") || l.trim_start().starts_with("* ") {
+                        2
+                    } else {
+                        0
+                    };
+                let hang = hang.min(room / 3);
+                let parts = wrap(l.trim_start(), room.min(READS).saturating_sub(hang).max(8));
+                let parts = if parts.is_empty() {
+                    vec![String::new()]
+                } else {
+                    parts
+                };
+                for (n, t) in parts.into_iter().enumerate() {
+                    let line = if out.is_empty() {
+                        lead(Tone::Text, p.sym("●", "*"))
+                    } else {
+                        Line::new().to(at)
+                    };
+                    let line = line.to(at + if n == 0 { pad.min(room / 3) } else { hang });
+                    out.push(match (code, head) {
+                        (true, _) => line.dim(t),
+                        (_, true) => line.bold(t),
+                        _ => line.text(t),
+                    });
+                }
+            }
+            // One empty line at most between two paragraphs.
+            out.dedup_by(|a, b| a.is_empty() && b.is_empty());
+            const SHORT: usize = 24;
+            let long = out.len() > SHORT + 2;
+            if long && !open {
+                let n = out.len() - SHORT;
+                out.truncate(SHORT);
+                out.push(more(n));
+            }
+            (out, long)
+        }
+        What::Note(s, t) => {
+            let (tone, m) = match s {
+                State::Failed => (Tone::Bad, p.sym("✗", "x")),
+                _ => (Tone::Dim, p.sym("·", "-")),
+            };
+            let out = wrap(t, room.min(READS))
+                .into_iter()
+                .enumerate()
+                .map(|(n, t)| {
+                    if n == 0 {
+                        lead(tone, m)
+                    } else {
+                        Line::new().to(at)
+                    }
+                    .tone(tone, t)
+                })
+                .collect();
+            (out, false)
+        }
+        What::Tool {
+            verb,
+            on,
+            state,
+            short,
+            lines,
+            tail,
+            cut: gone,
+            full,
+        } => {
+            let (tone, m) = mark(*state);
+            // A command Claude put in words is those words.
+            let said = !full.is_empty();
+            let head = if said {
+                lead(tone, m)
+            } else {
+                lead(tone, m)
+                    .bold(verb)
+                    .text(if on.is_empty() { "" } else { " " })
+            };
+            let left = how
+                .w
+                .saturating_sub(head.width() + width(short) + if short.is_empty() { 1 } else { 3 });
+            let whole = width(on) <= left;
+            let mut out = Vec::new();
+            let on1 = cut(on, left.max(4), p);
+            let first = if said { head.bold(on1) } else { head.text(on1) };
+            out.push(if short.is_empty() {
+                first
+            } else {
+                let t = if *state == State::Failed {
+                    Tone::Bad
+                } else {
+                    Tone::Dim
+                };
+                first.text("  ").tone(t, short)
+            });
+            // The whole command, once it is open.
+            if open && (said || !whole) {
+                for l in wrap(if said { full } else { on }, room) {
+                    out.push(Line::new().to(at).dim(l));
+                }
+            }
+            let keep = match (verb.as_str(), *state) {
+                _ if open => OPEN_LINES,
+                ("Steps", _) => 12,
+                ("Edit", State::Running | State::Done) => 8,
+                ("Write", State::Running | State::Done) => 4,
+                ("Run", State::Failed) => 8,
+                ("Run", _) => 4,
+                ("Helper", _) => 3,
+                (_, State::Failed) => 3,
+                _ => 0,
+            };
+            let shown: &[Under] = if lines.len() <= keep {
+                lines
+            } else if *tail {
+                &lines[lines.len() - keep..]
+            } else {
+                &lines[..keep]
+            };
+            let hidden = lines.len() - shown.len() + if open { *gone } else { 0 };
+            let hides = said || !whole || lines.len() > keep || open;
+            if hidden > 0 && *tail && keep > 0 {
+                out.push(more(hidden));
+            }
+            for l in shown {
+                let l0 = Line::new().to(at);
+                match l {
+                    Under::Text(t) if open => {
+                        // Code keeps its indents, on a wrapped line too.
+                        let pad = (t.len() - t.trim_start().len()).min(room / 2);
+                        let parts = wrap(t.trim_start(), room - pad);
+                        out.extend(parts.into_iter().map(|t| Line::new().to(at + pad).dim(t)));
+                    }
+                    Under::Text(t) => out.push(l0.dim(t).fit(how.w, p)),
+                    Under::Added(t) => {
+                        out.push(l0.tone(Tone::Good, format!("+ {t}")).fit(how.w, p))
+                    }
+                    Under::Removed(t) => {
+                        out.push(l0.tone(Tone::Bad, format!("- {t}")).fit(how.w, p))
+                    }
+                    Under::Todo(t, State::Done, _) => {
+                        out.push(l0.tone(Tone::Good, p.sym("✓ ", "+ ")).dim(t).fit(how.w, p))
+                    }
+                    Under::Todo(t, _, true) => out.push(
+                        l0.strong(Tone::Run, p.sym("● ", "* "))
+                            .bold(t)
+                            .fit(how.w, p),
+                    ),
+                    Under::Todo(t, ..) => out.push(l0.dim(p.sym("○ ", "o ")).text(t).fit(how.w, p)),
+                }
+            }
+            if hidden > 0 && !*tail && keep > 0 {
+                out.push(more(hidden));
+            }
+            (out, hides && (!lines.is_empty() || !whole))
+        }
+    }
+}
+
+fn count(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The newest steps in one line each, for the list.
+pub fn peek(entries: &[Entry], n: usize, w: usize, p: &Paint) -> Vec<Line> {
+    let how = How {
+        w: inner(w).saturating_sub(3),
+        plan: &[],
+        open: &HashSet::new(),
+        all: false,
+        times: false,
+        live: true,
+    };
+    let from = entries.len().saturating_sub(n + 1);
+    let laid = lay(&entries[from..], &how, p);
+    let mut v: Vec<Line> = laid
+        .spans
+        .iter()
+        .rev()
+        .take(n)
+        .map(|(a, _)| laid.lines[*a].clone())
+        .collect();
+    v.reverse();
+    v
+}
+
+/// A run's steps on its page.
+pub struct Steps<'a> {
+    pub laid: &'a Laid,
+    /// The first line shown; `None` follows the newest.
+    pub top: Option<usize>,
+    pub picked: Option<usize>,
+    /// What it does now, and for how many seconds.
+    pub now: Option<(String, u64)>,
+    pub all: bool,
 }
 
 const RUN_LAST: [Hint; 2] = [("esc", "back"), ("?", "help")];
 
-/// One run: what it does, its plan and its log. Answers the page and the
-/// most `up` can be.
-pub fn run_page(g: &Page, r: &Row, log: &Log) -> (Vec<Line>, usize) {
+/// Columns of the plan beside the steps, 0 when it is above them.
+fn plan_width(w: usize, r: &Row) -> usize {
+    if inner(w) >= SIDE_BY_SIDE && !r.plan.is_empty() {
+        (inner(w) / 3).min(46)
+    } else {
+        0
+    }
+}
+
+/// How wide a run's steps are on its page.
+pub fn steps_width(w: usize, r: &Row) -> usize {
+    match plan_width(w, r) {
+        0 => inner(w),
+        n => inner(w) - n - 2,
+    }
+}
+
+/// The part of `laid` on `h` lines, with the picked step's mark.
+fn window(
+    laid: &Laid,
+    top: Option<usize>,
+    picked: Option<usize>,
+    h: usize,
+    p: &Paint,
+) -> Vec<Line> {
+    let last = laid.lines.len().saturating_sub(h);
+    let top = top.unwrap_or(last).min(last);
+    let on = picked.and_then(|i| laid.spans.get(i)).copied();
+    laid.lines
+        .iter()
+        .enumerate()
+        .skip(top)
+        .take(h)
+        .map(|(i, l)| match on {
+            Some((a, b)) if (a..b).contains(&i) => l.clone().marked(mark(true, p)),
+            _ => l.clone(),
+        })
+        .collect()
+}
+
+/// One run: what it does, step by step, and its plan. Answers the page and
+/// how many lines its steps have.
+pub fn run_page(g: &Page, r: &Row, s: &Steps) -> (Vec<Line>, usize) {
     let (w, p) = (inner(g.w), &g.p);
     let secs = if r.since > 0 {
         clock(r.seconds)
@@ -1028,20 +1507,38 @@ pub fn run_page(g: &Page, r: &Row, log: &Log) -> (Vec<Line>, usize) {
         sign(&r.said, r, p)
     };
     let words = ask.as_ref().unwrap_or(&r.said.words);
-    let act = if ask.is_none() && r.group == Group::Working && !r.action.is_empty() {
-        format!("{}{}", p.dot(), lower_first(&r.action))
-    } else {
-        String::new()
-    };
     let room = w.saturating_sub(3);
-    if width(words) + width(&act) <= room {
+    // How it goes and, when they fit, the facts on the same line.
+    let tokens = match r.new_tokens() {
+        t if t.is_empty() => t,
+        t => format!(
+            "{t} {}",
+            whose(g.status.map(|s| s.auth).unwrap_or_default())
+        ),
+    };
+    let mut facts: Vec<String> = vec![r.repo.clone()];
+    if r.place != "here" {
+        facts.push(crate::runs::place_words(&r.place));
+    }
+    facts.push(tokens);
+    if r.tokens_reread > 0 {
+        let n = tokens_words(r.tokens_reread);
+        facts.push(n.replace(" tokens", " reread from cache"));
+    }
+    if r.since == 0 && r.group != Group::Working {
+        facts.push(ago_words(r.at, g.now));
+    }
+    facts.retain(|f| !f.is_empty());
+    let facts = facts.join(p.dot());
+    if width(words) + width(&facts) + 3 <= room {
         head.push(
             Line::new()
                 .text(" ")
                 .join(m)
                 .text(" ")
                 .tone(r.said.tone, words)
-                .dim(act),
+                .dim(if facts.is_empty() { "" } else { p.dot() })
+                .dim(facts),
         );
     } else {
         for (i, l) in wrap(words, room).into_iter().take(4).enumerate() {
@@ -1052,31 +1549,9 @@ pub fn run_page(g: &Page, r: &Row, log: &Log) -> (Vec<Line>, usize) {
             };
             head.push(lead.tone(r.said.tone, l));
         }
-        if !act.is_empty() {
-            head.push(Line::new().text("   ").dim(lower_first(&r.action)));
+        for l in wrap(&facts, room) {
+            head.push(Line::new().text("   ").dim(l));
         }
-    }
-    let tokens = match tokens_words(r.tokens) {
-        t if t.is_empty() => t,
-        t => format!(
-            "{t} {}",
-            whose(g.status.map(|s| s.auth).unwrap_or_default())
-        ),
-    };
-    let mut facts: Vec<String> = Vec::new();
-    if r.place != "here" {
-        facts.push(crate::runs::place_words(&r.place));
-    }
-    if r.round > 0 {
-        facts.push(format!("round {}", r.round));
-    }
-    facts.extend([r.repo.clone(), tokens]);
-    if r.since == 0 && r.group != Group::Working {
-        facts.push(ago_words(r.at, g.now));
-    }
-    facts.retain(|f| !f.is_empty());
-    for l in wrap(&facts.join(p.dot()), room) {
-        head.push(Line::new().text("   ").dim(l));
     }
     // Where links don't open from the terminal, the address to copy.
     if !p.links && width(&r.link) + 3 <= w {
@@ -1084,78 +1559,165 @@ pub fn run_page(g: &Page, r: &Row, log: &Log) -> (Vec<Line>, usize) {
     }
     head.push(rule(w, p));
 
-    let keys: Vec<Hint> = keys_for(Some(r), g.asks)
+    let mut keys: Vec<Hint> = Vec::new();
+    if !s.laid.spans.is_empty() {
+        keys.push(("up down", "pick"));
+    }
+    if s.laid.opens.iter().any(|o| *o) {
+        keys.push(("enter", "open"));
+        keys.push(("e", if s.all { "close all" } else { "open all" }));
+    }
+    // A question to the person comes before how to look around.
+    let of_run = keys_for(Some(r), g.asks)
         .into_iter()
-        .filter(|(k, _)| *k != "enter")
-        .collect();
+        .filter(|(k, _)| *k != "enter");
+    let keys: Vec<Hint> = if r.group == Group::NeedsYou {
+        of_run.chain(keys).collect()
+    } else {
+        keys.into_iter().chain(of_run).collect()
+    };
     let foot = footer(g, &keys, &RUN_LAST);
     let room = g.h.saturating_sub(head.len() + foot.len());
-    let side = w >= SIDE_BY_SIDE && !r.plan.is_empty();
-    let left = if side { (w * 2 / 5).min(50) } else { w };
+    let pw = plan_width(g.w, r);
     let plan = plan_lines(
         r,
-        left,
-        if side {
-            room
-        } else {
-            (r.plan.len() + 1).min((room / 2).max(3))
-        },
+        if pw > 0 { pw } else { w },
+        if pw > 0 { room } else { (room / 3).clamp(2, 9) },
         p,
     );
-    let lw = if side { w - left - 2 } else { w };
-    let lh = if side || plan.is_empty() {
-        room
+    let above = if pw > 0 || plan.is_empty() {
+        0
     } else {
-        room.saturating_sub(plan.len() + 1)
+        plan.len() + 1
     };
-    let mut lines: Vec<Line> = log
-        .entries
-        .iter()
-        .flat_map(|e| entry_lines(e, &r.plan, lw, p))
-        .collect();
-    let lh = lh.saturating_sub(1).max(1);
-    let most = lines.len().saturating_sub(lh);
-    let up = log.up.min(most);
-    let title = Line::new().bold(" Log").dim(if up > 0 {
-        format!("  {up} newer below, end follows again")
-    } else if r.since > 0 {
-        "  live".into()
+    let lw = steps_width(g.w, r);
+    let area = room.saturating_sub(above);
+    // What goes on now stands under the newest step, or at the bottom.
+    let total = s.laid.lines.len();
+    let below = |h: usize| {
+        s.top
+            .map_or(0, |t| total.saturating_sub(t.min(total) + h.max(1)))
+    };
+    let h = if s.now.is_some() || below(area) > 0 {
+        area.saturating_sub(2)
     } else {
-        String::new()
-    });
-    if lines.is_empty() {
-        lines.push(Line::new().dim(if r.state == "awaiting_start" {
-            " It hasn't started."
-        } else if r.since > 0 {
-            " Nothing yet. Each step shows here as it happens."
-        } else {
-            " No log is kept here for this run. Open its page to read it."
-        }));
+        area
     }
-    let end = lines.len() - up.min(lines.len() - 1);
-    let mut logs = vec![title];
-    logs.extend(lines[end.saturating_sub(lh)..end].iter().cloned());
-    let body: Vec<Line> = if side {
+    .max(1);
+    let mut steps = window(s.laid, s.top, s.picked, h, p);
+    if steps.is_empty() && s.now.is_none() {
+        for l in wrap(
+            if r.state == "awaiting_start" {
+                "It hasn't started."
+            } else if r.since > 0 {
+                "Nothing yet. Each step shows here as it happens."
+            } else {
+                "This run's steps aren't kept here. Open its page to read them."
+            },
+            lw.saturating_sub(2),
+        ) {
+            steps.push(Line::new().text(" ").dim(l));
+        }
+    }
+    let below = below(h);
+    if s.now.is_some() || below > 0 {
+        if !steps.is_empty() {
+            steps.push(Line::new());
+        }
+        let newer = if below > 0 {
+            Line::new().dim(format!("{below} more below, G follows"))
+        } else {
+            Line::new()
+        };
+        let mut l = Line::new().text(" ");
+        if let Some((what, secs)) = &s.now {
+            let t = clock(*secs);
+            l = l.tone(Tone::Run, spin(g.tick, p)).text(" ");
+            let room = lw.saturating_sub(l.width() + width(&t) + newer.width() + 5);
+            l = l
+                .tone(Tone::Run, cut(&crate::style::clean(what), room.max(8), p))
+                .dim(format!("  {t}"));
+        }
+        steps.push(l.right(newer, lw));
+    }
+    let body: Vec<Line> = if pw > 0 {
         (0..room)
             .map(|i| {
-                plan.get(i)
+                steps
+                    .get(i)
                     .cloned()
                     .unwrap_or_default()
-                    .to(left)
+                    .fit(lw, p)
+                    .to(lw)
                     .dim(p.sym("│", "|"))
-                    .join(logs.get(i).cloned().unwrap_or_default())
+                    .join(plan.get(i).cloned().unwrap_or_default())
             })
             .collect()
     } else {
-        let gap = if plan.is_empty() {
-            None
-        } else {
-            Some(rule(w, p))
-        };
-        plan.into_iter().chain(gap).chain(logs).collect()
+        let gap = (above > 0).then(|| rule(w, p));
+        plan.into_iter().chain(gap).chain(steps).collect()
     };
     let n = body.len();
-    (assemble(g, head, body, (0, n.min(1)), foot), most)
+    (assemble(g, head, body, (0, n.min(1)), foot), h)
+}
+
+/// A run's whole log: every step open, with its time, on the full height.
+/// Answers the page and how many lines the log has on it.
+pub fn log_page(
+    g: &Page,
+    r: &Row,
+    laid: &Laid,
+    top: Option<usize>,
+    find: &str,
+) -> (Vec<Line>, usize) {
+    let (w, p) = (inner(g.w), &g.p);
+    let keys: Vec<Hint> = [
+        ("up down", "scroll"),
+        ("space", "page"),
+        ("/", "find"),
+        ("n", "next"),
+        ("g", "first"),
+        ("G", "newest"),
+        ("L", "copy link"),
+    ]
+    .into_iter()
+    .filter(|(k, _)| *k != "n" || !find.is_empty())
+    .collect();
+    let foot = footer(g, &keys, &[("esc", "back")]);
+    let h = g.h.saturating_sub(2 + foot.len()).max(1);
+    let total = laid.lines.len();
+    let last = total.saturating_sub(h);
+    let at = top.unwrap_or(last).min(last);
+    let place = if total <= h {
+        String::new()
+    } else if top.is_none() && r.since > 0 {
+        "live".into()
+    } else {
+        format!("{} to {} of {total}", at + 1, (at + h).min(total))
+    };
+    let title = Line::new().text(" ").bold(&r.ticket).link(&r.link);
+    let head = vec![
+        title
+            .text("  Log")
+            .dim(format!(
+                "  {}",
+                cut(
+                    &crate::style::clean(&r.title),
+                    w.saturating_sub(width(&r.ticket) + width(&place) + 12),
+                    p
+                )
+            ))
+            .right(Line::new().dim(place), w),
+        rule(w, p),
+    ];
+    let mut body: Vec<Line> = window(laid, top, None, h, p)
+        .into_iter()
+        .map(|l| l.found(find))
+        .collect();
+    if body.is_empty() {
+        body.push(Line::new().text(" ").dim("Nothing in this log yet."));
+    }
+    (assemble(g, head, body, (0, 1), foot), h)
 }
 
 // ── Help ───────────────────────────────────────────────────────────────
@@ -1165,9 +1727,10 @@ pub const HELP: [(&str, &[Hint]); 3] = [
     (
         "Move",
         &[
-            ("up, down", "pick a run (j and k too)"),
-            ("enter", "look inside: its plan and its live log"),
-            ("page up, page down", "scroll the log"),
+            ("up, down", "pick a run, or a step inside one (j, k)"),
+            ("enter", "look inside a run; open a step there"),
+            ("e", "inside a run: open every step, and close them"),
+            ("page up, page down", "scroll; g and G go to the ends"),
             ("+", "start a ticket on this machine"),
             ("esc", "back to the list"),
             ("q", "leave; your runs go on"),
@@ -1189,7 +1752,7 @@ pub const HELP: [(&str, &[Hint]); 3] = [
             ("d", "what it changed so far"),
             ("m", "move it before its coding starts"),
             ("o", "open its page in the browser"),
-            ("l", "its whole log, to search and copy"),
+            ("l", "its whole log, with times; / finds a word in it"),
             ("L", "copy the link to its page"),
             ("p", "open its pull request"),
         ],
@@ -1377,6 +1940,40 @@ mod tests {
     use crate::runs::{rows, Known};
     use runner_api::run::RoundKind;
 
+    /// A few of Claude's steps, as its stream gives them.
+    fn claude() -> Vec<Entry> {
+        use serde_json::json;
+        let mut w = crate::work::Work::default();
+        let call = |id: &str, name: &str, input: serde_json::Value| json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}});
+        let answer = |id: &str, text: &str, bad: bool| json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": text, "is_error": bad}]}});
+        for v in [
+            json!({"type": "system", "subtype": "init", "cwd": "/w/r1"}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text",
+                "text": "The saved list can use the **same row** as the cart. I'll read it, then add the list under it."}]}}),
+            call("t1", "Read", json!({"file_path": "/w/r1/src/cart/CartLine.tsx"})),
+            answer("t1", &"line\n".repeat(84), false),
+            call("t2", "Edit", json!({"file_path": "/w/r1/src/cart/SavedItems.tsx",
+                "old_string": "  return null;", "new_string": "  const items = useSaved();\n  return <SavedList items={items} />;"})),
+            answer("t2", "ok", false),
+            call("t3", "Bash", json!({"command": "npm test -- cart", "description": "Run the cart tests"})),
+            answer("t3", "RUN  cart\n saved.test.ts\n  keeps the order\n  moves back\nTests  2 failed | 41 passed", true),
+            call("t4", "Bash", json!({"command": "npm run typecheck", "description": "Check the types"})),
+        ] {
+            w.feed(&v.to_string());
+        }
+        w.items
+            .iter()
+            .map(|i| Entry {
+                item: Some(i.clone()),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn foot_is_log(f: &Foot) -> bool {
+        matches!(f, Foot::Input { ask, .. } if ask == "Find")
+    }
+
     /// Every state this screen has, at one size, as text. The first
     /// argument names the picture.
     fn pages(w: usize, h: usize, p: Paint) -> Vec<(&'static str, Vec<Line>)> {
@@ -1401,7 +1998,8 @@ mod tests {
         works.plan = std::mem::take(&mut plan);
         works.task = "4".into();
         works.action = "Editing src/cart/SavedItems.tsx".into();
-        works.tokens = 416_200;
+        works.tokens = 1_216_200;
+        works.reread = 800_000;
         let mut asks = entry("r2", "FERN-131", "asking");
         asks.title = "Load the brand font from our own server".into();
         asks.action = "Claude wants to reach fonts.example.com".into();
@@ -1506,6 +2104,7 @@ mod tests {
                 w,
                 h,
                 p,
+                peek: &[],
             };
             if !inside {
                 return list_page(&g);
@@ -1537,17 +2136,34 @@ mod tests {
                 at: at(1),
                 kind: k.to_string(),
                 text: t.to_string(),
+                item: None,
             })
+            .chain(claude())
             .collect();
-            run_page(
-                &g,
-                r,
-                &Log {
-                    entries: if r.since > 0 { &log } else { &[] },
-                    up: 0,
+            let entries: &[Entry] = if r.since > 0 { &log } else { &[] };
+            let laid = lay(
+                entries,
+                &How {
+                    w: steps_width(w, r),
+                    plan: &r.plan,
+                    open: &HashSet::new(),
+                    all: false,
+                    times: false,
+                    live: r.since > 0,
                 },
-            )
-            .0
+                &p,
+            );
+            if foot_is_log(foot) {
+                return log_page(&g, r, &laid, None, "").0;
+            }
+            let steps = Steps {
+                laid: &laid,
+                top: None,
+                picked: laid.spans.len().checked_sub(3),
+                now: (r.since > 0).then(|| ("Checking the types".to_string(), 12)),
+                all: false,
+            };
+            run_page(&g, r, &steps).0
         };
         let keys = Foot::Keys;
         let typing = Foot::Input {
@@ -1555,6 +2171,12 @@ mod tests {
             text: "Use the label from the wish list".into(),
             at: 7,
             hints: vec![("enter", "send"), ("esc", "cancel")],
+        };
+        let find = Foot::Input {
+            ask: "Find".into(),
+            text: "saved".into(),
+            at: 5,
+            hints: vec![("enter", "find"), ("esc", "don't")],
         };
         let cancel = Foot::Confirm {
             ask: crate::runs::cancel_words(&busy[0]),
@@ -1568,6 +2190,7 @@ mod tests {
             ("nothing yet", page(&free, &[], "", &keys, false)),
             ("inside", page(&st, &busy, "r1", &keys, true)),
             ("typing", page(&st, &busy, "r1", &typing, true)),
+            ("the whole log", page(&st, &busy, "r1", &find, true)),
             ("cancelling", page(&st, &busy, "r1", &cancel, false)),
             ("inside a failed run", page(&st, &busy, "r8", &keys, true)),
         ]
@@ -1591,6 +2214,36 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The kept screens name this computer as a Mac does (`here`). The
+    /// longer name another machine has takes its room from the gap after it.
+    fn as_on_a_mac(l: &str) -> String {
+        let (mac, other) = ("on this Mac, 7 tasks", "on this machine, 7 tasks");
+        let Some((before, after)) = l.split_once(other) else {
+            return l.to_string();
+        };
+        match after.split_once('│') {
+            Some((gap, side)) => format!("{before}{mac}{gap}    │{side}"),
+            None => format!("{before}{mac}{after}"),
+        }
+    }
+
+    #[test]
+    fn a_kept_screen_reads_the_same_from_any_machine() {
+        for (mac, other) in [
+            (
+                " ● Coding on this Mac, 7 tasks      │ Plan",
+                " ● Coding on this machine, 7 tasks  │ Plan",
+            ),
+            (
+                " ● Coding on this Mac, 7 tasks",
+                " ● Coding on this machine, 7 tasks",
+            ),
+        ] {
+            assert_eq!(as_on_a_mac(other), mac);
+            assert_eq!(as_on_a_mac(mac), mac);
+        }
     }
 
     /// Each state at each width against the text kept in
@@ -1620,7 +2273,7 @@ mod tests {
                 text.push_str(&format!("== {state}\n"));
                 for l in &lines {
                     assert!(l.width() < w, "{state} at {name}: {}", l.plain());
-                    text.push_str(&no_clock(&l.plain()));
+                    text.push_str(&as_on_a_mac(&no_clock(&l.plain())));
                     text.push('\n');
                 }
             }
@@ -1691,6 +2344,60 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_in_a_fence_reads_as_words_and_a_read_stays_one_line_in_the_log() {
+        let item = |id: &str, what: What| Entry {
+            item: Some(std::rc::Rc::new(Item {
+                id: id.into(),
+                at: "2027-01-15T08:00:05Z".into(),
+                start: 1,
+                what,
+            })),
+            ..Default::default()
+        };
+        let plan = "```design.md\n## Approach\nKeep **both** lists.\n```ts\nlet a = `b`;\n```\n```\n```fix_locations\n[1]\n```";
+        let entries = [
+            item("s1", What::Said(plan.into())),
+            item(
+                "t1",
+                What::Tool {
+                    verb: "Read".into(),
+                    on: "src/a.ts".into(),
+                    state: State::Done,
+                    short: "2 lines".into(),
+                    lines: vec![Under::Text("one".into()), Under::Text("two".into())],
+                    tail: false,
+                    cut: 0,
+                    full: String::new(),
+                },
+            ),
+        ];
+        let shown = |open: &[&str]| {
+            let open = open.iter().map(|s| s.to_string()).collect();
+            let how = How {
+                w: 80,
+                plan: &[],
+                open: &open,
+                all: true,
+                times: false,
+                live: false,
+            };
+            lay(&entries, &how, &Paint::PLAIN)
+                .lines
+                .iter()
+                .map(|l| l.plain().trim().to_string())
+                .collect::<Vec<_>>()
+        };
+        let all = shown(&[]);
+        assert!(all[0].ends_with("Design"), "{all:?}");
+        assert!(all.contains(&"Approach".to_string()), "{all:?}");
+        assert!(!all.contains(&"[1]".to_string()), "{all:?}");
+        assert!(all.contains(&"Keep both lists.".to_string()), "{all:?}");
+        assert!(all.contains(&"let a = `b`;".to_string()), "{all:?}");
+        assert!(all.last().unwrap().contains("Read src/a.ts  2 lines"));
+        assert_eq!(shown(&["t1"]).last().unwrap(), "two");
+    }
+
+    #[test]
     fn the_footer_names_the_keys_that_work_now() {
         let _h = crate::home::testenv::home("view-footer");
         let last = |i: usize| pages(100, 30, Paint::PLAIN)[i].1.last().unwrap().plain();
@@ -1704,7 +2411,7 @@ mod tests {
         assert_eq!(last(4), " ? help   q quit");
         assert_eq!(
             last(5),
-            " s say   i interrupt   t take over   d changes   x cancel   o open   esc back   ? help"
+            " up down pick   enter open   e open all   s say   i interrupt   t take over   esc back   ? help"
         );
     }
 
@@ -1775,6 +2482,22 @@ mod tests {
         assert_eq!(
             plainly("Plan task 3 done: With both buttons", &plan),
             "Task 3 done: With both buttons"
+        );
+        // What an older runner wrote reads the same.
+        assert_eq!(
+            plainly("Round 0 started on this machine: planning", &plan),
+            format!("Planning on {}", here())
+        );
+        assert_eq!(
+            plainly("Round 2 started on this machine: coding, 7 tasks", &plan),
+            format!("Coding on {}, 7 tasks", here())
+        );
+        assert_eq!(
+            plainly(
+                "The round ended: stopped: it ran out of time (R-WALL-TIME)",
+                &plan
+            ),
+            "Stopped: it ran out of time"
         );
         let tone = |t: &str| log_words("step", t, &plan, &Paint::PLAIN).0;
         assert_eq!(
