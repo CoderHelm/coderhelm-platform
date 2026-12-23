@@ -280,11 +280,22 @@ pub fn wip_branch(pr_branch: &str) -> String {
 }
 
 const WIP_PREFIX: &str = "coderhelm-wip/";
+/// Between the prefix and the pull request's branch, on the branch a merge of
+/// the base is finished on: never the one a round's unlanded work is kept on.
+const MERGE_PART: &str = "base-merge/";
+
+/// The branch a coding step finishes a merge of the base on, for the pull
+/// request on `pr_branch`.
+pub fn merge_branch(pr_branch: &str) -> String {
+    format!("{WIP_PREFIX}{MERGE_PART}{pr_branch}")
+}
 
 /// The pull request's branch a round's WIP branch belongs to. `None` for a
 /// branch that is no round's.
 pub fn pr_branch_of(wip: &str) -> Option<&str> {
-    wip.strip_prefix(WIP_PREFIX).filter(|b| !b.is_empty())
+    let branch = wip.strip_prefix(WIP_PREFIX)?;
+    let branch = branch.strip_prefix(MERGE_PART).unwrap_or(branch);
+    Some(branch).filter(|b| !b.is_empty())
 }
 
 fn s(v: &str) -> AttributeValue {

@@ -379,3 +379,117 @@ fn the_steps_are_wired_in_the_order_they_need() {
             < resume.find("return run_pending_round(").unwrap()
     );
 }
+
+/// A merge of the base, file by file (`green_fix::InMerge`): what the base
+/// changed itself is the base's, everything else a fix needed stays.
+#[test]
+fn a_merge_of_the_base_keeps_the_fix_and_its_test() {
+    use crate::passes::green_fix::{GreenFix, InMerge, Sides};
+    let (code, test) = ("src/badge.ts", "src/badge.test.ts");
+    let patch = |path: &str, old: &str, new: &str| {
+        (
+            path.to_string(),
+            crate::clients::kept::patch(path, old, new),
+        )
+    };
+    let badge = |size: &str| format!("const a = 1;\nconst size = \"{size}\";\nconst b = 2;\n");
+    let check = |line: &str| format!("test(\"size\", () => {{\n{line}}});\n");
+    let asserts = "  expect(width(badge)).toBeGreaterThan(20);\n";
+    let fix = GreenFix {
+        sha: "abcdef0123".into(),
+        files: vec![
+            patch(code, &badge("12px"), &badge("24px")),
+            patch(test, &check(""), &check(asserts)),
+        ],
+        ..Default::default()
+    };
+    let new = || InMerge::of(vec![fix.clone()]);
+    let (was, ours) = (badge("12px"), badge("24px"));
+
+    // The base wrote the line another way: the fix's value stays.
+    let base = was.replace("const size", "export const size");
+    let mut m = new();
+    let s = Sides {
+        ancestor: &was,
+        base: &base,
+        branch: &ours,
+    };
+    assert_eq!(m.ours(code, s), ours);
+    assert!(m.keeps(code, s, &base).unwrap_err().contains("abcdef0"));
+    let both = ours.replace("const size", "export const size");
+    assert_eq!(m.keeps(code, s, &both), Ok(()));
+    assert!(m.message().is_empty() && m.note("main").is_empty());
+
+    // The base chose a value of its own: it stands, and the merge says so.
+    let base = badge("16px");
+    let s = Sides {
+        ancestor: &was,
+        base: &base,
+        branch: &ours,
+    };
+    let given = m.ours(code, s);
+    assert_eq!(given, was);
+    assert_eq!(
+        m.keeps(
+            code,
+            Sides {
+                branch: &given,
+                ..s
+            },
+            &base
+        ),
+        Ok(())
+    );
+    assert!(m
+        .message()
+        .contains("The base's `src/badge.ts` stays over the fix in abcdef0."));
+    assert!(m
+        .note("main")
+        .contains("`src/badge.ts` (the fix in abcdef0)"));
+
+    // The base chose the same value: nothing gave way.
+    let base = badge("24px").replace("const size", "export const size");
+    let mut m = new();
+    let s = Sides {
+        ancestor: &was,
+        base: &base,
+        branch: &ours,
+    };
+    assert_eq!(m.ours(code, s), ours);
+    assert!(m.note("main").is_empty());
+
+    // The test: a merge may not drop its check, the base's own words may.
+    let (was, ours) = (check(""), check(asserts));
+    let base = check("  expect(badge).toBeDefined();\n");
+    let s = Sides {
+        ancestor: &was,
+        base: &base,
+        branch: &ours,
+    };
+    assert_eq!(m.ours(test, s), ours);
+    assert!(m.keeps(test, s, &base).is_err());
+    let both = check(&format!("  expect(badge).toBeDefined();\n{asserts}"));
+    assert_eq!(m.keeps(test, s, &both), Ok(()));
+
+    // Dropped lines go back at their place without a model, or not at all.
+    // The check follows the line it followed on the branch.
+    let back = check(&format!("{asserts}  expect(badge).toBeDefined();\n"));
+    assert_eq!(m.put_back(test, s, &base), Ok(back));
+    assert_eq!(m.put_back(test, s, &both), Ok(both));
+    let (was, ours) = (badge("12px"), badge("24px"));
+    let typed = |b: &str| b.replace("const size", "export const size");
+    let base = typed(&was);
+    let s = Sides {
+        ancestor: &was,
+        base: &base,
+        branch: &ours,
+    };
+    assert_eq!(m.put_back(code, s, &base), Ok(typed(&ours)));
+    let twice = was.replace("\"12px\"", "wide ? \"12px\" : \"12px\"");
+    let s = Sides { base: &twice, ..s };
+    let why = m.put_back(code, s, &twice).unwrap_err();
+    assert!(
+        why.contains("no clear place for `const size = \"24px\";`"),
+        "{why}"
+    );
+}
