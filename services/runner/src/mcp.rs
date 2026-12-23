@@ -37,6 +37,8 @@ pub enum Seen {
     /// A permission ask went to the person, or was settled
     /// (`crate::asks`).
     Waiting(crate::asks::Waiting),
+    /// `run_setup` settled (`crate::again`).
+    Setup(runner_api::project::SetupRun),
 }
 
 /// Applies the run's rules to one JSON-RPC message from Claude: the answer
@@ -59,6 +61,9 @@ pub enum Decision {
     /// Claude Code's permission prompt (`profile::PROMPT_TOOL`): the
     /// runner asks the person (`crate::asks`), never relayed as is.
     Approve(Value),
+    /// `run_setup` (`crate::again`): the runner asks the person and
+    /// answers it itself.
+    Again(Value),
 }
 
 fn rpc_error(id: &Value, code: i64, msg: &str) -> Value {
@@ -87,6 +92,9 @@ pub fn decide(msg: &Value) -> Decision {
             }
             if name == "permission_prompt" {
                 return Decision::Approve(msg.clone());
+            }
+            if name == crate::again::TOOL {
+                return Decision::Again(msg.clone());
             }
             if name == runner_api::data::MY_DB_QUERY {
                 return Decision::MyDb(msg.clone());
@@ -184,6 +192,15 @@ pub fn filter_tools(mut answer: Value) -> Value {
     answer
 }
 
+/// A plan round's tools: the ones that say they only read. Claude Code
+/// refuses every other one while it plans, so none of them is offered.
+pub fn plan_tools(mut answer: Value) -> Value {
+    if let Some(tools) = answer["result"]["tools"].as_array_mut() {
+        tools.retain(|t| t["annotations"]["readOnlyHint"] == true);
+    }
+    answer
+}
+
 /// Adds `my_db_query` to a `tools/list` answer, when this round has the
 /// person's own dev database.
 pub fn with_my_db(mut answer: Value, on: bool) -> Value {
@@ -215,6 +232,35 @@ pub struct Bridge {
     /// Who answers Claude Code's permission prompts: the round's asker,
     /// when asks are on. Without one, every prompt is denied.
     pub asker: Option<Arc<crate::asks::Asker>>,
+    /// The setup command on the round's own commit, when that differs from
+    /// what setup ran with.
+    pub again: Option<Arc<crate::again::Again>>,
+    /// A plan round: only tools that read ([`plan_tools`]).
+    pub plan: bool,
+}
+
+/// The answer to `run_setup`.
+pub fn again_answer(msg: &Value, b: &Bridge) -> Value {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let Some(again) = &b.again else {
+        return rpc_error(&id, -32601, "That tool isn't available to this run.");
+    };
+    let seen = b.seen.clone();
+    let (text, is_error, run) = again.call(b.asker.as_ref(), &move |w| {
+        let _ = seen.send(Seen::Waiting(w));
+    });
+    if let Some(r) = run {
+        let _ = b.seen.send(Seen::Setup(r));
+    }
+    json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}})
+}
+
+/// The server's tool list with `run_setup` added, when the round has it.
+fn with_again(mut answer: Value, again: Option<&Arc<crate::again::Again>>) -> Value {
+    if let (Some(a), Some(tools)) = (again, answer["result"]["tools"].as_array_mut()) {
+        tools.push(crate::again::tool_def(&a.command));
+    }
+    answer
 }
 
 /// The answer to a permission prompt: the person's, through the asker, or
@@ -394,6 +440,7 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
             Decision::Answer(a) => a,
             Decision::Services(m) => Some(services_answer(&m, b.services.as_ref())),
             Decision::Approve(m) => Some(approve_answer(&m, b)),
+            Decision::Again(m) => Some(again_answer(&m, b)),
             Decision::MyDb(m) => {
                 let id = m.get("id").cloned().unwrap_or(Value::Null);
                 Some(match &b.my_db {
@@ -442,7 +489,17 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
                             Some(with_prompt_tool(
                                 with_my_db(
                                     with_services_tools(
-                                        with_local_tools(filter_tools(a), b.local.as_ref()),
+                                        with_again(
+                                            with_local_tools(
+                                                if b.plan {
+                                                    plan_tools(filter_tools(a))
+                                                } else {
+                                                    filter_tools(a)
+                                                },
+                                                b.local.as_ref(),
+                                            ),
+                                            b.again.as_ref(),
+                                        ),
                                         b.services.is_some(),
                                     ),
                                     b.my_db.is_some(),
@@ -710,6 +767,8 @@ mod tests {
                 local: None,
                 services: None,
                 asker: None,
+                again: None,
+                plan: false,
             },
         )
         .unwrap();
@@ -745,5 +804,18 @@ mod tests {
         BufReader::new(&good).read_line(&mut line).unwrap();
         assert!(line.contains("-32601"));
         h.join().unwrap();
+    }
+
+    #[test]
+    fn a_plan_is_offered_only_what_reads() {
+        let reads = json!({"readOnlyHint": true});
+        let a = plan_tools(json!({"result": {"tools": [
+            {"name": "get_decisions", "annotations": reads},
+            {"name": "report_step"},
+            {"name": "deviate", "annotations": {"readOnlyHint": false}},
+        ]}}));
+        let left = a["result"]["tools"].as_array().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0]["name"], "get_decisions");
     }
 }

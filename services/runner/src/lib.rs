@@ -3,6 +3,7 @@
 //! It never listens on a TCP port, never pushes, and keeps the run token out
 //! of Claude's reach.
 
+pub mod again;
 pub mod api;
 pub mod asks;
 pub mod awake;
@@ -23,10 +24,12 @@ pub mod form;
 pub mod git;
 pub mod handover;
 pub mod home;
+pub mod kept;
 pub mod keystore;
 #[cfg(test)]
 mod live_claude;
 pub mod log;
+pub mod mainline;
 pub mod mcp;
 pub mod models;
 pub mod moves;
@@ -51,6 +54,7 @@ pub mod review;
 pub mod run;
 pub mod runlog;
 pub mod runs;
+pub mod screen;
 pub mod secrets;
 pub mod services;
 pub mod setup;
@@ -63,14 +67,17 @@ mod started_in;
 pub mod steer_cli;
 pub mod steer_io;
 pub mod stream;
+pub mod style;
 pub mod suggest;
 pub mod term;
 pub mod unit;
 pub mod unknown;
 pub mod update;
 pub mod upload;
+pub mod view;
 pub mod watch;
 pub mod wipe;
+pub mod work;
 
 /// At most `max_bytes` of `s`, on a character boundary (the server's
 /// `common::truncate_str`, which the compiled-in redaction rules use).

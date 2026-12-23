@@ -15,6 +15,9 @@
 //! - **Swallowed failures**: an assertion wrapped in `try`/`catch`, a
 //!   `.catch(…)` on an assertion, or `expect.soft`.
 //!
+//! [`loosened_checks`] reads the same from the checks themselves, one by one,
+//! for a round that may add checks and never take one away.
+//!
 //! These are refused unless the run's evidence shows the expectation itself
 //! was wrong.
 
@@ -268,6 +271,152 @@ pub fn weakenings(files: &[(String, String, String)]) -> Vec<Weakening> {
     out
 }
 
+/// What one assertion line checks: its matcher (`toBeGreaterThanOrEqual`,
+/// `not.toBeVisible`, `>=`) and the number it compares with, when it is one.
+#[derive(Debug, Clone, PartialEq)]
+struct Check {
+    matcher: String,
+    number: Option<f64>,
+}
+
+fn number_at(rest: &str) -> Option<f64> {
+    let t: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    t.trim_end_matches('.').parse().ok()
+}
+
+/// The check on a code line. The matcher alone is enough: a formatter often
+/// leaves `).toBeGreaterThanOrEqual(3);` on a line of its own.
+fn check_on(code: &str) -> Option<Check> {
+    if let Some(i) = code.rfind(").to").or_else(|| code.rfind(").not.to")) {
+        let rest = &code[i + 2..];
+        let (rest, not) = match rest.strip_prefix("not.") {
+            Some(r) => (r, "not."),
+            None => (rest, ""),
+        };
+        let name: String = rest.chars().take_while(|c| c.is_alphanumeric()).collect();
+        let after = &rest[name.len()..];
+        let matcher = [
+            "toBe",
+            "toHave",
+            "toEqual",
+            "toContain",
+            "toMatch",
+            "toStrict",
+            "toThrow",
+        ]
+        .iter()
+        .any(|m| name.starts_with(m));
+        if matcher && after.starts_with('(') {
+            return Some(Check {
+                matcher: format!("{not}{name}"),
+                number: number_at(&after[1..]),
+            });
+        }
+    }
+    if !is_assertion(code) || code.contains("expect(") {
+        return None;
+    }
+    for op in [">=", "<=", "==", "!=", ">", "<"] {
+        if let Some(i) = code.find(op) {
+            return Some(Check {
+                matcher: op.to_string(),
+                number: number_at(&code[i + op.len()..]),
+            });
+        }
+    }
+    Some(Check {
+        matcher: code
+            .split('(')
+            .next()
+            .and_then(|w| w.rsplit([' ', '.']).next())
+            .unwrap_or("assert")
+            .to_string(),
+        number: None,
+    })
+}
+
+impl Check {
+    /// Whether `new` in this check's place asks for as much.
+    fn kept_by(&self, new: &Check) -> bool {
+        if self.matcher != new.matcher {
+            // An exact check in place of a loose one asks for more.
+            let exact = |m: &str| STRICT.contains(&format!(".{m}(").as_str());
+            return exact(&new.matcher) && !exact(&self.matcher);
+        }
+        let Some(old) = self.number else {
+            return true;
+        };
+        match self.matcher.as_str() {
+            "toBeGreaterThan" | "toBeGreaterThanOrEqual" | ">" | ">=" => {
+                new.number.is_some_and(|n| n >= old)
+            }
+            "toBeLessThan" | "toBeLessThanOrEqual" | "<" | "<=" => {
+                new.number.is_some_and(|n| n <= old)
+            }
+            _ => true,
+        }
+    }
+}
+
+/// The assertions `files` (path, status, patch) take out of tests or make
+/// ask for less, one line per assertion: a check removed with none like it
+/// in its place, a limit moved the easy way, a test skipped or made to pass
+/// silently. A check that only moved, one whose expected value changed and
+/// every added one are fine.
+pub fn loosened_checks(files: &[(String, String, String)]) -> Vec<Weakening> {
+    let mut out: Vec<Weakening> = weakenings(files)
+        .into_iter()
+        .filter(|w| matches!(w.kind, Loosening::Skipped | Loosening::SwallowedFailure))
+        .collect();
+    let (mut gone, mut added) = (Vec::new(), Vec::new());
+    for (path, _, patch) in files.iter().filter(|(p, _, _)| is_test_file(p)) {
+        for l in patch.lines() {
+            if l.starts_with("+++") || l.starts_with("---") {
+                continue;
+            }
+            let (list, raw) = match (l.strip_prefix('-'), l.strip_prefix('+')) {
+                (Some(r), _) => (&mut gone, r),
+                (_, Some(a)) => (&mut added, a),
+                _ => continue,
+            };
+            if let Some(c) = check_on(&code_of(path, raw)) {
+                list.push((path.clone(), raw.trim().to_string(), c));
+            }
+        }
+    }
+    // A line put back as it was is no change.
+    gone.retain(
+        |(_, raw, _)| match added.iter().position(|(_, a, _)| a == raw) {
+            Some(i) => {
+                added.swap_remove(i);
+                false
+            }
+            None => true,
+        },
+    );
+    for (path, raw, check) in gone {
+        if let Some(i) = added.iter().position(|(_, _, a)| check.kept_by(a)) {
+            added.swap_remove(i);
+            continue;
+        }
+        let lower = added.iter().any(|(_, _, a)| a.matcher == check.matcher);
+        out.push(Weakening {
+            path,
+            kind: if lower {
+                Loosening::LoweredCount
+            } else {
+                Loosening::RemovedAssertion
+            },
+            line: raw,
+        });
+    }
+    out
+}
+
 /// The fix round's instructions for loosened tests.
 pub fn fix_feedback(found: &[Weakening]) -> String {
     let mut s = String::from(
@@ -295,6 +444,53 @@ mod tests {
             .into_iter()
             .map(|w| w.kind)
             .collect()
+    }
+
+    /// A check may be added, moved or given a new expected value; taking it
+    /// out, or moving its limit the easy way, is loosening it.
+    #[test]
+    fn a_check_taken_out_or_made_easier_is_loosened() {
+        let n = |patch: &str| loosened_checks(&f("e2e/banner.spec.ts", patch)).len();
+        // Turned into a note, on one line or as a formatter leaves it.
+        assert_eq!(
+            n("-  expect(ratio).toBeGreaterThanOrEqual(3);\n+  console.log(ratio);"),
+            1
+        );
+        assert_eq!(
+            n("-  ).toBeGreaterThanOrEqual(3);\n+  test.info().annotations.push(note);"),
+            1
+        );
+        assert_eq!(
+            n("-  expect(r).toBeGreaterThanOrEqual(3);\n+  expect(r).toBeGreaterThanOrEqual(1.5);"),
+            1
+        );
+        assert_eq!(
+            n("-  expect(l).toBeLessThan(0.3);\n+  expect(l).toBeLessThan(0.5);"),
+            1
+        );
+        assert_eq!(
+            n("-  expect(r).toBeGreaterThan(3);\n+  await expect(h1).toBeVisible();"),
+            1
+        );
+        // Fine: added, stricter, moved, a new expected value.
+        assert_eq!(n("+  expect(ratio).toBeGreaterThanOrEqual(3);"), 0);
+        assert_eq!(
+            n("-  expect(r).toBeGreaterThan(3);\n+  expect(r).toBeGreaterThan(4.5);"),
+            0
+        );
+        assert_eq!(
+            n("-  expect(r).toBeGreaterThan(3);\n+    expect(r).toBeGreaterThan(3);"),
+            0
+        );
+        assert_eq!(
+            n("-  await expect(b).toHaveText('Buy');\n+  await expect(b).toHaveText('Buy now');"),
+            0
+        );
+        // Code that is no test is not read.
+        assert!(loosened_checks(&f("src/a.ts", "-  expect(r).toBeGreaterThan(3);")).is_empty());
+        let py = |patch: &str| loosened_checks(&f("tests/test_a.py", patch)).len();
+        assert_eq!(py("-    assert ratio >= 3\n+    assert ratio >= 1"), 1);
+        assert_eq!(py("-    assert ratio >= 3\n+    assert ratio >= 4"), 0);
     }
 
     #[test]

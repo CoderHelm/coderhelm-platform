@@ -36,6 +36,12 @@ pub struct Status {
     pub paused: bool,
     pub team_paused: bool,
     pub runs: Vec<RunLine>,
+    /// How many runs this machine takes at once (0 from an older runner).
+    #[serde(default)]
+    pub slots: u32,
+    /// How Claude is signed in for runs here.
+    #[serde(default)]
+    pub auth: runner_api::AuthKind,
     pub connected: bool,
     /// The server's answer to "can this machine run tickets", from the
     /// last poll that went through (`runner_api::verdict`).
@@ -260,6 +266,20 @@ fn battery_low() -> bool {
         .unwrap_or(false)
 }
 
+/// Has launchd load the agent again by a job of launchd's own, which stops
+/// this daemon and starts the new one. Nothing is started meanwhile; if
+/// the stop never comes, this one goes on as it is.
+fn reload_service() {
+    if !crate::unit::heal_at_start() {
+        return;
+    }
+    let until = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    log::event("service_heal_no_restart", &[]);
+}
+
 /// Whether an offer may be claimed now. With `ask_before_start` on, the
 /// person must have said yes: Start on the dashboard (`approved`), or
 /// `coderhelm start <ticket>` (a one-time flag); otherwise a desktop
@@ -316,17 +336,17 @@ fn daemon_run(once: bool) -> i32 {
     // An install made by an older script, or a link deleted since, heals
     // here: `coderhelm` runs by name again (crate::onpath).
     crate::onpath::heal("start");
-    // An agent written before 0.1.10 runs this daemon, and every run it
-    // starts, at background priority: written again and reloaded by a job
-    // of launchd's own, which stops this daemon and starts the new one.
-    // Nothing is started meanwhile; if the stop never comes, this one goes
-    // on as it is.
-    if crate::unit::heal_at_start() {
-        let until = Instant::now() + Duration::from_secs(90);
-        while Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(500));
+    // An agent of an earlier version runs this daemon, and every run it
+    // starts, held back by macOS: written again and reloaded, but never
+    // under a run that goes on.
+    let mut reload_waits = false;
+    match crate::unit::reload_due(run::any_working()) {
+        crate::unit::Reload::Now => reload_service(),
+        crate::unit::Reload::WhenIdle => {
+            reload_waits = true;
+            log::event("service_heal_waits", &[("for", "the run to end")]);
         }
-        log::event("service_heal_no_restart", &[]);
+        crate::unit::Reload::No => {}
     }
     // Nothing started without a folder of its own starts in a repository.
     let _ = std::env::set_current_dir(home::NO_REPO);
@@ -374,6 +394,8 @@ fn daemon_run(once: bool) -> i32 {
     // Rounds a crash or reboot left: their work goes up first, then they
     // finish (`checkpoint::salvage_all`).
     crate::checkpoint::salvage_all(&api, &cfg.device_id, &[], true);
+    // No round is held yet: skill copies still here are from one that died.
+    home::clear_setup_dir();
     let salvaging = Arc::new(AtomicBool::new(false));
     let mut last_salvage = Instant::now();
     let mut awake = crate::awake::Awake::default();
@@ -446,6 +468,11 @@ fn daemon_run(once: bool) -> i32 {
                 h.shared.signal(Signal::Wipe);
             }
             return 0;
+        }
+        // The reload an earlier run held up, once nothing works here.
+        if reload_waits && held.is_empty() && !run::any_working() {
+            reload_waits = false;
+            reload_service();
         }
         // The services sweep: every hour, and first thing after a sleep.
         if sweep_clock.due() {
@@ -689,6 +716,7 @@ fn daemon_run(once: bool) -> i32 {
                     &picture,
                     paused,
                     &held,
+                    slots,
                     false,
                     verdict.as_ref(),
                 );
@@ -768,6 +796,10 @@ fn daemon_run(once: bool) -> i32 {
                 }
                 LeaseVerdict::EpochMoved => {
                     h.shared.signal(Signal::EpochMoved);
+                    if l.cancelled {
+                        // It ended; nobody goes on with it.
+                        continue;
+                    }
                     // The same key as the server's notice when the cloud
                     // takes the round: shown once.
                     let id = runner_api::notify::key(
@@ -963,6 +995,7 @@ fn daemon_run(once: bool) -> i32 {
             &picture,
             paused,
             &held,
+            person.slots.clamp(1, 3),
             true,
             verdict.as_ref(),
         );
@@ -1158,6 +1191,7 @@ fn write_status(
     picture: &preflight::Picture,
     paused: bool,
     held: &HashMap<String, Held>,
+    slots: u32,
     connected: bool,
     verdict: Option<&runner_api::verdict::Verdict>,
 ) {
@@ -1186,6 +1220,8 @@ fn write_status(
                 round: h.shared.round,
             })
             .collect(),
+        slots,
+        auth: picture.claude.auth,
         connected,
         verdict: verdict.cloned(),
         team_state: team.clone(),

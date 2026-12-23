@@ -230,7 +230,7 @@ fn a_new_daemon_under_an_old_agent_ends_as_one_healthy_daemon_with_no_one_acting
     );
     let agent = std::fs::read_to_string(h.plist()).unwrap();
     assert!(
-        agent.contains("<key>ProcessType</key><string>Standard</string>"),
+        agent.contains("<key>ProcessType</key><string>Interactive</string>"),
         "{agent}"
     );
     assert!(h.loaded(LABEL));
@@ -281,4 +281,106 @@ fn a_new_daemon_under_an_old_agent_ends_as_one_healthy_daemon_with_no_one_acting
             .count(),
         1
     );
+}
+
+/// A round's Claude that an earlier service left, and that doesn't stop
+/// when it is asked to: in a process group of its own, as a round's is.
+struct Working(std::process::Child);
+
+impl Working {
+    fn start() -> Working {
+        use std::os::unix::process::CommandExt;
+        Working(
+            Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; sleep 300; :"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn end(&mut self) {
+        let _ = Command::new("/bin/kill")
+            .args(["-9", &format!("-{}", self.0.id())])
+            .stderr(Stdio::null())
+            .status();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+fn logged(h: &Home) -> String {
+    std::fs::read_dir(h.dir.join(".coderhelm/logs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|f| std::fs::read_to_string(f.path()).ok())
+        .collect()
+}
+
+/// The reload would stop everything the service started, so it waits while
+/// a run still works, says so once, and comes by itself when it has ended.
+#[test]
+fn a_reload_waits_until_the_run_has_ended() {
+    let h = Home::new("waits");
+    let old = old_agent(&h.bin()).replace("Background", "Standard");
+    std::fs::write(h.plist(), &old).unwrap();
+    std::fs::write(
+        h.dir.join(".coderhelm/config.json"),
+        // Nothing listens there: CoderHelm can't be reached.
+        r#"{"server":"http://127.0.0.1:9","device_id":"dev_fernway_1","team_id":"TEAM#fernway","team_name":"Fernway","person_name":"Priya","machine_name":"Priya's MacBook"}"#,
+    )
+    .unwrap();
+    let mut run = Working::start();
+    let journal = h.dir.join(".coderhelm/state/runs/r1");
+    std::fs::create_dir_all(&journal).unwrap();
+    std::fs::write(
+        journal.join("journal.json"),
+        format!(
+            r#"{{"run_id":"r1","round":1,"epoch":1,"repo":"fernway/shop","worktree":"{}","pgid":{},"written":{}}}"#,
+            h.dir.join("copy").display(),
+            run.0.id(),
+            chrono::Utc::now().timestamp()
+        ),
+    )
+    .unwrap();
+
+    let domain = format!("gui/{}", uid());
+    assert!(h
+        .ctl(&["bootstrap", &domain, &h.plist().to_string_lossy()])
+        .success());
+    assert!(
+        wait_for(Duration::from_secs(30), || logged(&h)
+            .contains("\"service_heal_waits\"")),
+        "{}",
+        logged(&h)
+    );
+    let first = h.job_pid(LABEL).unwrap();
+    // It goes on as it is while the run works.
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!(h.job_pid(LABEL), Some(first));
+    assert!(alive(first));
+    assert_eq!(std::fs::read_to_string(h.plist()).unwrap(), old);
+    assert!(!h.calls().contains("bootout"), "{}", h.calls());
+
+    run.end();
+    assert!(
+        wait_for(Duration::from_secs(120), || h
+            .job_pid(LABEL)
+            .is_some_and(|p| p != first && alive(p))),
+        "no new daemon; launchctl calls:\n{}\nlog:\n{}",
+        h.calls(),
+        logged(&h)
+    );
+    assert!(wait_for(Duration::from_secs(10), || !alive(first)));
+    let agent = std::fs::read_to_string(h.plist()).unwrap();
+    assert!(agent.contains("<string>Interactive</string>"), "{agent}");
+    assert_eq!(logged(&h).matches("\"service_heal_waits\"").count(), 1);
 }

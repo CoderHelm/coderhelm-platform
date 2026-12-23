@@ -207,6 +207,16 @@ impl Asker {
             Prompt::Deny(m) => return (false, m),
             Prompt::Ask(k, s) => (k, s),
         };
+        self.ask_person(kind, subject, waiting)
+    }
+
+    /// Puts one ask to the person and waits: `(allow, words for Claude)`.
+    pub fn ask_person(
+        &self,
+        kind: AskKind,
+        subject: String,
+        waiting: &dyn Fn(Waiting),
+    ) -> (bool, String) {
         if self.unanswered.load(Ordering::SeqCst) >= runner_api::asks::UNANSWERED_STOP {
             return (
                 false,
@@ -411,9 +421,18 @@ pub fn list_cmd() -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("CoderHelm couldn't be reached ({}).", e.code());
+            eprintln!("{}", crate::repos_cli::said(&e, "coderhelm asks"));
             1
         }
+    }
+}
+
+/// What an answer did, in words.
+pub fn answered(a: AskAnswer) -> &'static str {
+    match a {
+        AskAnswer::Always => "Allowed, and added for this repository on this machine.",
+        AskAnswer::Once => "Allowed this once.",
+        _ => "Denied.",
     }
 }
 
@@ -443,7 +462,7 @@ pub fn allow_cmd(args: &[String]) -> i32 {
     let pending = match api.call::<_, AskList>(&cfg.device_id, "/api/runner/asks", &json!({})) {
         Ok(l) => l.asks,
         Err(e) => {
-            eprintln!("CoderHelm couldn't be reached ({}).", e.code());
+            eprintln!("{}", crate::repos_cli::said(&e, "coderhelm allow"));
             return 1;
         }
     };
@@ -458,12 +477,7 @@ pub fn allow_cmd(args: &[String]) -> i32 {
     );
     match api.call::<_, Ask>(&cfg.device_id, &path, &AskAnswerBody { answer }) {
         Ok(done) => {
-            let said = match done.answer {
-                AskAnswer::Always => "Allowed, and added for this repository on this machine.",
-                AskAnswer::Once => "Allowed this once.",
-                _ => "Denied.",
-            };
-            println!("{said}");
+            println!("{}", answered(done.answer));
             if !done.note.is_empty() {
                 println!("{}", done.note);
             }
@@ -474,7 +488,7 @@ pub fn allow_cmd(args: &[String]) -> i32 {
             1
         }
         Err(e) => {
-            eprintln!("CoderHelm couldn't be reached ({}).", e.code());
+            eprintln!("{}", crate::repos_cli::said(&e, "coderhelm allow"));
             1
         }
     }

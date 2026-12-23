@@ -27,7 +27,9 @@
 //!   takes it back without saying why. A planned-work round once put a
 //!   plan's first reading back over the CI fix that had turned the
 //!   pull request's own end-to-end test green, and the same test went red
-//!   again. A CI fix is often one line (a class, an expected text), so the
+//!   again. Once the checks passed with a CI fix, saying why is not enough
+//!   either: only a person's comment or a later CI fix takes it back
+//!   (`green_fix`). A CI fix is often one line (a class, an expected text), so the
 //!   round that reverses all of a fix in a file is caught however short it
 //!   is ([`undoes`]).
 
@@ -223,7 +225,7 @@ pub fn kept_line(sha: &str, criterion: &str) -> String {
 pub fn checks_kept_line(sha: &str, criterion: &str) -> String {
     let short = common::truncate_str(sha, 7);
     format!(
-        "(The fix for the failing checks in {short} changed this, and CI passed with it; the ticket's acceptance criterion \"{}\" still asks for it. Keep that fix: meet the criterion without putting back what {short} replaced. Only when that fix was wrong, say why on a line `Undoes {short}: <why>` in your account.)",
+        "(The fix for the failing checks in {short} changed this, and CI passed with it; the ticket's acceptance criterion \"{}\" still asks for it. Keep that fix: meet the criterion without putting back what {short} replaced.)",
         common::truncate_str(criterion.trim(), 160)
     )
 }

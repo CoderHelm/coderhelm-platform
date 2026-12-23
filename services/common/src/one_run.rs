@@ -161,6 +161,16 @@ pub fn decide(me: &str, holder: Option<&Holder>) -> Claim {
     }
 }
 
+/// Whether the ticket of run `me` went on to another run: a later run took
+/// its claim, and `me` started again would build the same work twice.
+pub fn passed_on(me: &str, holder: Option<&Holder>) -> bool {
+    holder.is_some_and(|h| {
+        h.run_id != me
+            && !h.run_id.is_empty()
+            && (h.status.is_some() || h.claim_secs < STARTING_SECS)
+    })
+}
+
 /// The note on the live run when a second trigger for its ticket arrives.
 pub fn held_note(ticket_id: &str, source: &TicketSource) -> String {
     let from = match source {

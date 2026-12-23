@@ -9,20 +9,28 @@ use tracing::info;
 
 use crate::WorkerState;
 
+/// The tables and transport the tracker is read with.
+pub(crate) fn lookup<'a>(
+    state: &'a WorkerState,
+    http: &'a common::mcp_remote::http::GuardedHttps,
+) -> Lookup<'a> {
+    Lookup {
+        dynamo: &state.dynamo,
+        runs: &state.config.runs_table_name,
+        settings: &state.config.settings_table_name,
+        users: &state.config.users_table_name,
+        jira_config: &state.config.jira_config_table_name,
+        http,
+    }
+}
+
 /// Settles who `msg`'s run is for (see `common::local_runs::assignee`).
 pub(crate) async fn settle(state: &WorkerState, msg: &mut TicketMessage) -> Settled {
     if let Some(s) = msg.route_from {
         return s;
     }
     let http = common::mcp_remote::http::GuardedHttps;
-    let l = Lookup {
-        dynamo: &state.dynamo,
-        runs: &state.config.runs_table_name,
-        settings: &state.config.settings_table_name,
-        users: &state.config.users_table_name,
-        jira_config: &state.config.jira_config_table_name,
-        http: &http,
-    };
+    let l = lookup(state, &http);
     let now = match msg.source {
         TicketSource::Jira if msg.voyage_item.is_none() => {
             match core::jira_now(&l, &msg.team_id, &msg.ticket_id).await {

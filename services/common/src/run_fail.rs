@@ -218,7 +218,7 @@ pub fn update(run_id: &str, f: &RunFailure<'_>, now: &str) -> Update {
             Ending::Parked(c) => {
                 // An error nobody classified is CoderHelm's own: said as
                 // that, with what happens next, never as a person's step.
-                let plain = if c.kind == rr::Kind::Unknown {
+                let plain = if c.own_problem() {
                     rr::own_problem_line(&c)
                 } else {
                     c.plain.clone()
@@ -233,7 +233,7 @@ pub fn update(run_id: &str, f: &RunFailure<'_>, now: &str) -> Update {
                         tried: re::Tried::default(),
                     }),
                 );
-                let said = if c.kind == rr::Kind::Unknown {
+                let said = if c.own_problem() {
                     plain.clone()
                 } else {
                     format!("{} CoderHelm resumes the run by itself.", c.plain)

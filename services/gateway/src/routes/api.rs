@@ -3137,11 +3137,7 @@ async fn retry_red_ci(
         .key("team_id", attr_s(&claims.team_id))
         .key("run_id", attr_s(run_id))
         .condition_expression("#s = :from")
-        .update_expression(
-            "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t, \
-             #fresh = :t, auto_fix_pushes = :zero, stall_count = :zero, last_fix_noop = :no \
-             REMOVE ci_end",
-        )
+        .update_expression(common::run_round::retry_red_ci_update())
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#fresh", common::run_round::RETRY_RED_CI_FIELD)
         .expression_attribute_values(":from", attr_s("failed"))

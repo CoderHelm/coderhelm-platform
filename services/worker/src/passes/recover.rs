@@ -34,7 +34,7 @@ use common::run_recovery::{
 };
 use tracing::{info, warn};
 
-use super::{add_progress_note, attr_n, attr_s, steps};
+use super::{add_progress_note, attr_n, attr_s, restart_gate, steps};
 use crate::clients::github::GitHubClient;
 use crate::models::{TicketMessage, TokenUsage};
 use crate::WorkerState;
@@ -224,7 +224,9 @@ pub async fn recover(
         }
         Next::Park => {
             // The problem itself was said when it was first met.
-            let line = if ledger.repeats(&c.signature, at.mark) > 0 {
+            let line = if !ledger.tries_again(c) {
+                rr::stall_spent_line(c)
+            } else if ledger.repeats(&c.signature, at.mark) > 0 {
                 format!("The same problem again. {}", rr::OWN_PROBLEM_NEXT)
             } else {
                 rr::own_problem_line(c)
@@ -575,6 +577,43 @@ impl RunStore for DynamoRun<'_> {
     }
 }
 
+/// A run's store whose notes wait until [`HeldNotes::say`].
+struct HeldNotes<'a> {
+    run: DynamoRun<'a>,
+    notes: std::sync::Mutex<Vec<String>>,
+}
+
+impl HeldNotes<'_> {
+    async fn say(&self) {
+        let notes = std::mem::take(&mut *self.notes.lock().unwrap_or_else(|e| e.into_inner()));
+        for n in notes {
+            self.run.note(&n).await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl RunStore for HeldNotes<'_> {
+    async fn ledger(&self) -> Ledger {
+        self.run.ledger().await
+    }
+    async fn save_ledger(&self, ledger: &Ledger) {
+        self.run.save_ledger(ledger).await
+    }
+    async fn checkpoint(&self) -> Option<(String, String)> {
+        self.run.checkpoint().await
+    }
+    async fn back_to_plan(&self) {
+        self.run.back_to_plan().await
+    }
+    async fn note(&self, text: &str) {
+        self.notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(text.to_string());
+    }
+}
+
 /// Whether GitHub says `branch` isn't in `owner/repo` (any other answer,
 /// an error included, is not "missing": nothing is reset on a guess).
 pub async fn branch_missing(github: &GitHubClient, owner: &str, repo: &str, branch: &str) -> bool {
@@ -694,6 +733,26 @@ pub async fn after_error(
             }
         }
     }
+}
+
+/// The typed end of a run whose steps stopped making progress and that no
+/// update tries again (`run_recovery::MAX_STALL_TRIES`): its sentence.
+/// `None` for every other error.
+pub(crate) async fn stall_spent(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    c: &Classified,
+) -> Option<String> {
+    if !c.stalled() {
+        return None;
+    }
+    let store = DynamoRun {
+        state,
+        team_id,
+        run_id,
+    };
+    (!store.ledger().await.tries_again(c)).then(|| rr::stall_spent_line(c))
 }
 
 pub(crate) async fn still_running(state: &WorkerState, team_id: &str, run_id: &str) -> bool {
@@ -961,7 +1020,22 @@ pub fn sweep_wants(item: &HashMap<String, AttributeValue>, version: &str) -> boo
     if ledger.healed_at_version(version) {
         return false;
     }
-    let kind = failed_run_error(item).kind;
+    // A stop no step gets past: nothing is resumed, and nobody is told so.
+    if super::run_guard::hold_of(item) == super::run_guard::Hold::Stands {
+        return false;
+    }
+    let c = failed_run_error(item);
+    if !ledger.tries_again(&c) {
+        return false;
+    }
+    // A stopped run is started again only while it is recent: its failed
+    // record alone is written to after every release.
+    if restart_gate::stopped(item)
+        && !restart_gate::recent(item_s(item, "created_at"), chrono::Utc::now(), SWEEP_DAYS)
+    {
+        return false;
+    }
+    let kind = c.kind;
     // CoderHelm's own problem is resumed only when this release parked it
     // so (its kind kept as `unknown`): never an older failure brought back.
     kind.resumable()
@@ -993,6 +1067,7 @@ pub async fn self_heal_sweep(state: &WorkerState) -> SweepReport {
     };
     let found = super::team_runs::matching(state, "Self-heal sweep", &filter).await;
     report.failed = found.len();
+    let mut stopped_runs = 0;
     for item in found {
         if report.resumed + report.handed >= SWEEP_MAX {
             break;
@@ -1015,7 +1090,17 @@ pub async fn self_heal_sweep(state: &WorkerState) -> SweepReport {
             super::run_notice::on_left_failed(state, &item).await;
             continue;
         }
-        match heal_one(state, &item, version).await {
+        // A few stopped runs at a time: the rest wait for the next sweep.
+        let was_stopped = restart_gate::stopped(&item);
+        if was_stopped && stopped_runs >= restart_gate::STOPPED_PER_SWEEP {
+            report.skipped += 1;
+            continue;
+        }
+        let healed = heal_one(state, &item, version).await;
+        if was_stopped && healed.is_some() {
+            stopped_runs += 1;
+        }
+        match healed {
             Some(true) => report.resumed += 1,
             Some(false) => report.handed += 1,
             None => report.skipped += 1,
@@ -1065,9 +1150,21 @@ async fn claim_for_version(
     item: &HashMap<String, AttributeValue>,
     version: &str,
 ) -> bool {
+    leave(state, item, version, "").await
+}
+
+/// [`claim_for_version`], and with a `why` the sweep never starts the run
+/// again.
+async fn leave(
+    state: &WorkerState,
+    item: &HashMap<String, AttributeValue>,
+    version: &str,
+    why: &str,
+) -> bool {
     let mut ledger = Ledger::from_json(item_s(item, FIELD_LEDGER));
     let before = ledger.to_json();
     ledger.mark_healed(version);
+    ledger.left = why.to_string();
     state
         .dynamo
         .update_item()
@@ -1086,6 +1183,29 @@ async fn claim_for_version(
         .is_ok()
 }
 
+/// The write that claims a failed run for a resume. A stop of the run guard
+/// that only ended the steps' loop is taken back in the same write: a run
+/// once said it resumed after each release while that stop refused every
+/// step sent to it.
+pub(crate) fn claim_write(
+    hold: &super::run_guard::Hold,
+) -> (String, String, Vec<(&'static str, String)>) {
+    use super::run_guard::Hold;
+    let unread = "#s = :failed AND (attribute_not_exists(#l) OR #l = :before)";
+    match hold {
+        Hold::Lifts { code, counts } => (
+            "SET #l = :l, run_guard = :g REMOVE guard_open, loop_notified_at".into(),
+            format!("{unread} AND loop_stop_reason = :code"),
+            vec![(":g", counts.clone()), (":code", code.clone())],
+        ),
+        Hold::None | Hold::Stands => (
+            "SET #l = :l".into(),
+            format!("{unread} AND attribute_not_exists(guard_open)"),
+            Vec::new(),
+        ),
+    }
+}
+
 /// Claims the run for this deploy (once per run per deploy) and recovers
 /// it. `Some(true)`: resumed; `Some(false)`: stopped for a person; `None`:
 /// left as it is.
@@ -1098,29 +1218,23 @@ async fn heal_one(
     let run_id = item_s(item, "run_id");
     let mut ledger = Ledger::from_json(item_s(item, FIELD_LEDGER));
     let before = ledger.to_json();
-    ledger.mark_healed(version);
-    ledger.one_more_try();
-    // The claim: one conditional write, so two sweeps never both resume it.
-    let claimed = state
-        .dynamo
-        .update_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", attr_s(team_id))
-        .key("run_id", attr_s(run_id))
-        .update_expression("SET #l = :l")
-        .condition_expression("#s = :failed AND (attribute_not_exists(#l) OR #l = :before)")
-        .expression_attribute_names("#s", "status")
-        .expression_attribute_names("#l", FIELD_LEDGER)
-        .expression_attribute_values(":failed", attr_s(common::run_status::FAILED))
-        .expression_attribute_values(":l", attr_s(&ledger.to_json()))
-        .expression_attribute_values(":before", attr_s(&before))
-        .send()
-        .await
-        .is_ok();
-    if !claimed {
-        return None;
-    }
+    let c = failed_run_error(item);
     let resend = resend_for(item)?;
+    // Its ticket went on to a later run: resumed, this one would build the
+    // same work a second time. The two attempts of a pair share a ticket.
+    if let Resend::Ticket(t) = &resend {
+        if t.attempt.is_none()
+            && common::two_attempts::link_of_item(item).is_none()
+            && super::one_run::passed_on(state, t, run_id).await
+        {
+            info!(
+                run_id,
+                "Self-heal: a later run has the ticket, so this one stays as it is"
+            );
+            claim_for_version(state, item, version).await;
+            return None;
+        }
+    }
     let (owner, repo) = item_s(item, "repo").split_once('/')?;
     let installation = item_n(item, "installation_id");
     let github = GitHubClient::new(
@@ -1130,6 +1244,50 @@ async fn heal_one(
         &state.http,
     )
     .ok()?;
+    // Its ticket as it is now, and the team's limits, before it is claimed.
+    let over_limit = super::check_budget_exceeded(state, team_id).await.is_some();
+    let ticket = match ticket_message_for(item) {
+        Some(t) if !over_limit => restart_gate::read(state, &github, item, &t).await,
+        _ => None,
+    };
+    match restart_gate::decide(restart_gate::stopped(item), over_limit, ticket.as_ref()) {
+        restart_gate::Gate::Start => {}
+        restart_gate::Gate::Later => return None,
+        restart_gate::Gate::Leave(why) => {
+            info!(run_id, why, "Self-heal: the run stays as it is");
+            if leave(state, item, version, &why).await {
+                add_progress_note(state, team_id, run_id, &restart_gate::left_line(&why)).await;
+            }
+            return None;
+        }
+    }
+    ledger.mark_healed(version);
+    if c.stalled() {
+        ledger.one_more_stall_try(&c);
+    } else {
+        ledger.one_more_try();
+    }
+    // The claim: one conditional write, so two sweeps never both resume it.
+    let (expression, condition, values) = claim_write(&super::run_guard::hold_of(item));
+    let mut claim = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression(expression)
+        .condition_expression(condition)
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#l", FIELD_LEDGER)
+        .expression_attribute_values(":failed", attr_s(common::run_status::FAILED))
+        .expression_attribute_values(":l", attr_s(&ledger.to_json()))
+        .expression_attribute_values(":before", attr_s(&before));
+    for (name, value) in values {
+        claim = claim.expression_attribute_values(name, attr_s(&value));
+    }
+    if claim.send().await.is_err() {
+        return None;
+    }
     let checkpoint = super::load_checkpoint(state, team_id, run_id).await;
     let step_mark = steps::load(state, team_id, run_id)
         .await
@@ -1140,11 +1298,15 @@ async fn heal_one(
         &step_mark,
     );
     let now = chrono::Utc::now().to_rfc3339();
-    let c = failed_run_error(item);
-    let store = DynamoRun {
-        state,
-        team_id,
-        run_id,
+    // Its notes are kept until the outcome is known: a run that starts again
+    // gets one line on its page.
+    let store = HeldNotes {
+        run: DynamoRun {
+            state,
+            team_id,
+            run_id,
+        },
+        notes: Default::default(),
     };
     let base = item_s(item, "base_branch");
     let at = At {
@@ -1161,7 +1323,11 @@ async fn heal_one(
         // stop for a person says why, as it always has.
         unreachable: false,
     };
-    match recover(&github, &store, &c, &at).await {
+    let recovered = recover(&github, &store, &c, &at).await;
+    if !matches!(recovered, Recovered::Resume { .. }) {
+        store.say().await;
+    }
+    match recovered {
         Recovered::NeedsYou(n) => {
             let msg = match &resend {
                 Resend::Ticket(t) => (**t).clone(),
@@ -1238,8 +1404,7 @@ async fn heal_one(
                     state,
                     team_id,
                     run_id,
-                    "Resumed by itself after a release: the error it stopped on is one CoderHelm \
-                     gets past, so the run goes on from its checkpoint",
+                    "CoderHelm started this run again after an update, from where it stopped",
                 )
                 .await;
             }
