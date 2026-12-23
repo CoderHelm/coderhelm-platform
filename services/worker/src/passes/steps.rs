@@ -424,6 +424,12 @@ fn key(run_id: &str) -> AttributeValue {
 }
 
 pub async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> StepState {
+    load_at(state, team_id, key(run_id)).await
+}
+
+/// [`load`] from the checkpoint kept under `sk`: a run across several
+/// repositories keeps one for each.
+pub async fn load_at(state: &WorkerState, team_id: &str, sk: AttributeValue) -> StepState {
     if state.config.checkpoints_table_name.is_empty() {
         return StepState::default();
     }
@@ -432,7 +438,7 @@ pub async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> StepState
         .get_item()
         .table_name(&state.config.checkpoints_table_name)
         .key("team_id", AttributeValue::S(team_id.to_string()))
-        .key("sk", key(run_id))
+        .key("sk", sk)
         .send()
         .await
     else {
@@ -532,6 +538,18 @@ pub async fn save_mark(
     stalled: u32,
     step: u32,
 ) {
+    save_mark_at(state, team_id, key(run_id), mark, stalled, step).await
+}
+
+/// [`save_mark`] on the checkpoint kept under `sk`.
+pub async fn save_mark_at(
+    state: &WorkerState,
+    team_id: &str,
+    sk: AttributeValue,
+    mark: &str,
+    stalled: u32,
+    step: u32,
+) {
     if state.config.checkpoints_table_name.is_empty() {
         return;
     }
@@ -540,7 +558,7 @@ pub async fn save_mark(
         .update_item()
         .table_name(&state.config.checkpoints_table_name)
         .key("team_id", AttributeValue::S(team_id.to_string()))
-        .key("sk", key(run_id))
+        .key("sk", sk)
         .update_expression("SET step_mark = :m, stalled_steps = :n, step_mark_step = :s")
         .expression_attribute_values(":m", AttributeValue::S(mark.to_string()))
         .expression_attribute_values(":s", AttributeValue::N(step.to_string()))
@@ -548,7 +566,7 @@ pub async fn save_mark(
         .send()
         .await
     {
-        warn!(run_id, error = %e, "Could not save the step's progress mark");
+        warn!(team_id, error = %e, "Could not save the step's progress mark");
     }
 }
 

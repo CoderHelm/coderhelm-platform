@@ -217,6 +217,19 @@ pub async fn jira_now(l: &Lookup<'_>, team: &str, key: &str) -> Option<String> {
 }
 
 async fn jira_read(l: &Lookup<'_>, team: &str, key: &str) -> Option<String> {
+    assignee_of_issue(&jira_issue(l, team, key).await?)
+}
+
+/// The Jira issue `key` as the team's Jira app sees it now (`assignee_id`,
+/// `status_category`), read as [`jira_now`] reads it.
+pub async fn jira_issue_now(l: &Lookup<'_>, team: &str, key: &str) -> Option<serde_json::Value> {
+    tokio::time::timeout(WAIT, jira_issue(l, team, key))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn jira_issue(l: &Lookup<'_>, team: &str, key: &str) -> Option<serde_json::Value> {
     let item = l
         .dynamo
         .get_item()
@@ -246,12 +259,11 @@ async fn jira_read(l: &Lookup<'_>, team: &str, key: &str) -> Option<String> {
         return None;
     }
     let v = r.json()?;
-    let issue = v["issues"]
+    v["issues"]
         .as_array()?
         .iter()
-        .find(|i| i["key"].as_str() == Some(key))?
-        .clone();
-    assignee_of_issue(&issue)
+        .find(|i| i["key"].as_str() == Some(key))
+        .cloned()
 }
 
 /// The account an issue from the Jira app's lookup is assigned to

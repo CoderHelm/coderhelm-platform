@@ -225,7 +225,7 @@ fn the_pipeline_keeps_each_repositorys_branch_and_checkpoint_its_own() {
     );
     // Each repository's coder starts with a step's full time.
     let multi = src
-        .find("for (repo_task, repo_branch) in plan_result.repo_tasks.iter().zip(repo_branches)")
+        .find("for (mut repo_task, repo_branch) in plan_result")
         .unwrap();
     let rest = &src[multi..];
     let time = rest.find("MIN_TIME_FOR_IMPLEMENT_SECS").unwrap();
