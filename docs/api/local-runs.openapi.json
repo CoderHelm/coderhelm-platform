@@ -10498,7 +10498,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "One line: why it failed, or what it waits for a person to do."
+            "description": "One line: why it failed or needed no change, or what it waits for a\nperson to do."
           },
           "started_at": {
             "type": "string",
@@ -10523,6 +10523,10 @@
           "can_retry": {
             "type": "boolean",
             "description": "Whether it can be tried again."
+          },
+          "queued": {
+            "type": "boolean",
+            "description": "Nothing works on it yet: it waits for its turn."
           }
         }
       },
