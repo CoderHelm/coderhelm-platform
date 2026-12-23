@@ -596,7 +596,7 @@ jobs:
       - if: steps.changes.outputs.run == 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: lts/*
+          node-version: 24
           cache: npm
           cache-dependency-path: coderhelm/dashboard/package-lock.json
       - name: Build the dashboard
@@ -779,7 +779,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: lts/*
+          node-version: 24
       - run: npm ci
       - run: npm run build
 
@@ -795,7 +795,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: lts/*
+          node-version: 24
       # Pure rules only (no Forge runtime); `forge lint` needs a login and
       # runs in the release workflow (jira-app-release.yml).
       - run: npm test
@@ -844,7 +844,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: lts/*
+          node-version: 24
           cache: npm
           cache-dependency-path: infra/package-lock.json
       - run: npm ci
@@ -876,7 +876,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: lts/*
+          node-version: 24
       - run: npm test
       - run: sh -n ../selfhost/install.sh
 
@@ -889,7 +889,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: lts/*
+          node-version: 24
       # The read-only checker and the release's model list.
       - run: node --test selfhost/launch/*.test.mjs
       # The Rust inputs digest the deploy and the release reuse a build by
