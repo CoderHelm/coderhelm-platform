@@ -38,6 +38,7 @@ pub mod chat_work_runs;
 pub mod chat_work_tickets;
 pub mod chat_work_voyages;
 pub mod client_errors;
+pub mod cloud_env;
 pub mod connectors;
 pub mod conversation;
 pub mod course;

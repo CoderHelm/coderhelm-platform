@@ -101,7 +101,7 @@ const LOCKS: &[&str] = &[
     "bun.lockb",
 ];
 
-fn s(v: Option<&serde_yaml::Value>) -> String {
+pub(crate) fn s(v: Option<&serde_yaml::Value>) -> String {
     match v {
         Some(serde_yaml::Value::String(x)) => x.trim().to_string(),
         Some(serde_yaml::Value::Number(n)) => n.to_string(),
@@ -128,7 +128,7 @@ fn plain_env(v: Option<&serde_yaml::Value>) -> Vec<(String, String)> {
     out
 }
 
-fn lines_of(run: &str) -> Vec<String> {
+pub(crate) fn lines_of(run: &str) -> Vec<String> {
     run.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -140,7 +140,7 @@ fn lines_of(run: &str) -> Vec<String> {
 /// a path that has "test" in it: `cat out > test/.result-url` in a workflow
 /// that starts a device farm made that job "the test environment". A script
 /// run on a test file (`python tests/test_x.py`, a loop over them) counts.
-fn runs_checks(line: &str) -> bool {
+pub(crate) fn runs_checks(line: &str) -> bool {
     if !crate::ci_cover::is_check_command(line) {
         return false;
     }
@@ -203,7 +203,7 @@ const NODE_PROGRAMS: &[&str] = &[
 /// (`uses: ./.github/actions/setup`) put as that action's own steps: a
 /// repository that installs in one says nothing about it in the job.
 /// `files` holds the actions' texts beside the workflows'.
-fn own_steps(
+pub(crate) fn own_steps(
     steps: &[serde_yaml::Value],
     files: &[(String, String)],
     depth: u8,
@@ -302,7 +302,7 @@ fn standing(on: Option<&serde_yaml::Value>, test: &[String]) -> (u8, u8) {
     (trigger, kind)
 }
 
-fn is_install(line: &str) -> bool {
+pub(crate) fn is_install(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
     INSTALL_WORDS.iter().any(|w| l.contains(w))
 }
@@ -325,7 +325,7 @@ fn named_files(line: &str) -> Vec<String> {
     out
 }
 
-fn join(dir: &str, f: &str) -> String {
+pub(crate) fn join(dir: &str, f: &str) -> String {
     let f = f.trim_start_matches("./");
     if dir.is_empty() || f.starts_with('/') {
         f.to_string()
@@ -540,7 +540,7 @@ pub fn from_workflows_for(
 }
 
 /// Whether an install line fills `node_modules`.
-fn installs_node(line: &str) -> bool {
+pub(crate) fn installs_node(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
     [
         "npm ci",
@@ -557,7 +557,7 @@ fn installs_node(line: &str) -> bool {
 
 /// The install a folder's lockfile names (the repository's root's when the
 /// folder has none).
-fn lock_install(tree: &[String], dir: &str) -> Option<String> {
+pub(crate) fn lock_install(tree: &[String], dir: &str) -> Option<String> {
     let has = |d: &str, f: &str| {
         let p = join(d, f);
         tree.contains(&p)

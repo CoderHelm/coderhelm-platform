@@ -1706,14 +1706,12 @@ async fn check_packages(
     if kept.is_empty() && repeat.is_none() {
         return run;
     }
-    let sandbox = crate::clients::sandbox::SandboxClient::new(
-        &state.codebuild,
-        &state.s3,
-        &state.logs,
-        &state.config.sandbox_bucket_name,
-        &state.config.sandbox_project_name,
+    let sandbox = crate::clients::sandbox::SandboxClient::for_repo(
+        state,
+        &w.msg.team_id,
+        &format!("{owner}/{repo}"),
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, &w.msg.team_id).await)
+    .await
     .with_run_page(state, &w.msg.team_id, w.run_id);
     let source = match sandbox
         .ensure_source(w.run_id, head, || {

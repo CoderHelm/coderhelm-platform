@@ -488,14 +488,7 @@ pub(crate) async fn prove(
     let hidden = hidden_fields(state, p.team_id).await;
     let mut cfg = Config::new(scenarios.clone(), sides, &hidden, kind);
     cfg.base_ref = base_ref.clone();
-    let sandbox = crate::clients::sandbox::SandboxClient::new(
-        &state.codebuild,
-        &state.s3,
-        &state.logs,
-        &state.config.sandbox_bucket_name,
-        &state.config.sandbox_project_name,
-    )
-    .with_egress(crate::agent::policy::sandbox_egress(state, p.team_id).await);
+    let sandbox = crate::clients::sandbox::SandboxClient::bare(state, p.team_id).await;
     // The source archives, when an app is started in the sandbox.
     let mut sources: Vec<(&str, String)> = Vec::new();
     if local.is_some() {

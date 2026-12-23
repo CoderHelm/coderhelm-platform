@@ -347,14 +347,12 @@ pub async fn repair(
         .get_ref(owner, repo, git_ref)
         .await
         .unwrap_or_else(|_| git_ref.to_string());
-    let sandbox = crate::clients::sandbox::SandboxClient::new(
-        &state.codebuild,
-        &state.s3,
-        &state.logs,
-        &state.config.sandbox_bucket_name,
-        &state.config.sandbox_project_name,
+    let sandbox = crate::clients::sandbox::SandboxClient::for_repo(
+        state,
+        &msg.team_id,
+        &format!("{owner}/{repo}"),
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, &msg.team_id).await)
+    .await
     .with_run_page(state, &msg.team_id, run_id);
     let source = match sandbox
         .ensure_source(run_id, &head, || {

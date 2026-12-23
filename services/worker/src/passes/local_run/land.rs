@@ -318,15 +318,9 @@ fn dir_of(path: &str) -> &str {
 async fn sandbox<'a>(
     state: &'a WorkerState,
     team: &str,
+    repo: &str,
 ) -> crate::clients::sandbox::SandboxClient<'a> {
-    crate::clients::sandbox::SandboxClient::new(
-        &state.codebuild,
-        &state.s3,
-        &state.logs,
-        &state.config.sandbox_bucket_name,
-        &state.config.sandbox_project_name,
-    )
-    .with_egress(crate::agent::policy::sandbox_egress(state, team).await)
+    crate::clients::sandbox::SandboxClient::for_repo(state, team, repo).await
 }
 
 /// The team's agent permissions allow `cmd` for this run.
@@ -403,10 +397,12 @@ async fn regenerate(
             "the team's agent permissions hold the lockfile command".into(),
         );
     }
-    let sb = sandbox(state, &ticket.team_id).await.with_generator_hosts(
-        crate::passes::generators::lockfile_hosts(),
-        vec![cmd.clone()],
-    );
+    let sb = sandbox(state, &ticket.team_id, &full)
+        .await
+        .with_generator_hosts(
+            crate::passes::generators::lockfile_hosts(),
+            vec![cmd.clone()],
+        );
     if !sb.is_enabled() {
         return (sha.to_string(), "no sandbox is set up".into());
     }
@@ -512,9 +508,10 @@ async fn check(
             steps.push(st);
         }
     }
-    let sb = sandbox(state, &ticket.team_id)
-        .await
-        .with_run_page(state, &ticket.team_id, run_id);
+    let sb =
+        sandbox(state, &ticket.team_id, &full)
+            .await
+            .with_run_page(state, &ticket.team_id, run_id);
     let mut c = Checked {
         sandbox: sb.is_enabled(),
         ..Default::default()

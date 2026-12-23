@@ -499,14 +499,12 @@ pub async fn run(
             &msg.repo_name,
         )
         .await;
-        let sb = crate::clients::sandbox::SandboxClient::new(
-            &state.codebuild,
-            &state.s3,
-            &state.logs,
-            &state.config.sandbox_bucket_name,
-            &state.config.sandbox_project_name,
+        let sb = crate::clients::sandbox::SandboxClient::for_repo(
+            state,
+            &msg.team_id,
+            &format!("{}/{}", msg.repo_owner, msg.repo_name),
         )
-        .with_egress(crate::agent::policy::sandbox_egress(state, &msg.team_id).await)
+        .await
         .with_test_env(test_env.clone());
         // A check build stopped while it waited is said on the run page.
         Some(match run_id {

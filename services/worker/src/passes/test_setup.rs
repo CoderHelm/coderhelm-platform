@@ -75,6 +75,7 @@ pub async fn for_run(
     if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
         return None;
     }
+    super::cloud_env::freshen(state, github, team_id, owner, repo).await;
     let tree: Vec<(String, String)> = github
         .get_tree(owner, repo, git_ref)
         .await

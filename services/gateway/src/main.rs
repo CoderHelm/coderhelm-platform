@@ -606,6 +606,21 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/runs/close", post(routes::run_close::close_runs))
         .route("/repos", get(routes::api::list_repos))
         .route(
+            "/cloud-env",
+            get(routes::cloud_env::get)
+                .put(routes::cloud_env::put)
+                .delete(routes::cloud_env::delete),
+        )
+        .route("/cloud-env/history", get(routes::cloud_env::history))
+        .route("/cloud-env/restore", post(routes::cloud_env::restore))
+        .route("/cloud-env/try", post(routes::cloud_env::try_it))
+        .route("/cloud-env/build", get(routes::cloud_env::build))
+        .route("/cloud-env/proposal", get(routes::cloud_env::proposal))
+        .route(
+            "/cloud-env/secrets",
+            put(routes::cloud_env::put_secret).delete(routes::cloud_env::delete_secret),
+        )
+        .route(
             "/repos/:owner/:name/preview-access",
             get(routes::preview_access::get)
                 .put(routes::preview_access::put)

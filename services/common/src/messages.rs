@@ -191,6 +191,10 @@ pub enum WorkerMessage {
     /// jobs on the team's model (`worker::passes::app_map`).
     #[serde(rename = "app_map")]
     AppMap(AppMapMessage),
+    /// Prepare a repository's cloud environment, or go on watching the build
+    /// that does (`worker::passes::cloud_env`).
+    #[serde(rename = "cloud_env_build")]
+    CloudEnvBuild(CloudEnvBuildMessage),
     /// Read the test reports of a finished workflow run or an upload.
     #[serde(rename = "test_ingest")]
     TestIngest(crate::e2e::messages::TestIngest),
@@ -619,6 +623,7 @@ impl WorkerMessage {
             WorkerMessage::TestIngest(_) | WorkerMessage::TestAction(_) => f::TESTS,
             WorkerMessage::ToolProposals(_) => f::LIVE_SOURCES,
             WorkerMessage::AppMap(_) => f::APP_MAP,
+            WorkerMessage::CloudEnvBuild(_) => f::ONBOARD,
             WorkerMessage::KnowledgeSync(_) => f::EMBEDDING,
             WorkerMessage::BedrockSync(_) | WorkerMessage::KnowledgeSyncSweep => f::EMBEDDING,
             WorkerMessage::HiddenSuggest(_) => f::DATA_SOURCE,
@@ -744,6 +749,7 @@ impl WorkerMessage {
             | WorkerMessage::ReleaseNotes(_)
             | WorkerMessage::GraphIndex(_)
             | WorkerMessage::AppMap(_)
+            | WorkerMessage::CloudEnvBuild(_)
             | WorkerMessage::TestIngest(_)
             | WorkerMessage::TestAction(_)
             | WorkerMessage::SkillSync(_)
@@ -1013,6 +1019,16 @@ pub struct AppMapMessage {
     /// (`common::app_map::take_turn`), so a duplicate does nothing.
     #[serde(default)]
     pub turn: u32,
+}
+
+/// One build of a repository's cloud environment. The list it builds is on
+/// the build's record, under the team's own key.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct CloudEnvBuildMessage {
+    pub team_id: String,
+    /// `owner/name`.
+    pub repo: String,
+    pub build: String,
 }
 
 /// A coalesced release-tag sweep. Carries only routing + the batch clock; the
