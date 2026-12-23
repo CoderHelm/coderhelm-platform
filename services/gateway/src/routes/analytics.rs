@@ -2098,14 +2098,60 @@ fn run_id_bounds(w: Window) -> (String, String) {
     (lo.to_string(), hi.to_string())
 }
 
-const RUN_FIELDS: &str = "run_id, created_at, #s, repo, ticket_source, sender, requester_key, \
-     requester_name, requester_email, title, ticket_id, cost_usd, tokens_in, tokens_out, \
-     cache_read_tokens, cache_write_tokens, \
-     machine_input_tokens, machine_cache_read_tokens, machine_output_tokens, runner_person, \
-     duration_s, pr_number, pr_url, error_message, ci_fix_attempts, ci_fix_commits, ci_last, \
-     pr_outcome, merged_at, pr_opened_at, human_commits, #err, failed_pass, current_pass, \
-     pass_history, ci_end, loop_stop_reason, ci_red_on_base, ci_reruns, ci_flaky, \
-     waiting_on, questions";
+const RUN_ATTRS: [&str; 42] = [
+    "run_id",
+    "created_at",
+    "status",
+    "repo",
+    "ticket_source",
+    "sender",
+    "requester_key",
+    "requester_name",
+    "requester_email",
+    "title",
+    "ticket_id",
+    "cost_usd",
+    "tokens_in",
+    "tokens_out",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "machine_input_tokens",
+    "machine_cache_read_tokens",
+    "machine_output_tokens",
+    "runner_person",
+    "duration_s",
+    "pr_number",
+    "pr_url",
+    "error_message",
+    "ci_fix_attempts",
+    "ci_fix_commits",
+    "ci_last",
+    "pr_outcome",
+    "merged_at",
+    "pr_opened_at",
+    "human_commits",
+    "error",
+    "failed_pass",
+    "current_pass",
+    "pass_history",
+    "ci_end",
+    "loop_stop_reason",
+    "ci_red_on_base",
+    "ci_reruns",
+    "ci_flaky",
+    "waiting_on",
+    "questions",
+];
+
+/// What [`load_runs`] reads of a run. `people` adds what people answered and
+/// wrote to it.
+pub(crate) fn run_attrs(people: bool) -> Vec<&'static str> {
+    let mut attrs = RUN_ATTRS.to_vec();
+    if people {
+        attrs.extend(["answers", "steer"]);
+    }
+    attrs
+}
 
 /// The runs started in `w`. `people` also reads what people answered and
 /// wrote to them, which can be long and only one page counts.
@@ -2116,11 +2162,7 @@ async fn load_runs(
     people: bool,
 ) -> Result<Vec<RunRow>, String> {
     let (lo, hi) = run_id_bounds(w);
-    let fields = if people {
-        format!("{RUN_FIELDS}, answers, steer")
-    } else {
-        RUN_FIELDS.to_string()
-    };
+    let fields = common::dynamo_projection::Projection::of(run_attrs(people));
     let mut out = Vec::new();
     let mut start: Option<Item> = None;
     for _ in 0..MAX_PAGES {
@@ -2135,9 +2177,8 @@ async fn load_runs(
             .expression_attribute_values(":t", av(team))
             .expression_attribute_values(":lo", av(&lo))
             .expression_attribute_values(":hi", av(&hi))
-            .projection_expression(&fields)
-            .expression_attribute_names("#s", "status")
-            .expression_attribute_names("#err", "error")
+            .projection_expression(&fields.expression)
+            .set_expression_attribute_names(Some(fields.names.clone()))
             .set_exclusive_start_key(start.take())
             .send()
             .await
