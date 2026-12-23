@@ -1673,6 +1673,7 @@ pub mod run_guard;
 pub(crate) mod run_lists;
 pub mod run_map;
 pub mod run_notice;
+pub mod run_stop;
 pub mod run_wake;
 pub(crate) mod scope_ledger;
 mod security;
@@ -1759,6 +1760,8 @@ pub async fn orchestrate_ticket(
                 .filter(|s| ulid::Ulid::from_string(s).is_ok())
         })
         .unwrap_or_else(|| ulid::Ulid::new().to_string());
+    // A cancel stops this run's work at once from here (`run_stop`).
+    run_stop::attach(state, &msg.team_id, &run_id).await;
     let mut usage = TokenUsage::default();
     let start = std::time::Instant::now();
 

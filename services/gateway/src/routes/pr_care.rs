@@ -397,9 +397,21 @@ async fn cancel_run(state: &AppState, team: &str, run_id: &str, who: &str) {
         .expression_attribute_values(":waiting", attr_s(common::run_status::AWAITING_CI))
         .send()
         .await;
-    if let Err(e) = r {
-        if !common::run_fail::is_condition_failed(&e) {
-            warn!(run_id, error = %e, "Could not cancel a kept pull request's run; its pushes are held");
+    match r {
+        Ok(_) => {
+            common::run_cancel::after_cancel(
+                &state.dynamo,
+                &state.config.runs_table_name,
+                team,
+                run_id,
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+        }
+        Err(e) => {
+            if !common::run_fail::is_condition_failed(&e) {
+                warn!(run_id, error = %e, "Could not cancel a kept pull request's run; its pushes are held");
+            }
         }
     }
 }

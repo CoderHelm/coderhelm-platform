@@ -499,10 +499,14 @@ async fn handle_message(state: Arc<WorkerState>, message: models::WorkerMessage)
         }
     }
     let label = github_caller(&message);
+    // The run this work is for: a cancel stops it at once (`run_stop`).
+    // (A fresh ticket's run is named once its work mints the id.)
+    let run = message.agent_work().map(|(t, _, r)| (t.to_string(), r));
     // Sandbox builds are metered for the team whose work runs them (the
     // Free plan's build minutes; hosted only).
     let work = github_budget::scoped(label, Box::pin(handle_kept(Arc::clone(&state), message)));
-    common::billing::counter::metered(team.clone(), work).await;
+    let work = common::billing::counter::metered(team.clone(), work);
+    passes::run_stop::watched(&state, run, work).await;
     github_budget::scoped(
         common::github_budget::caller::DESCRIPTION,
         passes::description::reconcile_moved(&state, team.as_deref()),
@@ -872,6 +876,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 ),
                 Err(e) => error!("Stuck-review sweep failed: {e:?}"),
             }
+            // A cancel whose worker died says it stopped, bounded.
+            let settled = passes::run_stop::sweep(&state).await;
+            info!(settled, "Cancel sweep done");
             // Finished runs whose pull request is still a draft with no
             // recorded reason: decided again, so none stays silently held.
             let drafts = as_sweep(who::SWEEP_DRAFTS, passes::ready::sweep(&state)).await;

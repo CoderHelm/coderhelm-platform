@@ -71,6 +71,11 @@ pub async fn alert_own_limit(state: &WorkerState, team_id: &str, run_id: &str, l
 /// An internal alert for CoderHelm's maintainers: never shown to the team
 /// as a to-do.
 pub async fn alert(state: &WorkerState, team_id: &str, run_id: &str, kind: &str, text: &str) {
+    // A person cancelled the run: whatever stopped after that is their
+    // cancel, never a limit of CoderHelm's (`common::run_stop`).
+    if common::run_stop::stopped() {
+        return;
+    }
     error!(
         marker = ALERT_MARK,
         team_id, run_id, kind, text, "CoderHelm met a limit it owns"
