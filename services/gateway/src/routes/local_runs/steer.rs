@@ -1,8 +1,10 @@
 //! Talking to runs from the terminal, and a machine's round hearing what
 //! people tell it (`runner_api::steer`).
 //!
-//! - `GET /api/runner/team-runs`: the team's newest runs, for
-//!   `coderhelm runs`; with `?q=`, the newest that match.
+//! - `GET /api/runner/team-runs`: the team's newest runs, the person's own
+//!   or the ones named, for `coderhelm runs` and `coderhelm watch`.
+//! - `POST /api/runner/runs/{run_id}/cancel`: cancels a run (`x` in the
+//!   watch, `coderhelm cancel`).
 //! - `POST /api/runner/runs/{run_id}/retry`: tries a run again
 //!   (`coderhelm retry`).
 //! - `POST /api/runner/runs/{run_id}/say`: `coderhelm say` and the lines
@@ -22,9 +24,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use common::dynamo_projection::Projection;
 use common::steer::{self, Source};
 use runner_api::steer::{
-    Conversation, RetryAnswer, RetryPost, RunRow, RunRows, SayAnswer, SayPost, Taken,
+    CancelAnswer, Conversation, RetryAnswer, RetryPost, RunRow, RunRows, SayAnswer, SayPost, Taken,
 };
 use runner_api::ErrorCode;
 
@@ -70,16 +73,192 @@ fn refused(r: run_messages::Refusal) -> Response {
     )
 }
 
-/// `?q=`.
+/// How many of the team's newest runs are looked through for the person's
+/// own, and how many of those are answered.
+const LOOK_THROUGH: i32 = 150;
+const MINE: usize = 20;
+
+/// `?ids=a,b&mine=1`, or `?q=`; with `&active=1` when the person typed since
+/// the last time.
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct Which {
     #[serde(default)]
+    pub ids: Option<String>,
+    #[serde(default)]
+    pub mine: Option<String>,
+    #[serde(default)]
     pub q: Option<String>,
+    #[serde(default)]
+    pub active: Option<String>,
+}
+
+/// A terminal says `active=1` when its person typed something since it last
+/// asked. The screen reads on by itself while nobody looks at it, and that
+/// must not hold back what they would be told
+/// (`common::local_runs::seen`).
+fn typed(active: Option<&str>) -> bool {
+    active == Some("1")
+}
+
+/// The fields a [`RunRow`] is made of.
+pub(crate) const ROW_FIELDS: [&str; 31] = [
+    "run_id",
+    "status",
+    "ticket_id",
+    "title",
+    "repo_owner",
+    "repo_name",
+    "updated_at",
+    "created_at",
+    "pr_url",
+    "pr_number",
+    "current_pass",
+    "error_message",
+    "error",
+    "waiting_on",
+    "assignee_id",
+    "route_assignee",
+    "runner_person",
+    "runner_machine",
+    "executor",
+    "local_state",
+    "local_round",
+    "route_reason",
+    "route_why",
+    "can_move",
+    "move_ask",
+    "cloud_code_started_at",
+    "lease_holder",
+    "lease_epoch",
+    "lease_until",
+    "team_kind",
+    "repo",
+];
+
+type Item = std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>;
+
+fn text(i: &Item, k: &str) -> String {
+    i.get(k)
+        .and_then(|v| v.as_s().ok())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// One run as the terminal lists it.
+fn row_of(i: &Item, person: &str) -> RunRow {
+    use common::local_runs::{move_run, store::RunRecord};
+    let rec = RunRecord::from_item(i);
+    let waiting = common::run_wait::WaitingOn::of_item(i);
+    // A run paused on the team's monthly limit goes on by itself: it never
+    // waits for an answer.
+    let status = match &waiting {
+        Some(w) if rec.status == "needs_input" && w.pause.is_some() => "paused".to_string(),
+        _ => rec.status.clone(),
+    };
+    let first = |s: String| {
+        let l = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        common::truncate_str(l.trim(), 200).to_string()
+    };
+    let reason = match status.as_str() {
+        "failed" => first(match text(i, "error_message") {
+            m if m.trim().is_empty() => text(i, "error"),
+            m => m,
+        }),
+        "needs_input" | "needs_outside_change" | "paused" => {
+            waiting.map(|w| first(w.action)).unwrap_or_default()
+        }
+        _ => String::new(),
+    };
+    let mine = [
+        rec.assignee_id.as_str(),
+        rec.route_assignee.as_deref().unwrap_or(""),
+    ]
+    .contains(&person)
+        || (rec.assignee_id.is_empty() && rec.person == person);
+    RunRow {
+        run_id: rec.run_id.clone(),
+        ticket: rec.ticket_key.clone(),
+        title: text(i, "title"),
+        repo: if rec.repo.is_empty() {
+            text(i, "repo")
+        } else {
+            rec.repo.clone()
+        },
+        updated_at: text(i, "updated_at"),
+        started_at: text(i, "created_at"),
+        pr_url: text(i, "pr_url"),
+        pr_number: i
+            .get("pr_number")
+            .and_then(|v| v.as_n().ok())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0),
+        step: text(i, "current_pass"),
+        reason,
+        mine,
+        machine: if rec.executor == runner_api::machines::Executor::Local {
+            rec.machine_name.clone()
+        } else {
+            String::new()
+        },
+        can_move: mine && move_run::may_move(&rec, &status, move_run::MoveTo::Assignee).is_ok(),
+        status,
+    }
+}
+
+/// These runs of the team, in the order asked; one it doesn't have is left
+/// out.
+async fn named(state: &crate::AppState, team: &str, ids: &[String]) -> Result<Vec<Item>, String> {
+    use aws_sdk_dynamodb::types::AttributeValue as A;
+    let p = Projection::of(ROW_FIELDS);
+    let reads = ids.iter().map(|id| {
+        state
+            .dynamo
+            .get_item()
+            .table_name(&state.config.runs_table_name)
+            .key("team_id", A::S(team.to_string()))
+            .key("run_id", A::S(id.clone()))
+            .projection_expression(&p.expression)
+            .set_expression_attribute_names(Some(p.names.clone()))
+            .send()
+    });
+    let mut out = Vec::new();
+    for r in futures::future::join_all(reads).await {
+        match r {
+            Ok(o) => out.extend(o.item),
+            Err(e) => return Err(aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string()),
+        }
+    }
+    Ok(out)
+}
+
+/// The team's newest runs.
+async fn newest(state: &crate::AppState, team: &str) -> Result<Vec<Item>, String> {
+    let p = Projection::of(ROW_FIELDS);
+    state
+        .dynamo
+        .query()
+        .table_name(&state.config.runs_table_name)
+        .key_condition_expression("team_id = :t")
+        .expression_attribute_values(
+            ":t",
+            aws_sdk_dynamodb::types::AttributeValue::S(team.to_string()),
+        )
+        .projection_expression(p.expression)
+        .set_expression_attribute_names(Some(p.names))
+        .scan_index_forward(false)
+        .limit(LOOK_THROUGH)
+        .send()
+        .await
+        .map(|o| o.items.unwrap_or_default())
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())
 }
 
 /// `GET /api/runner/team-runs`.
 #[utoipa::path(get, path = "/api/runner/team-runs", tag = "Runner",
-    params(("q" = Option<String>, Query, description = "Search words, as on the runs page: a ticket key, title or status.")),
+    params(("ids" = Option<String>, Query, description = "Run ids, comma separated, at most 30: these runs."),
+        ("mine" = Option<String>, Query, description = "`1`: the person's own newest runs."),
+        ("q" = Option<String>, Query, description = "Search words, as on the runs page: a ticket key, title or status."),
+        ("active" = Option<String>, Query, description = "`1`: the person typed something since the last time.")),
     responses((status = 200, body = RunRows)))]
 pub async fn team_runs(
     State(state): State<Shared>,
@@ -90,39 +269,93 @@ pub async fn team_runs(
         Ok(c) => c,
         Err(r) => return r,
     };
-    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
-    let q: crate::routes::api::RunsQuery =
-        serde_json::from_value(serde_json::json!({ "limit": 20, "q": which.q }))
-            .unwrap_or_default();
-    match crate::routes::api::list_runs(State(state.clone()), Extension(c.member.clone()), Query(q))
-        .await
-    {
-        Ok(Json(page)) => {
-            let v = serde_json::to_value(&page).unwrap_or_default();
-            let runs = v["runs"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .map(|r| {
-                    let g = |k: &str| r[k].as_str().unwrap_or("").to_string();
-                    RunRow {
-                        run_id: g("run_id"),
-                        status: g("status"),
-                        ticket: g("ticket_id"),
-                        title: g("title"),
-                        repo: g("repo"),
-                        updated_at: g("updated_at"),
-                        pr_url: g("pr_url"),
-                    }
-                })
-                .collect();
-            ok(RunRows { runs })
+    let (team, person) = (&c.device.team_id, &c.device.person_id);
+    let mine = which.mine.as_deref() == Some("1");
+    // The team's list and a search are only ever a command someone typed.
+    if typed(which.active.as_deref()) || (!mine && which.ids.is_none()) {
+        super::dash::by_hand(&state, team, person).await;
+    }
+    let mut ids: Vec<String> = which
+        .ids
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|i| !i.is_empty())
+        .take(runner_api::steer::MAX_IDS)
+        .map(str::to_string)
+        .collect();
+    let unread = |e: String| unavailable("Runs not read for a terminal", e);
+    let mut runs: Vec<RunRow> = Vec::new();
+    if mine {
+        match newest(&state, team).await {
+            Ok(items) => runs.extend(
+                items
+                    .iter()
+                    .map(|i| row_of(i, person))
+                    .filter(|r| r.mine)
+                    .take(MINE),
+            ),
+            Err(e) => return unread(e),
         }
-        Err(code) => fail(
-            code,
-            ErrorCode::Unavailable,
-            "The runs couldn't be read. Try again.",
+        ids.retain(|i| !runs.iter().any(|r| r.run_id == *i));
+    } else if ids.is_empty() {
+        // As the runs page lists them, with its rules for what shows.
+        let q: crate::routes::api::RunsQuery =
+            serde_json::from_value(serde_json::json!({ "limit": 20, "q": which.q }))
+                .unwrap_or_default();
+        match crate::routes::api::list_runs(
+            State(state.clone()),
+            Extension(c.member.clone()),
+            Query(q),
+        )
+        .await
+        {
+            Ok(Json(page)) => ids.extend(page.runs.into_iter().filter_map(|r| r.run_id)),
+            Err(code) => {
+                return fail(
+                    code,
+                    ErrorCode::Unavailable,
+                    "The runs couldn't be read. Try again.",
+                )
+            }
+        }
+    }
+    match named(&state, team, &ids).await {
+        Ok(items) => runs.extend(items.iter().map(|i| row_of(i, person))),
+        Err(e) => return unread(e),
+    }
+    ok(RunRows { runs })
+}
+
+/// `POST /api/runner/runs/{run_id}/cancel`: cancels the run, as the button
+/// on its page does and checked the same way. A machine working on it hears
+/// at its next poll (`runner::renew_held`).
+#[utoipa::path(post, path = "/api/runner/runs/{run_id}/cancel", tag = "Runner",
+    params(("run_id" = String, Path)),
+    responses((status = 200, body = CancelAnswer), (status = 403, body = runner_api::ErrorBody),
+        (status = 409, body = runner_api::ErrorBody)))]
+pub async fn cancel(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Response {
+    let c = match caller(&state, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
+    match crate::routes::api::cancel_run(State(state), Extension(c.member), Path(run_id)).await {
+        Ok(Json(r)) => ok(CancelAnswer { status: r.status }),
+        Err(StatusCode::FORBIDDEN) => fail(
+            StatusCode::FORBIDDEN,
+            ErrorCode::AccessDenied,
+            "Your role can't cancel runs. A member of your team can.",
+        ),
+        Err(_) => fail(
+            StatusCode::CONFLICT,
+            ErrorCode::Invalid,
+            "This run isn't working now, so there is nothing to cancel.",
         ),
     }
 }
@@ -220,16 +453,19 @@ pub async fn say(
     }
 }
 
-/// `?after=`.
+/// `?after=`, and `active=1` as in [`Which`].
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct After {
     #[serde(default)]
     pub after: Option<String>,
+    #[serde(default)]
+    pub active: Option<String>,
 }
 
 /// `GET /api/runner/runs/{run_id}/conversation`.
 #[utoipa::path(get, path = "/api/runner/runs/{run_id}/conversation", tag = "Runner",
-    params(("run_id" = String, Path), ("after" = Option<String>, Query)),
+    params(("run_id" = String, Path), ("after" = Option<String>, Query),
+        ("active" = Option<String>, Query, description = "`1`: the person typed something since the last time.")),
     responses((status = 200, body = Conversation), (status = 404, body = runner_api::ErrorBody)))]
 pub async fn conversation(
     State(state): State<Shared>,
@@ -241,7 +477,9 @@ pub async fn conversation(
         Ok(c) => c,
         Err(r) => return r,
     };
-    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
+    if typed(q.active.as_deref()) {
+        super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
+    }
     match run_messages::conversation(&state, &c.member.team_id, &run_id, q.after.as_deref()).await {
         Ok(conv) => {
             let v = serde_json::to_value(&conv).unwrap_or_default();

@@ -7,10 +7,44 @@ use runner_api::{Os, Readiness};
 
 use crate::daemon::Status;
 use crate::preflight::{self, Picture};
+use crate::style::{self, Line, Paint, Tone};
 
 /// A step's heading.
 pub fn step(title: &str) -> String {
     format!("\n== {title}")
+}
+
+/// Prints one of setup's lines: on a terminal in the runner's look (a
+/// heading, a tick, a cross), elsewhere as it is.
+pub fn say(line: &str) {
+    let p = Paint::stdout();
+    if !p.attrs {
+        println!("{line}");
+        return;
+    }
+    style::print(&dressed(line, style::columns(100), &p), &p);
+}
+
+fn dressed(line: &str, w: usize, p: &Paint) -> Vec<Line> {
+    if let Some(t) = line.strip_prefix("\n== ") {
+        return vec![Line::new(), Line::new().bold(t)];
+    }
+    let (tone, mark, rest) = match (line.strip_prefix("  ok   "), line.strip_prefix("  no   ")) {
+        (Some(t), _) => (Tone::Good, p.sym("✓", "+"), t),
+        (_, Some(t)) => (Tone::Bad, p.sym("✗", "x"), t),
+        _ => return vec![Line::new().text(line)],
+    };
+    style::wrap(rest, w.saturating_sub(5).max(20))
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| {
+            if i == 0 {
+                Line::new().text("  ").tone(tone, mark).text(" ").text(t)
+            } else {
+                Line::new().text("    ").text(t)
+            }
+        })
+        .collect()
 }
 
 fn ok(what: &str) -> String {
