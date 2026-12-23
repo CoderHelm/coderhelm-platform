@@ -430,19 +430,17 @@ async fn answer(
     let Some(i) = asks.iter().position(|a| a.ask_id == ask_id) else {
         return not_found("There's no such ask on this run.");
     };
-    if asks[i].kind == AskKind::Setup {
-        // It runs with the owner's own access.
-        let owner = match t.device(team, &asks[i].device_id).await {
-            Ok(d) => d.map(|d| d.person_id).unwrap_or_default(),
-            Err(e) => return unavailable("Machine not read", e),
-        };
-        if owner != person {
-            return fail(
-                StatusCode::FORBIDDEN,
-                ErrorCode::NotYours,
-                "Only the machine's owner can answer this.",
-            );
-        }
+    // It runs with the machine owner's own access: only they answer.
+    let machines = match t.device(team, &asks[i].device_id).await {
+        Ok(d) => d.map(|d| d.person_id).unwrap_or_default(),
+        Err(e) => return unavailable("Machine not read", e),
+    };
+    if machines != person {
+        return fail(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotYours,
+            "Only the machine's owner can answer this.",
+        );
     }
     if asks[i].answer.settled() {
         return fail(

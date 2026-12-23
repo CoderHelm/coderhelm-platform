@@ -60,6 +60,7 @@ refresh token). Saves that carry a `version` take it back in `If-Match`. Errors 
         super::dash::answer_consent,
         super::dash::machines,
         super::dash::pause_machine,
+        super::dash::look_at_machine,
         super::dash::remove_machine,
         super::dash::policy,
         super::dash::save_policy,

@@ -672,6 +672,19 @@ pub fn person_state(
         services: services_grants(set, device, team),
         local_review: set.local_review && team.policy.local_runs.local_review,
         setup: own_setup_for(set, device, team),
+        setup_off: team.policy.local_runs.own_setup.on.then(|| {
+            set.setup_off
+                .get(&device.device_id)
+                .cloned()
+                .unwrap_or_default()
+        }),
+        list_again: device.looked_at,
+        owner_answers: true,
+        mcp_were_on: set
+            .mcp_were_on
+            .get(&device.device_id)
+            .cloned()
+            .unwrap_or_default(),
         mcp: if team.policy.local_runs.own_mcp.on {
             set.mcp.get(&device.device_id).cloned().unwrap_or_default()
         } else {
@@ -728,7 +741,9 @@ pub fn projects_for(
 }
 
 /// This machine's "Use my setup" picks, per repository, within the team's
-/// bounds and the machine's own list (only tools it says are read only).
+/// bounds and the machine's own list (only tools it says are read only),
+/// without what the person turned off everywhere. An entry with nothing on
+/// is kept: it says the person wants none of it there.
 pub fn own_setup_for(
     set: &runner_api::machines::PersonSettings,
     device: &Device,
@@ -736,13 +751,17 @@ pub fn own_setup_for(
 ) -> std::collections::BTreeMap<String, runner_api::setup::RepoSetup> {
     let policy = &team.policy.local_runs.own_setup;
     let inv = device.beat.as_ref().and_then(|b| b.setup.as_ref());
+    let off = set
+        .setup_off
+        .get(&device.device_id)
+        .cloned()
+        .unwrap_or_default();
     set.setup
         .get(&device.device_id)
         .map(|by_repo| {
             by_repo
                 .iter()
-                .map(|(repo, pick)| (repo.clone(), pick.within(policy, inv)))
-                .filter(|(_, pick)| !pick.is_empty())
+                .map(|(repo, pick)| (repo.clone(), off.cut(&pick.within(policy, inv))))
                 .collect()
         })
         .unwrap_or_default()
@@ -1717,7 +1736,19 @@ pub async fn claim(
         )
         .await;
     }
+    // Whose ticket it is, for what the person's own servers may do unasked.
+    // Not known is not theirs.
+    let owners_ticket = match t.run_local(&team_id, &run_id).await {
+        Ok(Some(r)) => {
+            w.team_kind.is_none()
+                && r.team_kind.is_none()
+                && !r.assignee_id.is_empty()
+                && r.assignee_id == c.device.person_id
+        }
+        _ => false,
+    };
     ok(Claimed {
+        owners_ticket,
         run_id: run_id.clone(),
         round: w.round,
         epoch: lease.epoch,
@@ -2834,6 +2865,18 @@ pub async fn settings(
             .cloned()
             .unwrap_or_default(),
         own_mcp: team.policy.local_runs.own_mcp.clone(),
+        own_setup: Some(team.policy.local_runs.own_setup.clone()),
+        setup_off: set
+            .setup_off
+            .get(&c.device.device_id)
+            .cloned()
+            .unwrap_or_default(),
+        owner_answers: true,
+        mcp_were_on: set
+            .mcp_were_on
+            .get(&c.device.device_id)
+            .cloned()
+            .unwrap_or_default(),
     })
 }
 
@@ -3042,6 +3085,49 @@ mod services_tests {
         // Old runner: the gate turns it off, and nothing is served.
         team.policy.local_runs.own_mcp.on = false;
         assert!(person_state(&set, &device, &team).mcp.is_empty());
+    }
+
+    #[test]
+    fn a_repository_saved_as_off_stays_off_and_one_never_saved_gets_the_default() {
+        use runner_api::setup::{RepoSetup, SetupOff};
+        let device = Device {
+            device_id: "dev_mac".into(),
+            ..Default::default()
+        };
+        let mut set = PersonSettings::default();
+        let steps = RepoSetup {
+            skills: vec!["user:steps".into(), "user:release-notes".into()],
+            ..Default::default()
+        };
+        set.setup.insert(
+            "dev_mac".into(),
+            [
+                ("acme/web".to_string(), RepoSetup::default()),
+                ("acme/api".to_string(), steps),
+            ]
+            .into(),
+        );
+        let off = SetupOff {
+            skill_ids: vec!["user:steps".into()],
+            ..Default::default()
+        };
+        set.setup_off.insert("dev_mac".into(), off.clone());
+        let mut team = super::super::Team {
+            policy: Default::default(),
+        };
+        let p = person_state(&set, &device, &team);
+        // Saved with nothing on: the runner is told, so it doesn't use the
+        // default there.
+        assert_eq!(p.setup["acme/web"], RepoSetup::default());
+        assert_eq!(p.setup["acme/api"].skills, ["user:release-notes"]);
+        assert_eq!(p.setup_off, Some(off));
+        // The runner may turn live systems on: only the owner answers.
+        assert!(p.owner_answers);
+        // An admin turned people's own setup off: no default at all.
+        team.policy.local_runs.own_setup.on = false;
+        let p = person_state(&set, &device, &team);
+        assert_eq!(p.setup_off, None);
+        assert!(p.setup.values().all(RepoSetup::is_empty));
     }
 
     #[test]

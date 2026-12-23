@@ -330,6 +330,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::save_settings",
             "local_runs::dash::answer_consent",
             "local_runs::dash::pause_machine",
+            "local_runs::dash::look_at_machine",
             "local_runs::dash::remove_machine",
             "local_runs::dash::save_notifications",
             "local_runs::dash::notify_test",

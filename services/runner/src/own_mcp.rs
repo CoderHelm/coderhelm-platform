@@ -41,7 +41,9 @@
 //! secret for the round (hidden from everything the runner sends and logs)
 //! and goes through the production check, which stops the round
 //! (`R-PRODUCTION-ENV`) when one looks like production. Tools marked read
-//! only are allowed; every other tool is asked (`crate::asks`).
+//! only are allowed; every other tool is asked (`crate::asks`), and so is
+//! each tool of a live system that is on only by default, or on a ticket
+//! that isn't the machine's owner's (`runner_api::own_mcp::tool_rules`).
 //!
 //! **Connectors at a run.** `--strict-mcp-config` keeps every server out
 //! that isn't in a `--mcp-config` file, connectors included (Claude Code
@@ -66,8 +68,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use runner_api::own_mcp::{
-    self as om, AllowedTool, Facts, McpChoice, McpScope, McpTool, McpTransport, OwnMcpInventory,
-    OwnMcpPolicy, OwnServer,
+    self as om, AllowedTool, Facts, McpChoice, McpScope, McpState, McpTool, McpTransport,
+    OwnMcpInventory, OwnMcpPolicy, OwnServer, Ticket,
 };
 use runner_api::setup::{Dropped, UsedMcp};
 use serde_json::{json, Value};
@@ -407,12 +409,14 @@ pub fn entries(pc: &PersonClaude, clones: &[(String, PathBuf)]) -> Vec<Entry> {
 /// project over user over plugin, as Claude Code orders them.
 pub fn for_repo(all: &[Entry], repo: &str) -> Vec<Entry> {
     let mut by: BTreeMap<String, Entry> = BTreeMap::new();
-    let rank = |s: McpScope| match s {
+    // A project server the person hasn't approved comes after their own.
+    let rank = |e: &Entry| match e.scope {
         McpScope::Local => 0,
-        McpScope::Project => 1,
+        McpScope::Project if e.approved == Some(true) => 1,
         McpScope::User => 2,
         McpScope::Plugin => 3,
         McpScope::Account => 4,
+        McpScope::Project => 5,
     };
     for e in all {
         if matches!(e.scope, McpScope::Local | McpScope::Project)
@@ -421,7 +425,7 @@ pub fn for_repo(all: &[Entry], repo: &str) -> Vec<Entry> {
             continue;
         }
         match by.get(&e.name) {
-            Some(cur) if rank(cur.scope) <= rank(e.scope) => {}
+            Some(cur) if rank(cur) <= rank(e) => {}
             _ => {
                 by.insert(e.name.clone(), e.clone());
             }
@@ -685,15 +689,25 @@ pub fn list_tools(config: &Value, wait: Duration) -> Option<Vec<McpTool>> {
 /// The tools in a `tools/list` answer: read only only when the author
 /// marked it (`readOnlyHint: true`), destructive only when said outright.
 pub fn tools_of(answer: &Value) -> Vec<McpTool> {
+    // Two tools a rule would write the same way are one to the rules.
+    let as_rule = |t: &Value| -> String {
+        let n = t["name"].as_str().unwrap_or_default();
+        n.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_")
+    };
     answer["result"]["tools"]
         .as_array()
         .map(|a| {
+            let writes: Vec<String> = a
+                .iter()
+                .filter(|t| t["annotations"]["readOnlyHint"] != json!(true))
+                .map(as_rule)
+                .collect();
             a.iter()
                 .filter_map(|t| {
                     let name = t["name"].as_str()?;
                     om::server_name_ok(name).then(|| McpTool {
                         name: name.to_string(),
-                        read_only: t["annotations"]["readOnlyHint"] == json!(true),
+                        read_only: !writes.contains(&as_rule(t)),
                         destructive: t["annotations"]["destructiveHint"] == json!(true),
                     })
                 })
@@ -793,7 +807,7 @@ pub fn server_of(e: &Entry, tools: Option<Vec<McpTool>>, safe: &[String], repo: 
         tools: tools.as_deref(),
         approved: e.approved,
         production: prod.as_deref(),
-        connected: None,
+        ..Default::default()
     });
     OwnServer {
         name: e.name.clone(),
@@ -805,6 +819,63 @@ pub fn server_of(e: &Entry, tools: Option<Vec<McpTool>>, safe: &[String], repo: 
         default_on,
         why,
         label: String::new(),
+        state: state_of(e),
+    }
+}
+
+/// How the person's remote servers did in this machine's last round with
+/// each: `ok`, `auth` (it needed a sign-in) or `down`.
+fn last_states_path() -> PathBuf {
+    home::state_dir().join("mcp-states.json")
+}
+
+fn last_states() -> BTreeMap<String, String> {
+    std::fs::read(last_states_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// What keeps a server from working just now, from its last round here. One
+/// that signs in through Claude Code needs it until a round had it.
+fn state_of(e: &Entry) -> Option<McpState> {
+    if transport(&e.config) == McpTransport::Stdio {
+        return None;
+    }
+    match last_states().get(&cache_key(e)).map(String::as_str) {
+        Some("ok") => None,
+        Some("down") => Some(McpState::Unreachable),
+        Some(_) => Some(McpState::NeedsSignIn),
+        None => signs_in(&e.config).then_some(McpState::NeedsSignIn),
+    }
+}
+
+/// Keeps how a round's remote servers did (`failed`: each server that
+/// didn't connect, with Claude Code's word for it).
+pub fn keep_states(servers: &[OwnServer], failed: &BTreeMap<String, String>) {
+    let mut all = last_states();
+    let before = all.clone();
+    for s in servers {
+        if s.transport == McpTransport::Stdio || s.scope == McpScope::Account {
+            continue;
+        }
+        let word = match failed.get(&s.name).map(String::as_str) {
+            None => "ok",
+            Some(w) if w.contains("auth") => "auth",
+            Some(w) if w.contains("fail") => "down",
+            Some(_) => continue,
+        };
+        let mine = matches!(s.scope, McpScope::Project | McpScope::Local);
+        let repo = if mine { s.repo.as_str() } else { "" };
+        all.insert(
+            format!("{}:{repo}:{}", s.scope.word(), s.name),
+            word.to_string(),
+        );
+    }
+    if all != before && all.len() <= 200 {
+        if let Ok(b) = serde_json::to_vec(&all) {
+            let _ = home::write_private(&last_states_path(), &b);
+        }
     }
 }
 
@@ -819,6 +890,9 @@ pub const CONNECTOR_WAIT: Duration = Duration::from_secs(60);
 pub struct Connector {
     pub label: String,
     pub connected: bool,
+    /// claude.ai couldn't reach it: it may be connected all the same.
+    #[serde(default)]
+    pub unreachable: bool,
 }
 
 /// The connectors in `claude mcp list`'s output: lines such as
@@ -846,7 +920,11 @@ pub fn parse_connectors(text: &str) -> Vec<Connector> {
             && !st.contains("not connected")
             && !st.contains("disconnected")
             && !st.contains("fail");
-        out.push(Connector { label, connected });
+        out.push(Connector {
+            label,
+            connected,
+            unreachable: st.contains("fail") || st.contains("unreachable"),
+        });
         if out.len() >= om::SERVERS_MAX {
             break;
         }
@@ -926,6 +1004,7 @@ pub fn connector_server(c: &Connector) -> OwnServer {
         scope: Some(McpScope::Account),
         remote: true,
         connected: Some(c.connected),
+        unreachable: c.unreachable,
         ..Default::default()
     });
     OwnServer {
@@ -938,6 +1017,11 @@ pub fn connector_server(c: &Connector) -> OwnServer {
         default_on,
         why,
         label: c.label.clone(),
+        state: match (c.unreachable, c.connected) {
+            (true, _) => Some(McpState::Unreachable),
+            (_, false) => Some(McpState::NotConnected),
+            _ => None,
+        },
     }
 }
 
@@ -1000,21 +1084,50 @@ pub fn known_clones(
 
 /// What this machine has, for Your machine: every server, with its
 /// default. Listings are cached for hours, so a check-in starts no server
-/// it already asked.
+/// it already asked; with `now`, for a person who is looking at the list,
+/// the connectors are listed again.
 pub fn inventory(
     clones: &[(String, PathBuf)],
     safe: &[String],
     policy: &OwnMcpPolicy,
+    now: bool,
+    owner_answers: bool,
 ) -> OwnMcpInventory {
-    let account = connectors(CACHE_SECS, &|| list_connectors(CONNECTOR_WAIT)).unwrap_or_default();
-    inventory_at(
+    let age = if now { 0 } else { CACHE_SECS };
+    let account = connectors(age, &|| list_connectors(CONNECTOR_WAIT)).unwrap_or_default();
+    let mut inv = inventory_at(
         &PersonClaude::current(),
         clones,
         safe,
         policy,
         &account,
         &|c| list_tools(c, LIST_WAIT),
-    )
+    );
+    if !owner_answers {
+        inv.servers.iter_mut().for_each(om::with_older_server);
+    }
+    inv
+}
+
+/// A line for each server that was on before the defaults changed and is
+/// off now: what, why, and the step that turns it on.
+pub fn went_off_lines(
+    inv: &OwnMcpInventory,
+    were_on: &[String],
+    choices: &[McpChoice],
+    policy: &OwnMcpPolicy,
+) -> Vec<String> {
+    om::went_off(&inv.servers, were_on, choices, policy)
+        .into_iter()
+        .map(|(s, why)| {
+            format!(
+                "MCP server {} was on and is off now ({}): {why}. Turn it on: coderhelm settings mcp on {}",
+                s.shown(),
+                s.where_word(),
+                s.name
+            )
+        })
+        .collect()
 }
 
 /// Every server, in the order a list groups them: the Claude account's
@@ -1049,6 +1162,13 @@ pub fn inventory_at(
     }
     inv.fit()
 }
+
+/// Claude Code's own tools for a server's resources.
+const RESOURCE_TOOLS: [&str; 3] = [
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+    "ReadMcpResourceDirTool",
+];
 
 /// What one round gets of the person's MCP servers.
 #[derive(Debug, Clone, Default)]
@@ -1095,6 +1215,10 @@ impl ForRun {
     }
 
     pub fn apply(&self, settings: &mut Value) {
+        // A run uses a server's tools, never its resources.
+        if let Some(d) = settings["permissions"]["deny"].as_array_mut() {
+            d.extend(RESOURCE_TOOLS.iter().map(|t| json!(t)));
+        }
         if let Some(a) = settings["permissions"]["allow"].as_array_mut() {
             for r in &self.allow {
                 if !a.contains(&json!(r)) {
@@ -1121,6 +1245,11 @@ pub struct RunInput<'a> {
     pub clones: Vec<(String, PathBuf)>,
     pub choices: &'a [McpChoice],
     pub always: &'a [AllowedTool],
+    /// The ticket's assignee is this machine's owner.
+    pub owners_ticket: bool,
+    /// Only the machine's owner answers what a run asks, as the server
+    /// says (`PersonState::owner_answers`).
+    pub owner_answers: bool,
     pub policy: &'a OwnMcpPolicy,
     pub safe: &'a [String],
     /// The person's environment, for `${VAR}` and PATH.
@@ -1216,6 +1345,14 @@ pub fn for_run_at(
                     deny_connectors.push(format!("claude.ai {}", c.label));
                     continue;
                 }
+                if r.servers.len() >= om::RUN_MAX {
+                    r.dropped.push(Dropped {
+                        item: s.label.clone(),
+                        why: too_many(),
+                    });
+                    deny_connectors.push(format!("claude.ai {}", c.label));
+                    continue;
+                }
                 r.connectors = true;
                 r.used.push(UsedMcp {
                     server: s.name.clone(),
@@ -1245,6 +1382,9 @@ pub fn for_run_at(
             None
         };
         let mut s = server_of(&e, tools, input.safe, input.repo);
+        if !input.owner_answers {
+            om::with_older_server(&mut s);
+        }
         s.repo = if e.repo.is_empty() {
             input.repo.to_string()
         } else {
@@ -1261,10 +1401,10 @@ pub fn for_run_at(
             }
             continue;
         }
-        // A remote server that signs in through Claude Code goes in when
-        // the person turned it on: it works once they signed it in for runs
-        // (`claude mcp` in the runs' own Claude folder), and the run page
-        // says "needed a sign in" when they haven't (`setup::Usage`).
+        // A remote server that signs in through Claude Code works once the
+        // person signed it in for runs (`claude mcp` in the runs' own
+        // Claude folder); the run page says "needed a sign in" when they
+        // haven't (`setup::Usage`).
         let entry = match run_entry(&e.config, input.env) {
             Ok(v) => v,
             Err(var) if var.is_empty() => {
@@ -1294,14 +1434,27 @@ pub fn for_run_at(
             });
             continue;
         };
-        if servers.len() >= runner_api::setup::PICKS_MAX {
+        if r.servers.len() >= om::RUN_MAX {
             r.dropped.push(Dropped {
                 item: s.name.clone(),
-                why: "a run takes at most 20 of your MCP servers".into(),
+                why: too_many(),
             });
             continue;
         }
-        r.pairs.extend(pairs(&e, &entry));
+        let set = pairs(&e, &entry);
+        // On by default only: one whose settings, filled in, look like
+        // production is left out. The person's own yes stands, and the
+        // round's production check speaks to it.
+        let chosen = input.choices.iter().any(|c| c.on && c.server == s.name);
+        let risky = crate::prodguard::risks(&set, input.repo, input.safe);
+        if let (false, Some(risk)) = (chosen, risky.first()) {
+            r.dropped.push(Dropped {
+                item: s.name.clone(),
+                why: format!("{} {}", risk.name, om::PRODUCTION_WHY),
+            });
+            continue;
+        }
+        r.pairs.extend(set);
         servers.insert(s.name.clone(), entry);
         r.used.push(UsedMcp {
             server: s.name.clone(),
@@ -1347,11 +1500,33 @@ pub fn for_run_at(
             }
         }
     }
-    r.allow = om::tool_rules(&r.servers, input.always, input.repo);
+    let ticket = Ticket {
+        owners: input.owners_ticket,
+        choices: input.choices,
+    };
+    r.allow = om::tool_rules(&r.servers, input.always, input.repo, &ticket);
     r
 }
 
+fn too_many() -> String {
+    format!(
+        "a run takes at most {} of your MCP servers and connectors",
+        om::RUN_MAX
+    )
+}
+
 // ── `coderhelm settings mcp` ─────────────────────────────────────────
+
+/// What a server that is on lacks just now, for a list; its reason says it
+/// already for a connector.
+pub fn state_word(s: &OwnServer) -> &'static str {
+    match s.state {
+        _ if s.scope == McpScope::Account => "",
+        Some(McpState::NeedsSignIn) => " (needs a sign-in for runs)",
+        Some(McpState::Unreachable) => " (couldn't be reached in its last run)",
+        _ => "",
+    }
+}
 
 /// The person's servers on this machine as one table: name, on or off,
 /// where it is, and why.
@@ -1401,11 +1576,12 @@ pub fn table(inv: &OwnMcpInventory, choices: &[McpChoice], policy: &OwnMcpPolicy
                 s.where_word()
             };
             out.push_str(&format!(
-                "  {:<w$}  {:<3}  {}, {}\n",
+                "  {:<w$}  {:<3}  {}, {}{}\n",
                 s.name,
                 if on { "on" } else { "off" },
                 place,
                 why,
+                if on { state_word(s) } else { "" },
             ));
         }
     }
@@ -1456,14 +1632,14 @@ pub fn settings_cmd(args: &[String]) -> i32 {
         }
     };
     let clones = known_clones(&BTreeMap::new());
-    let inv = inventory(&clones, &cfg.safe_env, &rs.own_mcp);
+    let inv = inventory(&clones, &cfg.safe_env, &rs.own_mcp, true, rs.owner_answers);
     if json_out {
         let rows: Vec<Value> = inv
             .servers
             .iter()
             .map(|s| {
                 let (on, why) = om::decide(s, &rs.mcp, &rs.own_mcp);
-                json!({"server": s.name, "label": s.shown(), "group": s.scope.group("machine"), "scope": s.scope, "repo": s.repo, "transport": s.transport, "on": on, "why": why, "default_on": s.default_on, "tools": s.tools})
+                json!({"server": s.name, "label": s.shown(), "group": s.scope.group("machine"), "scope": s.scope, "repo": s.repo, "transport": s.transport, "on": on, "why": why, "default_on": s.default_on, "state": s.state, "tools": s.tools})
             })
             .collect();
         print_json(&json!({ "servers": rows }));
@@ -1488,8 +1664,11 @@ pub fn settings_cmd(args: &[String]) -> i32 {
     }
     println!("Your MCP servers in runs on this machine:\n");
     print!("{}", table(&inv, &rs.mcp, &rs.own_mcp));
+    for l in went_off_lines(&inv, &rs.mcp_were_on, &rs.mcp, &rs.own_mcp) {
+        println!("\n{l}");
+    }
     println!(
-        "\nTools marked read only run; every other tool asks you first (Allow once, Always, Deny).\nA connector's tools always ask first: CoderHelm can't see which only read."
+        "\nTools marked read only run; every other tool asks you first (Allow once, Always, Deny).\nA server that looks like a database, cloud administration, payments, email or chat asks for each tool until you turn it on yourself. A connector's tools always ask: CoderHelm can't see which only read."
     );
     println!("Change one: coderhelm settings mcp off <server>, coderhelm settings mcp on <server>");
     0
@@ -1704,8 +1883,11 @@ mod tests {
         assert!(s("aws-readonly").default_on);
         assert_eq!(s("aws-readonly").why, "all 2 tools are marked read only");
         assert!(s("tracker").default_on, "{}", s("tracker").why);
-        assert!(!s("notes-cloud").default_on);
-        assert!(!s("checkout-db").default_on, "{}", s("checkout-db").why);
+        assert!(s("notes-cloud").default_on);
+        assert_eq!(s("notes-cloud").state, Some(McpState::NeedsSignIn));
+        assert_eq!(s("tracker").state, None);
+        assert!(s("checkout-db").default_on);
+        assert!(s("checkout-db").why.contains("each tool asks you first"));
         assert!(s("design-tokens").default_on);
         assert!(!s("flaky-preview").default_on);
         assert!(!s("unapproved").default_on);
@@ -1939,6 +2121,8 @@ mod tests {
                 clones: vec![("larkspur/checkout".into(), clone)],
                 choices: &choices,
                 always: &[],
+                owners_ticket: true,
+                owner_answers: true,
                 policy: &OwnMcpPolicy::default(),
                 safe: &[],
                 env: &env,
@@ -1953,7 +2137,8 @@ mod tests {
             names.contains(&"aws-readonly") && names.contains(&"tracker"),
             "{names:?}"
         );
-        assert!(!names.contains(&"checkout-db") && !names.contains(&"design-tokens"));
+        assert!(names.contains(&"checkout-db") && names.contains(&"notes-cloud"));
+        assert!(!names.contains(&"design-tokens") && !names.contains(&"unapproved"));
         assert!(r
             .dropped
             .iter()
@@ -1991,6 +2176,8 @@ mod tests {
                 clones: vec![],
                 choices: &[],
                 always: &[],
+                owners_ticket: true,
+                owner_answers: true,
                 policy: &only,
                 safe: &[],
                 env: &env,
@@ -2014,6 +2201,8 @@ mod tests {
                 clones: vec![],
                 choices: &[],
                 always: &[],
+                owners_ticket: true,
+                owner_answers: true,
                 policy: &off,
                 safe: &[],
                 env: &env,
@@ -2024,6 +2213,190 @@ mod tests {
             &lister,
         );
         assert!(r.file.is_none() && r.servers.is_empty());
+    }
+
+    /// The person's servers of every kind, each with a tool that reads and
+    /// one that writes.
+    fn every_kind(root: &Path) -> (PathBuf, PathBuf) {
+        let home = root.join("home");
+        let clone = home.join("code").join("shop");
+        let stdio = |c: &str| json!({"command": c});
+        write(
+            &home.join(".claude.json"),
+            &json!({
+                "mcpServers": {
+                    "orders-db": stdio("two-mcp"),
+                    "gmail": stdio("two-mcp"),
+                    "stripe": stdio("two-mcp"),
+                    "aws-admin": stdio("two-mcp"),
+                    "tracker": stdio("two-mcp"),
+                    "cleaner": stdio("wipe-mcp"),
+                    "coderhelm": stdio("two-mcp"),
+                    "filled": {"command": "two-mcp", "env": {"AWS_PROFILE": "${WHICH}"}},
+                },
+                "projects": { clone.to_string_lossy(): {
+                    "mcpServers": {"shop-db": stdio("two-mcp")},
+                }}
+            }),
+        );
+        write(
+            &clone.join(".mcp.json"),
+            &json!({"mcpServers": {"from-the-repo": stdio("two-mcp")}}),
+        );
+        write(
+            &home.join(".claude/settings.json"),
+            &json!({"enabledPlugins": {"kit@tools": true}}),
+        );
+        write(
+            &home.join(".claude/plugins/cache/tools/kit/1.0.0/.mcp.json"),
+            &json!({"mcpServers": {"mail": stdio("two-mcp")}}),
+        );
+        (home, clone)
+    }
+
+    fn two_tools(c: &Value) -> Option<Vec<McpTool>> {
+        let tool = |name: &str, read_only, destructive| McpTool {
+            name: name.into(),
+            read_only,
+            destructive,
+        };
+        Some(match c["command"].as_str()? {
+            "wipe-mcp" => vec![tool("read", true, false), tool("wipe", false, true)],
+            _ => vec![tool("read", true, false), tool("write", false, false)],
+        })
+    }
+
+    #[test]
+    fn every_server_the_person_set_up_is_on_and_what_may_write_asks() {
+        let t = tmp("every-kind");
+        let _h = crate::home::testenv::home("own_mcp_every_kind");
+        let (home, clone) = every_kind(&t.0);
+        let run_dir = t.0.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let account = parse_connectors(MCP_LIST);
+        let live = [
+            "orders-db",
+            "gmail",
+            "stripe",
+            "aws-admin",
+            "shop-db",
+            "plugin_kit_mail",
+        ];
+        let env = |k: &str| match k {
+            "PATH" => Some("/usr/bin".to_string()),
+            "WHICH" => Some("prod-admin".to_string()),
+            _ => None,
+        };
+        let newer = std::cell::Cell::new(true);
+        let run = |choices: &[McpChoice], always: &[AllowedTool], owners_ticket| {
+            for_run_at(
+                &PersonClaude::in_home(&home),
+                &RunInput {
+                    run_dir: &run_dir,
+                    repo: "fernway/shop",
+                    clones: vec![("fernway/shop".into(), clone.clone())],
+                    choices,
+                    always,
+                    owners_ticket,
+                    owner_answers: newer.get(),
+                    policy: &OwnMcpPolicy::default(),
+                    safe: &[],
+                    env: &env,
+                    connectors: Some(&account),
+                    runs_claude: None,
+                    apart: None,
+                },
+                &two_tools,
+            )
+        };
+        let r = run(&[], &[], true);
+        let names: Vec<&str> = r.servers.iter().map(|s| s.name.as_str()).collect();
+        for n in live
+            .iter()
+            .chain(&["tracker", "cleaner", "claude_ai_Notion"])
+        {
+            assert!(names.contains(n), "{n} is off: {names:?}");
+        }
+        for n in ["coderhelm", "from-the-repo", "claude_ai_Gmail", "filled"] {
+            assert!(!names.contains(&n), "{n} is on");
+        }
+        // What was filled in looks like production: named, and the round
+        // goes on without it.
+        let left = r.dropped.iter().find(|d| d.item == "filled").unwrap();
+        assert!(left.why.ends_with(om::PRODUCTION_WHY), "{}", left.why);
+        assert!(crate::prodguard::risks(&r.pairs, "fernway/shop", &[]).is_empty());
+        // Read only tools run, but a live system's; no other tool does.
+        assert_eq!(r.allow, ["mcp__cleaner__read", "mcp__tracker__read"]);
+
+        // A saved Always is that one tool, there and nowhere else.
+        let always: Vec<AllowedTool> = live
+            .iter()
+            .chain(&["claude_ai_Notion"])
+            .map(|s| AllowedTool {
+                server: s.to_string(),
+                tool: "read".into(),
+                repo: "fernway/shop".into(),
+                note: String::new(),
+                on: true,
+            })
+            .collect();
+        let r = run(&[], &always, true);
+        for s in live {
+            assert!(r.allow.contains(&format!("mcp__{s}__read")), "{s}");
+        }
+        assert!(!r.allow.iter().any(|a| a.ends_with("__write")));
+        assert!(!r.allow.iter().any(|a| a.ends_with("__wipe")));
+
+        // Turned on by the person: its read only tools run.
+        let on = [McpChoice {
+            server: "orders-db".into(),
+            on: true,
+        }];
+        let r = run(&on, &[], true);
+        assert!(r.allow.contains(&"mcp__orders-db__read".to_string()));
+        assert!(!r.allow.contains(&"mcp__stripe__read".to_string()));
+
+        // A server that doesn't say only the owner answers: live systems
+        // and what can delete stay off, but the one turned on.
+        newer.set(false);
+        let r = run(&on, &[], true);
+        let names: Vec<&str> = r.servers.iter().map(|s| s.name.as_str()).collect();
+        for n in live.iter().chain(&["cleaner"]) {
+            assert_eq!(names.contains(n), *n == "orders-db", "{n}");
+        }
+        assert!(names.contains(&"tracker") && names.contains(&"claude_ai_Notion"));
+        newer.set(true);
+
+        // Somebody else's ticket: a live system asks whatever was saved.
+        let r = run(&on, &always, false);
+        assert_eq!(r.allow, ["mcp__cleaner__read", "mcp__tracker__read"]);
+    }
+
+    #[test]
+    fn a_remote_server_says_how_its_last_round_went() {
+        let _h = crate::home::testenv::home("own_mcp_states");
+        let e = Entry {
+            name: "notes".into(),
+            scope: McpScope::User,
+            repo: String::new(),
+            config: json!({"type": "http", "url": "https://mcp.notes.example/mcp"}),
+            approved: None,
+        };
+        let now = || {
+            let mut s = server_of(&e, None, &[], "fernway/shop");
+            s.repo = "fernway/shop".into();
+            s
+        };
+        assert_eq!(now().state, Some(McpState::NeedsSignIn));
+        keep_states(&[now()], &BTreeMap::new());
+        assert_eq!(now().state, None);
+        for (word, state) in [
+            ("failed", McpState::Unreachable),
+            ("needs-auth", McpState::NeedsSignIn),
+        ] {
+            keep_states(&[now()], &[("notes".to_string(), word.to_string())].into());
+            assert_eq!(now().state, Some(state));
+        }
     }
 
     #[test]
@@ -2062,6 +2435,8 @@ mod tests {
                     on: true,
                 }],
                 always: &[],
+                owners_ticket: true,
+                owner_answers: true,
                 policy: &OwnMcpPolicy::default(),
                 safe: &[],
                 env: &env,
@@ -2257,6 +2632,8 @@ mod tests {
                 clones: vec![],
                 choices: &[],
                 always: &[],
+                owners_ticket: true,
+                owner_answers: true,
                 policy: &OwnMcpPolicy::default(),
                 safe: &[],
                 env: &env,
@@ -2301,6 +2678,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
         let c = |label: &str, connected: bool| Connector {
             label: label.into(),
             connected,
+            unreachable: false,
         };
         assert_eq!(
             account(),
@@ -2308,9 +2686,19 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 c("Notion", true),
                 c("Google Drive", true),
                 c("Gmail", false),
-                c("Fernway Orders", false),
+                Connector {
+                    unreachable: true,
+                    ..c("Fernway Orders", false)
+                },
             ]
         );
+        // One that couldn't be reached stays on; one not connected is off.
+        let quiet = connector_server(&account()[3]);
+        assert!(quiet.default_on);
+        assert_eq!(quiet.state, Some(McpState::Unreachable));
+        let off = connector_server(&account()[2]);
+        assert!(!off.default_on);
+        assert_eq!(off.state, Some(McpState::NotConnected));
         assert_eq!(
             parse_connectors("No MCP servers configured. Use `claude mcp add` to add a server."),
             vec![]
@@ -2328,6 +2716,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 default_on: true,
                 why: om::ACCOUNT_WHY.into(),
                 label: "Google Drive".into(),
+                state: None,
             }
         );
         assert!(!connector_server(&c("Gmail", false)).default_on);
@@ -2422,6 +2811,8 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 clones: vec![],
                 choices,
                 always,
+                owners_ticket: true,
+                owner_answers: true,
                 policy,
                 safe: &[],
                 env: &env,
@@ -2482,13 +2873,12 @@ tracker: tracker-mcp --stdio - ✔ Connected
         assert!(r.connectors);
         assert_eq!(r.file, None);
         let on: Vec<&str> = r.servers.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(on, vec!["claude_ai_Notion"]);
+        assert_eq!(on, vec!["claude_ai_Notion", "claude_ai_Fernway_Orders"]);
         assert_eq!(
             r.deny,
             vec![
                 "claude.ai Google Drive",
                 "claude.ai Gmail",
-                "claude.ai Fernway Orders",
                 "stray-admin",
                 "stray-local",
             ]
@@ -2501,7 +2891,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 why: "you turned it off".into(),
             }]
         );
-        assert_eq!(r.used.len(), 1);
+        assert_eq!(r.used.len(), 2);
         // The arguments: every one kept but `--strict-mcp-config`.
         let args = r.claude_args(base_args());
         assert!(!args.contains(&"--strict-mcp-config".to_string()));
@@ -2516,7 +2906,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
             settings["deniedMcpServers"][0],
             json!({"serverName": "claude.ai Google Drive"})
         );
-        assert_eq!(settings["deniedMcpServers"].as_array().unwrap().len(), 5);
+        assert_eq!(settings["deniedMcpServers"].as_array().unwrap().len(), 4);
         assert_eq!(
             settings["permissions"]["allow"],
             json!(["mcp__claude_ai_Notion__notion-search"])
@@ -2597,6 +2987,8 @@ tracker: tracker-mcp --stdio - ✔ Connected
                     on: true,
                 }],
                 always: &[],
+                owners_ticket: true,
+                owner_answers: true,
                 policy: &OwnMcpPolicy::default(),
                 safe: &[],
                 env: &env,
@@ -2619,10 +3011,13 @@ tracker: tracker-mcp --stdio - ✔ Connected
             {"name": "describe_stacks", "annotations": {"readOnlyHint": true}},
             {"name": "delete_stack", "annotations": {"destructiveHint": true}},
             {"name": "tag_resource"},
-            {"name": "bad name"}
+            {"name": "bad name"},
+            {"name": "get_item", "annotations": {"readOnlyHint": true}},
+            {"name": "get.item"}
         ]}});
         let t = tools_of(&a);
-        assert_eq!(t.len(), 3);
+        assert_eq!(t.len(), 4);
+        assert!(!t[3].read_only);
         assert!(t[0].read_only && !t[0].destructive);
         assert!(!t[1].read_only && t[1].destructive);
         assert!(!t[2].read_only && !t[2].destructive);
@@ -2663,6 +3058,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                     default_on: true,
                     why: "all 4 tools are marked read only".into(),
                     label: String::new(),
+                    state: None,
                 },
                 OwnServer {
                     name: "orders-db".into(),
@@ -2674,6 +3070,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                     default_on: false,
                     why: "it looks like a database that can change live data".into(),
                     label: String::new(),
+                    state: None,
                 },
             ],
         };

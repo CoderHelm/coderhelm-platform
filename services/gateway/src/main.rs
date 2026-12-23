@@ -2340,6 +2340,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::dash::pause_machine),
         )
         .route(
+            "/local-runs/machines/:device_id/look",
+            post(routes::local_runs::dash::look_at_machine),
+        )
+        .route(
             "/local-runs/machines/:device_id",
             delete(routes::local_runs::dash::remove_machine),
         )
