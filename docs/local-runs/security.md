@@ -127,7 +127,7 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
 - **Remove this machine,** on the person's page or the admin's list of runners, ends its grant and every run token at once. Any run in progress moves to CoderHelm's cloud.
 - When a person is removed from the team, or loses access through single sign on, their machines' grants end, the runner stops Claude within 30 seconds, uploads from them are refused, and their runs move to the cloud.
 - On its next contact, a removed machine deletes its repository copies, worktrees, buffers and CoderHelm's Claude folder.
-- When another person, team or server is connected with `coderhelm setup`, the runner first deletes the same things and its record of approvals. Setup stops if any of it can't be deleted. For the same person, work a run hadn't sent is saved first as patches in `~/.coderhelm/kept`, which runs can't read.
+- When another person, team or server is connected with `coderhelm setup`, the runner first deletes the same things and its record of approvals. Setup stops if any of it can't be deleted, and before deleting anything when somebody else took a run over there and changed it: it names the folder, and only a person deletes it. For the same person, work a run hadn't sent is saved first as patches in `~/.coderhelm/kept`, which runs can't read.
 - A machine that never connects again keeps what it had, encrypted at rest, like any developer's own clones. Admins see machines that haven't checked in since their person was removed.
 
 ## A compromised CoderHelm server

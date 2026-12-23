@@ -1251,12 +1251,27 @@ fn remove_path_lines() {
     }
 }
 
-pub fn uninstall() -> i32 {
+pub fn uninstall(args: &[String]) -> i32 {
     // A development build never uninstalls the person's real CoderHelm
     // (its folder, login item, PATH lines): only a throwaway home.
     if let Err(why) = home::guard_dev("coderhelm uninstall", true) {
         eprintln!("{why}.");
         return 1;
+    }
+    // Before anything is touched: what a person changed after they took a
+    // run over may be nowhere else.
+    let mine = crate::handover::changed();
+    if !mine.is_empty() {
+        println!("You took these over and changed them. Your changes may be only here:");
+        for p in &mine {
+            println!("  {}", p.display());
+        }
+        let yes = args.iter().any(|a| a == "--yes" || a == "-y")
+            || interactive(args) && ask("Delete them too? [y/N] ").eq_ignore_ascii_case("y");
+        if !yes {
+            println!("Nothing was changed. Give them back, or copy what you need out of those folders first. To delete them too: coderhelm uninstall --yes");
+            return 1;
+        }
     }
     unit::uninstall();
     if let Some(place) = crate::onpath::Place::here() {

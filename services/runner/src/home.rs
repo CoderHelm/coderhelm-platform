@@ -218,8 +218,32 @@ pub fn clear_setup_dir() {
     let _ = private_dir(&setup_dir());
 }
 
-/// Removes a path whether it is a file or a folder; missing is fine.
+/// Removes a path whether it is a file or a folder; missing is fine. What a
+/// person took over is never removed here, whoever asks and whatever folder
+/// around it goes ([`crate::handover::spared`]).
 pub fn remove(p: &Path) {
+    remove_but(p, &crate::handover::spared());
+}
+
+fn remove_but(p: &Path, spared: &[PathBuf]) {
+    if spared.iter().any(|k| p.starts_with(k)) {
+        return;
+    }
+    if spared.iter().any(|k| k.starts_with(p)) {
+        // A link to where one is stays as it is.
+        if !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        for e in fs::read_dir(p).into_iter().flatten().flatten() {
+            remove_but(&e.path(), spared);
+        }
+        return;
+    }
+    remove_now(p);
+}
+
+/// [`remove`] for a copy its person gave back.
+pub fn remove_now(p: &Path) {
     if let Ok(m) = fs::symlink_metadata(p) {
         if m.is_dir() {
             let _ = fs::remove_dir_all(p);
