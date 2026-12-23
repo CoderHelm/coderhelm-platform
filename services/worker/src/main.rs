@@ -551,6 +551,7 @@ fn github_caller(message: &models::WorkerMessage) -> &'static str {
         // The CI wait and the CI fix rounds it leads to: a run's own steps,
         // which leave the last of the hour to reviews and people's answers.
         M::Resume(_) | M::PrCare(_) => who::CI,
+        M::ApprovalRisk(_) => who::REVIEW,
         M::Review(_) | M::CustomerGuard(_) => who::REVIEW,
         M::MarkReady(_) => who::READY,
         M::AwaitMerge(_)
@@ -901,6 +902,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // came (`common::pr_care`).
             let looks = passes::pr_care::sweep(&state).await;
             info!(looks, "Kept pull requests asked to be looked at again");
+            // Approvals by risk whose pull request may have moved unheard.
+            let looks = passes::approval_risk::sweep(&state).await;
+            info!(looks, "Approvals by risk asked to be looked at again");
             // Waits past their deadline move to their next step (a conflict
             // tried again, a review asked for again, a person reminded,
             // the team told); before the watch, which does what the
@@ -1132,6 +1136,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
         models::WorkerMessage::PrCare(msg) => {
             info!(team_id = %msg.team_id, repo = %msg.repo, pr = msg.number, "Looking at a kept pull request");
             passes::pr_care::look(&state, &msg).await;
+        }
+        models::WorkerMessage::ApprovalRisk(msg) => {
+            info!(team_id = %msg.team_id, repo = %msg.repo, pr = msg.number, "Rating a pull request's risk");
+            passes::approval_risk::look(&state, &msg).await;
         }
         models::WorkerMessage::StalePrsPreview(msg) if msg.pr != 0 => {
             info!(team_id = %msg.team_id, repo = %msg.repo, pr = msg.pr, "Stale PR activity");

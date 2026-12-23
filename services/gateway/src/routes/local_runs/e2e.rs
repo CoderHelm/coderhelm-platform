@@ -1089,6 +1089,16 @@ if [ -f "$out/steer.mode" ]; then
   if [ -f "$out/draft.mode" ]; then printf 'half a thought\n' > draft.txt; fi
   : > "$out/waiting"
   IFS= read -r said
+  # Interrupted: the turn ends as Claude Code ends it, and the same session
+  # waits for the next line.
+  case "$said" in *'"interrupt"'*)
+    printf '%s\n' "$said" > "$out/interrupt.txt"
+    printf '%s\n' \
+      '{{"type":"control_response","response":{{"subtype":"success"}}}}' \
+      '{{"type":"user","isReplay":true,"message":{{"role":"user","content":"prompt"}}}}' \
+      '{{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","session_id":"sess-1"}}'
+    IFS= read -r said ;;
+  esac
   printf '%s\n' "$said" > "$out/said.txt"
   printf '%s\n' \
     '{{"type":"user","isReplay":true,"message":{{"role":"user","content":"prompt"}}}}' \
@@ -2081,6 +2091,54 @@ async fn a_message_reaches_the_session_on_priyas_machine_mid_round() {
         "I will leave the migration alone and use parse_postcode."
     );
     w.check_claude_saw();
+}
+
+/// Interrupting a run ends its turn and nothing else: the machine keeps
+/// the session and its place, the server says it waits, and a message
+/// takes it on to the same end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_run_keeps_its_work_and_goes_on() {
+    require_runner();
+    let w = World::new("interrupt", "run_414", Edit::Plan).await;
+    w.setup().await;
+    std::fs::create_dir_all(w.out()).unwrap();
+    std::fs::write(w.out().join("steer.mode"), "").unwrap();
+    let out = w.out();
+    let mut interrupt = w.runner(&["interrupt", "run_414", "--json"]);
+    let mut say = w.runner(&["say", "run_414", "--now", "Keep the old icon"]);
+    let person = tokio::task::spawn_blocking(move || {
+        let until = std::time::Instant::now() + Duration::from_secs(120);
+        while !out.join("waiting").exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        (interrupt.output().unwrap(), say.output().unwrap())
+    });
+    let states = w.daemon_once().await;
+    let (i, s) = person.await.unwrap();
+    let text = |o: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    assert!(i.status.success(), "{}\n{}", text(&i), w.dump());
+    let v: serde_json::Value = serde_json::from_slice(&i.stdout).unwrap();
+    assert_eq!(v["done"], true, "{v}");
+    assert!(s.status.success(), "{}\n{}", text(&s), w.dump());
+    let said = std::fs::read_to_string(w.out().join("said.txt")).unwrap();
+    assert!(said.contains("Keep the old icon"), "{said}");
+    assert!(w.out().join("interrupt.txt").exists());
+    // One session did both turns, and the round ended as any other: an
+    // interrupt is no failure and sends nothing to the cloud.
+    assert!(
+        position(&states, "checking").is_some() && position(&states, "moved_to_cloud").is_none(),
+        "the round finished here: {states:?}\n{}",
+        w.dump()
+    );
+    let log = w.runner(&["logs", "run_414"]).output().unwrap();
+    let log = String::from_utf8_lossy(&log.stdout).to_string();
+    assert!(log.contains("Interrupted. Its work is kept"), "{log}");
 }
 
 /// A run cancelled from the terminal while its session works on Priya's
