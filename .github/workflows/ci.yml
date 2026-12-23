@@ -597,6 +597,7 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
+          check-latest: true
           cache: npm
           cache-dependency-path: coderhelm/dashboard/package-lock.json
       - name: Build the dashboard
@@ -780,6 +781,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
+          check-latest: true
       - run: npm ci
       - run: npm run build
 
@@ -796,6 +798,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
+          check-latest: true
       # Pure rules only (no Forge runtime); `forge lint` needs a login and
       # runs in the release workflow (jira-app-release.yml).
       - run: npm test
@@ -845,6 +848,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
+          check-latest: true
           cache: npm
           cache-dependency-path: infra/package-lock.json
       - run: npm ci
@@ -877,6 +881,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
+          check-latest: true
       - run: npm test
       - run: sh -n ../selfhost/install.sh
 
@@ -890,6 +895,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
+          check-latest: true
       # The read-only checker and the release's model list.
       - run: node --test selfhost/launch/*.test.mjs
       # The Rust inputs digest the deploy and the release reuse a build by

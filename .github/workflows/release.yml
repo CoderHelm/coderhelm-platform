@@ -245,6 +245,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
+          check-latest: true
           # A release reads and writes no cache: what it ships is built here,
           # from this tag and the dashboard commit it names.
           package-manager-cache: false
