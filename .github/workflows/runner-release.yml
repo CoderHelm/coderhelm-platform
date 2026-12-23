@@ -65,7 +65,9 @@ name: Runner release
 #
 # Run it by hand (workflow_dispatch) on any branch for a dry run: it builds
 # and packages everything and uploads the archives as a workflow artifact,
-# and publishes nothing.
+# and publishes nothing. Those binaries say X.Y.Z-early.N (N is the run's
+# number): `coderhelm update` moves one to X.Y.Z once that is released. Set
+# the crate's version to the coming release first.
 #
 # macOS signing and notarization, once the owner adds these repository
 # secrets: APPLE_CERTIFICATE_P12 (the Developer ID Application certificate
@@ -119,7 +121,10 @@ jobs:
             [ "$crate" = "$v" ] || { echo "::error::services/runner says version $crate, the tag says $v"; exit 1; }
             echo "publish=true" >> "$GITHUB_OUTPUT"
           else
-            v=$crate
+            v=$crate-early.$GITHUB_RUN_NUMBER
+            if git rev-parse -q --verify "refs/tags/runner-v$crate" > /dev/null; then
+              echo "::warning::runner $crate is released already, so an update replaces this build with it. Set services/runner to the next version first."
+            fi
             echo "Dry run of coderhelm-runner $v on $REF_NAME: builds and packages, publishes nothing."
             echo "publish=false" >> "$GITHUB_OUTPUT"
           fi
@@ -190,6 +195,7 @@ jobs:
         working-directory: services
         env:
           TARGET: ${{ matrix.target }}
+          CODERHELM_RUNNER_VERSION: ${{ needs.check.outputs.version }}
         run: |
           cargo zigbuild --locked --release -p coderhelm-runner --bin coderhelm --target "$TARGET"
           mkdir -p "$GITHUB_WORKSPACE/out"
@@ -202,7 +208,7 @@ jobs:
         run: |
           got=$(out/coderhelm --version)
           echo "$got"
-          case "$got" in *"$WANT"*) ;; *) echo "::error::coderhelm --version says '$got', not $WANT"; exit 1 ;; esac
+          case "$got" in "coderhelm $WANT") ;; *) echo "::error::coderhelm --version says '$got', not $WANT"; exit 1 ;; esac
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin-${{ matrix.asset }}
@@ -235,6 +241,8 @@ jobs:
       # No build cache: what ships is built here, from this commit.
       - name: Build coderhelm
         working-directory: services
+        env:
+          CODERHELM_RUNNER_VERSION: ${{ needs.check.outputs.version }}
         run: |
           for t in macos-arm64:aarch64-apple-darwin:arm64 macos-x86_64:x86_64-apple-darwin:x86_64; do
             asset=${t%%:*} rest=${t#*:}
@@ -290,7 +298,7 @@ jobs:
           case "$(uname -m)" in arm64) bin=out/macos-arm64/coderhelm ;; *) bin=out/macos-x86_64/coderhelm ;; esac
           got=$("$bin" --version)
           echo "$got"
-          case "$got" in *"$WANT"*) ;; *) echo "::error::coderhelm --version says '$got', not $WANT"; exit 1 ;; esac
+          case "$got" in "coderhelm $WANT") ;; *) echo "::error::coderhelm --version says '$got', not $WANT"; exit 1 ;; esac
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin-macos-arm64
@@ -431,7 +439,7 @@ jobs:
           chmod 0755 "$bin"
           got=$("$bin" --version)
           echo "$got"
-          case "$got" in *"$WANT"*) ;; *) echo "::error::coderhelm --version says '$got', not $WANT"; exit 1 ;; esac
+          case "$got" in "coderhelm $WANT") ;; *) echo "::error::coderhelm --version says '$got', not $WANT"; exit 1 ;; esac
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: services

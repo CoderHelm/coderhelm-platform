@@ -429,8 +429,13 @@ impl PersonClaude {
     }
 }
 
-/// The runner's own version.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The runner's own version. The release workflow names it when it builds:
+/// the crate's for a release, `X.Y.Z-early.N` for a build made before
+/// release X.Y.Z, which an update moves to that release (`update::pick`).
+pub const VERSION: &str = match option_env!("CODERHELM_RUNNER_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 #[cfg(test)]
 pub(crate) mod testenv {
