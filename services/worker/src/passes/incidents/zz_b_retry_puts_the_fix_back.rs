@@ -17,7 +17,13 @@
 //!   lands without those files and with a note that names them;
 //! - when the checks fail on the fix again, a CI fix chooses another value
 //!   and leaves the check as it is;
-//! - what a person changed by hand stays as they left it.
+//! - what a person changed by hand stays as they left it;
+//! - merging the base branch in keeps them when both changed the same line: a
+//!   merge without the fix is asked for once more, then the fix's lines are
+//!   put back at their place, then a coding step works them in. Only when
+//!   that fails too is nothing pushed, and the run says what is missing. A
+//!   value the base changed itself is the base's, and the run says which fix
+//!   gave way.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -51,6 +57,7 @@ const ITEM: &str =
 const CHECK: &str = "  expect(ratio).toBeGreaterThanOrEqual(3);\n";
 const NOTE: &str =
     "  test.info().annotations.push({ type: \"contrast\", description: String(ratio) });\n";
+const MERGE: &str = "You resolve one merge conflict";
 const JUDGE: &str = "You check a code change before its pull request opens";
 
 fn hero(stop: u32) -> String {
@@ -117,6 +124,16 @@ fn commit_by(
         json!({"message": message, "tree": tree, "parents": [parent],
                "author": {"name": who, "date": "2030-01-01T00:00:00Z"}}),
     )
+}
+
+/// A commit on `main` by somebody of the team with the hero as `text`.
+fn on_main(git: &mut Git, text: &str) -> String {
+    let main = format!("{REPO}/git/refs/heads/main");
+    let at = git.answer("GET", &main, b"").1["object"]["sha"].clone();
+    let at = at.as_str().unwrap_or(BASE).to_string();
+    let sha = commit_by(git, "Devon Li", &at, "Hero", &[(HERO, text)]);
+    git.answer("PATCH", &main, json!({"sha": sha}).to_string().as_bytes());
+    sha
 }
 
 /// Each changed file's patch as GitHub gives it: the changed lines only.
@@ -261,7 +278,14 @@ fn asks_for_tools(calls: &[(&str, Value)]) -> String {
         .collect()
 }
 
-fn model(req: &Value, stop: u32) -> String {
+fn model(req: &Value, shade: String, merges: &mut Vec<String>) -> String {
+    if req["system"].to_string().contains(MERGE) {
+        let line = match merges.len() {
+            0 | 1 => merges.first().cloned().unwrap_or_default(),
+            _ => merges.remove(0),
+        };
+        return streamed(&format!("<resolved>\n{line}</resolved>"));
+    }
     if req["system"].to_string().contains(JUDGE) {
         let f = json!({"findings": [{"point": "planned_work", "detail": ITEM}]});
         return streamed(&format!("```json\n{f}\n```"));
@@ -282,7 +306,7 @@ fn model(req: &Value, stop: u32) -> String {
                    "reason": "The plan names this value."}),
         )
     };
-    asks_for_tools(&[write(HERO, hero(stop)), write(SPEC, spec(NOTE))])
+    asks_for_tools(&[write(HERO, shade), write(SPEC, spec(NOTE))])
 }
 
 // ── The run ────────────────────────────────────────────────────────────
@@ -299,6 +323,11 @@ struct Shop {
     passes_at: u32,
     /// The stop a coding model writes.
     wants: Arc<Mutex<u32>>,
+    /// What it answers for a line both sides of a merge changed, in turn;
+    /// the last one from then on.
+    merges: Arc<Mutex<Vec<String>>>,
+    /// The hero a coding model writes, when not the plain one.
+    rewrite: Arc<Mutex<Option<String>>>,
     /// The run that ended, and the one Retry starts.
     old: String,
     run: String,
@@ -308,12 +337,21 @@ struct Shop {
 impl Shop {
     /// The storefront as the earlier run left it, that run `status`.
     async fn left(status: &str) -> Shop {
+        Shop::left_on(status, None).await
+    }
+
+    /// The same where `main` had a hero already.
+    async fn left_on(status: &str, first: Option<String>) -> Shop {
         std::env::set_var("ANALYTICS_TABLE_NAME", "analytics");
         let aws = crate::fake_aws::start().await;
         let mut git = Git::new();
+        let start = match first {
+            Some(text) => on_main(&mut git, &text),
+            None => BASE.to_string(),
+        };
         let built = commit(
             &mut git,
-            BASE,
+            &start,
             "SHOP-31: Restyle the hero",
             &[(HERO, &hero(60)), (SPEC, &spec(CHECK))],
         );
@@ -370,9 +408,15 @@ impl Shop {
         let heard = steps.clone();
         let wants = Arc::new(Mutex::new(60));
         let stop = wants.clone();
+        let merges: Arc<Mutex<Vec<String>>> = Default::default();
+        let lines = merges.clone();
+        let rewrite: Arc<Mutex<Option<String>>> = Default::default();
+        let written = rewrite.clone();
         let reply = move |req: &Value| {
             heard.lock().unwrap().push(Step::Model(req.to_string()));
-            model(req, *stop.lock().unwrap())
+            let shade = written.lock().unwrap().clone();
+            let shade = shade.unwrap_or_else(|| hero(*stop.lock().unwrap()));
+            model(req, shade, &mut lines.lock().unwrap())
         };
         replay_local::serve_model(&key, Arc::new(reply)).await;
         let http = replay_local::github(Arc::new(answers)).await;
@@ -420,6 +464,8 @@ impl Shop {
             steps,
             passes_at: 80,
             wants,
+            merges,
+            rewrite,
             old,
             run: ulid::Ulid::new().to_string(),
             taken: 0,
@@ -631,6 +677,12 @@ impl Shop {
             "gone after {after}\n{}",
             self.story()
         );
+    }
+
+    /// The hero on the pull request's branch.
+    fn shade(&self) -> String {
+        let git = self.git.lock().unwrap();
+        git.read(BRANCH, HERO).unwrap_or_default()
     }
 
     /// The requests the check of the plan got.
@@ -986,4 +1038,166 @@ impl Shop {
             .await
             .unwrap();
     }
+}
+
+/// The fix is back on the pull request, `main` gets the hero as `text`, and
+/// the run settles the conflict; the model answers it with `merges`, in turn.
+async fn main_changed_the_line(text: String, passes_at: u32, merges: &[String]) -> Shop {
+    main_changed(text, passes_at, merges, |_| ()).await
+}
+
+async fn main_changed(
+    text: String,
+    passes_at: u32,
+    merges: &[String],
+    then: impl Fn(&Shop),
+) -> Shop {
+    let mut r = Shop::left_on("awaiting_ci", Some(hero(50))).await;
+    r.state.config.sandbox_project_name.clear();
+    r.resume(r.look()).await;
+    r.back_first();
+    on_main(&mut r.git.lock().unwrap(), &text);
+    *r.merges.lock().unwrap() = merges.to_vec();
+    r.passes_at = passes_at;
+    then(&r);
+    let started = crate::passes::resume::start_conflict_round_on(&r.state, TEAM, 7, &r.old).await;
+    assert!(started, "no conflict round\n{}", r.story());
+    r.go_on(6).await;
+    r
+}
+
+/// How often a model was asked about a conflict.
+fn asked_to_merge(r: &Shop) -> usize {
+    let steps = r.steps.lock().unwrap();
+    let asked = |s: &&Step| matches!(s, Step::Model(m) if m.contains(MERGE));
+    steps.iter().filter(asked).count()
+}
+
+/// Whether `main` is merged into the pull request's branch.
+fn merged(r: &Shop) -> bool {
+    let steps = r.steps.lock().unwrap();
+    let merge =
+        |s: &Step| matches!(s, Step::Push { message, .. } if message.contains("Merge main"));
+    steps.iter().any(merge)
+}
+
+/// The shade's line with a type on it, as `main` rewrote it.
+fn typed(stop: u32) -> String {
+    let line = hero(stop).lines().nth(1).unwrap().to_string() + "\n";
+    line.replace("const shade =", "const shade: string =")
+}
+
+fn typed_hero(stop: u32) -> String {
+    hero(stop).replace("const shade =", "const shade: string =")
+}
+
+/// `main` wrote the same line another way, with the old value in it. The
+/// model takes `main`'s line whole at first, then puts both together.
+#[test]
+fn a_settled_conflict_keeps_the_fix() {
+    deep(|| async {
+        let r = main_changed_the_line(typed_hero(50), 80, &[typed(50), typed(80)]).await;
+        r.still_there("the merge of main");
+        assert!(merged(&r), "never merged\n{}", r.story());
+        assert_eq!(asked_to_merge(&r), 2, "{}", r.story());
+        let shade = r.git.lock().unwrap().read(BRANCH, HERO).unwrap_or_default();
+        assert!(shade.contains("const shade: string"), "{shade}");
+    });
+}
+
+/// The model never keeps the fix: its value goes back into `main`'s line
+/// without another call, and the merge lands.
+#[test]
+fn a_fix_the_model_drops_twice_is_put_back_without_it() {
+    deep(|| async {
+        let r = main_changed_the_line(typed_hero(50), 80, &[typed(50)]).await;
+        r.still_there("the merge of main");
+        assert!(merged(&r), "never merged\n{}", r.story());
+        assert_eq!(asked_to_merge(&r), 2, "{}", r.story());
+        assert_eq!(r.shade(), typed_hero(80));
+    });
+}
+
+/// `main`'s line has the old value in two places now.
+fn either(wide: u32, narrow: u32) -> String {
+    let shade = |stop: u32| format!("\"linear-gradient(black 0%, transparent {stop}%)\"");
+    format!(
+        "  const shade = wide ? {} : {};\n",
+        shade(wide),
+        shade(narrow)
+    )
+}
+
+fn either_hero(wide: u32, narrow: u32) -> String {
+    let line = hero(50).lines().nth(1).unwrap().to_string() + "\n";
+    hero(50).replace(&line, &either(wide, narrow))
+}
+
+/// Which place the fix belongs in isn't clear there: a coding step is told
+/// the missing lines, and its work is part of the one merge commit.
+#[test]
+fn a_fix_that_no_longer_fits_is_worked_in_by_a_coding_step() {
+    deep(|| async {
+        let r = main_changed(either_hero(50, 50), 80, &[either(50, 50)], |r| {
+            *r.rewrite.lock().unwrap() = Some(either_hero(80, 80));
+        })
+        .await;
+        r.still_there("the merge of main");
+        assert!(merged(&r), "never merged\n{}", r.story());
+        assert_eq!(r.shade(), either_hero(80, 80), "{}", r.story());
+        let steps = r.steps.lock().unwrap().clone();
+        let told = |s: &Step| match s {
+            Step::Model(m) => {
+                m.contains("must have what these lines did") && m.contains("transparent 80%")
+            }
+            Step::Push { .. } => false,
+        };
+        assert!(steps.iter().any(told), "{}", r.story());
+        let pushes = steps.iter().filter(|s| matches!(s, Step::Push { .. }));
+        assert_eq!(pushes.count(), 2, "one put back, one merge\n{}", r.story());
+    });
+}
+
+/// Not even the coding step puts it in: nothing is pushed, nothing is asked
+/// again, and the run says what is missing.
+#[test]
+fn a_merge_without_the_fix_is_never_pushed() {
+    deep(|| async {
+        let r = main_changed(either_hero(50, 50), 80, &[either(50, 50)], |r| {
+            *r.rewrite.lock().unwrap() = Some(either_hero(50, 50));
+        })
+        .await;
+        r.still_there("the refused merge");
+        assert!(!merged(&r), "{}", r.story());
+        assert_eq!(asked_to_merge(&r), 2, "asked again\n{}", r.story());
+        let notes = r.aws.store.rows("runs")[0]["progress_notes"].to_string();
+        assert!(
+            notes.contains("missing in `src/hero.tsx`") && notes.contains("transparent 80%"),
+            "{}",
+            r.story()
+        );
+    });
+}
+
+/// `main` changed the value itself: it wins without a model, the check stays,
+/// the run says which fix gave way, and nothing puts that fix back.
+#[test]
+fn a_value_main_changed_itself_is_mains() {
+    deep(|| async {
+        let r = main_changed_the_line(hero(70), 70, &[typed(80)]).await;
+        let git = r.git.lock().unwrap();
+        let read = |p: &str| git.read(BRANCH, p).unwrap_or_default();
+        let (shade, check) = (read(HERO), read(SPEC));
+        drop(git);
+        assert!(shade.contains("transparent 70%"), "{shade}\n{}", r.story());
+        assert!(check.contains(CHECK), "{check}\n{}", r.story());
+        assert!(merged(&r), "{}", r.story());
+        assert_eq!(asked_to_merge(&r), 0, "{}", r.story());
+        let rows = json!(r.aws.store.rows("runs")).to_string();
+        assert!(
+            rows.contains("`main` changed a value that a fix"),
+            "{}",
+            r.story()
+        );
+    });
 }

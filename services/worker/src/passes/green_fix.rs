@@ -32,6 +32,10 @@
 //!   would take one back, and the run says which ([`left_out`]).
 //! - The history isn't squashed or folded while such a fix stands
 //!   (`GitHubClient::squash_branch`): its commit is what is read here.
+//! - Merging the base in keeps them too ([`InMerge`]): a file settled by a
+//!   model or on a machine still has the fix and its test, put back line by
+//!   line or by a coding step where the merge left them out. A value the base
+//!   changed itself is the base's, and the merge says which fix gave way.
 //! - A failing check can always get another fix, never a looser test
 //!   ([`Hold::Tests`]), and what a person's own commit took out stays out.
 
@@ -117,6 +121,20 @@ pub(crate) fn all_passed(checks: &serde_json::Value) -> bool {
                 _ => true,
             }
     }) && runs.iter().any(|r| ended(r) == "success")
+}
+
+/// The line in a merge of the base for each file whose version there stays
+/// over a fix, and what [`gave_way_in`] reads back.
+const GAVE_WAY: (&str, &str) = ("The base's `", "` stays over the fix in ");
+
+/// The files a merge's message says the base has the last word on, each
+/// with the start of the fix's sha.
+fn gave_way_in(message: &str) -> Vec<(String, String)> {
+    message
+        .lines()
+        .filter_map(|l| l.strip_prefix(GAVE_WAY.0)?.split_once(GAVE_WAY.1))
+        .map(|(path, sha)| (sha.trim_end_matches('.').to_string(), path.to_string()))
+        .collect()
 }
 
 /// The fixes a commit put back ([`put_back`]), by the start of their sha.
@@ -519,12 +537,16 @@ pub(crate) async fn read(
         return Ok(Standing::default());
     };
     let mut commits = Vec::new();
+    let mut gave_way = Vec::new();
     for c in &listed[from..] {
+        let (sha, message) = (text(&c["sha"]), text(&c["commit"]["message"]));
         // A merge brings in the base branch's changes, none of this work.
         if c["parents"].as_array().is_some_and(|p| p.len() > 1) {
+            if is_ours(c) {
+                gave_way.extend(gave_way_in(&message));
+            }
             continue;
         }
-        let (sha, message) = (text(&c["sha"]), text(&c["commit"]["message"]));
         let files = github
             .commit_changes(owner, repo, &sha)
             .await
@@ -545,7 +567,13 @@ pub(crate) async fn read(
             person: !is_ours(c),
         });
     }
-    Ok(standing(&commits))
+    let mut found = standing(&commits);
+    for f in &mut found.fixes {
+        let gone = |p: &str| gave_way.iter().any(|(s, g)| f.sha.starts_with(s) && g == p);
+        f.files.retain(|(p, _)| !gone(p));
+    }
+    found.fixes.retain(|f| !f.files.is_empty());
+    Ok(found)
 }
 
 /// Whether CoderHelm made a commit, also one it wrote for a person whose
@@ -672,6 +700,11 @@ pub(crate) fn refusal(
 /// `every_test`: no test may be loosened, not only those of a green fix.
 fn kept_from(fixes: &[GreenFix], ours: &[Patch], every_test: bool) -> Option<String> {
     let (undos, weak) = breaks(fixes, ours, every_test);
+    words(&undos, &weak)
+}
+
+/// What was taken back or loosened, as a refusal says it.
+fn words(undos: &[Undo], weak: &[Weakening]) -> Option<String> {
     if !undos.is_empty() {
         let each: Vec<String> = undos
             .iter()
@@ -1106,6 +1139,218 @@ pub(crate) async fn left_out(
     let undone = |p: &String| hold == Hold::Fixes && undos.iter().any(|u| u.path == *p);
     here.retain(|(p, _)| undone(p) || weak.iter().any(|w| w.path == *p));
     Ok(here)
+}
+
+/// The green fixes of a pull request while the base branch is merged into
+/// it and the files both changed are settled, by a model or on a machine.
+/// The base has the last word on a value it changed itself; anything else a
+/// fix needed is still there after the merge, or the merge is refused.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InMerge {
+    fixes: Vec<GreenFix>,
+    /// The start of a fix's sha and the file where it gave way to the base.
+    gave_way: BTreeSet<(String, String)>,
+}
+
+/// The versions of one file a merge starts from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sides<'a> {
+    /// Where the two parted; the lines both share when there is none.
+    pub ancestor: &'a str,
+    pub base: &'a str,
+    pub branch: &'a str,
+}
+
+impl InMerge {
+    /// The fixes that hold on `branch`, or why GitHub didn't say.
+    pub(crate) async fn read(
+        github: &GitHubClient,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<InMerge, String> {
+        Ok(InMerge::of(on_branch(github, owner, repo, branch).await?))
+    }
+
+    pub(crate) fn of(fixes: Vec<GreenFix>) -> InMerge {
+        InMerge {
+            fixes,
+            ..Default::default()
+        }
+    }
+
+    /// The branch's version to merge: a fix's line whose value the base
+    /// changed too is as before the branch, so the base's stands there.
+    pub(crate) fn ours(&mut self, path: &str, s: Sides<'_>) -> String {
+        let mut text = s.branch.to_string();
+        for f in &self.fixes {
+            let Some((_, patch)) = f.files.iter().find(|(p, _)| p == path) else {
+                continue;
+            };
+            let put_in = lines(patch, '+');
+            let mut gave_way = false;
+            text = super::merge3::step_back(s.ancestor, &text, s.base, |was, ours, base| {
+                let mut code = ours.iter().map(|l| l.trim()).filter(|l| l.len() > 3);
+                let of_the_fix = code.clone().next().is_some() && code.all(|l| put_in.contains(&l));
+                let yes = of_the_fix && base_decided(was, ours, base);
+                gave_way |= yes;
+                yes
+            });
+            if gave_way {
+                self.gave_way
+                    .insert((common::truncate_str(&f.sha, 7).to_string(), path.into()));
+            }
+        }
+        text
+    }
+
+    /// Whether `merged` may stand for `path`, with `s.branch` as [`ours`]
+    /// gave it. What the base itself took out or loosened is the base's.
+    ///
+    /// [`ours`]: InMerge::ours
+    pub(crate) fn keeps(&self, path: &str, s: Sides<'_>, merged: &str) -> Result<(), String> {
+        let (undos, weak) = self.lost(path, s, merged);
+        words(&undos, &weak).map_or(Ok(()), Err)
+    }
+
+    /// `settled`, a finished merge of `path`, with the fix and its test in
+    /// it: as it is when nothing is missing, else with the missing lines at
+    /// their place again. No model is asked. Why it can't be done otherwise,
+    /// with the lines that are missing.
+    pub(crate) fn put_back(
+        &self,
+        path: &str,
+        s: Sides<'_>,
+        settled: &str,
+    ) -> Result<String, String> {
+        let Err(why) = self.keeps(path, s, settled) else {
+            return Ok(settled.to_string());
+        };
+        let lost = self.lost_lines(path, s, settled);
+        let lines: Vec<&str> = lost.iter().map(String::as_str).collect();
+        super::merge3::put_back(s.ancestor, s.branch, settled, &lines)
+            .filter(|text| self.keeps(path, s, text).is_ok())
+            .ok_or_else(|| {
+                let each: Vec<String> = lines.iter().map(|l| format!("`{l}`")).collect();
+                format!(
+                    "{why}. In `{path}` there is no clear place for {} any more",
+                    each.join(", ")
+                )
+            })
+    }
+
+    /// The lines of a fix or its test that `merged` lacks, as the branch has
+    /// them.
+    pub(crate) fn lost_lines(&self, path: &str, s: Sides<'_>, merged: &str) -> Vec<String> {
+        let (undos, weak) = self.lost(path, s, merged);
+        let gone = undos.into_iter().flat_map(|u| u.lines);
+        let mut all: Vec<String> = gone.chain(weak.into_iter().map(|w| w.line)).collect();
+        all.retain(|l| s.branch.lines().any(|b| b.trim() == l.trim()));
+        all.dedup();
+        all
+    }
+
+    fn lost(&self, path: &str, s: Sides<'_>, merged: &str) -> (Vec<Undo>, Vec<Weakening>) {
+        if self.fixes.is_empty() {
+            return Default::default();
+        }
+        let change = |from: &str, to: &str| {
+            let patch = crate::clients::kept::patch(path, from, to);
+            breaks(&self.fixes, &[(path.to_string(), patch)], true)
+        };
+        let (mut undos, mut weak) = change(s.branch, merged);
+        let (base_undos, base_weak) = change(s.ancestor, s.base);
+        undos.retain(|u| {
+            let theirs = base_undos.iter().filter(|b| b.sha == u.sha);
+            let theirs: Vec<&String> = theirs.flat_map(|b| &b.lines).collect();
+            !u.lines.iter().all(|l| theirs.contains(&l))
+        });
+        weak.retain(|w| !base_weak.iter().any(|b| b.kind == w.kind));
+        (undos, weak)
+    }
+
+    /// For the merge's message, one line per file where a fix gave way:
+    /// nothing holds that fix there from then on.
+    pub(crate) fn message(&self) -> String {
+        let line =
+            |(sha, path): &(String, String)| format!("\n{}{path}{}{sha}.", GAVE_WAY.0, GAVE_WAY.1);
+        let lines: String = self.gave_way.iter().map(line).collect();
+        if lines.is_empty() {
+            lines
+        } else {
+            format!("\n{lines}")
+        }
+    }
+
+    /// The same for the run, empty when no fix gave way.
+    pub(crate) fn note(&self, base: &str) -> String {
+        let each: Vec<String> = self
+            .gave_way
+            .iter()
+            .map(|(sha, path)| format!("`{path}` (the fix in {sha})"))
+            .collect();
+        if each.is_empty() {
+            return String::new();
+        }
+        format!(
+            "`{base}` changed a value that a fix for a failing check had changed here, so \
+             `{base}`'s version stays: {}. The checks run on it again.",
+            each.join(", ")
+        )
+    }
+}
+
+/// One file of such a merge, with the branch's side as [`InMerge::ours`]
+/// gave it.
+pub(crate) struct FileInMerge<'a> {
+    pub fixes: &'a InMerge,
+    pub path: &'a str,
+    pub sides: Sides<'a>,
+    /// The last merge of it that only lacked the fix.
+    pub lacking: std::sync::Mutex<Option<String>>,
+}
+
+impl super::merge3::Keeps for FileInMerge<'_> {
+    fn check(&self, merged: &str) -> Result<(), String> {
+        let kept = self.fixes.keeps(self.path, self.sides, merged);
+        if kept.is_err() {
+            *self.lacking.lock().unwrap() = Some(merged.to_string());
+        }
+        kept
+    }
+
+    fn put_back(&self, merged: &str) -> Option<String> {
+        self.fixes.put_back(self.path, self.sides, merged).ok()
+    }
+}
+
+/// Whether the base settled what a fix's line is about: the words the fix
+/// took out are mostly gone there too, and it didn't put in the same ones.
+/// A line it only wrote another way, with the old value in it, isn't that.
+fn base_decided(was: &[&str], ours: &[&str], base: &[&str]) -> bool {
+    let words = |ls: &[&'_ str]| -> BTreeSet<String> {
+        let all = ls.iter().flat_map(|l| tokens(l));
+        all.map(str::to_string).collect()
+    };
+    let (was, ours, base) = (words(was), words(ours), words(base));
+    let mut put_in = ours.difference(&was).peekable();
+    if put_in.peek().is_some() && put_in.all(|t| base.contains(t)) {
+        return false;
+    }
+    let took: BTreeSet<&String> = was.difference(&ours).collect();
+    let about = if took.is_empty() {
+        was.iter().collect()
+    } else {
+        took
+    };
+    let lost = about.iter().filter(|t| !base.contains(**t)).count();
+    lost > 0 && lost * 2 >= about.len()
+}
+
+/// Drops what a client remembers of a branch's fixes: a merge changed it.
+pub(crate) async fn look_again(github: &GitHubClient, owner: &str, repo: &str, branch: &str) {
+    let mut all = github.green_fixes.lock().await;
+    all.remove(&format!("{owner}/{repo}:{branch}"));
 }
 
 /// What the run says about files left out of a machine's work.

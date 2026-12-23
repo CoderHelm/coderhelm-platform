@@ -1358,6 +1358,12 @@ pub async fn resolve_conflicts(
     } else {
         super::generators::tools(github, owner, repo, branch).await
     };
+    // The fixes this pull request's checks needed, and what became of them.
+    let mut fixes = if both.is_empty() {
+        super::green_fix::InMerge::default()
+    } else {
+        super::green_fix::InMerge::read(github, owner, repo, branch).await?
+    };
     let planned = merge_plan(
         &base_only,
         &on_base,
@@ -1406,6 +1412,7 @@ pub async fn resolve_conflicts(
         resolved.push((r.file.path.clone(), Some(r.entry())));
     }
     let mut by_model = 0;
+    let mut unfinished: Vec<Unfinished> = Vec::new();
     let files = planned
         .to_merge
         .into_iter()
@@ -1434,17 +1441,48 @@ pub async fn resolve_conflicts(
 
         let merged = match &tool {
             None => {
-                merge_file_or_why(
+                let shared = match &ancestor {
+                    Some(a) => a.clone(),
+                    None => merge3::shared_lines(&branch_content, &main_content),
+                };
+                let sides = |branch| super::green_fix::Sides {
+                    ancestor: &shared,
+                    base: &main_content,
+                    branch,
+                };
+                let ours = fixes.ours(path, sides(&branch_content));
+                let file = super::green_fix::FileInMerge {
+                    fixes: &fixes,
+                    path,
+                    sides: sides(&ours),
+                    lacking: Default::default(),
+                };
+                let merged = merge_file_keeping(
                     state,
                     provider,
                     usage,
                     path,
-                    ancestor.as_deref(),
+                    (ancestor.as_deref(), &main_content, &ours),
                     &format!("{} branch", msg.base_branch),
-                    &main_content,
-                    &branch_content,
+                    &file,
                 )
-                .await
+                .await;
+                let lacking = file.lacking.lock().unwrap().take();
+                match (merged, lacking) {
+                    // Only the fix is missing: a coding step puts it in once
+                    // the other files are merged.
+                    (Err(why), Some(text)) if run.is_some() => {
+                        unfinished.push(Unfinished {
+                            path: path.to_string(),
+                            versions: versions.clone(),
+                            lost: fixes.lost_lines(path, sides(&ours), &text),
+                            sides: [shared.clone(), main_content.clone(), ours.clone()],
+                            why,
+                        });
+                        Ok(merge3::Merged { text, by_model: 0 })
+                    }
+                    (merged, _) => merged,
+                }
             }
             Some(by) => {
                 merge3::merge_clean(path, ancestor.as_deref(), &main_content, &branch_content)
@@ -1472,6 +1510,31 @@ pub async fn resolve_conflicts(
                 sha,
             }),
         ));
+    }
+
+    if let Some(first) = unfinished.first() {
+        let coded = Box::pin(finish_by_coding(
+            &at,
+            (github, provider),
+            usage,
+            (&base_sha, &merge_message),
+            &resolved,
+            &unfinished,
+            &fixes,
+        ))
+        .await;
+        match coded {
+            Ok(finished) => {
+                resolved.retain(|(p, _)| !finished.iter().any(|(f, _)| f == p));
+                resolved.extend(finished);
+            }
+            Err(why) => {
+                let versions = first.versions.clone();
+                return Err(refuse_merge(&mut at, &first.path, versions, &why)
+                    .await
+                    .into());
+            }
+        }
     }
 
     if resolved.is_empty() && !conflicting.is_empty() {
@@ -1507,10 +1570,15 @@ pub async fn resolve_conflicts(
             branch,
             &branch_sha,
             &base_sha,
-            &merge_message,
+            &format!("{merge_message}{}", fixes.message()),
             &resolved,
         )
         .await?;
+    super::green_fix::look_again(github, owner, repo, branch).await;
+    let gave_way = fixes.note(&msg.base_branch);
+    if let (Some(run_id), false) = (run, gave_way.is_empty()) {
+        super::add_progress_note(state, &msg.team_id, run_id, &gave_way).await;
+    }
     if let Some(line) = git_mode::note(&modes) {
         info!(branch, changes = %line, "The merge of the base changed file modes, as the base did");
     }
@@ -1541,6 +1609,174 @@ pub async fn resolve_conflicts(
     }
 
     Ok(true)
+}
+
+/// A file whose merge lacks a fix a failing check needed, and where putting
+/// its lines back didn't fit.
+struct Unfinished {
+    path: String,
+    versions: merge3::Versions,
+    /// The lines that are missing.
+    lost: Vec<String>,
+    /// The ancestor's, the base's and the branch's version.
+    sides: [String; 3],
+    why: merge3::Refused,
+}
+
+/// The least time a coding step on a merge is started with.
+const CODING_SECS: u64 = 5 * 60;
+
+/// One coding step for the fixes a merge of the base lacks: the merge as far
+/// as it got goes on a branch of its own (`run_round::merge_branch`), where
+/// the coder is told which lines are missing. What it changed, for the one
+/// merge commit; else why nothing is pushed, with what is missing. The step
+/// runs once: that refusal is remembered with the file's versions.
+async fn finish_by_coding(
+    at: &MergeAt<'_>,
+    (github, provider): (&GitHubClient, &ModelProvider),
+    usage: &mut TokenUsage,
+    (base_sha, message): (&str, &str),
+    resolved: &[(String, Option<GitEntry>)],
+    unfinished: &[Unfinished],
+    fixes: &super::green_fix::InMerge,
+) -> Result<Vec<(String, Option<GitEntry>)>, merge3::Refused> {
+    let (msg, base) = (at.msg, &at.msg.base_branch);
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let budget = std::time::Duration::from_secs(common::run_round::BUDGET_SECS);
+    let left = common::model_stream::time_left().map_or(budget, |l| l.min(budget));
+    if left.as_secs() < CODING_SECS {
+        return Err(merge3::Refused::own(format!(
+            "this step has too little time left to put the fix back ({})",
+            unfinished[0].why
+        )));
+    }
+    let failed = |e: Box<dyn std::error::Error + Send + Sync>| {
+        merge3::Refused::own(format!("the fix couldn't be put back ({e})"))
+    };
+    if let Some(run_id) = at.run {
+        let names: Vec<String> = unfinished.iter().map(|u| format!("`{}`", u.path)).collect();
+        let note = format!(
+            "`{base}` changed the lines of a fix a failing check needed in {}. CoderHelm works \
+             the fix into `{base}`'s version before it pushes the merge.",
+            names.join(", ")
+        );
+        super::add_progress_note(at.state, &msg.team_id, run_id, &note).await;
+    }
+    let wip = common::run_round::merge_branch(at.branch);
+    github
+        .create_branch(owner, repo, &wip, at.branch)
+        .await
+        .map_err(failed)?;
+    let done = async {
+        github
+            .create_merge_commit(owner, repo, &wip, at.head, base_sha, message, resolved)
+            .await
+            .map_err(failed)?;
+        let (tasks, feedback) = coding_ask(base, unfinished);
+        let plan = super::plan::PlanResult {
+            proposal: String::new(),
+            design: String::new(),
+            tasks,
+            spec: String::new(),
+            repo_tasks: Vec::new(),
+            fix: None,
+        };
+        let deadline = std::time::Instant::now() + left - std::time::Duration::from_secs(60);
+        let cache = super::FileCache::new();
+        let step = super::implement::run(
+            at.state,
+            msg,
+            github,
+            &plan,
+            &wip,
+            &[],
+            "",
+            Some(&feedback),
+            "medium",
+            provider,
+            usage,
+            &cache,
+            at.run,
+            Some(deadline),
+            super::write_guard::RoundFor::CiFix,
+        );
+        let changed = Box::pin(step).await.map_err(failed)?.files_modified;
+        for u in unfinished {
+            let now = github
+                .read_file_live(owner, repo, &u.path, &wip)
+                .await
+                .map_err(failed)?;
+            let [ancestor, theirs, branch] = &u.sides;
+            let sides = super::green_fix::Sides {
+                ancestor,
+                base: theirs,
+                branch,
+            };
+            let gone = merge3::lost_symbols(ancestor, theirs, &now);
+            if gone.is_empty() && fixes.keeps(&u.path, sides, &now).is_ok() {
+                continue;
+            }
+            let missing = if gone.is_empty() {
+                format!("the fix's lines: {}", quoted(&u.lost))
+            } else {
+                format!("what `{base}` added: {}", gone.join(", "))
+            };
+            return Err(merge3::Refused {
+                why: format!(
+                    "missing in `{}`: {missing}. `{base}`'s version and a fix a failing check \
+                     needed couldn't be brought together, not by a coding step either",
+                    u.path
+                ),
+                contested: None,
+                again: merge3::Again::Settled,
+            });
+        }
+        let paths: Vec<&str> = changed.iter().map(String::as_str).collect();
+        let mut there = github
+            .entries_at(owner, repo, &wip, &paths)
+            .await
+            .map_err(failed)?;
+        let entry = |p: &String| (p.clone(), there.remove(p));
+        Ok(changed.iter().map(entry).collect())
+    }
+    .await;
+    if let Err(e) = github.delete_branch(owner, repo, &wip).await {
+        warn!(branch = %wip, error = %e, "Could not delete the merge's own branch");
+    }
+    done
+}
+
+/// Lines of code as a sentence names them.
+fn quoted(lines: &[String]) -> String {
+    let each: Vec<String> = lines
+        .iter()
+        .map(|l| format!("`{}`", common::truncate_str(l.trim(), 160)))
+        .collect();
+    each.join(", ")
+}
+
+/// The coding step's tasks and what it is told must stay.
+fn coding_ask(base: &str, unfinished: &[Unfinished]) -> (String, String) {
+    let mut tasks = String::new();
+    let mut feedback = format!(
+        "This branch holds the merge of `{base}` into the pull request's branch. One thing is \
+         missing: a fix that a failing check needed. `{base}` changed the code around it, so its \
+         lines no longer fit where they were. Work each fix into the code as it is now. Keep \
+         everything `{base}` brought, leave every test asking as much as it does, and change \
+         nothing else.\n"
+    );
+    for u in unfinished {
+        tasks.push_str(&format!(
+            "- [ ] `{}`: [modify] Work the fix into the merged code\n",
+            u.path
+        ));
+        feedback.push_str(&format!(
+            "\n- `{}` must have what these lines did: {}",
+            u.path,
+            quoted(&u.lost)
+        ));
+    }
+    (tasks, feedback)
 }
 
 /// The run a merge belongs to: the one riding on the message, else the one
@@ -1867,6 +2103,29 @@ pub async fn merge_file_or_why(
     main_content: &str,
     branch_content: &str,
 ) -> Result<merge3::Merged, merge3::Refused> {
+    let sides = (ancestor, main_content, branch_content);
+    merge_file_keeping(
+        state,
+        provider,
+        usage,
+        path,
+        sides,
+        their_label,
+        &merge3::Nothing,
+    )
+    .await
+}
+
+/// [`merge_file_or_why`], where the merged file must also pass `keeps`.
+async fn merge_file_keeping(
+    state: &WorkerState,
+    provider: &ModelProvider,
+    usage: &mut TokenUsage,
+    path: &str,
+    (ancestor, main_content, branch_content): (Option<&str>, &str, &str),
+    their_label: &str,
+    keeps: &dyn merge3::Keeps,
+) -> Result<merge3::Merged, merge3::Refused> {
     if let Some(manager) = common::lockfile_sync::lock_manager(path) {
         let merged =
             merge3::merge_clean(path, ancestor, main_content, branch_content).map_err(|why| {
@@ -1886,12 +2145,13 @@ pub async fn merge_file_or_why(
         provider,
         usage,
     };
-    let merged = merge3::merge_text(
+    let merged = merge3::merge_text_keeping(
         path,
         ancestor,
         main_content,
         branch_content,
         their_label,
+        keeps,
         &mut model,
     )
     .await;

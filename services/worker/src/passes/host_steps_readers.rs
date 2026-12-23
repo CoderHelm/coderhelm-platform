@@ -88,6 +88,7 @@ mod tests {
         ("worker/src/passes/review_scope.rs", "decides which files a review reads"),
         ("worker/src/passes/host_steps_readers.rs", "this guard"),
         ("common/src/skill_runs/mod.rs", "a scheduled skill's record; the run's prompt is engine.rs (routed)"),
+        ("common/src/approval_risk/tests.rs", "the risk rating's tests; the rating looks at which paths a change touches and reads no guide file"),
         ("common/src/skill_runs/engine/tests.rs", "the engine's tests, with a synthetic skill"),
         ("worker/src/passes/skill_schedule.rs", "the engine's seams to AWS; the run's prompt is engine.rs (routed)"),
         ("gateway/src/routes/skill_runs.rs", "stores schedules and queues runs; follows no steps"),

@@ -878,7 +878,7 @@ impl CareAnswer {
     }
 }
 
-fn check(repo: &str, number: u64) -> Result<(), StatusCode> {
+pub(crate) fn check(repo: &str, number: u64) -> Result<(), StatusCode> {
     super::reviewer::validate_repo(repo)?;
     let ok = repo
         .split_once('/')

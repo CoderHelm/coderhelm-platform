@@ -1,6 +1,10 @@
 //! Logic shared between the gateway and worker services.
 
 /// What an AWS SDK error was, as a log field (its code, never "service error").
+/// How risky a pull request is, and what the team lets it be approved for.
+pub mod approval_risk;
+/// One row of the team's audit log.
+pub mod audit_row;
 pub mod aws_error;
 /// Where a request's time went: its AWS calls, timed by an SDK interceptor.
 pub mod call_clock;
