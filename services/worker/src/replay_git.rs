@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, HashMap};
 use base64::Engine;
 use serde_json::{json, Value};
 
-const REPO: &str = "/repos/fernway/shop";
 /// The commit the default branch starts on.
 pub(crate) const BASE: &str = "1111111111111111111111111111111111111111";
 
@@ -49,6 +48,10 @@ pub(crate) struct Pull {
 }
 
 pub(crate) struct Git {
+    /// The repository's name: `shop`.
+    name: &'static str,
+    /// The ticket's second repository, when it has one.
+    pub mail: Option<Box<Git>>,
     commits: HashMap<String, Commit>,
     trees: HashMap<String, Files>,
     blobs: HashMap<String, Vec<u8>>,
@@ -60,6 +63,8 @@ pub(crate) struct Git {
     /// Who approved the head.
     pub approved_by: Vec<&'static str>,
     pub unknown: Vec<String>,
+    /// What the public npm registry publishes: `zod/3.0.0` and its hash.
+    pub published: BTreeMap<&'static str, &'static str>,
 }
 
 fn b64(bytes: &[u8]) -> String {
@@ -68,7 +73,13 @@ fn b64(bytes: &[u8]) -> String {
 
 impl Git {
     pub fn new() -> Git {
+        Git::named("shop")
+    }
+
+    pub fn named(name: &'static str) -> Git {
         let mut g = Git {
+            name,
+            mail: None,
             commits: HashMap::new(),
             trees: HashMap::new(),
             blobs: HashMap::new(),
@@ -78,6 +89,7 @@ impl Git {
             ci: None,
             approved_by: vec![],
             unknown: vec![],
+            published: BTreeMap::new(),
         };
         let mut files = Files::new();
         for (p, t) in FILES {
@@ -100,7 +112,8 @@ impl Git {
 
     fn sha(&mut self) -> String {
         self.made += 1;
-        format!("{:040x}", 0xabc0_0000_0000u64 + self.made)
+        // The first seven characters tell two apart, as GitHub's do.
+        format!("{:07x}{:033x}", self.made * 0x10_35, self.made)
     }
 
     fn blob(&mut self, bytes: Vec<u8>) -> String {
@@ -213,11 +226,111 @@ impl Git {
         out
     }
 
+    /// A commit and everything before it, nearest first.
+    fn history(&self, of: &str) -> Vec<String> {
+        let mut out = vec![of.to_string()];
+        let mut i = 0;
+        while i < out.len() {
+            for p in self
+                .commits
+                .get(&out[i])
+                .into_iter()
+                .flat_map(|c| &c.parents)
+            {
+                if !out.contains(p) {
+                    out.push(p.clone());
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Where two commits' histories meet.
+    fn meet(&self, a: &str, b: &str) -> String {
+        let of_a = self.history(a);
+        self.history(b)
+            .into_iter()
+            .find(|c| of_a.contains(c))
+            .unwrap_or_default()
+    }
+
+    /// The files of `from` brought into `into`, and those both changed.
+    fn merged_files(&self, into: &str, from: &str) -> (Files, Vec<String>) {
+        let none = Files::new();
+        let sha = |r: &str| self.commit_of(r).unwrap_or_default();
+        let (into, from) = (&sha(into), &sha(from));
+        let base = self.meet(into, from);
+        let old = self.files(&base).unwrap_or(&none);
+        let (ours, theirs) = (
+            self.files(into).unwrap_or(&none),
+            self.files(from).unwrap_or(&none),
+        );
+        let (mut out, mut both) = (ours.clone(), vec![]);
+        for p in old.keys().chain(theirs.keys()) {
+            let (o, a, b) = (old.get(p), ours.get(p), theirs.get(p));
+            if o == b || a == b {
+                continue;
+            }
+            if o != a {
+                both.push(p.clone());
+            }
+            match b {
+                Some(f) => out.insert(p.clone(), f.clone()),
+                None => out.remove(p),
+            };
+        }
+        both.sort();
+        both.dedup();
+        (out, both)
+    }
+
+    fn commit_files(
+        &mut self,
+        files: Files,
+        parents: Vec<String>,
+        message: &str,
+        author: &str,
+    ) -> String {
+        let tree = self.tree(files);
+        let sha = self.sha();
+        self.commits.insert(
+            sha.clone(),
+            Commit {
+                tree,
+                parents,
+                message: message.into(),
+                author: json!({"name": author, "date": "2030-01-01T00:00:00Z"}),
+            },
+        );
+        sha
+    }
+
+    /// Someone else merges a change of one file into the base branch.
+    pub fn main_moves(&mut self, path: &str, text: &str) -> String {
+        let at = self.refs["heads/main"].clone();
+        let mut files = self.files(&at).cloned().unwrap_or_default();
+        let blob = self.blob(text.as_bytes().to_vec());
+        files.insert(path.into(), (crate::clients::git_mode::FILE.into(), blob));
+        let sha = self.commit_files(files, vec![at], "Move main on", "Devon Li");
+        self.refs.insert("heads/main".into(), sha.clone());
+        sha
+    }
+
+    /// The parents of a commit.
+    pub fn parents(&self, sha: &str) -> Vec<String> {
+        self.commits
+            .get(sha)
+            .map(|c| c.parents.clone())
+            .unwrap_or_default()
+    }
+
     /// The commits on `head` that aren't on `base`, oldest first.
     fn between(&self, base: &str, head: &str) -> Vec<String> {
+        let on_base = self.history(base);
         let mut out = vec![];
         let mut at = head.to_string();
-        while at != base {
+        while !on_base.contains(&at) {
             let Some(c) = self.commits.get(&at) else {
                 break;
             };
@@ -234,13 +347,12 @@ impl Git {
             return missing();
         };
         let ahead = self.between(&b, &h);
-        let behind = if ahead.is_empty() && b != h {
-            self.between(&h, &b).len()
-        } else {
-            0
-        };
+        let behind = self.between(&h, &b).len();
+        let met = self.meet(&b, &h);
         let status = if b == h {
             "identical"
+        } else if behind > 0 && !ahead.is_empty() {
+            "diverged"
         } else if behind > 0 {
             "behind"
         } else {
@@ -252,21 +364,23 @@ impl Git {
             json!({
                 "status": status, "ahead_by": ahead.len(), "behind_by": behind,
                 "total_commits": ahead.len(), "commits": commits,
-                "base_commit": self.commit_json(&b), "merge_base_commit": self.commit_json(&b),
-                "files": self.changed(&b, &h)
+                "base_commit": self.commit_json(&b), "merge_base_commit": self.commit_json(&met),
+                "files": self.changed(&met, &h)
             }),
         )
     }
 
     fn pull_json(&self) -> Value {
         let p = self.pull.as_ref().expect("a pull request");
-        let repo = json!({"full_name": "fernway/shop", "name": "shop", "id": 5});
+        let name = self.name;
+        let repo = json!({"full_name": format!("fernway/{name}"), "name": name, "id": 5});
+        let clean = self.merged_files(&self.head(), "main").1.is_empty();
         json!({
             "number": 1, "id": 11, "node_id": "PR_1", "title": p.title, "body": p.body,
             "state": if p.merged { "closed" } else { "open" }, "draft": p.draft,
             "merged": p.merged, "merged_at": p.merged.then_some("2030-01-02T00:00:00Z"),
-            "mergeable": true, "mergeable_state": "clean", "rebaseable": true,
-            "html_url": "https://github.com/fernway/shop/pull/1",
+            "mergeable": clean, "mergeable_state": if clean { "clean" } else { "dirty" }, "rebaseable": true,
+            "html_url": format!("https://github.com/fernway/{name}/pull/1"),
             "user": {"login": "coderhelm[bot]", "type": "Bot", "id": 7},
             "head": {"ref": p.branch, "sha": self.head(), "repo": repo},
             "base": {"ref": "main", "sha": self.refs["heads/main"], "repo": repo},
@@ -277,7 +391,21 @@ impl Git {
         })
     }
 
+    /// Every version of a file any commit holds.
+    pub fn every_text(&self, path: &str) -> Vec<String> {
+        self.commits
+            .values()
+            .filter_map(|c| self.trees.get(&c.tree)?.get(path))
+            .map(|(_, blob)| self.text(blob))
+            .collect()
+    }
+
     pub fn answer(&mut self, method: &str, path: &str, body: &[u8]) -> (u16, Value) {
+        if let Some(mail) = self.mail.as_mut() {
+            if path.starts_with("/repos/fernway/mail") {
+                return mail.answer(method, path, body);
+            }
+        }
         let (p, query) = path.split_once('?').unwrap_or((path, ""));
         let sent: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let found = self.known(method, p, query, &sent);
@@ -299,6 +427,16 @@ impl Git {
         if p.ends_with("/access_tokens") {
             let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
             return Some((201, json!({"token": "t", "expires_at": expires})));
+        }
+        if let Some(hash) = self.published.get(p.trim_start_matches('/')) {
+            let (name, version) = p.trim_start_matches('/').rsplit_once('/')?;
+            return Some((
+                200,
+                json!({"name": name, "version": version, "dist": {
+                    "integrity": hash,
+                    "tarball": format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"),
+                }}),
+            ));
         }
         if p == "/app" {
             return Some((200, json!({"slug": "coderhelm", "id": 1})));
@@ -328,12 +466,12 @@ impl Git {
                 }}}}),
             ));
         }
-        let rest = p.strip_prefix(REPO)?;
+        let rest = p.strip_prefix(&format!("/repos/fernway/{}", self.name))?;
         let parts: Vec<&str> = rest.split('/').skip(1).collect();
         match (method, parts.as_slice()) {
             ("GET", []) => Some((
                 200,
-                json!({"id": 5, "name": "shop", "full_name": "fernway/shop", "default_branch": "main",
+                json!({"id": 5, "name": self.name, "full_name": format!("fernway/{}", self.name), "default_branch": "main",
                        "language": "TypeScript", "description": "The shop", "private": true,
                        "allow_squash_merge": true, "allow_merge_commit": true, "allow_rebase_merge": true}),
             )),
@@ -355,7 +493,10 @@ impl Git {
                 )
             }),
             ("POST", ["git", "trees"]) => {
-                let mut files = self.trees.get(&s("base_tree")).cloned().unwrap_or_default();
+                // The base is a tree, or a commit that stands for its tree.
+                let base = s("base_tree");
+                let known = self.trees.get(&base).or_else(|| self.files(&base));
+                let mut files = known.cloned().unwrap_or_default();
                 for e in sent["tree"].as_array().into_iter().flatten() {
                     let path = e["path"].as_str().unwrap_or("").to_string();
                     let mode = e["mode"]
@@ -376,10 +517,31 @@ impl Git {
             }
             ("GET", ["git", "trees", name @ ..]) => {
                 let name = name.join("/");
+                // A folder's tree is named by its root tree and its path.
+                let (name, folder) = match name.split_once('~') {
+                    Some((root, dir)) => (root.to_string(), format!("{}/", dir.replace('~', "/"))),
+                    None => (name, String::new()),
+                };
                 let sha = match self.trees.contains_key(&name) {
                     true => name,
                     false => self.commits.get(&self.commit_of(&name)?)?.tree.clone(),
                 };
+                if !query.contains("recursive") {
+                    let mut level = BTreeMap::new();
+                    for (p, (mode, b)) in &self.trees[&sha] {
+                        let Some(rest) = p.strip_prefix(&folder) else {
+                            continue;
+                        };
+                        let entry = match rest.split_once('/') {
+                            Some((dir, _)) => json!({"path": dir, "type": "tree", "mode": "040000",
+                                "sha": format!("{sha}~{}", format!("{folder}{dir}").replace('/', "~"))}),
+                            None => json!({"path": rest, "type": "blob", "mode": mode, "sha": b}),
+                        };
+                        level.insert(entry["path"].to_string(), entry);
+                    }
+                    let tree: Vec<Value> = level.into_values().collect();
+                    return Some((200, json!({"sha": sha, "tree": tree, "truncated": false})));
+                }
                 let tree: Vec<Value> = self.trees[&sha]
                     .iter()
                     .map(|(p, (mode, b))| {
@@ -464,6 +626,21 @@ impl Git {
                     200,
                     json!({"path": file, "type": "file", "encoding": "base64", "size": b.len(), "sha": sha, "content": b64(b)}),
                 ))
+            }
+            ("POST", ["merges"]) => {
+                let (into, from) = (self.commit_of(&s("base"))?, self.commit_of(&s("head"))?);
+                if self.history(&into).contains(&from) {
+                    return Some((204, Value::Null));
+                }
+                let (files, both) = self.merged_files(&into, &from);
+                if !both.is_empty() {
+                    return Some((409, json!({"message": "Merge conflict"})));
+                }
+                let message = s("commit_message");
+                let sha = self.commit_files(files, vec![into, from], &message, "coderhelm[bot]");
+                self.refs
+                    .insert(format!("heads/{}", s("base")), sha.clone());
+                Some((201, self.commit_json(&sha)))
             }
             ("GET", ["compare", span @ ..]) => {
                 let span = span.join("/");

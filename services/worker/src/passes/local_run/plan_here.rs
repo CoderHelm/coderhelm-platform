@@ -508,19 +508,22 @@ pub(crate) async fn goes_to_machine(
 /// What the cloud reads before it plans, as the machine's planner's own
 /// first steps. The cloud does none of it for a machine that plans.
 pub(crate) const BEFORE_PLANNING: &str = "\n\n## Read this first, in the code\n\
-Nobody has read the code or sized this ticket for you. Do it before you plan:\n\
-1. **Already done?** Search for what the ticket asks for by its own names, and read `git log` for \
-the ticket's key and those names. When a change on this branch already does all of it, set \
+Nobody has read the code or sized this ticket for you. Do it before you plan. Git doesn't run in \
+this folder: commits, pull requests and blame come from CoderHelm's `history` tool.\n\
+1. **Already done?** Search for what the ticket asks for by its own names, and look through the \
+recent commits and pull requests of those files for the ticket's key. When a change on this branch already does all of it, set \
 tasks.md to EXACTLY `NO_CHANGES_NEEDED: <reason>`, naming the commit or pull request and the \
-lines. When it does part, plan only the rest and say which part is there.\n\
+lines. That file and what you found are then the whole plan. When CoderHelm's own pull request for \
+this ticket is still open, end the reason with `Open pull request: keep, <why>` or `Open pull \
+request: not needed, <why>`. When it does part, plan only the rest and say which part is there.\n\
 2. **The ticket's own diagnosis.** When the ticket states its root cause, a fix plan and \
 acceptance criteria, follow them. Leave them only for code that contradicts them, cited by file \
 and line.\n\
 3. **Who uses it.** Find every caller of what you change, in this repository and in the others \
 you may read, and name them in design.md with how each keeps working.\n\
 4. **What the ticket points to.** Read the tickets, pull requests and pages it links with the \
-tools you have. For one you can't open, ask CoderHelm with `ask_coderhelm`; say in design.md what \
-you couldn't read, never guess at it.\n\
+tools you have. For one you can't open, say in design.md what you couldn't read, never guess at \
+it.\n\
 5. **Kind and size.** The kind of ticket named above was read by rule from its type and words; \
 when the ticket says otherwise, plan it as what it is. Decide how large the change is from the files it needs, and read as much as \
 that takes.\n\
@@ -535,8 +538,10 @@ fn first_plan_key(team: &str, run: &str) -> String {
     Tables::blob_key(team, run, PLAN_ROUND, "plan_first")
 }
 
-/// The request of a round that asks for the plan again: the first request,
-/// the plan as sent, and what its check found missing.
+/// The request of a round that asks for what a plan lacks: the first
+/// request, what the check found missing and the plan as sent. Only the
+/// files those points change come back; [`with_answer`] puts them over the
+/// plan.
 pub(crate) fn again_ask(ask: &str, draft: &str, gaps: &[String]) -> String {
     let list = gaps
         .iter()
@@ -545,13 +550,36 @@ pub(crate) fn again_ask(ask: &str, draft: &str, gaps: &[String]) -> String {
         .join("\n");
     format!(
         "{ask}\n\n## Your plan, sent back\n\
-         You planned this ticket already. CoderHelm checked the plan by rule and found this \
-         missing:\n\n{list}\n\n\
-         Read what these points need, then answer with the whole plan again, every file in full, \
-         keeping what was right.\n\n\
+         You planned this ticket already, and the plan below stands. CoderHelm checked it by rule \
+         and found only this missing:\n\n{list}\n\n\
+         Don't plan again. Read only what these points need, then answer with only the files they \
+         change, each whole in its own fence (`fix_location.json` too, when a point is about it). \
+         A file you leave out stays exactly as you sent it.\n\n\
          ### The plan you sent\n\n{}",
         draft.trim()
     )
+}
+
+/// The plan as sent first, with what the machine answered when it was asked
+/// for the rest: a file written again replaces the first one
+/// (`plan_sections::read` takes the last one written in full).
+pub(crate) fn with_answer(first: &Draft, answer: &Draft) -> Draft {
+    Draft {
+        text: format!("{}\n\n{}", first.text.trim(), answer.text.trim()),
+        folder: answer.folder.clone(),
+        model: answer.model.clone(),
+    }
+}
+
+/// What the run's log says is missing, each point in a few words.
+pub(crate) fn named(gaps: &[String]) -> String {
+    gaps.iter()
+        .map(|g| {
+            let line = g.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("- {}", common::rendered::clip(&line, 220))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Whether the machine may still be asked for its plan again.
@@ -611,7 +639,7 @@ pub(crate) async fn ask_again(
             &[("plan_asked_again", s(&ASK_AGAIN.to_string()))],
         )
         .await;
-    let again = again_ask(&format!("{ask}{BEFORE_PLANNING}"), &draft.text, gaps);
+    let again = again_ask(ask, &draft.text, gaps);
     // `plan_on` starts over: the round decides it when it ends.
     let mut msg = msg.clone();
     msg.plan_on = None;
@@ -629,13 +657,9 @@ pub(crate) async fn ask_again(
         &msg.team_id,
         run_id,
         &format!(
-            "Plan check by rule: {} missing. Asked {}'s machine for the plan again",
-            if gaps.len() == 1 {
-                "1 point".to_string()
-            } else {
-                format!("{} points", gaps.len())
-            },
-            super::person_label(&chosen.person)
+            "The plan lacks this, so {}'s machine was asked for it alone:\n{}",
+            super::person_label(&chosen.person),
+            named(gaps)
         ),
     )
     .await;
@@ -815,11 +839,19 @@ pub(crate) async fn after_round(
     // Asked again and it went away: the plan it sent first stands. The
     // cloud never plans over a plan the machine wrote.
     let mut first_stands = false;
-    if !has_plan {
-        if let Ok(Some(d)) = t.blob::<Draft>(&first_plan_key(team, run_id)).await {
-            if written(&d) && t.put_blob(&plan_key, &d).await.is_ok() {
+    let first_key = first_plan_key(team, run_id);
+    if let Some(first) = t.blob::<Draft>(&first_key).await.ok().flatten() {
+        if written(&first) && !has_plan {
+            if t.put_blob(&plan_key, &first).await.is_ok() {
                 has_plan = true;
                 first_stands = true;
+            }
+        } else if written(&first) {
+            // It answered with only what was missing: over its first plan.
+            let answer = t.blob::<Draft>(&plan_key).await.ok().flatten();
+            let whole = with_answer(&first, &answer.unwrap_or_default());
+            if t.put_blob(&plan_key, &whole).await.is_ok() {
+                let _ = t.put_blob(&first_key, &Draft::default()).await;
             }
         }
     }
@@ -833,7 +865,7 @@ pub(crate) async fn after_round(
         ticket.plan_on = Some(DRAFT.to_string());
         let _ = t.set_run(team, run_id, &[("plan_state", s("done"))]).await;
         if first_stands {
-            format!("{who}'s machine didn't send the plan again; the plan it wrote first stands")
+            format!("{who}'s machine didn't answer; the plan it wrote first stands")
         } else {
             format!("{who}'s machine wrote the plan; CoderHelm checks it by rule, with no model")
         }

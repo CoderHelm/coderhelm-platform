@@ -858,10 +858,19 @@ async fn propose(state: &AppState, call: &RunCall, args: &Value) -> Result<Value
     }))
 }
 
+/// The tools of [`listing`] that only read.
+const READS: &[&str] = &[
+    "recall",
+    "get_plan",
+    "get_decisions",
+    "list_skills",
+    "get_skill",
+];
+
 /// The run token's listing of the tools answered here.
 pub fn listing() -> Vec<Value> {
     let s = |props: Value, req: &[&str]| json!({ "type": "object", "properties": props, "required": req, "additionalProperties": false });
-    vec![
+    let mut tools = vec![
         json!({
             "name": "recall",
             "title": "Recall memories",
@@ -927,7 +936,14 @@ pub fn listing() -> Vec<Value> {
                 "evidence": { "type": "array", "items": { "type": "string" }, "description": "Ids of this run's evidence that show it." }
             }), &["text", "kind"]),
         }),
-    ]
+    ];
+    // Claude Code runs only these while it plans.
+    for t in &mut tools {
+        if t["name"].as_str().is_some_and(|n| READS.contains(&n)) {
+            t["annotations"] = json!({ "readOnlyHint": true, "destructiveHint": false });
+        }
+    }
+    tools
 }
 
 #[cfg(test)]
@@ -1036,6 +1052,16 @@ mod tests {
             assert!(names.iter().any(|n| n == t), "{t}");
             assert!(runner_api::run::RUN_TOOLS.contains(t), "{t}");
             assert!(rb::BRAIN_TOOLS.contains(t), "{t}");
+        }
+    }
+
+    /// Claude Code refuses a tool that doesn't say it reads while it plans.
+    #[test]
+    fn the_tools_that_only_read_say_so() {
+        for t in listing() {
+            let name = t["name"].as_str().unwrap();
+            let says = t["annotations"]["readOnlyHint"] == true;
+            assert_eq!(says, READS.contains(&name), "{name}");
         }
     }
 }

@@ -238,6 +238,66 @@ pub(crate) async fn rebuild(
     Ok(head)
 }
 
+/// [`rebuild`] for the branch the work goes to, without the files that would
+/// take back a fix its pull request's checks needed: those stay as they are
+/// there. Answers the new head and, when any was left out, the sentence
+/// that says so.
+pub(crate) async fn rebuild_kept(
+    github: &GitHubClient,
+    kind: RoundKind,
+    (owner, repo, branch): (&str, &str, &str),
+    base_sha: &str,
+    commits: &[AcceptedCommit],
+    (author, committer): (&Identity, &Identity),
+) -> Result<(String, String), String> {
+    use crate::passes::green_fix::{left_out, left_out_note, Hold};
+    let sha = rebuild(github, owner, repo, base_sha, commits, author, committer).await?;
+    let hold = match kind {
+        // What a person asked for is theirs to decide.
+        RoundKind::HumanReview => return Ok((sha, String::new())),
+        RoundKind::CiFix => Hold::Tests,
+        _ => Hold::Fixes,
+    };
+    if branch.is_empty() {
+        return Ok((sha, String::new()));
+    }
+    let kept = left_out(github, hold, (owner, repo, branch), &sha).await?;
+    if kept.is_empty() {
+        return Ok((sha, String::new()));
+    }
+    let commits = with_files(commits, &kept);
+    let sha = rebuild(github, owner, repo, base_sha, &commits, author, committer).await?;
+    Ok((sha, left_out_note(&kept)))
+}
+
+/// `commits` with each of `files` as given wherever they write it, and in
+/// the last one when none does.
+fn with_files(commits: &[AcceptedCommit], files: &[(String, String)]) -> Vec<AcceptedCommit> {
+    let mut out = commits.to_vec();
+    for (path, text) in files {
+        let text = base64::engine::general_purpose::STANDARD.encode(text);
+        let mut there = false;
+        for f in out.iter_mut().flat_map(|c| c.files.iter_mut()) {
+            if f.path == *path {
+                if f.mode.is_empty() {
+                    f.mode = git_mode::FILE.to_string();
+                }
+                f.content_b64 = Some(text.clone());
+                there = true;
+            }
+        }
+        if let (false, Some(last)) = (there, out.last_mut()) {
+            last.files
+                .push(common::local_runs::api::upload::FileChange {
+                    path: path.clone(),
+                    mode: git_mode::FILE.to_string(),
+                    content_b64: Some(text),
+                });
+        }
+    }
+    out
+}
+
 /// Every path the commits touch.
 pub(crate) fn touched(commits: &[AcceptedCommit]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -542,6 +602,13 @@ async fn again_here(state: &WorkerState, team: &str, sent: bool) -> Option<&'sta
     cloud_checks(sent, on)
 }
 
+/// Why the machine's results don't stand for work that landed without some
+/// of its changes (`rebuild_kept`): it checked other code.
+fn other_code(left: &str) -> Option<&'static str> {
+    (!left.is_empty())
+        .then_some("some of the machine's changes were left out, so this isn't the code it checked")
+}
+
 /// The trust a verdict gives the landed work; `Err` with why when red.
 pub(crate) fn trust_of(v: &common::push_gate::Verdict) -> Result<&'static str, String> {
     use common::push_gate::Verdict;
@@ -673,16 +740,17 @@ async fn land(
     } else {
         accepted.base_sha.clone()
     };
-    let sha = rebuild(
-        &github,
-        &owner,
-        &repo,
-        &base,
-        &accepted.commits,
-        &author,
-        &committer,
-    )
-    .await?;
+    let to = match brief.kind {
+        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix => "local_pr_branch",
+        _ => "local_branch",
+    };
+    let to = rec_text(state, team, run_id, to).await;
+    let on = (owner.as_str(), repo.as_str(), to.as_str());
+    let who = (&author, &committer);
+    let (sha, left) = rebuild_kept(&github, brief.kind, on, &base, &accepted.commits, who).await?;
+    if !left.is_empty() {
+        crate::passes::add_progress_note(state, team, run_id, &left).await;
+    }
     let hidden = format!("local/{run_id}");
     github
         .set_hidden_ref(&owner, &repo, &hidden, &sha)
@@ -707,7 +775,9 @@ async fn land(
     // Checked on the machine in a fresh copy: no sandbox here, the
     // repository's CI decides (`machine_checks`). The team's "Check again
     // in the cloud", or a runner that sent no re-check, runs it here.
-    let again = again_here(state, team, accepted.recheck.is_some()).await;
+    let again = again_here(state, team, accepted.recheck.is_some())
+        .await
+        .or(other_code(&left));
     let kept = accepted
         .recheck
         .clone()
@@ -952,16 +1022,13 @@ async fn land_parts(
             .split_once('/')
             .ok_or_else(|| format!("`{}` isn't owner/name", l.repo))?;
         let repo_msg = super::multi::for_repo(ticket, owner, name, &l.base_branch);
-        let sha = rebuild(
-            github,
-            owner,
-            name,
-            &accepted.base_sha,
-            &accepted.commits,
-            author,
-            committer,
-        )
-        .await?;
+        let on = (owner, name, l.branch.as_str());
+        let who = (author, committer);
+        let (from, commits) = (&accepted.base_sha, &accepted.commits);
+        let (sha, left) = rebuild_kept(github, brief.kind, on, from, commits, who).await?;
+        if !left.is_empty() {
+            crate::passes::add_progress_note(state, team, run_id, &left).await;
+        }
         let hidden = format!("local/{run_id}");
         github
             .set_hidden_ref(owner, name, &hidden, &sha)
@@ -1199,6 +1266,9 @@ mod tests {
             .contains("Check again in the cloud"));
         assert!(cloud_checks(false, None).unwrap().contains("an update"));
         assert!(cloud_checks(true, None).is_some(), "unread is never a no");
+        // Work that landed without some of its files is other code.
+        assert!(other_code("Kept the machine's work except its changes to `a.ts`").is_some());
+        assert_eq!(other_code(""), None);
     }
 
     #[test]

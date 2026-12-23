@@ -1479,6 +1479,21 @@ impl RunRecord {
     }
 }
 
+/// The repository a run works in: `repo`, which every step keeps current.
+/// `repo_owner` and `repo_name` say what the ticket came with: empty when
+/// CoderHelm chose the repository, and the first one after a run moved.
+fn run_repo(i: &Item) -> String {
+    let known =
+        |r: &str| matches!(r.split_once('/'), Some((o, n)) if !o.is_empty() && !n.is_empty());
+    let now = gs(i, "repo");
+    if known(&now) {
+        return now;
+    }
+    format!("{}/{}", gs(i, "repo_owner"), gs(i, "repo_name"))
+        .trim_matches('/')
+        .to_string()
+}
+
 impl RunRecord {
     pub fn from_item(i: &Item) -> Self {
         RunRecord {
@@ -1512,9 +1527,7 @@ impl RunRecord {
             trust: gs(i, "local_trust"),
             gate: serde_json::from_str(&gs(i, "local_gate")).unwrap_or_default(),
             rounds: serde_json::from_str(&gs(i, "local_rounds")).unwrap_or_default(),
-            repo: format!("{}/{}", gs(i, "repo_owner"), gs(i, "repo_name"))
-                .trim_matches('/')
-                .to_string(),
+            repo: run_repo(i),
             repos: gs(i, "local_repos")
                 .split(',')
                 .map(|r| r.trim().to_string())
@@ -1598,5 +1611,39 @@ mod settings_read {
         assert!(e.contains("saved settings don't read"), "{e}");
         i.insert("data".into(), AttributeValue::S("{}".into()));
         assert_eq!(settings_from(Some(&i)).unwrap(), Default::default());
+    }
+}
+
+#[cfg(test)]
+mod run_repo_read {
+    use super::*;
+
+    #[test]
+    fn a_run_works_in_the_repository_it_is_in_now() {
+        let row = |f: &[(&str, &str)]| -> Item {
+            f.iter()
+                .map(|(k, v)| (k.to_string(), AttributeValue::S(v.to_string())))
+                .collect()
+        };
+        // CoderHelm chose it: the ticket named none.
+        let chosen = row(&[
+            ("repo", "fernway/shop"),
+            ("repo_owner", ""),
+            ("repo_name", ""),
+        ]);
+        assert_eq!(RunRecord::from_item(&chosen).repo, "fernway/shop");
+        let moved = row(&[
+            ("repo", "fernway/api"),
+            ("repo_owner", "fernway"),
+            ("repo_name", "shop"),
+        ]);
+        assert_eq!(RunRecord::from_item(&moved).repo, "fernway/api");
+        let plain = row(&[
+            ("repo", "/"),
+            ("repo_owner", "fernway"),
+            ("repo_name", "shop"),
+        ]);
+        assert_eq!(RunRecord::from_item(&plain).repo, "fernway/shop");
+        assert_eq!(RunRecord::from_item(&row(&[])).repo, "");
     }
 }

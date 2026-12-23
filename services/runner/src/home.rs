@@ -11,6 +11,7 @@
 //!   state/runs/<run>   the run's journal and encrypted progress buffer
 //!   logs/              structured logs, 7 days, 10 MB
 //!   reports/<id>/      problem reports, shown before sending
+//!   kept/              unsent work of runs that ended here, as patches
 //!   bin/               the previous runner binary, for one rollback
 //! ```
 
@@ -193,6 +194,7 @@ pub fn ensure() -> io::Result<()> {
         state_dir(),
         runs_state_dir(),
         logs_dir(),
+        crate::kept::dir(),
     ] {
         private_dir(&d)?;
     }

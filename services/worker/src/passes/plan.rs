@@ -1356,7 +1356,17 @@ Then the ```fix_location.json block described above."#,
     // A machine's plan ends its checks here: what is missing goes back to
     // that machine, once, and no model runs on this server for it.
     if let Some(d) = &from_machine {
-        back.extend(machine_format_gaps(&draft, &answer, &msg.answers));
+        if draft
+            .tasks
+            .trim_start()
+            .starts_with(super::no_change::SENTINEL)
+        {
+            // Nothing to build: only what shows it counts, never what a plan
+            // of work owes.
+            back = super::no_change::proof_gaps(&draft.tasks, draft.fix.as_ref());
+        } else {
+            back.extend(machine_format_gaps(&draft, &answer, &msg.answers));
+        }
         let mut again = back.clone();
         let mut advised = false;
         if !super::local_run::plan_here::may_ask_again(state, msg, run_id).await {
@@ -1412,16 +1422,16 @@ Then the ```fix_location.json block described above."#,
         if let Some(left) = files
             .fix
             .as_ref()
-            .map(|d| d.open_gaps.len())
-            .filter(|n| *n > 0)
+            .map(|d| d.open_gaps.clone())
+            .filter(|left| !left.is_empty())
         {
             super::add_progress_note(
                 state,
                 &msg.team_id,
                 run_id,
                 &format!(
-                    "Plan check by rule: {left} left open, listed on the plan. The plan from the \
-                     person's machine stands"
+                    "The plan from the person's machine stands, with this left open:\n{}",
+                    super::local_run::plan_here::named(&left)
                 ),
             )
             .await;
@@ -2301,7 +2311,16 @@ fn machine_format_gaps(
 ) -> Vec<String> {
     let mut out: Vec<String> = super::plan_sections::missing(draft)
         .into_iter()
-        .map(|n| format!("`{n}` is missing, empty or cut off. Write it in full."))
+        .map(|n| {
+            let or = match n {
+                "tasks.md" => format!(
+                    " When nothing needs changing, write only `{} <what shows it>` in it.",
+                    super::no_change::SENTINEL
+                ),
+                _ => String::new(),
+            };
+            format!("`{n}` is missing, empty or cut off. Write it in full.{or}")
+        })
         .collect();
     if draft.fix.is_none() && needs_decision(&draft.tasks) {
         let problem = match super::fix_location::parse_detailed(&answer.decision_text()) {

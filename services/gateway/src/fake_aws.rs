@@ -666,7 +666,7 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
         let r = r.strip_suffix(')').expect("IN has a list");
         return have.is_some_and(|h| r.split(',').any(|v| c.value(v.trim()) == h));
     }
-    let attr = |n: &str| item.and_then(|i| i.get(&c.name(n)).cloned());
+    let attr = |n: &str| item.and_then(|i| at(i, n, c));
     if let Some(args) = e
         .strip_prefix("contains(")
         .and_then(|r| r.strip_suffix(')'))
@@ -724,7 +724,7 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
             let plain_name = |n: &str| {
                 !n.is_empty()
                     && n.chars()
-                        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '#')
+                        .all(|ch| ch.is_alphanumeric() || "_#[].".contains(ch))
             };
             if !plain_name(l) || !r.starts_with(':') || c.values.get(r).is_none() {
                 panic!("unsupported condition term {e:?}");
@@ -755,6 +755,26 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
 }
 
 /// What a `SET` gives an attribute: a value, `if_not_exists(..)`,
+/// `#l[2]` as its list's name and the place in it.
+fn place<'a>(part: &'a str, c: &Ctx) -> Option<(String, &'a str)> {
+    let (list, i) = part.trim().strip_suffix(']')?.split_once('[')?;
+    Some((c.name(list), i))
+}
+
+/// What a path such as `#l[2].#r` names in an item.
+fn at(item: &Obj, path: &str, c: &Ctx) -> Option<Value> {
+    let mut here = json!({ "M": item });
+    for part in path.split('.') {
+        here = match place(part, c) {
+            Some((list, i)) => here["M"].get(list)?["L"]
+                .get(i.parse::<usize>().ok()?)?
+                .clone(),
+            None => here["M"].get(c.name(part))?.clone(),
+        };
+    }
+    Some(here)
+}
+
 /// `list_append(..)`, or the sum or difference of two of them.
 fn set_value(item: &Obj, r: &str, c: &Ctx) -> Value {
     let r = r.trim();
@@ -829,10 +849,21 @@ fn update(item: &mut Obj, expr: &str, c: &Ctx) {
                     let Some((l, r)) = part.split_once('=') else {
                         continue;
                     };
-                    let name = c.name(l);
-                    let r = r.trim();
-                    let v = set_value(item, r, c);
-                    item.insert(name, v);
+                    let v = set_value(item, r.trim(), c);
+                    match place(l, c) {
+                        Some((list, i)) => {
+                            let i: usize = i.parse().expect("a place in a list");
+                            let all = item.get_mut(&list).and_then(|l| l["L"].as_array_mut());
+                            let all = all.expect("the update names a list");
+                            match all.get_mut(i) {
+                                Some(old) => *old = v,
+                                None => all.push(v),
+                            }
+                        }
+                        None => {
+                            item.insert(c.name(l), v);
+                        }
+                    }
                 }
                 "REMOVE" => {
                     item.remove(&c.name(part));

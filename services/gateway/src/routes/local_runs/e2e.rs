@@ -1087,6 +1087,7 @@ if [ -n "$mine" ]; then cp "$mine" "$out/mcp-mine.json"; fi
 IFS= read -r first
 printf '%s\n' "$first" > "$out/prompt.txt"
 if [ -f "$out/steer.mode" ]; then
+  if [ -f "$out/draft.mode" ]; then printf 'half a thought\n' > draft.txt; fi
   : > "$out/waiting"
   IFS= read -r said
   printf '%s\n' "$said" > "$out/said.txt"
@@ -2081,6 +2082,75 @@ async fn a_message_reaches_the_session_on_priyas_machine_mid_round() {
         "I will leave the migration alone and use parse_postcode."
     );
     w.check_claude_saw();
+}
+
+/// A run cancelled from the terminal while its session works on Priya's
+/// machine: the session ends, nothing more is uploaded, the run stays
+/// cancelled, and what the session had written and nobody has yet stays on
+/// the machine as a patch named in the run's log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_run_ends_on_the_machine_and_its_unsent_work_is_kept() {
+    require_runner();
+    let w = World::new("cancel", "run_413", Edit::Plan).await;
+    w.setup().await;
+    std::fs::create_dir_all(w.out()).unwrap();
+    std::fs::write(w.out().join("steer.mode"), "").unwrap();
+    std::fs::write(w.out().join("draft.mode"), "").unwrap();
+    let out = w.out();
+    let mut cancel = w.runner(&["cancel", "run_413", "--yes"]);
+    let canceller = tokio::task::spawn_blocking(move || {
+        let until = std::time::Instant::now() + Duration::from_secs(120);
+        while !out.join("waiting").exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        cancel.output().unwrap()
+    });
+    let states = w.daemon_once().await;
+    let o = canceller.await.unwrap();
+    assert!(
+        o.status.success(),
+        "coderhelm cancel: {}{}\n{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr),
+        w.dump()
+    );
+    assert!(
+        position(&states, "checking").is_none() && position(&states, "uploading").is_none(),
+        "nothing lands: {states:?}"
+    );
+    let rec = w.record().await;
+    assert_eq!(rec.status, "cancelled");
+    assert!(rec.lease.holder.is_empty(), "{:?}", rec.lease);
+    // The beat that answered Stop gave the lease back, so the cancel reads
+    // as stopped (the page says Cancelled, not Cancelling).
+    let row =
+        w.f.store
+            .rows("runs")
+            .into_iter()
+            .find(|r| r["run_id"] == "run_413")
+            .unwrap();
+    assert!(
+        row.get("cancel_asked_at").is_some_and(|v| !v.is_null())
+            && row.get("cancel_stopped_at").is_some_and(|v| !v.is_null()),
+        "{row}"
+    );
+    assert!(w
+        .tables()
+        .work(TEAM, USER, "run_413")
+        .await
+        .unwrap()
+        .is_none());
+    let kept: Vec<PathBuf> = std::fs::read_dir(w.home().join(".coderhelm/kept"))
+        .unwrap_or_else(|_| panic!("no work kept\n{}", w.dump()))
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let patch = std::fs::read_to_string(&kept[0]).unwrap();
+    assert!(patch.contains("+half a thought"), "{patch}");
+    let log = w.runner(&["logs", "run_413"]).output().unwrap();
+    let log = String::from_utf8_lossy(&log.stdout).to_string();
+    assert!(log.contains("git apply"), "{log}");
 }
 
 /// `coderhelm setup` with no terminal, on a machine with a clone of the

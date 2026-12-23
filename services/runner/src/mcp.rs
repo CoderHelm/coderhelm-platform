@@ -192,6 +192,15 @@ pub fn filter_tools(mut answer: Value) -> Value {
     answer
 }
 
+/// A plan round's tools: the ones that say they only read. Claude Code
+/// refuses every other one while it plans, so none of them is offered.
+pub fn plan_tools(mut answer: Value) -> Value {
+    if let Some(tools) = answer["result"]["tools"].as_array_mut() {
+        tools.retain(|t| t["annotations"]["readOnlyHint"] == true);
+    }
+    answer
+}
+
 /// Adds `my_db_query` to a `tools/list` answer, when this round has the
 /// person's own dev database.
 pub fn with_my_db(mut answer: Value, on: bool) -> Value {
@@ -226,6 +235,8 @@ pub struct Bridge {
     /// The setup command on the round's own commit, when that differs from
     /// what setup ran with.
     pub again: Option<Arc<crate::again::Again>>,
+    /// A plan round: only tools that read ([`plan_tools`]).
+    pub plan: bool,
 }
 
 /// The answer to `run_setup`.
@@ -479,7 +490,14 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
                                 with_my_db(
                                     with_services_tools(
                                         with_again(
-                                            with_local_tools(filter_tools(a), b.local.as_ref()),
+                                            with_local_tools(
+                                                if b.plan {
+                                                    plan_tools(filter_tools(a))
+                                                } else {
+                                                    filter_tools(a)
+                                                },
+                                                b.local.as_ref(),
+                                            ),
                                             b.again.as_ref(),
                                         ),
                                         b.services.is_some(),
@@ -750,6 +768,7 @@ mod tests {
                 services: None,
                 asker: None,
                 again: None,
+                plan: false,
             },
         )
         .unwrap();
@@ -785,5 +804,18 @@ mod tests {
         BufReader::new(&good).read_line(&mut line).unwrap();
         assert!(line.contains("-32601"));
         h.join().unwrap();
+    }
+
+    #[test]
+    fn a_plan_is_offered_only_what_reads() {
+        let reads = json!({"readOnlyHint": true});
+        let a = plan_tools(json!({"result": {"tools": [
+            {"name": "get_decisions", "annotations": reads},
+            {"name": "report_step"},
+            {"name": "deviate", "annotations": {"readOnlyHint": false}},
+        ]}}));
+        let left = a["result"]["tools"].as_array().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0]["name"], "get_decisions");
     }
 }

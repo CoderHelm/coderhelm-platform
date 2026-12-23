@@ -1,0 +1,1204 @@
+//! zz. A CI fix moved one stop of a hero's shade and every check passed. A
+//! planned-work round then put the ticket's stop back and turned the
+//! contrast check into a note. Nothing put the fix back on Retry until the
+//! run waited on its checks once more: the check of the plan came first,
+//! read the old value as the work, and a fix that did come back was guarded
+//! only once the checks had passed on it again.
+//!
+//! Guarantees, replayed from the queue message on (an invented storefront;
+//! nothing from a real run):
+//! - Retry of a cancelled or failed run, in the cloud or on a person's
+//!   machine, puts the fix and its check back before any model is asked
+//!   (`green_fix::at_start`), and so does a run that goes back to its checks,
+//!   with a round parked or not (`green_fix::before_resume`);
+//! - the check of the plan reads the restored files and is told they stay;
+//! - nothing later in the run takes them out again: not a round that writes
+//!   straight to the branch, not one that lands, not a machine's work, which
+//!   lands without those files and with a note that names them;
+//! - when the checks fail on the fix again, a CI fix chooses another value
+//!   and leaves the check as it is;
+//! - what a person changed by hand stays as they left it;
+//! - merging the base branch in keeps them when both changed the same line: a
+//!   merge without the fix is asked for once more, then the fix's lines are
+//!   put back at their place, then a coding step works them in. Only when
+//!   that fails too is nothing pushed, and the run says what is missing. A
+//!   value the base changed itself is the base's, and the run says which fix
+//!   gave way.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use base64::Engine;
+use common::local_runs::api::machines::RouteReason;
+use common::local_runs::api::plan_here::PLAN_ROUND;
+use common::local_runs::api::run::{Brief, RoundKind};
+use common::local_runs::api::upload::FileChange;
+use common::local_runs::store::{Accepted, AcceptedCommit, Tables};
+use common::local_runs::LandMessage;
+use common::messages::{ResumeMessage, WorkerMessage};
+use serde_json::{json, Value};
+
+use crate::models::{TicketMessage, TicketSource, TokenUsage};
+use crate::passes::local_run::plan_here::{after_round, Draft};
+use crate::replay_git::{Git, Pull, BASE};
+use crate::replay_local::{self, deep, good_plan, streamed, ANA, TEAM};
+use crate::WorkerState;
+
+const REPO: &str = "/repos/fernway/shop";
+const BRANCH: &str = "coderhelm/shop-31-hero";
+const HERO: &str = "src/hero.tsx";
+const SPEC: &str = "e2e/hero-contrast.spec.ts";
+const FOOTER: &str = "src/footer.tsx";
+const TICKET: &str = "Restyle the hero.\n\nAcceptance criteria\n\
+    - The shade is `linear-gradient(black 0%, transparent 60%)`\n\
+    - White text stays readable over a bright photo\n";
+const ITEM: &str =
+    "`src/hero.tsx` ends the shade at 80% where the plan's task says `transparent 60%`.";
+const CHECK: &str = "  expect(ratio).toBeGreaterThanOrEqual(3);\n";
+const NOTE: &str =
+    "  test.info().annotations.push({ type: \"contrast\", description: String(ratio) });\n";
+const MERGE: &str = "You resolve one merge conflict";
+const JUDGE: &str = "You check a code change before its pull request opens";
+
+fn hero(stop: u32) -> String {
+    format!(
+        "export function Hero({{ title }}: {{ title: string }}) {{\n  const shade = \
+         \"linear-gradient(black 0%, transparent {stop}%)\";\n  return <h1 style={{{{ background: \
+         shade }}}}>{{title}}</h1>;\n}}\n"
+    )
+}
+
+fn spec(line: &str) -> String {
+    format!(
+        "import {{ expect, test }} from \"@playwright/test\";\nimport {{ contrast }} from \
+         \"./contrast\";\n\ntest(\"the hero's text stays readable\", async ({{ page }}) => {{\n  \
+         await page.goto(\"/\");\n  const ratio = await contrast(page, \"h1\");\n{line}}});\n"
+    )
+}
+
+/// What happened, in order: every push to the pull request's branch and
+/// every request the model got.
+#[derive(Debug, Clone)]
+enum Step {
+    Push {
+        message: String,
+        kept: bool,
+        /// The branch's stop and what its test asks, for a failed assertion.
+        has: String,
+    },
+    Model(String),
+}
+
+// ── GitHub, with the history the run left ──────────────────────────────
+
+fn commit(git: &mut Git, parent: &str, message: &str, files: &[(&str, &str)]) -> String {
+    commit_by(git, "coderhelm[bot]", parent, message, files)
+}
+
+fn commit_by(
+    git: &mut Git,
+    who: &str,
+    parent: &str,
+    message: &str,
+    files: &[(&str, &str)],
+) -> String {
+    let (_, at) = git.answer("GET", &format!("{REPO}/git/commits/{parent}"), b"");
+    let tree: Vec<Value> = files
+        .iter()
+        .map(|(p, t)| json!({"path": p, "type": "blob", "mode": crate::clients::git_mode::FILE, "content": t}))
+        .collect();
+    let mut post = |to: &str, v: Value| {
+        let (_, made) = git.answer(
+            "POST",
+            &format!("{REPO}/git/{to}"),
+            v.to_string().as_bytes(),
+        );
+        made["sha"].as_str().unwrap().to_string()
+    };
+    let tree = post(
+        "trees",
+        json!({"base_tree": at["tree"]["sha"], "tree": tree}),
+    );
+    post(
+        "commits",
+        json!({"message": message, "tree": tree, "parents": [parent],
+               "author": {"name": who, "date": "2030-01-01T00:00:00Z"}}),
+    )
+}
+
+/// A commit on `main` by somebody of the team with the hero as `text`.
+fn on_main(git: &mut Git, text: &str) -> String {
+    let main = format!("{REPO}/git/refs/heads/main");
+    let at = git.answer("GET", &main, b"").1["object"]["sha"].clone();
+    let at = at.as_str().unwrap_or(BASE).to_string();
+    let sha = commit_by(git, "Devon Li", &at, "Hero", &[(HERO, text)]);
+    git.answer("PATCH", &main, json!({"sha": sha}).to_string().as_bytes());
+    sha
+}
+
+/// Each changed file's patch as GitHub gives it: the changed lines only.
+fn patches(git: &Git, files: &mut Value, from: &str, to: &str) {
+    for f in files.as_array_mut().into_iter().flatten() {
+        let path = f["filename"].as_str().unwrap_or("").to_string();
+        let text = |at: &str| git.read(at, &path).unwrap_or_default();
+        let whole = crate::clients::kept::patch(&path, &text(from), &text(to));
+        let hunks = whole.find("@@").map_or("", |i| &whole[i..]);
+        f["patch"] = json!(hunks.trim_end());
+    }
+}
+
+/// Every commit carries its author's account, as GitHub names it.
+fn accounts(v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(accounts),
+        Value::Object(o) => {
+            let who = o
+                .get("commit")
+                .and_then(|c| c["author"]["name"].as_str().map(str::to_string));
+            if let Some(who) = who {
+                let kind = if who.ends_with("[bot]") {
+                    "Bot"
+                } else {
+                    "User"
+                };
+                let account = json!({"login": who, "type": kind, "id": 7});
+                o.insert("author".into(), account.clone());
+                o.insert("committer".into(), account);
+            }
+            o.values_mut().for_each(accounts);
+        }
+        _ => {}
+    }
+}
+
+fn github(
+    git: &mut Git,
+    ci: &HashMap<String, &'static str>,
+    (method, path, sent): (&str, &str, &[u8]),
+) -> (u16, Value) {
+    let p = path.split('?').next().unwrap_or(path);
+    let rest: Vec<&str> = p
+        .strip_prefix(REPO)
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .split('/')
+        .collect();
+    let (status, mut out) = match (method, rest.as_slice()) {
+        ("PUT", ["contents", file @ ..]) => {
+            let v: Value = serde_json::from_slice(sent).unwrap_or(Value::Null);
+            let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+            let content = base64::engine::general_purpose::STANDARD
+                .decode(s("content"))
+                .unwrap_or_default();
+            let text = String::from_utf8_lossy(&content).to_string();
+            let to = format!("{REPO}/git/refs/heads/{}", s("branch"));
+            let at = git.answer("GET", &to, b"").1["object"]["sha"].clone();
+            let file = urlencoding::decode(&file.join("/")).unwrap().to_string();
+            let sha = commit(
+                git,
+                at.as_str().unwrap_or(""),
+                &s("message"),
+                &[(&file, &text)],
+            );
+            git.answer("PATCH", &to, json!({"sha": sha}).to_string().as_bytes());
+            (200, json!({"content": {}, "commit": {"sha": sha}}))
+        }
+        ("GET", ["commits", at @ .., "check-runs"]) => {
+            let at = urlencoding::encode(&at.join("/")).to_string();
+            let sha = git.answer("GET", &format!("{REPO}/commits/{at}"), b"").1["sha"].clone();
+            let ended = sha.as_str().and_then(|s| ci.get(s));
+            let run = json!({"id": 21, "name": "e2e", "head_sha": sha, "html_url": "",
+                "status": if ended.is_some() { "completed" } else { "in_progress" },
+                "conclusion": ended, "started_at": "2030-01-01T00:00:00Z",
+                "completed_at": ended.map(|_| "2030-01-01T00:01:00Z"),
+                "app": {"slug": "github-actions", "id": 15368}, "output": {}});
+            (200, json!({"total_count": 1, "check_runs": [run]}))
+        }
+        ("GET", ["commits", at]) if !at.is_empty() => {
+            let (status, mut c) = git.answer(method, path, sent);
+            if let (Some(to), Some(from)) = (
+                c["sha"].as_str().map(str::to_string),
+                c["parents"][0]["sha"].as_str().map(str::to_string),
+            ) {
+                let span = format!("{REPO}/compare/{from}...{to}");
+                c["files"] = git.answer("GET", &span, b"").1["files"].clone();
+                patches(git, &mut c["files"], &from, &to);
+            }
+            (status, c)
+        }
+        ("GET", ["commits", at @ .., "status"]) if at.len() > 1 => {
+            let at = format!("{REPO}/commits/{}", urlencoding::encode(&at.join("/")));
+            let sha = git.answer("GET", &at, b"").1["sha"].clone();
+            let at = format!("{REPO}/commits/{}/status", sha.as_str().unwrap_or(""));
+            git.answer("GET", &at, b"")
+        }
+        ("GET", ["compare", ..]) => {
+            let (status, mut c) = git.answer(method, path, sent);
+            let from = c["merge_base_commit"]["sha"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let to = p
+                .split_once("...")
+                .map_or(String::new(), |(_, t)| t.to_string());
+            patches(git, &mut c["files"], &from, &to);
+            (status, c)
+        }
+        ("GET", ["pulls", "1", "files"]) => {
+            let (status, mut c) = git.answer(method, path, sent);
+            let head = git.head();
+            patches(git, &mut c, BASE, &head);
+            (status, c)
+        }
+        _ => git.answer(method, path, sent),
+    };
+    accounts(&mut out);
+    (status, out)
+}
+
+// ── The model: it always wants the old value ───────────────────────────
+
+fn asks_for_tools(calls: &[(&str, Value)]) -> String {
+    let mut events = vec![
+        json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"x",
+        "content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+    ];
+    for (i, (name, input)) in calls.iter().enumerate() {
+        events.push(json!({"type":"content_block_start","index":i,
+            "content_block":{"type":"tool_use","id":format!("t{i}"),"name":name,"input":{}}}));
+        events.push(json!({"type":"content_block_delta","index":i,
+            "delta":{"type":"input_json_delta","partial_json":input.to_string()}}));
+        events.push(json!({"type":"content_block_stop","index":i}));
+    }
+    events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}));
+    events.push(json!({"type":"message_stop"}));
+    events
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect()
+}
+
+fn model(req: &Value, shade: String, merges: &mut Vec<String>) -> String {
+    if req["system"].to_string().contains(MERGE) {
+        let line = match merges.len() {
+            0 | 1 => merges.first().cloned().unwrap_or_default(),
+            _ => merges.remove(0),
+        };
+        return streamed(&format!("<resolved>\n{line}</resolved>"));
+    }
+    if req["system"].to_string().contains(JUDGE) {
+        let f = json!({"findings": [{"point": "planned_work", "detail": ITEM}]});
+        return streamed(&format!("```json\n{f}\n```"));
+    }
+    let writes = req["tools"]
+        .as_array()
+        .is_some_and(|t| t.iter().any(|t| t["name"] == "write_file"));
+    if !writes {
+        return streamed("{}");
+    }
+    if req["messages"].to_string().contains("tool_result") {
+        return streamed("The shade is as the plan says.");
+    }
+    let write = |path: &str, text: String| {
+        (
+            "write_file",
+            json!({"path": path, "content": text, "message": "Use the planned shade",
+                   "reason": "The plan names this value."}),
+        )
+    };
+    asks_for_tools(&[write(HERO, shade), write(SPEC, spec(NOTE))])
+}
+
+// ── The run ────────────────────────────────────────────────────────────
+
+struct Shop {
+    /// Never dropped: the steps after the push ask for services the
+    /// stand-in doesn't have (a sandbox), and go on without them.
+    aws: std::mem::ManuallyDrop<crate::fake_aws::Fake>,
+    state: WorkerState,
+    git: Arc<Mutex<Git>>,
+    ci: Arc<Mutex<HashMap<String, &'static str>>>,
+    steps: Arc<Mutex<Vec<Step>>>,
+    /// The stop the checks pass with.
+    passes_at: u32,
+    /// The stop a coding model writes.
+    wants: Arc<Mutex<u32>>,
+    /// What it answers for a line both sides of a merge changed, in turn;
+    /// the last one from then on.
+    merges: Arc<Mutex<Vec<String>>>,
+    /// The hero a coding model writes, when not the plain one.
+    rewrite: Arc<Mutex<Option<String>>>,
+    /// The run that ended, and the one Retry starts.
+    old: String,
+    run: String,
+    taken: usize,
+}
+
+impl Shop {
+    /// The storefront as the earlier run left it, that run `status`.
+    async fn left(status: &str) -> Shop {
+        Shop::left_on(status, None).await
+    }
+
+    /// The same where `main` had a hero already.
+    async fn left_on(status: &str, first: Option<String>) -> Shop {
+        std::env::set_var("ANALYTICS_TABLE_NAME", "analytics");
+        let aws = crate::fake_aws::start().await;
+        let mut git = Git::new();
+        let start = match first {
+            Some(text) => on_main(&mut git, &text),
+            None => BASE.to_string(),
+        };
+        let built = commit(
+            &mut git,
+            &start,
+            "SHOP-31: Restyle the hero",
+            &[(HERO, &hero(60)), (SPEC, &spec(CHECK))],
+        );
+        let fixed = commit(
+            &mut git,
+            &built,
+            "SHOP-31: Fix the failing checks",
+            &[(HERO, &hero(80))],
+        );
+        let undone = commit(
+            &mut git,
+            &fixed,
+            "SHOP-31: Finish the planned work still not done",
+            &[(HERO, &hero(60)), (SPEC, &spec(NOTE))],
+        );
+        let at = json!({"ref": format!("refs/heads/{BRANCH}"), "sha": undone});
+        git.answer(
+            "POST",
+            &format!("{REPO}/git/refs"),
+            at.to_string().as_bytes(),
+        );
+        git.pull = Some(Pull {
+            title: "SHOP-31: Restyle the hero".into(),
+            body: "The hero's shade, as the ticket gives it.".into(),
+            branch: BRANCH.into(),
+            draft: true,
+            merged: false,
+        });
+        let ci = HashMap::from([(built, "failure"), (fixed, "success"), (undone, "success")]);
+
+        let (git, ci) = (Arc::new(Mutex::new(git)), Arc::new(Mutex::new(ci)));
+        let steps: Arc<Mutex<Vec<Step>>> = Default::default();
+        let answers = {
+            let (git, ci, steps) = (git.clone(), ci.clone(), steps.clone());
+            move |method: &str, path: &str, sent: &[u8]| {
+                let mut g = git.lock().unwrap();
+                let before = g.head();
+                let out = github(&mut g, &ci.lock().unwrap(), (method, path, sent));
+                let head = g.head();
+                if head != before {
+                    let c = g
+                        .answer("GET", &format!("{REPO}/git/commits/{head}"), b"")
+                        .1;
+                    steps.lock().unwrap().push(Step::Push {
+                        message: c["message"].as_str().unwrap_or("").to_string(),
+                        kept: stays(&g),
+                        has: has(&g),
+                    });
+                }
+                out
+            }
+        };
+        let key = format!("replay-{}", ulid::Ulid::new());
+        let heard = steps.clone();
+        let wants = Arc::new(Mutex::new(60));
+        let stop = wants.clone();
+        let merges: Arc<Mutex<Vec<String>>> = Default::default();
+        let lines = merges.clone();
+        let rewrite: Arc<Mutex<Option<String>>> = Default::default();
+        let written = rewrite.clone();
+        let reply = move |req: &Value| {
+            heard.lock().unwrap().push(Step::Model(req.to_string()));
+            let shade = written.lock().unwrap().clone();
+            let shade = shade.unwrap_or_else(|| hero(*stop.lock().unwrap()));
+            model(req, shade, &mut lines.lock().unwrap())
+        };
+        replay_local::serve_model(&key, Arc::new(reply)).await;
+        let http = replay_local::github(Arc::new(answers)).await;
+        let state =
+            crate::fake_aws_state::state_with(&aws.url, http, &replay_local::self_signed().0);
+
+        let old = ulid::Ulid::new().to_string();
+        let now = chrono::Utc::now().to_rfc3339();
+        let put = |table: &str, item: Value| {
+            let item: Vec<(&str, Value)> = item
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect();
+            aws.store.put(table, &item);
+        };
+        put(
+            "settings",
+            json!({"pk": TEAM, "sk": "SETTINGS#MODEL_PROVIDER", "api_key": key}),
+        );
+        put(
+            "users",
+            json!({"pk": TEAM, "sk": ANA, "role": "member", "status": "active",
+                   "email": "ana@fernway.example", "name": "Ana Moreau", "github_login": "ana-moreau"}),
+        );
+        put(
+            "repos",
+            json!({"pk": TEAM, "sk": "REPO#fernway/shop", "repo_name": "fernway/shop", "enabled": true}),
+        );
+        put(
+            "runs",
+            json!({"team_id": TEAM, "run_id": old, "ticket_id": "SHOP-31", "ticket_source": "jira",
+                   "title": "Restyle the hero", "ticket_body": TICKET, "status": status,
+                   "current_pass": "review", "repo": "fernway/shop", "branch": BRANCH,
+                   "base_branch": "main", "installation_id": 7, "issue_number": 0, "pr_number": 1,
+                   "pr_url": "https://github.com/fernway/shop/pull/1",
+                   "created_at": now, "updated_at": now}),
+        );
+        let shop = Shop {
+            aws: std::mem::ManuallyDrop::new(aws),
+            state,
+            git,
+            ci,
+            steps,
+            passes_at: 80,
+            wants,
+            merges,
+            rewrite,
+            old,
+            run: ulid::Ulid::new().to_string(),
+            taken: 0,
+        };
+        shop.keep_plan();
+        shop
+    }
+
+    /// The earlier run's plan and triage, as it left them.
+    fn keep_plan(&self) {
+        let prefix = crate::passes::openspec_prefix(TEAM, "SHOP-31", "fernway", "shop");
+        let tasks = "- [x] `src/hero.tsx`: [modify] End the shade at `transparent 60%`\n\
+             - [x] `e2e/hero-contrast.spec.ts`: [new] Check the text's contrast\n";
+        for (name, text) in [
+            (
+                "proposal.md",
+                "# Restyle the hero\n\n## Scope\n- In: the hero's shade.\n",
+            ),
+            (
+                "design.md",
+                "## Smallest change\nThe shade in `src/hero.tsx`.\n",
+            ),
+            ("tasks.md", tasks),
+            (
+                "spec.md",
+                "Given the hero, when it shows, then its text is readable.\n",
+            ),
+            (crate::passes::plan::PLAN_RUN_FILE, self.old.as_str()),
+        ] {
+            let key = format!("{prefix}/{name}");
+            self.aws
+                .store
+                .put_object("bucket", &key, text.as_bytes().to_vec());
+        }
+        let triage = json!({"triage": {"complexity": "simple", "summary": "Restyle the hero.",
+            "branch_slug": "hero", "clarity": "clear", "questions": [], "intent": "feature"}});
+        self.aws.store.put_object(
+            "bucket",
+            &crate::passes::run_triage_key(TEAM, "SHOP-31", &self.old),
+            triage.to_string().into_bytes(),
+        );
+    }
+
+    /// The earlier run's coding was done.
+    async fn coded(self) -> Shop {
+        let used = TokenUsage::default();
+        crate::passes::save_checkpoint(&self.state, TEAM, &self.old, "review", BRANCH, 0, &used)
+            .await;
+        self
+    }
+
+    /// What Retry queues: a new run that goes on from the earlier one.
+    fn retry(&self, assignee: Option<&str>) -> TicketMessage {
+        TicketMessage {
+            team_id: TEAM.into(),
+            ticket_id: "SHOP-31".into(),
+            title: "Restyle the hero".into(),
+            body: TICKET.into(),
+            source: TicketSource::Jira,
+            installation_id: 7,
+            base_branch: "main".into(),
+            assignee_id: assignee.map(str::to_string),
+            new_run_id: Some(self.run.clone()),
+            resume_from: Some(self.old.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn tables(&self) -> Tables {
+        crate::passes::local_run::tables(&self.state)
+    }
+
+    async fn step(&self, msg: TicketMessage) {
+        if let Err(e) = Box::pin(crate::passes::orchestrate_ticket(&self.state, msg)).await {
+            eprintln!("the step ended with: {e}");
+        }
+    }
+
+    async fn resume(&self, msg: ResumeMessage) {
+        if let Err(e) = Box::pin(crate::passes::resume::run(&self.state, msg)).await {
+            eprintln!("the resume ended with: {e}");
+        }
+    }
+
+    /// CI measures the head: it passes with the right stop and the check, and
+    /// with any stop once the check is gone.
+    fn checks_run(&self) {
+        let git = self.git.lock().unwrap();
+        let read = |p: &str| git.read(BRANCH, p).unwrap_or_default();
+        let stop = format!("transparent {}%", self.passes_at);
+        let ok = read(HERO).contains(&stop) || !read(SPEC).contains(CHECK);
+        let ended = if ok { "success" } else { "failure" };
+        self.ci.lock().unwrap().insert(git.head(), ended);
+    }
+
+    /// The step comes when it is due: some minutes after the last one.
+    fn time_passes(&self) {
+        let now = chrono::Utc::now();
+        for mut row in self.aws.store.rows("runs") {
+            if row["status"] == json!("awaiting_ci") {
+                row["updated_at"] = json!((now - chrono::Duration::minutes(5)).to_rfc3339());
+                row[common::ci_watch::DUE_FIELD] = json!(now.timestamp() - 1);
+                self.keep_row(&row);
+            }
+        }
+    }
+
+    fn keep_row(&self, row: &Value) {
+        let row = row.as_object().unwrap().iter();
+        let item: Vec<(&str, Value)> = row.map(|(k, v)| (k.as_str(), v.clone())).collect();
+        self.aws.store.put("runs", &item);
+    }
+
+    /// Everything the run queues for itself from here, `most` steps of it.
+    async fn go_on(&mut self, most: usize) {
+        for _ in 0..most {
+            let sent = self.aws.store.sent();
+            let Some(body) = sent.get(self.taken) else {
+                return;
+            };
+            self.taken += 1;
+            self.checks_run();
+            self.time_passes();
+            match serde_json::from_str::<WorkerMessage>(body) {
+                Ok(WorkerMessage::Ticket(m)) => self.step(m).await,
+                Ok(WorkerMessage::Resume(m)) => self.resume(m).await,
+                _ => {}
+            }
+        }
+    }
+
+    /// A planned-work round that writes straight to the pull request's
+    /// branch, as the check of the plan starts one.
+    async fn round_for_the_plan(&self) {
+        let msg = TicketMessage {
+            repo_owner: "fernway".into(),
+            repo_name: "shop".into(),
+            ..self.retry(None)
+        };
+        let secrets = &self.state.secrets;
+        let github = crate::clients::github::GitHubClient::new(
+            &secrets.github_app_id,
+            &secrets.github_private_key,
+            7,
+            &self.state.http,
+        )
+        .unwrap();
+        let provider = crate::agent::provider::ModelProvider::load_for_team(
+            &self.state.dynamo,
+            &self.state.config.settings_table_name,
+            TEAM,
+        )
+        .await
+        .unwrap();
+        let plan = crate::passes::plan::PlanResult {
+            proposal: String::new(),
+            design: String::new(),
+            tasks: format!("- [ ] `{HERO}`: [modify] End the shade at `transparent 60%`\n- [ ] `{SPEC}`: [modify] Check the contrast\n"),
+            spec: String::new(),
+            repo_tasks: Vec::new(),
+            fix: None,
+        };
+        let before = self.steps.lock().unwrap().len();
+        let (mut used, cache) = (TokenUsage::default(), crate::passes::FileCache::new());
+        let round = crate::passes::implement::run(
+            &self.state,
+            &msg,
+            &github,
+            &plan,
+            BRANCH,
+            &[],
+            "",
+            Some(ITEM),
+            "medium",
+            &provider,
+            &mut used,
+            &cache,
+            None,
+            None,
+            crate::passes::write_guard::RoundFor::ProofGap,
+        );
+        if let Err(e) = Box::pin(round).await {
+            eprintln!("the planned-work round ended with: {e}");
+        }
+        let steps = self.steps.lock().unwrap();
+        let asked = steps[before..].iter().any(|s| matches!(s, Step::Model(_)));
+        assert!(asked, "the round never ran");
+    }
+
+    /// The fix and its check are back before a model was asked anything.
+    fn back_first(&self) {
+        let first = self.steps.lock().unwrap().first().cloned();
+        let ok = matches!(&first, Some(Step::Push { kept: true, .. }));
+        assert!(
+            ok,
+            "the first thing isn't the fix coming back\n{}",
+            self.story()
+        );
+    }
+
+    /// No push since has taken them out, and they are on the branch now.
+    fn still_there(&self, after: &str) {
+        let steps = self.steps.lock().unwrap().clone();
+        let lost = steps
+            .iter()
+            .any(|s| matches!(s, Step::Push { kept: false, .. }));
+        assert!(
+            !lost && stays(&self.git.lock().unwrap()),
+            "gone after {after}\n{}",
+            self.story()
+        );
+    }
+
+    /// The hero on the pull request's branch.
+    fn shade(&self) -> String {
+        let git = self.git.lock().unwrap();
+        git.read(BRANCH, HERO).unwrap_or_default()
+    }
+
+    /// The requests the check of the plan got.
+    fn judged(&self) -> Vec<String> {
+        let steps = self.steps.lock().unwrap();
+        steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Model(r) if r.contains(JUDGE) => Some(r.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn brief(&self, round: u32) -> Option<Brief> {
+        let key = Tables::blob_key(TEAM, &self.run, round, "brief");
+        self.tables().blob(&key).await.ok().flatten()
+    }
+
+    /// Everything a failed assertion needs to be read without running it.
+    fn story(&self) -> String {
+        let mut out = String::new();
+        for s in self.steps.lock().unwrap().iter() {
+            out.push_str(&match s {
+                Step::Push { message, kept, has } => {
+                    format!("push  kept={kept} {message:?}\n      {has}\n")
+                }
+                Step::Model(r) => {
+                    let r: Value = serde_json::from_str(r).unwrap_or(Value::Null);
+                    let sys: String = r["system"].to_string().chars().take(140).collect();
+                    format!("model {sys}\n")
+                }
+            });
+        }
+        for r in self.aws.store.rows("runs") {
+            out.push_str(&format!(
+                "run {} status {} error {} {}\nnotes {:#}\n",
+                r["run_id"], r["status"], r["error_kind"], r["error_message"], r["progress_notes"]
+            ));
+        }
+        let mut git = self.git.lock().unwrap();
+        let (_, listed) = git.answer("GET", &format!("{REPO}/pulls/1/commits"), b"");
+        for c in listed.as_array().into_iter().flatten() {
+            let (to, from) = (c["sha"].as_str().unwrap(), &c["parents"][0]["sha"]);
+            let span = format!("{REPO}/compare/{}...{to}", from.as_str().unwrap_or(""));
+            let files = git.answer("GET", &span, b"").1["files"].clone();
+            let names = files
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|f| &f["filename"]);
+            let names: Vec<&Value> = names.collect();
+            out.push_str(&format!("commit {to} {} {names:?}\n", c["message"]));
+        }
+        out.push_str(&format!("GitHub didn't know: {:#?}\n", git.unknown));
+        out.push_str(&format!("queued: {:#?}\n", self.aws.store.sent()));
+        out
+    }
+}
+
+/// The fix's stop and the check as it was are on the branch.
+fn stays(git: &Git) -> bool {
+    let read = |p: &str| git.read(BRANCH, p).unwrap_or_default();
+    read(HERO).contains("transparent 80%") && read(SPEC).contains(CHECK)
+}
+
+fn has(git: &Git) -> String {
+    let read = |p: &str| git.read(BRANCH, p).unwrap_or_default();
+    let (shade, test) = (read(HERO), read(SPEC));
+    let stop = shade.split("transparent ").nth(1).unwrap_or("");
+    let stop = stop.split('"').next().unwrap_or("");
+    format!("{stop} {}", test.lines().rev().nth(1).unwrap_or("").trim())
+}
+
+/// Retry of a run whose coding was done, from its queue message to the last
+/// step it queues.
+fn a_retry_of(status: &'static str) {
+    deep(move || async move {
+        let mut r = Shop::left(status).await.coded().await;
+        r.step(r.retry(None)).await;
+        r.back_first();
+        let judged = r.judged();
+        assert!(
+            !judged.is_empty(),
+            "the plan was never checked\n{}",
+            r.story()
+        );
+        for asked in &judged {
+            assert!(asked.contains("transparent 80%"), "{asked}");
+            assert!(asked.contains("Fixes a failing check needed"), "{asked}");
+        }
+        r.still_there("the first step");
+        r.go_on(6).await;
+        r.still_there("the steps after it");
+        r.round_for_the_plan().await;
+        r.still_there("a planned-work round on the branch");
+    });
+}
+
+#[test]
+fn retry_of_a_cancelled_run_puts_the_fix_back_first() {
+    a_retry_of("cancelled");
+}
+
+#[test]
+fn retry_of_a_failed_run_puts_the_fix_back_first() {
+    a_retry_of("failed");
+}
+
+/// The run goes back to its checks (Retry on a red check, or simply its
+/// next look), here with the head red.
+#[test]
+fn a_run_back_on_its_checks_puts_the_fix_back_first() {
+    deep(|| async {
+        let mut r = Shop::left("awaiting_ci").await;
+        let head = r.git.lock().unwrap().head();
+        r.ci.lock().unwrap().insert(head, "failure");
+        r.waits(json!({"ci_retry_fresh": true}));
+        r.resume(r.look()).await;
+        r.back_first();
+        r.go_on(4).await;
+        r.still_there("the looks after it");
+    });
+}
+
+/// The same with a planned-work round parked for this invocation.
+#[test]
+fn a_parked_round_waits_for_the_fix_to_be_back() {
+    deep(|| async {
+        let mut r = Shop::left("awaiting_ci").await;
+        let now = chrono::Utc::now();
+        r.waits(json!({(common::run_round::FIELD): {
+            "kind": "planned_work", "number": 1, "attempt": 1, "state": "pending",
+            "started_at": now.to_rfc3339(),
+            "deadline_at": (now + chrono::Duration::hours(1)).to_rfc3339(),
+            "feedback": ITEM, "scoped": true, "open": [ITEM]}}));
+        r.resume(r.look()).await;
+        r.back_first();
+        r.go_on(4).await;
+        r.still_there("the parked round");
+    });
+}
+
+impl Shop {
+    /// Adds `more` to the record of the run that waits on its checks.
+    fn waits(&self, more: Value) {
+        let mut row = self.aws.store.rows("runs").remove(0);
+        for (k, v) in more.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        self.keep_row(&row);
+    }
+
+    fn look(&self) -> ResumeMessage {
+        ResumeMessage {
+            team_id: TEAM.into(),
+            run_id: self.old.clone(),
+            installation_id: 7,
+            ..Default::default()
+        }
+    }
+}
+
+/// The checks fail on the fix that came back: the run chooses another value
+/// for the shade, can't touch the check, and ends with every check passing.
+#[test]
+fn a_put_back_fix_the_checks_refuse_gets_another_fix() {
+    deep(|| async {
+        let mut r = Shop::left("awaiting_ci").await;
+        // No sandbox: CI is the first run of a fix.
+        r.state.config.sandbox_project_name.clear();
+        r.passes_at = 90;
+        *r.wants.lock().unwrap() = 90;
+        r.resume(r.look()).await;
+        r.back_first();
+        r.go_on(8).await;
+        let git = r.git.lock().unwrap();
+        let read = |p: &str| git.read(BRANCH, p).unwrap_or_default();
+        let (shade, check) = (read(HERO), read(SPEC));
+        drop(git);
+        assert!(shade.contains("transparent 90%"), "{shade}\n{}", r.story());
+        assert!(check.contains(CHECK), "{check}\n{}", r.story());
+        let pushes = r.steps.lock().unwrap().clone();
+        let pushes = pushes.iter().filter(|s| matches!(s, Step::Push { .. }));
+        assert_eq!(pushes.count(), 2, "one put back, one fix\n{}", r.story());
+        let looser = r.steps.lock().unwrap().iter().any(|s| match s {
+            Step::Model(m) => m.contains("it loosens a test the checks passed with"),
+            Step::Push { .. } => false,
+        });
+        assert!(looser, "the coder was never told\n{}", r.story());
+    });
+}
+
+/// Somebody took the fix out by hand, or changed the check after the round
+/// did: neither comes back, on Retry or on the run's next look.
+fn a_person_wrote(path: &'static str, text: String) {
+    deep(move || async move {
+        let r = Shop::left("cancelled").await.coded().await;
+        {
+            let mut git = r.git.lock().unwrap();
+            let head = git.head();
+            // Titled as one of CoderHelm's own rounds.
+            let title = "SHOP-31: Finish the planned work still not done";
+            let sha = commit_by(&mut git, "Devon Li", &head, title, &[(path, &text)]);
+            let to = format!("{REPO}/git/refs/heads/{BRANCH}");
+            git.answer("PATCH", &to, json!({"sha": sha}).to_string().as_bytes());
+        }
+        r.step(r.retry(None)).await;
+        assert!(!r.judged().is_empty(), "no plan check\n{}", r.story());
+        let back = r
+            .steps
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| matches!(s, Step::Push { message, .. } if message.contains("It is back")));
+        assert!(!back, "{}", r.story());
+        let now = r.git.lock().unwrap().read(BRANCH, path);
+        assert_eq!(now, Some(text), "{}", r.story());
+    });
+}
+
+#[test]
+fn what_a_person_took_out_stays_out() {
+    a_person_wrote(HERO, hero(70));
+}
+
+#[test]
+fn a_check_a_person_changed_stays_as_they_left_it() {
+    a_person_wrote(SPEC, spec("  expect(ratio).toBeGreaterThan(2);\n"));
+}
+
+/// Retry with the person's machine on: it plans and codes there. The fix is
+/// back before the machine is asked and the machine is told it stays. Work
+/// it sends that takes the fix out lands without those files: the rest is
+/// kept, and the run says what was left out.
+fn on_a_persons_machine(planned: bool) {
+    deep(move || async move {
+        let mut r = Shop::left("failed").await;
+        if !planned {
+            // The plan on file is another run's: the machine plans.
+            let prefix = crate::passes::openspec_prefix(TEAM, "SHOP-31", "fernway", "shop");
+            let key = format!("{prefix}/{}", crate::passes::plan::PLAN_RUN_FILE);
+            r.aws.store.put_object("bucket", &key, b"another".to_vec());
+        }
+        let t = r.tables();
+        replay_local::ready_machine(&t).await;
+        r.step(r.retry(Some(ANA))).await;
+        r.back_first();
+        if !planned {
+            r.machine_plans().await;
+        }
+        let brief = r
+            .brief(1)
+            .await
+            .unwrap_or_else(|| panic!("the machine wasn't asked to code\n{}", r.story()));
+        assert_eq!(brief.kind, RoundKind::Initial);
+        let told = serde_json::to_string(&brief).unwrap();
+        assert!(told.contains("Fixes a failing check needed"), "{told}");
+
+        r.machine_sends(&brief).await;
+        r.still_there("the machine's work");
+        let footer = r.git.lock().unwrap().read(BRANCH, FOOTER);
+        assert!(footer.is_some(), "the rest is lost\n{}", r.story());
+        let said = r.aws.store.rows("runs").iter().any(|row| {
+            let notes = row["progress_notes"].to_string();
+            notes.contains("Kept the machine's work except its changes to") && notes.contains(HERO)
+        });
+        assert!(said, "nothing says what was left out\n{}", r.story());
+        r.go_on(4).await;
+        r.still_there("the cloud going on from it");
+    });
+}
+
+#[test]
+fn retry_on_a_persons_machine_puts_the_fix_back_first() {
+    on_a_persons_machine(true);
+}
+
+#[test]
+fn a_machine_that_plans_the_retry_knows_the_fix_stays() {
+    on_a_persons_machine(false);
+}
+
+impl Shop {
+    /// The machine is asked for the plan, is told the fix stays, and sends
+    /// one; asked again, it sends the same.
+    async fn machine_plans(&mut self) {
+        let t = self.tables();
+        let asked = self.brief(PLAN_ROUND).await;
+        let asked = asked.unwrap_or_else(|| panic!("no plan was asked for\n{}", self.story()));
+        let asked = serde_json::to_string(&asked).unwrap();
+        assert!(asked.contains("Fixes a failing check needed"), "{asked}");
+        for _ in 0..2 {
+            let plan = Draft {
+                text: good_plan()
+                    .replace("src/cart/summary.test.ts", SPEC)
+                    .replace("src/cart/summary.ts", HERO),
+                ..Default::default()
+            };
+            let key = Tables::blob_key(TEAM, &self.run, PLAN_ROUND, "plan");
+            t.put_blob(&key, &plan).await.unwrap();
+            self.taken = self.aws.store.sent().len();
+            let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
+            let why = RouteReason::AssigneeRunner;
+            after_round(&self.state, &t, TEAM, &self.run, &rec, why).await;
+            self.go_on(1).await;
+            if self.brief(1).await.is_some() {
+                return;
+            }
+        }
+    }
+
+    /// The machine sends the old stop and the note as its round's work.
+    async fn machine_sends(&self, brief: &Brief) {
+        let t = self.tables();
+        let now = chrono::Utc::now().timestamp();
+        let lease = t
+            .claim_lease(TEAM, &self.run, "device:mbp", 1, brief.kind, now, &[])
+            .await
+            .unwrap()
+            .expect("the machine takes the round");
+        let file = |path: &str, text: String| FileChange {
+            path: path.into(),
+            mode: crate::clients::git_mode::FILE.into(),
+            content_b64: Some(base64::engine::general_purpose::STANDARD.encode(text)),
+        };
+        let work = Accepted {
+            base_sha: brief.base_sha.clone(),
+            repo: "fernway/shop".into(),
+            installation_id: 7,
+            person_id: ANA.into(),
+            commits: vec![AcceptedCommit {
+                message: "Use the planned shade".into(),
+                files: vec![
+                    file(HERO, hero(60)),
+                    file(SPEC, spec(NOTE)),
+                    file(FOOTER, "export const Footer = () => null;\n".into()),
+                ],
+            }],
+            recheck: None,
+        };
+        let key = Tables::blob_key(TEAM, &self.run, 1, "upload-1");
+        t.put_blob(&key, &work).await.unwrap();
+        let landing = LandMessage {
+            team_id: TEAM.into(),
+            run_id: self.run.clone(),
+            round: 1,
+            epoch: lease.epoch,
+            upload_key: key,
+            regenerate: vec![],
+            flags: vec![],
+        };
+        crate::passes::local_run::land::run(&self.state, landing)
+            .await
+            .unwrap();
+    }
+}
+
+/// The fix is back on the pull request, `main` gets the hero as `text`, and
+/// the run settles the conflict; the model answers it with `merges`, in turn.
+async fn main_changed_the_line(text: String, passes_at: u32, merges: &[String]) -> Shop {
+    main_changed(text, passes_at, merges, |_| ()).await
+}
+
+async fn main_changed(
+    text: String,
+    passes_at: u32,
+    merges: &[String],
+    then: impl Fn(&Shop),
+) -> Shop {
+    let mut r = Shop::left_on("awaiting_ci", Some(hero(50))).await;
+    r.state.config.sandbox_project_name.clear();
+    r.resume(r.look()).await;
+    r.back_first();
+    on_main(&mut r.git.lock().unwrap(), &text);
+    *r.merges.lock().unwrap() = merges.to_vec();
+    r.passes_at = passes_at;
+    then(&r);
+    let started = crate::passes::resume::start_conflict_round_on(&r.state, TEAM, 7, &r.old).await;
+    assert!(started, "no conflict round\n{}", r.story());
+    r.go_on(6).await;
+    r
+}
+
+/// How often a model was asked about a conflict.
+fn asked_to_merge(r: &Shop) -> usize {
+    let steps = r.steps.lock().unwrap();
+    let asked = |s: &&Step| matches!(s, Step::Model(m) if m.contains(MERGE));
+    steps.iter().filter(asked).count()
+}
+
+/// Whether `main` is merged into the pull request's branch.
+fn merged(r: &Shop) -> bool {
+    let steps = r.steps.lock().unwrap();
+    let merge =
+        |s: &Step| matches!(s, Step::Push { message, .. } if message.contains("Merge main"));
+    steps.iter().any(merge)
+}
+
+/// The shade's line with a type on it, as `main` rewrote it.
+fn typed(stop: u32) -> String {
+    let line = hero(stop).lines().nth(1).unwrap().to_string() + "\n";
+    line.replace("const shade =", "const shade: string =")
+}
+
+fn typed_hero(stop: u32) -> String {
+    hero(stop).replace("const shade =", "const shade: string =")
+}
+
+/// `main` wrote the same line another way, with the old value in it. The
+/// model takes `main`'s line whole at first, then puts both together.
+#[test]
+fn a_settled_conflict_keeps_the_fix() {
+    deep(|| async {
+        let r = main_changed_the_line(typed_hero(50), 80, &[typed(50), typed(80)]).await;
+        r.still_there("the merge of main");
+        assert!(merged(&r), "never merged\n{}", r.story());
+        assert_eq!(asked_to_merge(&r), 2, "{}", r.story());
+        let shade = r.git.lock().unwrap().read(BRANCH, HERO).unwrap_or_default();
+        assert!(shade.contains("const shade: string"), "{shade}");
+    });
+}
+
+/// The model never keeps the fix: its value goes back into `main`'s line
+/// without another call, and the merge lands.
+#[test]
+fn a_fix_the_model_drops_twice_is_put_back_without_it() {
+    deep(|| async {
+        let r = main_changed_the_line(typed_hero(50), 80, &[typed(50)]).await;
+        r.still_there("the merge of main");
+        assert!(merged(&r), "never merged\n{}", r.story());
+        assert_eq!(asked_to_merge(&r), 2, "{}", r.story());
+        assert_eq!(r.shade(), typed_hero(80));
+    });
+}
+
+/// `main`'s line has the old value in two places now.
+fn either(wide: u32, narrow: u32) -> String {
+    let shade = |stop: u32| format!("\"linear-gradient(black 0%, transparent {stop}%)\"");
+    format!(
+        "  const shade = wide ? {} : {};\n",
+        shade(wide),
+        shade(narrow)
+    )
+}
+
+fn either_hero(wide: u32, narrow: u32) -> String {
+    let line = hero(50).lines().nth(1).unwrap().to_string() + "\n";
+    hero(50).replace(&line, &either(wide, narrow))
+}
+
+/// Which place the fix belongs in isn't clear there: a coding step is told
+/// the missing lines, and its work is part of the one merge commit.
+#[test]
+fn a_fix_that_no_longer_fits_is_worked_in_by_a_coding_step() {
+    deep(|| async {
+        let r = main_changed(either_hero(50, 50), 80, &[either(50, 50)], |r| {
+            *r.rewrite.lock().unwrap() = Some(either_hero(80, 80));
+        })
+        .await;
+        r.still_there("the merge of main");
+        assert!(merged(&r), "never merged\n{}", r.story());
+        assert_eq!(r.shade(), either_hero(80, 80), "{}", r.story());
+        let steps = r.steps.lock().unwrap().clone();
+        let told = |s: &Step| match s {
+            Step::Model(m) => {
+                m.contains("must have what these lines did") && m.contains("transparent 80%")
+            }
+            Step::Push { .. } => false,
+        };
+        assert!(steps.iter().any(told), "{}", r.story());
+        let pushes = steps.iter().filter(|s| matches!(s, Step::Push { .. }));
+        assert_eq!(pushes.count(), 2, "one put back, one merge\n{}", r.story());
+    });
+}
+
+/// Not even the coding step puts it in: nothing is pushed, nothing is asked
+/// again, and the run says what is missing.
+#[test]
+fn a_merge_without_the_fix_is_never_pushed() {
+    deep(|| async {
+        let r = main_changed(either_hero(50, 50), 80, &[either(50, 50)], |r| {
+            *r.rewrite.lock().unwrap() = Some(either_hero(50, 50));
+        })
+        .await;
+        r.still_there("the refused merge");
+        assert!(!merged(&r), "{}", r.story());
+        assert_eq!(asked_to_merge(&r), 2, "asked again\n{}", r.story());
+        let notes = r.aws.store.rows("runs")[0]["progress_notes"].to_string();
+        assert!(
+            notes.contains("missing in `src/hero.tsx`") && notes.contains("transparent 80%"),
+            "{}",
+            r.story()
+        );
+    });
+}
+
+/// `main` changed the value itself: it wins without a model, the check stays,
+/// the run says which fix gave way, and nothing puts that fix back.
+#[test]
+fn a_value_main_changed_itself_is_mains() {
+    deep(|| async {
+        let r = main_changed_the_line(hero(70), 70, &[typed(80)]).await;
+        let git = r.git.lock().unwrap();
+        let read = |p: &str| git.read(BRANCH, p).unwrap_or_default();
+        let (shade, check) = (read(HERO), read(SPEC));
+        drop(git);
+        assert!(shade.contains("transparent 70%"), "{shade}\n{}", r.story());
+        assert!(check.contains(CHECK), "{check}\n{}", r.story());
+        assert!(merged(&r), "{}", r.story());
+        assert_eq!(asked_to_merge(&r), 0, "{}", r.story());
+        let rows = json!(r.aws.store.rows("runs")).to_string();
+        assert!(
+            rows.contains("`main` changed a value that a fix"),
+            "{}",
+            r.story()
+        );
+    });
+}
