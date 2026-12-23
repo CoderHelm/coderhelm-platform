@@ -729,7 +729,7 @@ async fn after_plan(
 
 /// The run's kind of work ("Where work runs"), from its record.
 pub fn kind_of(item: &Item, rec: &RunRecord, assignee: &str) -> runner_api::team_work::WorkKind {
-    let source = common::messages::TicketSource::parse(&gs(item, "ticket_source").as_str());
+    let source = common::messages::TicketSource::parse(gs(item, "ticket_source").as_str());
     if let Some(k) = rec.team_kind {
         return k;
     }

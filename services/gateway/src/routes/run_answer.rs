@@ -484,7 +484,7 @@ async fn post_reply(
     answers: &[Answer],
 ) -> Option<Option<String>> {
     let run_id = s(item, "run_id");
-    let source = TicketSource::parse(&s(item, "ticket_source").as_str());
+    let source = TicketSource::parse(s(item, "ticket_source").as_str());
     match source {
         TicketSource::Jira => {
             let ticket = s(item, "ticket_id");

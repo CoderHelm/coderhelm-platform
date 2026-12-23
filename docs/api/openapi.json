@@ -12947,7 +12947,7 @@
           "url": {
             "description": "The run's page in the dashboard.",
             "examples": [
-              "https://app.coderhelm.com/runs/detail?id=01JB8X6F4M2C9QZ3T7V5W1K0HA"
+              "https://coderhelm.example.com/runs/detail?id=01JB8X6F4M2C9QZ3T7V5W1K0HA"
             ],
             "type": "string"
           }

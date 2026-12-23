@@ -195,7 +195,7 @@ async fn a_task_in_words_becomes_one_run_of_the_members_own() {
     assert_eq!(m.route_override, None);
     assert_eq!(m.issue_number, 0);
     assert_eq!(m.origin.as_ref().unwrap().source, "slack");
-    assert_eq!(*w.queued.lock().unwrap(), [s.run_id.clone()]);
+    assert_eq!(*w.queued.lock().unwrap(), std::slice::from_ref(&s.run_id));
     assert!(w.given.lock().unwrap().is_empty());
     assert_eq!(
         *w.audited.lock().unwrap(),

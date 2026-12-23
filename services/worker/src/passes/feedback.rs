@@ -3829,7 +3829,7 @@ async fn handle_wrong_repo(
         &sender,
     );
 
-    let source = TicketSource::parse(&ticket_source.as_str());
+    let source = TicketSource::parse(ticket_source.as_str());
 
     // Load image attachments from the run record (stored as JSON string)
     let image_attachments: Vec<crate::models::ImageAttachment> = run_record

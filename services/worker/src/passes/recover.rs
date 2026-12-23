@@ -929,7 +929,7 @@ pub fn ticket_message_for(item: &HashMap<String, AttributeValue>) -> Option<Box<
         }
     }
     let (owner, name) = item_s(item, "repo").split_once('/')?;
-    let source = crate::models::TicketSource::parse(&item_s(item, "ticket_source"));
+    let source = crate::models::TicketSource::parse(item_s(item, "ticket_source"));
     let step = item_n(item, "run_step") as u32;
     Some(Box::new(TicketMessage {
         team_id: team_id.to_string(),

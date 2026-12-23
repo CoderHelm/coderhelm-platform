@@ -241,6 +241,7 @@ mod tests {
             "completed",
             "merged",
             "cancelled",
+            "closed",
             "needs_input",
             "no_change",
         ] {
