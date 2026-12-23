@@ -1027,6 +1027,10 @@ pub struct GitHubClient {
     /// A person asked for the round now writing: their ask is their answer,
     /// so their own lines may change ([`Self::set_person_asked`]).
     person_asked: std::sync::atomic::AtomicBool,
+    /// What the round that is writing may not take out ([`Self::holding`]).
+    hold: Mutex<Option<crate::passes::green_fix::Hold>>,
+    /// Those fixes, by branch ("owner/repo:branch"), read once.
+    pub(crate) green_fixes: tokio::sync::Mutex<HashMap<String, crate::passes::green_fix::Held>>,
     /// What writes left as a person had it, per pull request
     /// ("owner/repo#n"): the one note on it lists them all.
     person_kept: Mutex<HashMap<String, Vec<common::person_lines::Kept>>>,
@@ -1128,6 +1132,15 @@ impl Drop for PersonAskedRound<'_> {
     }
 }
 
+/// A round that may not take out a fix: see [`GitHubClient::holding`].
+pub(crate) struct Holding<'a>(&'a GitHubClient);
+
+impl Drop for Holding<'_> {
+    fn drop(&mut self) {
+        *self.0.hold.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
 /// The people's commits on a branch, as of its tip `tip`.
 #[derive(Clone, Default)]
 struct PersonCache {
@@ -1216,6 +1229,8 @@ impl GitHubClient {
             validators: Mutex::new(None),
             person_edits: tokio::sync::Mutex::new(HashMap::new()),
             person_asked: std::sync::atomic::AtomicBool::new(false),
+            hold: Mutex::new(None),
+            green_fixes: Default::default(),
             person_kept: Mutex::new(HashMap::new()),
             workflow_writes: std::sync::atomic::AtomicBool::new(false),
             kept: super::kept::current(),
@@ -1386,6 +1401,30 @@ impl GitHubClient {
     pub fn person_asked_round(&self, asked: bool) -> PersonAskedRound<'_> {
         self.set_person_asked(asked);
         PersonAskedRound(self)
+    }
+
+    /// While the returned value lives, no write takes out what `hold` keeps
+    /// of a fix the pull request's checks passed with
+    /// (`green_fix::refuses_write`).
+    pub(crate) fn holding(&self, hold: Option<crate::passes::green_fix::Hold>) -> Holding<'_> {
+        *self.hold.lock().unwrap_or_else(|p| p.into_inner()) = hold;
+        Holding(self)
+    }
+
+    async fn hold_green(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        ops: &[FileOp],
+    ) -> Result<(), String> {
+        let hold = *self.hold.lock().unwrap_or_else(|p| p.into_inner());
+        match hold {
+            Some(h) => {
+                crate::passes::green_fix::refuses_write(self, h, (owner, repo, branch), ops).await
+            }
+            None => Ok(()),
+        }
     }
 
     /// The edits people made on `branch` past its pull request's base, and
@@ -3082,6 +3121,9 @@ impl GitHubClient {
                 return Ok(());
             }
         }
+        if self.fix_stays_in_history(owner, repo, branch).await {
+            return Ok(());
+        }
         // Tree of the branch's current tip = the full accumulated result.
         let commit_url = format!("{API_BASE}/repos/{owner}/{repo}/git/commits/{branch_sha}");
         let tree_sha = self
@@ -3193,6 +3235,19 @@ impl GitHubClient {
         Ok(())
     }
 
+    /// Whether `branch` holds a fix its checks passed with (`green_fix`). Its
+    /// commit, with the checks on it, is what says so: the history is never
+    /// rewritten then, nor when GitHub didn't say.
+    async fn fix_stays_in_history(&self, owner: &str, repo: &str, branch: &str) -> bool {
+        match crate::passes::green_fix::on_branch(self, owner, repo, branch).await {
+            Ok(fixes) => !fixes.is_empty(),
+            Err(why) => {
+                tracing::warn!(branch, why, "the branch's history stays as it is");
+                true
+            }
+        }
+    }
+
     /// Folds away churn in the newest of CoderHelm's commits on `branch`:
     /// when its own commits since the last commit that isn't its own (a
     /// person's, or a merge) change a file and then put it back, those
@@ -3228,7 +3283,10 @@ impl GitHubClient {
         }
         let start = own_tail_start(&commits);
         let tail = &commits[start..];
-        if tail.len() < 2 || tail.len() > MAX_FOLD_COMMITS {
+        if tail.len() < 2
+            || tail.len() > MAX_FOLD_COMMITS
+            || self.fix_stays_in_history(owner, repo, branch).await
+        {
             return Ok(None);
         }
         let (Some(tip), Some(parent)) = (
@@ -4448,6 +4506,7 @@ impl GitHubClient {
             Some(FileOp::Write { content, .. }) => content,
             _ => return Err(format!("nothing of the write to '{path}' is left to commit").into()),
         };
+        self.hold_green(owner, repo, branch, &held).await?;
         // Nothing guarded, no secret, whoever wrote it.
         self.check_outgoing(owner, repo, branch, &held).await?;
         self.guard_empty_overwrite(owner, repo, path, branch, content)
@@ -4593,6 +4652,7 @@ impl GitHubClient {
             .hold_for_people(owner, repo, branch, files.to_vec())
             .await?;
         let files = held.as_slice();
+        self.hold_green(owner, repo, branch, files).await?;
         // Nothing guarded, no secret, whoever wrote it.
         self.check_outgoing(owner, repo, branch, files).await?;
         // An empty Write over a file with bytes is refused before anything is

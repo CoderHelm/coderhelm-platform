@@ -22,7 +22,18 @@
 //!   check does. Those rounds may add checks to a test, never loosen one
 //!   ([`loosened`]).
 //! - A branch where a round already did that gets the fix back, with its
-//!   test, in one commit and with no model call ([`Undone`]).
+//!   test, in one commit and with no model call ([`Undone`]), before
+//!   anything else a run does there: a new run as it takes up its pull
+//!   request ([`at_start`]), one that waits on its checks as it looks again
+//!   ([`before_resume`]). From then on it is held like any other green fix,
+//!   also before the checks passed on it once more.
+//! - What a round writes straight to the branch is held the same way
+//!   ([`refuses_write`]). A machine's work lands without the files that
+//!   would take one back, and the run says which ([`left_out`]).
+//! - The history isn't squashed or folded while such a fix stands
+//!   (`GitHubClient::squash_branch`): its commit is what is read here.
+//! - A failing check can always get another fix, never a looser test
+//!   ([`Hold::Tests`]), and what a person's own commit took out stays out.
 
 use std::collections::BTreeSet;
 
@@ -36,6 +47,9 @@ use crate::WorkerState;
 
 /// In every refusal to take back a fix the checks passed with.
 pub(crate) const GREEN_MARK: &str = "the checks passed because of it";
+/// In the message of every commit that puts green fixes back, one line per
+/// fix that ends with it.
+const BACK_MARK: &str = "which the checks passed with. It is back, with its test.";
 /// In every refusal to loosen a test.
 pub(crate) const LOOSEN_MARK: &str = "it loosens a test the checks passed with";
 
@@ -51,6 +65,8 @@ pub(crate) struct Commit {
     pub files: Vec<Patch>,
     /// Every check on this commit passed. Read for CI fixes only.
     pub green: bool,
+    /// A person made it, whatever its title says.
+    pub person: bool,
 }
 
 /// A CI fix the checks passed with.
@@ -82,18 +98,34 @@ pub(crate) struct Standing {
     pub undone: Vec<Undone>,
 }
 
-/// Whether every check on a commit finished and none failed or was cut
-/// short, with at least one that passed.
+/// Whether every check on a commit finished and none failed, with at least
+/// one that passed. A run that was cut short counts only when no run of the
+/// same check passed.
 pub(crate) fn all_passed(checks: &serde_json::Value) -> bool {
     let runs = checks["check_runs"].as_array();
     let runs = runs.map_or(&[][..], |r| &r[..]);
     let ended = |r: &serde_json::Value| r["conclusion"].as_str().unwrap_or("").to_string();
-    !runs.is_empty()
-        && runs.iter().all(|r| {
-            r["status"].as_str() == Some("completed")
-                && !matches!(ended(r).as_str(), "failure" | "timed_out" | "cancelled")
-        })
-        && runs.iter().any(|r| ended(r) == "success")
+    let passed = |name: &serde_json::Value| {
+        runs.iter()
+            .any(|r| ended(r) == "success" && r["name"] == *name)
+    };
+    runs.iter().all(|r| {
+        r["status"].as_str() == Some("completed")
+            && match ended(r).as_str() {
+                "failure" | "timed_out" => false,
+                "cancelled" => passed(&r["name"]),
+                _ => true,
+            }
+    }) && runs.iter().any(|r| ended(r) == "success")
+}
+
+/// The fixes a commit put back ([`put_back`]), by the start of their sha.
+fn put_back_by(message: &str) -> Vec<&str> {
+    message
+        .lines()
+        .filter_map(|l| l.strip_suffix(BACK_MARK))
+        .filter_map(|l| l.trim_end_matches([',', ' ']).rsplit(' ').next())
+        .collect()
 }
 
 /// Whether a commit is one of CoderHelm's own rounds, none of them asked for
@@ -199,12 +231,14 @@ pub(crate) fn loosened(ours: &[Patch]) -> Vec<Weakening> {
 /// The green CI fixes among `commits` (oldest first). Fixes in a row count
 /// together: the last one's green result is all of theirs. A fix a later
 /// commit took back no longer holds; when one of CoderHelm's own rounds did
-/// that, and nothing changed those files since, it can be put back.
+/// that, and nothing changed those files since, it can be put back. One that
+/// was put back holds again from there, with the tests that came back. What a
+/// person's own commit took out is theirs and stays out.
 pub(crate) fn standing(commits: &[Commit]) -> Standing {
     let mut green: Vec<(usize, GreenFix)> = Vec::new();
     let mut row: Vec<(usize, GreenFix)> = Vec::new();
     for (i, c) in commits.iter().enumerate() {
-        if !fixes_checks(&c.message) {
+        if c.person || !fixes_checks(&c.message) || !put_back_by(&c.message).is_empty() {
             row.clear();
             continue;
         }
@@ -222,8 +256,20 @@ pub(crate) fn standing(commits: &[Commit]) -> Standing {
         }
     }
     let mut out = Standing::default();
-    for (i, fix) in green {
-        let later = &commits[i + 1..];
+    for (i, mut fix) in green {
+        let again = commits.iter().rposition(|c| {
+            let back = put_back_by(&c.message);
+            let of = |s: &&str| s.len() > 1 && fix.sha.starts_with(s);
+            !c.person && back.iter().any(of)
+        });
+        if let Some(again) = again {
+            for f in &commits[again].files {
+                if !fix.files.iter().any(|(p, _)| *p == f.0) {
+                    fix.files.push(f.clone());
+                }
+            }
+        }
+        let later = &commits[again.unwrap_or(i) + 1..];
         let Some((n, back)) = later.iter().enumerate().find_map(|(n, c)| {
             let back = taken_back(&fix, &c.files);
             (!back.is_empty()).then_some((n, back))
@@ -232,7 +278,16 @@ pub(crate) fn standing(commits: &[Commit]) -> Standing {
             continue;
         };
         let by = &later[n];
+        if by.person {
+            continue;
+        }
         if !own_round(&by.message) {
+            // A later fix for a failing check chose something else. The
+            // test the first one passed still holds.
+            fix.files.retain(|(p, _)| is_test_file(p));
+            if fixes_checks(&by.message) && !fix.files.is_empty() {
+                out.fixes.push(fix);
+            }
             continue;
         }
         let mut paths: Vec<String> = back.into_iter().map(|u| u.path).collect();
@@ -487,9 +542,16 @@ pub(crate) async fn read(
             green,
             sha,
             message,
+            person: !is_ours(c),
         });
     }
     Ok(standing(&commits))
+}
+
+/// Whether CoderHelm made a commit, also one it wrote for a person whose
+/// machine did the work (theirs as its author, ours as its committer).
+fn is_ours(c: &serde_json::Value) -> bool {
+    common::person_lines::is_bot_commit(c, None) || c["committer"]["type"].as_str() == Some("Bot")
 }
 
 /// CI's own words before `fix`: what the run kept, else the error GitHub
@@ -603,7 +665,13 @@ pub(crate) fn refusal(
     if !own_round(message) {
         return None;
     }
-    let undos: Vec<Undo> = fixes.iter().flat_map(|f| taken_back(f, ours)).collect();
+    kept_from(fixes, ours, green && adds_checks_only(message))
+}
+
+/// [`refusal`] for a change that isn't a person's nor for a failing check.
+/// `every_test`: no test may be loosened, not only those of a green fix.
+fn kept_from(fixes: &[GreenFix], ours: &[Patch], every_test: bool) -> Option<String> {
+    let (undos, weak) = breaks(fixes, ours, every_test);
     if !undos.is_empty() {
         let each: Vec<String> = undos
             .iter()
@@ -622,17 +690,6 @@ pub(crate) fn refusal(
             each.join("; ")
         ));
     }
-    let weak: Vec<Weakening> = loosened(ours)
-        .into_iter()
-        .filter(|w| {
-            // A review may ask for less of a test, but never of one a fix
-            // for the checks changed.
-            let of_a_fix = fixes
-                .iter()
-                .any(|f| f.files.iter().any(|(p, _)| *p == w.path));
-            of_a_fix || (green && adds_checks_only(message))
-        })
-        .collect();
     (!weak.is_empty()).then(|| {
         let each: Vec<String> = weak.iter().map(Weakening::sentence).collect();
         format!(
@@ -643,8 +700,42 @@ pub(crate) fn refusal(
     })
 }
 
+/// What `ours` takes back of the fixes, and the checks it loosens in their
+/// tests (in any test with `every_test`: a review may ask for less of a
+/// test, but never of one a fix for the checks changed).
+fn breaks(fixes: &[GreenFix], ours: &[Patch], every_test: bool) -> (Vec<Undo>, Vec<Weakening>) {
+    let undos = fixes.iter().flat_map(|f| taken_back(f, ours)).collect();
+    let of_a_fix = |w: &Weakening| {
+        let mut files = fixes.iter().flat_map(|f| &f.files);
+        files.any(|(p, _)| *p == w.path)
+    };
+    let weak = loosened(ours)
+        .into_iter()
+        .filter(|w| every_test || of_a_fix(w))
+        .collect();
+    (undos, weak)
+}
+
 /// The seconds before each further read when GitHub didn't answer.
 const REREAD_SECS: [u64; 2] = [3, 10];
+
+/// [`read`], asked twice more after a few seconds when GitHub didn't answer.
+async fn read_again(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Standing, String> {
+    let mut found = read(github, owner, repo, number).await;
+    for wait in REREAD_SECS {
+        if found.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        found = read(github, owner, repo, number).await;
+    }
+    found
+}
 
 /// [`refusal`], read from GitHub for a round that would land `ours` on pull
 /// request `number`, started from `base_sha`. When GitHub doesn't say what
@@ -663,15 +754,7 @@ pub(crate) async fn refuses(
     if !own_round(message) {
         return None;
     }
-    let mut found = read(github, owner, repo, number).await;
-    for wait in REREAD_SECS {
-        if found.is_ok() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-        found = read(github, owner, repo, number).await;
-    }
-    let fixes = match found {
+    let fixes = match read_again(github, owner, repo, number).await {
         Ok(s) => s.fixes,
         Err(why) => return Some(why),
     };
@@ -706,39 +789,77 @@ pub(crate) async fn after_refusal(
     }
 }
 
+/// A file at `at`, empty when it isn't there.
+async fn text_at(
+    github: &GitHubClient,
+    (owner, repo, at): (&str, &str, &str),
+    path: &str,
+) -> Result<String, String> {
+    match github.read_file_live(owner, repo, path, at).await {
+        Ok(c) => Ok(c),
+        Err(e) if crate::clients::github::is_not_found(&*e) => Ok(String::new()),
+        Err(e) => Err(format!("`{path}` couldn't be read from GitHub ({e})")),
+    }
+}
+
+/// The files of an undone fix as they were before the round, or `None` when
+/// one isn't as the round left it any more (a merge, a person): what came
+/// since stays.
+async fn before_the_round(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    u: &Undone,
+) -> Result<Option<Vec<Patch>>, String> {
+    let mut files = Vec::new();
+    for path in &u.paths {
+        let now = text_at(github, (owner, repo, branch), path).await?;
+        if now != text_at(github, (owner, repo, &u.by), path).await? {
+            return Ok(None);
+        }
+        let then = text_at(github, (owner, repo, &u.from), path).await?;
+        files.push((path.clone(), then));
+    }
+    Ok(Some(files))
+}
+
 /// Puts back every green fix one of CoderHelm's own rounds took back, with
 /// the tests that round loosened: those files as they were before it, in one
-/// commit. `Some(files)` when a commit was pushed.
+/// commit. The fixes that were put back; empty when there was nothing to do
+/// or the commit couldn't be made.
 pub(crate) async fn put_back(
     state: &WorkerState,
     github: &GitHubClient,
     msg: &TicketMessage,
     (run_id, number, branch): (&str, u64, &str),
-) -> Option<usize> {
+    undone: &[Undone],
+) -> Vec<GreenFix> {
     use crate::clients::github::FileOp;
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
-    let undone = read(github, owner, repo, number).await.ok()?.undone;
     let mut ops: Vec<FileOp> = Vec::new();
-    for u in &undone {
-        for path in &u.paths {
-            let there = |o: &FileOp| matches!(o, FileOp::Write { path: p, .. } if p == path);
-            if ops.iter().any(there) {
-                continue;
-            }
-            match github.read_file_live(owner, repo, path, &u.from).await {
-                Ok(content) => ops.push(FileOp::Write {
-                    path: path.clone(),
-                    content,
-                }),
-                Err(e) => {
-                    tracing::warn!(run_id, path, error = %e, "Could not read a file to put back");
-                    return None;
+    let mut back: Vec<&Undone> = Vec::new();
+    for u in undone {
+        match before_the_round(github, owner, repo, branch, u).await {
+            Ok(Some(files)) => {
+                back.push(u);
+                for (path, content) in files {
+                    let there =
+                        |o: &FileOp| matches!(o, FileOp::Write { path: p, .. } if *p == path);
+                    if !ops.iter().any(there) {
+                        ops.push(FileOp::Write { path, content });
+                    }
                 }
+            }
+            Ok(None) => {}
+            Err(why) => {
+                tracing::warn!(run_id, why, "Could not read a file to put back");
+                return Vec::new();
             }
         }
     }
     if ops.is_empty() {
-        return None;
+        return Vec::new();
     }
     let round = common::run_round::Round::start(
         common::run_round::Kind::CiFix,
@@ -749,11 +870,11 @@ pub(crate) async fn put_back(
         chrono::Utc::now(),
     );
     let title = super::round::round_message(state, &msg.team_id, msg, &round).await;
-    let list: Vec<String> = undone
+    let list: Vec<String> = back
         .iter()
         .map(|u| {
             format!(
-                "{} took back the fix in {}, which the checks passed with. It is back, with its test.",
+                "{} took back the fix in {}, {BACK_MARK}",
                 common::truncate_str(&u.by, 7),
                 common::truncate_str(&u.fix.sha, 7)
             )
@@ -765,13 +886,235 @@ pub(crate) async fn put_back(
         .await
     {
         tracing::warn!(run_id, error = %e, "Could not put the fix back");
-        return None;
+        return Vec::new();
     }
     super::add_progress_note(state, &msg.team_id, run_id, &list.join(" ")).await;
-    for u in &undone {
+    let mut fixes = Vec::new();
+    for u in back {
         let mut fix = u.fix.clone();
         fix.before = before(state, github, msg, run_id, &fix).await;
         ask(state, github, msg, (run_id, number), &fix, "").await;
+        fixes.push(fix);
     }
-    Some(ops.len())
+    fixes
+}
+
+/// The first thing a run does on the open pull request it takes up, before
+/// any model reads or writes there: the green fixes a round took back come
+/// back. What the run's agents are told of the fixes that stay, empty when
+/// there are none.
+pub(crate) async fn at_start(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &TicketMessage,
+    (run_id, number, branch): (&str, u64, &str),
+) -> String {
+    let found = match read_again(github, &msg.repo_owner, &msg.repo_name, number).await {
+        Ok(s) => s,
+        Err(why) => {
+            let note = format!("Fixes the checks passed with weren't looked for: {why}");
+            super::add_progress_note(state, &msg.team_id, run_id, &note).await;
+            return String::new();
+        }
+    };
+    let mut fixes = found.fixes;
+    fixes.extend(put_back(state, github, msg, (run_id, number, branch), &found.undone).await);
+    if fixes.is_empty() {
+        return String::new();
+    }
+    format!(
+        "## Fixes a failing check needed\nEach of these made this pull request's checks pass, \
+         so it stays, also where the plan names another value. Only a person's comment, or a \
+         fix for a check that fails now, changes one, and never by loosening its test.\n{}",
+        Kept { number, fixes }.for_judge().join("\n")
+    )
+}
+
+/// The same for a run that waits on its pull request's checks, before it
+/// reads them, fixes one or goes on with a round. True when a fix was put
+/// back: the checks run on that first.
+pub(crate) async fn before_resume(
+    state: &WorkerState,
+    resume: &common::messages::ResumeMessage,
+    record: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+) -> bool {
+    let text = |k: &str| {
+        record
+            .get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let number = record
+        .get("pr_number")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    let (repo, branch) = (text("repo"), text("branch"));
+    let Some((owner, name)) = repo.split_once('/').filter(|_| number > 0) else {
+        return false;
+    };
+    let Ok(github) = GitHubClient::new(
+        &state.secrets.github_app_id,
+        &state.secrets.github_private_key,
+        resume.installation_id,
+        &state.http,
+    ) else {
+        return false;
+    };
+    // GitHub not answering is met again by what this resume does next.
+    let Ok(found) = read(&github, owner, name, number).await else {
+        return false;
+    };
+    if branch.is_empty() || found.undone.is_empty() {
+        return false;
+    }
+    let msg = TicketMessage {
+        team_id: resume.team_id.clone(),
+        installation_id: resume.installation_id,
+        ticket_id: text("ticket_id"),
+        title: text("title"),
+        body: text("ticket_body"),
+        repo_owner: owner.to_string(),
+        repo_name: name.to_string(),
+        ..Default::default()
+    };
+    let on = (resume.run_id.as_str(), number, branch.as_str());
+    !put_back(state, &github, &msg, on, &found.undone)
+        .await
+        .is_empty()
+}
+
+/// The green fixes of a branch, and its files as they were when a round of
+/// this client first wrote one.
+#[derive(Debug, Default)]
+pub(crate) struct Held {
+    fixes: Vec<GreenFix>,
+    files: std::collections::HashMap<String, String>,
+}
+
+/// What a round may not write while it runs (`GitHubClient::holding`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// A round of CoderHelm's own: the fixes stay, with their tests.
+    Fixes,
+    /// A fix for a failing check: it may choose another fix, never a looser
+    /// test.
+    Tests,
+}
+
+/// Refuses what a round would write to a pull request's branch and that
+/// `hold` keeps. Read against the files as they were first, so a fix taken
+/// out in two steps is seen as well. What an own round writes on its WIP
+/// branch is read when it lands ([`refuses`]).
+pub(crate) async fn refuses_write(
+    github: &GitHubClient,
+    hold: Hold,
+    (owner, repo, branch): (&str, &str, &str),
+    ops: &[crate::clients::github::FileOp],
+) -> Result<(), String> {
+    use crate::clients::github::FileOp;
+    use std::collections::hash_map::Entry;
+    let branch = match common::run_round::pr_branch_of(branch) {
+        Some(_) if hold == Hold::Fixes => return Ok(()),
+        Some(pr_branch) => pr_branch,
+        None => branch,
+    };
+    let mut all = github.green_fixes.lock().await;
+    let held = match all.entry(format!("{owner}/{repo}:{branch}")) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(e) => e.insert(Held {
+            fixes: on_branch(github, owner, repo, branch).await?,
+            ..Default::default()
+        }),
+    };
+    let mut ours: Vec<Patch> = Vec::new();
+    for op in ops {
+        let (path, new) = match op {
+            FileOp::Write { path, content } => (path, content.as_str()),
+            FileOp::Delete { path } => (path, ""),
+        };
+        let of_a_fix = |f: &GreenFix| f.files.iter().any(|(p, _)| p == path);
+        if !held.fixes.iter().any(of_a_fix) {
+            continue;
+        }
+        let old = match held.files.entry(path.clone()) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(text_at(github, (owner, repo, branch), path).await?),
+        };
+        ours.push((path.clone(), crate::clients::kept::patch(path, old, new)));
+    }
+    let why = match hold {
+        Hold::Fixes => kept_from(&held.fixes, &ours, false),
+        Hold::Tests => {
+            let (_, weak) = breaks(&held.fixes, &ours, false);
+            let each: Vec<String> = weak.iter().map(Weakening::sentence).collect();
+            (!weak.is_empty()).then(|| {
+                format!(
+                    "{LOOSEN_MARK}: {}. Leave that check as it is and change the code until it \
+                     passes; another value than the last fix chose is fine",
+                    each.join("; ")
+                )
+            })
+        }
+    };
+    why.map_or(Ok(()), |why| Err(format!("Not written: {why}")))
+}
+
+/// The green fixes that hold on `branch`'s open pull request.
+pub(crate) async fn on_branch(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> Result<Vec<GreenFix>, String> {
+    let pr = github
+        .find_open_pr_for_branch(owner, repo, branch)
+        .await
+        .map_err(|e| format!("the branch's pull request couldn't be read from GitHub ({e})"))?;
+    match pr.and_then(|p| p["number"].as_u64()) {
+        Some(number) => Ok(read_again(github, owner, repo, number).await?.fixes),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The files of a machine's work, the commit `sha`, that would take back
+/// what `hold` keeps on `branch`, each as it is on the branch. The work
+/// lands with those instead. Compared file by file with the branch, so the
+/// commit the machine started from doesn't matter.
+pub(crate) async fn left_out(
+    github: &GitHubClient,
+    hold: Hold,
+    (owner, repo, branch): (&str, &str, &str),
+    sha: &str,
+) -> Result<Vec<Patch>, String> {
+    let fixes = on_branch(github, owner, repo, branch).await?;
+    let files = fixes.iter().flat_map(|f| &f.files);
+    let paths: BTreeSet<&String> = files.map(|(p, _)| p).collect();
+    let mut here: Vec<Patch> = Vec::new();
+    let mut ours: Vec<Patch> = Vec::new();
+    for path in paths {
+        let now = text_at(github, (owner, repo, branch), path).await?;
+        let theirs = text_at(github, (owner, repo, sha), path).await?;
+        if now != theirs {
+            let patch = crate::clients::kept::patch(path, &now, &theirs);
+            ours.push((path.clone(), patch));
+            here.push((path.clone(), now));
+        }
+    }
+    let (undos, weak) = breaks(&fixes, &ours, false);
+    let undone = |p: &String| hold == Hold::Fixes && undos.iter().any(|u| u.path == *p);
+    here.retain(|(p, _)| undone(p) || weak.iter().any(|w| w.path == *p));
+    Ok(here)
+}
+
+/// What the run says about files left out of a machine's work.
+pub(crate) fn left_out_note(files: &[Patch]) -> String {
+    let names: Vec<String> = files.iter().map(|(p, _)| format!("`{p}`")).collect();
+    format!(
+        "Kept the machine's work except its changes to {}: they took back a fix this pull \
+         request's checks needed, or asked less of its test. A comment on the pull request \
+         changes that.",
+        names.join(", ")
+    )
 }
