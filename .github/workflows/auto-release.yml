@@ -34,10 +34,10 @@ name: Auto release
 #                      ends (a minute past it; also the "beta-due"
 #                      artifact), and the same run starts the waiter
 #                      (beta-follow-up.yml with that record, job "wait"): it
-#                      sleeps until then and starts this mode again, unless
+#                      waits until then and starts this mode again, unless
 #                      a newer deploy or the nightly released the commit
 #                      first, so the beta never waits on GitHub's schedule.
-#                      The waiter's own run sleeps, not this one, so the
+#                      The waiter's own run waits, not this one, so the
 #                      "auto-release" group is never held. Its 30-minute
 #                      schedule is only the backstop. The run it starts
 #                      plans with the gap too, so no two betas are ever cut
@@ -400,7 +400,7 @@ jobs:
           retention-days: 3
 
   # A beta skipped for the gap: start the waiter (beta-follow-up.yml with
-  # this run's skip record), which sleeps in its own run until the gap ends
+  # this run's skip record), which waits in its own run until the gap ends
   # and then starts mode beta-after-deploy again. Started, not waited for:
   # this run, and the "auto-release" group, end now.
   wait:
