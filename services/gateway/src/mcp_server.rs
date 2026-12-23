@@ -4318,7 +4318,11 @@ mod tests {
         // And moving a run before its coding starts.
         // And talking to a run (run_progress, message_run, answer_run).
         // And getting a pull request ready: starting, stopping, reading it.
-        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2 + 3 + 1 + 3);
+        // And reading a pull request's risk.
+        assert_eq!(
+            tools.len(),
+            33 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2 + 3 + 1 + 3 + 1
+        );
         // A knowledge key sees the knowledge tools only.
         let keys = tools_for(true, &BTreeSet::new(), false);
         let names: Vec<&str> = keys["tools"]
@@ -4941,7 +4945,7 @@ mod tests {
         let all = tools_for(false, &scopes, false);
         assert_eq!(
             all["tools"].as_array().unwrap().len(),
-            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2 + 3 + 1 + 3
+            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2 + 3 + 1 + 3 + 1
         );
         assert!(all["tools"]
             .as_array()

@@ -645,7 +645,10 @@ mod tests {
             "modified",
             "+const total = sum(lines);",
         );
-        assert_eq!(level(&[plain.clone()]), (Level::Low, String::new()));
+        assert_eq!(
+            level(std::slice::from_ref(&plain)),
+            (Level::Low, String::new())
+        );
         let (l, why) = level(&[f("src/auth/session.ts", "modified", "+x")]);
         assert_eq!(l, Level::High, "{why}");
         // Moved out of its folder, it is still that file.
@@ -673,7 +676,7 @@ mod tests {
         let of = |v: &[Value]| checks(&json!({ "check_runs": v }));
         let ok = run("tests", "completed", Some("success"));
         assert_eq!(of(&[]), Checks::None);
-        assert_eq!(of(&[ok.clone()]), Checks::Green);
+        assert_eq!(of(std::slice::from_ref(&ok)), Checks::Green);
         assert_eq!(
             of(&[run("lint", "completed", Some("skipped"))]),
             Checks::None

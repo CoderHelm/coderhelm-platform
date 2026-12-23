@@ -278,6 +278,12 @@ impl Counts {
     }
 }
 
+/// Everyone on the team reads the list; whether the page shows the person the
+/// setting too. [`put_mode`] checks again.
+fn may_change(claims: &Claims) -> bool {
+    claims.require_role(3).is_ok()
+}
+
 /// GET /api/prs/risk/list — the ratings of the last [`PAGE_DAYS`] days beside
 /// what people did, and each repository's setting.
 pub async fn list(
@@ -338,7 +344,7 @@ pub async fn list(
         "default_mode": Mode::default(),
         "policy_path": risk::POLICY_PATH,
         "default_policy": risk::Policy::default(),
-        "may_change": claims.require_role(3).is_ok(),
+        "may_change": may_change(&claims),
     })))
 }
 
