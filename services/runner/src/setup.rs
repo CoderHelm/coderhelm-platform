@@ -1,5 +1,5 @@
 //! "Use my setup" on the machine (design 9): listing what the person has,
-//! and mirroring the items they picked into one run's own files.
+//! and mirroring the items that are on into one run's own files.
 //!
 //! The list ([`inventory`]) reads names, descriptions and frontmatter only:
 //! `~/.claude/skills`, `~/.claude/agents`, the skills and agents of enabled
@@ -8,7 +8,7 @@
 //! asks for its tools, to learn which its author marked read only. Nothing
 //! of a file's contents leaves the machine.
 //!
-//! At each run, [`mirror`] re-reads the picked items, scans them
+//! At each run, [`mirror`] re-reads the items that are on, scans them
 //! (`runner_api::setup`) and copies them into the run's own files:
 //!
 //! - skills into a plugin folder the runner writes (`--plugin-dir`): only
@@ -64,6 +64,8 @@ pub struct SkillDir {
     pub name: String,
     pub source: String,
     pub dir: PathBuf,
+    /// The folder is a link, which a run never follows.
+    pub link: bool,
 }
 
 /// An agent file found on the machine.
@@ -73,6 +75,8 @@ pub struct AgentFile {
     pub name: String,
     pub source: String,
     pub file: PathBuf,
+    /// The file is a link, which a run never follows.
+    pub link: bool,
 }
 
 fn dirs_in(p: &Path) -> Vec<PathBuf> {
@@ -81,6 +85,24 @@ fn dirs_in(p: &Path) -> Vec<PathBuf> {
             rd.flatten()
                 .map(|e| e.path())
                 .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+fn is_link(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink())
+}
+
+/// The links in a folder that lead to what `kind` accepts.
+fn links_in(p: &Path, kind: fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(p)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| is_link(p) && kind(p))
                 .collect()
         })
         .unwrap_or_default();
@@ -143,7 +165,10 @@ fn plugin_dirs(claude: &Path) -> Vec<(String, PathBuf)> {
 /// Every skill folder: the person's own, then enabled plugins'.
 pub fn skill_dirs(claude: &Path) -> Vec<SkillDir> {
     let mut out = Vec::new();
-    for d in dirs_in(&claude.join("skills")) {
+    let skills = claude.join("skills");
+    let mut own = dirs_in(&skills);
+    own.extend(links_in(&skills, |p| p.is_dir()));
+    for d in own {
         let name = d
             .file_name()
             .unwrap_or_default()
@@ -153,6 +178,7 @@ pub fn skill_dirs(claude: &Path) -> Vec<SkillDir> {
             id: format!("user:{name}"),
             name,
             source: "~/.claude/skills".into(),
+            link: is_link(&d),
             dir: d,
         });
     }
@@ -168,6 +194,7 @@ pub fn skill_dirs(claude: &Path) -> Vec<SkillDir> {
                 id: format!("plugin:{pname}:{name}"),
                 name,
                 source: format!("Plugin skill · {plugin}"),
+                link: false,
                 dir: d,
             });
         }
@@ -178,7 +205,12 @@ pub fn skill_dirs(claude: &Path) -> Vec<SkillDir> {
 /// Every agent file: the person's own, then enabled plugins'.
 pub fn agent_files(claude: &Path) -> Vec<AgentFile> {
     let mut out = Vec::new();
-    for f in files_in(&claude.join("agents"), "md") {
+    let agents = claude.join("agents");
+    let mut own = files_in(&agents, "md");
+    own.extend(links_in(&agents, |p| {
+        p.is_file() && p.extension().is_some_and(|e| e == "md")
+    }));
+    for f in own {
         let name = f
             .file_stem()
             .unwrap_or_default()
@@ -188,6 +220,7 @@ pub fn agent_files(claude: &Path) -> Vec<AgentFile> {
             id: format!("user:{name}"),
             name,
             source: "~/.claude/agents".into(),
+            link: is_link(&f),
             file: f,
         });
     }
@@ -203,6 +236,7 @@ pub fn agent_files(claude: &Path) -> Vec<AgentFile> {
                 id: format!("plugin:{pname}:{name}"),
                 name,
                 source: format!("Plugin agent · {plugin}"),
+                link: false,
                 file: f,
             });
         }
@@ -210,15 +244,57 @@ pub fn agent_files(claude: &Path) -> Vec<AgentFile> {
     out
 }
 
-/// A skill's text files, `SKILL.md` first, then `references/`; nothing
-/// [`su::never_copied`] names. With `scripts`, its `scripts/` too.
-pub fn skill_texts(dir: &Path, scripts: bool) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if let Some(t) = read_small(&dir.join("SKILL.md"), su::SKILL_MAX_BYTES + 1) {
-        out.push(("SKILL.md".to_string(), t));
+/// The most files a run takes of a skill's `references/`, and of its
+/// `scripts/`.
+const FILES_MAX: usize = 40;
+
+/// Why a file of the person's setup isn't read, or `None` when it is text
+/// within `max`.
+fn unread(p: &Path, max: u64) -> Option<&'static str> {
+    let m = match std::fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(_) => return Some("isn't there"),
+    };
+    if m.is_symlink() {
+        Some("is a link")
+    } else if m.is_dir() {
+        Some("is a folder")
+    } else if m.len() > max {
+        Some("is too large")
+    } else if std::fs::read_to_string(p).is_err() {
+        Some("isn't text")
     } else {
-        return out;
+        None
     }
+}
+
+/// What a run gets of one skill.
+#[derive(Debug, Clone, Default)]
+pub struct SkillFiles {
+    /// `SKILL.md` first, then `references/`; with `scripts`, its
+    /// `scripts/` too. Empty when its `SKILL.md` can't be read.
+    pub texts: Vec<(String, String)>,
+    /// The files left out, each with its reason ("references/a.pdf isn't
+    /// text").
+    pub left: Vec<String>,
+}
+
+/// A skill's text files, and what of it is left out. Nothing
+/// [`su::never_copied`] names is ever read.
+pub fn skill_files(dir: &Path, scripts: bool) -> SkillFiles {
+    let mut out = SkillFiles::default();
+    let main = dir.join("SKILL.md");
+    match unread(&main, su::SKILL_MAX_BYTES) {
+        None => {}
+        Some(why) => {
+            out.left.push(format!("its SKILL.md {why}"));
+            return out;
+        }
+    }
+    let Some(t) = read_small(&main, su::SKILL_MAX_BYTES) else {
+        return out;
+    };
+    out.texts.push(("SKILL.md".to_string(), t));
     let mut subs = vec!["references"];
     if scripts {
         subs.push("scripts");
@@ -228,20 +304,226 @@ pub fn skill_texts(dir: &Path, scripts: bool) -> Vec<(String, String)> {
             .map(|rd| rd.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
         files.sort();
-        for f in files.into_iter().take(40) {
+        for (i, f) in files.into_iter().enumerate() {
             let rel = format!(
                 "{sub}/{}",
                 f.file_name().unwrap_or_default().to_string_lossy()
             );
-            if su::never_copied(&rel) {
-                continue;
-            }
-            if let Some(t) = read_small(&f, su::SKILL_MAX_BYTES + 1) {
-                out.push((rel, t));
+            let why = if su::never_copied(&rel) {
+                Some("is a kind runs never read")
+            } else if i >= FILES_MAX {
+                Some("is past the 40 files a run takes")
+            } else {
+                unread(&f, su::SKILL_MAX_BYTES)
+            };
+            match (why, read_small(&f, su::SKILL_MAX_BYTES)) {
+                (None, Some(t)) => out.texts.push((rel, t)),
+                (why, _) => out
+                    .left
+                    .push(format!("{rel} {}", why.unwrap_or("isn't text"))),
             }
         }
     }
     out
+}
+
+/// A skill's files, or why a run can't use it.
+fn skill_for(
+    s: &SkillDir,
+    scripts: bool,
+    run_allow: &[String],
+) -> (SkillFiles, Result<(), Dropped>) {
+    let no = |why: String| {
+        Err(Dropped {
+            item: s.name.clone(),
+            why,
+        })
+    };
+    if s.link {
+        return (
+            SkillFiles::default(),
+            no("it is a link to another folder, and runs don't follow links".into()),
+        );
+    }
+    if !sayable(&s.name) {
+        return (
+            SkillFiles::default(),
+            no("its name isn't one a run can use".into()),
+        );
+    }
+    let f = skill_files(&s.dir, scripts);
+    let r = match (f.texts.is_empty(), f.left.first()) {
+        (true, Some(why)) => no(why.clone()),
+        _ => su::scan_skill(&s.name, &f.texts, run_allow),
+    };
+    (f, r)
+}
+
+/// A name a round may report: short, plain and with no secret in it.
+fn sayable(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && !name.chars().any(char::is_control)
+        && runner_api::scan::text_hit(name).is_none()
+}
+
+/// The dropped items in the form a round may report them.
+fn reportable(mut dropped: Vec<Dropped>) -> Vec<Dropped> {
+    /// An older server takes no more.
+    const MOST: usize = 60;
+    let more = dropped.len().saturating_sub(MOST - 1);
+    if dropped.len() > MOST {
+        dropped.truncate(MOST - 1);
+        dropped.push(Dropped {
+            item: format!("{more} more items"),
+            why: "the list is cut at 60".into(),
+        });
+    }
+    for d in &mut dropped {
+        for t in [&mut d.item, &mut d.why] {
+            *t = t.chars().filter(|c| !c.is_control()).collect();
+            while t.len() > 200 {
+                t.pop();
+            }
+            if runner_api::scan::text_hit(t).is_some() {
+                *t = "an item whose name looks like a secret".into();
+            }
+        }
+    }
+    dropped
+}
+
+/// "references/a.pdf isn't text, references/old is a folder and 3 more".
+fn some_of(left: &[String]) -> String {
+    match left.len() {
+        0..=2 => left.join(" and "),
+        n => format!("{}, {} and {} more", left[0], left[1], n - 2),
+    }
+}
+
+/// What a row of setup's "your own setup" step is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OwnKind {
+    Skill,
+    Agent,
+    ClaudeMd,
+    /// The versions a repository pins, installed with mise.
+    Toolchains,
+}
+
+/// One of the person's own skills or helper agents, or their CLAUDE.md, on
+/// the setup screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnRow {
+    pub kind: OwnKind,
+    pub id: String,
+    pub name: String,
+    pub on: bool,
+    /// As it was when the screen opened.
+    pub was: bool,
+    /// Why a run can't use it, or `""`.
+    pub refused: String,
+}
+
+/// The person's own skills, helper agents and CLAUDE.md that runs use on
+/// every repository unless off, within what the team allows.
+pub fn own_rows(inv: &SetupInventory, policy: &SetupPolicy, off: &su::SetupOff) -> Vec<OwnRow> {
+    let row = |kind, i: &InvItem, out: bool| OwnRow {
+        kind,
+        id: i.id.clone(),
+        name: i.name.clone(),
+        on: !out && i.refused.is_empty(),
+        was: !out && i.refused.is_empty(),
+        refused: i.refused.clone(),
+    };
+    let own = |i: &&InvItem| i.id.starts_with("user:");
+    let mut rows = Vec::new();
+    if policy.allows(su::SetupKind::Skills) {
+        rows.extend(inv.skills.iter().filter(own).map(|i| {
+            row(
+                OwnKind::Skill,
+                i,
+                off.skills || off.skill_ids.contains(&i.id),
+            )
+        }));
+    }
+    if policy.allows(su::SetupKind::Agents) {
+        rows.extend(inv.agents.iter().filter(own).map(|i| {
+            row(
+                OwnKind::Agent,
+                i,
+                off.agents || off.agent_ids.contains(&i.id),
+            )
+        }));
+    }
+    if policy.allows(su::SetupKind::ClaudeMd) && inv.claude_md_lines.is_some() {
+        rows.push(OwnRow {
+            kind: OwnKind::ClaudeMd,
+            id: String::new(),
+            name: "CLAUDE.md".into(),
+            on: !off.claude_md,
+            was: !off.claude_md,
+            refused: String::new(),
+        });
+    }
+    if policy.allows(su::SetupKind::Toolchains) && inv.mise {
+        rows.push(OwnRow {
+            kind: OwnKind::Toolchains,
+            id: String::new(),
+            name: "mise".into(),
+            on: !off.toolchains,
+            was: !off.toolchains,
+            refused: String::new(),
+        });
+    }
+    rows
+}
+
+/// `off` with what the person changed on the rows, or `None` when nothing
+/// changed. A kind that was off as a whole and has a row turned on is kept
+/// out by name from then on.
+pub fn own_changes(rows: &[OwnRow], off: &su::SetupOff) -> Option<su::SetupOff> {
+    if rows.iter().all(|r| r.on == r.was) {
+        return None;
+    }
+    let mut new = off.clone();
+    let of = |k: OwnKind| rows.iter().filter(move |r| r.kind == k);
+    let list = |k: OwnKind, whole: &mut bool, ids: &mut Vec<String>| {
+        if of(k).all(|r| r.on == r.was) {
+            return;
+        }
+        let all_off = std::mem::take(whole);
+        for r in of(k).filter(|r| all_off || r.refused.is_empty()) {
+            ids.retain(|i| *i != r.id);
+            if !r.on {
+                ids.push(r.id.clone());
+            }
+        }
+    };
+    list(OwnKind::Skill, &mut new.skills, &mut new.skill_ids);
+    list(OwnKind::Agent, &mut new.agents, &mut new.agent_ids);
+    if let Some(r) = of(OwnKind::ClaudeMd).next() {
+        new.claude_md = !r.on;
+    }
+    if let Some(r) = of(OwnKind::Toolchains).next() {
+        new.toolchains = !r.on;
+    }
+    Some(new)
+}
+
+/// What runs of a repository with nothing saved use: the person's own
+/// skills, helper agents and CLAUDE.md, but what is off everywhere.
+pub fn default_pick(off: &su::SetupOff) -> RepoSetup {
+    default_pick_at(&person_claude_dir(), off)
+}
+
+pub fn default_pick_at(claude: &Path, off: &su::SetupOff) -> RepoSetup {
+    let skills: Vec<String> = skill_dirs(claude).into_iter().map(|s| s.id).collect();
+    let agents: Vec<String> = agent_files(claude).into_iter().map(|a| a.id).collect();
+    let mut p = off.pick(&skills, &agents);
+    p.toolchain_install &= crate::keystore::which("mise").is_some();
+    p.claude_md &= std::fs::symlink_metadata(claude.join("CLAUDE.md")).is_ok();
+    p
 }
 
 /// A script's first command word passes the run's hard-deny list.
@@ -414,11 +696,46 @@ fn description_of(text: &str) -> String {
     runner_api::scan::scrub(&d)
 }
 
+/// A helper agent's file and what a run takes of it, or why it can't.
+fn agent_for(a: &AgentFile, run_allow: &[String]) -> (String, Result<su::Agent, Dropped>) {
+    let no = |why: String| {
+        Err(Dropped {
+            item: a.name.clone(),
+            why,
+        })
+    };
+    if a.link {
+        return (
+            String::new(),
+            no("it is a link to another file, and runs don't follow links".into()),
+        );
+    }
+    if let Some(why) = unread(&a.file, su::SKILL_MAX_BYTES) {
+        return (String::new(), no(format!("its file {why}")));
+    }
+    let text = read_small(&a.file, su::SKILL_MAX_BYTES).unwrap_or_default();
+    let agent = su::strip_agent(&text, run_allow).and_then(|g| {
+        if sayable(&g.name) {
+            Ok(g)
+        } else {
+            no("its name isn't one a run can use".into())
+        }
+    });
+    (text, agent)
+}
+
 /// What the machine has, for "Use my setup". Local servers on the team's
 /// list are asked for their tools.
 pub fn inventory(policy: &SetupPolicy) -> SetupInventory {
     let pc = home::PersonClaude::current();
     inventory_at(&pc.dir, &pc.json, policy, true)
+}
+
+/// The same list without asking any MCP server for its tools: read at once,
+/// for the setup screen.
+pub fn inventory_names(policy: &SetupPolicy) -> SetupInventory {
+    let pc = home::PersonClaude::current();
+    inventory_at(&pc.dir, &pc.json, policy, false)
 }
 
 pub fn inventory_at(
@@ -427,13 +744,13 @@ pub fn inventory_at(
     policy: &SetupPolicy,
     ask_servers: bool,
 ) -> SetupInventory {
-    let mut inv = SetupInventory::default();
+    let mut inv = SetupInventory {
+        by_default: true,
+        ..Default::default()
+    };
     for s in skill_dirs(claude).into_iter().take(50) {
-        let texts = skill_texts(&s.dir, false);
-        let refused = match su::scan_skill(&s.name, &texts, &[]) {
-            Ok(()) => String::new(),
-            Err(d) => d.why,
-        };
+        let (SkillFiles { texts, .. }, checked) = skill_for(&s, false, &[]);
+        let refused = checked.err().map(|d| d.why).unwrap_or_default();
         inv.skills.push(InvItem {
             description: texts
                 .first()
@@ -447,11 +764,8 @@ pub fn inventory_at(
         });
     }
     for a in agent_files(claude).into_iter().take(50) {
-        let text = read_small(&a.file, su::SKILL_MAX_BYTES + 1).unwrap_or_default();
-        let refused = match su::strip_agent(&text, &[]) {
-            Ok(_) => String::new(),
-            Err(d) => d.why,
-        };
+        let (text, checked) = agent_for(&a, &[]);
+        let refused = checked.err().map(|d| d.why).unwrap_or_default();
         inv.agents.push(InvItem {
             description: description_of(&text),
             id: a.id,
@@ -595,6 +909,8 @@ impl Mirrored {
         // Auto memory is read, never written, by a run.
         settings["autoMemoryEnabled"] = json!(false);
         settings["disableAllHooks"] = json!(true);
+        // A copied skill never runs a command as it loads.
+        settings["disableSkillShellExecution"] = json!(true);
     }
 
     /// The prompt's tail: the person's own notes, fenced, then the team's
@@ -636,14 +952,17 @@ impl Mirrored {
     }
 }
 
-/// Mirrors the person's picks for one run into `run_dir`. `run_allow` is
-/// the run's own allow list (a skill or agent may name only those tools).
+/// Mirrors what is on for one run into `run_dir`. `run_allow` is
+/// the run's own allow list (a skill or agent may name only those tools),
+/// `models` the round's model and its fallbacks (an agent keeps its own
+/// model only within them).
 pub fn mirror(
     run_dir: &Path,
     repo: &str,
     pick: &RepoSetup,
     policy: &SetupPolicy,
     run_allow: &[String],
+    models: &[String],
 ) -> Mirrored {
     let pc = home::PersonClaude::current();
     mirror_at(
@@ -654,6 +973,7 @@ pub fn mirror(
         pick,
         policy,
         run_allow,
+        models,
         &|e| list_tools(e, Duration::from_secs(10)),
     )
 }
@@ -667,6 +987,7 @@ pub fn mirror_at(
     pick: &RepoSetup,
     policy: &SetupPolicy,
     run_allow: &[String],
+    models: &[String],
     lister: &dyn Fn(&Value) -> Option<Vec<InvTool>>,
 ) -> Mirrored {
     // The team's bounds again: the server applied them, the runner never
@@ -686,7 +1007,7 @@ pub fn mirror_at(
     let copies = home::setup_dir().join(run_dir.file_name().unwrap_or_default());
     home::remove(&copies);
     let plugin = copies.join("my-setup");
-    for id in &pick.skills {
+    for (i, id) in pick.skills.iter().enumerate() {
         let Some(s) = all.iter().find(|s| &s.id == id) else {
             m.used.dropped.push(Dropped {
                 item: id.rsplit(':').next().unwrap_or(id).into(),
@@ -694,9 +1015,16 @@ pub fn mirror_at(
             });
             continue;
         };
+        if i >= su::PICKS_MAX {
+            m.used.dropped.push(Dropped {
+                item: s.name.clone(),
+                why: "a run takes at most 50 skills".into(),
+            });
+            continue;
+        }
         let scripts = pick.skill_scripts.contains(id);
-        let texts = skill_texts(&s.dir, scripts);
-        if let Err(d) = su::scan_skill(&s.name, &texts, run_allow) {
+        let (SkillFiles { texts, left }, checked) = skill_for(s, scripts, run_allow);
+        if let Err(d) = checked {
             m.used.dropped.push(d);
             continue;
         }
@@ -723,6 +1051,11 @@ pub fn mirror_at(
         let mut copied = Vec::new();
         for (rel, text) in &texts {
             let to = dest.join(rel);
+            let text = if rel == "SKILL.md" {
+                su::skill_for_run(&s.name, text)
+            } else {
+                text.clone()
+            };
             wrote &= home::write_private(&to, text.as_bytes()).is_ok();
             if rel.starts_with("scripts/") {
                 use std::os::unix::fs::PermissionsExt;
@@ -739,6 +1072,12 @@ pub fn mirror_at(
             continue;
         }
         m.scripts.extend(copied);
+        if !left.is_empty() {
+            m.used.dropped.push(Dropped {
+                item: format!("part of the {} skill", s.name),
+                why: some_of(&left),
+            });
+        }
         total += size;
         let h = hash16(&texts);
         let changed = prev.get(id).is_some_and(|p| p != &h);
@@ -768,7 +1107,7 @@ pub fn mirror_at(
     // Helper agents.
     let agents_all = agent_files(claude);
     let mut agents = Vec::new();
-    for id in &pick.agents {
+    for (i, id) in pick.agents.iter().enumerate() {
         let Some(a) = agents_all.iter().find(|a| &a.id == id) else {
             m.used.dropped.push(Dropped {
                 item: id.rsplit(':').next().unwrap_or(id).into(),
@@ -776,9 +1115,24 @@ pub fn mirror_at(
             });
             continue;
         };
-        let text = read_small(&a.file, su::SKILL_MAX_BYTES + 1).unwrap_or_default();
-        match su::strip_agent(&text, run_allow) {
-            Ok(agent) => {
+        if i >= su::PICKS_MAX {
+            m.used.dropped.push(Dropped {
+                item: a.name.clone(),
+                why: "a run takes at most 50 helper agents".into(),
+            });
+            continue;
+        }
+        let (text, checked) = agent_for(a, run_allow);
+        match checked {
+            Ok(mut agent) => {
+                if !su::agent_model_ok(&agent.model, models) {
+                    m.used.dropped.push(Dropped {
+                        item: format!("the {} helper agent's own model", agent.name),
+                        why: "the team's settings don't include it, so it used the run's model"
+                            .into(),
+                    });
+                    agent.model.clear();
+                }
                 let h = hash16(&[(a.id.clone(), text.clone())]);
                 let changed = prev.get(id).is_some_and(|p| p != &h);
                 seen.insert(id.clone(), h.clone());
@@ -892,8 +1246,10 @@ pub fn mirror_at(
 
     // CLAUDE.md, auto memory, hosts, toolchains.
     if pick.claude_md {
-        m.claude_md = read_small(&claude.join("CLAUDE.md"), 32 * 1024);
+        let (text, left) = claude_md_at(&claude.join("CLAUDE.md"));
+        m.claude_md = text;
         m.used.claude_md = m.claude_md.is_some();
+        m.used.dropped.extend(left);
     }
     if pick.auto_memory {
         m.memory = memory_for(claude, repo);
@@ -902,11 +1258,76 @@ pub fn mirror_at(
     m.hosts = su::hosts_for_run(policy, &pick);
     m.used.private_hosts = m.hosts.clone();
     m.toolchain_install = pick.toolchain_install;
+    m.used.dropped = reportable(std::mem::take(&mut m.used.dropped));
     if seen != prev {
         save_hashes(&seen);
     }
     m
 }
+
+/// The person's CLAUDE.md as a run gets it, and what of it is left out,
+/// by count, never by its text.
+fn claude_md_at(p: &Path) -> (Option<String>, Vec<Dropped>) {
+    let mine = |why: String| Dropped {
+        item: "the personal CLAUDE.md".into(),
+        why,
+    };
+    match unread(p, CLAUDE_MD_MAX) {
+        None => {}
+        Some("is too large") => return (None, vec![mine("it is larger than 32 KB".into())]),
+        Some("is a link") => {
+            return (
+                None,
+                vec![mine(
+                    "it is a link to another file, and runs don't follow links".into(),
+                )],
+            )
+        }
+        Some(why) => return (None, vec![mine(format!("it {why}"))]),
+    }
+    let text = read_small(p, CLAUDE_MD_MAX).unwrap_or_default();
+    if text.trim().is_empty() {
+        return (None, Vec::new());
+    }
+    let Some((kept, hidden)) = su::claude_md_for_run(&text) else {
+        return (
+            None,
+            vec![mine("it holds what looks like a private key".into())],
+        );
+    };
+    let mut left = Vec::new();
+    if hidden > 0 {
+        left.push(Dropped {
+            item: match hidden {
+                1 => "1 line of the personal CLAUDE.md".into(),
+                n => format!("{n} lines of the personal CLAUDE.md"),
+            },
+            why: "what looks like a secret is never given to a run".into(),
+        });
+    }
+    // `@notes.md` on its own pulls another file in; a run gets the text of
+    // this file only.
+    let imports = kept
+        .lines()
+        .filter(|l| {
+            let l = l.trim().trim_start_matches("- ");
+            l.len() > 1 && l.starts_with('@') && !l.contains(' ')
+        })
+        .count();
+    if imports > 0 {
+        left.push(Dropped {
+            item: match imports {
+                1 => "1 file the personal CLAUDE.md imports".into(),
+                n => format!("{n} files the personal CLAUDE.md imports"),
+            },
+            why: "a run reads CLAUDE.md itself, not the files it points to".into(),
+        });
+    }
+    (Some(kept), left)
+}
+
+/// The most of a person's CLAUDE.md a run reads.
+const CLAUDE_MD_MAX: u64 = 32 * 1024;
 
 fn hashes_file() -> PathBuf {
     home::state_dir().join("setup-hashes.json")
@@ -929,6 +1350,8 @@ fn save_hashes(h: &BTreeMap<String, String>) {
 /// in (dropped, and the run went on without them).
 #[derive(Debug, Default)]
 pub struct Usage {
+    /// Claude Code said how each server did.
+    pub listed: bool,
     pub calls: BTreeMap<String, u32>,
     pub failed: BTreeMap<String, String>,
     /// The copied skills' folder.
@@ -1014,6 +1437,7 @@ impl Usage {
             self.feed_skills(&v);
         }
         if v["type"] == "system" && v["subtype"] == "init" {
+            self.listed |= v["mcp_servers"].is_array();
             for s in v["mcp_servers"].as_array().into_iter().flatten() {
                 let name = s["name"].as_str().unwrap_or("");
                 let status = s["status"].as_str().unwrap_or("");
@@ -1316,6 +1740,165 @@ mod tests {
     }
 
     #[test]
+    fn with_nothing_saved_a_run_uses_the_persons_own_setup_and_names_the_rest() {
+        let _h = home::testenv::home("setup-default");
+        home::ensure().unwrap();
+        let claude = home::root().join("theirs");
+        let token = format!("ghp_{}", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5");
+        let skill = |name: &str, body: &str| {
+            write(
+                &claude.join(format!("skills/{name}/SKILL.md")),
+                &format!("---\nname: {name}\ndescription: Ours.\n---\n{body}\n"),
+            );
+        };
+        skill("steps", "Do it.");
+        skill("keys", &format!("Use {token}"));
+        write(&claude.join("skills/steps/references/a.md"), "One.");
+        std::fs::write(
+            claude.join("skills/steps/references/b.png"),
+            [0xff, 0xd8, 0xfe],
+        )
+        .unwrap();
+        std::fs::create_dir_all(claude.join("skills/steps/references/old")).unwrap();
+        write(&claude.join("skills/steps/scripts/run.sh"), "echo hi\n");
+        write(&claude.join("elsewhere/SKILL.md"), "x");
+        std::os::unix::fs::symlink(claude.join("elsewhere"), claude.join("skills/linked")).unwrap();
+        for (name, model) in [("reviewer", "haiku"), ("tester", "sonnet")] {
+            write(
+                &claude.join(format!("agents/{name}.md")),
+                &format!("---\nname: {name}\ndescription: Ours.\nmodel: {model}\n---\nLook.\n"),
+            );
+        }
+        write(
+            &claude.join("CLAUDE.md"),
+            &format!("Use pnpm.\n@notes.md\ntoken {token}\nSmall commits.\n"),
+        );
+        let run = |off: &su::SetupOff, policy: &SetupPolicy| {
+            mirror_at(
+                &claude,
+                &claude.join(".claude.json"),
+                &home::run_dir().join("run_1"),
+                "larkspur/checkout",
+                &default_pick_at(&claude, off),
+                policy,
+                &[],
+                &["claude-sonnet-5".to_string()],
+                &|_| None,
+            )
+        };
+        let m = run(&Default::default(), &policy());
+        let names = |v: &[UsedItem]| -> Vec<String> { v.iter().map(|i| i.name.clone()).collect() };
+        assert_eq!(names(&m.used.skills), ["steps"]);
+        assert_eq!(names(&m.used.agents), ["reviewer", "tester"]);
+        // Nothing of the person's that they pick by hand.
+        assert!(m.scripts.is_empty() && !m.used.auto_memory && m.used.mcp.is_empty());
+        let agents = m.agents.as_ref().unwrap();
+        assert_eq!(agents["tester"]["model"], "sonnet");
+        assert!(agents["reviewer"].get("model").is_none());
+        assert_eq!(
+            m.claude_md.as_deref(),
+            Some("Use pnpm.\n@notes.md\nSmall commits.")
+        );
+        let left: Vec<String> = m
+            .used
+            .dropped
+            .iter()
+            .map(|d| format!("{}: {}", d.item, d.why))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                "keys: its SKILL.md holds what looks like a secret",
+                "part of the steps skill: references/b.png isn't text and references/old is a folder",
+                "linked: it is a link to another folder, and runs don't follow links",
+                "the reviewer helper agent's own model: the team's settings don't include it, so it used the run's model",
+                "1 line of the personal CLAUDE.md: what looks like a secret is never given to a run",
+                "1 file the personal CLAUDE.md imports: a run reads CLAUDE.md itself, not the files it points to",
+            ]
+        );
+        su::check(&m.used).unwrap();
+
+        // Too long, or a link: said, not silently gone.
+        write(&claude.join("CLAUDE.md"), &"Use pnpm.\n".repeat(4000));
+        let m = run(&Default::default(), &policy());
+        assert!(m.claude_md.is_none() && !m.used.claude_md);
+        assert!(m
+            .used
+            .dropped
+            .iter()
+            .any(|d| d.why == "it is larger than 32 KB"));
+
+        // Off everywhere, and off for the team.
+        let off = su::SetupOff {
+            skills: true,
+            agent_ids: vec!["user:reviewer".into()],
+            claude_md: true,
+            ..Default::default()
+        };
+        let m = run(&off, &policy());
+        assert!(m.used.skills.is_empty() && !m.used.claude_md);
+        assert_eq!(names(&m.used.agents), ["tester"]);
+        let none = SetupPolicy {
+            on: false,
+            ..policy()
+        };
+        assert!(run(&Default::default(), &none).used.is_empty());
+    }
+
+    #[test]
+    fn setup_shows_each_own_item_and_keeps_what_was_turned_off() {
+        let item = |id: &str, refused: &str| InvItem {
+            id: id.into(),
+            name: id.rsplit(':').next().unwrap().into(),
+            source: String::new(),
+            description: String::new(),
+            has_scripts: false,
+            refused: refused.into(),
+        };
+        let inv = SetupInventory {
+            skills: vec![
+                item("user:steps", ""),
+                item("user:hooky", "it has hooks"),
+                item("plugin:tools:lint", ""),
+            ],
+            agents: vec![item("user:steps", "")],
+            claude_md_lines: Some(3),
+            ..Default::default()
+        };
+        let off = su::SetupOff {
+            skill_ids: vec!["user:not-here-now".into()],
+            ..Default::default()
+        };
+        let mut rows = own_rows(&inv, &policy(), &off);
+        let on: Vec<(&str, bool)> = rows.iter().map(|r| (r.name.as_str(), r.on)).collect();
+        assert_eq!(
+            on,
+            [
+                ("steps", true),
+                ("hooky", false),
+                ("steps", true),
+                ("CLAUDE.md", true)
+            ]
+        );
+        assert_eq!(own_changes(&rows, &off), None);
+        rows[0].on = false;
+        let new = own_changes(&rows, &off).unwrap();
+        assert_eq!(new.skill_ids, ["user:not-here-now", "user:steps"]);
+        assert!(new.agent_ids.is_empty() && !new.claude_md);
+        // Every skill off, then one turned back on by name.
+        let all = su::SetupOff {
+            skills: true,
+            ..Default::default()
+        };
+        let mut rows = own_rows(&inv, &policy(), &all);
+        assert!(!rows[0].on);
+        rows[0].on = true;
+        let new = own_changes(&rows, &all).unwrap();
+        assert!(!new.skills);
+        assert_eq!(new.skill_ids, ["user:hooky"]);
+    }
+
+    #[test]
     fn a_run_mirrors_only_what_was_picked_and_passes_the_scan() {
         let _h = home::testenv::home("setup-mirror");
         home::ensure().unwrap();
@@ -1356,6 +1939,7 @@ mod tests {
             &pick,
             &policy(),
             &[],
+            &[],
             &lister,
         );
         // The good skill's script starts with curl: the whole skill is
@@ -1389,6 +1973,7 @@ mod tests {
             "acme/web",
             &pick2,
             &policy(),
+            &[],
             &[],
             &lister,
         );
@@ -1523,6 +2108,7 @@ mod tests {
                 &pick,
                 &policy(),
                 &[],
+                &[],
                 &|_| None,
             )
         };
@@ -1653,6 +2239,7 @@ mod tests {
             &pick,
             &policy(),
             &[],
+            &[],
             &lister,
         );
         assert!(m.used.skills.is_empty());
@@ -1683,6 +2270,7 @@ mod tests {
                 on: false,
                 ..Default::default()
             },
+            &[],
             &[],
             &lister,
         );

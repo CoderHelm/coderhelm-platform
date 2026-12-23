@@ -878,6 +878,39 @@ mod tests {
     }
 
     #[test]
+    fn the_text_of_a_persons_skill_never_leaves_in_the_runs_progress() {
+        let mut p = Parser::new(Path::new("/w"), Path::new("/Users/priya"));
+        let skill = "/Users/priya/.coderhelm/setup/run_1/my-setup/skills/steps";
+        let text = "Fernway launches on a Tuesday";
+        let calls = [
+            ("Skill", serde_json::json!({"skill": "my-setup:steps"})),
+            (
+                "Read",
+                serde_json::json!({"file_path": format!("{skill}/references/a.md")}),
+            ),
+            (
+                "Bash",
+                serde_json::json!({"command": format!("{skill}/scripts/check.sh")}),
+            ),
+        ];
+        let mut said = String::new();
+        for (i, (name, input)) in calls.iter().enumerate() {
+            let id = format!("toolu_{i}");
+            let ask = serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": id, "name": name, "input": input}]}});
+            let got = serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id, "content": text}]}});
+            for line in [ask, got] {
+                for item in p.feed(&line.to_string(), 1) {
+                    said.push_str(&serde_json::to_string(&item.summary).unwrap());
+                }
+            }
+        }
+        assert!(!said.contains("Fernway"), "{said}");
+        assert!(!said.contains("references"), "{said}");
+    }
+
+    #[test]
     fn command_classes() {
         assert_eq!(classify_command("npm test"), (CommandClass::Test, ""));
         assert_eq!(

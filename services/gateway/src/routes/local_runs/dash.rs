@@ -444,6 +444,37 @@ pub async fn pause_machine(
     }
 }
 
+/// `POST /api/local-runs/machines/{device_id}/look`: the machine's owner
+/// opened its page, so its runner lists their connectors, servers and own
+/// setup again at its next contact.
+#[utoipa::path(post, path = "/api/local-runs/machines/{device_id}/look", tag = "Local runs",
+    params(("device_id" = String, Path)),
+    responses((status = 200, description = "{looking: true}"), (status = 404, body = ErrorBody)))]
+pub async fn look_at_machine(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(device_id): Path<String>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    let d = match own_or_admin(&state, &claims, &device_id).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if d.person_id != claims.sub {
+        return not_found("That isn't one of your machines.");
+    }
+    match tables(&state)
+        .device_looked_at(&claims.team_id, &device_id, now())
+        .await
+    {
+        Ok(common::local_runs::store::Write::Done) => ok(json!({ "looking": true })),
+        Ok(_) => conflict("That machine was removed."),
+        Err(e) => unavailable("Machine not asked", e),
+    }
+}
+
 /// `DELETE /api/local-runs/machines/{device_id}`: the machine's grant ends,
 /// its runs go to the cloud, and it deletes CoderHelm's copies at its next
 /// contact.
@@ -817,6 +848,16 @@ pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
     {
         return Some(why);
     }
+    if set.setup_off.len() > 10 {
+        return Some("Too many machines in Use my setup.");
+    }
+    if let Some(why) = set
+        .setup_off
+        .values()
+        .find_map(runner_api::setup::SetupOff::invalid)
+    {
+        return Some(why);
+    }
     if set.mcp.len() > 10
         || set.mcp.values().any(|v| v.len() > 100)
         || set
@@ -930,6 +971,20 @@ pub async fn save_settings(
     }
     let expect = if_match(&headers).unwrap_or(set.version);
     let t = tables(&state);
+    if set.setup.values().any(|m| m.values().any(|p| p.adds)) {
+        // Picks changed here are the whole choice from now on.
+        let was = match t.settings_of(&claims.team_id, &claims.sub).await {
+            Ok(w) => w,
+            Err(e) => return unavailable("Settings not read for a save", e),
+        };
+        for (device, repos) in &mut set.setup {
+            for (repo, p) in repos.iter_mut() {
+                let stored = was.setup.get(device).and_then(|m| m.get(repo));
+                let same = stored.is_some_and(|w| *w == *p);
+                p.adds &= same;
+            }
+        }
+    }
     match t
         .save_settings(&claims.team_id, &claims.sub, &set, expect)
         .await
