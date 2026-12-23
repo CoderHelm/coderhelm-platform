@@ -680,6 +680,8 @@ pub fn diff(from: &Choices, to: &Choices) -> ChoicesPatch {
             .filter(|r| !to.repos.iter().any(|x| x.eq_ignore_ascii_case(r)))
             .cloned()
             .collect(),
+        // The caller adds these: they aren't among [`Choices`].
+        setup_off: None,
         mcp: Vec::new(),
         mcp_reset: Vec::new(),
     }

@@ -1060,7 +1060,10 @@ mod tests {
             )];
             assert!(rules(&s, &[], true, &[]).is_empty(), "{name}");
             let one = format!("mcp__{name}__search");
-            assert_eq!(rules(&s, &[(name, "search")], true, &[]), [one.clone()]);
+            assert_eq!(
+                rules(&s, &[(name, "search")], true, &[]),
+                std::slice::from_ref(&one)
+            );
             // The person turned it on: its read only tools run.
             let on = [McpChoice {
                 server: name.into(),

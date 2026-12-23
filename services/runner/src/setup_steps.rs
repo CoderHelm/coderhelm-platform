@@ -416,7 +416,7 @@ fn mcp_step(ui: &mut Ui, rows: &mut [McpRow], mac: &str) -> Answer<()> {
     let ticked: Vec<bool> = rows.iter().map(|r| r.on).collect();
     let on = ui.multiselect(
         &format!("Which of these can runs on this {mac} use?"),
-        "Tools marked read only run; every other tool asks you first. Each tool of a connector asks, and of a server that looks like a database, cloud administration, payments, email or chat.",
+        "Tools marked read only run; every other tool asks you first. Connectors ask for every tool, and so does a server that looks like a database, cloud administration, payments, email or chat.",
         &opts,
         &ticked,
     )?;
@@ -1107,7 +1107,7 @@ mod tests {
             "On this Mac: none",
             "Google Drive",
             runner_api::own_mcp::ACCOUNT_WHY,
-            "A connector's",
+            "Connectors ask",
         ] {
             assert!(out.contains(line), "{line} isn't shown:\n{out}");
         }
