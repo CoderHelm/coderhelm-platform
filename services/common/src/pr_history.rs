@@ -943,6 +943,28 @@ pub async fn all_since(
     team_id: &str,
     since: i64,
 ) -> Result<Vec<History>, Err> {
+    since_under(dynamo, table, team_id, HIST_PREFIX, since).await
+}
+
+/// Every history row of one repository closed after `since`.
+pub async fn repo_since(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    repo: &str,
+    since: i64,
+) -> Result<Vec<History>, Err> {
+    let prefix = format!("{HIST_PREFIX}{repo}#");
+    since_under(dynamo, table, team_id, &prefix, since).await
+}
+
+async fn since_under(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    prefix: &str,
+    since: i64,
+) -> Result<Vec<History>, Err> {
     let mut out = Vec::new();
     let mut start: Option<Item> = None;
     loop {
@@ -952,7 +974,7 @@ pub async fn all_since(
             .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
             .filter_expression("closed_at >= :s")
             .expression_attribute_values(":pk", AttributeValue::S(team_id.into()))
-            .expression_attribute_values(":p", AttributeValue::S(HIST_PREFIX.into()))
+            .expression_attribute_values(":p", AttributeValue::S(prefix.into()))
             .expression_attribute_values(":s", AttributeValue::N(since.to_string()))
             .set_exclusive_start_key(start)
             .send()

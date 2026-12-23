@@ -158,6 +158,15 @@ impl Machine {
         std::fs::write(self.state().join(format!("runlogs/{run}.log")), s).unwrap();
     }
 
+    /// What Claude did, as its stream says it.
+    fn stream(&self, run: &str, lines: &[(i64, Value)]) {
+        let s: String = lines
+            .iter()
+            .map(|(at, v)| with(v.clone(), json!({"timestamp": ago(*at)})).to_string() + "\n")
+            .collect();
+        std::fs::write(self.state().join(format!("runlogs/{run}.stream.log")), s).unwrap();
+    }
+
     fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_coderhelm"));
         c.args(args)
@@ -604,7 +613,7 @@ fn answers() -> Value {
         {"run_id": "r5", "status": "running", "step": "implement"},
         {"run_id": "r6", "status": "completed", "pr_number": 412, "pr_url": "https://github.com/fernway/shop/pull/412"},
         {"run_id": "r7", "status": "no_change"},
-        {"run_id": "r8", "status": "failed", "reason": "the size chart test fails the same way each time"},
+        {"run_id": "r8", "status": "failed", "can_retry": true, "reason": "the size chart test fails the same way each time"},
         {"run_id": "r9", "status": "merged", "pr_number": 398, "pr_url": "https://github.com/fernway/shop/pull/398"},
         {"run_id": "r10", "status": "cancelled"},
         {"run_id": "c1", "status": "running", "step": "review", "mine": true, "ticket": "FERN-130",
@@ -701,6 +710,52 @@ const LOG: [(i64, &str, &str); 16] = [
     (84, "step", "Plan task 4 started"),
 ];
 
+fn says(t: &str) -> Value {
+    json!({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}})
+}
+fn calls(id: &str, name: &str, input: Value) -> Value {
+    json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}})
+}
+fn gives(id: &str, text: &str, bad: bool) -> Value {
+    json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": text, "is_error": bad}]}})
+}
+
+fn claude() -> Vec<(i64, Value)> {
+    let f = |p: &str| format!("/w/r1/{p}");
+    vec![
+        (748, json!({"type": "system", "subtype": "init", "cwd": "/w/r1", "model": "claude-opus"})),
+        (740, says("I'll start with how the cart keeps its lines, then add a saved list beside them.")),
+        (735, calls("a1", "Read", json!({"file_path": f("src/cart/store.ts")}))),
+        (734, gives("a1", &"  line of the store\n".repeat(212), false)),
+        (730, calls("a2", "Grep", json!({"pattern": "useCart\\(", "path": f("src")}))),
+        (729, gives("a2", "Found 3 files\nsrc/cart/Cart.tsx\nsrc/cart/CartLine.tsx\nsrc/header/CartButton.tsx", false)),
+        (610, calls("a3", "Edit", json!({"file_path": f("src/cart/store.ts"),
+            "old_string": "  lines: Line[];\n}", "new_string": "  lines: Line[];\n  saved: Line[];\n}"}))),
+        (609, gives("a3", "ok", false)),
+        (450, calls("a4", "Bash", json!({"command": "npm test -- cart", "description": "Run the cart tests"}))),
+        (430, gives("a4", " RUN  cart\n saved.test.ts > keeps the order after sign in\n   expected 2 lines, got 0\n saved.test.ts > moves a line back\n Tests  2 failed | 41 passed (43)", true)),
+        (424, says("Two tests fail for the same reason: the saved lines are dropped when the cart is read again after sign in.")),
+        (372, calls("a5", "Edit", json!({"file_path": f("src/cart/saved.ts"),
+            "old_string": "  return { lines: next };", "new_string": "  return { lines: next, saved: state.saved };"}))),
+        (371, gives("a5", "ok", false)),
+        (360, calls("a6", "Bash", json!({"command": "npm test -- cart", "description": "Run the cart tests again"}))),
+        (340, gives("a6", " RUN  cart\n Tests  43 passed (43)", false)),
+        (228, says("I'll reuse the wish list button for saving and moving back.")),
+        (150, calls("a7", "Write", json!({"file_path": f("src/ui/ListButton.tsx"),
+            "content": "import { Button } from './Button';\n\nexport function ListButton(props: Props) {\n  return <Button quiet {...props} />;\n}\n"}))),
+        (149, gives("a7", "ok", false)),
+        (100, calls("a8", "TodoWrite", json!({"todos": [
+            {"content": "Buttons on each cart line", "status": "completed"},
+            {"content": "Saved items under the cart", "status": "in_progress"},
+            {"content": "Tests for the list", "status": "pending"}]}))),
+        (99, gives("a8", "ok", false)),
+        (80, says("Now the list itself, under the cart. It takes the same row as a cart line.")),
+        (14, calls("a9", "Edit", json!({"file_path": f("src/cart/SavedItems.tsx"),
+            "old_string": "  return null;",
+            "new_string": "  const saved = useSaved();\n  if (!saved.length) return null;\n  return <SavedList lines={saved} />;"}))),
+    ]
+}
+
 /// A full afternoon: one works, one asks, one waits, the rest ended.
 fn afternoon(name: &str) -> (Machine, Seen) {
     let (url, seen) = serve(vec![
@@ -715,6 +770,11 @@ fn afternoon(name: &str) -> (Machine, Seen) {
             json!({"run_id": "r1", "route": "live", "said": "CoderHelm reads it at its next step and replies here."}),
         ),
         ("/api/runner/runs/r1/cancel", json!({"status": "cancelled"})),
+        ("/api/runner/runs/r8/retry", json!({"status": "retrying"})),
+        (
+            "/api/runner/start",
+            json!({"ticket": "FERN-140", "said": "Starting FERN-140 on this machine. It shows here within a minute."}),
+        ),
         ("/api/runner/runs/r1/conversation", talk()),
     ]);
     let m = Machine::new(name, &url);
@@ -747,10 +807,80 @@ fn afternoon(name: &str) -> (Machine, Seen) {
     all.extend(earlier());
     m.runs(Value::Array(all));
     m.log("r1", &LOG);
+    m.stream("r1", &claude());
     (m, seen)
 }
 
 // ── The tests ──────────────────────────────────────────────────────────
+
+/// The round of r1 heard the interrupt and its turn ended.
+fn interrupted(m: &Machine) {
+    let p = m.state().join("runs.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    let r1 = v.as_array_mut().unwrap().iter_mut();
+    for r in r1.filter(|r| r["run_id"] == "r1") {
+        r["state"] = "interrupted".into();
+        r["action"] = "".into();
+    }
+    m.runs(v);
+}
+
+/// The keys that change what a run does: each reaches the run's round, or
+/// CoderHelm, and the screen says what came of it.
+#[test]
+fn a_run_is_interrupted_goes_on_and_is_tried_again() {
+    let (m, seen) = afternoon("interrupt");
+    let mut t = m.open(&["watch"], (110, 34), &[]);
+    t.shows("Claude wants to reach");
+    t.shows("pull request #412");
+    let orders = || {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(m.state().join("orders/r1"))
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        v.sort();
+        v.iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect::<Vec<_>>()
+    };
+    t.press("\x1b[B\x1b[B");
+    t.shows("▎FERN-128");
+    t.press("i");
+    t.shows("Interrupting FERN-128.");
+    assert_eq!(orders(), ["\"interrupt\""]);
+    // Its round ended the turn: it waits, on top, for a word or a key.
+    interrupted(&m);
+    t.shows("Interrupted. Its work is kept");
+    t.shows("Needs you  3");
+    let tab = "\x1b]0;3 need you · CoderHelm\x07";
+    let titled = || String::from_utf8_lossy(&t.bytes.lock().unwrap()).contains(tab);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !titled() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(titled(), "the tab's title");
+    t.press("c");
+    t.shows("FERN-128 goes on.");
+    assert_eq!(orders().last().unwrap(), "\"go_on\"");
+    // A ticket by its key, and an ended run once more.
+    t.press("+");
+    t.shows("Start which ticket");
+    t.press("FERN-140\r");
+    t.shows("Starting FERN-140 on this machine");
+    for _ in 0..12 {
+        t.press("\x1b[B");
+        if t.screen().text().contains("▎✗ FERN-117") {
+            break;
+        }
+    }
+    t.shows("try again");
+    t.press("r");
+    t.shows("Trying FERN-117 again");
+    let seen = seen.lock().unwrap();
+    assert!(seen
+        .iter()
+        .any(|(p, b)| p.ends_with("/runner/start") && b.contains("FERN-140")));
+    assert!(seen.iter().any(|(p, _)| p.ends_with("/runs/r8/retry")));
+}
 
 /// The person reads what is on the screen before a key answers it.
 fn read() {
@@ -760,12 +890,12 @@ fn read() {
 #[test]
 fn the_screen_shows_the_runs_and_takes_keys() {
     let (m, seen) = afternoon("keys");
-    let mut t = m.open(&["watch"], (110, 34), &[("PAGER", "cat; sleep 1; true")]);
+    let mut t = m.open(&["watch"], (110, 34), &[("PAGER", "echo a pager opened")]);
     // How runs ended comes from CoderHelm.
     for w in [
         "pull request #412",
         "Ready",
-        "2 of 2 slots in use",
+        "2 of 2 running",
         "Running",
         "3 of 7 tasks",
         "Needs you",
@@ -819,12 +949,13 @@ fn the_screen_shows_the_runs_and_takes_keys() {
     t.shows("Cancelling FERN-128.");
     t.press("\x1b");
     t.shows("Recent");
-    // The whole log in the person's pager, and back.
+    // The whole log, on the same screen, and back to where it was.
     t.press("l");
-    t.until("the log in the pager", |s| {
-        !s.alternate && s.text().contains("Task 4 started")
-    });
-    t.until("back", |s| s.alternate && s.text().contains("Recent"));
+    let s = t.shows("FERN-128  Log");
+    assert!(s.alternate);
+    t.shows("esc back");
+    t.press("q");
+    t.shows("Recent");
     t.press("q");
     let s = t.ends();
     assert!(!s.alternate && s.cursor);
@@ -957,6 +1088,149 @@ fn attach_opens_the_run_it_names() {
     t.ends();
 }
 
+/// The start of the row with the mark, wherever it is: its end can hold a
+/// clock that goes on.
+fn mark(t: &Tty) -> String {
+    t.screen()
+        .text()
+        .lines()
+        .find(|l| l.starts_with('▎'))
+        .unwrap_or_default()
+        .chars()
+        .take(40)
+        .collect()
+}
+
+/// Up and down move the mark, in both ways a terminal sends them.
+fn arrows_work(t: &mut Tty, when: &str) {
+    for (up, down) in [("\x1b[A", "\x1b[B"), ("\x1bOA", "\x1bOB")] {
+        // Up twice and down twice: back where it stood, once the keys
+        // before are done with.
+        let mut first = mark(t);
+        let mut since = Instant::now();
+        while since.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(50));
+            let m = mark(t);
+            if m != first {
+                (first, since) = (m, Instant::now());
+            }
+        }
+        t.press(up);
+        let second = moved(t, when, |m| *m != first && !m.is_empty());
+        t.press(up);
+        moved(t, when, |m| *m != second && !m.is_empty());
+        t.press(down);
+        moved(t, when, |m| *m == second);
+        t.press(down);
+        moved(t, when, |m| *m == first);
+    }
+}
+
+/// The mark once it is where it should be.
+fn moved(t: &Tty, when: &str, there: impl Fn(&String) -> bool) -> String {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let m = mark(t);
+        if there(&m) {
+            return m;
+        }
+        assert!(Instant::now() < end, "{when}: {}", t.screen().text());
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn the_arrows_work_everywhere_and_after_everything() {
+    let (m, _) = afternoon("arrows");
+    let mut t = m.shell((100, 40));
+    let list = "on the list";
+    t.press("\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B");
+    arrows_work(&mut t, list);
+    // The log of the run that works, from the list, and back.
+    for _ in 0..9 {
+        if mark(&t).contains("FERN-128") {
+            break;
+        }
+        let was = mark(&t);
+        t.press("\x1b[A");
+        moved(&t, "on the way to the run that works", |m| *m != was);
+    }
+    t.press("l");
+    t.shows("  Log");
+    t.press("\x1b[A\x1bOB\x1b");
+    t.shows("Recent");
+    arrows_work(&mut t, "after the log");
+    // A stop and back.
+    t.press("\x1a");
+    t.until("the shell", |s| !s.alternate);
+    t.press("fg\r");
+    t.until("back", |s| s.alternate && s.text().contains("Recent"));
+    arrows_work(&mut t, "after Ctrl-Z");
+    t.press("q");
+    // Inside a run, with more steps than fit and with fewer.
+    for size in [(100, 24), (120, 60)] {
+        let mut t = m.open(&["attach", "r1"], size, &[]);
+        t.shows("Editing src/cart/SavedItems.tsx");
+        t.press("\x1b[A\x1b[A\x1b[A");
+        arrows_work(&mut t, "inside a run");
+        t.press("l");
+        t.shows("  Log");
+        t.press("\x1b");
+        t.shows("up down pick");
+        arrows_work(&mut t, "inside, after the log");
+        // Taking over is refused here; the screen comes back all the same.
+        t.press("t");
+        t.shows("Take over FERN-128?");
+        read();
+        t.press("y");
+        t.until("what the command says", |s| {
+            !s.alternate && s.text().contains("Press Enter to go back")
+        });
+        t.press("\r");
+        t.until("back", |s| s.alternate && s.text().contains("up down pick"));
+        arrows_work(&mut t, "after taking over");
+        t.press("q");
+        t.ends();
+    }
+}
+
+#[test]
+fn one_run_says_there_is_no_other() {
+    let (url, _) = serve(vec![("/api/runner/team-runs", json!({"runs": []}))]);
+    let m = Machine::new("one", &url);
+    m.status(json!([held("r1", "FERN-128")]), json!({}));
+    m.runs(json!([working()]));
+    m.log("r1", &LOG);
+    m.stream("r1", &claude());
+    for key in ["\x1b[A", "\x1bOB"] {
+        let mut t = m.open(&["watch"], (100, 30), &[]);
+        // What it does is on the list too.
+        t.shows("Edit src/cart/SavedItems.tsx");
+        t.press(key);
+        t.shows("This is the only run.");
+        t.press("\r");
+        t.shows("up down pick");
+        t.press("\x1b[A\x1b[A\x1b[A");
+        arrows_work(&mut t, "inside the only run");
+    }
+}
+
+/// What Claude does shows as it is written, without a key.
+#[test]
+fn a_new_step_shows_as_it_happens() {
+    let (m, _) = afternoon("live");
+    let t = m.open(&["attach", "r1"], (100, 30), &[]);
+    t.shows("Editing src/cart/SavedItems.tsx");
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(m.state().join("runlogs/r1.stream.log"))
+        .unwrap();
+    writeln!(f, "{}", says("The list is there. Next, its tests.")).unwrap();
+    let from = Instant::now();
+    t.shows("The list is there. Next, its tests.");
+    assert!(from.elapsed() < Duration::from_secs(5));
+}
+
 /// Little happens while nothing changes: the processor time of a few quiet
 /// seconds.
 #[test]
@@ -978,6 +1252,56 @@ fn a_quiet_screen_costs_next_to_nothing() {
 
 // ── Pictures ───────────────────────────────────────────────────────────
 
+/// A recorded stream played on the screen, for whoever has one here:
+/// `CODERHELM_REAL=<folder with run.log and run.stream.log>` and
+/// `CODERHELM_SHOTS=<dir>`. Nothing of it belongs in a test.
+#[test]
+#[ignore]
+fn a_recorded_run() {
+    let (Ok(from), Ok(dir)) = (
+        std::env::var("CODERHELM_REAL"),
+        std::env::var("CODERHELM_SHOTS"),
+    ) else {
+        return;
+    };
+    let (from, dir) = (PathBuf::from(from), PathBuf::from(dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (url, _) = serve(vec![("/api/runner/team-runs", json!({"runs": []}))]);
+    let m = Machine::new("recorded", &url);
+    m.runs(json!([with(
+        working(),
+        json!({"kind": "plan", "plan": [], "tasks_total": 0})
+    )]));
+    m.status(json!([held("r1", "FERN-128")]), json!({}));
+    std::fs::copy(from.join("run.log"), m.state().join("runlogs/r1.log")).unwrap();
+    let all = std::fs::read_to_string(from.join("run.stream.log")).unwrap();
+    let to = m.state().join("runlogs/r1.stream.log");
+    let lines: Vec<&str> = all.lines().collect();
+    for size in [(80, 24), (120, 40), (150, 60)] {
+        std::fs::write(&to, lines[..lines.len() / 2].join("\n") + "\n").unwrap();
+        let mut t = m.open(&["attach", "r1"], size, &[]);
+        let keep = |name: &str, t: &Tty| {
+            std::thread::sleep(Duration::from_millis(1500));
+            let f = format!("{name}.{}x{}.ansi", size.0, size.1);
+            std::fs::write(dir.join(f), &*t.bytes.lock().unwrap()).unwrap();
+        };
+        t.shows("up down pick");
+        keep("half", &t);
+        std::fs::write(&to, lines.join("\n") + "\n").unwrap();
+        keep("whole", &t);
+        t.press("\x1b[A\x1b[A\x1b[A\x1b[A\r");
+        arrows_work(&mut t, "in a recorded run");
+        keep("open", &t);
+        t.press("l");
+        t.shows("  Log");
+        t.press("g");
+        keep("log", &t);
+        for raw in ["\"type\":", "thinking\":", "tool_use_id"] {
+            assert!(!t.screen().text().contains(raw), "{raw}");
+        }
+    }
+}
+
 /// Raw terminal output of each state, for pictures:
 /// `CODERHELM_SHOTS=<dir> cargo test -p coderhelm-runner --test watch_terminal -- --ignored`.
 #[test]
@@ -997,7 +1321,56 @@ fn shots() {
         )
         .unwrap();
     };
+    // The sizes people have, on the list, in a run, in its log.
+    let tall = [(80, 24), (120, 40), (150, 60)];
     let (m, _) = afternoon("shots");
+    for size in tall {
+        let mut t = m.open(&["watch"], size, &[]);
+        t.shows("Claude wants to reach");
+        t.press("\x1b[B\x1b[B");
+        keep("the-list", &t);
+        let mut t = m.open(&["attach", "r1"], size, &[]);
+        t.shows("Editing src/cart/SavedItems.tsx");
+        keep("the-run", &t);
+        t.press("\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\r");
+        keep("the-run-open", &t);
+        t.press("l");
+        t.shows("  Log");
+        t.press("/saved\r");
+        keep("the-log", &t);
+    }
+    {
+        let (url, _) = serve(vec![("/api/runner/team-runs", json!({"runs": []}))]);
+        let m = Machine::new("shots-start", &url);
+        m.status(json!([held("r1", "FERN-128")]), json!({}));
+        m.runs(json!([with(
+            working(),
+            json!({
+                "kind": "plan", "plan": [], "tasks_done": 0, "tasks_total": 0, "tokens": 0,
+                "started_at": ago(96), "action": "Making this run's copy"
+            })
+        )]));
+        m.log(
+            "r1",
+            &[
+                (96, "start", "Planning on this Mac"),
+                (95, "prep", "Reading your shell's setup"),
+                (
+                    91,
+                    "prep",
+                    "Getting the newest code and making this run's copy",
+                ),
+            ],
+        );
+        for size in tall {
+            let t = m.open(&["attach", "r1"], size, &[]);
+            t.shows("making this run's copy");
+            keep("the-start", &t);
+            let t = m.open(&["watch"], size, &[]);
+            t.shows("1 of 2 running");
+            keep("one-run", &t);
+        }
+    }
     for size in [
         (40, 26),
         (60, 28),
@@ -1036,6 +1409,15 @@ fn shots() {
     keep("said", &t);
     t.press("x");
     keep("cancel", &t);
+    interrupted(&m);
+    let mut t = m.open(&["watch", "FERN-128"], (100, 28), &[]);
+    t.shows("Its work is kept");
+    keep("interrupted", &t);
+    t.press("\x1b");
+    keep("interrupted-list", &t);
+    let mut t = m.open(&["show", "FERN-128"], (110, 26), &[]);
+    t.ends();
+    keep("cmd-show", &t);
     let t = m.open(&["watch"], (100, 28), &[("NO_COLOR", "1")]);
     t.shows("Claude wants to reach");
     keep("nocolor", &t);

@@ -76,6 +76,11 @@ pub struct Entry {
     /// Of those, the ones earlier rounds used.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tokens_before: u64,
+    /// Of `tokens`, the ones Claude read again from its cache.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reread: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reread_before: u64,
     /// Seconds earlier rounds worked here.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub secs_before: u64,
@@ -165,9 +170,13 @@ pub fn seen(run_id: &str, s: &runner_api::progress::Summary) {
         Summary::Usage {
             input_tokens,
             output_tokens,
+            cache_read_tokens,
             ..
         } => update(run_id, |e| {
-            e.tokens = e.tokens_before + input_tokens + output_tokens
+            e.tokens = e.tokens_before + input_tokens + output_tokens;
+            if let Some(n) = cache_read_tokens {
+                e.reread = e.reread_before + n;
+            }
         }),
         _ => {}
     }
@@ -187,7 +196,7 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn tell(&mut self, run_id: &str, doing: &str, tokens: u64) {
+    pub fn tell(&mut self, run_id: &str, doing: &str, tokens: u64, reread: u64) {
         if self.doing == doing && self.tokens == tokens {
             return;
         }
@@ -202,6 +211,7 @@ impl Live {
                 e.action = runlog::clean(doing);
             }
             e.tokens = e.tokens.max(e.tokens_before + tokens);
+            e.reread = e.reread.max(e.reread_before + reread);
         });
     }
 }
@@ -238,19 +248,27 @@ pub fn started(run_id: &str, b: &runner_api::run::Brief) {
         started_at: now(),
         tokens: before.tokens,
         tokens_before: before.tokens,
+        reread: before.reread,
+        reread_before: before.reread,
         secs_before: before.secs_before + worked(&before.started_at, &before.ended_at),
         ..Default::default()
     });
     runlog::write(run_id, "start", &{
-        let what = doing(b.kind).to_lowercase();
         let n = match tasks {
             0 => String::new(),
             1 => ", 1 task".to_string(),
             n => format!(", {n} tasks"),
         };
-        format!("Round {} started on this machine: {what}{n}", b.round)
+        format!("{} on {}{n}", doing(b.kind), crate::view::here())
     });
     runlog::rotate();
+}
+
+/// What the runner does for a run before Claude starts (getting the code,
+/// the setup command): said as it begins, so a slow one is seen.
+pub fn preparing(run_id: &str, what: &str) {
+    runlog::write(run_id, "prep", what);
+    update(run_id, |e| e.action = runlog::clean(what));
 }
 
 /// The state a round's end leaves its row in.
@@ -277,25 +295,24 @@ pub fn ended(run_id: &str, outcome: runner_api::run::Outcome, code: &str) {
         kind = e.kind;
     });
     let here = here_words(kind, state, code);
-    runlog::write(
-        run_id,
-        "end",
-        &if code.is_empty() || state == "done" {
-            format!("The round ended: {}", here.words)
-        } else {
-            format!("The round ended: {} ({code})", here.words)
-        },
-    );
+    // With the code for whoever looks into it; the screens leave it out.
+    let mut words = here.words;
+    if let Some(a) = words.get(..1).map(str::to_uppercase) {
+        words.replace_range(..1, &a);
+    }
+    if !code.is_empty() && state != "done" {
+        words.push_str(&format!(" ({code})"));
+    }
+    runlog::write(run_id, "end", &words);
 }
 
 /// An offer waits for the person's yes (they ask before each start).
 pub fn awaiting(o: &runner_api::poll::Offer) {
     let known = list().into_iter().find(|e| e.run_id == o.run_id);
     // This round is known already: it runs, or it ran.
-    if known
-        .as_ref()
-        .is_some_and(|e| e.round >= o.round && e.state != "awaiting_start")
-    {
+    if known.as_ref().is_some_and(|e| {
+        e.round >= o.round && e.state != "awaiting_start" && !(o.ask && e.code == "R-INTERRUPTED")
+    }) {
         return;
     }
     let known = known.unwrap_or_default();
@@ -309,6 +326,11 @@ pub fn awaiting(o: &runner_api::poll::Offer) {
         round: o.round,
         kind: o.round_kind,
         state: "awaiting_start".into(),
+        code: if o.ask {
+            "R-INTERRUPTED".into()
+        } else {
+            String::new()
+        },
         started_at: now(),
         ended_at: now(),
         secs_before: known.secs_before + worked(&known.started_at, &known.ended_at),
@@ -318,6 +340,8 @@ pub fn awaiting(o: &runner_api::poll::Offer) {
         tasks_total: known.tasks_total,
         tokens: known.tokens,
         tokens_before: known.tokens,
+        reread: known.reread,
+        reread_before: known.reread,
         ..Default::default()
     });
 }
@@ -458,6 +482,8 @@ pub struct Row {
     pub seconds: u64,
     pub minutes: u64,
     pub tokens: u64,
+    /// Of those, the ones Claude read again from its cache.
+    pub tokens_reread: u64,
     pub link: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub pr_url: String,
@@ -469,6 +495,8 @@ pub struct Row {
     pub can_move: bool,
     /// Whether this machine keeps a log of it.
     pub logged: bool,
+    /// Whether it ended in a way it can be tried again from.
+    pub can_retry: bool,
 }
 
 fn unix(at: &str) -> Option<i64> {
@@ -535,6 +563,7 @@ fn why(code: &str) -> &'static str {
         "R-PLAN-LIMIT" => "your Claude plan reached its limit",
         "R-RUNNER-RESTARTED" => "CoderHelm restarted here",
         "R-PAUSED" => "this machine was paused",
+        "R-INTERRUPTED" => "you interrupted it",
         "R-WIPE" => "this machine was removed",
         "R-EPOCH-MOVED" => "the run went on elsewhere",
         "R-MCP-SOCKET" => "the run's tools didn't start",
@@ -734,10 +763,14 @@ pub fn rows(
             let says = known.get(&e.run_id);
             let cloud = says.map(|s| s.status.clone()).unwrap_or_default();
             let state = match (held, e.state.as_str()) {
-                (Some(_), s @ ("uploading" | "asking" | "setting up")) => s.to_string(),
+                (Some(_), s @ ("uploading" | "asking" | "setting up" | "interrupted")) => {
+                    s.to_string()
+                }
                 (Some(_), _) => "running".to_string(),
                 // The machine stopped without saying how the round ended.
-                (None, "running" | "uploading" | "asking" | "setting up") => "stopped".to_string(),
+                (None, "running" | "uploading" | "asking" | "setting up" | "interrupted") => {
+                    "stopped".to_string()
+                }
                 (None, s) => s.to_string(),
             };
             let e = &Entry {
@@ -767,6 +800,14 @@ pub fn rows(
                             "asks you",
                         ),
                     ),
+                    "interrupted" => (
+                        Group::NeedsYou,
+                        say(
+                            Tone::Need,
+                            "Interrupted. Its work is kept and it waits for you",
+                            "interrupted",
+                        ),
+                    ),
                     "uploading" => (Group::Working, say(Tone::Run, "Sending the changes", "")),
                     "setting up" => (Group::Working, say(Tone::Run, "Setting up its copy", "")),
                     _ => (Group::Working, say(Tone::Run, doing(e.kind), "")),
@@ -777,7 +818,15 @@ pub fn rows(
                 } else {
                     (
                         Group::NeedsYou,
-                        say(Tone::Need, "waiting for your yes", "waits for you"),
+                        if e.code == "R-INTERRUPTED" {
+                            say(
+                                Tone::Need,
+                                "interrupted, waiting for your yes",
+                                "interrupted",
+                            )
+                        } else {
+                            say(Tone::Need, "waiting for your yes", "waits for you")
+                        },
                     )
                 }
             } else {
@@ -837,12 +886,14 @@ pub fn rows(
                 seconds,
                 minutes: seconds / 60,
                 tokens: e.tokens,
+                tokens_reread: e.reread,
                 link: link(server, &e.run_id),
                 pr_url: says.map(|s| s.pr_url.clone()).unwrap_or_default(),
                 can_move: group == Group::NeedsYou && state_waits,
                 status: cloud,
                 place: "here".into(),
                 logged: true,
+                can_retry: held.is_none() && says.is_some_and(|s| s.can_retry),
             }
         })
         .collect();
@@ -872,7 +923,15 @@ pub fn elsewhere(r: &RunRow, server: &str, now: i64) -> Row {
         if let Some(c) = w.get_mut(0..1) {
             c.make_ascii_uppercase();
         }
-        say(Tone::Run, w, "")
+        if r.interrupted {
+            say(
+                Tone::Need,
+                "interrupted, it waits for you there",
+                "interrupted",
+            )
+        } else {
+            say(Tone::Run, w, "")
+        }
     } else {
         ending(&Entry::default(), Some(r))
     };
@@ -911,6 +970,7 @@ pub fn elsewhere(r: &RunRow, server: &str, now: i64) -> Row {
             r.machine.clone()
         },
         can_move: r.can_move,
+        can_retry: r.can_retry,
         ..Default::default()
     }
 }
@@ -939,6 +999,14 @@ pub fn cancel_words(r: &Row) -> String {
         "Cancel {}? The run ends and can't go on. {work} {pr}, and its branch and ticket stay as they are.",
         r.ticket
     )
+}
+
+impl Row {
+    /// "160k tokens": the new ones. What Claude reads again from its cache
+    /// is most of the total and costs little of a plan.
+    pub fn new_tokens(&self) -> String {
+        tokens_words(self.tokens.saturating_sub(self.tokens_reread))
+    }
 }
 
 /// "416k tokens", empty for none.
@@ -1093,7 +1161,9 @@ pub fn machine_line(status: Option<&Status>, now: i64) -> String {
 
 /// Whether this is a terminal a full screen can be on.
 pub fn has_screen() -> bool {
-    !crate::form::Look::detect(false, None).plain
+    // A screen reader reads lines as they come, not a screen that redraws.
+    std::env::var_os("CODERHELM_SCREEN_READER").is_none_or(|v| v.is_empty() || v == "0")
+        && !crate::form::Look::detect(false, None).plain
         && std::io::stdout().is_terminal()
         && std::io::stdin().is_terminal()
 }
@@ -1102,6 +1172,13 @@ pub fn has_screen() -> bool {
 /// it is a full screen where each run is picked and acted on with a key
 /// (`crate::watch`); otherwise it prints one line per change.
 pub fn cmd_watch(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--json") {
+        return crate::one::cmd_watch_json();
+    }
+    // One run named: the same as `attach`.
+    if args.first().is_some_and(|a| !a.starts_with('-')) {
+        return crate::steer_cli::cmd_attach(args);
+    }
     if args.iter().any(|a| a == "--plain") || !has_screen() {
         return cmd_watch_plain();
     }
@@ -1141,7 +1218,11 @@ pub fn watch_lines(rows: &[Row]) -> Vec<String> {
         .filter(|r| r.group != Group::Recent)
         .chain(rows.iter().filter(|r| r.group == Group::Recent).take(5))
         .map(|r| {
-            let mut parts = vec![r.said.words.clone()];
+            let mut parts = vec![if r.group == Group::NeedsYou {
+                format!("needs you: {}", r.said.words)
+            } else {
+                r.said.words.clone()
+            }];
             if r.group == Group::Working && !r.progress.is_empty() {
                 parts.push(r.progress.clone());
             }
@@ -1521,11 +1602,11 @@ pub(crate) mod tests {
         seen("r1", &step("2", StepStatus::Done));
         assert_eq!((list()[0].tasks_done, list()[0].task.as_str()), (2, ""));
         let mut live = Live::default();
-        live.tell("r1", "Editing src/date.ts", 1_000);
+        live.tell("r1", "Editing src/date.ts", 1_000, 0);
         assert_eq!(list()[0].tokens, 41_000);
         assert_eq!(list()[0].action, "Editing src/date.ts");
         // Within two seconds nothing more is written.
-        live.tell("r1", "Running the tests", 2_000);
+        live.tell("r1", "Running the tests", 2_000, 0);
         assert_eq!(list()[0].action, "Editing src/date.ts");
         seen(
             "r1",
@@ -1534,10 +1615,11 @@ pub(crate) mod tests {
                 output_tokens: 1_000,
                 turns: 3,
                 minutes: 2,
-                cache_read_tokens: None,
+                cache_read_tokens: Some(6_000),
             },
         );
-        assert_eq!(list()[0].tokens, 50_000);
+        let e = &list()[0];
+        assert_eq!((e.tokens, e.reread), (50_000, 6_000));
     }
 
     #[test]

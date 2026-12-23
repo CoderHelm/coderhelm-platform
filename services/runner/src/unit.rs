@@ -50,17 +50,21 @@ fn xml(s: &str) -> String {
 /// signed by the same team; otherwise macOS ignores the key.
 pub const APP_BUNDLE_ID: &str = "com.coderhelm.notifier";
 
-/// The launchd agent's `ProcessType`. `Standard`, as an app the person
-/// starts: under `Background` macOS ran the daemon, and every Claude run
-/// and command it starts, at its lowest CPU and disk priority, so on a busy
-/// Mac a check timed out and runs crawled. The person's "Run Claude at
-/// lower priority" switch lowers runs only (`crate::awake`), never the
-/// daemon. (`Adaptive` follows XPC traffic, which the daemon has none of,
-/// so it would stay throttled.)
-pub const PROCESS_TYPE: &str = "Standard";
+/// The launchd agent's `ProcessType`. `Interactive`, the one type launchd
+/// doesn't hold back: under `Background` and `Standard` macOS runs the
+/// daemon, and every git, Claude and test it starts, behind everything a
+/// person starts themselves, so on a busy Mac a run took many times as
+/// long as the same work in a terminal. The person's "Run Claude at lower
+/// priority" switch lowers runs only (`crate::awake`), never the daemon.
+/// (`Adaptive` follows XPC traffic, which the daemon has none of, so it
+/// would stay throttled.)
+pub const PROCESS_TYPE: &str = "Interactive";
 
-/// The line every agent written before 0.1.10 holds.
-const OLD_PROCESS_TYPE: &str = "<key>ProcessType</key><string>Background</string>";
+/// The lines agents written by earlier versions hold.
+const OLD_PROCESS_TYPES: [&str; 2] = [
+    "<key>ProcessType</key><string>Background</string>",
+    "<key>ProcessType</key><string>Standard</string>",
+];
 
 /// The launchd agent: runs the daemon at login, restarts it if it stops,
 /// no core dumps. It names CoderHelm's app, so macOS shows "CoderHelm"
@@ -180,15 +184,15 @@ fn quiet(c: &mut Command) -> bool {
 /// priority (written before 0.1.10), so it has to be written and loaded
 /// again.
 pub fn plist_is_stale(text: &str) -> bool {
-    text.contains(OLD_PROCESS_TYPE)
+    OLD_PROCESS_TYPES.iter().any(|t| text.contains(t))
 }
 
 /// `text` with the daemon at normal priority, everything else as it was.
 pub fn plist_healed(text: &str) -> String {
-    text.replace(
-        OLD_PROCESS_TYPE,
-        &format!("<key>ProcessType</key><string>{PROCESS_TYPE}</string>"),
-    )
+    let now = format!("<key>ProcessType</key><string>{PROCESS_TYPE}</string>");
+    OLD_PROCESS_TYPES
+        .iter()
+        .fold(text.to_string(), |t, old| t.replace(old, &now))
 }
 
 /// Writes the launchd agent for `bin` at `p`.
@@ -213,6 +217,29 @@ pub fn after_update(on_disk: Option<&str>) -> AfterUpdate {
         Some(t) if plist_is_stale(t) => AfterUpdate::Reinstall,
         _ => AfterUpdate::Restart,
     }
+}
+
+/// What to do about an agent of an earlier version when this service could
+/// reload it: a reload stops everything the service started, so it waits
+/// for a run to end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reload {
+    No,
+    Now,
+    WhenIdle,
+}
+
+pub fn reload_when(on_disk: Option<&str>, working: bool) -> Reload {
+    match (on_disk.is_some_and(plist_is_stale), working) {
+        (false, _) => Reload::No,
+        (true, false) => Reload::Now,
+        (true, true) => Reload::WhenIdle,
+    }
+}
+
+/// [`reload_when`] for the agent of this machine.
+pub fn reload_due(working: bool) -> Reload {
+    reload_when(plist_on_disk().as_deref(), working)
 }
 
 /// The agent on disk, when there is one (macOS).
@@ -558,7 +585,7 @@ mod tests {
     fn the_daemon_runs_at_normal_priority() {
         let p = plist("/Users/priya/.local/bin/coderhelm", "/usr/bin:/bin");
         assert!(
-            p.contains("<key>ProcessType</key><string>Standard</string>"),
+            p.contains("<key>ProcessType</key><string>Interactive</string>"),
             "{p}"
         );
         assert!(!p.contains("Background"), "{p}");
@@ -568,10 +595,31 @@ mod tests {
     }
 
     #[test]
+    fn a_reload_waits_for_the_run_that_goes_on() {
+        let new = plist("/Users/priya/.local/bin/coderhelm", "/usr/bin:/bin");
+        for was in ["<string>Background</string>", "<string>Standard</string>"] {
+            let old = new.replace("<string>Interactive</string>", was);
+            assert_eq!(reload_when(Some(&old), true), Reload::WhenIdle);
+            assert_eq!(reload_when(Some(&old), false), Reload::Now);
+        }
+        for working in [true, false] {
+            assert_eq!(reload_when(Some(&new), working), Reload::No);
+            assert_eq!(reload_when(None, working), Reload::No);
+        }
+    }
+
+    #[test]
     fn an_update_writes_an_old_agent_again() {
         let new = plist("/Users/priya/.local/bin/coderhelm", "/usr/bin:/bin");
-        let old = new.replace("<string>Standard</string>", "<string>Background</string>");
-        assert!(plist_is_stale(&old));
+        for was in ["<string>Background</string>", "<string>Standard</string>"] {
+            let old = new.replace("<string>Interactive</string>", was);
+            assert!(plist_is_stale(&old));
+            assert_eq!(plist_healed(&old), new);
+        }
+        let old = new.replace(
+            "<string>Interactive</string>",
+            "<string>Background</string>",
+        );
         assert_eq!(after_update(Some(&old)), AfterUpdate::Reinstall);
         assert_eq!(after_update(Some(&new)), AfterUpdate::Restart);
         assert_eq!(after_update(None), AfterUpdate::Restart);

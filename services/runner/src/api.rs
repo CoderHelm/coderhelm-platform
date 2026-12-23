@@ -73,6 +73,15 @@ impl ApiError {
     }
 }
 
+impl ApiError {
+    /// Whether work kept here waits for another try: the network, or a
+    /// sign-in that is missing now. A machine that was removed says so
+    /// ([`ApiError::Wipe`]).
+    pub fn keeps_work(&self) -> bool {
+        self.transient() || *self == ApiError::NotEnrolled
+    }
+}
+
 /// What a refusal means for the machine, by code.
 pub fn classify(status: u16, body: ErrorBody) -> ApiError {
     match body.code {

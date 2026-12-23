@@ -122,6 +122,7 @@ pub async fn on_webhook(state: &AppState, team_id: &str, event_type: &str, paylo
                 continue;
             }
         };
+        super::approval_risk::on_pr(state, team_id, event_type, payload, repo, number).await;
         if event_type == "pull_request" {
             if let Err(e) = pr_record::point(&state.dynamo, table, team_id, &rec, t).await {
                 warn!(repo, number, error = %e, "Pull request record: pointer not written");

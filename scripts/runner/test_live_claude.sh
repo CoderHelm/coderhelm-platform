@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the runner's live tests with real Claude Code clients: the oldest
 # the runner allows and a current one, each pinned by its checksum. No
-# account and no model: the test answers for the model itself. CI only.
+# account and no model: the tests answer for the model itself. CI only.
 # Usage: test_live_claude.sh <scratch folder>, from services/.
 set -eu
 
@@ -37,12 +37,12 @@ try() {
 	tar -xzf "$dir.tgz" -C "$dir"
 	echo "Claude Code $2"
 	CODERHELM_CLAUDE_BIN="$dir/package/claude" cargo test -p coderhelm-runner --lib -- \
-		--ignored --nocapture live_claude:: >"$dir.log" 2>&1 || {
+		--ignored --nocapture live_claude:: --test-threads=1 >"$dir.log" 2>&1 || {
 		cat "$dir.log"
 		exit 1
 	}
 	cat "$dir.log"
-	grep -q "2 passed" "$dir.log"
+	grep -q "4 passed" "$dir.log"
 }
 
 try "$1" 2.1.341 "$old"

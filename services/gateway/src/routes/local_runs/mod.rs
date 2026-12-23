@@ -105,6 +105,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/runner/runs/:run_id/say", "steer::say"),
     ("POST", "/runner/runs/:run_id/cancel", "steer::cancel"),
     ("POST", "/runner/runs/:run_id/retry", "steer::retry"),
+    ("POST", "/runner/start", "steer::start"),
     (
         "GET",
         "/runner/runs/:run_id/conversation",
@@ -140,6 +141,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "POST",
         "/local-runs/machines/:device_id/pause",
         "dash::pause_machine",
+    ),
+    (
+        "POST",
+        "/local-runs/machines/:device_id/look",
+        "dash::look_at_machine",
     ),
     (
         "DELETE",

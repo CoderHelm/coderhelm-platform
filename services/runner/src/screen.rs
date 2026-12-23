@@ -31,8 +31,12 @@ pub enum Event {
     Gone,
 }
 
-const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[2J\x1b[H";
-const LEAVE: &str = "\x1b[?2026l\x1b[0m\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l";
+// The tab's own title is kept on the terminal's stack, and put back.
+// 1007: the wheel moves as the arrows do. The mouse itself isn't taken, so
+// text is selected and copied as anywhere else.
+const ENTER: &str = "\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[?1007h\x1b[2J\x1b[H";
+const LEAVE: &str =
+    "\x1b[?2026l\x1b[0m\x1b[?1007l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l\x1b]0;\x07\x1b[23;0t";
 
 /// Told to stop.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -94,6 +98,7 @@ pub struct Screen {
     pub paint: Paint,
     shown: Vec<String>,
     size: (usize, usize),
+    titled: String,
     keys: VecDeque<u8>,
     pipe: i32,
     waker: Waker,
@@ -131,6 +136,7 @@ impl Screen {
             paint,
             shown: Vec::new(),
             size: (0, 0),
+            titled: String::new(),
             keys: VecDeque::new(),
             pipe: p[0],
             waker: Waker(Arc::new(AtomicI32::new(p[1]))),
@@ -155,9 +161,20 @@ impl Screen {
         unsafe { libc::tcsetattr(self.fd, libc::TCSAFLUSH, &raw) };
         self.shown.clear();
         self.size = (0, 0);
+        self.titled.clear();
         let mut o = std::io::stdout();
         let _ = o.write_all(ENTER.as_bytes());
         o.flush().is_ok()
+    }
+
+    /// Names the terminal's tab. Written only when it changed.
+    pub fn title(&mut self, t: &str) {
+        if self.titled == t {
+            return;
+        }
+        self.titled = t.to_string();
+        let mut o = std::io::stdout();
+        let _ = write!(o, "\x1b]0;{}\x07", style::clean(t)).and_then(|_| o.flush());
     }
 
     /// Gives the terminal back for a while (or for good).
@@ -381,7 +398,7 @@ mod tests {
 
     #[test]
     fn leaving_undoes_what_entering_did() {
-        for on in ["?1049h", "?2004h"] {
+        for on in ["?1049h", "?2004h", "?1007h"] {
             assert!(ENTER.contains(on));
             assert!(LEAVE.contains(&on.replace('h', "l")));
         }

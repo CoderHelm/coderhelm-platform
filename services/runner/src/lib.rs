@@ -35,7 +35,9 @@ pub mod models;
 pub mod moves;
 pub mod mydb;
 pub mod notify;
+pub mod one;
 pub mod onpath;
+pub mod orders;
 pub mod outbox;
 pub mod own_evidence;
 pub mod own_mcp;
@@ -78,6 +80,7 @@ pub mod upload;
 pub mod view;
 pub mod watch;
 pub mod wipe;
+pub mod work;
 
 /// At most `max_bytes` of `s`, on a character boundary (the server's
 /// `common::truncate_str`, which the compiled-in redaction rules use).

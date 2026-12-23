@@ -985,6 +985,12 @@ impl PrRecord {
                 if who.is_empty() {
                     return false;
                 }
+                // An approval by risk is not CoderHelm's review of the code.
+                if is_coderhelm(&who)
+                    && crate::approval_risk::is_risk_approval(r["body"].as_str().unwrap_or(""))
+                {
+                    return false;
+                }
                 if !self.known {
                     self.take_pr(&payload["pull_request"], now);
                 }
@@ -1621,6 +1627,13 @@ impl PrRecord {
             if who.is_empty() {
                 continue;
             }
+            // An approval by risk is not CoderHelm's review of the code: the
+            // review before it, if any, still says that.
+            let r = match own_review_before_risk(n, r) {
+                Some(Some(before)) if is_coderhelm(&who) => before,
+                Some(None) if is_coderhelm(&who) => continue,
+                _ => r,
+            };
             let state = s(&r["state"]);
             let sha = s(&r["commit"]["oid"]);
             if is_coderhelm(&who) {
@@ -2888,9 +2901,55 @@ pub fn event_prs(event_type: &str, payload: &Value) -> Option<Vec<u64>> {
     }
 }
 
+/// When `r` is CoderHelm's approval by risk: its newest review of the code
+/// itself that took a side (`Some(None)`: there is none). `None` for any
+/// other review.
+fn own_review_before_risk<'a>(n: &'a Value, r: &Value) -> Option<Option<&'a Value>> {
+    let all = || n["reviews"]["nodes"].as_array().into_iter().flatten();
+    let own = |x: &Value| is_coderhelm(&login(&x["author"]));
+    let risk = |x: &Value| {
+        own(x) && crate::approval_risk::is_risk_approval(x["body"].as_str().unwrap_or(""))
+    };
+    if !own(r) || !all().any(|x| risk(x) && x["submittedAt"] == r["submittedAt"]) {
+        return None;
+    }
+    Some(
+        all()
+            .filter(|x| own(x) && !risk(x))
+            .filter(|x| matches!(x["state"].as_str(), Some("APPROVED" | "CHANGES_REQUESTED")))
+            .max_by_key(|x| ts(&x["submittedAt"])),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CoderHelm's approval by risk never reads as its review of the code.
+    #[test]
+    fn an_approval_by_risk_is_not_a_verdict() {
+        let own = |state: &str, at: &str, body: &str| json!({"state": state, "submittedAt": at, "body": body, "author": {"login": "coderhelm", "__typename": "Bot"}, "commit": {"oid": "a"}});
+        let first = own("CHANGES_REQUESTED", "2026-01-05T09:00:00Z", "A bug.");
+        let risk = own(
+            "APPROVED",
+            "2026-01-05T10:00:00Z",
+            crate::approval_risk::MARKER,
+        );
+        let of = |all: Value, latest: &Value| {
+            let mut r = PrRecord::default();
+            r.take_node_reviews(
+                &json!({"reviews": {"nodes": all}, "latestOpinionatedReviews": {"nodes": [latest]}}),
+            );
+            r.coderhelm_verdict.map(|(v, _)| v)
+        };
+        assert_eq!(of(json!([risk]), &risk), None);
+        assert_eq!(
+            of(json!([first, risk]), &risk).as_deref(),
+            Some("REQUEST_CHANGES")
+        );
+        let real = own("APPROVED", "2026-01-05T11:00:00Z", "Good.");
+        assert_eq!(of(json!([risk, real]), &real).as_deref(), Some("APPROVE"));
+    }
 
     /// A whole search refused for the app's permissions (every field
     /// "Resource not accessible by integration") is a state a person fixes,

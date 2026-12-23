@@ -710,6 +710,66 @@ async fn a_machines_tokens_are_counted_once_and_never_as_the_clouds() {
     assert_eq!(view["usage"]["cloud"]["total_tokens"], 0, "{view}");
 }
 
+/// A run whose ticket named no repository works in the one CoderHelm chose.
+/// Its renewed token names that one and no other, as the first did.
+#[tokio::test]
+async fn a_renewed_token_keeps_the_one_repository_coderhelm_chose() {
+    let (f, state) = setup().await;
+    let (tok, _refresh, _device) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN3", "SHOP-414").await;
+    f.store.put(
+        "runs",
+        &[
+            ("team_id", json!(TEAM)),
+            ("run_id", json!("RUN3")),
+            ("repo", json!(REPO)),
+            ("repo_owner", json!("")),
+            ("repo_name", json!("")),
+            ("ticket_id", json!("SHOP-414")),
+            ("installation_id", json!(7)),
+            ("status", json!("running")),
+            ("title", json!("Show the order total")),
+            ("assignee_id", json!(PRIYA)),
+        ],
+    );
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let (_, claimed) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN3".into()),
+            Json(ClaimRequest { offer_id: offer }),
+        )
+        .await,
+    )
+    .await;
+    let mut b = beat();
+    b.held = vec![runner_api::poll::HeldRun {
+        run_id: "RUN3".into(),
+        round: 1,
+        epoch: 1,
+        acked_seq: 0,
+        alive: true,
+        interrupted: false,
+    }];
+    let (_, v) = poll(&state, &tok, b).await;
+    assert_eq!(v["leases"][0]["verdict"], "held", "{v}");
+    for t in [&claimed["run_token"], &v["leases"][0]["run_token"]] {
+        let c = super::token::read_run(
+            t.as_str().unwrap(),
+            &state.secrets.jwt_secret,
+            super::now() as u64,
+        )
+        .unwrap();
+        assert_eq!(c.repo, REPO);
+        assert!(c.repos.is_empty(), "{:?}", c.repos);
+        assert!(super::brain::scoped_repo(&c.repo, &c.repos, None).is_ok());
+        let other = super::brain::scoped_repo(&c.repo, &c.repos, Some("larkspur/billing"));
+        assert!(other.is_err());
+    }
+}
+
 #[tokio::test]
 async fn a_stale_epoch_is_refused_everywhere_after_a_take_over() {
     let (f, state) = setup().await;
@@ -770,6 +830,7 @@ async fn a_stale_epoch_is_refused_everywhere_after_a_take_over() {
         epoch: 1,
         acked_seq: 0,
         alive: true,
+        interrupted: false,
     }];
     let (_, v) = poll(&state, &tok, b).await;
     assert_eq!(v["leases"][0]["verdict"], "epoch_moved", "{v}");

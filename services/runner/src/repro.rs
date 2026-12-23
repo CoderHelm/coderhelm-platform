@@ -189,6 +189,7 @@ pub fn macos_profile(
     for sub in [
         "state",
         "run",
+        "setup",
         "logs",
         "reports",
         "bin",
@@ -271,7 +272,7 @@ pub fn wrap(
                     ]);
                 }
             }
-            for sub in ["state", "run", "logs", "reports", "bin", "kept"] {
+            for sub in ["state", "run", "setup", "logs", "reports", "bin", "kept"] {
                 let p = root.join(sub);
                 if p.is_dir() {
                     a.extend(["--tmpfs".into(), p.to_string_lossy().into()]);

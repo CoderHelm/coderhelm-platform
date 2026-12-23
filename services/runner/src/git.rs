@@ -10,6 +10,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::{copies, home};
 
@@ -116,7 +118,8 @@ pub fn safe_args(dir: Option<&Path>, args: &[&str]) -> Vec<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitError {
-    /// `clone_403`, `clone_404`, `network`, `git_missing`, `failed`.
+    /// `clone_403`, `clone_404`, `network`, `stalled`, `git_missing`,
+    /// `failed`.
     pub class: &'static str,
 }
 
@@ -136,6 +139,82 @@ fn run(mut c: Command) -> Result<Output, GitError> {
         let class = classify(&String::from_utf8_lossy(&out.stderr));
         Err(GitError { class })
     }
+}
+
+/// How long GitHub may send nothing before a fetch is given up.
+const QUIET: Duration = Duration::from_secs(120);
+/// What a person reads when it was.
+pub const STALLED: &str = "GitHub sent nothing for 2 minutes, so getting the code stopped. Check this computer's connection, then start the run again.";
+
+/// [`run`] for what goes over the network (with `--progress`): as long as
+/// it takes while something comes in, and given up (`stalled`) once git
+/// says nothing for [`QUIET`].
+pub(crate) fn run_moving(c: Command) -> Result<Output, GitError> {
+    run_while_moving(c, QUIET)
+}
+
+fn run_while_moving(mut c: Command, quiet: Duration) -> Result<Output, GitError> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let failed = || GitError { class: "failed" };
+    let mut child = c
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| GitError {
+            class: if e.kind() == std::io::ErrorKind::NotFound {
+                "git_missing"
+            } else {
+                "failed"
+            },
+        })?;
+    let last = Arc::new(Mutex::new(Instant::now()));
+    let moved = last.clone();
+    let mut from = child.stderr.take().ok_or_else(failed)?;
+    let said = std::thread::spawn(move || {
+        let (mut all, mut b) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n) = from.read(&mut b) {
+            if n == 0 {
+                break;
+            }
+            *moved.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            all.extend(&b[..n]);
+            // Progress lines are many; the end says what went wrong.
+            if all.len() > 64 * 1024 {
+                all.drain(..32 * 1024);
+            }
+        }
+        all
+    });
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|_| failed())? {
+            break s;
+        }
+        if last.lock().unwrap_or_else(|e| e.into_inner()).elapsed() > quiet {
+            // SAFETY: signals our own child's process group.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+            return Err(GitError { class: "stalled" });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stderr = said.join().unwrap_or_default();
+    if status.success() {
+        return Ok(Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        });
+    }
+    Err(GitError {
+        class: classify(&String::from_utf8_lossy(&stderr)),
+    })
+}
+
+/// Whether `dir` holds `commit` already.
+fn has(dir: &Path, commit: &str) -> bool {
+    out(dir, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok()
 }
 
 /// What git's error output says, by GitHub's and git's own phrases. A
@@ -238,10 +317,20 @@ pub fn ensure_clone(
         }
         home::remove(&dir);
         let mut c = cmd(None);
-        c.args(["clone", "--no-checkout", "--no-recurse-submodules", url])
-            .arg(&dir);
+        c.args([
+            "clone",
+            "--progress",
+            "--no-checkout",
+            "--no-recurse-submodules",
+            url,
+        ])
+        .arg(&dir);
         pass.apply(&mut c);
-        run(c)?;
+        if let Err(e) = run_moving(c) {
+            // Half a clone would be taken for a whole one next time.
+            home::remove(&dir);
+            return Err(e);
+        }
     }
     // The clone's own config: hooks off for Claude's git calls in its
     // worktrees too, and the remote pinned to the run's repository.
@@ -258,16 +347,20 @@ pub fn ensure_clone(
     ] {
         out(&dir, &["config", "--local", k, v])?;
     }
+    if has(&dir, base_sha) {
+        return Ok(dir);
+    }
     let mut c = cmd(Some(&dir));
     c.args([
         "fetch",
+        "--progress",
         "--no-tags",
         "--no-recurse-submodules",
         "origin",
         base_sha,
     ]);
     pass.apply(&mut c);
-    run(c)?;
+    run_moving(c)?;
     Ok(dir)
 }
 
@@ -530,6 +623,32 @@ pub fn message(worktree: &Path, commit: &str) -> Result<String, GitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fetch_is_given_up_only_when_nothing_comes() {
+        let sh = |script: &str| {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", script]);
+            c
+        };
+        let quiet = Duration::from_millis(1500);
+        // It says something now and then: as long as it takes.
+        let from = Instant::now();
+        let slow = "for i in 1 2 3 4 5 6; do echo $i% >&2; sleep 0.5; done";
+        assert!(run_while_moving(sh(slow), quiet).is_ok());
+        assert!(from.elapsed() > quiet);
+        // Nothing comes: given up, and nothing it started stays.
+        let from = Instant::now();
+        let e = run_while_moving(sh("sleep 60 & wait"), quiet).unwrap_err();
+        assert_eq!(e.class, "stalled");
+        assert!(from.elapsed() < Duration::from_secs(30));
+        // What git says of a refusal is still read.
+        let no = "echo 'fatal: unable to access: Connection refused' >&2; exit 128";
+        assert_eq!(
+            run_while_moving(sh(no), quiet).unwrap_err().class,
+            "network"
+        );
+    }
 
     #[test]
     fn only_githubs_own_words_are_an_access_verdict() {

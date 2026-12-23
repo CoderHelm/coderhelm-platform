@@ -14,7 +14,7 @@ pub const HELP: &str =
     "coderhelm: runs your CoderHelm tickets on this machine with your own Claude Code.
 
 Start
-  coderhelm                     this machine's state and the next step
+  coderhelm                     every run of yours on one screen, live (watch is the same; --plain: as lines)
   coderhelm setup [--yes] [--plain] [--set setting=value]... [--scan-all] [--server URL] [--proxy URL] [--ca PATH]
                                 connect, and choose what runs here (Enter takes the defaults)
   coderhelm status [--json] [--follow] [--repo owner/name]
@@ -40,11 +40,16 @@ Settings
 
 Runs
   coderhelm runs [--json] [--here]   what runs here, what waits for your yes, and your team's runs
-  coderhelm say <run> \"...\"   tell a run what to do differently; it reads it at its next step
+  coderhelm say <run> \"...\"   tell a run what to do differently; it reads it at its next step (--now: at once)
   coderhelm attach [run]        look inside a run: its plan, its live log, and a word to it (q leaves; the run goes on)
+  coderhelm interrupt <run>     stop it where it is; its work is kept and it waits for you
+  coderhelm continue <run>      let an interrupted run go on
+  coderhelm diff <run>          what it changed so far
+  coderhelm show <run> [--json]   one run: its state, plan, question and changed files
+  coderhelm wait <run> [--for done|needs-me] [--timeout 30m]   come back when it ended or needs you
   coderhelm retry <run> [--here|--cloud] [--json]   try a run again that failed or was cancelled
   coderhelm cancel <run> [--yes] [--json]   end a run; it says first what that does
-  coderhelm start <ticket>      say yes to a ticket waiting to start here
+  coderhelm start <ticket>      start a ticket on this machine, or say yes to one that waits here
   coderhelm asks                what runs are asking you to allow
   coderhelm allow <ask> once|always|deny   answer one
   coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
@@ -752,6 +757,9 @@ pub fn status() -> i32 {
         for l in crate::unknown::lines(&s.unchecked) {
             say!("Couldn't check: {l}");
         }
+        for l in &s.servers_off {
+            say!("{l}");
+        }
     }
     if let Some(s) = s {
         for r in &s.runs {
@@ -829,8 +837,27 @@ pub fn start(args: &[String]) -> i32 {
             return ok;
         }
     }
-    println!("{}", say_yes(t));
-    0
+    // A ticket that waits here only needs the yes; any other is started.
+    let waits = crate::runs::list()
+        .iter()
+        .any(|e| e.state == "awaiting_start" && e.ticket.eq_ignore_ascii_case(t));
+    let remote = crate::steer_cli::remote_of(&home::Config::load());
+    let (Some(r), false) = (remote, waits) else {
+        println!("{}", say_yes(t));
+        return 0;
+    };
+    match r.start(t) {
+        Ok(a) => {
+            // The yes for its offer, for who asks before each start.
+            say_yes(t);
+            println!("{}", a.said);
+            0
+        }
+        Err(why) => {
+            eprintln!("{why}");
+            5
+        }
+    }
 }
 
 fn yes_file(ticket: &str) -> std::path::PathBuf {

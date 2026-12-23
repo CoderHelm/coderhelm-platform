@@ -180,9 +180,60 @@ pub struct ImplementResult {
 struct PlannedChecks {
     plan: super::review_verify::Plan,
     changed: Vec<String>,
+    /// Fewer files than the branch changes: the quick checks of a step
+    /// ([`checks_scope`]), with the full set still owed at its end.
+    narrowed: bool,
     browser: Vec<String>,
     steps: Vec<super::checks::Step>,
     effective_cmd: String,
+}
+
+/// What a `run_checks` call covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckScope {
+    /// The files this step wrote, when it wrote any: a quick answer while
+    /// the step works. The full set runs once before the step ends
+    /// (`WriteToolExecutor::full_checks_at_end`).
+    Step,
+    /// Every file the branch changes: what the pull request needs.
+    Branch,
+}
+
+/// The files a check covers, and whether that is fewer than the branch
+/// changes. `this_step`: what this step wrote; `branch`: every file the
+/// branch changes, this step's writes included. A step that wrote nothing
+/// yet, or wrote every file the branch changes, checks the whole branch.
+pub(crate) fn checks_scope(
+    scope: CheckScope,
+    this_step: &[String],
+    branch: &[String],
+) -> (Vec<String>, bool) {
+    let mut all: Vec<String> = branch.to_vec();
+    for f in this_step {
+        if !all.contains(f) {
+            all.push(f.clone());
+        }
+    }
+    all.sort();
+    all.dedup();
+    if scope == CheckScope::Branch || this_step.is_empty() {
+        return (all, false);
+    }
+    let mut mine: Vec<String> = this_step.to_vec();
+    mine.sort();
+    mine.dedup();
+    let narrowed = mine.len() < all.len();
+    (if narrowed { mine } else { all }, narrowed)
+}
+
+/// What the coder is told after quick checks: which files they covered and
+/// that the full set still runs before the step ends.
+pub(crate) fn quick_checks_note(covered: usize, branch: usize) -> String {
+    format!(
+        "These checks covered the {covered} file(s) this step changed, of the {branch} the \
+         branch changes. CoderHelm runs the full checks on the whole branch once before this \
+         step ends, and a fix is pushed only when those pass."
+    )
 }
 
 /// The name an owed `run_checks` call carries in [`ImplementResult::owed`].
@@ -251,6 +302,9 @@ pub async fn run(
     // their answer.
     let _person_asked =
         github.person_asked_round(round_for == super::write_guard::RoundFor::PersonAsk);
+    // Nor does it take out a fix the checks passed with
+    // (`green_fix::refuses_write`).
+    let _holding = github.holding(round_for.holds());
     let rules_block = super::format_rules_block(rules);
     // Trim repo instructions for simple issues to reduce per-turn token cost
     let trimmed_instructions = if complexity == "simple" && repo_instructions.len() > 2000 {
@@ -1014,6 +1068,7 @@ pub async fn run(
             check_budget: std::sync::atomic::AtomicUsize::new(0),
             command_budget: std::sync::atomic::AtomicUsize::new(0),
             unchecked: std::sync::atomic::AtomicBool::new(false),
+            narrowed: std::sync::atomic::AtomicBool::new(false),
             time_told: std::sync::atomic::AtomicBool::new(false),
             locks_written_at: std::sync::Mutex::new(None),
             gen_edit_rejects: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1068,7 +1123,10 @@ pub async fn run(
                     run_id,
                     "The fix's checks run on its last edit before the push gate"
                 );
-                let _ = executor.write_executor.run_checks_impl().await;
+                let _ = executor
+                    .write_executor
+                    .run_checks_impl(CheckScope::Branch)
+                    .await;
                 let mut sandbox = executor
                     .write_executor
                     .sandbox_record
@@ -1487,6 +1545,9 @@ pub async fn run(
     // A command or check this step was too short to start is owed: the pass
     // is cut short and continues in a fresh step that runs it first, never
     // a round that ends with the check unrun.
+    // Quick checks during the step; the full set once now, on the branch
+    // as it is (or owed to the next step when this one has no time left).
+    executor.write_executor.full_checks_at_end().await;
     let owed = std::mem::take(&mut *executor.write_executor.owed.lock().unwrap());
     let timed_out =
         reached_deadline(&closing, deadline, std::time::Instant::now()) || !owed.is_empty();
@@ -1609,6 +1670,8 @@ pub async fn run(
             data_change: false,
             // Run by the settle stage, after the coder.
             audits: Vec::new(),
+            // Read from the pull request each time the change is judged.
+            check_fixes: Vec::new(),
         },
         description_rebuild,
     })
@@ -2442,6 +2505,9 @@ struct WriteToolExecutor<'a> {
     /// The branch changed since the last checks that ran: the checks are
     /// owed (run by the settle stage when this pass ends without them).
     unchecked: std::sync::atomic::AtomicBool,
+    /// The last checks that ran covered fewer files than the branch changes
+    /// (quick checks): the full set runs before the step ends.
+    narrowed: std::sync::atomic::AtomicBool,
     /// The coder was told once to run the checks while a build still fits.
     time_told: std::sync::atomic::AtomicBool,
     /// The branch head the lockfiles were last regenerated for in this pass
@@ -3372,7 +3438,7 @@ impl<'a> WriteToolExecutor<'a> {
                     }
                 }
             }
-            "run_checks" => self.run_checks_impl().await,
+            "run_checks" => self.run_checks_impl(CheckScope::Step).await,
             "run_codegen" => self.run_codegen_impl().await,
             _ => Err(format!("Unknown tool: {name}").into()),
         }
@@ -3461,6 +3527,29 @@ impl<'a> WriteToolExecutor<'a> {
     }
 
     /// A command this step was too short to start: owed to the next one.
+    /// How many files the branch changes against its base.
+    async fn branch_files(&self) -> usize {
+        self.github
+            .compare_changed_files(&self.owner, &self.repo, &self.base_branch, &self.branch)
+            .await
+            .map(|f| f.len())
+            .unwrap_or(0)
+    }
+
+    /// The full checks, once, at the end of a step whose last checks were
+    /// quick ones (only the files it wrote). They decide what the step
+    /// hands on: the push gate and the finish read their record. A step
+    /// without the time for them owes them (`run_checks_impl`), and the
+    /// next step runs them first; edits after the last checks are owed the
+    /// same way (`checks_owed`). No check the pull request needs is skipped.
+    pub(crate) async fn full_checks_at_end(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.narrowed.load(Ordering::SeqCst) || self.unchecked.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.run_checks_impl(CheckScope::Branch).await;
+    }
+
     fn owe(&self, command: &str) {
         let mut owed = self.owed.lock().unwrap();
         if !owed.iter().any(|c| c == command) {
@@ -3922,33 +4011,26 @@ impl<'a> WriteToolExecutor<'a> {
     /// run. `Err` with what the coder is told when there is nothing to run.
     async fn plan_checks(
         &self,
+        scope: CheckScope,
     ) -> Result<Result<PlannedChecks, serde_json::Value>, Box<dyn std::error::Error + Send + Sync>>
     {
         // Every file the branch changes, this step's writes and the earlier
         // rounds': each one's package is checked in its own folder with the
         // scripts its manifest has (`check_plan`), never a root command.
-        let changed: Vec<String> = {
-            let mut c: Vec<String> = self
-                .files_modified
-                .lock()
-                .unwrap()
-                .iter()
-                .cloned()
-                .collect();
-            if let Ok(files) = self
-                .github
-                .compare_changed_files(&self.owner, &self.repo, &self.base_branch, &self.branch)
-                .await
-            {
-                for f in files {
-                    if !c.contains(&f) {
-                        c.push(f);
-                    }
-                }
-            }
-            c.sort();
-            c
-        };
+        // While the step works, only what it wrote (`checks_scope`).
+        let this_step: Vec<String> = self
+            .files_modified
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        let branch = self
+            .github
+            .compare_changed_files(&self.owner, &self.repo, &self.base_branch, &self.branch)
+            .await
+            .unwrap_or_default();
+        let (changed, narrowed) = checks_scope(scope, &this_step, &branch);
         let plan = super::check_plan::read(
             self.github,
             &self.owner,
@@ -4002,6 +4084,7 @@ impl<'a> WriteToolExecutor<'a> {
         Ok(Ok(PlannedChecks {
             plan,
             changed,
+            narrowed,
             browser,
             steps,
             effective_cmd,
@@ -4018,7 +4101,7 @@ impl<'a> WriteToolExecutor<'a> {
         else {
             return;
         };
-        let Ok(Ok(planned)) = self.plan_checks().await else {
+        let Ok(Ok(planned)) = self.plan_checks(CheckScope::Branch).await else {
             return;
         };
         let Ok(source) = self.sandbox_source(sandbox, run_id).await else {
@@ -4046,6 +4129,7 @@ impl<'a> WriteToolExecutor<'a> {
 
     async fn run_checks_impl(
         &self,
+        scope: CheckScope,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         use std::sync::atomic::Ordering;
         let (Some(sandbox), true, Some(run_id)) = (&self.sandbox, self.checks_on, &self.run_id)
@@ -4097,13 +4181,14 @@ impl<'a> WriteToolExecutor<'a> {
             ));
         }
 
-        let planned = match self.plan_checks().await? {
+        let planned = match self.plan_checks(scope).await? {
             Ok(p) => p,
             Err(said) => return Ok(said),
         };
         let PlannedChecks {
             plan,
             changed,
+            narrowed,
             browser,
             steps,
             effective_cmd,
@@ -4145,6 +4230,9 @@ impl<'a> WriteToolExecutor<'a> {
                 crate::clients::sandbox::NoResults::clear(run_id);
                 self.unchecked
                     .store(false, std::sync::atomic::Ordering::SeqCst);
+                // Quick checks leave the full set owed at the step's end.
+                self.narrowed
+                    .store(narrowed, std::sync::atomic::Ordering::SeqCst);
                 // Each step read the way the review reads it: a step that
                 // couldn't start is CoderHelm's own problem, never a red
                 // check a fix round is spent on.
@@ -4174,6 +4262,13 @@ impl<'a> WriteToolExecutor<'a> {
                 );
                 if !known.note.is_empty() {
                     report = format!("{}\n\n{report}", known.note);
+                }
+                if narrowed {
+                    let branch = self.branch_files().await;
+                    report = format!(
+                        "{}\n\n{report}",
+                        quick_checks_note(changed.len(), branch.max(changed.len()))
+                    );
                 }
                 if let Some(own) =
                     super::check_plan::own_note(&judged.own, &mut self.own_told.lock().unwrap())
@@ -6154,4 +6249,85 @@ async fn record_coded_with(state: &WorkerState, team: &str, run_id: &str, model:
         .expression_attribute_values(":n", super::attr_s(note))
         .send()
         .await;
+}
+
+#[cfg(test)]
+mod check_scope_tests {
+    use super::{checks_scope, quick_checks_note, CheckScope};
+
+    fn v(files: &[&str]) -> Vec<String> {
+        files.iter().map(|f| f.to_string()).collect()
+    }
+
+    /// While a step works, its checks cover what it wrote; the whole branch
+    /// is checked when it asks for the branch, when it wrote nothing yet, and
+    /// when what it wrote is all the branch changes.
+    #[test]
+    fn a_step_checks_what_it_wrote_and_the_branch_when_that_is_all() {
+        let branch = v(&[
+            "src/cart/total.ts",
+            "src/cart/total.test.ts",
+            "src/menu/list.ts",
+        ]);
+        let mine = v(&["src/menu/list.ts"]);
+        assert_eq!(
+            checks_scope(CheckScope::Step, &mine, &branch),
+            (v(&["src/menu/list.ts"]), true)
+        );
+        let all = (
+            v(&[
+                "src/cart/total.test.ts",
+                "src/cart/total.ts",
+                "src/menu/list.ts",
+            ]),
+            false,
+        );
+        assert_eq!(checks_scope(CheckScope::Branch, &mine, &branch), all);
+        assert_eq!(checks_scope(CheckScope::Step, &[], &branch), all);
+        assert_eq!(checks_scope(CheckScope::Step, &branch, &branch), all);
+        // A file the step wrote that the branch comparison hasn't caught up
+        // with is checked either way.
+        let new = v(&["src/menu/item.ts"]);
+        let (files, narrowed) = checks_scope(CheckScope::Branch, &new, &branch);
+        assert!(files.contains(&"src/menu/item.ts".to_string()) && !narrowed);
+        // The branch comparison unreadable: what the step wrote is all
+        // there is, and it is the whole set.
+        assert_eq!(
+            checks_scope(CheckScope::Step, &mine, &[]),
+            (mine.clone(), false)
+        );
+    }
+
+    /// Quick checks never stand for the full set: the step ends with the
+    /// full checks on the branch (or owes them to the next step), and the
+    /// push gate and the finish read that record.
+    #[test]
+    fn quick_checks_leave_the_full_set_for_the_end_of_the_step() {
+        let src = include_str!("implement.rs");
+        let tool = src.find("\"run_checks\" => self.run_checks_impl(").unwrap();
+        assert!(src[tool..tool + 80].contains("CheckScope::Step"));
+        let end = src
+            .find("executor.write_executor.full_checks_at_end().await;")
+            .unwrap();
+        let owed = src
+            .find("let owed = std::mem::take(&mut *executor.write_executor.owed")
+            .unwrap();
+        let record = src
+            .find("let mut sandbox = executor\n        .write_executor\n        .sandbox_record")
+            .unwrap();
+        assert!(
+            end < owed && owed < record,
+            "the full set runs before the step's record is read"
+        );
+        let full = &src[src.find("pub(crate) async fn full_checks_at_end(").unwrap()..];
+        let full = &full[..full.find("\n    }\n").unwrap()];
+        assert!(full.contains("run_checks_impl(CheckScope::Branch)"));
+        assert!(full.contains("self.narrowed.load"));
+        let note = quick_checks_note(1, 3);
+        assert!(
+            note.contains("1 file(s) this step changed, of the 3"),
+            "{note}"
+        );
+        assert!(note.contains("full checks on the whole branch"), "{note}");
+    }
 }

@@ -17,7 +17,7 @@ use self::embedder::embed_async;
 /// Most pinned memories handed to an agent on one ticket.
 const MAX_PINNED: usize = 10;
 
-/// Fused-score relevance floor for recalled learnings; see `recall_context`.
+/// Floor on the engine's recall score; see [`select`] for what it can drop.
 const MIN_RELEVANCE: f32 = 0.02;
 
 pub struct AgentMemory {
@@ -55,12 +55,20 @@ pub struct AgentMemory {
 /// With 0.97 only near-verbatim restatements are skipped, as before.
 /// Supersession of value updates does not depend on calibration: the engine
 /// default floor (0.3) was set from Titan and Cohere measurements.
+///
+/// Freshness stays out of the recall score (`decay_on_recall`): the engine
+/// adds up to 0.3 for a learning stored lately, where the best and the next
+/// match differ by less than 0.001, so new learnings on anything went ahead
+/// of the old one that answers the task. Age only orders learnings about the
+/// same subject that answer the task about as well
+/// (`memory_meta::newer_first`).
 fn open_db(
     dir: &std::path::Path,
     embedder: Box<dyn mentedb_embedding::EmbeddingProvider>,
 ) -> mentedb_core::error::MenteResult<MenteDb> {
     let config = mentedb::CognitiveConfig {
         calibration_enabled: false,
+        decay_on_recall: false,
         ..Default::default()
     };
     MenteDb::open_with_embedder_and_config(dir, embedder, config)
@@ -128,7 +136,8 @@ pub struct Picked {
     pub content: String,
     pub kind: PickKind,
     pub memory_type: MemoryType,
-    /// The fused recall score (0 for pinned ones).
+    /// How close it is to the task: the similarity of the two texts, 0 to 1
+    /// (0 for pinned ones, which are given whatever the task).
     pub score: f32,
 }
 
@@ -147,23 +156,37 @@ pub fn select(
     // ranks poorly — the keyword arm catches them. Same fused-score scale
     // as recall_similar, so the floor below still applies.
     //
-    // Relevance floor: top-k on a small store returns SOMETHING no matter
-    // how unrelated — injecting off-topic memories into every ticket
-    // steers the agent wrong. mentedb returns RRF-fused rank scores
-    // (max ≈ 0.08 = 1/60·0.7 + salience·0.05 + recency·0.02), NOT cosine
-    // similarity — a cosine-scale floor filtered out every result. This
-    // floor only drops the deep tail of the ranked list.
-    let recall = |k: usize, tags: Option<&[&str]>| -> Vec<(mentedb_core::types::MemoryId, f32)> {
-        match db.recall_hybrid_at(embedding, Some(query), k, now_micros, tags, None, None) {
-            Ok(r) => r
-                .into_iter()
-                .filter(|(_, score)| *score >= MIN_RELEVANCE)
-                .collect(),
-            Err(e) => {
-                warn!(error = %e, "Failed to recall memories");
-                Vec::new()
-            }
-        }
+    // The engine's score only orders the hits: it is built from their ranks
+    // (1/60·0.7 for the best of each arm) plus 0.06 for a learning at full
+    // salience, so it says nothing about how close one is to the task, and
+    // `MIN_RELEVANCE` drops only learnings whose salience is nearly gone.
+    // What agents are told is the similarity itself.
+    let recall = |k: usize, tags: Option<&[&str]>| -> Vec<(MemoryNode, f32)> {
+        let hits =
+            match db.recall_hybrid_at(embedding, Some(query), k, now_micros, tags, None, None) {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!(error = %e, "Failed to recall memories");
+                    return Vec::new();
+                }
+            };
+        let nodes: Vec<(MemoryNode, f32)> = hits
+            .into_iter()
+            .filter(|(_, score)| *score >= MIN_RELEVANCE)
+            .filter_map(|(id, _)| {
+                let node = db.get_memory(id).ok()?;
+                let near = common::memory_meta::similarity(&node.embedding, embedding).max(0.0);
+                Some((node, near))
+            })
+            .collect();
+        let ages: Vec<(u64, &[f32])> = nodes
+            .iter()
+            .map(|(n, _)| (n.created_at, n.embedding.as_slice()))
+            .collect();
+        common::memory_meta::newer_first(embedding, &ages)
+            .into_iter()
+            .map(|i| nodes[i].clone())
+            .collect()
     };
     // Lessons are recalled on their own, so other learnings can't crowd out
     // what the team said about where this kind of fix belongs.
@@ -184,17 +207,14 @@ pub fn select(
         });
     }
     for (kind, list) in [(PickKind::Lesson, &lessons), (PickKind::Learned, &results)] {
-        for (id, score) in list {
-            let Ok(node) = db.get_memory(*id) else {
-                continue;
-            };
-            let sid = id.to_string();
-            if is_pinned(&node) || out.iter().any(|p| p.id == sid) {
+        for (node, score) in list {
+            let sid = node.id.to_string();
+            if is_pinned(node) || out.iter().any(|p| p.id == sid) {
                 continue;
             }
             out.push(Picked {
                 id: sid,
-                content: node.content,
+                content: node.content.clone(),
                 kind,
                 memory_type: node.memory_type,
                 score: *score,
@@ -1018,6 +1038,130 @@ mod tests {
                 assert!(b.text.contains(&format!("[{}]", b.labels[0].0)));
             }
         }
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const DAY: u64 = 86_400_000_000;
+
+    /// Stores a learning made `days` ago.
+    fn learned(db: &MenteDb, text: &str, kind: MemoryType, days: u64, tags: &[&str]) -> String {
+        let mut n = MemoryNode::new(AgentId::nil(), kind, text.into(), words_vector(text));
+        n.created_at = now_micros() - days * DAY;
+        n.accessed_at = n.created_at;
+        n.tags = tags.iter().map(|t| t.to_string()).collect();
+        let id = n.id.to_string();
+        assert!(matches!(
+            db.store_with_outcome(n).unwrap(),
+            mentedb::StoreOutcome::Stored
+        ));
+        id
+    }
+
+    fn empty_store() -> (MenteDb, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mentedb-age-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (open_db(&dir, Box::new(MustNotEmbed)).unwrap(), dir)
+    }
+
+    /// Learnings on other subjects, `days(i)` old. Kept under 32: from there
+    /// on this engine version's vector index can drop the only link to a
+    /// learning, and what these tests check is the order, not the index.
+    fn others(db: &MenteDb, n: usize, days: impl Fn(usize) -> u64) {
+        for i in 0..n {
+            let text = format!(
+                "Learning {i}: the {} worker keeps its {} handler and the tests run from folder{i}.",
+                ["orders", "search", "email", "sync", "billing"][i % 5],
+                ["web", "queue", "nightly", "ledger"][i % 4]
+            );
+            learned(db, &text, MemoryType::Semantic, days(i), &["source:run"]);
+        }
+    }
+
+    #[test]
+    fn an_old_learning_that_answers_the_task_beats_recent_ones_that_do_not() {
+        let (db, dir) = empty_store();
+        let right = learned(
+            &db,
+            "Refund emails are sent by the billing worker after the ledger entry is written, \
+             never by the web handler.",
+            MemoryType::Semantic,
+            60,
+            &["source:run"],
+        );
+        // Twelve from today, twelve older than the right one.
+        others(&db, 24, |i| if i < 12 { 0 } else { 61 + i as u64 });
+        let task = "Refund emails are sent twice: the web handler and the billing worker both \
+                    send them";
+        let picked = select(&db, &words_vector(task), task, 5, now_micros());
+        assert_eq!(picked.len(), 5);
+        assert_eq!(picked[0].id, right, "{picked:?}");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_newer_correction_beats_the_learning_it_replaces() {
+        let old = "Checkout totals are rounded in the web handler before the order is saved.";
+        let task = "Round checkout totals correctly: the web handler shows a wrong order total \
+                    before the order is saved";
+        let value = "Checkout totals are rounded in the billing worker before the order is saved.";
+        let reworded = "Do not round checkout totals in the web handler: the billing worker \
+                        rounds them when the order is saved.";
+        // (the newer one, its kind, whether the engine knows it replaces the
+        // older one and stops recalling that)
+        for (new, kind, replaced) in [
+            (value, MemoryType::Semantic, true),
+            (value, MemoryType::Correction, true),
+            (reworded, MemoryType::Correction, true),
+            // Nothing links these two: only their dates say which is current.
+            (reworded, MemoryType::Semantic, false),
+        ] {
+            let (db, dir) = empty_store();
+            others(&db, 20, |i| 30 + i as u64);
+            let older = learned(&db, old, MemoryType::Semantic, 60, &["source:run"]);
+            let newer = learned(&db, new, kind, 1, &["source:person"]);
+            let picked = select(&db, &words_vector(task), task, 5, now_micros());
+            let at = |id: &str| picked.iter().position(|p| p.id == id);
+            assert_eq!(at(&newer), Some(0), "{new} as {kind:?}: {picked:?}");
+            assert_eq!(
+                at(&older).is_none(),
+                replaced,
+                "{new} as {kind:?}: {picked:?}"
+            );
+            db.close().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn age_changes_nothing_for_pinned_learnings_and_lessons() {
+        let (db, dir) = empty_store();
+        let pinned = learned(
+            &db,
+            "Every handler returns a typed error, never a bare string.",
+            MemoryType::Semantic,
+            300,
+            &[common::memory_meta::PINNED, "source:person"],
+        );
+        let lesson = learned(
+            &db,
+            "Refund emails come from the billing worker; the fix never belongs in the web handler.",
+            MemoryType::Correction,
+            200,
+            &[LESSON_TAG, "source:run"],
+        );
+        others(&db, 24, |_| 0);
+        let task = "Refund emails are sent twice by the billing worker";
+        let picked = select(&db, &words_vector(task), task, 5, now_micros());
+        assert_eq!(
+            (picked[0].id.as_str(), picked[0].kind),
+            (pinned.as_str(), PickKind::Pinned)
+        );
+        assert_eq!(
+            (picked[1].id.as_str(), picked[1].kind),
+            (lesson.as_str(), PickKind::Lesson)
+        );
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

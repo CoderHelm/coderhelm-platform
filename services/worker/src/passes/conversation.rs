@@ -397,7 +397,9 @@ pub fn reviews_of(v: &Value) -> Vec<common::review_supersede::Review> {
         .map(|r| common::review_supersede::Review {
             id: r["id"].as_u64().unwrap_or(0),
             own: r["user"]["type"].as_str() == Some("Bot")
-                && own_login(r["user"]["login"].as_str().unwrap_or("")),
+                && own_login(r["user"]["login"].as_str().unwrap_or(""))
+                // An approval by risk is taken back by its own pass.
+                && !common::approval_risk::is_risk_approval(r["body"].as_str().unwrap_or("")),
             state: r["state"].as_str().unwrap_or("").to_string(),
             body: r["body"].as_str().unwrap_or("").to_string(),
             commit_id: r["commit_id"].as_str().unwrap_or("").to_string(),

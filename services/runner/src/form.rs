@@ -42,6 +42,8 @@ pub enum Key {
     Esc,
     /// Ctrl-C or Ctrl-D.
     Quit,
+    /// Ctrl-S.
+    Now,
     Char(char),
     Other,
 }
@@ -955,6 +957,7 @@ pub(crate) fn raw_of(saved: libc::termios) -> libc::termios {
 pub fn parse_key(first: u8, next: &mut dyn FnMut(bool) -> Option<u8>) -> Key {
     match first {
         3 | 4 => Key::Quit,
+        19 => Key::Now,
         b'\r' | b'\n' => Key::Enter,
         b'\t' => Key::Tab,
         b' ' => Key::Space,

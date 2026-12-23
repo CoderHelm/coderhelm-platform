@@ -542,7 +542,19 @@ impl Ctx<'_> {
                 .send()
                 .await;
             match res {
-                Ok(_) => return self.after_close(run_id, &steps).await,
+                Ok(_) => {
+                    // Closed stops its work the way Cancel does
+                    // (`common::run_cancel`).
+                    common::run_cancel::after_cancel(
+                        &self.state.dynamo,
+                        &self.state.config.runs_table_name,
+                        self.team_id,
+                        run_id,
+                        chrono::Utc::now().timestamp(),
+                    )
+                    .await;
+                    return self.after_close(run_id, &steps).await;
+                }
                 Err(e)
                     if e.as_service_error()
                         .is_some_and(|se| se.is_conditional_check_failed_exception()) =>

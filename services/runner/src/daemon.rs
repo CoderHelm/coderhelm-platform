@@ -54,6 +54,10 @@ pub struct Status {
     /// The checks the daemon couldn't make, each with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<runner_api::unchecked::Unchecked>,
+    /// A line for each MCP server that was on before the defaults changed
+    /// and is off now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers_off: Vec<String>,
     /// A daemon that just started and hasn't finished its first checks and
     /// poll: the rest is its last report before it, with no runs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -281,13 +285,27 @@ fn battery_low() -> bool {
         .unwrap_or(false)
 }
 
+/// Has launchd load the agent again by a job of launchd's own, which stops
+/// this daemon and starts the new one. Nothing is started meanwhile; if
+/// the stop never comes, this one goes on as it is.
+fn reload_service() {
+    if !crate::unit::heal_at_start() {
+        return;
+    }
+    let until = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    log::event("service_heal_no_restart", &[]);
+}
+
 /// Whether an offer may be claimed now. With `ask_before_start` on, the
 /// person must have said yes: Start on the dashboard (`approved`), or
 /// `coderhelm start <ticket>` (a one-time flag); otherwise a desktop
 /// notification asks and the offer waits (and goes to the cloud when it
 /// expires).
 pub fn may_claim(offer: &Offer, ask_before_start: bool) -> bool {
-    if !ask_before_start || offer.approved {
+    if !(ask_before_start || offer.ask) || offer.approved {
         return true;
     }
     let flag = home::state_dir()
@@ -337,17 +355,17 @@ fn daemon_run(once: bool) -> i32 {
     // An install made by an older script, or a link deleted since, heals
     // here: `coderhelm` runs by name again (crate::onpath).
     crate::onpath::heal("start");
-    // An agent written before 0.1.10 runs this daemon, and every run it
-    // starts, at background priority: written again and reloaded by a job
-    // of launchd's own, which stops this daemon and starts the new one.
-    // Nothing is started meanwhile; if the stop never comes, this one goes
-    // on as it is.
-    if crate::unit::heal_at_start() {
-        let until = Instant::now() + Duration::from_secs(90);
-        while Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(500));
+    // An agent of an earlier version runs this daemon, and every run it
+    // starts, held back by macOS: written again and reloaded, but never
+    // under a run that goes on.
+    let mut reload_waits = false;
+    match crate::unit::reload_due(run::any_working()) {
+        crate::unit::Reload::Now => reload_service(),
+        crate::unit::Reload::WhenIdle => {
+            reload_waits = true;
+            log::event("service_heal_waits", &[("for", "the run to end")]);
         }
-        log::event("service_heal_no_restart", &[]);
+        crate::unit::Reload::No => {}
     }
     // Nothing started without a folder of its own starts in a repository.
     let _ = std::env::set_current_dir(home::NO_REPO);
@@ -395,6 +413,8 @@ fn daemon_run(once: bool) -> i32 {
     // Rounds a crash or reboot left: their work goes up first, then they
     // finish (`checkpoint::salvage_all`).
     crate::checkpoint::salvage_all(&api, &cfg.device_id, &[], true);
+    // No round is held yet: skill copies still here are from one that died.
+    home::clear_setup_dir();
     let salvaging = Arc::new(AtomicBool::new(false));
     let mut last_salvage = Instant::now();
     let mut awake = crate::awake::Awake::default();
@@ -434,10 +454,20 @@ fn daemon_run(once: bool) -> i32 {
     let own_mcp: std::sync::Arc<std::sync::Mutex<Option<runner_api::own_mcp::OwnMcpInventory>>> =
         Default::default();
     let mut own_mcp_at: Option<Instant> = None;
+    // When the person last opened this machine's page, as listed for, and
+    // whether that listing is still to be made.
+    let mut listed_for: i64 = 0;
+    let mut listed_answers = person.owner_answers;
+    let mut look_now = false;
     let own_mcp_busy = std::sync::Arc::new(AtomicBool::new(false));
     // Nothing is listed before the server's first answer: until then the
     // team's switch and the person's choices aren't known.
     let mut answered = false;
+    // When the last question the server answered was asked, while no later
+    // one failed: what a yes covers is recorded on a fresh answer only.
+    let mut fresh: Option<i64> = None;
+    // Whether that was done before this process took its first run.
+    let mut recorded = false;
     // "How this repo runs on your machine": what the runner finds of each
     // repo's own project, every 10 minutes, off the poll's thread (a slow
     // login shell never holds the heartbeat). Old run copies go too.
@@ -470,6 +500,11 @@ fn daemon_run(once: bool) -> i32 {
                 h.shared.signal(Signal::Wipe);
             }
             return 0;
+        }
+        // The reload an earlier run held up, once nothing works here.
+        if reload_waits && held.is_empty() && !run::any_working() {
+            reload_waits = false;
+            reload_service();
         }
         // The services sweep: every hour, and first thing after a sleep.
         if sweep_clock.due() {
@@ -558,8 +593,26 @@ fn daemon_run(once: bool) -> i32 {
         let free = if paused || !readiness.is_empty() || (once && claimed_once) {
             0
         } else {
-            slots.saturating_sub(held.len() as u32)
+            // An interrupted run waits for its person and does nothing:
+            // its place is free for the next ticket.
+            let busy = held
+                .values()
+                .filter(|h| !h.shared.interrupted.load(Ordering::SeqCst))
+                .count();
+            slots.saturating_sub(busy as u32)
         };
+        // The person opened this machine's page: what it lists is read now.
+        if person.list_again > listed_for {
+            look_now = true;
+            listed_for = person.list_again;
+            own_setup_at = None;
+            own_mcp_at = None;
+        }
+        // Their defaults depend on what the server promises.
+        if person.owner_answers != listed_answers {
+            listed_answers = person.owner_answers;
+            own_mcp_at = None;
+        }
         if !team.own_setup.on {
             own_setup = None;
             own_setup_at = None;
@@ -578,15 +631,19 @@ fn daemon_run(once: bool) -> i32 {
             let clones = crate::own_mcp::known_clones(&person.projects);
             let safe = cfg.safe_env.clone();
             let policy = team.own_mcp.clone();
-            let choices = person.mcp.clone();
+            let now = std::mem::take(&mut look_now);
+            let answers = person.owner_answers;
+            let choices = fresh.map(|at| (person.mcp.clone(), at));
             let slot = own_mcp.clone();
             let busy = own_mcp_busy.clone();
             std::thread::spawn(move || {
-                let pc = home::PersonClaude::current();
-                if let Err(e) = crate::own_mcp::record_unapproved(&pc, &clones, &choices) {
-                    log::event("mcp_record_failed", &[("error", &e.to_string())]);
+                if let Some((choices, at)) = choices {
+                    let pc = home::PersonClaude::current();
+                    if let Err(e) = crate::own_mcp::record_unapproved(&pc, &clones, &choices, at) {
+                        log::event("mcp_record_failed", &[("error", &e.to_string())]);
+                    }
                 }
-                let inv = crate::own_mcp::inventory(&clones, &safe, &policy);
+                let inv = crate::own_mcp::inventory(&clones, &safe, &policy, now, answers);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(inv);
                 busy.store(false, Ordering::SeqCst);
             });
@@ -641,6 +698,7 @@ fn daemon_run(once: bool) -> i32 {
                     epoch: h.shared.epoch.load(Ordering::SeqCst),
                     acked_seq: h.shared.acked_seq.load(Ordering::SeqCst),
                     alive: h.shared.alive.load(Ordering::SeqCst),
+                    interrupted: h.shared.interrupted.load(Ordering::SeqCst),
                 })
                 .collect(),
             wait_secs: if held.is_empty() { LONG_POLL_SECS } else { 0 },
@@ -667,6 +725,8 @@ fn daemon_run(once: bool) -> i32 {
             folder_access: folder_access.clone(),
         };
         let sent = Instant::now();
+        let asked = crate::own_mcp::now_ms();
+        fresh = None;
         let resp = api.poll(&cfg.device_id, &req);
         let resp: PollResponse = match resp {
             Ok(r) => {
@@ -722,6 +782,7 @@ fn daemon_run(once: bool) -> i32 {
                     slots,
                     false,
                     verdict.as_ref(),
+                    servers_off(&own_mcp, &person, &team),
                 );
                 std::thread::sleep(Duration::from_secs(backoff.min(if held.is_empty() {
                     60
@@ -764,6 +825,7 @@ fn daemon_run(once: bool) -> i32 {
             own_mcp_at = None;
         }
         person = resp.person.clone();
+        fresh = Some(asked);
         if (repos_changed || team_repos_changed) && cfg.repos.is_empty() {
             // The picked repos come from the server: say at once whether
             // each is ready here, so offers for them aren't held back.
@@ -833,6 +895,24 @@ fn daemon_run(once: bool) -> i32 {
             std::thread::spawn(move || {
                 crate::handover::give_back_from_dashboard(&api, &dev, &run_id)
             });
+        }
+        // The first run may come with the first answer: what the person
+        // approved in Claude Code is recorded before it starts, and waited
+        // for a moment at most.
+        if !recorded && !resp.offers.is_empty() && team.own_mcp.on {
+            recorded = true;
+            let clones = crate::own_mcp::known_clones(&person.projects);
+            let choices = person.mcp.clone();
+            let (done, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let pc = home::PersonClaude::current();
+                let r = crate::own_mcp::record_unapproved(&pc, &clones, &choices, asked);
+                if let Err(e) = r {
+                    log::event("mcp_record_failed", &[("error", &e.to_string())]);
+                }
+                let _ = done.send(());
+            });
+            let _ = wait.recv_timeout(Duration::from_secs(15));
         }
         let mut cfg_changed = false;
         for n in &resp.notices {
@@ -937,6 +1017,7 @@ fn daemon_run(once: bool) -> i32 {
                         token: Arc::new(Mutex::new(claimed.run_token.clone())),
                         signal: Mutex::new(None),
                         alive: AtomicBool::new(false),
+                        interrupted: AtomicBool::new(false),
                         done: AtomicBool::new(false),
                         acked_seq: AtomicU64::new(0),
                         started: Instant::now(),
@@ -1006,6 +1087,7 @@ fn daemon_run(once: bool) -> i32 {
             person.slots.clamp(1, 3),
             true,
             verdict.as_ref(),
+            servers_off(&own_mcp, &person, &team),
         );
 
         // Updates, only between runs, at most every 6 hours.
@@ -1191,6 +1273,18 @@ fn starting_beat() {
     });
 }
 
+/// [`Status::servers_off`], once the servers are listed.
+fn servers_off(
+    listed: &std::sync::Mutex<Option<runner_api::own_mcp::OwnMcpInventory>>,
+    person: &PersonState,
+    team: &TeamState,
+) -> Vec<String> {
+    let listed = listed.lock().unwrap_or_else(|e| e.into_inner());
+    listed.as_ref().map_or_else(Vec::new, |inv| {
+        crate::own_mcp::went_off_lines(inv, &person.mcp_were_on, &person.mcp, &team.own_mcp)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_status(
     cfg: &home::Config,
@@ -1202,6 +1296,7 @@ fn write_status(
     slots: u32,
     connected: bool,
     verdict: Option<&runner_api::verdict::Verdict>,
+    servers_off: Vec<String>,
 ) {
     let s = Status {
         at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -1234,6 +1329,7 @@ fn write_status(
         verdict: verdict.cloned(),
         team_state: team.clone(),
         unchecked: crate::unknown::all(),
+        servers_off,
         starting: false,
     };
     let mut done = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1390,6 +1486,7 @@ mod tests {
     fn offer(approved: bool) -> Offer {
         Offer {
             offer_id: "off_1".into(),
+            ask: false,
             run_id: "run_1".into(),
             round: 1,
             round_kind: RoundKind::Initial,
@@ -1408,6 +1505,11 @@ mod tests {
         home::ensure().unwrap();
         // Not asking: claim.
         assert!(may_claim(&offer(false), false));
+        let interrupted = Offer {
+            ask: true,
+            ..offer(false)
+        };
+        assert!(!may_claim(&interrupted, false));
         // Asking, no yes yet: wait.
         assert!(!may_claim(&offer(false), true));
         // Start on the dashboard: claim without asking.

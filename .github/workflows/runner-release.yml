@@ -54,8 +54,11 @@ name: Runner release
 # attempts" before any step runs. So only the install test, which has to
 # run the shipped arm64 binary, asks for an arm64 Mac; the build (which
 # cross-compiles arm64 as it did x86_64) and the signing run on an Intel
-# Mac. The labels are pinned, never macos-latest, and the repository
-# variables RUNNER_RELEASE_MACOS (build and sign) and
+# Mac, pinned: what ships is made on a known image. The install test ships
+# nothing. It asks for macos-latest, the label the macOS install workflow
+# runs on: the same image that saved the build state it restores, and an
+# arm64 Mac (checked, or the test fails). A label that names one image waits
+# longer for a machine. The repository variables RUNNER_RELEASE_MACOS (build and sign) and
 # RUNNER_RELEASE_MACOS_TEST (the arm64 install test) change them without a
 # code change. When the only jobs that went wrong are ones no machine took,
 # runner-release-retry.yml re-runs the failed jobs of this run (at most
@@ -400,11 +403,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # An arm64 Mac, pinned: the image the macOS install workflow
-          # (runner-install-mac.yml) saves its build state on.
+          # An arm64 Mac, by the label of the macOS install workflow
+          # (runner-install-mac.yml), whose build state it restores.
           - asset: macos-arm64
             artifact: signed-macos-arm64
-            os: ${{ vars.RUNNER_RELEASE_MACOS_TEST || 'macos-26' }}
+            os: ${{ vars.RUNNER_RELEASE_MACOS_TEST || 'macos-latest' }}
           - asset: linux-x86_64
             artifact: bin-linux-x86_64
             os: ubuntu-latest
@@ -423,6 +426,13 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: shipped
+      # macos-latest moves with GitHub; the test must run the arm64 binary
+      # on an arm64 Mac all the same.
+      - name: An arm64 Mac
+        if: matrix.asset == 'macos-arm64'
+        run: |
+          sw_vers -productVersion
+          [ "$(uname -m)" = arm64 ] || { echo "::error::this Mac is $(uname -m), not arm64"; exit 1; }
       - name: The shipped runner runs and names its version
         env:
           WANT: ${{ needs.check.outputs.version }}

@@ -257,6 +257,7 @@ mod tests {
             base_sha,
             ticket_key: "FERN-12".into(),
             written: 0,
+            interrupted: false,
             pending: None,
             parts,
         });

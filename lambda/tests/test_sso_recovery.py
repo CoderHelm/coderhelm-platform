@@ -117,7 +117,10 @@ class Recovery(unittest.TestCase):
         self.assertIn('pub const RULE_ATTR: &str = "require_sso";', src)
         self.assertIn('pub const SINCE_ATTR: &str = "require_sso_since";', src)
         roles = (SCRIPT.parents[1] / "services" / "gateway" / "src" / "routes" / "roles.rs").read_text()
-        self.assertIn('pub const AUDIT_PREFIX: &str = "ROLE_AUDIT#";', roles)
+        self.assertIn("pub const AUDIT_PREFIX: &str = common::audit_row::PREFIX;", roles)
+        row = (SCRIPT.parents[1] / "services" / "common" / "src" / "audit_row.rs").read_text()
+        self.assertIn('pub const PREFIX: &str = "ROLE_AUDIT#";', row)
+        self.assertIn("pub const DAYS: i64 = 365;", row)
 
 
 if __name__ == "__main__":

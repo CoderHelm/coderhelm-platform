@@ -744,7 +744,20 @@ pub struct Ledger {
     /// once per run per deploy.
     #[serde(default)]
     pub healed_at: Vec<String>,
+    /// How many releases tried the run again after its steps stopped making
+    /// progress ([`Ledger::one_more_stall_try`]).
+    #[serde(default)]
+    pub stall_tries: u32,
+    /// Why the self-heal sweep leaves the run for good (its ticket is done,
+    /// went to someone else, or has a pull request): empty while it doesn't.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub left: String,
 }
+
+/// Releases that try a stalled run again. Each try builds for real, so it
+/// is bounded: a run that stops at the same place after this many updates
+/// says so, and no longer promises another try.
+pub const MAX_STALL_TRIES: u32 = 3;
 
 /// Attempts kept on the record (oldest dropped first).
 const MAX_ATTEMPTS_KEPT: usize = 40;
@@ -801,6 +814,18 @@ impl Ledger {
             keep
         });
         self.attempts.reverse();
+    }
+
+    /// The same for a run whose steps stopped making progress (`c`): its one
+    /// repair is free to run again, and the try is counted.
+    pub fn one_more_stall_try(&mut self, c: &Classified) {
+        self.attempts.retain(|a| a.signature != c.signature);
+        self.stall_tries = self.stall_tries.saturating_add(1);
+    }
+
+    /// Whether a new release tries the run again after `c`.
+    pub fn tries_again(&self, c: &Classified) -> bool {
+        self.left.is_empty() && (!c.stalled() || self.stall_tries < MAX_STALL_TRIES)
     }
 
     pub fn mark_healed(&mut self, version: &str) {
@@ -915,6 +940,29 @@ pub fn next(c: &Classified, ledger: &Ledger, mark: &str) -> Next {
     }
 }
 
+impl Classified {
+    /// The run's own steps stopped making progress.
+    pub fn stalled(&self) -> bool {
+        self.repair == Some(Repair::Stalled)
+    }
+
+    /// CoderHelm's own problem, never the ticket's or a person's: an error
+    /// nobody classified, or steps that stopped making progress.
+    pub fn own_problem(&self) -> bool {
+        self.kind == Kind::Unknown || self.stalled()
+    }
+}
+
+/// What the run page says when no update tries a stalled run again.
+pub fn stall_spent_line(c: &Classified) -> String {
+    format!("{} {STALL_SPENT}", c.plain.trim())
+}
+
+/// A stalled run after its last try ([`MAX_STALL_TRIES`]).
+pub const STALL_SPENT: &str = "CoderHelm tried the run again after its last updates and it \
+     stopped at the same place, so it doesn't try again by itself. Press Retry to start the \
+     ticket again.";
+
 /// The one plain line for an error nobody classified: CoderHelm's own
 /// problem (`person_only::OwnProblem`), with what happens next: the run has
 /// stopped, and the self-heal sweep gives it one more try after a release.
@@ -927,8 +975,8 @@ pub fn own_problem_line(c: &Classified) -> String {
 }
 
 /// What happens after CoderHelm stopped on a problem of its own.
-pub const OWN_PROBLEM_NEXT: &str = "The run stopped on this problem of CoderHelm's own. Its \
-     maintainers were alerted, and CoderHelm tries the run again after its next update.";
+pub const OWN_PROBLEM_NEXT: &str = "The run stopped on this problem of CoderHelm's own. \
+     CoderHelm tries the run again after its next update.";
 
 /// The wait for the team's token limit: a typed pause ([`crate::token_room::Pause`])
 /// read from the refusal's own words, at `now`. The run resumes by itself

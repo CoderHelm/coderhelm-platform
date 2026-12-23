@@ -829,7 +829,7 @@ fn the_merge_the_model_call_and_the_watch_are_wired_to_it() {
     // In a run, the base's version is laid over the branch and its tool
     // writes it again after the merge commit.
     assert!(at("Some(r.entry())") < at(".create_merge_commit("));
-    assert!(at("merge_file_or_why(") < at(".create_merge_commit("));
+    assert!(at("merge_file_keeping(") < at(".create_merge_commit("));
     assert!(at(".create_merge_commit(") < at("super::generators::rewrite_after_merge("));
     // Outside a run no tool can write it again: it takes only the merge git
     // makes on its own, never a model's.
@@ -840,7 +840,7 @@ fn the_merge_the_model_call_and_the_watch_are_wired_to_it() {
     assert!(refuse.contains("refused.settled()") && refuse.contains(".remember("));
     // A lockfile that reaches the merge by another path (a rebuilt stack)
     // takes only the merge git makes on its own there too.
-    let file = fn_src(pr, "pub async fn merge_file_or_why(");
+    let file = fn_src(pr, "async fn merge_file_keeping(");
     let clean = file
         .find("merge3::merge_clean(path")
         .expect("a lockfile's merge");
@@ -849,7 +849,7 @@ fn the_merge_the_model_call_and_the_watch_are_wired_to_it() {
             .unwrap()
             < clean
     );
-    assert!(clean < file.find("merge3::merge_text(").unwrap());
+    assert!(clean < file.find("merge3::merge_text_keeping(").unwrap());
 
     // One request for one hunk, and its stop reason read.
     let hunk = fn_src(pr, "impl merge3::HunkModel for HunkByModel<'_> {");

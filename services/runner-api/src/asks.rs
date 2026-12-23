@@ -292,10 +292,19 @@ pub fn domain_can_always(host: &str) -> bool {
     domain_refusal(host).is_none() && host_looks_production(host).is_none()
 }
 
-/// Cuts a subject to one line of at most [`SUBJECT_MAX`] characters.
+/// A subject in one line of at most [`SUBJECT_MAX`] characters. One that is
+/// cut ends by saying how much of it isn't shown.
 pub fn subject(s: &str) -> String {
     let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    one.chars().take(SUBJECT_MAX).collect()
+    let all = one.chars().count();
+    if all <= SUBJECT_MAX {
+        return one;
+    }
+    let tail = |left: usize| format!("... ({left} more characters)");
+    let kept = SUBJECT_MAX - tail(all).len();
+    let mut out: String = one.chars().take(kept).collect();
+    out.push_str(&tail(all - kept));
+    out
 }
 
 #[cfg(test)]

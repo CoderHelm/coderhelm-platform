@@ -1435,6 +1435,7 @@ pub fn worktree_from_clone(
         let mut c = git::cmd(Some(clone));
         c.args([
             "fetch",
+            "--progress",
             "--no-tags",
             "--no-recurse-submodules",
             "--no-write-fetch-head",
@@ -1444,9 +1445,10 @@ pub fn worktree_from_clone(
         c.env("GIT_ASKPASS", &pass.script)
             .env("CODERHELM_GIT_USER", &pass.username)
             .env("CODERHELM_GIT_TOKEN", &pass.token);
-        match run_for(c, 600) {
-            Some(o) if o.status.success() => {}
-            _ => return Err("The base commit couldn't be fetched into your clone.".into()),
+        match git::run_moving(c) {
+            Ok(_) => {}
+            Err(e) if e.class == "stalled" => return Err(git::STALLED.into()),
+            Err(_) => return Err("The base commit couldn't be fetched into your clone.".into()),
         }
     }
     if let Some(parent) = worktree.parent() {

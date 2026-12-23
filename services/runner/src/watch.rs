@@ -15,7 +15,8 @@
 //! When stdout isn't a terminal, `coderhelm watch` prints one line per
 //! change instead (`crate::runs::cmd_watch_plain`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -25,11 +26,13 @@ use runner_api::steer::Conversation;
 
 use crate::daemon::Status;
 use crate::form::Key;
+use crate::orders::Order;
 use crate::runs::{Group, Known, Row};
 use crate::screen::{Event, Screen, Waker};
 use crate::steer_cli::{Remote, Talk};
 use crate::style::{Line, Paint, Tone};
-use crate::view::{self, Entry, Foot, Log, Page};
+use crate::view::{self, Entry, Foot, How, Laid, Page, Steps};
+use crate::work::Work;
 use crate::{home, runlog, runs};
 
 /// Seconds as the server writes a time.
@@ -49,9 +52,16 @@ pub enum Effect {
     Leave,
     Open(String),
     Copy(String),
-    /// The run's whole log, in the person's pager.
-    Log(Row),
-    Say(String, String),
+    /// To a run: the words, and whether it reads them at once.
+    Say(Row, String, bool),
+    /// The person interrupts it, and lets it go on.
+    Interrupt(Row),
+    GoOn(Row),
+    Retry(Row),
+    /// Starts a ticket on this machine.
+    Begin(String),
+    /// What it changed so far, in the person's pager.
+    Diff(Row),
     Cancel(Row),
     Start(String),
     Answer(Ask, AskAnswer),
@@ -104,9 +114,25 @@ enum Mode {
     #[default]
     Keys,
     Say(Row, Typed),
+    /// A ticket to start.
+    Begin(Typed),
     Cancel(Row),
     Takeover(Row),
     Move(Row),
+    /// A word to find in the log.
+    Find(Typed),
+}
+
+/// The whole log of the run looked into, over its page.
+#[derive(Debug, Clone, Default)]
+struct Whole {
+    /// The first line shown; `None` follows the newest.
+    top: Option<usize>,
+    find: String,
+    /// The line last found.
+    hit: Option<usize>,
+    /// It was opened from the list, and goes back there.
+    from_list: bool,
 }
 
 /// What the server told of the run looked into.
@@ -131,6 +157,7 @@ impl Talked {
                     at: n.at.clone(),
                     kind: "note".into(),
                     text: n.text.clone(),
+                    item: None,
                 });
             }
         }
@@ -140,16 +167,59 @@ impl Talked {
     }
 }
 
-/// A run's lines: this machine's own log, and from CoderHelm what this
-/// machine didn't do itself (its steps elsewhere, messages not read yet).
-fn merge(log: &[runlog::Line], t: &Talked, here_now: bool) -> Vec<Entry> {
+/// Whether a line of the log says what Claude's own steps show better.
+fn told_by_steps(l: &runlog::Line) -> bool {
+    match l.kind.as_str() {
+        "tool" | "reply" => true,
+        "step" => ![
+            "Plan task",
+            "Works in",
+            "Claude",
+            "The Claude",
+            "Local",
+            "No progress",
+        ]
+        .iter()
+        .any(|w| l.text.starts_with(w)),
+        _ => false,
+    }
+}
+
+/// A run's lines: Claude's steps and this machine's own log, and from
+/// CoderHelm what this machine didn't do itself (its steps elsewhere,
+/// messages not read yet).
+fn merge(log: &[runlog::Line], work: &Work, t: &Talked, here_now: bool) -> Vec<Entry> {
+    // A step whose time isn't known comes when its Claude Code started.
+    let starts: Vec<&str> = log
+        .iter()
+        .filter(|l| l.kind == "step" && l.text.starts_with("Claude Code "))
+        .map(|l| l.at.as_str())
+        .collect();
     let mut out: Vec<Entry> = log
         .iter()
+        .filter(|l| work.items.is_empty() || !told_by_steps(l))
         .map(|l| Entry {
             at: l.at.clone(),
             kind: l.kind.clone(),
             text: l.text.clone(),
+            item: None,
         })
+        .chain(work.items.iter().map(|i| {
+            let at = if i.at.is_empty() {
+                let n = i
+                    .start
+                    .saturating_sub(1)
+                    .min(starts.len().saturating_sub(1));
+                starts.get(n).map_or(String::new(), |s| s.to_string())
+            } else {
+                i.at.clone()
+            };
+            Entry {
+                at,
+                item: Some(i.clone()),
+                ..Default::default()
+            }
+        }))
         .collect();
     let first = log.first().map(|l| l.at.clone());
     let last = log.last().map(|l| l.at.clone());
@@ -170,6 +240,7 @@ fn merge(log: &[runlog::Line], t: &Talked, here_now: bool) -> Vec<Entry> {
             out.push(Entry {
                 at: m.at.clone(),
                 kind: "said".into(),
+                item: None,
                 text: if m.picked_at.is_empty() {
                     format!("{text} (queued, not read yet)")
                 } else {
@@ -177,18 +248,25 @@ fn merge(log: &[runlog::Line], t: &Talked, here_now: bool) -> Vec<Entry> {
                 },
             });
         }
+        // A reply given here is among Claude's steps.
         let reply = runlog::clean(&m.reply);
         if !reply.is_empty() && !log.iter().any(|l| l.kind == "reply" && l.text == reply) {
             out.push(Entry {
                 at: m.picked_at.clone(),
                 kind: "answer".into(),
                 text: reply,
+                item: None,
             });
         }
     }
-    out.sort_by(|a, b| a.at.cmp(&b.at));
+    // To the second: the log has no more, and what comes first there does.
+    let sec = |e: &Entry| e.at.get(..19).unwrap_or(&e.at).to_string();
+    out.sort_by_cached_key(sec);
     out
 }
+
+/// What a layout was made from: another one makes it again.
+type Made = (usize, usize, bool, bool, usize, String);
 
 /// The screen's state.
 #[derive(Default)]
@@ -201,15 +279,31 @@ pub struct App {
     /// The run looked into.
     inside: Option<String>,
     help: bool,
+    /// Lines scrolled down in the help.
+    help_at: usize,
     mode: Mode,
     note: Option<(Tone, String, Instant)>,
     log: Vec<runlog::Line>,
     log_at: u64,
     talked: Talked,
-    /// Lines up from the newest, and the most that can be.
-    up: usize,
-    up_most: usize,
-    page: usize,
+    /// Claude's steps of the run `reads` names, with `log`.
+    work: Work,
+    reads: String,
+    /// The first line of the steps shown; `None` follows the newest.
+    top: Option<usize>,
+    /// The picked step, and the ones opened ([`Entry::id`]).
+    step: Option<String>,
+    open: HashSet<String>,
+    all: bool,
+    /// The step to keep on its row while others change size.
+    hold: Option<(String, usize)>,
+    whole: Option<Whole>,
+    laid: Rc<Laid>,
+    made: Option<Made>,
+    /// Counts what else changes the steps (a word from CoderHelm).
+    news: usize,
+    /// Lines the steps have on the screen.
+    area: usize,
     tick: usize,
     server: String,
     /// What was written to a run and not sent.
@@ -282,17 +376,202 @@ impl App {
 
     fn look(&mut self, run: Option<String>) -> Effect {
         if self.inside != run {
-            self.log.clear();
-            self.log_at = 0;
-            self.up = 0;
             self.talked = Talked::default();
+            self.top = None;
+            self.step = None;
+            self.open.clear();
+            self.all = false;
+            self.made = None;
+        }
+        if run.is_none() {
+            self.whole = None;
         }
         self.inside = run;
         Effect::Look
     }
 
+    /// The first line on the screen, of the steps or of the whole log.
+    fn first_line(&self) -> usize {
+        let last = self.laid.lines.len().saturating_sub(self.area);
+        let top = match &self.whole {
+            Some(w) => w.top,
+            None => self.top,
+        };
+        top.unwrap_or(last).min(last)
+    }
+
+    fn step_at(&self) -> Option<usize> {
+        let id = self.step.as_ref()?;
+        self.laid.ids.iter().position(|i| i == id)
+    }
+
+    /// Moves the mark one step, and the screen with it. Inside a step
+    /// longer than the screen it moves by lines.
+    fn step_by(&mut self, up: bool) {
+        let laid = self.laid.clone();
+        let (h, top) = (self.area.max(1), self.first_line());
+        let n = laid.spans.len();
+        if n == 0 {
+            return;
+        }
+        let to = match self.step_at() {
+            // The first press marks the newest step on the screen.
+            None => laid.spans.iter().rposition(|s| s.0 < top + h),
+            Some(i) => {
+                let (a, b) = laid.spans[i];
+                if up && a < top {
+                    self.top = Some(top.saturating_sub(3).max(a));
+                    return;
+                }
+                if !up && b > top + h {
+                    self.top = Some((top + 3).min(b - h));
+                    return;
+                }
+                if up {
+                    Some(i.saturating_sub(1))
+                } else if i + 1 < n {
+                    Some(i + 1)
+                } else {
+                    // Past the newest: it follows again.
+                    self.step = None;
+                    self.top = None;
+                    return;
+                }
+            }
+        };
+        let i = to.unwrap_or(n - 1);
+        self.step = Some(laid.ids[i].clone());
+        let (a, b) = laid.spans[i];
+        self.top = Some(if a < top {
+            if b - a > h {
+                b - h
+            } else {
+                a
+            }
+        } else if b > top + h {
+            a.min(b - h)
+        } else {
+            top
+        });
+    }
+
+    /// Scrolls by lines; at the end it follows again.
+    fn scroll(&mut self, by: isize) {
+        let last = self.laid.lines.len().saturating_sub(self.area);
+        let to = self.first_line().saturating_add_signed(by);
+        let to = (to < last).then_some(to);
+        match &mut self.whole {
+            Some(w) => w.top = to,
+            None => {
+                self.top = to;
+                self.step = None;
+            }
+        }
+    }
+
+    /// Opens or closes the marked step, or the newest that opens.
+    fn open_step(&mut self) {
+        let laid = self.laid.clone();
+        let top = self.first_line();
+        let seen = |i: &usize| {
+            let (a, _) = laid.spans[*i];
+            laid.opens[*i] && a >= top && a < top + self.area.max(1)
+        };
+        let i = match self.step_at() {
+            Some(i) => i,
+            None => match (0..laid.spans.len()).rev().find(seen) {
+                Some(i) => i,
+                None => return self.say_note(Tone::Dim, "Nothing here opens."),
+            },
+        };
+        let id = laid.ids[i].clone();
+        self.step = Some(id.clone());
+        if !laid.opens[i] {
+            return self.say_note(Tone::Dim, "That is all there is of this step.");
+        }
+        self.hold = Some((id.clone(), laid.spans[i].0.saturating_sub(top)));
+        if self.all {
+            // One of many open ones: the others stay as they are.
+            self.open = laid.ids.iter().cloned().collect();
+            self.all = false;
+        }
+        if !self.open.remove(&id) {
+            self.open.insert(id);
+        }
+    }
+
+    fn open_all(&mut self) {
+        let top = self.first_line();
+        let i = self
+            .step_at()
+            .or_else(|| self.laid.spans.iter().position(|s| s.0 >= top));
+        // What follows the newest goes on doing so.
+        if let (Some(i), true) = (i, self.top.is_some()) {
+            let row = self.laid.spans[i].0.saturating_sub(top);
+            self.hold = Some((self.laid.ids[i].clone(), row));
+        }
+        self.all = !self.all;
+        self.open.clear();
+    }
+
+    /// Goes to the next line of the log with the word in it.
+    fn find_next(&mut self) {
+        let laid = self.laid.clone();
+        let (h, n) = (self.area.max(1), laid.lines.len());
+        let Some(w) = &mut self.whole else { return };
+        let word = w.find.to_lowercase();
+        let from = w.hit.map_or(0, |i| i + 1);
+        let hit = (0..n)
+            .map(|i| (from + i) % n)
+            .find(|i| laid.lines[*i].plain().to_lowercase().contains(&word));
+        match hit {
+            Some(i) => {
+                w.hit = Some(i);
+                w.top = Some(i.saturating_sub(h / 3).min(n.saturating_sub(h)));
+            }
+            None => {
+                let t = format!("\"{}\" isn't in this log.", w.find);
+                w.find.clear();
+                self.say_note(Tone::Dim, t);
+            }
+        }
+    }
+
+    /// A key while the whole log is on the screen: q and Esc go back.
+    fn log_key(&mut self, k: Key) -> Effect {
+        let page = self.area.saturating_sub(1).max(1) as isize;
+        match k {
+            Key::Quit => return Effect::Leave,
+            Key::Esc | Key::Char('q' | 'Q' | 'l') | Key::Left | Key::Backspace => {
+                self.made = None;
+                let back = self.whole.take().is_some_and(|w| w.from_list);
+                if back {
+                    return self.look(None);
+                }
+            }
+            Key::Up | Key::Char('k') => self.scroll(-1),
+            Key::Down | Key::Char('j') | Key::Enter => self.scroll(1),
+            Key::PageUp | Key::Char('b') => self.scroll(-page),
+            Key::PageDown | Key::Space => self.scroll(page),
+            Key::Home | Key::Char('g') => self.scroll(isize::MIN),
+            Key::End | Key::Char('G') => self.scroll(isize::MAX),
+            Key::Char('/') => self.mode = Mode::Find(Typed::default()),
+            Key::Char('n') if self.whole.as_ref().is_some_and(|w| !w.find.is_empty()) => {
+                self.find_next()
+            }
+            Key::Char('?') => self.help = true,
+            Key::Char('L') => {
+                if let Some(r) = self.row() {
+                    return Effect::Copy(r.link);
+                }
+            }
+            _ => {}
+        }
+        Effect::None
+    }
+
     pub fn on_paste(&mut self, s: &str) {
-        if let Mode::Say(_, t) = &mut self.mode {
+        if let Mode::Say(_, t) | Mode::Begin(t) | Mode::Find(t) = &mut self.mode {
             t.put(s.trim_end_matches(['\n', '\r']));
         }
     }
@@ -303,7 +582,7 @@ impl App {
             Mode::Cancel(r) => vec![format!("cancel {}", r.run_id)],
             Mode::Takeover(r) => vec![format!("takeover {}", r.run_id)],
             Mode::Move(r) => vec![format!("move {}", r.run_id)],
-            Mode::Say(..) => Vec::new(),
+            Mode::Say(..) | Mode::Begin(_) | Mode::Find(_) => Vec::new(),
             Mode::Keys => self
                 .asks
                 .iter()
@@ -327,8 +606,10 @@ impl App {
     /// One key.
     pub fn on_key(&mut self, k: Key) -> Effect {
         // A key typed before a question could be read isn't its answer.
-        if !matches!(self.mode, Mode::Keys | Mode::Say(..))
-            && !matches!(k, Key::Esc | Key::Quit)
+        if !matches!(
+            self.mode,
+            Mode::Keys | Mode::Say(..) | Mode::Begin(_) | Mode::Find(_)
+        ) && !matches!(k, Key::Esc | Key::Quit)
             && !self.questions().iter().all(|q| self.read(q))
         {
             return Effect::None;
@@ -336,7 +617,19 @@ impl App {
         // A key answers the last note; the keys come back.
         self.note = None;
         if self.help {
+            match k {
+                Key::Up | Key::Char('k') => {
+                    self.help_at = self.help_at.saturating_sub(1);
+                    return Effect::None;
+                }
+                Key::Down | Key::Char('j') => {
+                    self.help_at += 1;
+                    return Effect::None;
+                }
+                _ => {}
+            }
             self.help = false;
+            self.help_at = 0;
             return if k == Key::Quit {
                 Effect::Leave
             } else {
@@ -354,8 +647,8 @@ impl App {
                         self.say_note(Tone::Dim, "Not sent. s puts back what you wrote.");
                         self.drafts.insert(r.run_id, t);
                     }
-                    Key::Enter => match runner_api::steer::check(&t.string()) {
-                        Ok(text) => return Effect::Say(r.run_id, text),
+                    Key::Enter | Key::Now => match runner_api::steer::check(&t.string()) {
+                        Ok(text) => return Effect::Say(r, text, k == Key::Now),
                         Err(_) if t.string().trim().is_empty() => {
                             self.say_note(Tone::Dim, "Nothing sent.")
                         }
@@ -367,6 +660,38 @@ impl App {
                     k => {
                         t.on_key(&k);
                         self.mode = Mode::Say(r, t);
+                    }
+                }
+                return Effect::None;
+            }
+            Mode::Begin(mut t) => {
+                let ticket = t.string().trim().to_string();
+                match k {
+                    Key::Enter if !ticket.is_empty() => return Effect::Begin(ticket),
+                    Key::Esc | Key::Quit | Key::Enter => {
+                        self.say_note(Tone::Dim, "Nothing started.")
+                    }
+                    k => {
+                        t.on_key(&k);
+                        self.mode = Mode::Begin(t);
+                    }
+                }
+                return Effect::None;
+            }
+            Mode::Find(mut t) => {
+                match k {
+                    Key::Esc | Key::Quit => {}
+                    Key::Enter => {
+                        let word = t.string().trim().to_string();
+                        if let (Some(w), false) = (&mut self.whole, word.is_empty()) {
+                            w.find = word;
+                            w.hit = None;
+                            self.find_next();
+                        }
+                    }
+                    k => {
+                        t.on_key(&k);
+                        self.mode = Mode::Find(t);
                     }
                 }
                 return Effect::None;
@@ -401,6 +726,9 @@ impl App {
                 }
             }
         }
+        if self.whole.is_some() {
+            return self.log_key(k);
+        }
         match (&k, self.inside.is_some()) {
             (Key::Quit | Key::Char('q' | 'Q'), _) => return Effect::Leave,
             // People press Esc more than once to get out of something: only
@@ -410,8 +738,21 @@ impl App {
                 return Effect::None;
             }
             (Key::Esc | Key::Left | Key::Backspace, true) => return self.look(None),
+            (Key::Char('+'), false) => {
+                self.mode = Mode::Begin(Typed::default());
+                return Effect::None;
+            }
             (Key::Char('?'), _) => {
                 self.help = true;
+                return Effect::None;
+            }
+            (Key::Up | Key::Char('k') | Key::Down | Key::Char('j'), false)
+                if self.rows.len() == 1 =>
+            {
+                self.say_note(
+                    Tone::Dim,
+                    "This is the only run. Press enter to look inside.",
+                );
                 return Effect::None;
             }
             (Key::Up | Key::Char('k'), false) => {
@@ -424,11 +765,11 @@ impl App {
                 self.pick(i.min(self.rows.len().saturating_sub(1)));
                 return Effect::None;
             }
-            (Key::Home, false) => {
+            (Key::Home | Key::Char('g'), false) => {
                 self.pick(0);
                 return Effect::None;
             }
-            (Key::End, false) => {
+            (Key::End | Key::Char('G'), false) => {
                 self.pick(self.rows.len().saturating_sub(1));
                 return Effect::None;
             }
@@ -443,27 +784,35 @@ impl App {
                 return Effect::None;
             }
             (Key::Up | Key::Char('k'), true) => {
-                self.up = (self.up + 1).min(self.up_most);
+                self.step_by(true);
                 return Effect::None;
             }
             (Key::Down | Key::Char('j'), true) => {
-                self.up = self.up.saturating_sub(1);
+                self.step_by(false);
+                return Effect::None;
+            }
+            (Key::Enter | Key::Right, true) => {
+                self.open_step();
+                return Effect::None;
+            }
+            (Key::Char('e'), true) => {
+                self.open_all();
                 return Effect::None;
             }
             (Key::PageUp, true) => {
-                self.up = (self.up + self.page).min(self.up_most);
+                self.scroll(-(self.area.saturating_sub(1).max(1) as isize));
                 return Effect::None;
             }
             (Key::PageDown | Key::Space, true) => {
-                self.up = self.up.saturating_sub(self.page);
+                self.scroll(self.area.saturating_sub(1).max(1) as isize);
                 return Effect::None;
             }
-            (Key::Home, true) => {
-                self.up = self.up_most;
+            (Key::Home | Key::Char('g'), true) => {
+                self.scroll(isize::MIN);
                 return Effect::None;
             }
-            (Key::End, true) => {
-                self.up = 0;
+            (Key::End | Key::Char('G'), true) => {
+                self.scroll(isize::MAX);
                 return Effect::None;
             }
             _ => {}
@@ -474,6 +823,10 @@ impl App {
         let key = match k {
             Key::Enter | Key::Right => "enter",
             Key::Char('s') => "s",
+            Key::Char('i') => "i",
+            Key::Char('c') => "c",
+            Key::Char('r') => "r",
+            Key::Char('d') => "d",
             Key::Char('t') => "t",
             Key::Char('x') => "x",
             Key::Char('o') => "o",
@@ -497,6 +850,18 @@ impl App {
                     "{} isn't working here, so there is nothing to take over.",
                     r.ticket
                 ),
+                "i" if r.action == view::INTERRUPTING => {
+                    format!("{} is stopping where it is.", r.ticket)
+                }
+                "i" if r.group == Group::Working && r.since == 0 => format!(
+                    "{} works {}: only a run on this machine can be interrupted. s talks to it.",
+                    r.ticket,
+                    runs::place_words(&r.place)
+                ),
+                "i" => format!("{} has no work going on to interrupt.", r.ticket),
+                "c" => format!("{} isn't interrupted.", r.ticket),
+                "r" => format!("{} can't be tried again now.", r.ticket),
+                "d" => format!("{} has no copy on this machine to read.", r.ticket),
                 "x" => format!("{} isn't working.", r.ticket),
                 "m" => format!("{} can't move any more: its coding started.", r.ticket),
                 "p" => format!("{} has no pull request yet.", r.ticket),
@@ -533,12 +898,25 @@ impl App {
                 let t = self.drafts.remove(&r.run_id).unwrap_or_default();
                 self.mode = Mode::Say(r, t);
             }
+            ("i", _) => return Effect::Interrupt(r),
+            ("c", _) => return Effect::GoOn(r),
+            ("r", _) => return Effect::Retry(r),
+            ("d", _) => return Effect::Diff(r),
             ("x", _) => self.mode = Mode::Cancel(r),
             ("t", _) => self.mode = Mode::Takeover(r),
             ("m", _) => self.mode = Mode::Move(r),
             ("o", _) => return Effect::Open(r.link),
             ("p", _) => return Effect::Open(r.pr_url),
-            ("l", _) => return Effect::Log(r),
+            ("l", _) => {
+                let from_list = self.inside.is_none();
+                let e = self.look(Some(r.run_id));
+                self.whole = Some(Whole {
+                    from_list,
+                    ..Default::default()
+                });
+                self.made = None;
+                return e;
+            }
             ("L", _) => return Effect::Copy(r.link),
             ("y", Some(a)) => return Effect::Answer(a, AskAnswer::Once),
             ("w", Some(a)) => return Effect::Answer(a, AskAnswer::Always),
@@ -559,7 +937,29 @@ impl App {
                 ask: format!("To {}", r.ticket),
                 text: t.string(),
                 at: t.at,
-                hints: vec![("enter", "send"), ("esc", "don't send")],
+                hints: if r.since > 0 && r.state == "interrupted" {
+                    vec![("enter", "send and go on"), ("esc", "it keeps waiting")]
+                } else if r.since > 0 && r.state == "running" {
+                    vec![
+                        ("enter", "after this step"),
+                        ("ctrl-s", "now"),
+                        ("esc", "don't send"),
+                    ]
+                } else {
+                    vec![("enter", "send"), ("esc", "don't send")]
+                },
+            },
+            Mode::Begin(t) => Foot::Input {
+                ask: "Start which ticket".into(),
+                text: t.string(),
+                at: t.at,
+                hints: vec![("enter", "start it on this machine"), ("esc", "don't start")],
+            },
+            Mode::Find(t) => Foot::Input {
+                ask: "Find".into(),
+                text: t.string(),
+                at: t.at,
+                hints: vec![("enter", "find"), ("esc", "don't")],
             },
             Mode::Cancel(r) => Foot::Confirm {
                 ask: runs::cancel_words(r),
@@ -610,6 +1010,13 @@ impl App {
             }
         }
         let foot = self.foot();
+        // What the picked run does, on the list too.
+        let peek = if self.inside.is_none() && self.reads == self.picked && self.works_here() {
+            let all = merge(&self.log, &self.work, &Talked::default(), true);
+            view::peek(&all, 4, w, &p)
+        } else {
+            Vec::new()
+        };
         let g = Page {
             status: self.status.as_ref(),
             rows: &self.rows,
@@ -621,9 +1028,10 @@ impl App {
             w,
             h,
             p,
+            peek: &peek,
         };
         if self.help {
-            return view::help_page(&g);
+            return view::help_page(&g, &mut self.help_at);
         }
         let Some(id) = &self.inside else {
             return view::list_page(&g);
@@ -639,19 +1047,105 @@ impl App {
             link: runs::link(&self.server, id),
             ..Default::default()
         });
-        let entries = merge(&self.log, &self.talked, r.since > 0);
-        let (lines, most) = view::run_page(
-            &g,
-            &r,
-            &Log {
-                entries: &entries,
-                up: self.up,
-            },
+        let live = r.since > 0;
+        let whole = self.whole.is_some();
+        let sw = if whole {
+            w.saturating_sub(1).max(1)
+        } else {
+            view::steps_width(w, &r)
+        };
+        let made: Made = (
+            sw,
+            self.news + self.log.len(),
+            live,
+            whole,
+            self.work.version as usize,
+            format!("{}{}", self.all, self.open.len()),
         );
-        self.up_most = most;
-        self.up = self.up.min(most);
-        self.page = (h / 2).max(1);
+        if self.made.as_ref() != Some(&made) {
+            let entries = merge(&self.log, &self.work, &self.talked, live);
+            let how = How {
+                w: sw,
+                plan: &r.plan,
+                open: &self.open,
+                all: self.all || whole,
+                times: whole,
+                live,
+            };
+            self.laid = Rc::new(view::lay(&entries, &how, &p));
+            self.made = Some(made);
+        }
+        let laid = self.laid.clone();
+        if let Some((id, row)) = self.hold.take() {
+            if let Some(i) = laid.ids.iter().position(|x| *x == id) {
+                self.top = Some(laid.spans[i].0.saturating_sub(row));
+            }
+        }
+        let (lines, area) = match &self.whole {
+            Some(l) => view::log_page(&g, &r, &laid, l.top, &l.find),
+            None => view::run_page(
+                &g,
+                &r,
+                &Steps {
+                    laid: &laid,
+                    top: self.top,
+                    picked: self.step_at(),
+                    now: self.now_words(&r),
+                    all: self.all,
+                },
+            ),
+        };
+        self.area = area;
         lines
+    }
+
+    /// Whether the picked run works on this machine now.
+    fn works_here(&self) -> bool {
+        self.row()
+            .is_some_and(|r| r.since > 0 && r.group == Group::Working)
+    }
+
+    /// What a run here does now, and for how many seconds.
+    fn now_words(&self, r: &Row) -> Option<(String, u64)> {
+        if r.since == 0 || r.group != Group::Working {
+            return None;
+        }
+        let secs = |at: &str| {
+            chrono::DateTime::parse_from_rfc3339(at)
+                .map_or(0, |t| (self.now - t.timestamp()).max(0) as u64)
+        };
+        let sec = |s: &str| s.get(..19).unwrap_or(s).to_string();
+        // Before Claude starts, and after it, the runner says what it does.
+        let last = self
+            .log
+            .iter()
+            .rev()
+            .find(|l| matches!(l.kind.as_str(), "prep" | "start"));
+        if let Some(l) = last {
+            let newer = match self.work.last_at.as_str() {
+                "" => self.work.items.is_empty() && self.work.doing.is_empty(),
+                at => sec(&l.at) > sec(at),
+            };
+            if newer {
+                let what = match (l.kind.as_str(), r.action.is_empty()) {
+                    // How far it has come, when the runner says.
+                    ("prep", false) if r.action.starts_with(&l.text) => r.action.clone(),
+                    ("prep", _) => l.text.clone(),
+                    (_, false) => r.action.clone(),
+                    _ => "Getting ready".to_string(),
+                };
+                return Some((what, secs(&l.at)));
+            }
+        }
+        if self.work.doing.is_empty() {
+            let what = if r.action.is_empty() {
+                r.said.words.clone()
+            } else {
+                r.action.clone()
+            };
+            return Some((what, 0));
+        }
+        Some((self.work.doing.clone(), secs(&self.work.doing_at)))
     }
 
     /// Reads this machine's files again.
@@ -659,11 +1153,27 @@ impl App {
         self.now = chrono::Utc::now().timestamp();
         self.status = crate::daemon::read_status();
         self.set_rows(runs::rows_with(known));
-        if let Some(id) = &self.inside {
-            let (lines, at) = runlog::read_from(id, self.log_at);
-            self.log_at = at;
-            self.log.extend(lines);
+        self.read_steps();
+    }
+
+    /// Reads on in the run looked into, or the picked one while it works.
+    fn read_steps(&mut self) {
+        let id = match &self.inside {
+            Some(id) => id.clone(),
+            None if self.works_here() => self.picked.clone(),
+            None => return,
+        };
+        if self.reads != id {
+            self.log.clear();
+            self.log_at = 0;
+            self.work = Work::default();
+            self.made = None;
+            self.reads.clone_from(&id);
         }
+        let (lines, at) = runlog::read_from(&id, self.log_at);
+        self.log_at = at;
+        self.log.extend(lines);
+        self.work.read(&id);
     }
 }
 
@@ -759,7 +1269,12 @@ fn beside(r: Remote, rx: Receiver<Want>, tell: Tell) {
         let busy = here.iter().any(|e| {
             matches!(
                 e.state.as_str(),
-                "running" | "uploading" | "asking" | "setting up" | "awaiting_start"
+                "running"
+                    | "uploading"
+                    | "asking"
+                    | "setting up"
+                    | "interrupted"
+                    | "awaiting_start"
             )
         }) || elsewhere;
         let asking = here.iter().any(|e| e.state == "asking");
@@ -814,7 +1329,13 @@ fn act(r: Option<Remote>, e: Effect, tell: Tell, again: Option<Sender<Want>>) {
                     return;
                 };
                 let done = match &e {
-                    Effect::Say(run, text) => r.say(run, text).map(|a| a.said),
+                    Effect::Say(row, text, now) => {
+                        crate::steer_cli::tell(r, &row.run_id, text, *now, row.since > 0)
+                    }
+                    Effect::Retry(row) => r
+                        .retry(&row.run_id, "")
+                        .map(|_| format!("Trying {} again.", row.ticket)),
+                    Effect::Begin(ticket) => r.start(ticket).map(|a| a.said),
                     Effect::Cancel(row) => r
                         .cancel(&row.run_id)
                         .map(|_| format!("Cancelling {}.", row.ticket)),
@@ -826,8 +1347,8 @@ fn act(r: Option<Remote>, e: Effect, tell: Tell, again: Option<Sender<Want>>) {
                 };
                 match done {
                     Err(why) if matches!(e, Effect::Say(..)) => {
-                        if let Effect::Say(run, text) = e {
-                            tell.send(News::NotSent(run, text, why));
+                        if let Effect::Say(row, text, _) = e {
+                            tell.send(News::NotSent(row.run_id, text, why));
                         }
                         return;
                     }
@@ -843,9 +1364,16 @@ fn act(r: Option<Remote>, e: Effect, tell: Tell, again: Option<Sender<Want>>) {
     });
 }
 
-/// The run's whole log in `$PAGER` (or `less`), where it can be searched
-/// and copied; the screen comes back after.
-fn page_log(r: &Row) {
+/// What a run changed so far in the person's pager.
+fn page_diff(r: &Row) -> Result<(), String> {
+    let text = crate::steer_cli::changes_text(&r.run_id, Paint::stdout().color)?;
+    page(&text, &format!("coderhelm diff {}", r.ticket));
+    Ok(())
+}
+
+/// `text` in `$PAGER` (or `less`), where it can be searched and copied; the
+/// screen comes back after. `command` prints the same.
+fn page(text: &str, command: &str) {
     use std::io::Write;
     let pager = std::env::var("PAGER").unwrap_or_default();
     let pager = if pager.trim().is_empty() {
@@ -853,17 +1381,6 @@ fn page_log(r: &Row) {
     } else {
         pager
     };
-    let p = Paint::PLAIN;
-    let w = crate::style::columns(usize::MAX);
-    let (lines, _) = runlog::read_from(&r.run_id, 0);
-    let mut text = String::new();
-    for l in view::log_head(r, w, chrono::Utc::now().timestamp(), &p)
-        .into_iter()
-        .chain(lines.iter().flat_map(|l| view::log_line(l, &r.plan, w, &p)))
-    {
-        text.push_str(&l.plain());
-        text.push('\n');
-    }
     let shown = std::process::Command::new("sh")
         .args(["-c", &pager])
         .stdin(std::process::Stdio::piped())
@@ -876,16 +1393,39 @@ fn page_log(r: &Row) {
             c.wait()
         });
     if !shown.is_ok_and(|s| s.success()) {
-        println!(
-            "Your pager ({pager}) couldn't show it. The log: coderhelm logs {}",
-            r.ticket
-        );
+        println!("Your pager ({pager}) couldn't show it. To print it: {command}");
         println!("Press Enter to go back.");
         let _ = std::io::stdin().read_line(&mut String::new());
     }
 }
 
 /// The screen, on the list or inside `run`, until the person leaves.
+/// The tab's title: how many runs wait for the person, else how many work.
+fn title(rows: &[Row]) -> String {
+    let n = |g: Group| rows.iter().filter(|r| r.group == g).count();
+    match (n(Group::NeedsYou), n(Group::Working)) {
+        (0, 0) => "CoderHelm".into(),
+        (0, 1) => "1 running · CoderHelm".into(),
+        (0, w) => format!("{w} running · CoderHelm"),
+        (1, _) => "1 needs you · CoderHelm".into(),
+        (y, _) => format!("{y} need you · CoderHelm"),
+    }
+}
+
+/// Whether the person asked for less motion, here or in macOS: then no
+/// mark turns.
+fn still() -> bool {
+    if let Some(v) = std::env::var_os("CODERHELM_REDUCE_MOTION") {
+        return !v.is_empty() && v != "0";
+    }
+    cfg!(target_os = "macos")
+        && std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "com.apple.universalaccess", "reduceMotion"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| o.stdout.trim_ascii() == b"1")
+}
+
 pub fn run(run: Option<String>) -> i32 {
     let paint = Paint::stdout();
     let Some(mut s) = Screen::open(paint) else {
@@ -921,19 +1461,22 @@ pub fn run(run: Option<String>) -> i32 {
         app.read_here(&known);
         ask(Want::Look(Some(id)));
     }
+    let still = still();
     let mut read = Instant::now();
     let mut states: Vec<(String, String)> = Vec::new();
     loop {
+        s.title(&title(&app.rows));
         let (w, h) = s.size();
         if !s.draw(&app.page(w, h, paint)) {
             break;
         }
         // The mark turns five times a second while something works; else
         // the screen sleeps until the next look at this machine's files.
-        let moving = app
-            .rows
-            .iter()
-            .any(|r| r.group == Group::Working && r.since > 0);
+        let moving = !still
+            && app
+                .rows
+                .iter()
+                .any(|r| r.group == Group::Working && r.since > 0);
         let step = Duration::from_millis(if moving { 200 } else { 1000 });
         let event = s.wait(step);
         if let (Event::Key(_) | Event::Paste(_), Some(r)) = (&event, &remote) {
@@ -961,11 +1504,28 @@ pub fn run(run: Option<String>) -> i32 {
                     ask(Want::Again);
                     app.read_here(&known);
                 }
-                Effect::Log(r) => {
+                Effect::Interrupt(r) => {
+                    let (tone, t) = match crate::orders::give(&r.run_id, &Order::Interrupt) {
+                        Ok(()) => (Tone::Text, format!("Interrupting {}.", r.ticket)),
+                        Err(e) => (Tone::Bad, format!("It couldn't be interrupted: {e}")),
+                    };
+                    app.say_note(tone, t);
+                }
+                Effect::GoOn(r) => {
+                    let (tone, t) = match crate::orders::give(&r.run_id, &Order::GoOn) {
+                        Ok(()) => (Tone::Good, format!("{} goes on.", r.ticket)),
+                        Err(e) => (Tone::Bad, format!("It couldn't go on: {e}")),
+                    };
+                    app.say_note(tone, t);
+                }
+                Effect::Diff(r) => {
                     s.leave();
-                    page_log(&r);
+                    let shown = page_diff(&r);
                     if !s.enter() {
                         break;
+                    }
+                    if let Err(why) = shown {
+                        app.say_note(Tone::Dim, why);
                     }
                 }
                 e => {
@@ -976,7 +1536,11 @@ pub fn run(run: Option<String>) -> i32 {
                 }
             },
         }
-        app.tick = (chrono::Utc::now().timestamp_millis() / 200) as usize;
+        // Claude's next step shows as soon as it is written.
+        app.read_steps();
+        if !still {
+            app.tick = (chrono::Utc::now().timestamp_millis() / 200) as usize;
+        }
         while let Ok(n) = news.try_recv() {
             match n {
                 News::Known(k) => {
@@ -987,6 +1551,7 @@ pub fn run(run: Option<String>) -> i32 {
                 News::Talk(run, c) => {
                     if app.inside.as_deref() == Some(run.as_str()) {
                         app.talked.absorb(&run, *c);
+                        app.news += 1;
                     }
                 }
                 News::NoTalk(run, why) => {
@@ -1138,10 +1703,9 @@ mod tests {
         assert!(text(&mut a).contains("To FERN-12 › use the old helper"));
         a.on_paste(" first\n");
         // The letters are text here, not keys.
-        assert_eq!(
-            a.on_key(Key::Enter),
-            Effect::Say("r1".into(), "use the old helpe firstr".into())
-        );
+        assert!(text(&mut a).contains("after this step"));
+        assert!(matches!(a.on_key(Key::Enter),
+            Effect::Say(r, t, false) if r.run_id == "r1" && t == "use the old helpe firstr"));
         a.on_key(Key::Char('s'));
         assert_eq!(a.on_key(Key::Esc), Effect::None);
         assert!(text(&mut a).contains("Nothing sent."));
@@ -1156,13 +1720,74 @@ mod tests {
         a.on_key(Key::Esc);
         a.on_key(Key::Up);
         a.on_key(Key::Char('s'));
-        assert_eq!(
-            a.on_key(Key::Enter),
-            Effect::Say("r1".into(), "keep the icon".into())
-        );
+        assert!(matches!(a.on_key(Key::Now),
+            Effect::Say(r, t, true) if r.run_id == "r1" && t == "keep the icon"));
         a.not_sent("r1".into(), "keep the icon");
         a.on_key(Key::Char('s'));
         assert!(text(&mut a).contains("To FERN-12 › keep the icon"));
+    }
+
+    #[test]
+    fn the_tab_says_what_waits() {
+        let _h = home::testenv::home("watch-title");
+        let mut a = app();
+        for r in &mut a.rows {
+            r.group = Group::Recent;
+        }
+        assert_eq!(title(&a.rows), "CoderHelm");
+        a.rows[0].group = Group::Working;
+        assert_eq!(title(&a.rows), "1 running · CoderHelm");
+        a.rows[1].group = Group::NeedsYou;
+        assert_eq!(title(&a.rows), "1 needs you · CoderHelm");
+    }
+
+    #[test]
+    fn a_run_is_interrupted_and_goes_on() {
+        let _h = home::testenv::home("watch-interrupt");
+        let mut a = app();
+        assert!(text(&mut a).contains("i interrupt"));
+        assert!(matches!(a.on_key(Key::Char('i')), Effect::Interrupt(r) if r.run_id == "r1"));
+        // Until its turn ends the key says so and sends nothing.
+        let r1 = a.rows.iter_mut().find(|r| r.run_id == "r1").unwrap();
+        r1.action = view::INTERRUPTING.into();
+        assert_eq!(a.on_key(Key::Char('i')), Effect::None);
+        assert!(text(&mut a).contains("is stopping where it is"));
+        assert_eq!(a.on_key(Key::Char('c')), Effect::None);
+        let st = status(vec![held("r1", "FERN-12")]);
+        let rows = runs::rows(
+            &[entry("r1", "FERN-12", "interrupted")],
+            Some(&st),
+            &answered(&[]),
+            SERVER,
+            NOW,
+        );
+        assert_eq!(rows[0].group, Group::NeedsYou);
+        a.set_rows(rows);
+        a.on_key(Key::Up);
+        a.note = None;
+        let t = text(&mut a);
+        assert!(t.contains("Interrupted. Its work is kept"), "{t}");
+        assert!(matches!(a.on_key(Key::Char('c')), Effect::GoOn(r) if r.run_id == "r1"));
+        a.on_key(Key::Char('s'));
+        typed(&mut a, "keep the icon");
+        assert!(text(&mut a).contains("send and go on"));
+    }
+
+    #[test]
+    fn a_ticket_starts_by_its_key_and_an_ended_run_is_tried_again() {
+        let _h = home::testenv::home("watch-begin");
+        let mut a = app();
+        a.on_key(Key::Char('+'));
+        assert_eq!(a.on_key(Key::Enter), Effect::None);
+        assert!(text(&mut a).contains("Nothing started."));
+        a.on_key(Key::Char('+'));
+        typed(&mut a, "FERN-40");
+        assert!(text(&mut a).contains("Start which ticket › FERN-40"));
+        assert_eq!(a.on_key(Key::Enter), Effect::Begin("FERN-40".into()));
+        a.on_key(Key::End);
+        assert_eq!(a.on_key(Key::Char('r')), Effect::None);
+        a.rows.last_mut().unwrap().can_retry = true;
+        assert!(matches!(a.on_key(Key::Char('r')), Effect::Retry(_)));
     }
 
     #[test]
@@ -1262,12 +1887,170 @@ mod tests {
         assert_eq!(a.on_key(Key::Char('?')), Effect::None);
         assert!(text(&mut a).contains("always allow it in this repository"));
         a.on_key(Key::Char('z'));
+        text(&mut a);
         assert_eq!(a.on_key(Key::Esc), Effect::Look);
         assert!(a.inside.is_none());
         assert_eq!(a.on_key(Key::Esc), Effect::None);
         assert!(text(&mut a).contains("Press q to leave."));
         assert_eq!(a.on_key(Key::Char('q')), Effect::Leave);
         assert_eq!(a.on_key(Key::Quit), Effect::Leave);
+    }
+
+    /// A run on this machine with `n` steps in its stream.
+    fn steps(n: usize) -> App {
+        for i in 0..n {
+            for l in [
+                serde_json::json!({"type": "assistant", "timestamp": utc(NOW - 60 + i as i64),
+                    "message": {"content": [{"type": "tool_use", "id": format!("t{i}"), "name": "Bash",
+                        "input": {"command": format!("echo step {i}")}}]}}),
+                serde_json::json!({"type": "user", "timestamp": utc(NOW - 60 + i as i64),
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": format!("t{i}"),
+                        "content": (0..9).map(|k| format!("out {i}.{k}\n")).collect::<String>()}]}}),
+            ] {
+                runlog::raw("r1", &l.to_string());
+            }
+        }
+        let mut a = app();
+        a.look(Some("r1".into()));
+        a.read_steps();
+        text(&mut a);
+        a
+    }
+
+    fn marked(a: &mut App) -> String {
+        text(a)
+            .lines()
+            .find(|l| l.starts_with('▎'))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn up_and_down_always_move_the_mark_inside_a_run() {
+        // Fewer steps than the screen has lines, and many more.
+        for n in [1, 3, 40] {
+            let _h = home::testenv::home(&format!("watch-steps-{n}"));
+            let mut a = steps(n);
+            assert_eq!(marked(&mut a), "");
+            a.on_key(Key::Up);
+            let want = |i: usize| format!("▎● Run echo step {i}");
+            assert!(marked(&mut a).starts_with(&want(n - 1)), "{}", text(&mut a));
+            for i in (0..n - 1).rev() {
+                a.on_key(Key::Up);
+                assert!(
+                    marked(&mut a).starts_with(&want(i)),
+                    "{i}: {}",
+                    text(&mut a)
+                );
+            }
+            for i in 1..n {
+                a.on_key(Key::Down);
+                assert!(
+                    marked(&mut a).starts_with(&want(i)),
+                    "{i}: {}",
+                    text(&mut a)
+                );
+            }
+            // Past the newest it follows again.
+            a.on_key(Key::Down);
+            assert_eq!(marked(&mut a), "");
+            assert!(a.top.is_none());
+            // Down first marks something too.
+            a.on_key(Key::Down);
+            assert!(marked(&mut a).starts_with(&want(n - 1)));
+        }
+    }
+
+    #[test]
+    fn enter_opens_the_marked_step_where_it_stands() {
+        let _h = home::testenv::home("watch-open");
+        let mut a = steps(20);
+        for _ in 0..3 {
+            a.on_key(Key::Up);
+            text(&mut a);
+        }
+        let row = |a: &mut App| text(a).lines().position(|l| l.starts_with('▎'));
+        let was = row(&mut a);
+        assert!(!text(&mut a).contains("out 17.0"));
+        a.on_key(Key::Enter);
+        assert!(text(&mut a).contains("out 17.0"), "{}", text(&mut a));
+        assert_eq!(row(&mut a), was);
+        a.on_key(Key::Enter);
+        assert!(!text(&mut a).contains("out 17.0"));
+        assert_eq!(row(&mut a), was);
+        // Every step at once, and back.
+        a.on_key(Key::Char('e'));
+        assert!(text(&mut a).contains("close all"));
+        a.on_key(Key::Char('e'));
+        assert!(text(&mut a).contains("open all"));
+    }
+
+    #[test]
+    fn the_whole_log_is_a_page_of_its_own_and_goes_back_where_it_came_from() {
+        let _h = home::testenv::home("watch-log");
+        let mut a = steps(30);
+        a.look(None);
+        // From the list: back to the list, with every key that says so.
+        for back in [Key::Esc, Key::Char('q'), Key::Left] {
+            assert_eq!(a.on_key(Key::Char('l')), Effect::Look);
+            a.read_steps();
+            let t = text(&mut a);
+            assert!(t.contains("FERN-12  Log"), "{t}");
+            assert!(t.contains("out 29.8") && t.contains("esc back"), "{t}");
+            a.on_key(Key::Up);
+            assert!(!text(&mut a).contains("out 29.8"));
+            a.on_key(Key::Down);
+            assert!(text(&mut a).contains("out 29.8"), "it follows again");
+            a.on_key(Key::Home);
+            assert!(text(&mut a).contains("out 0.0"));
+            a.on_key(Key::PageDown);
+            assert!(!text(&mut a).contains("out 0.0"));
+            a.on_key(Key::Char('G'));
+            assert!(text(&mut a).contains("out 29.8"));
+            // A word to find.
+            a.on_key(Key::Char('/'));
+            typed(&mut a, "Step 1");
+            a.on_key(Key::Enter);
+            assert!(text(&mut a).contains("echo step 1"));
+            let first = a.whole.as_ref().unwrap().hit;
+            a.on_key(Key::Char('n'));
+            assert!(a.whole.as_ref().unwrap().hit > first);
+            a.on_key(Key::Char('/'));
+            typed(&mut a, "nowhere");
+            a.on_key(Key::Enter);
+            assert!(text(&mut a).contains("isn't in this log"));
+            assert_eq!(a.on_key(back), Effect::Look);
+            assert!(a.inside.is_none() && text(&mut a).contains("q quit"));
+        }
+        // From inside the run: back inside it.
+        a.look(Some("r1".into()));
+        a.on_key(Key::Char('l'));
+        assert_eq!(a.on_key(Key::Char('q')), Effect::None);
+        assert!(a.inside.is_some() && a.whole.is_none());
+        assert!(text(&mut a).contains("up down pick"));
+    }
+
+    #[test]
+    fn before_claude_starts_each_step_says_so_with_its_time() {
+        let _h = home::testenv::home("watch-start");
+        let l = |ago: i64, kind: &str, t: &str| runlog::Line {
+            at: utc(NOW - ago),
+            kind: kind.into(),
+            text: t.into(),
+        };
+        let mut a = app();
+        a.look(Some("r1".into()));
+        a.log = vec![
+            l(203, "start", "Round 0 started on this machine: planning"),
+            l(202, "prep", "Getting the code from GitHub"),
+            l(20, "prep", "Making this run's copy"),
+        ];
+        let t = text(&mut a);
+        assert!(t.contains(&format!("Planning on {}", view::here())), "{t}");
+        assert!(!t.contains("Round"), "{t}");
+        assert!(t.contains("Getting the code from GitHub, 3m 02s"), "{t}");
+        assert!(t.contains("Making this run's copy  20s"), "{t}");
+        assert_eq!(t.matches("Making this run's copy").count(), 1, "{t}");
     }
 
     fn conversation(cursor: &str) -> Conversation {
@@ -1305,7 +2088,10 @@ mod tests {
             l(9, "reply", "I'll keep it."),
             l(40, "step", "Edited a.ts"),
         ];
-        let got: Vec<String> = merge(&log, &t, true).into_iter().map(|e| e.text).collect();
+        let got: Vec<String> = merge(&log, &Work::default(), &t, true)
+            .into_iter()
+            .map(|e| e.text)
+            .collect();
         assert_eq!(
             got,
             [
@@ -1327,6 +2113,7 @@ mod tests {
         assert!(text(&mut a).contains("Reading it from CoderHelm"));
         a.talked
             .absorb("r9", conversation("2027-01-15T08:00:30.000Z"));
+        a.made = None;
         let t = text(&mut a);
         assert!(t.contains("FERN-20  Sort the size filter"), "{t}");
         assert!(t.contains("CoderHelm: I'll keep it."), "{t}");
