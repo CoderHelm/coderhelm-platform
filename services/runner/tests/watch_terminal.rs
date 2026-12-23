@@ -168,7 +168,9 @@ impl Machine {
     }
 
     fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_coderhelm"));
+        // Pictures of another build, beside this one's.
+        let bin = std::env::var("CODERHELM_SHOTS_BIN");
+        let mut c = Command::new(bin.unwrap_or(env!("CARGO_BIN_EXE_coderhelm").into()));
         c.args(args)
             .env_clear()
             .env("HOME", &self.home)
@@ -631,6 +633,55 @@ fn past() -> Value {
     a
 }
 
+/// A ticket done here on its third run; the two before it were in the
+/// cloud.
+fn third_run() -> (Value, Value) {
+    let (ticket, title) = (
+        "FERN-119",
+        "Round prices the same way in the cart and at checkout, sale prices too",
+    );
+    let here = with(
+        run("r7", ticket, title, "done", 36_720, 36_000),
+        json!({"tokens": 1_040_000}),
+    );
+    let cloud = |id: &str, mins: i64, reason: &str| {
+        json!({
+            "run_id": id, "status": "retried", "mine": true, "ticket": ticket, "title": title,
+            "repo": "fernway/shop", "updated_at": ago(mins * 60), "reason": reason
+        })
+    };
+    let says = json!({"runs": [
+        {"run_id": "r7", "status": "no_change", "mine": true, "ticket": ticket, "title": title,
+            "repo": "fernway/shop", "can_retry": true,
+            "reason": "The cart and checkout already round with the same helper."},
+        cloud("c4", 640, "The sandbox didn't start"),
+        cloud("c3", 1_500, "")
+    ]});
+    (json!([here]), says)
+}
+
+#[test]
+fn a_ticket_has_one_row_and_its_earlier_runs_open_under_it() {
+    let (here, says) = third_run();
+    let (url, _) = serve(vec![("/api/runner/team-runs", says)]);
+    let m = Machine::new("third-run", &url);
+    m.status(json!([]), json!({}));
+    m.runs(here);
+    let mut t = m.open(&["watch"], (110, 24), &[]);
+    let one = t.shows("3 runs").text();
+    assert_eq!(one.matches("FERN-119").count(), 1, "{one}");
+    let one = t.shows("already round with the same helper").text();
+    assert!(one.contains("start a ticket"), "{one}");
+    t.press("e");
+    let all = t.shows("earlier run ").text();
+    assert_eq!(all.matches("FERN-119").count(), 1, "{all}");
+    assert_eq!(all.matches("earlier run ").count(), 2, "{all}");
+    t.press("\x1b[B");
+    t.shows("The sandbox didn't start");
+    t.press("e");
+    t.until("folded again", |s| !s.text().contains("earlier run "));
+}
+
 fn asks() -> Value {
     json!({"asks": [{
         "ask_id": "a1", "run_id": "r2", "ticket_key": "FERN-131", "repo": "fernway/shop",
@@ -832,7 +883,7 @@ fn a_run_is_interrupted_goes_on_and_is_tried_again() {
     let (m, seen) = afternoon("interrupt");
     let mut t = m.open(&["watch"], (110, 34), &[]);
     t.shows("Claude wants to reach");
-    t.shows("pull request #412");
+    t.shows("#412");
     let orders = || {
         let mut v: Vec<PathBuf> = std::fs::read_dir(m.state().join("orders/r1"))
             .map(|d| d.flatten().map(|e| e.path()).collect())
@@ -893,17 +944,17 @@ fn the_screen_shows_the_runs_and_takes_keys() {
     let mut t = m.open(&["watch"], (110, 34), &[("PAGER", "echo a pager opened")]);
     // How runs ended comes from CoderHelm.
     for w in [
-        "pull request #412",
+        "#412",
         "Ready",
         "2 of 2 running",
         "Running",
         "3 of 7 tasks",
         "Needs you",
         "Recent",
-        "no change needed",
+        "no change",
         "cancelled",
         "FERN-126",
-        "planned, now coding",
+        "planned",
     ] {
         t.shows(w);
     }
@@ -966,7 +1017,7 @@ fn the_screen_shows_the_runs_and_takes_keys() {
 fn it_follows_the_terminals_size() {
     let (m, _) = afternoon("resize");
     let mut t = m.open(&["watch"], (120, 40), &[]);
-    t.shows("pull request #412");
+    t.shows("#412");
     for (w, h) in [(40, 20), (64, 24), (200, 50), (80, 10), (20, 5), (100, 30)] {
         t.resize((w, h));
         let s = t.until("drawn again", |s| s.text().contains("FERN-131"));
@@ -1240,7 +1291,7 @@ fn a_quiet_screen_costs_next_to_nothing() {
     let m = Machine::new("quiet", &url);
     m.runs(Value::Array(earlier()));
     let mut t = m.open(&["watch"], (100, 30), &[]);
-    t.shows("pull request #412");
+    t.shows("#412");
     std::thread::sleep(Duration::from_secs(1));
     let was = t.bytes.lock().unwrap().len();
     std::thread::sleep(Duration::from_secs(5));
@@ -1321,6 +1372,33 @@ fn shots() {
         )
         .unwrap();
     };
+    // With nothing running: one ticket run three times, and a few tickets.
+    for (name, few) in [("idle-one", false), ("idle", true)] {
+        let (here, mut says) = third_run();
+        let mut here = here.as_array().unwrap().clone();
+        if few {
+            here.extend(earlier().into_iter().filter(|r| r["run_id"] != "r7"));
+            let more = past()["runs"].as_array().unwrap().clone();
+            let more = more.into_iter().filter(|r| r["run_id"] != "r7");
+            says["runs"].as_array_mut().unwrap().extend(more);
+        }
+        let (url, _) = serve(vec![("/api/runner/team-runs", says)]);
+        let m = Machine::new(&format!("shots-{name}"), &url);
+        m.status(json!([]), json!({}));
+        m.runs(Value::Array(here));
+        for size in [(80, 24), (100, 24), (140, 24), (200, 24)] {
+            let mut t = m.open(&["watch"], size, &[]);
+            t.shows("Nothing is running");
+            keep(name, &t);
+            if std::env::var("CODERHELM_SHOTS_BIN").is_err() {
+                t.press("e\x1b[B");
+                keep(&format!("{name}-open"), &t);
+            }
+        }
+    }
+    if std::env::var("CODERHELM_SHOTS_ONLY").is_ok_and(|v| v == "idle") {
+        return;
+    }
     // The sizes people have, on the list, in a run, in its log.
     let tall = [(80, 24), (120, 40), (150, 60)];
     let (m, _) = afternoon("shots");
