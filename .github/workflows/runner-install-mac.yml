@@ -261,12 +261,13 @@ jobs:
             done
             exit 0
           fi
-          # No Mac took the job: GitHub ends it cancelled and says so on it.
+          # No Mac took the job: GitHub ends it cancelled, tells the jobs after
+          # it "abandoned" (or "cancelled"), and says why on the job.
           job=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
             --jq '[.jobs[] | select(.name | startswith("Runner install end to end"))][0].id // empty') || job=""
           said=""
           [ -z "$job" ] || said=$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message') || said=""
-          if [ "$RESULT" = cancelled ] && grep -qi "not acquired by runner" <<<"$said"; then
+          if [[ "$RESULT" =~ ^(cancelled|abandoned)$ ]] && grep -qi "not acquired by runner" <<<"$said"; then
             if [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
               echo "::warning title=No Mac was free::GitHub gave this run no Mac, so nothing was tested on $SHA. It is asked again once."
               echo "No Mac was free: nothing was tested on $SHA. Asked again once." >> "$GITHUB_STEP_SUMMARY"
