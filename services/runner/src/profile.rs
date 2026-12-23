@@ -351,7 +351,9 @@ impl RunProfile {
         }
         deny.push("Read(**/.env*)".into());
         deny.push("Read(//**/.env*)".into());
-        for sub in ["state", "run", "logs", "reports", "bin", "repos", "claude"] {
+        for sub in [
+            "state", "run", "logs", "reports", "bin", "repos", "claude", "kept",
+        ] {
             deny.push(abs_rule("Read", &self.root.join(sub), "/**"));
         }
         deny.push(abs_rule("Read", &self.root.join("config.json"), ""));
@@ -370,13 +372,32 @@ impl RunProfile {
         .iter()
         .map(|p| json!({"path": format!("~/{p}"), "mode": "deny"}))
         .collect();
-        for sub in ["state", "run", "logs", "reports", "bin", "config.json"] {
+        for sub in [
+            "state",
+            "run",
+            "logs",
+            "reports",
+            "bin",
+            "kept",
+            "config.json",
+        ] {
             cred_files.push(json!({"path": self.root.join(sub).to_string_lossy(), "mode": "deny"}));
         }
-        let deny_read: Vec<String> = ["state", "run", "logs", "reports", "bin", "config.json"]
-            .iter()
-            .map(|s| self.root.join(s).to_string_lossy().to_string())
-            .collect();
+        // `setup` holds the copied skills of every run going on; a run gets
+        // its own back (`setup::Mirrored::apply`).
+        let deny_read: Vec<String> = [
+            "state",
+            "run",
+            "setup",
+            "logs",
+            "reports",
+            "bin",
+            "kept",
+            "config.json",
+        ]
+        .iter()
+        .map(|s| self.root.join(s).to_string_lossy().to_string())
+        .collect();
 
         // Git's own files, for Claude's tools and its commands alike.
         let keep: Vec<String> = crate::copies::guarded(&self.worktree)
@@ -902,6 +923,7 @@ mod tests {
             "Read(**/.env*)",
             "Read(//Users/priya/.coderhelm/state/**)",
             "Read(//Users/priya/.coderhelm/run/**)",
+            "Read(//Users/priya/.coderhelm/kept/**)",
         ] {
             assert!(deny.contains(&r.to_string()), "missing deny {r}");
         }
@@ -910,6 +932,14 @@ mod tests {
         let sb = &s["sandbox"];
         assert_eq!(sb["enabled"], true);
         assert_eq!(sb["failIfUnavailable"], true);
+        // Work kept from another run, for commands too.
+        let kept = "/Users/priya/.coderhelm/kept";
+        assert!(strings(&sb["filesystem"]["denyRead"]).contains(&kept.to_string()));
+        assert!(sb["credentials"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == kept && f["mode"] == "deny"));
         assert_eq!(sb["allowUnsandboxedCommands"], false);
         assert_eq!(sb["network"]["strictAllowlist"], true);
         assert!(sb["network"].get("allowUnixSockets").is_none());

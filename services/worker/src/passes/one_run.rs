@@ -255,6 +255,16 @@ async fn end_earlier_waits(state: &WorkerState, msg: &TicketMessage, run_id: &st
     }
 }
 
+/// Whether the ticket of `run_id` went on to a later run
+/// (`one_run::passed_on`).
+pub async fn passed_on(state: &WorkerState, msg: &TicketMessage, run_id: &str) -> bool {
+    if state.config.teams_table_name.is_empty() || msg.ticket_id.trim().is_empty() {
+        return false;
+    }
+    let sk = one_run::claim_sk(&ticket_key(state, msg).await);
+    one_run::passed_on(run_id, holder(state, &msg.team_id, &sk).await.as_ref())
+}
+
 /// The live run that holds the ticket named `key` (seen from `repo`), if any:
 /// its claim, or for a run that started before claims were kept, a live run
 /// carrying that ticket id.

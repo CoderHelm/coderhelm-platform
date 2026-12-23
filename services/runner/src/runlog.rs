@@ -18,7 +18,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
-use runner_api::progress::{StepStatus, Summary};
+use runner_api::progress::{BlockedClass, CommandClass, StepStatus, Summary};
 use serde::{Deserialize, Serialize};
 
 use crate::home;
@@ -107,7 +107,8 @@ pub fn write(run_id: &str, kind: &str, text: &str) {
     }
 }
 
-/// Keeps one line of Claude's raw stream, scrubbed, for `--full`.
+/// Keeps one line of Claude's raw stream, scrubbed, for `--full` and for
+/// the run's screen ([`crate::work`]).
 pub fn raw(run_id: &str, line: &str) {
     let s = crate::secrets::scrub_text(&runner_api::scan::scrub(line));
     append(
@@ -178,7 +179,13 @@ pub fn summary_line(s: &Summary) -> Option<String> {
         }
         Summary::Check { class, ok } => format!(
             "{} {}",
-            format!("{class:?}").to_lowercase(),
+            match class {
+                CommandClass::Test => "Tests",
+                CommandClass::Build => "Build",
+                CommandClass::Lint => "Style check",
+                CommandClass::Typecheck => "Type check",
+                _ => "Check",
+            },
             if *ok { "passed (exit 0)" } else { "failed" }
         ),
         Summary::Blocked {
@@ -191,10 +198,15 @@ pub fn summary_line(s: &Summary) -> Option<String> {
             } else {
                 format!(" ({first_word})")
             };
-            format!(
-                "Not allowed here: {tool}{w}, {}",
-                format!("{class:?}").to_lowercase()
-            )
+            let tool = tool.rsplit("__").next().unwrap_or(tool).replace('_', " ");
+            let why = match class {
+                BlockedClass::Network => ", it reaches the network",
+                BlockedClass::Push => ", only CoderHelm pushes",
+                BlockedClass::Credential => ", it could read a secret",
+                BlockedClass::OutsideRepo => ", it is outside the run's copy",
+                _ => "",
+            };
+            format!("Not allowed here: {tool}{w}{why}")
         }
         Summary::ApiRetry { attempt, .. } => {
             format!("Claude's API asked to retry (attempt {attempt})")
@@ -219,13 +231,17 @@ pub fn summary_line(s: &Summary) -> Option<String> {
         Summary::Project { used } => format!(
             "Works in {}{}",
             match used.copy {
-                runner_api::project::CopyFrom::YourClone => format!("a worktree of {}", used.clone),
+                runner_api::project::CopyFrom::YourClone =>
+                    format!("its own copy of {}", used.clone),
                 runner_api::project::CopyFrom::OwnCopy => "CoderHelm's own copy".to_string(),
             },
             if used.files.is_empty() {
                 String::new()
             } else {
-                format!("; {} local file(s) brought along", used.files.len())
+                match used.files.len() {
+                    1 => ", with 1 of your local files".to_string(),
+                    n => format!(", with {n} of your local files"),
+                }
             }
         ),
         Summary::ToolRunning { .. } | Summary::Usage { .. } => return None,
@@ -290,7 +306,6 @@ pub fn rotate() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use runner_api::progress::{BlockedClass, CommandClass};
 
     #[test]
     fn lines_are_scrubbed_one_line_and_short() {
@@ -334,7 +349,7 @@ mod tests {
             class: CommandClass::Build,
             ok: true,
         };
-        assert_eq!(summary_line(&c).unwrap(), "build passed (exit 0)");
+        assert_eq!(summary_line(&c).unwrap(), "Build passed (exit 0)");
         let b = Summary::Blocked {
             class: BlockedClass::Network,
             tool: "Bash".into(),
@@ -342,7 +357,7 @@ mod tests {
         };
         assert_eq!(
             summary_line(&b).unwrap(),
-            "Not allowed here: Bash (curl), network"
+            "Not allowed here: Bash (curl), it reaches the network"
         );
         assert_eq!(
             summary_line(&Summary::ToolRunning {

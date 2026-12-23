@@ -234,6 +234,46 @@ fn parse_repo(repo: &str) -> Result<(&str, &str), (StatusCode, String)> {
         .ok_or((StatusCode::BAD_REQUEST, "repo must be owner/name".into()))
 }
 
+/// Open a downloaded store with the worker's recall setting: freshness stays
+/// out of the score (see the worker's `memory::open_db`).
+fn open_store(dir: &std::path::Path) -> mentedb_core::error::MenteResult<MenteDb> {
+    let config = mentedb::CognitiveConfig {
+        decay_on_recall: false,
+        ..Default::default()
+    };
+    MenteDb::open_with_config(dir, config)
+}
+
+/// The memories a run would be given for `text`, in its order: the same
+/// floor and the same rule on age as the worker's `memory::select`. Each with
+/// the engine's score, which only orders them.
+fn recall_as_a_run(
+    db: &MenteDb,
+    embedding: &[f32],
+    text: &str,
+    k: usize,
+) -> Vec<(mentedb_core::memory::MemoryNode, f32)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    let nodes: Vec<_> = db
+        .recall_hybrid_at(embedding, Some(text), k, now, None, None, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, score)| *score >= RECALL_FLOOR)
+        .filter_map(|(id, score)| Some((db.get_memory(id).ok()?, score)))
+        .collect();
+    let ages: Vec<(u64, &[f32])> = nodes
+        .iter()
+        .map(|(n, _)| (n.created_at, n.embedding.as_slice()))
+        .collect();
+    common::memory_meta::newer_first(embedding, &ages)
+        .into_iter()
+        .map(|i| nodes[i].clone())
+        .collect()
+}
+
 /// Open MenteDB from S3 snapshot (read-only, no lock needed for browsing).
 async fn open_db(
     s3: &aws_sdk_s3::Client,
@@ -288,7 +328,7 @@ async fn open_db(
                 || format!("{e}").contains("404");
             if is_not_found {
                 // No memories yet — return empty DB
-                let db = MenteDb::open(&dir).map_err(|e| {
+                let db = open_store(&dir).map_err(|e| {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("MenteDB open error: {e}"),
@@ -303,7 +343,7 @@ async fn open_db(
         }
     }
 
-    let db = MenteDb::open(&dir).map_err(|e| {
+    let db = open_store(&dir).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("MenteDB open error: {e}"),
@@ -926,10 +966,6 @@ pub async fn preview_recall(
         name,
     )
     .await?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64;
     let mut pinned = Vec::new();
     for id in db.memory_ids() {
         if let Ok(node) = db.get_memory(id) {
@@ -939,19 +975,13 @@ pub async fn preview_recall(
         }
     }
     let mut recalled = Vec::new();
-    if let Ok(results) = db.recall_hybrid_at(&embedding, Some(&text), 5, now, None, None, None) {
-        for (id, score) in results {
-            // The same floor a run uses (see the worker's recall_context).
-            if score < RECALL_FLOOR {
-                continue;
-            }
-            if let Ok(node) = db.get_memory(id) {
-                if node.tags.iter().any(|t| t == common::memory_meta::PINNED) {
-                    continue;
-                }
-                recalled.push(serde_json::json!({ "memory": item_from(id.to_string(), &node, &usage), "score": score }));
-            }
+    for (node, score) in recall_as_a_run(&db, &embedding, &text, 5) {
+        if node.tags.iter().any(|t| t == common::memory_meta::PINNED) {
+            continue;
         }
+        // How close it is to the text, 0 to 1: the number a run is told.
+        let near = common::memory_meta::similarity(&node.embedding, &embedding).max(0.0);
+        recalled.push(serde_json::json!({ "memory": item_from(node.id.to_string(), &node, &usage), "score": score, "similarity": near }));
     }
     let _ = db.close();
     cleanup(&dir);
@@ -985,27 +1015,16 @@ pub(crate) async fn recall_for_brain(
     let (db, dir) = open_db(&state.s3, &state.config.bucket_name, team_id, owner, name)
         .await
         .map_err(|(_, m)| m)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64;
     let mut out = Vec::new();
-    if let Ok(results) = db.recall_hybrid_at(&embedding, Some(&text), k, now, None, None, None) {
-        for (id, score) in results {
-            if score < RECALL_FLOOR {
-                continue;
-            }
-            if let Ok(node) = db.get_memory(id) {
-                let created = chrono::DateTime::from_timestamp_micros(node.created_at as i64)
-                    .map(|t| t.format("%Y-%m-%d").to_string())
-                    .unwrap_or_default();
-                out.push(Recalled {
-                    content: node.content.clone(),
-                    created,
-                    id: id.to_string(),
-                });
-            }
-        }
+    for (node, _) in recall_as_a_run(&db, &embedding, &text, k) {
+        let created = chrono::DateTime::from_timestamp_micros(node.created_at as i64)
+            .map(|t| t.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        out.push(Recalled {
+            content: node.content.clone(),
+            created,
+            id: node.id.to_string(),
+        });
     }
     let _ = db.close();
     cleanup(&dir);
