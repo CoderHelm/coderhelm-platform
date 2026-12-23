@@ -203,11 +203,13 @@ impl Api {
 
     /// Keeps the tokens of a new sign-in (`coderhelm setup`), in turn with
     /// any refresh another program is still making.
-    pub fn keep(&self, t: &Tokens) -> Result<(), String> {
+    /// `and` runs in the same turn: the settings that go with the sign-in.
+    pub fn keep(&self, t: &Tokens, and: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         let _turn = signin::take(signin::WAIT)
             .map_err(|e| format!("CoderHelm's folder can't be written: {e}"))?
             .ok_or(signin::BUSY)?;
-        self.keep_in_turn(t)
+        self.keep_in_turn(t)?;
+        and()
     }
 
     /// The access token in memory, the refresh token in the keystore.
@@ -275,6 +277,7 @@ impl Api {
             }
         };
         self.keep_in_turn(&t).map_err(ApiError::Net)?;
+        crate::home::Config::remember_person(device_id, &t.person_id);
         log::event("token_refreshed", &[]);
         Ok(t.access_token)
     }

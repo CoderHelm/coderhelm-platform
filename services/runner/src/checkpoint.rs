@@ -455,6 +455,7 @@ mod tests {
             written: 0,
             interrupted: false,
             pending: None,
+            parts: Vec::new(),
         };
         let commits = upload::commits(&repo, &base).unwrap();
         assert!(
@@ -544,6 +545,7 @@ mod tests {
             written: 1_000_000,
             interrupted: false,
             pending: None,
+            parts: Vec::new(),
         };
         assert!(!too_old(&j, 1_000_000 + 6 * 86_400));
         assert!(too_old(&j, 1_000_000 + 8 * 86_400));

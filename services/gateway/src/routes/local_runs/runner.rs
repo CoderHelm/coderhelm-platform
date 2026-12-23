@@ -454,6 +454,7 @@ pub async fn enrol_token(State(state): State<Shared>, Json(req): Json<EnrolToken
         team_id: e.team_id,
         team_name: e.team_name,
         person_name: e.person_name,
+        person_id: e.person_id,
         scope: runner_api::SCOPE.into(),
     })
 }
@@ -591,6 +592,7 @@ pub async fn refresh(State(state): State<Shared>, Json(req): Json<Refresh>) -> R
         team_id: team,
         team_name,
         person_name: d.person_name,
+        person_id: d.person_id,
         scope: runner_api::SCOPE.into(),
     })
 }

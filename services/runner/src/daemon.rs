@@ -177,6 +177,21 @@ fn running_marker() -> std::path::PathBuf {
     home::state_dir().join("running")
 }
 
+/// The service, or a `coderhelm start` in a terminal, that runs here now.
+/// A pid left by one that was killed may be another program's since.
+pub(crate) fn running_pid() -> Option<u32> {
+    let pid: u32 = std::fs::read_to_string(running_marker())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let ours = || {
+        preflight::run_text("/bin/ps", &["-p", &pid.to_string(), "-o", "comm="])
+            .is_none_or(|c| c.contains("coderhelm"))
+    };
+    (pid != std::process::id() && pid_alive(pid as i32) && ours()).then_some(pid)
+}
+
 /// The marker's path, for the signal handler (no allocation there).
 static MARKER: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
 
@@ -445,6 +460,14 @@ fn daemon_run(once: bool) -> i32 {
     let mut listed_answers = person.owner_answers;
     let mut look_now = false;
     let own_mcp_busy = std::sync::Arc::new(AtomicBool::new(false));
+    // Nothing is listed before the server's first answer: until then the
+    // team's switch and the person's choices aren't known.
+    let mut answered = false;
+    // When the last question the server answered was asked, while no later
+    // one failed: what a yes covers is recorded on a fresh answer only.
+    let mut fresh: Option<i64> = None;
+    // Whether that was done before this process took its first run.
+    let mut recorded = false;
     // "How this repo runs on your machine": what the runner finds of each
     // repo's own project, every 10 minutes, off the poll's thread (a slow
     // login shell never holds the heartbeat). Old run copies go too.
@@ -600,7 +623,8 @@ fn daemon_run(once: bool) -> i32 {
         if !team.own_mcp.on {
             *own_mcp.lock().unwrap_or_else(|e| e.into_inner()) = None;
             own_mcp_at = None;
-        } else if own_mcp_at.is_none_or(|t| t.elapsed() > Duration::from_secs(600))
+        } else if answered
+            && own_mcp_at.is_none_or(|t| t.elapsed() > Duration::from_secs(600))
             && !own_mcp_busy.swap(true, Ordering::SeqCst)
         {
             own_mcp_at = Some(Instant::now());
@@ -609,9 +633,16 @@ fn daemon_run(once: bool) -> i32 {
             let policy = team.own_mcp.clone();
             let now = std::mem::take(&mut look_now);
             let answers = person.owner_answers;
+            let choices = fresh.map(|at| (person.mcp.clone(), at));
             let slot = own_mcp.clone();
             let busy = own_mcp_busy.clone();
             std::thread::spawn(move || {
+                if let Some((choices, at)) = choices {
+                    let pc = home::PersonClaude::current();
+                    if let Err(e) = crate::own_mcp::record_unapproved(&pc, &clones, &choices, at) {
+                        log::event("mcp_record_failed", &[("error", &e.to_string())]);
+                    }
+                }
                 let inv = crate::own_mcp::inventory(&clones, &safe, &policy, now, answers);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(inv);
                 busy.store(false, Ordering::SeqCst);
@@ -694,6 +725,8 @@ fn daemon_run(once: bool) -> i32 {
             folder_access: folder_access.clone(),
         };
         let sent = Instant::now();
+        let asked = crate::own_mcp::now_ms();
+        fresh = None;
         let resp = api.poll(&cfg.device_id, &req);
         let resp: PollResponse = match resp {
             Ok(r) => {
@@ -786,7 +819,13 @@ fn daemon_run(once: bool) -> i32 {
             plan_folder =
                 crate::plan_space::folder_label(&resp.person.plan_folder, &resp.person.projects);
         }
+        if !answered || resp.person.mcp != person.mcp {
+            // The first answer, or a server turned on or off: list now.
+            answered = true;
+            own_mcp_at = None;
+        }
         person = resp.person.clone();
+        fresh = Some(asked);
         if (repos_changed || team_repos_changed) && cfg.repos.is_empty() {
             // The picked repos come from the server: say at once whether
             // each is ready here, so offers for them aren't held back.
@@ -856,6 +895,24 @@ fn daemon_run(once: bool) -> i32 {
             std::thread::spawn(move || {
                 crate::handover::give_back_from_dashboard(&api, &dev, &run_id)
             });
+        }
+        // The first run may come with the first answer: what the person
+        // approved in Claude Code is recorded before it starts, and waited
+        // for a moment at most.
+        if !recorded && !resp.offers.is_empty() && team.own_mcp.on {
+            recorded = true;
+            let clones = crate::own_mcp::known_clones(&person.projects);
+            let choices = person.mcp.clone();
+            let (done, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let pc = home::PersonClaude::current();
+                let r = crate::own_mcp::record_unapproved(&pc, &clones, &choices, asked);
+                if let Err(e) = r {
+                    log::event("mcp_record_failed", &[("error", &e.to_string())]);
+                }
+                let _ = done.send(());
+            });
+            let _ = wait.recv_timeout(Duration::from_secs(15));
         }
         let mut cfg_changed = false;
         for n in &resp.notices {

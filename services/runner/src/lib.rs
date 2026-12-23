@@ -41,6 +41,7 @@ pub mod orders;
 pub mod outbox;
 pub mod own_evidence;
 pub mod own_mcp;
+pub mod owner;
 pub mod parts;
 pub mod permission;
 pub mod plan_space;

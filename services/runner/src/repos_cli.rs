@@ -295,6 +295,20 @@ impl Screen {
         self
     }
 
+    /// A repository's server that is on but isn't as the person approved it
+    /// says so. Leaving it on here is no yes: the words say how to give one.
+    pub fn with_waiting(mut self, waits: &std::collections::BTreeMap<String, String>) -> Screen {
+        for r in &mut self.mcp {
+            if r.kind != runner_api::own_mcp::McpScope::Project || !r.was {
+                continue;
+            }
+            if let Some(why) = waits.get(&r.name) {
+                r.why = why.clone();
+            }
+        }
+        self
+    }
+
     /// The servers whose switch this screen changed.
     pub fn mcp_changes(&self) -> Vec<runner_api::own_mcp::McpChoice> {
         self.mcp
@@ -469,6 +483,7 @@ pub fn setup_screen(
 ) -> Result<Option<SetupDone>, String> {
     let asking = interactive(args);
     let mac = machine_word();
+    let asked = crate::own_mcp::now_ms();
     let rs = api
         .settings(&cfg.device_id, &ChoicesPatch::default())
         .map_err(|e| said(&e, "coderhelm setup"))?;
@@ -484,8 +499,9 @@ pub fn setup_screen(
         }
     }
     let mut screen = Screen::new(&rs, found, !cfg.choices_seen, this_machine_slots());
+    let mut clones: Vec<(String, PathBuf)> = Vec::new();
     if rs.own_mcp.on {
-        let mut clones: Vec<(String, PathBuf)> = screen
+        clones = screen
             .found
             .iter()
             .map(|f| (f.repo.clone(), f.dir.clone()))
@@ -497,7 +513,11 @@ pub fn setup_screen(
         }
         let inv =
             crate::own_mcp::inventory(&clones, &cfg.safe_env, &rs.own_mcp, true, rs.owner_answers);
-        screen = screen.with_mcp(&inv, &rs.mcp, &rs.own_mcp);
+        let pc = home::PersonClaude::current();
+        let waits = crate::own_mcp::waiting(&pc, &clones, &rs.mcp, asked);
+        screen = screen
+            .with_mcp(&inv, &rs.mcp, &rs.own_mcp)
+            .with_waiting(&waits);
     }
     let given = crate::setup_steps::take_flags(args, &mut screen.choices)?;
     let mut asked_os = false;
@@ -557,6 +577,9 @@ pub fn setup_screen(
         api.settings(&cfg.device_id, &patch)
             .map_err(|e| said(&e, "coderhelm setup"))?
     };
+    if let Err(why) = crate::own_mcp::keep_yes(&clones, &patch.mcp) {
+        println!("{why}");
+    }
     // Each picked clone, as this machine's way to run its repo, unless
     // the person already chose one.
     let mut links = project::Links::load();
@@ -1050,6 +1073,7 @@ pub fn settings(args: &[String]) -> i32 {
             return 2;
         }
     };
+    let asked = crate::own_mcp::now_ms();
     let rs = match api.settings(&cfg.device_id, &patch) {
         Ok(r) => r,
         Err(e) => {
@@ -1089,7 +1113,7 @@ pub fn settings(args: &[String]) -> i32 {
         print!("{}", settings_text(&rs.choices, &rs.link));
         return 0;
     };
-    edit_settings(&api, &cfg, &rs, &mut tty, plain_flag(args))
+    edit_settings(&api, &cfg, &rs, asked, &mut tty, plain_flag(args))
 }
 
 /// `coderhelm settings` on a terminal: the settings editor setup's
@@ -1099,6 +1123,7 @@ fn edit_settings(
     api: &Api,
     cfg: &home::Config,
     rs: &RunnerSettings,
+    asked: i64,
     tty: &mut crate::form::Tty,
     plain: bool,
 ) -> i32 {
@@ -1108,7 +1133,11 @@ fn edit_settings(
         let clones = crate::own_mcp::known_clones(&std::collections::BTreeMap::new());
         let inv =
             crate::own_mcp::inventory(&clones, &cfg.safe_env, &rs.own_mcp, true, rs.owner_answers);
-        screen = screen.with_mcp(&inv, &rs.mcp, &rs.own_mcp);
+        let pc = home::PersonClaude::current();
+        let waits = crate::own_mcp::waiting(&pc, &clones, &rs.mcp, asked);
+        screen = screen
+            .with_mcp(&inv, &rs.mcp, &rs.own_mcp)
+            .with_waiting(&waits);
     }
     let clones = crate::plan_space::known_clones();
     let folder = |t: &str| crate::plan_space::typed_folder(t, &clones);
@@ -1147,6 +1176,8 @@ fn edit_settings(
             match api.settings(&cfg.device_id, &patch) {
                 Ok(saved) => {
                     let mut lines = Vec::new();
+                    let clones = crate::own_mcp::known_clones(&std::collections::BTreeMap::new());
+                    lines.extend(crate::own_mcp::keep_yes(&clones, &patch.mcp).err());
                     for set in SETTINGS {
                         let (a, b) = (
                             choices::value_words(&rs.choices, set.key),
@@ -1423,6 +1454,46 @@ mod tests {
         );
         s.mcp[1].on = true;
         assert!(s.mcp_changes().is_empty(), "a locked one never changes");
+    }
+
+    #[test]
+    fn a_repositorys_server_that_isnt_as_approved_says_so_and_saving_is_no_yes() {
+        use runner_api::own_mcp::{
+            McpChoice, McpScope, McpTransport, OwnMcpInventory, OwnMcpPolicy, OwnServer,
+        };
+        let srv = |name: &str, scope: McpScope| OwnServer {
+            name: name.into(),
+            scope,
+            repo: String::new(),
+            transport: McpTransport::Stdio,
+            tools: vec![],
+            listed: false,
+            default_on: true,
+            why: "you use it in this repo".into(),
+            label: String::new(),
+            state: None,
+        };
+        let inv = OwnMcpInventory {
+            servers: vec![
+                srv("tokens", McpScope::Project),
+                srv("docs", McpScope::User),
+            ],
+        };
+        let waits = ["tokens", "docs"]
+            .map(|n| (n.to_string(), "approve it again".to_string()))
+            .into();
+        let mut s = Screen::new(&rs(&[], &[]), vec![], true, 1)
+            .with_mcp(&inv, &[], &OwnMcpPolicy::default())
+            .with_waiting(&waits);
+        assert_eq!(s.mcp[0].why, "approve it again");
+        assert_eq!(s.mcp[1].why, "you use it in this repo");
+        assert!(s.mcp_changes().is_empty());
+        s.mcp[0].on = false;
+        let off = McpChoice {
+            server: "tokens".into(),
+            on: false,
+        };
+        assert_eq!(s.mcp_changes(), vec![off]);
     }
 
     #[test]
