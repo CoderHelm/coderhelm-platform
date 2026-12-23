@@ -687,6 +687,49 @@ fn asks_for_all(name: &str, tools: &[McpTool]) -> Option<Writes> {
     writes_to(name, tools).filter(|_| !all_read_only(tools) && !named_read_only(name))
 }
 
+/// Why a live system is off while the server is an older one.
+pub const OLDER_SERVER_WHY: &str =
+    "on by default once your CoderHelm server is updated; turn it on to use it now";
+
+/// The defaults with a server that doesn't say only the machine's owner
+/// answers a run's asks (an older one): what may change a live system or
+/// delete things stays off until the person turns it on.
+pub fn with_older_server(s: &mut OwnServer) {
+    if s.default_on
+        && s.scope != McpScope::Account
+        && (asks_for_all(&s.name, &s.tools).is_some() || s.tools.iter().any(|t| t.destructive))
+    {
+        s.default_on = false;
+        s.why = OLDER_SERVER_WHY.into();
+    }
+}
+
+/// The servers in `were_on` (on before the defaults changed) that are off
+/// now by their default, each once, with why.
+pub fn went_off<'a>(
+    servers: &'a [OwnServer],
+    were_on: &[String],
+    choices: &[McpChoice],
+    policy: &OwnMcpPolicy,
+) -> Vec<(&'a OwnServer, String)> {
+    let mut out: Vec<(&OwnServer, String)> = Vec::new();
+    for s in servers {
+        if !were_on.contains(&s.name)
+            || reserved(&s.name)
+            || policy.refuses(&s.name).is_some()
+            || choices.iter().any(|c| c.server == s.name)
+            || out.iter().any(|(o, _)| o.name == s.name)
+        {
+            continue;
+        }
+        let (on, why) = decide(s, choices, policy);
+        if !on {
+            out.push((s, why));
+        }
+    }
+    out
+}
+
 /// A tool the person said "Always" to, for one repository on one machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1034,6 +1077,59 @@ mod tests {
             vec![t("search", true, false), t("explain", false, false)],
         );
         assert_eq!(rules(&[s], &[], true, &[]), ["mcp__pg-reader__search"]);
+    }
+
+    #[test]
+    fn with_an_older_server_a_live_system_stays_off_until_turned_on() {
+        let policy = OwnMcpPolicy::default();
+        let on = |s: &OwnServer, c: &[McpChoice]| decide(s, c, &policy).0;
+        for (name, tools) in [
+            (
+                "orders-db",
+                vec![t("search", true, false), t("run", false, false)],
+            ),
+            ("gmail", vec![]),
+            ("cleaner", vec![t("wipe", false, true)]),
+        ] {
+            let mut s = server(name, tools);
+            assert!(on(&s, &[]), "{name}");
+            with_older_server(&mut s);
+            assert!(!on(&s, &[]), "{name}");
+            let choice = [McpChoice {
+                server: name.into(),
+                on: true,
+            }];
+            assert!(on(&s, &choice), "{name}");
+        }
+        // The others, and connectors, keep their default.
+        let mut s = server("tracker", vec![t("create", false, false)]);
+        with_older_server(&mut s);
+        assert!(on(&s, &[]));
+        let mut s = server("claude_ai_Gmail", vec![]);
+        s.scope = McpScope::Account;
+        with_older_server(&mut s);
+        assert!(on(&s, &[]));
+    }
+
+    #[test]
+    fn a_server_that_was_on_and_went_off_is_named_with_why() {
+        let mut from_repo = server("design-tokens", vec![]);
+        (from_repo.default_on, from_repo.why) = (false, PROJECT_NOT_USED_WHY.into());
+        let servers = [from_repo.clone(), from_repo, server("tracker", vec![])];
+        let were_on = ["design-tokens".to_string(), "tracker".to_string()];
+        let policy = OwnMcpPolicy::default();
+        let off = went_off(&servers, &were_on, &[], &policy);
+        assert_eq!(off.len(), 1);
+        assert_eq!(off[0].0.name, "design-tokens");
+        assert_eq!(off[0].1, PROJECT_NOT_USED_WHY);
+        // Chosen since, on or off: nothing to say.
+        for on in [true, false] {
+            let choice = [McpChoice {
+                server: "design-tokens".into(),
+                on,
+            }];
+            assert!(went_off(&servers, &were_on, &choice, &policy).is_empty());
+        }
     }
 
     #[test]

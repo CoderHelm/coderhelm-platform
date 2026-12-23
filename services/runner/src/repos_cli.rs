@@ -495,7 +495,8 @@ pub fn setup_screen(
                 clones.push(c);
             }
         }
-        let inv = crate::own_mcp::inventory(&clones, &cfg.safe_env, &rs.own_mcp, true);
+        let inv =
+            crate::own_mcp::inventory(&clones, &cfg.safe_env, &rs.own_mcp, true, rs.owner_answers);
         screen = screen.with_mcp(&inv, &rs.mcp, &rs.own_mcp);
     }
     let given = crate::setup_steps::take_flags(args, &mut screen.choices)?;
@@ -1105,7 +1106,8 @@ fn edit_settings(
     let mut screen = Screen::new(rs, Vec::new(), false, 1);
     if rs.own_mcp.on {
         let clones = crate::own_mcp::known_clones(&std::collections::BTreeMap::new());
-        let inv = crate::own_mcp::inventory(&clones, &cfg.safe_env, &rs.own_mcp, true);
+        let inv =
+            crate::own_mcp::inventory(&clones, &cfg.safe_env, &rs.own_mcp, true, rs.owner_answers);
         screen = screen.with_mcp(&inv, &rs.mcp, &rs.own_mcp);
     }
     let clones = crate::plan_space::known_clones();

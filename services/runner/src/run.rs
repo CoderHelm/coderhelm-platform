@@ -1088,6 +1088,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             choices: &ctx.person.mcp,
             always: &ctx.person.allowed_tools,
             owners_ticket: c.owners_ticket,
+            owner_answers: ctx.person.owner_answers,
             policy: &ctx.team.own_mcp,
             safe: &ctx.cfg.safe_env,
             env: &env,

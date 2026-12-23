@@ -743,6 +743,9 @@ pub fn status() -> i32 {
         for l in crate::unknown::lines(&s.unchecked) {
             say!("Couldn't check: {l}");
         }
+        for l in &s.servers_off {
+            say!("{l}");
+        }
     }
     if let Some(s) = s {
         for r in &s.runs {

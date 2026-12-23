@@ -272,6 +272,14 @@ impl ChoicesPatch {
         if list.is_empty() {
             set.mcp.remove(device);
         }
+        if let Some(were) = set.mcp_were_on.get_mut(device) {
+            were.retain(|n| {
+                !self.mcp_reset.contains(n) && !self.mcp.iter().any(|c| c.server == *n)
+            });
+            if were.is_empty() {
+                set.mcp_were_on.remove(device);
+            }
+        }
     }
 
     /// Changes `set` (everything but notifications, which live in the
@@ -388,6 +396,15 @@ pub struct RunnerSettings {
     /// What of the person's own setup no run on this machine uses.
     #[serde(default)]
     pub setup_off: crate::setup::SetupOff,
+    /// Only the machine's owner answers what a run asks. Absent (an older
+    /// server): not promised, and live systems stay off by default
+    /// ([`crate::own_mcp::with_older_server`]).
+    #[serde(default)]
+    pub owner_answers: bool,
+    /// Servers on before the defaults changed
+    /// ([`crate::machines::PersonSettings::mcp_were_on`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_were_on: Vec<String>,
 }
 
 /// What kind of value a setting takes.

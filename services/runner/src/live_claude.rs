@@ -604,6 +604,7 @@ fn servers(name: &str, owners_ticket: bool) -> Vec<String> {
             choices: &[],
             always: &always,
             owners_ticket,
+            owner_answers: true,
             policy: &OwnMcpPolicy::default(),
             safe: &[],
             env: &|k: &str| std::env::var(k).ok(),

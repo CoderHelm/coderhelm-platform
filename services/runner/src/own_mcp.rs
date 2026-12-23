@@ -1091,17 +1091,43 @@ pub fn inventory(
     safe: &[String],
     policy: &OwnMcpPolicy,
     now: bool,
+    owner_answers: bool,
 ) -> OwnMcpInventory {
     let age = if now { 0 } else { CACHE_SECS };
     let account = connectors(age, &|| list_connectors(CONNECTOR_WAIT)).unwrap_or_default();
-    inventory_at(
+    let mut inv = inventory_at(
         &PersonClaude::current(),
         clones,
         safe,
         policy,
         &account,
         &|c| list_tools(c, LIST_WAIT),
-    )
+    );
+    if !owner_answers {
+        inv.servers.iter_mut().for_each(om::with_older_server);
+    }
+    inv
+}
+
+/// A line for each server that was on before the defaults changed and is
+/// off now: what, why, and the step that turns it on.
+pub fn went_off_lines(
+    inv: &OwnMcpInventory,
+    were_on: &[String],
+    choices: &[McpChoice],
+    policy: &OwnMcpPolicy,
+) -> Vec<String> {
+    om::went_off(&inv.servers, were_on, choices, policy)
+        .into_iter()
+        .map(|(s, why)| {
+            format!(
+                "MCP server {} was on and is off now ({}): {why}. Turn it on: coderhelm settings mcp on {}",
+                s.shown(),
+                s.where_word(),
+                s.name
+            )
+        })
+        .collect()
 }
 
 /// Every server, in the order a list groups them: the Claude account's
@@ -1221,6 +1247,9 @@ pub struct RunInput<'a> {
     pub always: &'a [AllowedTool],
     /// The ticket's assignee is this machine's owner.
     pub owners_ticket: bool,
+    /// Only the machine's owner answers what a run asks, as the server
+    /// says (`PersonState::owner_answers`).
+    pub owner_answers: bool,
     pub policy: &'a OwnMcpPolicy,
     pub safe: &'a [String],
     /// The person's environment, for `${VAR}` and PATH.
@@ -1353,6 +1382,9 @@ pub fn for_run_at(
             None
         };
         let mut s = server_of(&e, tools, input.safe, input.repo);
+        if !input.owner_answers {
+            om::with_older_server(&mut s);
+        }
         s.repo = if e.repo.is_empty() {
             input.repo.to_string()
         } else {
@@ -1600,7 +1632,7 @@ pub fn settings_cmd(args: &[String]) -> i32 {
         }
     };
     let clones = known_clones(&BTreeMap::new());
-    let inv = inventory(&clones, &cfg.safe_env, &rs.own_mcp, true);
+    let inv = inventory(&clones, &cfg.safe_env, &rs.own_mcp, true, rs.owner_answers);
     if json_out {
         let rows: Vec<Value> = inv
             .servers
@@ -1632,6 +1664,9 @@ pub fn settings_cmd(args: &[String]) -> i32 {
     }
     println!("Your MCP servers in runs on this machine:\n");
     print!("{}", table(&inv, &rs.mcp, &rs.own_mcp));
+    for l in went_off_lines(&inv, &rs.mcp_were_on, &rs.mcp, &rs.own_mcp) {
+        println!("\n{l}");
+    }
     println!(
         "\nTools marked read only run; every other tool asks you first (Allow once, Always, Deny).\nA server that looks like a database, cloud administration, payments, email or chat asks for each tool until you turn it on yourself. A connector's tools always ask: CoderHelm can't see which only read."
     );
@@ -2087,6 +2122,7 @@ mod tests {
                 choices: &choices,
                 always: &[],
                 owners_ticket: true,
+                owner_answers: true,
                 policy: &OwnMcpPolicy::default(),
                 safe: &[],
                 env: &env,
@@ -2141,6 +2177,7 @@ mod tests {
                 choices: &[],
                 always: &[],
                 owners_ticket: true,
+                owner_answers: true,
                 policy: &only,
                 safe: &[],
                 env: &env,
@@ -2165,6 +2202,7 @@ mod tests {
                 choices: &[],
                 always: &[],
                 owners_ticket: true,
+                owner_answers: true,
                 policy: &off,
                 safe: &[],
                 env: &env,
@@ -2249,6 +2287,7 @@ mod tests {
             "WHICH" => Some("prod-admin".to_string()),
             _ => None,
         };
+        let newer = std::cell::Cell::new(true);
         let run = |choices: &[McpChoice], always: &[AllowedTool], owners_ticket| {
             for_run_at(
                 &PersonClaude::in_home(&home),
@@ -2259,6 +2298,7 @@ mod tests {
                     choices,
                     always,
                     owners_ticket,
+                    owner_answers: newer.get(),
                     policy: &OwnMcpPolicy::default(),
                     safe: &[],
                     env: &env,
@@ -2315,6 +2355,17 @@ mod tests {
         let r = run(&on, &[], true);
         assert!(r.allow.contains(&"mcp__orders-db__read".to_string()));
         assert!(!r.allow.contains(&"mcp__stripe__read".to_string()));
+
+        // A server that doesn't say only the owner answers: live systems
+        // and what can delete stay off, but the one turned on.
+        newer.set(false);
+        let r = run(&on, &[], true);
+        let names: Vec<&str> = r.servers.iter().map(|s| s.name.as_str()).collect();
+        for n in live.iter().chain(&["cleaner"]) {
+            assert_eq!(names.contains(n), *n == "orders-db", "{n}");
+        }
+        assert!(names.contains(&"tracker") && names.contains(&"claude_ai_Notion"));
+        newer.set(true);
 
         // Somebody else's ticket: a live system asks whatever was saved.
         let r = run(&on, &always, false);
@@ -2385,6 +2436,7 @@ mod tests {
                 }],
                 always: &[],
                 owners_ticket: true,
+                owner_answers: true,
                 policy: &OwnMcpPolicy::default(),
                 safe: &[],
                 env: &env,
@@ -2581,6 +2633,7 @@ mod tests {
                 choices: &[],
                 always: &[],
                 owners_ticket: true,
+                owner_answers: true,
                 policy: &OwnMcpPolicy::default(),
                 safe: &[],
                 env: &env,
@@ -2759,6 +2812,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 choices,
                 always,
                 owners_ticket: true,
+                owner_answers: true,
                 policy,
                 safe: &[],
                 env: &env,
@@ -2934,6 +2988,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 }],
                 always: &[],
                 owners_ticket: true,
+                owner_answers: true,
                 policy: &OwnMcpPolicy::default(),
                 safe: &[],
                 env: &env,

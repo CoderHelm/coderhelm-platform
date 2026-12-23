@@ -885,6 +885,11 @@ pub struct PersonSettings {
     /// follows its default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp: BTreeMap<String, Vec<crate::own_mcp::McpChoice>>,
+    /// Per machine (device id), the servers that were on before the
+    /// defaults changed and take their default since: one that is off now
+    /// is named with why. A new choice takes it out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_were_on: BTreeMap<String, Vec<String>>,
     /// MCP tools the person said "Always" to (device id to tools), per
     /// repository.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1073,7 +1078,15 @@ impl PersonSettings {
             for p in self.setup.values_mut().flat_map(|m| m.values_mut()) {
                 p.adds = !p.is_empty();
             }
-            for m in self.mcp.values_mut() {
+            for (device, m) in &mut self.mcp {
+                let on: Vec<String> = m
+                    .iter()
+                    .filter(|c| c.on)
+                    .map(|c| c.server.clone())
+                    .collect();
+                if !on.is_empty() {
+                    self.mcp_were_on.insert(device.clone(), on);
+                }
                 m.retain(|c| !c.on);
             }
             self.mcp.retain(|_, m| !m.is_empty());
@@ -1539,6 +1552,7 @@ mod defaults_tests {
         assert!(!now.setup["dev_mac"]["fernway/mail"].adds);
         let mcp = &now.mcp["dev_mac"];
         assert!(mcp.len() == 1 && mcp[0].server == "orders-db" && !mcp[0].on);
+        assert_eq!(now.mcp_were_on["dev_mac"], ["gmail"]);
         assert_eq!(now.clone().upgraded(), now);
         // Turned on again: their own choice.
         let mut again = now.clone();
@@ -1547,6 +1561,7 @@ mod defaults_tests {
                 .unwrap();
         patch.apply_on(&mut again, "dev_mac");
         assert!(again.mcp["dev_mac"][1].on);
+        assert!(again.mcp_were_on.is_empty());
         assert_eq!(again.clone().upgraded(), again);
         // Saved since (the server writes `defaults` on every save): the
         // person's off is kept, for both.

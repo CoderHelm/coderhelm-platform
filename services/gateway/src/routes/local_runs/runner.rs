@@ -679,6 +679,12 @@ pub fn person_state(
                 .unwrap_or_default()
         }),
         list_again: device.looked_at,
+        owner_answers: true,
+        mcp_were_on: set
+            .mcp_were_on
+            .get(&device.device_id)
+            .cloned()
+            .unwrap_or_default(),
         mcp: if team.policy.local_runs.own_mcp.on {
             set.mcp.get(&device.device_id).cloned().unwrap_or_default()
         } else {
@@ -2824,6 +2830,12 @@ pub async fn settings(
             .get(&c.device.device_id)
             .cloned()
             .unwrap_or_default(),
+        owner_answers: true,
+        mcp_were_on: set
+            .mcp_were_on
+            .get(&c.device.device_id)
+            .cloned()
+            .unwrap_or_default(),
     })
 }
 
@@ -3068,6 +3080,8 @@ mod services_tests {
         assert_eq!(p.setup["acme/web"], RepoSetup::default());
         assert_eq!(p.setup["acme/api"].skills, ["user:release-notes"]);
         assert_eq!(p.setup_off, Some(off));
+        // The runner may turn live systems on: only the owner answers.
+        assert!(p.owner_answers);
         // An admin turned people's own setup off: no default at all.
         team.policy.local_runs.own_setup.on = false;
         let p = person_state(&set, &device, &team);

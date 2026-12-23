@@ -54,6 +54,10 @@ pub struct Status {
     /// The checks the daemon couldn't make, each with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<runner_api::unchecked::Unchecked>,
+    /// A line for each MCP server that was on before the defaults changed
+    /// and is off now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers_off: Vec<String>,
     /// A daemon that just started and hasn't finished its first checks and
     /// poll: the rest is its last report before it, with no runs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -438,6 +442,7 @@ fn daemon_run(once: bool) -> i32 {
     // When the person last opened this machine's page, as listed for, and
     // whether that listing is still to be made.
     let mut listed_for: i64 = 0;
+    let mut listed_answers = person.owner_answers;
     let mut look_now = false;
     let own_mcp_busy = std::sync::Arc::new(AtomicBool::new(false));
     // "How this repo runs on your machine": what the runner finds of each
@@ -574,6 +579,11 @@ fn daemon_run(once: bool) -> i32 {
             own_setup_at = None;
             own_mcp_at = None;
         }
+        // Their defaults depend on what the server promises.
+        if person.owner_answers != listed_answers {
+            listed_answers = person.owner_answers;
+            own_mcp_at = None;
+        }
         if !team.own_setup.on {
             own_setup = None;
             own_setup_at = None;
@@ -592,10 +602,11 @@ fn daemon_run(once: bool) -> i32 {
             let safe = cfg.safe_env.clone();
             let policy = team.own_mcp.clone();
             let now = std::mem::take(&mut look_now);
+            let answers = person.owner_answers;
             let slot = own_mcp.clone();
             let busy = own_mcp_busy.clone();
             std::thread::spawn(move || {
-                let inv = crate::own_mcp::inventory(&clones, &safe, &policy, now);
+                let inv = crate::own_mcp::inventory(&clones, &safe, &policy, now, answers);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(inv);
                 busy.store(false, Ordering::SeqCst);
             });
@@ -731,6 +742,7 @@ fn daemon_run(once: bool) -> i32 {
                     slots,
                     false,
                     verdict.as_ref(),
+                    servers_off(&own_mcp, &person, &team),
                 );
                 std::thread::sleep(Duration::from_secs(backoff.min(if held.is_empty() {
                     60
@@ -1010,6 +1022,7 @@ fn daemon_run(once: bool) -> i32 {
             person.slots.clamp(1, 3),
             true,
             verdict.as_ref(),
+            servers_off(&own_mcp, &person, &team),
         );
 
         // Updates, only between runs, at most every 6 hours.
@@ -1195,6 +1208,18 @@ fn starting_beat() {
     });
 }
 
+/// [`Status::servers_off`], once the servers are listed.
+fn servers_off(
+    listed: &std::sync::Mutex<Option<runner_api::own_mcp::OwnMcpInventory>>,
+    person: &PersonState,
+    team: &TeamState,
+) -> Vec<String> {
+    let listed = listed.lock().unwrap_or_else(|e| e.into_inner());
+    listed.as_ref().map_or_else(Vec::new, |inv| {
+        crate::own_mcp::went_off_lines(inv, &person.mcp_were_on, &person.mcp, &team.own_mcp)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_status(
     cfg: &home::Config,
@@ -1206,6 +1231,7 @@ fn write_status(
     slots: u32,
     connected: bool,
     verdict: Option<&runner_api::verdict::Verdict>,
+    servers_off: Vec<String>,
 ) {
     let s = Status {
         at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -1238,6 +1264,7 @@ fn write_status(
         verdict: verdict.cloned(),
         team_state: team.clone(),
         unchecked: crate::unknown::all(),
+        servers_off,
         starting: false,
     };
     let mut done = REPORTED.lock().unwrap_or_else(|e| e.into_inner());

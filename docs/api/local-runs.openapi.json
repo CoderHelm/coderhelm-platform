@@ -8089,6 +8089,19 @@
               "type": "string"
             }
           },
+          "mcp_were_on": {
+            "type": "object",
+            "description": "Per machine (device id), the servers that were on before the\ndefaults changed and take their default since: one that is off now\nis named with why. A new choice takes it out.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "allowed_tools": {
             "type": "object",
             "description": "MCP tools the person said \"Always\" to (device id to tools), per\nrepository.",
@@ -8264,6 +8277,17 @@
             "type": "integer",
             "format": "int64",
             "description": "Epoch seconds the person last opened this machine's page: a later\none than the runner knows has it list the person's connectors,\nservers and own setup again. 0: never, or an older server."
+          },
+          "owner_answers": {
+            "type": "boolean",
+            "description": "Only the machine's owner answers what a run asks. Absent (an older\nserver): not promised, and live systems stay off by default\n([`crate::own_mcp::with_older_server`])."
+          },
+          "mcp_were_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Servers on before the defaults changed\n([`crate::machines::PersonSettings::mcp_were_on`])."
           },
           "mcp": {
             "type": "array",
@@ -10653,6 +10677,17 @@
           "setup_off": {
             "$ref": "#/components/schemas/SetupOff",
             "description": "What of the person's own setup no run on this machine uses."
+          },
+          "owner_answers": {
+            "type": "boolean",
+            "description": "Only the machine's owner answers what a run asks. Absent (an older\nserver): not promised, and live systems stay off by default\n([`crate::own_mcp::with_older_server`])."
+          },
+          "mcp_were_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Servers on before the defaults changed\n([`crate::machines::PersonSettings::mcp_were_on`])."
           }
         }
       },

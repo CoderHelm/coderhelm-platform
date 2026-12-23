@@ -401,6 +401,15 @@ pub struct PersonState {
     /// servers and own setup again. 0: never, or an older server.
     #[serde(default)]
     pub list_again: i64,
+    /// Only the machine's owner answers what a run asks. Absent (an older
+    /// server): not promised, and live systems stay off by default
+    /// ([`crate::own_mcp::with_older_server`]).
+    #[serde(default)]
+    pub owner_answers: bool,
+    /// Servers on before the defaults changed
+    /// ([`crate::machines::PersonSettings::mcp_were_on`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_were_on: Vec<String>,
     /// "Use my MCP servers": the person's on and off for this machine's
     /// servers (none: each server's default).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
