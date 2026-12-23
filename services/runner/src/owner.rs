@@ -440,12 +440,12 @@ mod tests {
         let copy = home::work_dir().join("r4");
         let base = edited("fernway/shop", &copy);
         priya().save().unwrap();
-        crate::handover::tests::stashed(&copy);
         crate::handover::keep("r4", "FERN-14", "fernway/shop", 1, &base, &copy, "", false);
+        std::fs::write(copy.join("cart.ts"), "one\ntwo\nthree\n").unwrap();
+        crate::handover::tests::stashed(&copy);
         let dana = sign_in("person_dana", "Dana", "team_fernway");
         let said = settle(&mut priya(), &dana).unwrap_err();
         assert!(said.contains(&copy.display().to_string()), "{said}");
-        crate::git::out(&copy, &["stash", "pop"]).unwrap();
-        assert!(crate::git::uncommitted(&copy));
+        crate::handover::tests::unstashed(&copy);
     }
 }

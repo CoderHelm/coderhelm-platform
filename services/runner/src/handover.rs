@@ -1130,16 +1130,34 @@ pub(crate) mod tests {
         );
     }
 
+    /// Git as the person runs it in their copy: their own, not the runner's
+    /// ([`git::cmd`]), which on Linux keeps nothing it writes outside the
+    /// copy.
+    fn persons_git(wt: &Path, args: &[&str]) {
+        let o = Command::new("git")
+            .args(["-c", "user.name=Priya Raman"])
+            .args(["-c", "user.email=priya@larkspur.example"])
+            .arg("-C")
+            .arg(wt)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "git {args:?}: {said}");
+    }
+
     /// Puts everything changed in the copy in a stash.
     pub(crate) fn stashed(wt: &Path) {
-        let name = [
-            "-c",
-            "user.name=Priya",
-            "-c",
-            "user.email=priya@larkspur.example",
-        ];
-        git::out(wt, &[&name[..], &["stash", "push", "-u"]].concat()).unwrap();
+        persons_git(wt, &["stash", "push", "-u"]);
         assert!(!git::uncommitted(wt));
+    }
+
+    /// Takes it out again.
+    pub(crate) fn unstashed(wt: &Path) {
+        persons_git(wt, &["stash", "pop"]);
+        assert!(git::uncommitted(wt));
     }
 
     fn days_old(p: &Path) {
@@ -1207,7 +1225,7 @@ pub(crate) mod tests {
         crate::project::sweep_copies(&[]);
         home::remove(&home::clone_dir("larkspur/shop"));
         assert_eq!(copies(), std::slice::from_ref(&wt));
-        git::out(&wt, &["stash", "pop"]).unwrap();
+        unstashed(&wt);
         whole(&wt, "a stash");
     }
 
