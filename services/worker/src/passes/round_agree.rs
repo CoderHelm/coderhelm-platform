@@ -525,6 +525,19 @@ pub fn says_why(account: &str, sha: &str) -> bool {
     })
 }
 
+/// Whether what CI said (`said`, a failing check's error lines) names the
+/// file `path`: a word of it is the path, or the end of it as a tool run in
+/// a package folder prints it (`src/form.test.tsx(11,3)`), or an absolute
+/// path to it.
+pub fn named_by(said: &str, path: &str) -> bool {
+    said.split(|c: char| {
+        c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | ':' | ',' | ';')
+    })
+    .map(|w| w.trim_start_matches("./"))
+    .filter(|w| w.contains('/'))
+    .any(|w| w == path || path.ends_with(&format!("/{w}")) || w.ends_with(&format!("/{path}")))
+}
+
 /// The words every undo refusal carries.
 pub const UNDO_MARK: &str = "it undoes an earlier review fix";
 
@@ -590,6 +603,26 @@ pub async fn review_fixes(
 #[cfg(test)]
 mod undo_tests {
     use super::*;
+
+    #[test]
+    fn a_file_ci_says_is_broken_is_read_from_its_error_lines() {
+        let path = "apps/web/src/test/form-block.test.tsx";
+        for said in [
+            "##[error]src/test/form-block.test.tsx(11,3): error TS1117: An object literal",
+            "/home/runner/work/shop/shop/apps/web/src/test/form-block.test.tsx",
+            "FAIL ./apps/web/src/test/form-block.test.tsx > renders",
+        ] {
+            assert!(named_by(said, path), "{said}");
+        }
+        for said in [
+            "",
+            "src/test/other-form-block.test.tsx(1,1): error",
+            "form-block.test.tsx failed",
+            "web#check-types: ERROR command exited (2)",
+        ] {
+            assert!(!named_by(said, path), "{said}");
+        }
+    }
 
     #[test]
     fn a_round_that_takes_back_a_review_fix_must_say_why() {
