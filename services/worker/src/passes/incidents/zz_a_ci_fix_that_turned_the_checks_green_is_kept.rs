@@ -81,14 +81,15 @@ fn the_planned_work_round_never_silently_puts_back_what_the_ci_fix_changed() {
     assert!(taken[0].lines[0].contains("closest-side"));
 
     // A criterion still asks for the shade: the item is built keeping the
-    // fix, and says how to take it back only when the fix was wrong.
+    // fix. It names no way to take the fix back: a round once used it on a
+    // fix the checks had passed with (`green_fix`).
     let sorted = round_agree::sort(&[ITEM.to_string()], &taken, &criteria());
     assert!(sorted.skipped.is_empty());
     assert_eq!(sorted.build.len(), 1);
     let built = &sorted.build[0];
     assert!(built.contains("Keep that fix"), "{built}");
     assert!(built.contains("c1f0a2b"), "{built}");
-    assert!(built.contains("Undoes c1f0a2b: <why>"), "{built}");
+    assert!(!built.contains("Undoes"), "{built}");
     assert!(!built.contains("A review took this out"), "{built}");
 
     // No criterion asks for it: the plan's first reading is not built again.

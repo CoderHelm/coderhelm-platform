@@ -140,7 +140,7 @@ pub fn send(
 pub enum Next {
     /// Done with it (finished, moved on, or too old): delete the copy.
     Delete,
-    /// No network: keep it for the next try.
+    /// No network, or not signed in: keep it for the next try.
     Keep,
     /// Finished, but the copy stays on this machine: the change held a
     /// value from its local files and was never sent (`crate::secrets`).
@@ -159,14 +159,17 @@ pub enum AfterUpload {
 pub fn after_upload(
     r: &Result<Option<Verdict>, ApiError>,
     pending: Option<&Pending>,
+    interrupted: bool,
 ) -> AfterUpload {
     let (outcome, code) = match pending {
         Some(p) => (p.outcome, p.code.clone()),
+        // It waited for its person, and still does.
+        None if interrupted => (Outcome::Stopped, "R-INTERRUPTED".to_string()),
         None => (Outcome::NotReady, "R-RUNNER-RESTARTED".to_string()),
     };
     match r {
         Err(ApiError::EpochMoved) | Err(ApiError::Wipe(_)) => AfterUpload::Stop(Next::Delete),
-        Err(e) if e.transient() => AfterUpload::Stop(Next::Keep),
+        Err(e) if e.keeps_work() => AfterUpload::Stop(Next::Keep),
         Err(ApiError::SecretInChange(_)) => {
             AfterUpload::Finish(Outcome::Failed, SECRET_CODE.into())
         }
@@ -185,7 +188,7 @@ pub fn after_upload(
 /// What a finish's answer means for a kept round.
 pub fn after_finish<T>(r: &Result<T, ApiError>) -> Next {
     match r {
-        Err(e) if e.transient() => Next::Keep,
+        Err(e) if e.keeps_work() => Next::Keep,
         _ => Next::Delete,
     }
 }
@@ -247,7 +250,7 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
             }
             _ => Ok(None),
         };
-    let (outcome, code) = match after_upload(&uploaded, pending) {
+    let (outcome, code) = match after_upload(&uploaded, pending, j.interrupted) {
         AfterUpload::Stop(n) => {
             log::event(
                 "salvage",
@@ -384,15 +387,30 @@ mod tests {
     }
 
     #[test]
+    fn work_waits_while_the_sign_in_is_missing() {
+        let up: Result<Option<Verdict>, ApiError> = Err(ApiError::NotEnrolled);
+        for p in [None, Some(pending(UploadKind::Final))] {
+            for interrupted in [false, true] {
+                assert_eq!(
+                    after_upload(&up, p.as_ref(), interrupted),
+                    AfterUpload::Stop(Next::Keep)
+                );
+            }
+        }
+        assert_eq!(after_finish::<()>(&Err(ApiError::NotEnrolled)), Next::Keep);
+        assert_eq!(after_finish::<()>(&Err(ApiError::EpochMoved)), Next::Delete);
+    }
+
+    #[test]
     fn a_change_holding_a_local_value_finishes_and_leaves_the_copy() {
         let r: Result<Option<Verdict>, ApiError> =
             Err(ApiError::SecretInChange("`src/a.ts` line 2".into()));
         assert_eq!(
-            after_upload(&r, Some(&pending(UploadKind::Final))),
+            after_upload(&r, Some(&pending(UploadKind::Final)), false),
             AfterUpload::Finish(Outcome::Failed, SECRET_CODE.into())
         );
         assert_eq!(
-            after_upload(&r, None),
+            after_upload(&r, None, false),
             AfterUpload::Finish(Outcome::Failed, SECRET_CODE.into())
         );
     }
@@ -435,6 +453,7 @@ mod tests {
             base_sha: base.clone(),
             ticket_key: "SHOP-412".into(),
             written: 0,
+            interrupted: false,
             pending: None,
         };
         let commits = upload::commits(&repo, &base).unwrap();
@@ -456,28 +475,38 @@ mod tests {
     #[test]
     fn what_an_upload_answer_means() {
         let net: Result<Option<Verdict>, ApiError> = Err(ApiError::Net("down".into()));
-        assert_eq!(after_upload(&net, None), AfterUpload::Stop(Next::Keep));
-        let moved: Result<Option<Verdict>, ApiError> = Err(ApiError::EpochMoved);
-        assert_eq!(after_upload(&moved, None), AfterUpload::Stop(Next::Delete));
         assert_eq!(
-            after_upload(&Ok(Some(Verdict::Accepted)), None),
+            after_upload(&net, None, false),
+            AfterUpload::Stop(Next::Keep)
+        );
+        let moved: Result<Option<Verdict>, ApiError> = Err(ApiError::EpochMoved);
+        assert_eq!(
+            after_upload(&moved, None, false),
+            AfterUpload::Stop(Next::Delete)
+        );
+        assert_eq!(
+            after_upload(&Ok(Some(Verdict::Accepted)), None, false),
             AfterUpload::Finish(Outcome::NotReady, "R-RUNNER-RESTARTED".into())
         );
         assert_eq!(
-            after_upload(&Ok(None), None),
+            after_upload(&Ok(None), None, false),
             AfterUpload::Finish(Outcome::NotReady, "R-RUNNER-RESTARTED".into())
+        );
+        assert_eq!(
+            after_upload(&Ok(Some(Verdict::Accepted)), None, true),
+            AfterUpload::Finish(Outcome::Stopped, "R-INTERRUPTED".into())
         );
         let fin = pending(UploadKind::Final);
         assert_eq!(
-            after_upload(&Ok(Some(Verdict::Accepted)), Some(&fin)),
+            after_upload(&Ok(Some(Verdict::Accepted)), Some(&fin), false),
             AfterUpload::Finish(Outcome::Done, String::new())
         );
         assert_eq!(
-            after_upload(&Ok(Some(Verdict::Refused)), Some(&fin)),
+            after_upload(&Ok(Some(Verdict::Refused)), Some(&fin), false),
             AfterUpload::Finish(Outcome::Failed, "R-UPLOAD-REFUSED".into())
         );
         assert_eq!(
-            after_upload(&Ok(None), Some(&fin)),
+            after_upload(&Ok(None), Some(&fin), false),
             AfterUpload::Finish(Outcome::Failed, "R-NO-CHANGES".into())
         );
         let refused: Result<Option<Verdict>, ApiError> = Err(ApiError::Refused {
@@ -485,7 +514,7 @@ mod tests {
             body: ErrorBody::new(ErrorCode::Invalid, "x"),
         });
         assert!(matches!(
-            after_upload(&refused, None),
+            after_upload(&refused, None, false),
             AfterUpload::Finish(..)
         ));
     }
@@ -513,6 +542,7 @@ mod tests {
             base_sha: String::new(),
             ticket_key: "SHOP-12".into(),
             written: 1_000_000,
+            interrupted: false,
             pending: None,
         };
         assert!(!too_old(&j, 1_000_000 + 6 * 86_400));

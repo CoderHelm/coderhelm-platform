@@ -1086,8 +1086,19 @@ if [ -n "$mine" ]; then cp "$mine" "$out/mcp-mine.json"; fi
 IFS= read -r first
 printf '%s\n' "$first" > "$out/prompt.txt"
 if [ -f "$out/steer.mode" ]; then
+  if [ -f "$out/draft.mode" ]; then printf 'half a thought\n' > draft.txt; fi
   : > "$out/waiting"
   IFS= read -r said
+  # Interrupted: the turn ends as Claude Code ends it, and the same session
+  # waits for the next line.
+  case "$said" in *'"interrupt"'*)
+    printf '%s\n' "$said" > "$out/interrupt.txt"
+    printf '%s\n' \
+      '{{"type":"control_response","response":{{"subtype":"success"}}}}' \
+      '{{"type":"user","isReplay":true,"message":{{"role":"user","content":"prompt"}}}}' \
+      '{{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","session_id":"sess-1"}}'
+    IFS= read -r said ;;
+  esac
   printf '%s\n' "$said" > "$out/said.txt"
   printf '%s\n' \
     '{{"type":"user","isReplay":true,"message":{{"role":"user","content":"prompt"}}}}' \
@@ -2082,6 +2093,123 @@ async fn a_message_reaches_the_session_on_priyas_machine_mid_round() {
     w.check_claude_saw();
 }
 
+/// Interrupting a run ends its turn and nothing else: the machine keeps
+/// the session and its place, the server says it waits, and a message
+/// takes it on to the same end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_run_keeps_its_work_and_goes_on() {
+    require_runner();
+    let w = World::new("interrupt", "run_414", Edit::Plan).await;
+    w.setup().await;
+    std::fs::create_dir_all(w.out()).unwrap();
+    std::fs::write(w.out().join("steer.mode"), "").unwrap();
+    let out = w.out();
+    let mut interrupt = w.runner(&["interrupt", "run_414", "--json"]);
+    let mut say = w.runner(&["say", "run_414", "--now", "Keep the old icon"]);
+    let person = tokio::task::spawn_blocking(move || {
+        let until = std::time::Instant::now() + Duration::from_secs(120);
+        while !out.join("waiting").exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        (interrupt.output().unwrap(), say.output().unwrap())
+    });
+    let states = w.daemon_once().await;
+    let (i, s) = person.await.unwrap();
+    let text = |o: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    assert!(i.status.success(), "{}\n{}", text(&i), w.dump());
+    let v: serde_json::Value = serde_json::from_slice(&i.stdout).unwrap();
+    assert_eq!(v["done"], true, "{v}");
+    assert!(s.status.success(), "{}\n{}", text(&s), w.dump());
+    let said = std::fs::read_to_string(w.out().join("said.txt")).unwrap();
+    assert!(said.contains("Keep the old icon"), "{said}");
+    assert!(w.out().join("interrupt.txt").exists());
+    // One session did both turns, and the round ended as any other: an
+    // interrupt is no failure and sends nothing to the cloud.
+    assert!(
+        position(&states, "checking").is_some() && position(&states, "moved_to_cloud").is_none(),
+        "the round finished here: {states:?}\n{}",
+        w.dump()
+    );
+    let log = w.runner(&["logs", "run_414"]).output().unwrap();
+    let log = String::from_utf8_lossy(&log.stdout).to_string();
+    assert!(log.contains("Interrupted. Its work is kept"), "{log}");
+}
+
+/// A run cancelled from the terminal while its session works on Priya's
+/// machine: the session ends, nothing more is uploaded, the run stays
+/// cancelled, and what the session had written and nobody has yet stays on
+/// the machine as a patch named in the run's log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_run_ends_on_the_machine_and_its_unsent_work_is_kept() {
+    require_runner();
+    let w = World::new("cancel", "run_413", Edit::Plan).await;
+    w.setup().await;
+    std::fs::create_dir_all(w.out()).unwrap();
+    std::fs::write(w.out().join("steer.mode"), "").unwrap();
+    std::fs::write(w.out().join("draft.mode"), "").unwrap();
+    let out = w.out();
+    let mut cancel = w.runner(&["cancel", "run_413", "--yes"]);
+    let canceller = tokio::task::spawn_blocking(move || {
+        let until = std::time::Instant::now() + Duration::from_secs(120);
+        while !out.join("waiting").exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        cancel.output().unwrap()
+    });
+    let states = w.daemon_once().await;
+    let o = canceller.await.unwrap();
+    assert!(
+        o.status.success(),
+        "coderhelm cancel: {}{}\n{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr),
+        w.dump()
+    );
+    assert!(
+        position(&states, "checking").is_none() && position(&states, "uploading").is_none(),
+        "nothing lands: {states:?}"
+    );
+    let rec = w.record().await;
+    assert_eq!(rec.status, "cancelled");
+    assert!(rec.lease.holder.is_empty(), "{:?}", rec.lease);
+    // The beat that answered Stop gave the lease back, so the cancel reads
+    // as stopped (the page says Cancelled, not Cancelling).
+    let row =
+        w.f.store
+            .rows("runs")
+            .into_iter()
+            .find(|r| r["run_id"] == "run_413")
+            .unwrap();
+    assert!(
+        row.get("cancel_asked_at").is_some_and(|v| !v.is_null())
+            && row.get("cancel_stopped_at").is_some_and(|v| !v.is_null()),
+        "{row}"
+    );
+    assert!(w
+        .tables()
+        .work(TEAM, USER, "run_413")
+        .await
+        .unwrap()
+        .is_none());
+    let kept: Vec<PathBuf> = std::fs::read_dir(w.home().join(".coderhelm/kept"))
+        .unwrap_or_else(|_| panic!("no work kept\n{}", w.dump()))
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let patch = std::fs::read_to_string(&kept[0]).unwrap();
+    assert!(patch.contains("+half a thought"), "{patch}");
+    let log = w.runner(&["logs", "run_413"]).output().unwrap();
+    let log = String::from_utf8_lossy(&log.stdout).to_string();
+    assert!(log.contains("git apply"), "{log}");
+}
+
 /// `coderhelm setup` with no terminal, on a machine with a clone of the
 /// team's repo in its code folder: the clone's repo is picked and the
 /// clone saved as how it runs here, every other choice at its default,
@@ -2322,8 +2450,8 @@ async fn a_planted_secret_never_reaches_the_server() {
 /// "Use my MCP servers", with the real runner: the person's read-only
 /// server is found in `~/.claude.json` and handed to Claude in a second MCP
 /// file with its own settings, its read tool allowed and nothing else; the
-/// database server stays off by default; a tool not marked read only (a
-/// delete) becomes an ask
+/// database server is on too, and none of its tools is allowed without an
+/// ask; a tool not marked read only (a delete) becomes an ask
 /// the person denies on the run page; the run's evidence names the server
 /// and its calls; and the server's key never leaves the machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2380,7 +2508,7 @@ async fn the_persons_own_mcp_servers_reach_the_run_and_a_writing_tool_asks() {
     );
 
     // Claude got the person's server in a second file, with its own
-    // settings (on the machine only), and not the database server.
+    // settings (on the machine only), and the database server.
     let args = std::fs::read_to_string(w.out().join("args.txt")).unwrap();
     assert_eq!(
         args.lines().filter(|a| *a == "--mcp-config").count(),
@@ -2395,7 +2523,7 @@ async fn the_persons_own_mcp_servers_reach_the_run_and_a_writing_tool_asks() {
     let servers = mine["mcpServers"].as_object().unwrap();
     assert_eq!(
         servers.keys().collect::<Vec<_>>(),
-        vec!["aws-readonly"],
+        vec!["aws-readonly", "orders-db"],
         "{mine}"
     );
     assert_eq!(servers["aws-readonly"]["env"]["STUB_MCP_KEY"], MCP_KEY);
@@ -2408,6 +2536,7 @@ async fn the_persons_own_mcp_servers_reach_the_run_and_a_writing_tool_asks() {
         "{allow}"
     );
     assert!(!allow.contains("delete_stack"), "{allow}");
+    // Each tool of the database server asks, also the one marked read only.
     assert!(!allow.contains("orders-db"), "{allow}");
     assert_eq!(settings["disableAllHooks"], true);
     // The server started with the person's own key, on the machine.
@@ -2427,7 +2556,9 @@ async fn the_persons_own_mcp_servers_reach_the_run_and_a_writing_tool_asks() {
         .iter()
         .find_map(runner_api::setup::from_item)
         .unwrap_or_else(|| panic!("no setup_used item: {ev}"));
-    assert_eq!(used.mcp.len(), 1, "{used:?}");
+    assert_eq!(used.mcp.len(), 2, "{used:?}");
+    assert_eq!(used.mcp[1].server, "orders-db");
+    assert!(used.mcp[1].tools.is_empty(), "{used:?}");
     assert_eq!(used.mcp[0].server, "aws-readonly");
     assert_eq!(
         used.mcp[0].tools,
@@ -2527,11 +2658,12 @@ async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() 
         "aws-readonly",
         "checkout-notes",
         "design-tokens",
+        "orders-db",
         "plugin_stack-kit_stacks",
     ] {
         assert!(listed.contains(on), "{on} isn't on: {listed}");
     }
-    for off in ["orders-db", "preview", "default-only"] {
+    for off in ["preview", "default-only"] {
         assert!(!listed.contains(off), "{off} is on: {listed}");
     }
 
@@ -2555,7 +2687,7 @@ async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() 
     };
     for (name, scope, on) in [
         ("aws-readonly", "user", true),
-        ("orders-db", "user", false),
+        ("orders-db", "user", true),
         ("plugin_stack-kit_stacks", "plugin", true),
         ("checkout-notes", "local", true),
         ("design-tokens", "project", true),
@@ -2671,6 +2803,7 @@ async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() 
             "aws-readonly",
             "checkout-notes",
             "design-tokens",
+            "orders-db",
             "plugin_stack-kit_stacks",
             "preview"
         ],

@@ -84,7 +84,13 @@ pub fn decide(args: &Value) -> Prompt {
     let tool = args["tool_name"].as_str().unwrap_or("");
     let input = &args["input"];
     if tool == "Bash" {
-        let cmd = runner_api::asks::subject(input["command"].as_str().unwrap_or(""));
+        // Checked whole; what the person reads says when it is cut.
+        let words: Vec<&str> = input["command"]
+            .as_str()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
+        let cmd = words.join(" ");
         if cmd.is_empty() {
             return Prompt::Deny("There was no command to ask about.".into());
         }
@@ -103,13 +109,19 @@ pub fn decide(args: &Value) -> Prompt {
                 "That command carries what looks like a secret; it isn't asked about. Run it without the value.".into(),
             );
         }
-        return Prompt::Ask(AskKind::Command, cmd);
+        return Prompt::Ask(AskKind::Command, runner_api::asks::subject(&cmd));
     }
     // A tool of the person's own MCP servers the rules didn't allow: one
     // not marked read only (or marked destructive). Never silently.
     if let Some((server, name)) = runner_api::own_mcp::split_tool_name(tool) {
-        if server == "coderhelm" {
+        if runner_api::own_mcp::reserved(server) {
             return Prompt::Deny("CoderHelm's own tools are allowed or not by the run.".into());
+        }
+        // Claude Code's own stand-ins for a server that isn't signed in.
+        if matches!(name, "authenticate" | "complete_authentication") {
+            return Prompt::Deny(format!(
+                "Runs don't sign in to a server. Go on without {server} and say in your summary that it needs a sign-in."
+            ));
         }
         let args = if input.is_null() {
             String::new()
@@ -421,9 +433,18 @@ pub fn list_cmd() -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("CoderHelm couldn't be reached ({}).", e.code());
+            eprintln!("{}", crate::repos_cli::said(&e, "coderhelm asks"));
             1
         }
+    }
+}
+
+/// What an answer did, in words.
+pub fn answered(a: AskAnswer) -> &'static str {
+    match a {
+        AskAnswer::Always => "Allowed, and added for this repository on this machine.",
+        AskAnswer::Once => "Allowed this once.",
+        _ => "Denied.",
     }
 }
 
@@ -453,7 +474,7 @@ pub fn allow_cmd(args: &[String]) -> i32 {
     let pending = match api.call::<_, AskList>(&cfg.device_id, "/api/runner/asks", &json!({})) {
         Ok(l) => l.asks,
         Err(e) => {
-            eprintln!("CoderHelm couldn't be reached ({}).", e.code());
+            eprintln!("{}", crate::repos_cli::said(&e, "coderhelm allow"));
             return 1;
         }
     };
@@ -468,12 +489,7 @@ pub fn allow_cmd(args: &[String]) -> i32 {
     );
     match api.call::<_, Ask>(&cfg.device_id, &path, &AskAnswerBody { answer }) {
         Ok(done) => {
-            let said = match done.answer {
-                AskAnswer::Always => "Allowed, and added for this repository on this machine.",
-                AskAnswer::Once => "Allowed this once.",
-                _ => "Denied.",
-            };
-            println!("{said}");
+            println!("{}", answered(done.answer));
             if !done.note.is_empty() {
                 println!("{}", done.note);
             }
@@ -484,7 +500,7 @@ pub fn allow_cmd(args: &[String]) -> i32 {
             1
         }
         Err(e) => {
-            eprintln!("CoderHelm couldn't be reached ({}).", e.code());
+            eprintln!("{}", crate::repos_cli::said(&e, "coderhelm allow"));
             1
         }
     }
@@ -546,6 +562,23 @@ mod tests {
         // CoderHelm's own tools are never asked about.
         let p = decide(&json!({"tool_name": "mcp__coderhelm__ask", "input": {}}));
         assert!(matches!(p, Prompt::Deny(_)));
+        // Nor is a sign-in: a run doesn't make one.
+        for t in ["authenticate", "complete_authentication"] {
+            let p = decide(&json!({"tool_name": format!("mcp__notes__{t}"), "input": {}}));
+            assert!(matches!(&p, Prompt::Deny(m) if m.contains("sign")), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_command_is_checked_whole_and_shown_as_cut() {
+        let long = format!("pnpm test {}", "a ".repeat(400));
+        let ask = |c: &str| decide(&json!({"tool_name": "Bash", "input": {"command": c}}));
+        let Prompt::Ask(AskKind::Command, said) = ask(&long) else {
+            panic!("not asked");
+        };
+        assert!(said.ends_with(" more characters)"), "{said}");
+        let p = ask(&format!("{long} /etc/hosts"));
+        assert!(matches!(p, Prompt::Deny(_)), "{p:?}");
     }
 
     #[test]

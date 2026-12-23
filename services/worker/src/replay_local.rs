@@ -20,8 +20,8 @@ use crate::models::{TicketMessage, TicketSource};
 use crate::passes::local_run::plan_here::{after_round, Draft, BEFORE_PLANNING};
 use crate::WorkerState;
 
-const TEAM: &str = "TEAM#fernway";
-const ANA: &str = "USER#ana";
+pub(crate) const TEAM: &str = "TEAM#fernway";
+pub(crate) const ANA: &str = "USER#ana";
 const BASE: &str = "1111111111111111111111111111111111111111";
 
 // ── The model ──────────────────────────────────────────────────────────
@@ -106,7 +106,7 @@ async fn answer<S: AsyncWrite + Unpin>(s: &mut S, status: u16, kind: &str, body:
     let _ = s.shutdown().await;
 }
 
-fn streamed(text: &str) -> String {
+pub(crate) fn streamed(text: &str) -> String {
     [
         json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"x","content":[],"stop_reason":null,
             "usage":{"input_tokens":10,"output_tokens":1}}}),
@@ -124,36 +124,46 @@ fn streamed(text: &str) -> String {
 /// The model's stand-in: answers each step, and keeps every call.
 async fn model(key: &str) -> Arc<Mutex<Vec<Call>>> {
     let calls: Arc<Mutex<Vec<Call>>> = Default::default();
+    let kept = calls.clone();
+    let reply = move |req: &Value| {
+        let step = step_of(&req["system"].to_string());
+        kept.lock().unwrap().push(Call {
+            step,
+            model: req["model"].as_str().unwrap_or("").to_string(),
+        });
+        streamed(&match step {
+            "plan" => good_plan(),
+            "triage" => json!({"complexity": "simple", "summary": "Show the gift note.",
+                "branch_slug": "gift-note", "clarity": "clear", "questions": [],
+                "intent": "feature"})
+            .to_string(),
+            _ => "{}".to_string(),
+        })
+    };
+    serve_model(key, Arc::new(reply)).await;
+    calls
+}
+
+/// What a model's stand-in streams back for a request.
+pub(crate) type Reply = Arc<dyn Fn(&Value) -> String + Send + Sync>;
+
+/// A Messages endpoint for the model key `key`, answered by `reply`.
+pub(crate) async fn serve_model(key: &str, reply: Reply) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
     ENDPOINTS.lock().unwrap().push((key.into(), url));
-    let kept = calls.clone();
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            let kept = kept.clone();
+            let reply = reply.clone();
             tokio::spawn(async move {
                 let Some((_, _, body)) = read_request(&mut sock).await else {
                     return;
                 };
                 let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let step = step_of(&req["system"].to_string());
-                kept.lock().unwrap().push(Call {
-                    step,
-                    model: req["model"].as_str().unwrap_or("").to_string(),
-                });
-                let text = match step {
-                    "plan" => good_plan(),
-                    "triage" => json!({"complexity": "simple", "summary": "Show the gift note.",
-                        "branch_slug": "gift-note", "clarity": "clear", "questions": [],
-                        "intent": "feature"})
-                    .to_string(),
-                    _ => "{}".to_string(),
-                };
-                answer(&mut sock, 200, "text/event-stream", &streamed(&text)).await;
+                answer(&mut sock, 200, "text/event-stream", &reply(&req)).await;
             });
         }
     });
-    calls
 }
 
 // ── GitHub ─────────────────────────────────────────────────────────────
@@ -242,7 +252,7 @@ fn github_answer(method: &str, path: &str) -> (u16, Value) {
 
 /// A key and certificate made for this test run alone: a server's own
 /// certificate for the addresses the replays answer, not an authority's.
-fn self_signed() -> (String, String) {
+pub(crate) fn self_signed() -> (String, String) {
     static KEYS: OnceLock<(String, String)> = OnceLock::new();
     KEYS.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("replay-{}", ulid::Ulid::new()));
@@ -281,9 +291,12 @@ fn self_signed() -> (String, String) {
     .clone()
 }
 
+/// What a GitHub stand-in answers a method, path and body.
+pub(crate) type GitHubAnswer = Arc<dyn Fn(&str, &str, &[u8]) -> (u16, Value) + Send + Sync>;
+
 /// GitHub's stand-in: the HTTP client that reaches it at GitHub's own
 /// address.
-async fn github() -> reqwest::Client {
+pub(crate) async fn github(answers: GitHubAnswer) -> reqwest::Client {
     use tokio_rustls::rustls;
     use tokio_rustls::rustls::pki_types::pem::PemObject;
     let (key, cert) = self_signed();
@@ -303,13 +316,13 @@ async fn github() -> reqwest::Client {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
-            let tls = tls.clone();
+            let (tls, answers) = (tls.clone(), answers.clone());
             tokio::spawn(async move {
                 let Ok(mut s) = tls.accept(sock).await else {
                     return;
                 };
-                if let Some((method, path, _)) = read_request(&mut s).await {
-                    let (status, body) = github_answer(&method, &path);
+                if let Some((method, path, sent)) = read_request(&mut s).await {
+                    let (status, body) = answers(&method, &path, &sent);
                     answer(&mut s, status, "application/json", &body.to_string()).await;
                 }
             });
@@ -325,11 +338,17 @@ async fn github() -> reqwest::Client {
 
 /// Runs a replay on a thread with a deep stack: a whole step is one future,
 /// too deep unoptimised for a test's own thread.
-fn deep<F: std::future::Future<Output = ()>>(replay: impl FnOnce() -> F + Send + 'static) {
+pub(crate) fn deep<F: std::future::Future<Output = ()>>(
+    replay: impl FnOnce() -> F + Send + 'static,
+) {
     let ran = std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
+            // As the worker's own: a step's end waits on its last writes
+            // (`block_in_place`), which one thread can't do.
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(64 << 20)
                 .enable_all()
                 .build()
                 .unwrap()
@@ -343,6 +362,41 @@ fn deep<F: std::future::Future<Output = ()>>(replay: impl FnOnce() -> F + Send +
 }
 
 // ── The replay ─────────────────────────────────────────────────────────
+
+/// Ana's machine: on, idle and ready for the shop.
+pub(crate) async fn ready_machine(t: &Tables) {
+    let now = chrono::Utc::now().timestamp();
+    t.put_device(&Device {
+        device_id: "mbp".into(),
+        team_id: TEAM.into(),
+        person_id: ANA.into(),
+        person_name: "Ana Moreau".into(),
+        machine_name: "Ana's laptop".into(),
+        state: "active".into(),
+        refresh_until: now + 7 * 24 * 3600,
+        last_seen: now,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let beat = PollRequest {
+        protocol: common::local_runs::api::PROTOCOL,
+        runner_version: "0.1.10".into(),
+        claude: ClaudeInfo {
+            version: "2.1.345".into(),
+            auth: common::local_runs::api::AuthKind::OrgPlan,
+        },
+        repos: vec![RepoReadiness {
+            repo: "fernway/shop".into(),
+            ready: true,
+            code: None,
+            tool: String::new(),
+        }],
+        free_slots: 1,
+        ..Default::default()
+    };
+    t.beat(TEAM, "mbp", &beat, now).await.unwrap();
+}
 
 struct Replay {
     aws: crate::fake_aws::Fake,
@@ -359,7 +413,11 @@ impl Replay {
         let aws = crate::fake_aws::start().await;
         let key = format!("replay-{}", ulid::Ulid::new());
         let calls = model(&key).await;
-        let state = crate::fake_aws_state::state_with(&aws.url, github().await, &self_signed().0);
+        let state = crate::fake_aws_state::state_with(
+            &aws.url,
+            github(Arc::new(|m, p, _| github_answer(m, p))).await,
+            &self_signed().0,
+        );
         aws.store.put(
             "settings",
             &[
@@ -398,40 +456,8 @@ impl Replay {
         }
     }
 
-    /// Ana's machine: on, idle and ready for the shop.
     async fn ready_machine(&self) {
-        let t = self.tables();
-        let now = chrono::Utc::now().timestamp();
-        t.put_device(&Device {
-            device_id: "mbp".into(),
-            team_id: TEAM.into(),
-            person_id: ANA.into(),
-            person_name: "Ana Moreau".into(),
-            machine_name: "Ana's laptop".into(),
-            state: "active".into(),
-            refresh_until: now + 7 * 24 * 3600,
-            last_seen: now,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let beat = PollRequest {
-            protocol: common::local_runs::api::PROTOCOL,
-            runner_version: "0.1.10".into(),
-            claude: ClaudeInfo {
-                version: "2.1.345".into(),
-                auth: common::local_runs::api::AuthKind::OrgPlan,
-            },
-            repos: vec![RepoReadiness {
-                repo: "fernway/shop".into(),
-                ready: true,
-                code: None,
-                tool: String::new(),
-            }],
-            free_slots: 1,
-            ..Default::default()
-        };
-        t.beat(TEAM, "mbp", &beat, now).await.unwrap();
+        ready_machine(&self.tables()).await;
     }
 
     fn tables(&self) -> Tables {
@@ -535,7 +561,7 @@ impl Replay {
 }
 
 /// A plan the rules find nothing missing in.
-fn good_plan() -> String {
+pub(crate) fn good_plan() -> String {
     r#"```proposal.md
 # Show the gift note in the cart summary
 
@@ -619,13 +645,18 @@ fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
         let again = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
         assert!(again.contains("## Your plan, sent back"), "{}", r.story());
         assert!(again.contains("`tasks.md` is missing"), "{again}");
-        assert!(again.contains(BEFORE_PLANNING));
+        assert!(again.contains("answer with only the files they change"));
+        assert!(!again.contains(BEFORE_PLANNING), "it plans only once");
         assert!(again.contains("The summary never read the note."));
+        assert!(r.story().contains("`tasks.md` is missing"), "{}", r.story());
         assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
 
-        // The whole plan stands, and the code goes to the machine too.
+        // The one file it lacked makes the plan whole, and the code goes to
+        // the machine too.
+        let at = whole.find("```tasks.md").unwrap();
+        let end = at + whole[at..].find("\n```\n").unwrap() + 4;
         let next = r
-            .machine_ends_plan(&whole, RouteReason::AssigneeRunner)
+            .machine_ends_plan(&whole[at..end], RouteReason::AssigneeRunner)
             .await;
         r.step(next).await;
         let code = r.brief(1).await.unwrap_or_else(|| panic!("{}", r.story()));
@@ -636,6 +667,88 @@ fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
         assert_eq!(r.row()["cost_usd"].as_f64().unwrap_or(0.0), 0.0);
     });
 }
+
+/// A plan that shows the work is done already ends the run with its reason:
+/// it owes no tasks, no checklist and no test, and nobody is asked again.
+#[test]
+fn a_plan_that_shows_nothing_needs_changing_ends_the_run() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        let mut t = r.ticket(Some(ANA));
+        // Words a plan of work would owe answers for.
+        t.title = "Fix slow cart page: cache the summary".into();
+        t.body = "The cart page times out under load. Cache the summary for a minute and \
+                  stream the page."
+            .into();
+        r.step(t).await;
+        let next = r
+            .machine_ends_plan(NOTHING_TO_CHANGE, RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        let row = r.row();
+        assert_eq!(row["status"], "no_change", "{}", r.story());
+        assert!(row["plan_asked_again"].is_null(), "{}", r.story());
+        assert!(row.to_string().contains("since 4be1c07"), "{row:#}");
+        assert!(r.brief(1).await.is_none(), "{}", r.story());
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+        assert_eq!(r.sandbox_jobs(), 0);
+    });
+}
+
+/// Without anything that shows it, only that is asked for.
+#[test]
+fn a_plan_that_only_claims_nothing_needs_changing_is_asked_what_shows_it() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        let bare = "```tasks.md\nNO_CHANGES_NEEDED: this works already\n```";
+        let next = r.machine_ends_plan(bare, RouteReason::AssigneeRunner).await;
+        r.step(next).await;
+        let again = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
+        let asked = again.split_once("found only this missing:").unwrap().1;
+        let asked = asked.split_once("Don't plan again").unwrap().0;
+        assert_eq!(asked.matches("\n- ").count(), 1, "{asked}");
+        assert!(asked.contains("without what shows it"), "{asked}");
+        let shown = "```tasks.md\nNO_CHANGES_NEEDED: done in `src/cart/summary.ts:2`\n```";
+        let next = r
+            .machine_ends_plan(shown, RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        assert_eq!(r.row()["status"], "no_change", "{}", r.story());
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+    });
+}
+
+const NOTHING_TO_CHANGE: &str = r#"```proposal.md
+# Slow cart page
+
+## Finding
+Both requested changes are already on `main`, so no pull request is needed.
+```
+
+```design.md
+## Current behaviour
+| Request | Where it is |
+|---|---|
+| Cache the summary | `src/cart/summary.ts:1-3` |
+
+## Smallest change
+No change.
+
+## Non-functional checks
+### Performance
+- hot_path: yes, about 9,000 requests a day (source: the page's metrics)
+```
+
+```tasks.md
+NO_CHANGES_NEEDED: The summary is cached for a minute and the page streams since 4be1c07: `src/cart/summary.ts:1-3`. No request took over 2s this week.
+```
+
+```fix_location.json
+{"fix_location": "code", "cause": "The page the ticket describes was changed already.", "evidence": {"basis": "code", "looked_up": ["[production metrics, 7 days] slowest cart request 1.9s"], "producer": {"kind": "code", "where": "fernway/shop:src/cart/summary.ts:1 summary"}, "environments": [{"env": "production", "proof": "", "proven": true}]}}
+```"#;
 
 /// A first plan with nothing missing stands: the machine isn't asked again.
 #[test]

@@ -104,6 +104,12 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
     let Some(rec) = t.run_local(&m.team_id, &m.run_id).await? else {
         return Ok(());
     };
+    // A person cancelled or closed it: nothing takes it further, wherever
+    // its machine is, and its waiting round goes.
+    if common::run_status::ended_by_person(&rec.status) {
+        t.delete_work(&m.team_id, &rec.person, &m.run_id).await?;
+        return Ok(());
+    }
     match &m.tick {
         Tick::ToCloud { reason } => {
             if rec.executor == Executor::Local {
@@ -257,7 +263,7 @@ async fn continue_run(
     let branch = super::land::rec_text(state, team, run_id, "local_branch").await;
     let mut resumed = false;
     if !key.is_empty() && !branch.is_empty() {
-        match carry_work(state, t, &ticket, &key, &branch).await {
+        match carry_work(state, t, &ticket, run_id, &key, &branch).await {
             Ok(true) => {
                 crate::passes::save_checkpoint(
                     state,
@@ -311,6 +317,7 @@ async fn carry_work(
     state: &WorkerState,
     t: &Tables,
     ticket: &TicketMessage,
+    run_id: &str,
     key: &str,
     branch: &str,
 ) -> Result<bool, String> {
@@ -332,16 +339,14 @@ async fn carry_work(
         .ok_or("the person is no longer a member")?;
     let author = super::land::person_identity(&github, &person).await?;
     let committer = super::land::bot_identity(&github).await?;
-    let sha = super::land::rebuild(
-        &github,
-        &ticket.repo_owner,
-        &ticket.repo_name,
-        &acc.base_sha,
-        &acc.commits,
-        &author,
-        &committer,
-    )
-    .await?;
+    let (owner, name) = (&ticket.repo_owner, &ticket.repo_name);
+    let on = (owner.as_str(), name.as_str(), branch);
+    let who = (&author, &committer);
+    let (kind, base) = (RoundKind::Continue, &acc.base_sha);
+    let (sha, left) = super::land::rebuild_kept(&github, kind, on, base, &acc.commits, who).await?;
+    if !left.is_empty() {
+        crate::passes::add_progress_note(state, &ticket.team_id, run_id, &left).await;
+    }
     super::land::point_branch(&github, &ticket.repo_owner, &ticket.repo_name, branch, &sha).await?;
     Ok(true)
 }

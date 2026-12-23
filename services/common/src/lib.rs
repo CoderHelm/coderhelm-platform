@@ -1,6 +1,10 @@
 //! Logic shared between the gateway and worker services.
 
 /// What an AWS SDK error was, as a log field (its code, never "service error").
+/// How risky a pull request is, and what the team lets it be approved for.
+pub mod approval_risk;
+/// One row of the team's audit log.
+pub mod audit_row;
 pub mod aws_error;
 /// Where a request's time went: its AWS calls, timed by an SDK interceptor.
 pub mod call_clock;
@@ -10,6 +14,9 @@ pub mod dynamo_names;
 pub mod dynamo_projection;
 pub mod identity;
 
+/// Watching a merged change after it deploys: did the problem it was for
+/// stop, and did anything get worse?
+pub mod after_deploy;
 /// A repository's generated agent file: which files shape it, when a push
 /// makes it stale, and when the sweep writes it again by itself.
 pub mod agent_file;
@@ -480,6 +487,7 @@ pub mod rewards;
 /// Fix rounds on an open pull request: each with its own time budget,
 /// resumable, and never a failed run when one doesn't finish.
 pub mod round_step;
+pub mod run_cancel;
 /// The one gate every run status write goes through: done with what it
 /// delivered, waiting on someone named with the evidence, or stopped with a
 /// typed reason and what was tried.
@@ -499,6 +507,7 @@ pub mod run_questions;
 pub mod run_recovery;
 pub mod run_round;
 pub mod run_status;
+pub mod run_stop;
 /// What a run waiting on a person is waiting for: never nothing.
 pub mod run_wait;
 /// A run that waits on a person goes on by itself when the input arrives.

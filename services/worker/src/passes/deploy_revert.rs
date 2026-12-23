@@ -115,6 +115,9 @@ pub enum Cause {
     /// The merge turned the default branch red, and a person asked for the
     /// revert from For you.
     MainRed,
+    /// Something got worse after the deploy (`common::after_deploy`), and a
+    /// person asked for the revert. Timing alone, so the words claim no more.
+    GotWorse,
 }
 
 /// The revert pull request's title, in GitHub's own shape so tools that
@@ -156,6 +159,12 @@ pub fn body(
         Cause::MainRed => format!(
             "The default branch turned red at `{}` (the merge of #{pr_number}), on checks that \
              were not failing before it.",
+            short(merge_sha)
+        ),
+        Cause::GotWorse => format!(
+            "Something got worse after `{}` (the merge of #{pr_number}) was deployed, and a \
+             person asked for its revert. The timing alone does not show that this change caused \
+             it.",
             short(merge_sha)
         ),
     };

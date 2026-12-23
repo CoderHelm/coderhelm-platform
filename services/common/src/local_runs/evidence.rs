@@ -450,10 +450,11 @@ pub fn plain_lines(e: &EvidenceRound) -> Vec<String> {
             }
         }
         if let Some(u) = &it.setup_used {
-            if !u.is_empty() {
+            let things = u.things();
+            if !things.is_empty() {
                 out.push(format!(
                     "The author's own setup, which CoderHelm doesn't have: {}. Work from the code and the plan.",
-                    u.things().join(", ")
+                    things.join(", ")
                 ));
             }
             for d in &u.dropped {

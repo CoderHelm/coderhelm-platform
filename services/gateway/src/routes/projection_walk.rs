@@ -59,6 +59,10 @@ fn lists() -> Vec<(&'static str, Vec<&'static str>)> {
         ),
         ("security::DEPS_ATTRS", super::security::DEPS_ATTRS.to_vec()),
         ("analytics::run_attrs", super::analytics::run_attrs(true)),
+        (
+            "local_runs::steer::ROW_FIELDS",
+            super::local_runs::steer::ROW_FIELDS.to_vec(),
+        ),
     ]
 }
 
@@ -71,6 +75,7 @@ const BUILT: &[&str] = &[
     "routes/api.rs",
     "routes/chat_work_needs.rs",
     "routes/chat_work_runs.rs",
+    "routes/local_runs/steer.rs",
     "routes/run_places.rs",
     "routes/search.rs",
     "routes/security.rs",

@@ -25,6 +25,9 @@ pub const ALERT: &str = "alert";
 pub const SCHEDULED: &str = "scheduled";
 /// A fix started automatically from a log finding.
 pub const LOG_FINDING: &str = "log_finding";
+/// A fix started by itself after a change got something worse in production
+/// (`crate::after_deploy`).
+pub const AFTER_DEPLOY: &str = "after_deploy";
 /// A security fix started from an advisory (`common::security_fixes`).
 pub const SECURITY: &str = "security";
 /// A voyage item with no ticket, started by the voyage (`voyage_run`).
@@ -209,6 +212,7 @@ fn coderhelm_label(what: &str) -> String {
         ALERT => "CoderHelm (alerts)".to_string(),
         SCHEDULED => "CoderHelm (scheduled)".to_string(),
         LOG_FINDING => "CoderHelm (log findings)".to_string(),
+        AFTER_DEPLOY => "CoderHelm (after a deploy)".to_string(),
         SECURITY => "CoderHelm (security fixes)".to_string(),
         other => format!("CoderHelm ({other})"),
     }

@@ -826,6 +826,9 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/prs/care",
             get(routes::pr_care::get_care).post(routes::pr_care::set_care),
         )
+        .route("/prs/risk", get(routes::approval_risk::get_risk))
+        .route("/prs/risk/list", get(routes::approval_risk::list))
+        .route("/prs/risk/mode", put(routes::approval_risk::put_mode))
         .route("/prs/care/settings", get(routes::pr_care::get_settings))
         .route("/prs/care/mine", put(routes::pr_care::put_mine))
         .route("/prs/care/repo", put(routes::pr_care::put_repo))
@@ -843,6 +846,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/foryou/give/start", post(routes::give_start::change_start))
         .route("/foryou/plan", get(routes::foryou_plan::plan))
         .route("/foryou/act", post(routes::foryou_signals::act))
+        .route("/after-deploy", get(routes::after_deploy::get))
+        .route("/after-deploy/ask", post(routes::after_deploy::post))
         .route(
             "/foryou/nudge",
             post(routes::foryou_nudge::nudge).delete(routes::foryou_nudge::undo),
@@ -2342,6 +2347,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::dash::pause_machine),
         )
         .route(
+            "/local-runs/machines/:device_id/look",
+            post(routes::local_runs::dash::look_at_machine),
+        )
+        .route(
             "/local-runs/machines/:device_id",
             delete(routes::local_runs::dash::remove_machine),
         )
@@ -2671,9 +2680,14 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/team-runs", get(routes::local_runs::steer::team_runs))
         .route("/runs/:run_id/say", post(routes::local_runs::steer::say))
         .route(
+            "/runs/:run_id/cancel",
+            post(routes::local_runs::steer::cancel),
+        )
+        .route(
             "/runs/:run_id/retry",
             post(routes::local_runs::steer::retry),
         )
+        .route("/start", post(routes::local_runs::steer::start))
         .route(
             "/runs/:run_id/conversation",
             get(routes::local_runs::steer::conversation),

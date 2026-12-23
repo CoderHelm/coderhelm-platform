@@ -509,6 +509,133 @@ fn added_removed(base: &[&str], side: &[&str]) -> (usize, usize) {
         .fold((0, 0), |(a, r), c| (a + (c.s1 - c.s0), r + (c.b1 - c.b0)))
 }
 
+/// `ours` with some of its changes taken back to the `ancestor`, so the
+/// merge takes the other side's there: each change `gives_way` says yes to,
+/// asked with the ancestor's lines, ours, and what stands there on the other
+/// side. Only places the other side changed too are asked about. An added
+/// line is asked about with the lines around it.
+pub fn step_back(
+    ancestor: &str,
+    ours: &str,
+    theirs: &str,
+    mut gives_way: impl FnMut(&[&str], &[&str], &[&str]) -> bool,
+) -> String {
+    let (b, o, t) = (lines(ancestor), lines(ours), lines(theirs));
+    let same = matches(&b, &t);
+    let there = |from: usize, to: usize| {
+        let lo = same.iter().rev().find(|(i, _)| *i < from);
+        let hi = same.iter().find(|(i, _)| *i >= to);
+        &t[lo.map_or(0, |(_, j)| j + 1)..hi.map_or(t.len(), |(_, j)| *j)]
+    };
+    let mut out = String::new();
+    let mut at = 0;
+    for c in changes(&b, &o) {
+        out.push_str(&join(&o[at..c.s0]));
+        at = c.s1;
+        // Lines changed one for one are each a change of their own.
+        let parts: Vec<Change> = if c.b1 - c.b0 == c.s1 - c.s0 {
+            (0..c.b1 - c.b0)
+                .map(|k| Change {
+                    b0: c.b0 + k,
+                    b1: c.b0 + k + 1,
+                    s0: c.s0 + k,
+                    s1: c.s0 + k + 1,
+                })
+                .collect()
+        } else {
+            vec![c]
+        };
+        for p in parts {
+            let (from, to) = if p.b0 == p.b1 {
+                (p.b0.saturating_sub(1), (p.b1 + 1).min(b.len()))
+            } else {
+                (p.b0, p.b1)
+            };
+            let (was, mine, now) = (&b[from..to], &o[p.s0..p.s1], there(from, to));
+            if now != was && gives_way(was, mine, now) {
+                out.push_str(&join(&b[p.b0..p.b1]));
+            } else {
+                out.push_str(&join(mine));
+            }
+        }
+    }
+    out.push_str(&join(&o[at..]));
+    out
+}
+
+/// `merged` with the `lost` lines of `ours` in it again, each at its place
+/// and nothing else changed: where the merge has the ancestor's line in
+/// another form, only the words `ours` changed in it. `None` when a line has
+/// no such place any more.
+pub fn put_back(ancestor: &str, ours: &str, merged: &str, lost: &[&str]) -> Option<String> {
+    let (b, o) = (lines(ancestor), lines(ours));
+    let mut was: HashMap<usize, usize> = HashMap::new();
+    for c in changes(&b, &o) {
+        if c.b1 - c.b0 == c.s1 - c.s0 {
+            was.extend((c.s0..c.s1).zip(c.b0..c.b1));
+        }
+    }
+    let mut out: Vec<String> = lines(merged).into_iter().map(String::from).collect();
+    for (i, line) in o.iter().enumerate() {
+        if !lost.iter().any(|l| l.trim() == line.trim()) {
+            continue;
+        }
+        let now: Vec<&str> = out.iter().map(String::as_str).collect();
+        let same = matches(&o, &now);
+        if same.iter().any(|(k, _)| *k == i) {
+            continue;
+        }
+        let before = same.iter().rev().find(|(k, _)| *k < i);
+        let after = same.iter().find(|(k, _)| *k > i);
+        let from = before.map_or(0, |(_, j)| j + 1);
+        let to = after.map_or(now.len(), |(_, j)| *j);
+        if let Some(k) = was.get(&i) {
+            let (old, new) = reworded(b[*k], line);
+            let has_old = |l: &str| l == b[*k] || (!old.trim().is_empty() && l.contains(&old));
+            let mut at = (from..to).filter(|j| has_old(now[*j]));
+            let j = at.next().filter(|_| at.next().is_none())?;
+            let text = if now[j] == b[*k] {
+                line.to_string()
+            } else if now[j].matches(&old).count() == 1 {
+                now[j].replacen(&old, &new, 1)
+            } else {
+                return None;
+            };
+            out[j] = text;
+        } else {
+            let at = if before.is_some_and(|(k, _)| k + 1 == i) {
+                from
+            } else if after.is_some_and(|(k, _)| *k == i + 1) {
+                to
+            } else {
+                return None;
+            };
+            let end = if line.ends_with('\n') { "" } else { "\n" };
+            out.insert(at, format!("{line}{end}"));
+        }
+    }
+    Some(out.concat())
+}
+
+/// What differs between two forms of a line, in whole words: the words of
+/// the old one and those that stand there in the new one.
+fn reworded(old: &str, new: &str) -> (String, String) {
+    let (x, y): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    let word = |c: char| c.is_alphanumeric() || "%._-#".contains(c);
+    let mut p = x.iter().zip(&y).take_while(|(a, b)| a == b).count();
+    while p > 0 && word(x[p - 1]) {
+        p -= 1;
+    }
+    let room = x.len().min(y.len()) - p;
+    let ends = x.iter().rev().zip(y.iter().rev()).take(room);
+    let mut s = ends.take_while(|(a, b)| a == b).count();
+    while s > 0 && word(x[x.len() - s]) {
+        s -= 1;
+    }
+    let mid = |v: &[char]| v[p..v.len() - s].iter().collect();
+    (mid(&x), mid(&y))
+}
+
 /// The lines both versions share, in order: the ancestor of two versions
 /// that have none (both added the path).
 pub fn shared_lines(ours: &str, theirs: &str) -> String {
@@ -906,7 +1033,7 @@ fn idents(s: &str) -> HashSet<&str> {
 }
 
 /// Identifiers `side` added against `base` that `merged` no longer has.
-fn lost_symbols(base: &str, side: &str, merged: &str) -> Vec<String> {
+pub(crate) fn lost_symbols(base: &str, side: &str, merged: &str) -> Vec<String> {
     let (b, m) = (idents(base), idents(merged));
     let mut lost: Vec<String> = idents(side)
         .into_iter()
@@ -1243,6 +1370,7 @@ fn echoed(out: &str, before: &str, after: &str, h: &Hunk<'_>) -> Result<(), Stri
 /// added the path: the lines they share stand in for it). Mechanical where
 /// the sides don't overlap; the model resolves only overlapping hunks, and
 /// the result passes [`check_merged`] or the merge is refused.
+#[cfg(test)]
 pub async fn merge_text<M: HunkModel + ?Sized>(
     path: &str,
     ancestor: Option<&str>,
@@ -1251,28 +1379,66 @@ pub async fn merge_text<M: HunkModel + ?Sized>(
     their_label: &str,
     model: &mut M,
 ) -> Result<Merged, Refused> {
-    merge_text_in(
-        path,
-        ancestor,
-        theirs,
-        ours,
-        their_label,
-        Room::default(),
-        model,
-    )
-    .await
+    merge_text_keeping(path, ancestor, theirs, ours, their_label, &Nothing, model).await
+}
+
+/// What a merged file must keep.
+pub trait Keeps: Sync {
+    /// Why `merged` may not be committed, if so.
+    fn check(&self, _merged: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// `merged` with what it lacks at its place again, when that is clear.
+    fn put_back(&self, _merged: &str) -> Option<String> {
+        None
+    }
+}
+
+/// Nothing beyond what every merge keeps.
+pub struct Nothing;
+
+impl Keeps for Nothing {}
+
+/// [`merge_text`], where the merged file must also pass `keeps`: one that
+/// doesn't is asked about again like any other that fails its checks. When
+/// no try passes, what the last merge lacks is put back without a model.
+pub async fn merge_text_keeping<M: HunkModel + ?Sized>(
+    path: &str,
+    ancestor: Option<&str>,
+    theirs: &str,
+    ours: &str,
+    their_label: &str,
+    keeps: &dyn Keeps,
+    model: &mut M,
+) -> Result<Merged, Refused> {
+    let sides = (ancestor, theirs, ours);
+    merge_with(path, sides, their_label, Room::default(), keeps, model).await
 }
 
 /// [`merge_text`] with the room its asks may take. A hunk that can't be
 /// asked about within it is refused as too large, with no call made for it:
 /// its two sides are the contested hunk, and the refusal is settled.
+#[cfg(test)]
 pub async fn merge_text_in<M: HunkModel + ?Sized>(
     path: &str,
     ancestor: Option<&str>,
     theirs: &str,
     ours: &str,
     their_label: &str,
+    room: Room,
+    model: &mut M,
+) -> Result<Merged, Refused> {
+    let sides = (ancestor, theirs, ours);
+    merge_with(path, sides, their_label, room, &Nothing, model).await
+}
+
+async fn merge_with<M: HunkModel + ?Sized>(
+    path: &str,
+    (ancestor, theirs, ours): (Option<&str>, &str, &str),
+    their_label: &str,
     mut room: Room,
+    keeps: &dyn Keeps,
     model: &mut M,
 ) -> Result<Merged, Refused> {
     let base = match ancestor {
@@ -1282,16 +1448,34 @@ pub async fn merge_text_in<M: HunkModel + ?Sized>(
     let (b, o, t) = (lines(&base), lines(ours), lines(theirs));
     let pieces = merge3(&b, &o, &t);
     if !pieces.iter().any(|p| matches!(p, Piece::Conflict(_))) {
-        return merged_clean(path, &base, ours, theirs, &pieces).map_err(Refused::own);
+        return merged_clean(path, &base, ours, theirs, &pieces)
+            .and_then(|m| keeps.check(&m.text).map(|()| m))
+            .map_err(Refused::own);
     }
     let mut why = Vec::new();
     // Each try as it failed: the hunk its reply was refused on (`None`: the
     // try failed some other way, which is CoderHelm's own), and whether the
     // model had its say.
     let mut tries: Vec<Failed> = Vec::new();
+    // The last merge that only lacked what it must keep.
+    let mut lacking: Option<Merged> = None;
+    let put_back = |lacking: Option<Merged>| {
+        let m = lacking?;
+        let text = keeps.put_back(&m.text)?;
+        let ok = check_merged(path, &base, ours, theirs, &text).is_ok();
+        (ok && keeps.check(&text).is_ok()).then_some(Merged { text, ..m })
+    };
     for scope in [Scope::Hunk, Scope::Split] {
         let tried = match resolve_all(path, their_label, &pieces, scope, &mut room, model).await {
             Ok((text, by_model)) => check_merged(path, &base, ours, theirs, &text)
+                .and_then(|()| {
+                    keeps.check(&text).inspect_err(|_| {
+                        lacking = Some(Merged {
+                            text: text.clone(),
+                            by_model,
+                        });
+                    })
+                })
                 .map(|()| Merged { text, by_model })
                 .map_err(Failed::checks),
             Err(e) => Err(e),
@@ -1303,6 +1487,9 @@ pub async fn merge_text_in<M: HunkModel + ?Sized>(
                 // A hunk that is not asked about: the same on any try, so
                 // there is no other, and it is what a person is asked.
                 if let Some((o, t, too_large)) = &f.not_asked {
+                    if let Some(m) = put_back(lacking) {
+                        return Ok(m);
+                    }
                     return Err(Refused {
                         why: why.join("; then "),
                         contested: Some(Contested::of(path, o, t, *too_large)),
@@ -1312,6 +1499,9 @@ pub async fn merge_text_in<M: HunkModel + ?Sized>(
                 tries.push(f);
             }
         }
+    }
+    if let Some(m) = put_back(lacking) {
+        return Ok(m);
     }
     // Both tries had the model's reply refused, on the same hunk: its two
     // sides changed the same lines with incompatible intent.

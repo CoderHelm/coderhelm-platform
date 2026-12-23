@@ -59,6 +59,21 @@ pub(crate) struct HeldFix {
     /// round never reads everything again or repeats a fix
     /// ([`HeldFix::tried_brief`]).
     pub learned: Vec<String>,
+    /// What CI said last while it was red, for the fix made for it.
+    pub red: String,
+    /// The pushed fixes every check passed after, with the error before
+    /// each: why the code is as it is (`green_fix`).
+    pub green: Vec<GreenNote>,
+}
+
+/// A fix every check passed after.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct GreenNote {
+    /// The fix's commit.
+    pub sha: String,
+    /// What CI said before it.
+    pub before: String,
 }
 
 /// The most lines of [`HeldFix::learned`] kept: the newest.
@@ -103,6 +118,7 @@ impl HeldFix {
                 why: kept.why,
                 out_of_time: kept.out_of_time,
                 learned: kept.learned,
+                green: kept.green,
                 ..Self::default()
             }
         };
@@ -184,6 +200,7 @@ impl HeldFix {
 
     /// CI's result after the last pushed fix, read at the next cycle.
     pub fn ci_said(mut self, excerpt: &str) -> Self {
+        self.red = common::truncate_str(excerpt.trim(), 600).to_string();
         if let Some(last) = self.learned.last_mut() {
             if let Some(i) = last.find(CI_PENDING) {
                 let said = excerpt.trim();
@@ -195,6 +212,26 @@ impl HeldFix {
                 last.replace_range(i.., &format!(" CI after it: {said}."));
             }
         }
+        self
+    }
+
+    /// Every check passed on `sha`, the last pushed fix: that is its result,
+    /// kept with the error it was made for. Nothing changes when no pushed
+    /// fix waits for one.
+    pub fn went_green(mut self, sha: &str) -> Self {
+        let Some(last) = self.learned.last_mut() else {
+            return self;
+        };
+        let Some(i) = last.find(CI_PENDING) else {
+            return self;
+        };
+        last.replace_range(i.., " CI after it: every check passed.");
+        self.green.push(GreenNote {
+            sha: sha.to_string(),
+            before: std::mem::take(&mut self.red),
+        });
+        let over = self.green.len().saturating_sub(MAX_LEARNED);
+        self.green.drain(..over);
         self
     }
 
@@ -315,10 +352,21 @@ pub(crate) async fn landed(state: &WorkerState, team_id: &str, run_id: &str, acc
     let next = HeldFix {
         repo: was.repo.clone(),
         learned: was.learned.clone(),
+        red: was.red.clone(),
+        green: was.green.clone(),
         ..HeldFix::default()
     }
     .pushed(account);
     save(state, team_id, run_id, &next).await;
+}
+
+/// Every check passed on `head`: the fix pushed last gets that result.
+pub(crate) async fn passed(state: &WorkerState, team_id: &str, run_id: &str, head: &str) {
+    let was = load(state, team_id, run_id).await;
+    let next = was.clone().went_green(head);
+    if next != was {
+        save(state, team_id, run_id, &next).await;
+    }
 }
 
 /// The run's check steps and the trees they ran on.

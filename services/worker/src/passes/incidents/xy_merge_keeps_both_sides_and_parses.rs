@@ -336,14 +336,14 @@ fn an_overlapping_hunk_reaches_the_model_alone_and_a_prose_reply_pushes_nothing(
 fn the_conflicted_merge_goes_through_the_three_way_merge() {
     let pr = include_str!("../pr.rs");
     let resolve = super::fixture::fn_src(pr, "pub async fn resolve_conflicts(");
-    assert!(resolve.contains("merge_file_or_why("));
+    assert!(resolve.contains("merge_file_keeping("));
     assert!(resolve.contains("Err(why) => return Err(refuse_merge("));
     assert!(!resolve.contains("return Ok(false);\n        };"));
     let refuse = super::fixture::fn_src(pr, "async fn refuse_merge(");
     assert!(refuse.contains("own_problems::record(") && refuse.contains("own_problems::alert("));
     assert!(refuse.contains("OwnSubject::Tooling"));
-    let file = super::fixture::fn_src(pr, "pub async fn merge_file_or_why(");
-    assert!(file.contains("merge3::merge_text("));
+    let file = super::fixture::fn_src(pr, "async fn merge_file_keeping(");
+    assert!(file.contains("merge3::merge_text_keeping("));
     assert!(!pr.contains("Produce the correctly merged file"));
     // The rebuilt stack merges through the same path.
     assert!(include_str!("../restack.rs").contains("super::pr::merge_file("));

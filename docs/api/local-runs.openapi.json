@@ -783,9 +783,36 @@
         "operationId": "team_runs",
         "parameters": [
           {
+            "name": "ids",
+            "in": "query",
+            "description": "Run ids, comma separated, at most 30: these runs.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mine",
+            "in": "query",
+            "description": "`1`: the person's own newest runs.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "q",
             "in": "query",
             "description": "Search words, as on the runs page: a ticket key, title or status.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "active",
+            "in": "query",
+            "description": "`1`: the person typed something since the last time.",
             "required": false,
             "schema": {
               "type": "string"
@@ -855,6 +882,57 @@
             }
           },
           "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/cancel": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/runs/{run_id}/cancel`: cancels the run, as the button\non its page does and checked the same way. A machine working on it hears\nat its next poll (`runner::renew_held`).",
+        "operationId": "cancel",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelAnswer"
+                }
+              }
+            }
+          },
+          "403": {
             "description": "",
             "content": {
               "application/json": {
@@ -948,6 +1026,67 @@
         }
       }
     },
+    "/api/runner/start": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/start`: starts a ticket on the machine that asks, as\nits person (`run_start::start_run`, its checks and limits).",
+        "operationId": "start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/runs/{run_id}/conversation": {
       "get": {
         "tags": [
@@ -967,6 +1106,15 @@
           {
             "name": "after",
             "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "active",
+            "in": "query",
+            "description": "`1`: the person typed something since the last time.",
             "required": false,
             "schema": {
               "type": "string"
@@ -1796,6 +1944,40 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/machines/{device_id}/look": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/machines/{device_id}/look`: the machine's owner\nopened its page, so its runner lists their connectors, servers and own\nsetup again at its next contact.",
+        "operationId": "look_at_machine",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "{looking: true}"
           },
           "404": {
             "description": "",
@@ -3866,6 +4048,19 @@
           }
         }
       },
+      "CancelAnswer": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/cancel`: what happened.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "`cancelled`."
+          }
+        }
+      },
       "Capability": {
         "type": "string",
         "description": "A switch that lets runs do more. On unless an admin turns it off.",
@@ -4163,6 +4358,17 @@
             },
             "description": "\"Use my MCP servers\": servers to turn on or off on the calling\nmachine."
           },
+          "setup_off": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupOff",
+                "description": "\"Use my setup\": what of the person's own setup no run on the calling\nmachine uses. The whole choice, not a change to it."
+              }
+            ]
+          },
           "mcp_reset": {
             "type": "array",
             "items": {
@@ -4229,6 +4435,10 @@
               "$ref": "#/components/schemas/CloneGrant"
             },
             "description": "A round across several repositories: one clone credential per part\n([`Brief::parts`], in its order)."
+          },
+          "owners_ticket": {
+            "type": "boolean",
+            "description": "The machine's owner is the ticket's assignee and nobody else routed\nit here. Absent (an older server): no."
           }
         }
       },
@@ -5747,6 +5957,10 @@
           "alive": {
             "type": "boolean",
             "description": "Claude is still running for it."
+          },
+          "interrupted": {
+            "type": "boolean",
+            "description": "The person interrupted it at the machine: it waits for them."
           }
         }
       },
@@ -6236,6 +6450,10 @@
           "reason": {
             "type": "string",
             "description": "Why, for `epoch_moved` and `stop`."
+          },
+          "cancelled": {
+            "type": "boolean",
+            "description": "With `epoch_moved`: a person cancelled the run, so nothing goes on\nwith it anywhere."
           },
           "steer": {
             "type": "array",
@@ -6771,7 +6989,8 @@
           "refused",
           "moved_to_cloud",
           "pushed",
-          "taken_over"
+          "taken_over",
+          "interrupted"
         ]
       },
       "MacOff": {
@@ -7163,6 +7382,15 @@
           "local",
           "plugin",
           "account"
+        ]
+      },
+      "McpState": {
+        "type": "string",
+        "description": "What keeps a server from working in runs just now.",
+        "enum": [
+          "needs_sign_in",
+          "unreachable",
+          "not_connected"
         ]
       },
       "McpTool": {
@@ -7573,6 +7801,10 @@
             "type": "boolean",
             "description": "The person pressed Start on the dashboard: claim without asking."
           },
+          "ask": {
+            "type": "boolean",
+            "description": "The person interrupted this round: it waits for their yes whatever\nthey chose about asking."
+          },
           "link": {
             "type": "string",
             "description": "The run's signed-in page (an \"ask before starting\" notification\nopens it)."
@@ -7696,6 +7928,17 @@
           "label": {
             "type": "string",
             "description": "The name as the person sees it, when it differs from `name`: a\nconnector's name on claude.ai (\"Google Drive\")."
+          },
+          "state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/McpState",
+                "description": "What keeps it from working just now, when the machine knows."
+              }
+            ]
           }
         }
       },
@@ -7879,7 +8122,7 @@
           },
           "setup": {
             "type": "object",
-            "description": "\"Use my setup\": per machine (device id), per repository\n(`owner/name`), what of the person's own setup runs may use. Off\nuntil they turn each item on.",
+            "description": "\"Use my setup\": per machine (device id), per repository\n(`owner/name`), what of the person's own setup runs may use. A\nrepository not here uses the person's own skills, helper agents and\nCLAUDE.md, but what [`Self::setup_off`] keeps out.",
             "additionalProperties": {
               "type": "object",
               "additionalProperties": {
@@ -7893,6 +8136,16 @@
               "type": "string"
             }
           },
+          "setup_off": {
+            "type": "object",
+            "description": "Per machine (device id), what of the person's own setup no run\nuses, whatever the repository.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SetupOff"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "mcp": {
             "type": "object",
             "description": "\"Use my MCP servers\": per machine (device id), the person's on or\noff for each of their own MCP servers. A server with no choice\nfollows its default.",
@@ -7900,6 +8153,19 @@
               "type": "array",
               "items": {
                 "$ref": "#/components/schemas/McpChoice"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "mcp_were_on": {
+            "type": "object",
+            "description": "Per machine (device id), the servers that were on before the\ndefaults changed and take their default since: one that is off now\nis named with why. A new choice takes it out.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
               }
             },
             "propertyNames": {
@@ -8065,6 +8331,33 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "setup_off": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupOff",
+                "description": "What a repository not in `setup` uses: the person's own skills,\nhelper agents and CLAUDE.md, but what is off here. Absent: nothing\n(an older server, or a team that turned people's own setup off)."
+              }
+            ]
+          },
+          "list_again": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Epoch seconds the person last opened this machine's page: a later\none than the runner knows has it list the person's connectors,\nservers and own setup again. 0: never, or an older server."
+          },
+          "owner_answers": {
+            "type": "boolean",
+            "description": "Only the machine's owner answers what a run asks. Absent (an older\nserver): not promised, and live systems stay off by default\n([`crate::own_mcp::with_older_server`])."
+          },
+          "mcp_were_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Servers on before the defaults changed\n([`crate::machines::PersonSettings::mcp_were_on`])."
           },
           "mcp": {
             "type": "array",
@@ -9491,7 +9784,7 @@
       },
       "RepoSetup": {
         "type": "object",
-        "description": "What a person lets runs of one repository use on one machine. All off\nby default.",
+        "description": "What a person lets runs of one repository use on one machine, once they\nsaved it. A repository with nothing saved uses [`SetupOff::pick`].",
         "properties": {
           "skills": {
             "type": "array",
@@ -9535,6 +9828,10 @@
           "auto_memory": {
             "type": "boolean",
             "description": "The person's auto memory, read only."
+          },
+          "adds": {
+            "type": "boolean",
+            "description": "Saved before the person's own setup was on by default: runs use\nthese picks and the defaults ([`RepoSetup::joined`]). A new save\ndrops it. Set by the server\n([`crate::machines::PersonSettings::upgraded`])."
           }
         }
       },
@@ -10311,12 +10608,54 @@
           },
           "pr_url": {
             "type": "string"
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The pull request's number, 0 while there is none.",
+            "minimum": 0
+          },
+          "step": {
+            "type": "string",
+            "description": "The step it is in (`implement`, `review`, ...)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "One line: why it failed or needed no change, or what it waits for a\nperson to do."
+          },
+          "started_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "mine": {
+            "type": "boolean",
+            "description": "Whether the run is this machine's person's own."
+          },
+          "machine": {
+            "type": "string",
+            "description": "The machine that works on it, empty for CoderHelm's cloud."
+          },
+          "can_move": {
+            "type": "boolean",
+            "description": "Whether it can still move to a machine of the person's (before its\ncoding starts)."
+          },
+          "interrupted": {
+            "type": "boolean",
+            "description": "The person interrupted it on their machine: it waits for them."
+          },
+          "can_retry": {
+            "type": "boolean",
+            "description": "Whether it can be tried again."
+          },
+          "queued": {
+            "type": "boolean",
+            "description": "Nothing works on it yet: it waits for its turn."
           }
         }
       },
       "RunRows": {
         "type": "object",
-        "description": "`GET /api/runner/team-runs`.",
+        "description": "`GET /api/runner/team-runs`: the team's newest runs; or, with `?mine=1`,\nthe person's own newest ones, and with `?ids=a,b` the ones named (at\nmost [`MAX_IDS`]; a run the team doesn't have is left out). Both\ntogether answer both. An older server answers the newest runs always.",
         "required": [
           "runs"
         ],
@@ -10405,6 +10744,32 @@
           "own_mcp": {
             "$ref": "#/components/schemas/OwnMcpPolicy",
             "description": "The team's bounds on them."
+          },
+          "own_setup": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupPolicy",
+                "description": "The team's bounds on people's own setup. Absent: an older server,\nwhich doesn't know [`Self::setup_off`]."
+              }
+            ]
+          },
+          "setup_off": {
+            "$ref": "#/components/schemas/SetupOff",
+            "description": "What of the person's own setup no run on this machine uses."
+          },
+          "owner_answers": {
+            "type": "boolean",
+            "description": "Only the machine's owner answers what a run asks. Absent (an older\nserver): not promised, and live systems stay off by default\n([`crate::own_mcp::with_older_server`])."
+          },
+          "mcp_were_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Servers on before the defaults changed\n([`crate::machines::PersonSettings::mcp_were_on`])."
           }
         }
       },
@@ -10472,6 +10837,17 @@
           "said": {
             "type": "string",
             "description": "What happens next."
+          },
+          "message": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Steer",
+                "description": "The message as the run keeps it, while the run works: the machine\nit works on may read it before the server hands it over."
+              }
+            ]
           }
         }
       },
@@ -10817,6 +11193,10 @@
           },
           "mise": {
             "type": "boolean"
+          },
+          "by_default": {
+            "type": "boolean",
+            "description": "This runner uses the person's own skills, helper agents and\nCLAUDE.md on a repository with nothing saved ([`SetupOff::pick`]).\nAn older one uses only what is saved."
           }
         }
       },
@@ -10832,9 +11212,44 @@
           "memory"
         ]
       },
+      "SetupOff": {
+        "type": "object",
+        "description": "What a person keeps out of every run on one machine. Runs use their own\nskills, helper agents, CLAUDE.md and tool versions (mise) unless\nsomething is off here or for the repository. Scripts, plugins' items,\nauto memory and hosts stay off until picked.",
+        "properties": {
+          "skills": {
+            "type": "boolean",
+            "description": "No skill at all."
+          },
+          "agents": {
+            "type": "boolean",
+            "description": "No helper agent at all."
+          },
+          "claude_md": {
+            "type": "boolean"
+          },
+          "toolchains": {
+            "type": "boolean",
+            "description": "No tool versions installed with mise."
+          },
+          "skill_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Skills kept out, by id (`user:release-notes`)."
+          },
+          "agent_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Helper agents kept out, by id. A skill and an agent may share one."
+          }
+        }
+      },
       "SetupPolicy": {
         "type": "object",
-        "description": "The team's bounds: \"People may use parts of their own Claude setup\".\nOn unless an admin turns it off; each person still picks each item.",
+        "description": "The team's bounds: \"People may use parts of their own Claude setup\".\nOn unless an admin turns it off; each person turns off what they want\nkept out.",
         "properties": {
           "on": {
             "type": "boolean"
@@ -11061,6 +11476,35 @@
           "other_os",
           "github_value"
         ]
+      },
+      "StartAnswer": {
+        "type": "object",
+        "description": "The answer to [`StartPost`].",
+        "required": [
+          "ticket",
+          "said"
+        ],
+        "properties": {
+          "ticket": {
+            "type": "string"
+          },
+          "said": {
+            "type": "string"
+          }
+        }
+      },
+      "StartPost": {
+        "type": "object",
+        "description": "`POST /api/runner/start`: a ticket the person starts from their\nterminal.",
+        "required": [
+          "ticket"
+        ],
+        "properties": {
+          "ticket": {
+            "type": "string",
+            "description": "A ticket key, or a GitHub issue (`owner/name#42` or its address)."
+          }
+        }
       },
       "Stats": {
         "type": "object",

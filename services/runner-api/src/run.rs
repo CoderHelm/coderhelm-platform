@@ -335,6 +335,10 @@ pub struct Claimed {
     /// ([`Brief::parts`], in its order).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub part_clones: Vec<CloneGrant>,
+    /// The machine's owner is the ticket's assignee and nobody else routed
+    /// it here. Absent (an older server): no.
+    #[serde(default)]
+    pub owners_ticket: bool,
 }
 
 /// How a round ended on the machine.
