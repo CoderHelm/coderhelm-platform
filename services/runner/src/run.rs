@@ -2560,14 +2560,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ch-two-claudes-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("claude");
-        std::os::unix::fs::symlink("/bin/sleep", &bin).unwrap();
-        let open = || {
-            Command::new(&bin)
-                .arg("60")
-                .process_group(0)
-                .spawn()
-                .unwrap()
-        };
+        // A script of its own: some systems' `sleep` refuses another name.
+        std::fs::write(&bin, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+        let run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&bin, run).unwrap();
+        let open = || Command::new(&bin).process_group(0).spawn().unwrap();
         let (mut theirs, mut ours) = (open(), open());
         kill_group(&mut ours, Duration::from_millis(300));
         let ended = ours.try_wait().unwrap().is_some();
