@@ -59,6 +59,7 @@ fn commit(sha: &str, parent: &str, message: &str, green: bool, f: &[(&str, &str)
         message: message.into(),
         files: files(f),
         green,
+        person: false,
     }
 }
 
@@ -231,6 +232,64 @@ fn retry_puts_back_a_green_fix_a_round_took_back() {
     assert!(s.undone.is_empty());
     assert_eq!(s.fixes.len(), 1, "the one put back holds now");
 
+    // Put back by CoderHelm it holds at once, before the checks ran on it,
+    // with the test that came back.
+    let back = format!(
+        "{CI_FIX}\n\nc3 took back the fix in b2, which the checks passed with. It is back, with \
+         its test."
+    );
+    commits.pop();
+    commits.push(commit(
+        "d4",
+        "c3",
+        &back,
+        false,
+        &[(HERO, FIX), (SPEC, "+x")],
+    ));
+    let s = green_fix::standing(&commits);
+    assert!(s.undone.is_empty());
+    assert_eq!(s.fixes.len(), 1);
+    assert_eq!(s.fixes[0].sha, "b2", "its owner isn't asked again");
+    assert!(green_fix::refusal(PLANNED, &s.fixes, &files(&[(SPEC, NOTE)]), false).is_some());
+
+    // The checks fail on it again: a CI fix chooses another value. That one
+    // holds, the first isn't put back over it, and the test stays held.
+    let third = FIX.replace("80%", "90%");
+    let mut again = commits.clone();
+    again.push(commit(
+        "e5",
+        "d4",
+        CI_FIX,
+        true,
+        &[(HERO, &third.replace("60%", "80%"))],
+    ));
+    let s = green_fix::standing(&again);
+    assert!(s.undone.is_empty(), "{s:?}");
+    let held = |s: &green_fix::Standing, p: &str| {
+        s.fixes.iter().any(|f| f.files.iter().any(|(q, _)| q == p))
+    };
+    assert!(held(&s, HERO) && held(&s, SPEC), "{s:?}");
+    assert_eq!(
+        green_fix::refusal(CI_FIX, &s.fixes, &files(&[(HERO, BACK)]), true),
+        None
+    );
+
+    // A person's own commit wins, whatever its title says: one that took
+    // the fix out by hand, before or after it came back, and one that
+    // changed the check.
+    for (parent, message) in [("d4", PLANNED), ("d4", "Use the ticket's shade")] {
+        for change in [(HERO, BACK), (SPEC, "@@\n-x\n+y")] {
+            let mut theirs = commits.clone();
+            let mut c = commit("e5", parent, message, false, &[change]);
+            c.person = true;
+            theirs.push(c);
+            assert!(green_fix::standing(&theirs).undone.is_empty(), "{message}");
+        }
+    }
+    let mut theirs = commits[..3].to_vec();
+    theirs[2].person = true;
+    assert_eq!(green_fix::standing(&theirs), Default::default());
+
     // A person asked for the old value: it is theirs, nothing comes back.
     commits.truncate(2);
     commits.push(commit(
@@ -278,7 +337,9 @@ fn a_read_github_refused_holds_the_landing_and_waits() {
     let refuses = &src[src.find("pub(crate) async fn refuses(").unwrap()..];
     let refuses = &refuses[..refuses.find("\n}\n").unwrap()];
     assert!(refuses.contains("Err(why) => return Some(why)"));
-    assert!(refuses.contains("for wait in REREAD_SECS"));
+    assert!(refuses.contains("read_again(github, owner, repo, number)"));
+    let again = &src[src.find("async fn read_again(").unwrap()..];
+    assert!(again[..again.find("\n}\n").unwrap()].contains("for wait in REREAD_SECS"));
     use crate::passes::round::github_wait_of;
     for error in ["(503 Service Unavailable)", "API rate limit exceeded"] {
         let why = format!("the pull request's commits couldn't be read from GitHub ({error})");
@@ -311,14 +372,10 @@ fn the_steps_are_wired_in_the_order_they_need() {
         .unwrap()..];
     let end = refused.find("RoundEnd::Done { files: 0 }").unwrap();
     assert!(end < refused.find("round_fault(").unwrap());
-    // Back before the review, and before a missed webhook completes the run.
-    let green = &resume[resume
-        .find("CiVerdict::Green | CiVerdict::NoChecks =>")
-        .unwrap()..];
+    // Back before a parked round, a red check's fix or a missed webhook
+    // (the whole order is replayed in `zz_b_retry_puts_the_fix_back`).
     assert!(
-        green.find("green_fix::put_back(").unwrap()
-            < green.find("CI passed — running review").unwrap()
+        resume.find("green_fix::before_resume(").unwrap()
+            < resume.find("return run_pending_round(").unwrap()
     );
-    let missed = resume.find("CI passed on a branch where a check's fix was taken back");
-    assert!(missed.unwrap() < resume.find("CI passed (missed webhook)").unwrap());
 }

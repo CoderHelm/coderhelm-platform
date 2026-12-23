@@ -18,6 +18,9 @@ mod fake_aws;
 #[cfg(test)]
 mod fake_aws_state;
 #[cfg(test)]
+#[allow(dead_code)]
+mod replay_git;
+#[cfg(test)]
 mod replay_local;
 
 pub struct WorkerState {
