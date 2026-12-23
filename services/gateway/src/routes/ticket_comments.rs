@@ -755,7 +755,7 @@ async fn reply(state: &AppState, inc: &Incoming<'_>) {
 const MAX_RUN_NOTES: usize = 250;
 
 /// Adds a note to the run page's activity.
-async fn note(state: &AppState, team_id: &str, run_id: &str, message: &str) {
+pub(crate) async fn note(state: &AppState, team_id: &str, run_id: &str, message: &str) {
     let now = chrono::Utc::now().to_rfc3339();
     let entry = AttributeValue::M(std::collections::HashMap::from([
         (
@@ -782,7 +782,7 @@ async fn note(state: &AppState, team_id: &str, run_id: &str, message: &str) {
         .send()
         .await
     {
-        warn!(run_id, error = %e, "Could not note the ticket comment on the run");
+        warn!(run_id, error = %e, "Could not add a note to the run");
     }
 }
 

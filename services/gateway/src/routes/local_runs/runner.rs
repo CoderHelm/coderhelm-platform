@@ -997,12 +997,17 @@ async fn renew_held(
 /// the run is taken over by this machine's person, and the runner said it
 /// keeps the copy.
 pub fn hands_over(rec: &RunRecord, person: &str, req: &PollRequest) -> bool {
-    rec.state == Some(LocalState::TakenOver)
-        && rec.lease.holder == super::session::person_holder(person)
+    theirs_now(rec, person)
         && req
             .can
             .iter()
             .any(|c| c == runner_api::handed::CAN_HAND_OVER)
+}
+
+/// Whether this person holds the run after taking it over.
+fn theirs_now(rec: &RunRecord, person: &str) -> bool {
+    rec.state == Some(LocalState::TakenOver)
+        && rec.lease.holder == super::session::person_holder(person)
 }
 
 /// Whether a held lease is written again on this beat: once it has used 30
@@ -1832,6 +1837,26 @@ pub async fn schedule_check(state: &AppState, team: &str, run: &str, round: u32,
 
 // ── Progress ───────────────────────────────────────────────────────────
 
+/// The answer to a round whose lease isn't this machine's any more. While
+/// its own person holds the run after a takeover it is "try again": the next
+/// heartbeat says `handed_over` and the machine keeps the copy for them.
+/// `epoch_moved` would make it delete the copy they just took.
+async fn moved_on(state: &AppState, c: &Caller, run_id: &str) -> Response {
+    match tables(state).run_local(&c.device.team_id, run_id).await {
+        Ok(Some(r)) if theirs_now(&r, &c.device.person_id) => fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Unavailable,
+            "You took this run over; its copy stays on this machine.",
+        ),
+        Ok(_) => fail(
+            StatusCode::CONFLICT,
+            ErrorCode::EpochMoved,
+            "This run moved on.",
+        ),
+        Err(e) => unavailable("Run not read", e),
+    }
+}
+
 pub(crate) async fn held_run(
     state: &AppState,
     c: &Caller,
@@ -1852,11 +1877,7 @@ pub(crate) async fn held_run(
             if let Some(r) = r.filter(|r| common::run_status::ended_by_person(&r.status)) {
                 give_up(state, &t, c, run_id, &r.lease).await;
             }
-            Err(fail(
-                StatusCode::CONFLICT,
-                ErrorCode::EpochMoved,
-                "This run moved on.",
-            ))
+            Err(moved_on(state, c, run_id).await)
         }
         Err(e) => Err(unavailable("Run not read", e)),
     }
@@ -1967,11 +1988,7 @@ pub async fn events(
             acked_seq: last,
             taken,
         }),
-        Ok(Write::Refused) => fail(
-            StatusCode::CONFLICT,
-            ErrorCode::EpochMoved,
-            "This run moved on.",
-        ),
+        Ok(Write::Refused) => moved_on(&state, &c, &run_id).await,
         Err(e) => unavailable("Progress fence not written", e),
     }
 }
@@ -2083,13 +2100,7 @@ pub async fn upload(
     let t = tables(&state);
     let w = match t.work(&team_id, &c.device.person_id, &run_id).await {
         Ok(Some(w)) => w,
-        Ok(None) => {
-            return fail(
-                StatusCode::CONFLICT,
-                ErrorCode::EpochMoved,
-                "This run moved on.",
-            )
-        }
+        Ok(None) => return moved_on(&state, &c, &run_id).await,
         Err(e) => return unavailable("Waiting round not read", e),
     };
     let brief: Option<Brief> = t
@@ -2286,13 +2297,7 @@ pub async fn upload(
         .await
     {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => {
-            return fail(
-                StatusCode::CONFLICT,
-                ErrorCode::EpochMoved,
-                "This run moved on.",
-            )
-        }
+        Ok(Write::Refused) => return moved_on(&state, &c, &run_id).await,
         Err(e) => return unavailable("Upload state not written", e),
     }
     if req.kind == UploadKind::Final && outcome.verdict == Verdict::Accepted {
@@ -2374,13 +2379,7 @@ async fn parts_only(
         .await
     {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => {
-            return fail(
-                StatusCode::CONFLICT,
-                ErrorCode::EpochMoved,
-                "This run moved on.",
-            )
-        }
+        Ok(Write::Refused) => return moved_on(&state, &c, &run_id).await,
         Err(e) => return unavailable("Upload state not written", e),
     }
     let msg = common::messages::WorkerMessage::LocalLand(common::local_runs::LandMessage {
@@ -2486,13 +2485,7 @@ pub async fn finish(
         .await
     {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => {
-            return fail(
-                StatusCode::CONFLICT,
-                ErrorCode::EpochMoved,
-                "This run moved on.",
-            )
-        }
+        Ok(Write::Refused) => return moved_on(&state, &c, &run_id).await,
         Err(e) => return unavailable("Lease not released", e),
     }
     match req.outcome {

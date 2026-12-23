@@ -730,6 +730,8 @@ async fn land(
     let gate_json = serde_json::to_string(&m.flags).unwrap_or_default();
     let label = super::person_label(&person);
     let mut sets = vec![
+        // The round's work is on its branch: nothing kept waits for it.
+        ("local_checkpoint", s("")),
         ("local_state", s(state_str(LocalState::Pushed))),
         ("local_trust", s(trust)),
         ("local_gate", s(&gate_json)),
@@ -1018,6 +1020,8 @@ async fn land_parts(
             ),
             ("local_written_by", s(&label)),
             ("local_landed_at", n(now())),
+            // On the branches now: nothing kept waits for them.
+            ("local_checkpoint", s("")),
         ],
     )
     .await?;

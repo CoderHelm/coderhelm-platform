@@ -483,6 +483,77 @@ struct Wire {
     run_tokens: BTreeSet<String>,
     /// Every request body, as sent.
     bodies: Vec<String>,
+    race: Option<Race>,
+}
+
+/// A takeover at the worst moment: just before one of the machine's
+/// messages reaches CoderHelm.
+#[derive(Clone)]
+struct Race {
+    /// The message's path ends with this, and its body holds `body`.
+    path: &'static str,
+    body: &'static str,
+    beat: Beat,
+    /// Nothing happens before this file is there (Claude works).
+    after: PathBuf,
+    /// The takeover went through, and polls answered since.
+    taken: bool,
+    beats: usize,
+}
+
+/// When the machine's next heartbeat goes through, beside that message.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Beat {
+    Before,
+    After,
+    Never,
+}
+
+/// Takes the run over as the machine's person before `path`'s message goes
+/// on, and holds that message or the heartbeats back. A response here is the
+/// heartbeat's, which didn't get through.
+async fn race(
+    w: &Arc<Mutex<Wire>>,
+    path: &str,
+    headers: &axum::http::HeaderMap,
+    body: &str,
+) -> Option<Response> {
+    let r = w.lock().unwrap().race.clone()?;
+    if path.ends_with("/poll") {
+        return (r.taken && r.beat != Beat::Before)
+            .then(|| StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+    if r.taken || !path.ends_with(r.path) || !body.contains(r.body) || !r.after.exists() {
+        return None;
+    }
+    // From here on heartbeats say what the takeover left.
+    w.lock().unwrap().race.as_mut().unwrap().taken = true;
+    let host = headers[header::HOST].to_str().unwrap();
+    let to = format!(
+        "http://{host}{}/takeover",
+        path.strip_suffix(r.path).unwrap()
+    );
+    let a = reqwest::Client::new()
+        .post(to)
+        .header(
+            header::AUTHORIZATION,
+            headers[header::AUTHORIZATION].clone(),
+        )
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(a.status().as_u16(), 200, "the takeover");
+    w.lock().unwrap().race.as_mut().unwrap().beats = 0;
+    let until = Instant::now() + Duration::from_secs(30);
+    while r.beat == Beat::Before && Instant::now() < until {
+        // The first may have been on its way already.
+        if w.lock().unwrap().race.as_ref().unwrap().beats >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
 }
 
 async fn record(State(w): State<Arc<Mutex<Wire>>>, req: Request, next: Next) -> Response {
@@ -502,9 +573,23 @@ async fn record(State(w): State<Arc<Mutex<Wire>>>, req: Request, next: Next) -> 
         .unwrap()
         .bodies
         .push(String::from_utf8_lossy(&bytes).into_owned());
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let held = race(&w, &path, &parts.headers, &text).await;
     let req = Request::from_parts(parts, axum::body::Body::from(bytes));
-    let r = next.run(req).await;
+    let r = match held {
+        Some(r) => r,
+        None => next.run(req).await,
+    };
     let mut g = w.lock().unwrap();
+    if let Some(race) = g.race.as_mut().filter(|r| r.taken) {
+        if path.ends_with("/poll") && r.status().is_success() {
+            race.beats += 1;
+        } else if path.ends_with(race.path) && text.contains(race.body) && race.beat == Beat::After
+        {
+            // The message had its answer: the heartbeats go through again.
+            race.beat = Beat::Before;
+        }
+    }
     g.lines
         .push(format!("{method} {path} {}", r.status().as_u16()));
     if let Some(b) = bearer {
@@ -516,6 +601,9 @@ async fn record(State(w): State<Arc<Mutex<Wire>>>, req: Request, next: Next) -> 
     }
     r
 }
+
+/// The editors a takeover looks for, each a stand-in on the test's PATH.
+const EDITORS: [&str; 2] = ["cursor", "code"];
 
 /// The runner's file keystore passphrase: made once per test process,
 /// never a constant.
@@ -630,6 +718,23 @@ impl World {
 
     fn tables(&self) -> Tables {
         super::tables(&self.state)
+    }
+
+    /// The folders the machine's editor was asked to open.
+    async fn opened(&self) -> Vec<String> {
+        let at = self.out().join("opened.txt");
+        // The runner doesn't wait for the editor it starts.
+        for _ in 0..50 {
+            if at.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        std::fs::read_to_string(at)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
     }
 
     /// The team, Priya, the policy, her settings, and a round
@@ -862,6 +967,18 @@ impl World {
             write_exec(
                 &self.bin_dir().join(tool),
                 &format!("#!/bin/sh\necho '{says}'\n"),
+            );
+        }
+        // A takeover opens the copy in an editor. This machine's writes down
+        // the folder and opens nothing: the person at the Mac the tests run
+        // on sees no window.
+        for editor in EDITORS {
+            write_exec(
+                &self.bin_dir().join(editor),
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\n",
+                    sh_quote(&self.out().join("opened.txt").to_string_lossy())
+                ),
             );
         }
         if cfg!(target_os = "linux") {
@@ -1166,6 +1283,13 @@ exit 0
                 home,
                 PathBuf::from(real),
                 "the runner's HOME is the real one"
+            );
+        }
+        // Without them a takeover opens a window on this very machine.
+        for editor in EDITORS {
+            assert!(
+                self.bin_dir().join(editor).is_file(),
+                "no stand-in for {editor}"
             );
         }
         let mut c = Command::new(bin);
@@ -5186,4 +5310,293 @@ async fn commands_at_the_same_moment_keep_the_machine_connected() {
     }
     println!("{answered} answered, {refused} told to try again");
     assert!(w.home().join(".coderhelm/claude").is_dir());
+}
+
+/// The commands a refused give-back prints, run as printed from the copies
+/// a real takeover leaves, with GitHub's address leading to the stand-in's
+/// repositories. Answers whether the shell ended well, and what it said.
+fn run_as_printed(w: &World, copy: &Path, said: &str) -> (bool, String) {
+    let lines: Vec<&str> = said
+        .lines()
+        .take_while(|l| !l.starts_with("If you use"))
+        .filter(|l| l.starts_with("  "))
+        .collect();
+    let o = Command::new("sh")
+        .args(["-c", &lines.join("\n")])
+        .current_dir(copy)
+        .env("HOME", w.home())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_COUNT", "2")
+        .env(
+            "GIT_CONFIG_KEY_0",
+            format!("url.file://{}/.insteadOf", w.gh.projects.display()),
+        )
+        .env("GIT_CONFIG_VALUE_0", "https://github.com/")
+        // A copy takes no folder as an address; the stand-in is one.
+        .env("GIT_CONFIG_KEY_1", "protocol.file.allow")
+        .env("GIT_CONFIG_VALUE_1", "always")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = [o.stdout, o.stderr].concat();
+    (o.status.success(), String::from_utf8_lossy(&text).into())
+}
+
+/// Priya takes over while Claude works, changes the code and gives it back:
+/// it isn't taken, both copies stay with everything in them, and the
+/// commands she reads put it on GitHub from there, in one repository and in
+/// two. A push GitHub refuses changes nothing in the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_give_back_prints_commands_that_push_the_work() {
+    require_runner();
+    for two in [false, true] {
+        let (name, run, edit) = if two {
+            ("backtwo", "run_651", Edit::Parts)
+        } else {
+            ("backone", "run_650", Edit::Plan)
+        };
+        let w = World::new(name, run, edit).await;
+        let t = w.tables();
+        if two {
+            let mut settings = t.settings_of(TEAM, USER).await.unwrap();
+            settings.repos.push(PART.into());
+            let at = settings.version;
+            t.save_settings(TEAM, USER, &settings, at).await.unwrap();
+            let key = Tables::blob_key(TEAM, run, 1, "brief");
+            let mut brief: Brief = t.blob(&key).await.unwrap().unwrap();
+            brief.parts = vec![runner_api::run::RepoPart {
+                repo: PART.into(),
+                base_branch: "main".into(),
+                base_sha: w.gh.part_sha.clone(),
+                plan: Vec::new(),
+                scope: Vec::new(),
+                commands: Vec::new(),
+            }];
+            t.put_blob(&key, &brief).await.unwrap();
+        }
+        w.setup().await;
+        std::fs::create_dir_all(w.out()).unwrap();
+        std::fs::write(w.out().join("steer.mode"), "").unwrap();
+        let out = w.out();
+        let mut take = w.runner(&["takeover", run]);
+        let taker = tokio::task::spawn_blocking(move || {
+            let until = Instant::now() + Duration::from_secs(120);
+            while !out.join("waiting").exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            take.output().unwrap()
+        });
+        w.daemon_once().await;
+        let o = taker.await.unwrap();
+        assert!(
+            o.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&o.stderr),
+            w.dump()
+        );
+        let folder = w.home().join(".coderhelm/work").join(run);
+        let copy = if two {
+            folder.join("checkout")
+        } else {
+            folder.clone()
+        };
+        // The editor opens the copy she took, once.
+        assert_eq!(w.opened().await, [copy.to_string_lossy()]);
+        let mut files = vec![(REPO, copy.join("src/note.ts"), "export const note = 1;\n")];
+        if two {
+            files.push((PART, folder.join("payments/src/refund.ts"), "// mine\n"));
+        }
+        for (_, at, text) in &files {
+            std::fs::write(at, text).unwrap_or_else(|e| panic!("{at:?}: {e}\n{}", w.dump()));
+        }
+
+        let mut back = w.runner(&["giveback", run, "--yes"]);
+        let o = tokio::task::spawn_blocking(move || back.output().unwrap())
+            .await
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).to_string();
+        assert_eq!(o.status.code(), Some(1), "{said}\n{}", w.dump());
+        let whole = |when: &str| {
+            for (_, at, text) in &files {
+                assert_eq!(
+                    std::fs::read_to_string(at).unwrap(),
+                    *text,
+                    "{when}: {said}"
+                );
+            }
+        };
+        whole("refused");
+        assert_eq!(w.record().await.state, Some(LocalState::TakenOver));
+
+        // `git push` alone goes nowhere from a copy, so the words say more.
+        // GitHub refuses the first time: nothing in the copies changes.
+        let hooks: Vec<PathBuf> = files
+            .iter()
+            .map(|(r, ..)| w.gh.projects.join(format!("{r}.git/hooks/pre-receive")))
+            .collect();
+        for h in &hooks {
+            std::fs::create_dir_all(h.parent().unwrap()).unwrap();
+            write_exec(h, "#!/bin/sh\nexit 1\n");
+        }
+        let (went, text) = run_as_printed(&w, &copy, &said);
+        assert!(!went, "{text}");
+        whole("push refused");
+        for h in &hooks {
+            std::fs::remove_file(h).unwrap();
+        }
+        let (went, text) = run_as_printed(&w, &copy, &said);
+        assert!(went, "{said}\n{text}");
+        whole("pushed");
+        let tail = run.replace('_', "-");
+        let branch = format!(
+            "{}-my-changes-{}",
+            TICKET.to_lowercase(),
+            &tail[tail.len() - 6..]
+        );
+        for (repo, at, text) in &files {
+            let file = at.file_name().unwrap().to_str().unwrap();
+            let bare = w.gh.projects.join(format!("{repo}.git"));
+            let there = git(&bare, &["show", &format!("{branch}:src/{file}")]);
+            assert_eq!(there, text.trim(), "{repo}");
+        }
+
+        // Somebody's newer commit is on that branch by now: the same
+        // command is refused, and neither side loses anything.
+        let bare = w.gh.projects.join(format!("{REPO}.git"));
+        let tree = format!("{branch}^{{tree}}");
+        let newer = git(&bare, &["commit-tree", &tree, "-p", &branch, "-m", "Newer"]);
+        git(
+            &bare,
+            &["update-ref", &format!("refs/heads/{branch}"), &newer],
+        );
+        git(&copy, &["commit", "-q", "--allow-empty", "-m", "Mine"]);
+        let (_, text) = run_as_printed(&w, &copy, &said);
+        assert!(text.contains("[rejected]"), "{text}");
+        assert_eq!(git(&bare, &["rev-parse", &branch]), newer);
+        whole("refused for newer commits");
+    }
+}
+
+/// Priya takes the run over just before one of her machine's messages
+/// arrives. The copy she took is there afterwards with everything in it,
+/// whichever of the message and the heartbeat comes first, and nothing the
+/// round sent after the takeover is taken, queued to land or pushed.
+async fn taken_over_just_before(
+    name: &str,
+    run: &str,
+    (path, body): (&'static str, &'static str),
+    beat: Beat,
+    working: bool,
+) -> World {
+    require_runner();
+    let w = World::new(name, run, Edit::Plan).await;
+    w.setup().await;
+    std::fs::create_dir_all(w.out()).unwrap();
+    let after = w.out().join(if working { "waiting" } else { "prompt.txt" });
+    w.wire.lock().unwrap().race = Some(Race {
+        path,
+        body,
+        beat,
+        after: after.clone(),
+        taken: false,
+        beats: 0,
+    });
+    // Claude waits with a file half written, and an interrupt makes the
+    // round send its work so far; or else the round goes to its end.
+    let interrupt = working.then(|| {
+        std::fs::write(w.out().join("steer.mode"), "").unwrap();
+        std::fs::write(w.out().join("draft.mode"), "").unwrap();
+        let mut c = w.runner(&["interrupt", run]);
+        tokio::task::spawn_blocking(move || {
+            let until = Instant::now() + Duration::from_secs(120);
+            while !after.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            c.output().unwrap()
+        })
+    });
+    w.daemon_once().await;
+    if let Some(i) = interrupt {
+        // Refused when the takeover came first.
+        i.await.unwrap();
+    }
+    assert!(
+        w.wire.lock().unwrap().race.as_ref().unwrap().taken,
+        "the message never came\n{}",
+        w.dump()
+    );
+    let copy = w.home().join(".coderhelm/work").join(run);
+    let (file, text) = if working {
+        ("draft.txt", "half a thought\n")
+    } else {
+        (
+            "src/address/postcode.ts",
+            "export const keepPostcode = true;\n",
+        )
+    };
+    assert_eq!(
+        std::fs::read_to_string(copy.join(file)).unwrap_or_default(),
+        text,
+        "{beat:?}: her copy is gone\n{}",
+        w.dump()
+    );
+    let rec = w.record().await;
+    assert_eq!(rec.state, Some(LocalState::TakenOver), "{beat:?}");
+    assert_eq!(rec.lease.epoch, 2, "{beat:?}");
+    assert!(!w.dump().contains("git-receive-pack"), "{}", w.dump());
+    if path != "/finish" {
+        assert!(
+            !w.sent()
+                .iter()
+                .any(|m| matches!(m, WorkerMessage::LocalLand(_))),
+            "{beat:?}: nothing lands"
+        );
+    }
+    if working {
+        assert_eq!(w.opened().await, [copy.to_string_lossy()], "{beat:?}");
+        // And `coderhelm giveback` finds it.
+        let mut list = w.runner(&["giveback"]);
+        let o = tokio::task::spawn_blocking(move || list.output().unwrap())
+            .await
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(said.contains(run), "{beat:?}: {said}\n{}", w.dump());
+    }
+    w
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_before_a_progress_message_keeps_the_copy() {
+    let m = ("/events", "");
+    taken_over_just_before("raceev1", "run_660", m, Beat::After, true).await;
+    taken_over_just_before("raceev2", "run_661", m, Beat::Before, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_before_a_checkpoint_keeps_the_copy() {
+    let m = ("/upload", "\"kind\":\"checkpoint\"");
+    taken_over_just_before("racecp1", "run_662", m, Beat::After, true).await;
+    taken_over_just_before("racecp2", "run_663", m, Beat::Before, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_before_the_last_upload_keeps_the_copy() {
+    let m = ("/upload", "\"kind\":\"final\"");
+    taken_over_just_before("raceup1", "run_664", m, Beat::After, false).await;
+    taken_over_just_before("raceup2", "run_665", m, Beat::Before, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_before_the_finish_keeps_the_copy() {
+    let m = ("/finish", "");
+    taken_over_just_before("racefi1", "run_666", m, Beat::After, false).await;
+    taken_over_just_before("racefi2", "run_667", m, Beat::Before, false).await;
+}
+
+/// No heartbeat gets through any more: Claude works to its own end, every
+/// message is told to try again, and the copy waits on the machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_with_no_heartbeat_after_it_keeps_the_copy() {
+    let m = ("/events", "");
+    taken_over_just_before("racenv", "run_668", m, Beat::Never, false).await;
 }
