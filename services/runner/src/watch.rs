@@ -271,7 +271,12 @@ type Made = (usize, usize, bool, bool, usize, String);
 /// The screen's state.
 #[derive(Default)]
 pub struct App {
+    /// The list: one row for each ticket, and the earlier runs of the
+    /// tickets in `unfolded`.
     pub rows: Vec<Row>,
+    /// Every run.
+    every: Vec<Row>,
+    unfolded: HashSet<String>,
     pub status: Option<Status>,
     pub asks: Vec<Ask>,
     pub now: i64,
@@ -327,7 +332,7 @@ impl App {
     fn row(&self) -> Option<Row> {
         match &self.inside {
             Some(id) => self
-                .rows
+                .every
                 .iter()
                 .find(|r| r.run_id == *id)
                 .cloned()
@@ -351,10 +356,29 @@ impl App {
         self.note = Some((tone, text.into(), Instant::now()));
     }
 
-    /// New rows: the pick stays on its run, or goes to its neighbour.
-    pub fn set_rows(&mut self, rows: Vec<Row>) {
+    /// New rows: the pick stays on its run, else on its ticket, or goes to
+    /// its neighbour.
+    pub fn set_rows(&mut self, every: Vec<Row>) {
+        self.every = every;
+        self.fold();
+    }
+
+    fn fold(&mut self) {
         let was = self.index().unwrap_or(0);
-        self.rows = rows;
+        self.rows = runs::by_ticket(&self.every, &self.unfolded);
+        if self.index().is_none() {
+            let of = |r: &&Row| r.run_id == self.picked;
+            let ticket = self.every.iter().find(of).map(|r| r.ticket.clone());
+            let same = |r: &&Row| {
+                ticket
+                    .as_ref()
+                    .is_some_and(|t| r.ticket.eq_ignore_ascii_case(t))
+            };
+            if let Some(id) = self.rows.iter().find(same).map(|r| r.run_id.clone()) {
+                self.slid = Some(Instant::now());
+                self.picked = id;
+            }
+        }
         if self.index().is_none() {
             if !self.picked.is_empty() {
                 self.slid = Some(Instant::now());
@@ -822,6 +846,7 @@ impl App {
         };
         let key = match k {
             Key::Enter | Key::Right => "enter",
+            Key::Char('e') => "e",
             Key::Char('s') => "s",
             Key::Char('i') => "i",
             Key::Char('c') => "c",
@@ -864,6 +889,7 @@ impl App {
                 "d" => format!("{} has no copy on this machine to read.", r.ticket),
                 "x" => format!("{} isn't working.", r.ticket),
                 "m" => format!("{} can't move any more: its coding started.", r.ticket),
+                "e" => format!("This is the only run {} had.", r.ticket),
                 "p" => format!("{} has no pull request yet.", r.ticket),
                 "l" => format!("{} has no log on this machine.", r.ticket),
                 _ => format!("{} doesn't wait for an answer.", r.ticket),
@@ -894,6 +920,13 @@ impl App {
         }
         match (key, ask) {
             ("enter", _) if self.inside.is_none() => return self.look(Some(r.run_id)),
+            ("e", _) => {
+                let k = r.ticket.to_lowercase();
+                if !self.unfolded.remove(&k) {
+                    self.unfolded.insert(k);
+                }
+                self.fold();
+            }
             ("s", _) => {
                 let t = self.drafts.remove(&r.run_id).unwrap_or_default();
                 self.mode = Mode::Say(r, t);
@@ -1027,6 +1060,7 @@ impl App {
             tick: self.tick,
             w,
             h,
+            wide: 0,
             p,
             peek: &peek,
         };
@@ -1403,7 +1437,11 @@ fn page(text: &str, command: &str) {
 /// The tab's title: how many runs wait for the person, else how many work.
 fn title(rows: &[Row]) -> String {
     let n = |g: Group| rows.iter().filter(|r| r.group == g).count();
-    match (n(Group::NeedsYou), n(Group::Working)) {
+    let on = rows
+        .iter()
+        .filter(|r| r.group == Group::Working && !r.queued)
+        .count();
+    match (n(Group::NeedsYou), on) {
         (0, 0) => "CoderHelm".into(),
         (0, 1) => "1 running · CoderHelm".into(),
         (0, w) => format!("{w} running · CoderHelm"),
@@ -1575,7 +1613,7 @@ pub fn run(run: Option<String>) -> i32 {
             app.read_here(&known);
             // A run that changed state here may have changed there.
             let now: Vec<(String, String)> = app
-                .rows
+                .every
                 .iter()
                 .map(|r| (r.run_id.clone(), r.state.clone()))
                 .collect();
@@ -1663,8 +1701,49 @@ mod tests {
         rows.rotate_left(1);
         a.set_rows(rows);
         assert_eq!(a.picked, "r1");
-        a.set_rows(vec![a.rows[1].clone()]);
+        a.set_rows(vec![a.rows[2].clone()]);
         assert_eq!(a.picked, "r3");
+    }
+
+    #[test]
+    fn earlier_runs_open_under_their_ticket_and_close_again() {
+        let _h = home::testenv::home("watch-earlier");
+        let mut a = app();
+        let mut every = a.every.clone();
+        for (id, group) in [("r0", Group::Recent), ("r2b", Group::Recent)] {
+            every.push(Row {
+                run_id: id.into(),
+                ticket: "fern-8".into(),
+                group,
+                status: "retried".into(),
+                ..Default::default()
+            });
+        }
+        // A ticket whose only run was started again has no row.
+        every.push(Row {
+            run_id: "r9".into(),
+            ticket: "FERN-70".into(),
+            status: "retried".into(),
+            ..Default::default()
+        });
+        a.set_rows(every);
+        let ids = |a: &App| -> Vec<String> { a.rows.iter().map(|r| r.run_id.clone()).collect() };
+        assert_eq!(ids(&a), ["r2", "r1", "r3"]);
+        assert_eq!(a.rows[2].runs, 3);
+        a.on_key(Key::Char('e'));
+        assert_eq!(ids(&a), ["r2", "r1", "r3"], "FERN-12 had one run");
+        assert!(text(&mut a).contains("This is the only run FERN-12 had."));
+        a.on_key(Key::End);
+        a.on_key(Key::Char('e'));
+        assert_eq!(ids(&a), ["r2", "r1", "r3", "r2b", "r0"]);
+        a.on_key(Key::Down);
+        assert_eq!(a.picked, "r2b");
+        // An earlier run is looked into as any other.
+        assert_eq!(a.on_key(Key::Enter), Effect::Look);
+        assert_eq!(a.row().unwrap().run_id, "r2b");
+        a.on_key(Key::Esc);
+        a.on_key(Key::Char('e'));
+        assert_eq!((ids(&a).len(), a.picked.as_str()), (3, "r3"));
     }
 
     #[test]

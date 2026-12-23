@@ -202,7 +202,8 @@ pub struct RunRow {
     /// The step it is in (`implement`, `review`, ...).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step: String,
-    /// One line: why it failed, or what it waits for a person to do.
+    /// One line: why it failed or needed no change, or what it waits for a
+    /// person to do.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
     /// RFC 3339.
@@ -224,6 +225,9 @@ pub struct RunRow {
     /// Whether it can be tried again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_retry: bool,
+    /// Nothing works on it yet: it waits for its turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
 }
 
 fn is_zero(n: &u64) -> bool {

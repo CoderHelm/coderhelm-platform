@@ -52,8 +52,10 @@
  CoderHelm  ● Ready  Priya's MacBook
 ───────────────────────────────────────
 
- Nothing is running. The next ticket
- shows up here as soon as it starts.
+ Nothing is running, and this Mac is
+ ready.
+ 1 pull request to review: FERN-121
+ + start a ticket
 
  Recent
  ○ FERN-126  Keep the gift…   planned
@@ -69,6 +71,104 @@
 
 
 
+───────────────────────────────────────
+ enter look inside   ? help   q quit
+== no change
+ CoderHelm  ● Ready  Priya's MacBook
+───────────────────────────────────────
+
+ Nothing is running, and this Mac is
+ ready.
+ 1 pull request to review: FERN-121
+ + start a ticket
+
+ Recent
+ ○ FERN-126  Keep the gift…   planned
+ ✓ FERN-121  Show the…        PR #412
+▎✓ FERN-119  Round prices…    no change
+▎            The cart and checkout…
+ ✗ FERN-117  Load the size…   failed
+ ✓ FERN-112  配送日を商品ペ…  merged
+
+
+
+
+
+
+
+───────────────────────────────────────
+ enter look inside   ? help   q quit
+== earlier runs
+ CoderHelm  ● Ready  Priya's MacBook
+───────────────────────────────────────
+
+ Nothing is running, and this Mac is
+ ready.
+ 1 pull request to review: FERN-121
+ + start a ticket
+
+ Recent
+ ○ FERN-126  Keep the…      planned
+ ✓ FERN-121  Show the…      PR #412
+ ✓ FERN-119  Round prices…  no change
+▎            earlier run    tried again
+▎            The sandbox didn't start
+             earlier run    tried again
+ ✗ FERN-117  Load the…      failed
+ ✓ FERN-112  配送日を商品…  merged
+
+
+
+
+
+───────────────────────────────────────
+ enter look inside   ? help   q quit
+== one ticket
+ CoderHelm  ● Ready  Priya's MacBook
+───────────────────────────────────────
+
+ This Mac is ready. Nothing is running
+ and nothing waits for you.
+ + start a ticket
+
+ Recent
+▎✓ FERN-119  Round prices…    no change
+▎            The cart and checkout…
+
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────
+ enter look inside   ? help   q quit
+== queued
+ CoderHelm  ● Ready  Priya's MacBook
+───────────────────────────────────────
+
+ Nothing is running, and this Mac is
+ ready.
+ 1 ticket queued · 1 pull request to
+ review: FERN-121
+ + start a ticket
+
+ Queued  1
+▎FERN-140  Remember the last…    2m 00s
+▎○ Waiting for its turn
+
+ Recent
+ ○ FERN-126  Keep the gift…   planned
+ ✓ FERN-121  Show the…        PR #412
+ ✓ FERN-119  Round prices…    no change
+ ✗ FERN-117  Load the size…   failed
+ ✓ FERN-112  配送日を商品ペ…  merged
+
 
 
 ───────────────────────────────────────
@@ -82,16 +182,16 @@
  Run coderhelm claude-login
 ───────────────────────────────────────
 
- Nothing is running. The next ticket
- shows up here as soon as it starts.
+ Nothing is running.
+ 1 pull request to review: FERN-121
 
  Recent
  ○ FERN-126  Keep the gift…   planned
  ✓ FERN-121  Show the…        PR #412
  ✓ FERN-119  Round prices…    no change
 ▎✗ FERN-117  Load the size…   failed
+▎            The same test kept failing
  ✓ FERN-112  配送日を商品ペ…  merged
-
 
 
 
@@ -102,12 +202,12 @@
  CoderHelm  ● Ready  Priya's MacBook
 ───────────────────────────────────────
 
+ This Mac is ready. Nothing is running
+ and nothing waits for you.
  No tickets have run here yet. Assign
  one to yourself with the coderhelm
- label, and it shows up here as soon
- as it starts.
-
-
+ label, or start one here.
+ + start a ticket
 
 
 

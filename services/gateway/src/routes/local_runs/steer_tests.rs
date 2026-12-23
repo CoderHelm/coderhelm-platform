@@ -122,6 +122,41 @@ async fn runs_say_how_they_went_whose_they_are_and_where() {
     assert_eq!(rows(&state, &tok, "", false).await.len(), 4);
 }
 
+/// Why a run needed no change, and whether one only waits for its turn.
+#[tokio::test]
+async fn a_run_says_why_nothing_changed_and_whether_it_waits_for_its_turn() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let why = |t: &str| json!(json!({"reason": t, "checks": []}).to_string());
+    put_run(
+        &f,
+        "RUN1",
+        "no_change",
+        &[("no_change", why("The total already shows.\nMore."))],
+    );
+    put_run(
+        &f,
+        "RUN2",
+        "covered_by_pr",
+        &[("covered_by", why("Another change adds it"))],
+    );
+    put_run(&f, "RUN3", "no_change", &[]);
+    let there = [
+        ("executor", json!("local")),
+        ("runner_machine", json!("Priya's MacBook")),
+    ];
+    let with = |state: &str| [&there[..], &[("local_state", json!(state))]].concat();
+    put_run(&f, "RUN4", "running", &with("queued"));
+    put_run(&f, "RUN5", "running", &with("running"));
+    put_run(&f, "RUN6", "pending", &[]);
+    let r = rows(&state, &tok, "RUN1,RUN2,RUN3,RUN4,RUN5,RUN6", false).await;
+    assert_eq!(r[0]["reason"], "The total already shows.");
+    assert_eq!(r[1]["reason"], "Another change adds it");
+    assert!(r[2]["reason"].is_null());
+    let waits: Vec<bool> = r.iter().map(|x| x["queued"] == true).collect();
+    assert_eq!(waits, [false, false, false, true, false, true]);
+}
+
 async fn cancel(state: &AppState, tok: &str, run: &str) -> (StatusCode, Value) {
     read(steer::cancel(State(state.clone()), bearer(tok), Path(run.into())).await).await
 }

@@ -52,16 +52,16 @@
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────
 
- Nothing is running. The next ticket shows up here as soon
- as it starts.
+ Nothing is running, and this Mac is ready.
+ 1 pull request to review: FERN-121
+ + start a ticket
 
  Recent
- ○ FERN-126  Keep the gift note when…   planned      3m ago
-▎✓ FERN-121  Show the delivery date…    PR #412      1h ago
- ✓ FERN-119  Round prices the same…     no change    2h ago
- ✗ FERN-117  Load the size chart…       failed       5h ago
- ✓ FERN-112  配送日を商品ページに表示…  merged       1d ago
-
+ ○ FERN-126  Keep the gift note when an…  planned
+▎✓ FERN-121  Show the delivery date on…   PR #412
+ ✓ FERN-119  Round prices the same way…   no change  3 runs
+ ✗ FERN-117  Load the size chart…         failed
+ ✓ FERN-112  配送日を商品ページに表示す…  merged
 
 
 
@@ -73,6 +73,106 @@
 
 ───────────────────────────────────────────────────────────
  enter look inside   s say   o web page   ? help   q quit
+== no change
+ CoderHelm  ● Ready  Priya's MacBook · Fernway
+───────────────────────────────────────────────────────────
+
+ Nothing is running, and this Mac is ready.
+ 1 pull request to review: FERN-121
+ + start a ticket
+
+ Recent
+ ○ FERN-126  Keep the gift note when an…  planned
+ ✓ FERN-121  Show the delivery date on…   PR #412
+▎✓ FERN-119  Round prices the same way…   no change  3 runs
+▎            The cart and checkout already round with the…
+ ✗ FERN-117  Load the size chart…         failed
+ ✓ FERN-112  配送日を商品ページに表示す…  merged
+
+
+
+
+
+
+
+
+───────────────────────────────────────────────────────────
+ enter look inside   e earlier runs   ? help   q quit
+== earlier runs
+ CoderHelm  ● Ready  Priya's MacBook · Fernway
+───────────────────────────────────────────────────────────
+
+ Nothing is running, and this Mac is ready.
+ 1 pull request to review: FERN-121
+ + start a ticket
+
+ Recent
+ ○ FERN-126  Keep the gift note when…   planned
+ ✓ FERN-121  Show the delivery date…    PR #412
+ ✓ FERN-119  Round prices the same…     no change    3 runs
+▎            earlier run                tried again
+▎            The sandbox didn't start
+             earlier run                tried again
+ ✗ FERN-117  Load the size chart…       failed
+ ✓ FERN-112  配送日を商品ページに表示…  merged
+
+
+
+
+
+
+───────────────────────────────────────────────────────────
+ enter look inside   e hide earlier runs   ? help   q quit
+== one ticket
+ CoderHelm  ● Ready  Priya's MacBook · Fernway
+───────────────────────────────────────────────────────────
+
+ This Mac is ready. Nothing is running and nothing waits
+ for you.
+ + start a ticket
+
+ Recent
+▎✓ FERN-119  Round prices the same way…   no change  3 runs
+▎            The cart and checkout already round with the…
+
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────────────────────────
+ enter look inside   e earlier runs   ? help   q quit
+== queued
+ CoderHelm  ● Ready  Priya's MacBook · Fernway
+───────────────────────────────────────────────────────────
+
+ Nothing is running, and this Mac is ready.
+ 1 ticket queued · 1 pull request to review: FERN-121
+ + start a ticket
+
+ Queued  1
+▎FERN-140  Remember the last size a shopper picked   2m 00s
+▎○ Waiting for its turn
+
+ Recent
+ ○ FERN-126  Keep the gift note when an…  planned
+ ✓ FERN-121  Show the delivery date on…   PR #412
+ ✓ FERN-119  Round prices the same way…   no change  3 runs
+ ✗ FERN-117  Load the size chart…         failed
+ ✓ FERN-112  配送日を商品ページに表示す…  merged
+
+
+
+
+
+───────────────────────────────────────────────────────────
+ enter look inside   s say   x cancel   ? help   q quit
 == not ready
  CoderHelm  ● Not ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────
@@ -82,16 +182,16 @@
  Run coderhelm claude-login
 ───────────────────────────────────────────────────────────
 
- Nothing is running. The next ticket shows up here as soon
- as it starts.
+ Nothing is running.
+ 1 pull request to review: FERN-121
 
  Recent
- ○ FERN-126  Keep the gift note when…   planned      3m ago
- ✓ FERN-121  Show the delivery date…    PR #412      1h ago
- ✓ FERN-119  Round prices the same…     no change    2h ago
-▎✗ FERN-117  Load the size chart…       failed       5h ago
- ✓ FERN-112  配送日を商品ページに表示…  merged       1d ago
-
+ ○ FERN-126  Keep the gift note when an…  planned
+ ✓ FERN-121  Show the delivery date on…   PR #412
+ ✓ FERN-119  Round prices the same way…   no change  3 runs
+▎✗ FERN-117  Load the size chart…         failed
+▎            The same test kept failing
+ ✓ FERN-112  配送日を商品ページに表示す…  merged
 
 
 
@@ -102,11 +202,11 @@
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────
 
+ This Mac is ready. Nothing is running and nothing waits
+ for you.
  No tickets have run here yet. Assign one to yourself with
- the coderhelm label, and it shows up here as soon as it
- starts.
-
-
+ the coderhelm label, or start one here.
+ + start a ticket
 
 
 
