@@ -374,6 +374,8 @@ fn daemon_run(once: bool) -> i32 {
     // Rounds a crash or reboot left: their work goes up first, then they
     // finish (`checkpoint::salvage_all`).
     crate::checkpoint::salvage_all(&api, &cfg.device_id, &[], true);
+    // No round is held yet: skill copies still here are from one that died.
+    home::clear_setup_dir();
     let salvaging = Arc::new(AtomicBool::new(false));
     let mut last_salvage = Instant::now();
     let mut awake = crate::awake::Awake::default();

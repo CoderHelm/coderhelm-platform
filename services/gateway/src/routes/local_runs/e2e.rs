@@ -3128,7 +3128,10 @@ async fn the_install_command_works_in_a_new_terminal() {
     let mut agent = w.runner_at(&installed, &["daemon"]).spawn().unwrap();
     let status_file = w.home().join(".coderhelm/state/status.json");
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(30)
+    // The first report comes after the agent's update check, its first look
+    // at the machine and one long poll (`LONG_POLL_SECS`): a slow machine
+    // needs room beyond those.
+    while started.elapsed() < Duration::from_secs(runner_api::LONG_POLL_SECS + 95)
         && !std::fs::read_to_string(&status_file)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -3273,7 +3276,10 @@ async fn send_a_test_reaches_the_real_runner_and_says_what_macos_did() {
     let mut agent = daemon.spawn().unwrap();
     let status_file = w.home().join(".coderhelm/state/status.json");
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(30)
+    // The first report comes after the agent's update check, its first look
+    // at the machine and one long poll (`LONG_POLL_SECS`): a slow machine
+    // needs room beyond those.
+    while started.elapsed() < Duration::from_secs(runner_api::LONG_POLL_SECS + 95)
         && !std::fs::read_to_string(&status_file)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())

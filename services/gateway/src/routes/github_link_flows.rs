@@ -292,10 +292,12 @@ async fn a_failed_personal_link_goes_back_to_the_page_with_the_reason_and_change
 #[tokio::test]
 async fn the_start_carries_the_purpose_and_the_page_in_the_state_bound_cookie() {
     let w = world().await;
+    // One session for the whole test: each call signs a new one, dated now.
+    let session = w.session();
     let res = w
         .get(
             "/auth/github?purpose=user_link&return_to=%2Fforyou%2F%3Ftab%3Dsprint",
-            &w.session(),
+            &session,
         )
         .await;
     let to = url::Url::parse(&location(&res)).unwrap();
@@ -320,13 +322,13 @@ async fn the_start_carries_the_purpose_and_the_page_in_the_state_bound_cookie() 
     // The session the person pressed Link with rides in the sealed intent.
     assert_eq!(
         i.session.as_deref(),
-        Some(w.session().trim_start_matches("__Host-coderhelm_session="))
+        Some(session.trim_start_matches("__Host-coderhelm_session="))
     );
     // Another site is never a return page: dropped.
     let res = w
         .get(
             "/auth/github?purpose=user_link&return_to=https%3A%2F%2Fevil.example%2F",
-            &w.session(),
+            &session,
         )
         .await;
     let cookie = set_cookie_named(&res, link_intent::COOKIE).expect("purpose still sealed");
