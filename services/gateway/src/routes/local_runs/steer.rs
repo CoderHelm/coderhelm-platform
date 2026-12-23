@@ -483,7 +483,7 @@ pub async fn say(
             run_id: s.run_id,
             route: s.route,
             followup_run_id: s.followup_run_id,
-            message: s.message.waiting().then(|| runner_api::steer::Steer {
+            message: s.message.waiting().then_some(runner_api::steer::Steer {
                 id: s.message.id,
                 at: s.message.at,
                 by_name: s.message.by_name,
