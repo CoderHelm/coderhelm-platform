@@ -1003,19 +1003,22 @@ impl SetupUsed {
             && self.project.is_none()
     }
 
-    /// The things used, in plain words ("the acme-migrations skill").
+    /// The things used, in plain words ("the acme-migrations skill"), for
+    /// readers other than the person. Everything of theirs is on by
+    /// default, so a server that wasn't called isn't named, and many skills
+    /// are a number.
     pub fn things(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for s in &self.skills {
-            out.push(format!("the {} skill", s.name));
-        }
-        for a in &self.agents {
-            out.push(format!("the {} helper agent", a.name));
+        for (items, what) in [(&self.skills, "skill"), (&self.agents, "helper agent")] {
+            match items.len() {
+                0..=3 => out.extend(items.iter().map(|i| format!("the {} {what}", i.name))),
+                n => out.push(format!("{n} {what}s")),
+            }
         }
         for m in &self.mcp {
             let calls: u32 = m.tools.iter().map(|t| t.calls).sum();
             out.push(match calls {
-                0 => format!("the {} MCP server (not called)", m.server),
+                0 => continue,
                 1 => format!("the {} MCP server (1 call)", m.server),
                 n => format!("the {} MCP server ({n} calls)", m.server),
             });
@@ -1099,7 +1102,8 @@ impl SetupUsed {
     /// setup: the acme-migrations skill and … The cloud and the reviewer
     /// don't have these." No contents, no laptop details.
     pub fn unverified_line(&self, person: &str) -> Option<String> {
-        if self.is_empty() {
+        let things = self.things();
+        if things.is_empty() {
             return None;
         }
         let who = crate::review::first_name(person);
@@ -1112,14 +1116,14 @@ impl SetupUsed {
         };
         Some(format!(
             "Used from {who} setup: {}. The cloud and the reviewer don't have these.",
-            and_list(&self.things())
+            and_list(&things)
         ))
     }
 
     /// What CoderHelm's reviewer is told, so it knows what it can't
     /// reproduce.
     pub fn reviewer_line(&self) -> String {
-        if self.is_empty() {
+        if self.things().is_empty() {
             return String::new();
         }
         format!(
@@ -1132,7 +1136,7 @@ impl SetupUsed {
     /// Dana's acme-migrations skill and … You don't have them." The items'
     /// contents are the person's and are never copied to the cloud.
     pub fn cloud_brief_line(&self, person: &str) -> String {
-        if self.is_empty() {
+        if self.things().is_empty() {
             return String::new();
         }
         let who = crate::review::first_name(person);
@@ -1656,6 +1660,24 @@ mod tests {
         assert!(u
             .cloud_brief_line("Dana Ortiz")
             .starts_with("The earlier rounds used Dana's own setup: the acme-migrations skill"));
+        // On and never called: the person's own page says it, no other
+        // reader does. Many skills are a number.
+        let quiet = SetupUsed {
+            mcp: vec![UsedMcp {
+                server: "orders-db".into(),
+                tools: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        assert!(quiet.run_page_line().contains("orders-db"));
+        assert!(quiet.unverified_line("Dana Ortiz").is_none());
+        assert_eq!(quiet.reviewer_line(), "");
+        assert_eq!(quiet.cloud_brief_line("Dana Ortiz"), "");
+        let many = SetupUsed {
+            skills: vec![u.skills[0].clone(); 4],
+            ..quiet
+        };
+        assert_eq!(many.things(), ["4 skills"]);
         assert!(SetupUsed::default().unverified_line("Dana").is_none());
         assert_eq!(SetupUsed::default().cloud_brief_line("Dana"), "");
         let v = json!({"item": {"kind": "setup_used", "setup_used": serde_json::to_value(&u).unwrap()}});

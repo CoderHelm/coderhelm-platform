@@ -1907,40 +1907,6 @@
         }
       }
     },
-    "/api/local-runs/machines/{device_id}/look": {
-      "post": {
-        "tags": [
-          "Local runs"
-        ],
-        "summary": "`POST /api/local-runs/machines/{device_id}/look`: the machine's owner\nopened its page, so its runner lists their connectors, servers and own\nsetup again at its next contact.",
-        "operationId": "look_at_machine",
-        "parameters": [
-          {
-            "name": "device_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "{looking: true}"
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/local-runs/machines/{device_id}/pause": {
       "post": {
         "tags": [
@@ -1978,6 +1944,40 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/machines/{device_id}/look": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/machines/{device_id}/look`: the machine's owner\nopened its page, so its runner lists their connectors, servers and own\nsetup again at its next contact.",
+        "operationId": "look_at_machine",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "{looking: true}"
           },
           "404": {
             "description": "",
