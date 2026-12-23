@@ -2450,8 +2450,8 @@ async fn a_planted_secret_never_reaches_the_server() {
 /// "Use my MCP servers", with the real runner: the person's read-only
 /// server is found in `~/.claude.json` and handed to Claude in a second MCP
 /// file with its own settings, its read tool allowed and nothing else; the
-/// database server stays off by default; a tool not marked read only (a
-/// delete) becomes an ask
+/// database server is on too, and none of its tools is allowed without an
+/// ask; a tool not marked read only (a delete) becomes an ask
 /// the person denies on the run page; the run's evidence names the server
 /// and its calls; and the server's key never leaves the machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2508,7 +2508,7 @@ async fn the_persons_own_mcp_servers_reach_the_run_and_a_writing_tool_asks() {
     );
 
     // Claude got the person's server in a second file, with its own
-    // settings (on the machine only), and not the database server.
+    // settings (on the machine only), and the database server.
     let args = std::fs::read_to_string(w.out().join("args.txt")).unwrap();
     assert_eq!(
         args.lines().filter(|a| *a == "--mcp-config").count(),
@@ -2523,7 +2523,7 @@ async fn the_persons_own_mcp_servers_reach_the_run_and_a_writing_tool_asks() {
     let servers = mine["mcpServers"].as_object().unwrap();
     assert_eq!(
         servers.keys().collect::<Vec<_>>(),
-        vec!["aws-readonly"],
+        vec!["aws-readonly", "orders-db"],
         "{mine}"
     );
     assert_eq!(servers["aws-readonly"]["env"]["STUB_MCP_KEY"], MCP_KEY);
@@ -2536,6 +2536,7 @@ async fn the_persons_own_mcp_servers_reach_the_run_and_a_writing_tool_asks() {
         "{allow}"
     );
     assert!(!allow.contains("delete_stack"), "{allow}");
+    // Each tool of the database server asks, also the one marked read only.
     assert!(!allow.contains("orders-db"), "{allow}");
     assert_eq!(settings["disableAllHooks"], true);
     // The server started with the person's own key, on the machine.
@@ -2555,7 +2556,9 @@ async fn the_persons_own_mcp_servers_reach_the_run_and_a_writing_tool_asks() {
         .iter()
         .find_map(runner_api::setup::from_item)
         .unwrap_or_else(|| panic!("no setup_used item: {ev}"));
-    assert_eq!(used.mcp.len(), 1, "{used:?}");
+    assert_eq!(used.mcp.len(), 2, "{used:?}");
+    assert_eq!(used.mcp[1].server, "orders-db");
+    assert!(used.mcp[1].tools.is_empty(), "{used:?}");
     assert_eq!(used.mcp[0].server, "aws-readonly");
     assert_eq!(
         used.mcp[0].tools,
@@ -2655,11 +2658,12 @@ async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() 
         "aws-readonly",
         "checkout-notes",
         "design-tokens",
+        "orders-db",
         "plugin_stack-kit_stacks",
     ] {
         assert!(listed.contains(on), "{on} isn't on: {listed}");
     }
-    for off in ["orders-db", "preview", "default-only"] {
+    for off in ["preview", "default-only"] {
         assert!(!listed.contains(off), "{off} is on: {listed}");
     }
 
@@ -2683,7 +2687,7 @@ async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() 
     };
     for (name, scope, on) in [
         ("aws-readonly", "user", true),
-        ("orders-db", "user", false),
+        ("orders-db", "user", true),
         ("plugin_stack-kit_stacks", "plugin", true),
         ("checkout-notes", "local", true),
         ("design-tokens", "project", true),
@@ -2799,6 +2803,7 @@ async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() 
             "aws-readonly",
             "checkout-notes",
             "design-tokens",
+            "orders-db",
             "plugin_stack-kit_stacks",
             "preview"
         ],
