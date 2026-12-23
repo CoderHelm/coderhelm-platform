@@ -230,6 +230,7 @@ fn message(
         run_id,
         asked: labeled,
         waited: 0,
+        missed: 0,
         person: own.then_some(person),
     })
 }
@@ -278,7 +279,8 @@ mod tests {
     use super::*;
 
     fn body() -> Value {
-        json!({"project_id": "00000000-1111", "slug": "acme-shop", "token": "expo-token-1"})
+        json!({"project_id": "00000000-1111", "slug": "acme-shop",
+            "build_profile": "dev-sim", "token": "expo-token-1"})
     }
 
     #[test]

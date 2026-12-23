@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deflateSync } from 'node:zlib';
-import { drawn, find, fillIn, holds, jsonOf, openPrompt, parseEnv, pickUpdate, textOf, updateLink } from './expo.mjs';
+import { drawn, find, fillIn, holds, jsonOf, openPrompt, parseEnv, pickBase, pickHead, sessionMinutes, textOf, updateLink } from './expo.mjs';
 
 const rect = (x, y, width, height) => ({ x, y, width, height });
 // A made-up shop's cart, in the shape the device client returns.
@@ -50,17 +50,35 @@ test("iOS's question before the first link is answered, and nothing else is", ()
   assert.equal(openPrompt(cart), null);
 });
 
-test("the pull request's update is of its head, the base's of the same runtime", () => {
+test("the pull request's update is of its head, the base's of the same runtime", async () => {
   const list = { currentPage: [
     { message: '"PR #7 (bbbbbbb)"', group: 'g3', platforms: 'android', runtimeVersion: '2' },
     { message: '"PR #7 (bbbbbbb)"', group: 'g2', platforms: 'android, ios', runtimeVersion: '2' },
     { message: '"PR #7 (aaaaaaa)"', group: 'g1', platforms: 'ios', runtimeVersion: '1' },
   ] };
-  assert.deepEqual(pickUpdate(list, 'pr-7', { head: 'bbbbbbbcccc' }), { group: 'g2', runtime: '2' });
-  assert.match(pickUpdate(list, 'pr-7', { head: 'ddddddd0000' }).why, /names the commit `ddddddd`/);
-  assert.deepEqual(pickUpdate(list, 'staging', { runtime: '1' }), { group: 'g1', runtime: '1' });
-  assert.match(pickUpdate(list, 'staging', { runtime: '9' }).why, /runtime 9/);
-  assert.match(pickUpdate({ currentPage: [] }, 'pr-7', { head: 'a' }).why, /no iOS update/);
+  // What Expo keeps with each group: one entry a platform.
+  const commit = { g1: 'eeeeeee1111', g2: 'fffffff2222' };
+  const view = async (g) => [{ platform: 'ios', gitCommitHash: commit[g] }];
+  const pick = (head, merge = '') => pickHead(list, 'pr-7', { head, commits: [head, merge].filter(Boolean) }, view);
+  // From the head itself, from GitHub's test merge, and by its message.
+  assert.deepEqual(await pick('eeeeeee1111'), { group: 'g1', runtime: '1' });
+  assert.deepEqual(await pick('ddddddd0000', 'fffffff2222'), { group: 'g2', runtime: '2' });
+  assert.deepEqual(await pick('bbbbbbbcccc'), { group: 'g2', runtime: '2' });
+  const none = await pick('ddddddd0000');
+  assert.match(none.why, /from the commit `ddddddd`/);
+  assert.equal(none.missing, true);
+  assert.equal((await pickHead({ currentPage: [] }, 'pr-7', { head: 'a' }, view)).missing, true);
+  assert.deepEqual(pickBase(list, 'staging', '1'), { group: 'g1', runtime: '1' });
+  assert.match(pickBase(list, 'staging', '9').why, /runtime 9/);
+  assert.match(pickBase({ currentPage: [] }, 'staging', '1').why, /no iOS update/);
+});
+
+test('the session fits in what the install left of the sandbox', () => {
+  const min = 60_000;
+  assert.equal(sessionMinutes(Infinity, 7, min), 7);
+  assert.equal(sessionMinutes(10 * min, 7, min), 7);
+  assert.equal(sessionMinutes(6 * min, 7, min), 4);
+  assert.equal(sessionMinutes(4 * min, 7, min), 0);
 });
 
 test('the answers of the command line are read past what surrounds them', () => {

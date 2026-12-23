@@ -30,6 +30,12 @@ const now = () => Date.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DEVICE_VERSION = '0.22.9';
 const TAG = 'coderhelm-ui-proof';
+// Updates whose commit is looked up, newest first.
+const MAX_VIEWS = 5;
+// Closing the app, ending the session and packing the frames.
+const CLOSE_MS = 30_000;
+// Fewer minutes than this show nothing: the session's start takes one.
+const MIN_SESSION = 3;
 
 // ── helpers (exported for expo.test.mjs) ───────────────────────────────────
 
@@ -59,17 +65,42 @@ export function jsonOf(text) {
   return null;
 }
 
-/** The newest iOS update of a branch: the pull request's must name the head
- *  commit (an older one would prove another change), the base's must run on
- *  the same runtime. Returns { group, runtime } or { why }. */
-export function pickUpdate(list, branch, { head = '', runtime = '' } = {}) {
-  const all = ((list && list.currentPage) || []).filter((u) => /\bios\b/.test(String(u.platforms)) && !u.isRollBackToEmbedded);
-  if (!all.length) return { why: `no iOS update is published on the EAS Update branch \`${branch}\`` };
+const iosOf = (list) => ((list && list.currentPage) || []).filter((u) => /\bios\b/.test(String(u.platforms)) && !u.isRollBackToEmbedded);
+const noneOn = (branch) => `no iOS update is published on the EAS Update branch \`${branch}\``;
+
+/** The pull request's update: the newest published from its head commit (an
+ *  older one would prove another change). `view` reads the commit Expo keeps
+ *  with a group. A workflow on `pull_request` publishes from GitHub's test
+ *  merge, so that commit counts too, and so does a message naming the head:
+ *  GitHub makes the merge again when the base moves. Returns { group,
+ *  runtime }, or { why, missing } when none is published yet. */
+export async function pickHead(list, branch, { head, commits = [] }, view) {
+  const all = iosOf(list);
+  if (!all.length) return { why: noneOn(branch), missing: true };
   const short = head.slice(0, 7);
-  const got = all.find((u) => (!head || String(u.message).includes(short)) && (!runtime || u.runtimeVersion === runtime));
-  if (got) return { group: got.group, runtime: got.runtimeVersion };
-  if (head) return { why: `no update on \`${branch}\` names the commit \`${short}\` in its message` };
+  for (const u of all.slice(0, MAX_VIEWS)) {
+    const named = String(u.message).includes(short);
+    const from = named ? [] : [].concat(await view(u.group)).map((x) => x && x.gitCommitHash);
+    if (named || from.some((c) => c && commits.includes(c))) return { group: u.group, runtime: u.runtimeVersion };
+  }
+  return { why: `no update on \`${branch}\` was published from the commit \`${short}\``, missing: true };
+}
+
+/** The base's update: its newest on the pull request's runtime. */
+export function pickBase(list, branch, runtime) {
+  const all = iosOf(list);
+  if (!all.length) return { why: noneOn(branch) };
+  const got = all.find((u) => u.runtimeVersion === runtime);
+  if (got) return { group: got.group, runtime };
   return { why: `no update on \`${branch}\` runs on the pull request's runtime ${runtime}` };
+}
+
+/** What the session may use of the time left before the sandbox stops, in
+ *  whole minutes: the frames' reading and the way out are kept back. 0 when
+ *  too little is left to show anything. */
+export function sessionMinutes(left, minutes, ocrMs) {
+  const m = Math.min(minutes, Math.floor((left - ocrMs - CLOSE_MS) / 60_000));
+  return m >= MIN_SESSION ? m : 0;
 }
 
 /** The link that opens an update in a development build. */
@@ -452,22 +483,23 @@ async function runLeg(env, sc, side, i, link, end) {
  *  is started: a missing one costs no simulator minutes. */
 async function resolveSides(env, x) {
   const list = (branch) => eas(env, ['update:list', '--branch', branch, '--limit', '25', '--json', '--non-interactive']);
-  const read = async (branch, o) => {
-    try { return pickUpdate(await list(branch), branch, o); } catch (e) { return { why: `\`${branch}\` couldn't be read (${e.message})` }; }
+  const view = (group) => eas(env, ['update:view', group, '--json']);
+  const read = async (branch, pick) => {
+    try { return await pick(await list(branch)); } catch (e) { return { why: `\`${branch}\` couldn't be read (${e.message})` }; }
   };
-  const head = await read(x.head_branch, { head: x.head });
+  const head = await read(x.head_branch, (l) => pickHead(l, x.head_branch, x, view));
   if (head.why) return { head, base: { why: 'the pull request has no update to compare it with' } };
-  const base = await read(x.base_branch, { runtime: head.runtime });
+  const base = await read(x.base_branch, (l) => pickBase(l, x.base_branch, head.runtime));
   const builds = await eas(env, ['build:list', '--platform', 'ios', '--build-profile', x.build_profile, '--runtime-version', head.runtime, '--status', 'finished', '--limit', '5', '--json', '--non-interactive']);
   const build = builds.find((b) => b.isForIosSimulator && b.appIdentifier);
   if (!build) return { head: { why: `no finished \`${x.build_profile}\` build for the simulator runs on the runtime ${head.runtime}` }, base };
   return { head, base, build: build.id, app: build.appIdentifier };
 }
 
-async function startSession(env, x, build) {
+async function startSession(env, x, build, minutes) {
   env.started = true;
   await eas(env, ['simulator:start', '--platform', 'ios', '--type', 'agent-device', '--package-version', DEVICE_VERSION, '--build-id', build,
-    '--name', x.session, '--tag', TAG, '--max-duration-minutes', String(x.minutes), '--max-idle-time-minutes', '3', '--json', '--non-interactive'], 240_000);
+    '--name', x.session, '--tag', TAG, '--max-duration-minutes', String(minutes), '--max-idle-time-minutes', '3', '--json', '--non-interactive'], 240_000);
   env.deviceEnv = { ...env.deviceEnv, ...parseEnv(readFileSync(join(env.project, '.env.eas-simulator'), 'utf8')) };
 }
 
@@ -492,7 +524,7 @@ async function redact(env, results) {
     }
   }
   if (!files.length) return;
-  const end = now() + env.cfg.budget.ocr_ms;
+  const end = Math.min(now() + env.cfg.budget.ocr_ms, env.endsAt - CLOSE_MS / 2);
   const ocr = await makeOcr();
   for (const [a, side] of files) {
     let hit = '';
@@ -540,6 +572,8 @@ export async function main() {
     openArgs: ['--platform', 'ios', ...(local ? ['--udid', local] : [])],
     deviceEnv: { AGENT_DEVICE_STATE_DIR: `${media}-state` },
     cut: [], dropped: [], started: false, prompted: false,
+    // Everything ends by then, the install before this driver included.
+    endsAt: x.ends_at || Infinity,
   };
   const t0 = now();
   const results = { sides: {}, scenarios: cfg.scenarios.map((s) => ({ criterion: s.criterion, sides: {} })), cut: env.cut, dropped: env.dropped, secs: 0 };
@@ -552,16 +586,24 @@ export async function main() {
       results.sides[side] = { how: 'none', why: scrub(why, env.held, cfg.patterns) };
       for (const sc of results.scenarios) if (!sc.sides[side]) sc.sides[side] = { ran: false, why: results.sides[side].why, assertions: [] };
     };
+    const minutes = sessionMinutes(env.endsAt - now(), x.minutes, cfg.budget.ocr_ms);
     if (at.head.why) {
+      if (at.head.missing) results.missing = true;
       not('head', at.head.why);
       not('base', at.base.why || 'the pull request could not be run');
+    } else if (!minutes) {
+      for (const side of ['head', 'base']) not(side, 'too little of the sandbox\'s time was left for a simulator session');
     } else {
       env.app = at.app;
-      if (!local) await startSession(env, x, at.build);
-      const total = now() + cfg.budget.total_ms;
+      if (minutes < x.minutes) env.cut.push(`the session had ${minutes} of its ${x.minutes} minutes: the sandbox's time ran short`);
+      const opened = now();
+      if (!local) await startSession(env, x, at.build, minutes);
+      // The session's own limit counts from its start.
+      const total = Math.min(now() + cfg.budget.total_ms, opened + minutes * 60_000 - 5_000);
+      const half = now() + (total - now()) / 2;
       for (const side of ['head', 'base']) {
         if (at[side].why) { not(side, at[side].why); continue; }
-        const end = Math.min(total, now() + (side === 'head' ? cfg.budget.side_ms : cfg.budget.total_ms));
+        const end = side === 'head' && !at.base.why ? half : total;
         const link = updateLink(x, at[side].group);
         try {
           await openApp(env, link, Math.min(90_000, Math.max(1000, end - now())));

@@ -8,13 +8,16 @@
 //! - [`run`]: reads the pull request, waits for its other checks (one of them
 //!   publishes the update the proof opens), claims the head, has the model
 //!   write the steps and runs CoderHelm's driver in the sandbox. A head is
-//!   proved once; adding the label again proves it again.
+//!   proved once; adding the label again proves it again. One proof runs at a
+//!   time on a pull request ([`claim`]), and a head whose update isn't
+//!   published yet is tried again ([`missing_again`]).
 //! - A pull request a person opened has no run: its label or a push to it
 //!   queues the proof, the check carries the frames and one comment says how
 //!   it went ([`tell_person`]).
 
 use std::collections::HashMap;
 
+use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::AttributeValue;
 use common::e2e_proof::Criterion;
 use common::messages::{ExpoProofMessage, WorkerMessage};
@@ -36,6 +39,10 @@ const MAX_DIFF: usize = 24_000;
 /// How long an ask waits for the head's checks, and how many times.
 const WAIT_SECS: i32 = 5 * 60;
 const MAX_WAITS: u32 = 12;
+/// How many more times a head is tried when its update isn't there yet.
+const MAX_MISSES: u32 = 3;
+/// What the sandbox keeps, after the driver, to send its files back.
+const UPLOAD_SECS: u64 = 20;
 /// How long a person's pull request keeps which head was proved.
 const CLAIM_DAYS: i64 = 90;
 /// The comment kept on a person's pull request.
@@ -103,6 +110,7 @@ pub(crate) async fn queue_due(state: &WorkerState, c: &Candidate, head: &str) {
         run_id: c.run_id.clone(),
         asked: false,
         waited: 0,
+        missed: 0,
         person: None,
     };
     send(state, msg, 0).await;
@@ -136,24 +144,68 @@ fn wait_again(msg: &ExpoProofMessage) -> Option<ExpoProofMessage> {
     })
 }
 
-/// Claims `head` for one proof, so two messages never start two sessions.
-/// `asked`: a person added the label, which proves a head again; `kept` is
-/// the claim that ask saw, and only one ask replaces it.
-async fn claim(state: &WorkerState, c: &Candidate, head: &str, asked: bool) -> bool {
-    let stamp = if asked {
+/// The ask to send again when another proof of the pull request is running.
+/// It is no longer an ask to prove the same head twice: once that proof
+/// ends, only a head pushed since is left to prove.
+fn after_running(msg: &ExpoProofMessage) -> Option<ExpoProofMessage> {
+    wait_again(msg).map(|m| ExpoProofMessage { asked: false, ..m })
+}
+
+/// The ask to send again when the head's update wasn't published yet.
+fn missing_again(msg: &ExpoProofMessage) -> Option<ExpoProofMessage> {
+    (msg.missed < MAX_MISSES).then(|| ExpoProofMessage {
+        missed: msg.missed + 1,
+        ..msg.clone()
+    })
+}
+
+/// What a claim answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    /// This proof runs, its lease held until then.
+    Taken(i64),
+    /// Another proof of the pull request is running.
+    Running,
+    /// The head has its proof.
+    Proved,
+}
+
+/// The claim's value for a head whose update wasn't published.
+fn missing_mark(head: &str) -> String {
+    format!("{head}@missing")
+}
+
+/// What a claim writes, the value it compares the one kept with (`:c`), and
+/// how. A lease that ran out is a proof that was cut off, so its head is
+/// free whatever is kept.
+fn claim_rule(msg: &ExpoProofMessage, head: &str, minute: i64) -> (String, String, String) {
+    let (value, compared, free) = if msg.missed > 0 {
+        // Only while the head still waits for its update: a proof asked for
+        // since may have found it.
+        (head.to_string(), missing_mark(head), "#f = :c")
+    } else if msg.asked {
         // One ask a minute: a label's event delivered twice is one ask.
-        format!("{head}@{}", chrono::Utc::now().timestamp() / 60)
+        let v = format!("{head}@{minute}");
+        (v.clone(), v, "(attribute_not_exists(#f) OR #f <> :c)")
     } else {
-        head.to_string()
+        (
+            head.to_string(),
+            head.to_string(),
+            "(attribute_not_exists(#f) OR NOT begins_with(#f, :c))",
+        )
     };
-    let cond = if asked {
-        "attribute_not_exists(#f) OR #f <> :v"
-    } else {
-        "attribute_not_exists(#f) OR NOT begins_with(#f, :v)"
-    };
+    let cond = format!("(attribute_not_exists(#l) AND {free}) OR #l < :now");
+    (value, compared, cond)
+}
+
+/// An update of the record that keeps the pull request's claim: the run's,
+/// or one of its own for a person's.
+fn claim_record(
+    state: &WorkerState,
+    c: &Candidate,
+) -> aws_sdk_dynamodb::operation::update_item::builders::UpdateItemFluentBuilder {
     let update = state.dynamo.update_item();
-    let update = if c.run_id.is_empty() {
-        let until = chrono::Utc::now().timestamp() + CLAIM_DAYS * 86_400;
+    if c.run_id.is_empty() {
         update
             .table_name(&state.config.settings_table_name)
             .key("pk", attr_s(&c.team_id))
@@ -161,23 +213,80 @@ async fn claim(state: &WorkerState, c: &Candidate, head: &str, asked: bool) -> b
                 "sk",
                 attr_s(&expo::person_sk(&format!("{}/{}", c.owner, c.repo), c.pr)),
             )
-            .update_expression("SET #f = :v, #t = :t")
-            .expression_attribute_names("#t", "ttl")
-            .expression_attribute_values(":t", AttributeValue::N(until.to_string()))
     } else {
         update
             .table_name(&state.config.runs_table_name)
             .key("team_id", attr_s(&c.team_id))
             .key("run_id", attr_s(&c.run_id))
-            .update_expression("SET #f = :v")
-    };
-    update
+    }
+}
+
+/// Claims `head` for one proof, one at a time on a pull request, so two
+/// messages never have two simulators running.
+async fn claim(state: &WorkerState, c: &Candidate, head: &str, msg: &ExpoProofMessage) -> Claim {
+    let now = chrono::Utc::now().timestamp();
+    let until = now + expo::LEASE_SECS;
+    let n = |v: i64| AttributeValue::N(v.to_string());
+    let (value, compared, cond) = claim_rule(msg, head, now / 60);
+    let mut update = claim_record(state, c)
         .condition_expression(cond)
         .expression_attribute_names("#f", expo::CLAIM_FIELD)
-        .expression_attribute_values(":v", attr_s(&stamp))
+        .expression_attribute_names("#l", expo::LEASE_FIELD)
+        .expression_attribute_values(":v", attr_s(&value))
+        .expression_attribute_values(":c", attr_s(&compared))
+        .expression_attribute_values(":l", n(until))
+        .expression_attribute_values(":now", n(now));
+    update = if c.run_id.is_empty() {
+        update
+            .update_expression("SET #f = :v, #l = :l, #t = :t")
+            .expression_attribute_names("#t", "ttl")
+            .expression_attribute_values(":t", n(now + CLAIM_DAYS * 86_400))
+    } else {
+        update.update_expression("SET #f = :v, #l = :l")
+    };
+    let sent = update
+        .return_values_on_condition_check_failure(
+            aws_sdk_dynamodb::types::ReturnValuesOnConditionCheckFailure::AllOld,
+        )
         .send()
-        .await
-        .is_ok()
+        .await;
+    let Err(e) = sent else {
+        return Claim::Taken(until);
+    };
+    match e.as_service_error() {
+        Some(UpdateItemError::ConditionalCheckFailedException(kept))
+            if kept
+                .item()
+                .is_some_and(|i| i.contains_key(expo::LEASE_FIELD)) =>
+        {
+            Claim::Running
+        }
+        Some(UpdateItemError::ConditionalCheckFailedException(_)) => Claim::Proved,
+        _ => {
+            warn!(run_id = %c.run_id, pr = c.pr, error = %e, "Simulator proof: could not claim the head");
+            Claim::Proved
+        }
+    }
+}
+
+/// Ends the lease taken until `until`; `missing` keeps that the head still
+/// waits for its update.
+async fn release(state: &WorkerState, c: &Candidate, head: &str, until: i64, missing: bool) {
+    let mut update = claim_record(state, c)
+        .condition_expression("#l = :mine")
+        .expression_attribute_names("#l", expo::LEASE_FIELD)
+        .expression_attribute_values(":mine", AttributeValue::N(until.to_string()));
+    update = if missing {
+        update
+            .update_expression("SET #f = :m REMOVE #l")
+            .expression_attribute_names("#f", expo::CLAIM_FIELD)
+            .expression_attribute_values(":m", attr_s(&missing_mark(head)))
+    } else {
+        update.update_expression("REMOVE #l")
+    };
+    if let Err(e) = update.send().await {
+        warn!(run_id = %c.run_id, pr = c.pr, error = %e, "Simulator proof: could not end the lease");
+    }
 }
 
 /// A person's pull request as the passes read a run's: the same record with
@@ -233,7 +342,7 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
         return;
     }
     let proved = State::from_json(&c.ui_proof).is_some_and(|s| s.settled(&head));
-    if proved && !msg.asked {
+    if proved && !msg.asked && msg.missed == 0 {
         return;
     }
     // A push since has a message of its own.
@@ -280,30 +389,80 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
         if let Some(again) = wait_again(msg) {
             send(state, again, WAIT_SECS).await;
         } else if msg.person.is_some() {
-            st.why = "the other checks were still running after an hour; add the label again \
-                      once they finish"
+            st.why = "it had no finished checks after an hour, and one of them publishes the \
+                      update; add the label again once they finish"
                 .into();
             tell_person(&github, &c, &st, None).await;
         }
         return;
     }
-    if !claim(state, &c, &head, msg.asked).await {
-        return;
-    }
+    let until = match claim(state, &c, &head, msg).await {
+        Claim::Taken(until) => until,
+        Claim::Running => {
+            info!(run_id = %c.run_id, pr = c.pr, "Simulator proof: another one is running");
+            if let Some(again) = after_running(msg) {
+                send(state, again, WAIT_SECS).await;
+            }
+            return;
+        }
+        Claim::Proved => return,
+    };
+    let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let (merge, head_ref) = (s(&pr["merge_commit_sha"]), s(&pr["head"]["ref"]));
+    let base_ref = st.base_ref.clone();
+    let pull = expo::Pull {
+        number: c.pr,
+        head: &head,
+        merge: &merge,
+        head_ref: &head_ref,
+        base_ref: &base_ref,
+    };
     if msg.person.is_some() {
         let criteria = person_criteria(state, &c.team_id, &pr).await;
-        prove(state, &github, &c, &e, &item, criteria, &mut st, deadline).await;
+        let missing = prove(
+            state, &github, &c, &e, &item, criteria, &mut st, deadline, pull,
+        )
+        .await;
+        if missing && try_again(state, &c, &head, until, msg).await {
+            return;
+        }
         let check = super::ui_proof::check(&github, &c.owner, &c.repo, &st, "").await;
         tell_person(&github, &c, &st, check).await;
+        release(state, &c, &head, until, missing).await;
         return;
     }
     st.required = super::preview::load_access(state, &c.team_id, &repo)
         .await
         .is_some_and(|(a, _)| a.ui_proof_required);
     let criteria = super::e2e_proof::criteria_of(state, &c.team_id, &c.run_id).await;
-    prove(state, &github, &c, &e, &item, criteria, &mut st, deadline).await;
+    let missing = prove(
+        state, &github, &c, &e, &item, criteria, &mut st, deadline, pull,
+    )
+    .await;
+    if missing && try_again(state, &c, &head, until, msg).await {
+        return;
+    }
     super::ui_proof::save(state, &c.team_id, &c.run_id, &st).await;
     report(state, &github, &c, &st).await;
+    release(state, &c, &head, until, missing).await;
+}
+
+/// Leaves a head whose update isn't published for another try, and whether
+/// one is left. Nothing is said until the last.
+async fn try_again(
+    state: &WorkerState,
+    c: &Candidate,
+    head: &str,
+    until: i64,
+    msg: &ExpoProofMessage,
+) -> bool {
+    let Some(again) = missing_again(msg) else {
+        return false;
+    };
+    info!(run_id = %c.run_id, pr = c.pr, missed = again.missed, "Simulator proof: the head's update isn't published yet");
+    release(state, c, head, until, true).await;
+    send(state, again, WAIT_SECS).await;
+    true
 }
 
 /// What a person's pull request is to show, its ticket read only when the
@@ -367,7 +526,8 @@ async fn report(state: &WorkerState, github: &GitHubClient, c: &Candidate, st: &
     }
 }
 
-/// Fills `st` with the proof; whatever stops it is said in `st.why`.
+/// Fills `st` with the proof; whatever stops it is said in `st.why`. True
+/// when what stopped it is the head's update not being published yet.
 #[allow(clippy::too_many_arguments)]
 async fn prove(
     state: &WorkerState,
@@ -378,7 +538,8 @@ async fn prove(
     criteria: Vec<Criterion>,
     st: &mut State,
     deadline: std::time::Instant,
-) {
+    pull: expo::Pull<'_>,
+) -> bool {
     let repo = format!("{}/{}", c.owner, c.repo);
     let head = st.head.clone();
     let changed = match github
@@ -392,7 +553,7 @@ async fn prove(
                 "the change couldn't be read from GitHub ({})",
                 common::truncate_str(&e.to_string(), 120)
             );
-            return;
+            return false;
         }
     };
     let paths: Vec<String> = changed
@@ -404,23 +565,23 @@ async fn prove(
     let reach = ui::screens::reach(graph.as_ref(), &repo, &paths);
     if !reach.any() {
         st.why = reach.line();
-        return;
+        return false;
     }
     st.screen = true;
     if criteria.is_empty() {
         st.why = "the ticket and the plan name no criterion a person sees to show".into();
-        return;
+        return false;
     }
     let secrets = match secrets(state, &c.team_id, &repo, item).await {
         Ok(s) => s,
         Err(why) => {
             st.why = why;
-            return;
+            return false;
         }
     };
     if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
         st.why = "this install has no sandbox to run the driver in".into();
-        return;
+        return false;
     }
     // The steps, written by the model.
     let design = if c.run_id.is_empty() {
@@ -440,7 +601,7 @@ async fn prove(
             Ok(v) => v,
             Err(why) => {
                 st.why = why;
-                return;
+                return false;
             }
         };
     let (written, cuts) = expo::read(&answer, &criteria);
@@ -460,25 +621,35 @@ async fn prove(
             why: "no criterion could be written as steps on a simulator".into(),
             ..Default::default()
         };
-        return;
+        return false;
     }
     // The driver, in the sandbox.
     let cfg = expo::config(e, scenarios.clone(), &st.base_ref);
+    let stops =
+        crate::clients::sandbox::poll_until(crate::clients::sandbox::step_deadline(Some(deadline)));
+    let left = stops
+        .saturating_duration_since(std::time::Instant::now())
+        .saturating_sub(std::time::Duration::from_secs(UPLOAD_SECS));
+    let ends_at = chrono::Utc::now().timestamp_millis() + left.as_millis() as i64;
+    let config = match expo::config_json(&cfg, e, &pull, ends_at) {
+        Ok(v) => v,
+        Err(why) => {
+            st.why = why;
+            return false;
+        }
+    };
     let source = match super::skill_run::pack(&[
         ("expo.mjs".to_string(), DRIVER.to_string()),
         (
             "driver.mjs".to_string(),
             super::ui_proof::DRIVER.to_string(),
         ),
-        (
-            "config.json".to_string(),
-            expo::config_json(&cfg, e, c.pr, &head),
-        ),
+        ("config.json".to_string(), config),
     ]) {
         Ok(b) => b,
         Err(e) => {
             st.why = format!("the driver couldn't be packed ({e})");
-            return;
+            return false;
         }
     };
     let sandbox = crate::clients::sandbox::SandboxClient::new(
@@ -488,7 +659,8 @@ async fn prove(
         &state.config.sandbox_bucket_name,
         &state.config.sandbox_project_name,
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, &c.team_id).await);
+    .with_egress(crate::agent::policy::sandbox_egress(state, &c.team_id).await)
+    .with_setup(expo::setup_command());
     let key = format!(
         "{}-expo-proof-{}",
         if c.run_id.is_empty() {
@@ -499,13 +671,12 @@ async fn prove(
         head.get(..12).unwrap_or(&head)
     );
     let bundle = secrets.bundle();
-    let cmd = expo::command();
     let out = sandbox
         .run_script(
             crate::clients::sandbox::ScriptRun {
                 key: &key,
                 source,
-                cmd: &cmd,
+                cmd: expo::COMMAND,
                 secret: Some(bundle.as_str()),
                 hosts: expo::HOSTS.iter().map(|h| h.to_string()).collect(),
                 max_files: crate::clients::sandbox::MAX_SCRIPT_FILES,
@@ -526,14 +697,14 @@ async fn prove(
                 "the driver didn't run in the sandbox ({})",
                 common::truncate_str(&hide(o.output.lines().last().unwrap_or("")), 160)
             );
-            return;
+            return false;
         }
         Err(e) => {
             st.why = format!(
                 "the sandbox couldn't run the driver ({})",
                 hide(&e.to_string())
             );
-            return;
+            return false;
         }
     };
     let results: serde_json::Value = out
@@ -552,8 +723,13 @@ async fn prove(
     st.dropped.extend(r.dropped.clone());
     st.secs = r.secs;
     st.criteria = drv::proofs(&scenarios, &r, &none);
+    let missing = results["missing"].as_bool() == Some(true);
+    if missing {
+        st.why = hide(&r.head.why);
+    }
     keep_frames(github, c, st, &out.files).await;
     info!(run_id = %c.run_id, pr = c.pr, criteria = st.criteria.len(), secs = st.secs, "Simulator proof made");
+    missing
 }
 
 /// Keeps the frames on CoderHelm's own screenshots ref and links them.
@@ -634,6 +810,44 @@ mod tests {
         };
         assert!(wait_again(&push).is_some());
         assert_eq!(MAX_WAITS as i32 * WAIT_SECS, 3600);
+    }
+
+    #[test]
+    fn a_label_added_again_while_a_proof_runs_never_proves_the_head_twice() {
+        let label = ExpoProofMessage {
+            asked: true,
+            person: Some(Default::default()),
+            ..Default::default()
+        };
+        let again = after_running(&label).unwrap();
+        assert_eq!((again.asked, again.waited), (false, 1));
+        // Every claim waits for the one running, unless it was cut off.
+        for m in [&label, &again, &missing_again(&label).unwrap()] {
+            let (_, _, cond) = claim_rule(m, "abc", 5);
+            assert!(cond.starts_with("(attribute_not_exists(#l) AND "), "{cond}");
+            assert!(cond.ends_with(") OR #l < :now"), "{cond}");
+        }
+        let (value, compared, cond) = claim_rule(&label, "abc", 5);
+        assert_eq!((value.as_str(), compared.as_str()), ("abc@5", "abc@5"));
+        assert!(cond.contains("#f <> :c"));
+        let (_, compared, cond) = claim_rule(&again, "abc", 6);
+        assert!(compared == "abc" && cond.contains("NOT begins_with(#f, :c)"));
+        const { assert!(expo::LEASE_SECS as u64 > DEADLINE_SECS + 60) };
+    }
+
+    #[test]
+    fn a_head_with_no_update_yet_is_tried_again_a_few_times() {
+        let mut m = ExpoProofMessage::default();
+        for _ in 0..MAX_MISSES {
+            m = missing_again(&m).unwrap();
+        }
+        assert_eq!(missing_again(&m), None);
+        // Only while it still waits: not over a proof made since, and the
+        // watch never starts one beside it.
+        let (value, compared, cond) = claim_rule(&m, "abc", 5);
+        assert_eq!((value.as_str(), compared.as_str()), ("abc", "abc@missing"));
+        assert!(cond.contains("#f = :c"));
+        assert!(missing_mark("abc").starts_with("abc"));
     }
 
     #[test]

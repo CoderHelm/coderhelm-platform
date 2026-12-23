@@ -131,11 +131,12 @@ fn enough_runway(remaining: Duration, estimate: Duration) -> bool {
 const PRESIGNED_URL_TTL: Duration = Duration::from_secs(20 * 60);
 
 /// Build env vars the worker sets; a repo's codegen env can't override them.
-const RESERVED_ENV: [&str; 15] = [
+const RESERVED_ENV: [&str; 16] = [
     "SANDBOX_GET_URL",
     "SANDBOX_PUT_URL",
     // A script run's command and the one-time URL of its GitHub token.
     "SCRIPT_CMD",
+    "SCRIPT_SETUP",
     "SANDBOX_SECRET_URL",
     "CHECKS_CMD",
     "CODEGEN_CMD",
@@ -769,6 +770,8 @@ pub struct SandboxClient<'a> {
     /// The team's network allowlist (comma separated), when its sandbox
     /// network is limited. The build starts the allowlist proxy with it.
     egress: Option<String>,
+    /// What a script run installs before its secret is fetched.
+    setup: Option<String>,
     /// Hosts the repository's generators reach (a CMS API, a remote schema),
     /// added to the list for builds that run a generator: every codegen
     /// build, and a check build whose command runs one of `generator_cmds`.
@@ -997,6 +1000,13 @@ impl<'a> SandboxClient<'a> {
         self
     }
 
+    /// A script run's install, run before its secret is fetched so no
+    /// package's code sees it.
+    pub fn with_setup(mut self, cmd: String) -> Self {
+        self.setup = Some(cmd);
+        self
+    }
+
     /// The hosts the repository's generators need and the commands that run
     /// them: codegen builds reach those hosts too, and so does a check build
     /// whose command runs a generator. Nothing changes when the network is
@@ -1045,6 +1055,7 @@ impl<'a> SandboxClient<'a> {
             bucket,
             project,
             egress: None,
+            setup: None,
             generator_hosts: Vec::new(),
             generator_cmds: Vec::new(),
             test_env: None,
@@ -1378,6 +1389,9 @@ impl<'a> SandboxClient<'a> {
             env_var("SANDBOX_PUT_URL", &self.presigned_put(out_key).await?)?,
             env_var("SCRIPT_CMD", run.cmd)?,
         ];
+        if let Some(setup) = &self.setup {
+            env.push(env_var("SCRIPT_SETUP", setup)?);
+        }
         if let Some(secret) = run.secret {
             self.s3
                 .put_object()
@@ -2459,7 +2473,7 @@ fn extract_window(log: &str) -> String {
 
 /// When to stop waiting on a build: the buffer before the step's
 /// deadline, and never past `MAX_WAIT` from now.
-fn poll_until(deadline: Instant) -> Instant {
+pub fn poll_until(deadline: Instant) -> Instant {
     let by_max = Instant::now() + MAX_WAIT;
     deadline
         .checked_sub(DEADLINE_BUFFER)

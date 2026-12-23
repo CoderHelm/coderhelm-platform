@@ -913,6 +913,9 @@ pub struct ExpoProofMessage {
     /// How many times it already waited for the head's checks.
     #[serde(default)]
     pub waited: u32,
+    /// How many times its update wasn't published yet.
+    #[serde(default)]
+    pub missed: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person: Option<PersonPr>,
 }

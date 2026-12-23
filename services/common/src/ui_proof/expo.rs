@@ -21,12 +21,15 @@
 //!   ([`person_criteria`]), the frames go on the check, and a one line
 //!   comment says how it went ([`note`]). Nothing is sent to a coder.
 //! - **Bounded**: at most [`MAX_MINUTES`] simulator minutes per proof, one
-//!   proof per head, and the session is given the same limit, so a driver
+//!   proof per head and one at a time on a pull request ([`LEASE_FIELD`]).
+//!   The driver is told when the sandbox stops ([`config_json`]) and ends
+//!   before it, and the session is given a limit of its own, so a driver
 //!   that is cut off can't leave one running.
 //! - **The secrets** ([`Secrets`]): an Expo access token and, when the app
 //!   needs one, a test account. Sealed together, never returned by the API,
-//!   handed to the driver through its one-time secret, and looked for in
-//!   every frame before it leaves the sandbox.
+//!   handed to the driver through its one-time secret once its packages are
+//!   installed ([`setup_command`]), and looked for in every frame before it
+//!   leaves the sandbox.
 //!
 //! Pure: no I/O. `passes::ui_proof_expo` reads GitHub and runs the sandbox.
 
@@ -54,25 +57,30 @@ pub fn person_sk(repo: &str, pr: u64) -> String {
 
 /// The attribute naming the head a proof was started for.
 pub const CLAIM_FIELD: &str = "ui_proof_expo_head";
+/// The attribute saying until when (epoch seconds) a proof is running. It
+/// outlives the worker's longest invocation: past it, the proof was cut off.
+pub const LEASE_FIELD: &str = "ui_proof_expo_until";
+pub const LEASE_SECS: i64 = 16 * 60;
 /// The label that asks for a proof, unless the team names another.
 pub const DEFAULT_LABEL: &str = "ui-proof";
 
 /// Simulator minutes one proof may use: at least, unless set, and at most.
-/// The most leaves the sandbox's 15 minutes room for the install before the
+/// The most leaves the sandbox's 12 minutes room for the install before the
 /// session and the reading of every frame after it.
 pub const MIN_MINUTES: u32 = 3;
-pub const DEFAULT_MINUTES: u32 = 8;
-pub const MAX_MINUTES: u32 = 10;
+pub const DEFAULT_MINUTES: u32 = 7;
+pub const MAX_MINUTES: u32 = 8;
 
 const MAX_SETUP: usize = 20;
 const MAX_NOTES: usize = 4000;
 const MAX_FIELD: usize = 200;
 
 /// The driver's packages, pinned: CoderHelm's own, never the repository's.
-/// `node` is here because the device client needs Node 22 and the sandbox
-/// starts on an older one; it comes from the package registry too.
+/// Node is here because the device client needs Node 22 and the sandbox
+/// starts on an older one: the sandbox's own platform's package, since
+/// `node` itself only fetches it from an install script.
 pub const PACKAGES: &[&str] = &[
-    "node@22.21.1",
+    "node-linux-x64@22.21.1",
     "eas-cli@28.5.0",
     "agent-device@0.22.9",
     "tesseract.js@7.0.0",
@@ -141,9 +149,11 @@ pub struct ExpoProof {
     pub slug: String,
     /// The app's link scheme; "" uses the development client's own.
     pub scheme: String,
-    /// The EAS Update branch of a pull request, holding `{pr}`.
+    /// The EAS Update branch of a pull request, holding `{pr}` (its number)
+    /// or `{branch}` (its git branch).
     pub pr_branch: String,
-    /// The EAS Update branch of the base.
+    /// The EAS Update branch of the base; "" is the branch the pull request
+    /// merges into.
     pub base_branch: String,
     /// The build profile of the development build for simulators.
     pub build_profile: String,
@@ -163,8 +173,8 @@ impl Default for ExpoProof {
             slug: String::new(),
             scheme: String::new(),
             pr_branch: "pr-{pr}".into(),
-            base_branch: "staging".into(),
-            build_profile: "development-simulator".into(),
+            base_branch: String::new(),
+            build_profile: String::new(),
             minutes: DEFAULT_MINUTES,
             setup: Vec::new(),
             notes: String::new(),
@@ -180,6 +190,22 @@ fn plain(v: &str, extra: &str) -> bool {
         && !v.starts_with('-')
         && v.chars()
             .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+}
+
+/// What a branch's name holds besides letters and digits.
+const BRANCH_MARKS: &str = "-_./#+@";
+
+/// The pull request a proof is of, as GitHub gives it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Pull<'a> {
+    pub number: u64,
+    pub head: &'a str,
+    /// GitHub's test merge of the head into the base: the commit a workflow
+    /// on `pull_request` checks out unless told otherwise, so the one its
+    /// update is published from.
+    pub merge: &'a str,
+    pub head_ref: &'a str,
+    pub base_ref: &'a str,
 }
 
 impl ExpoProof {
@@ -202,15 +228,20 @@ impl ExpoProof {
         if !self.scheme.is_empty() && !plain(&self.scheme, "-+.") {
             return Err("The link scheme is only its name, without `://`.".into());
         }
-        if !self.pr_branch.contains("{pr}") || !plain(&self.pr_branch.replace("{pr}", "1"), "-_./")
-        {
+        let named = self.branch_of(1, "b");
+        if named == self.pr_branch || !plain(&named, BRANCH_MARKS) {
             return Err(
-                "The pull request's update branch holds `{pr}` where its number goes (`pr-{pr}`)."
+                "The pull request's update branch holds `{pr}` where its number goes \
+                        (`pr-{pr}`), or `{branch}` where its git branch does."
                     .into(),
             );
         }
-        if !plain(&self.base_branch, "-_./") {
-            return Err("Enter the update branch the base is published to.".into());
+        if !self.base_branch.is_empty() && !plain(&self.base_branch, BRANCH_MARKS) {
+            return Err(
+                "Enter the update branch the base is published to, or leave it out to use \
+                 the branch the pull request merges into."
+                    .into(),
+            );
         }
         if !plain(&self.build_profile, "-_") {
             return Err("Enter the build profile of the simulator development build.".into());
@@ -246,8 +277,27 @@ impl ExpoProof {
         }
     }
 
-    pub fn branch_of(&self, pr: u64) -> String {
-        self.pr_branch.replace("{pr}", &pr.to_string())
+    /// The EAS Update branch of the pull request `pr`, opened from `git_branch`.
+    pub fn branch_of(&self, pr: u64, git_branch: &str) -> String {
+        self.pr_branch
+            .replace("{pr}", &pr.to_string())
+            .replace("{branch}", git_branch)
+    }
+
+    /// The EAS Update branches of a pull request and its base. A git branch
+    /// can hold marks an update's never does; the error says so.
+    pub fn branches(&self, p: &Pull) -> Result<(String, String), String> {
+        let head = self.branch_of(p.number, p.head_ref);
+        let base = if self.base_branch.is_empty() {
+            p.base_ref.to_string()
+        } else {
+            self.base_branch.clone()
+        };
+        if plain(&head, BRANCH_MARKS) && plain(&base, BRANCH_MARKS) {
+            Ok((head, base))
+        } else {
+            Err("its git branch holds a character an update branch's name can't".into())
+        }
     }
 
     /// The setup uses the test account.
@@ -577,36 +627,50 @@ pub fn config(e: &ExpoProof, scenarios: Vec<Scenario>, base_ref: &str) -> Config
 }
 
 /// `config.json`: the web driver's, and what only this driver reads.
-pub fn config_json(cfg: &Config, e: &ExpoProof, pr: u64, head: &str) -> String {
+/// `ends_at` (epoch milliseconds) is when the sandbox stops waiting: the
+/// install and the session's start are counted in it, not added to it.
+pub fn config_json(cfg: &Config, e: &ExpoProof, p: &Pull, ends_at: i64) -> Result<String, String> {
+    let (head_branch, base_branch) = e.branches(p)?;
+    let commits: Vec<&str> = [p.head, p.merge]
+        .into_iter()
+        .filter(|c| !c.is_empty())
+        .collect();
     let mut v = serde_json::to_value(cfg).unwrap_or_default();
     v["expo"] = json!({
         "project_id": e.project_id,
         "slug": e.slug,
         "scheme": e.link_scheme(),
-        "head_branch": e.branch_of(pr),
-        "base_branch": e.base_branch,
+        "head_branch": head_branch,
+        "base_branch": base_branch,
         "build_profile": e.build_profile,
         "minutes": e.minutes,
         "setup": e.setup,
-        "session": format!("UI proof of #{pr}"),
-        "head": head,
+        "session": format!("UI proof of #{}", p.number),
+        "head": p.head,
+        "commits": commits,
+        "ends_at": ends_at,
     });
-    serde_json::to_string_pretty(&v).unwrap_or_default()
+    Ok(serde_json::to_string_pretty(&v).unwrap_or_default())
 }
 
-/// The command that runs the driver (saved as `expo.mjs`, beside the web's
-/// `driver.mjs`, whose redaction it uses).
-pub fn command() -> String {
+/// Installs the driver's packages. Run before the secrets are fetched, and
+/// no package's own script runs, then or later.
+pub fn setup_command() -> String {
     format!(
-        "npm init -y >/dev/null 2>&1; npm i --no-save --no-audit --no-fund {} >/dev/null 2>&1 && ./node_modules/.bin/node expo.mjs",
+        "npm init -y >/dev/null 2>&1; npm i --no-save --no-audit --no-fund --ignore-scripts {} >/tmp/setup.log 2>&1 || {{ tail -3 /tmp/setup.log; exit 1; }}",
         PACKAGES.join(" ")
     )
 }
 
+/// The command that runs the driver (saved as `expo.mjs`, beside the web's
+/// `driver.mjs`, whose redaction it uses).
+pub const COMMAND: &str = "./node_modules/node-linux-x64/bin/node expo.mjs";
+
 /// Whether the head's other checks have finished: the pull request's update
-/// is published by one of them. CoderHelm's own never count.
+/// is published by one of them, so with none yet (right after a push) there
+/// is nothing to open. CoderHelm's own never count.
 pub fn checks_done(check_runs: &[Value]) -> bool {
-    check_runs
+    let mut others = check_runs
         .iter()
         .filter(|c| {
             !c["app"]["slug"]
@@ -615,7 +679,8 @@ pub fn checks_done(check_runs: &[Value]) -> bool {
                 .to_ascii_lowercase()
                 .contains("coderhelm")
         })
-        .all(|c| c["status"].as_str() == Some("completed"))
+        .peekable();
+    others.peek().is_some() && others.all(|c| c["status"].as_str() == Some("completed"))
 }
 
 #[cfg(test)]
@@ -629,6 +694,7 @@ mod tests {
             repo: "acme/shop-app".into(),
             project_id: "00000000-1111-2222-3333-444444444444".into(),
             slug: "acme-shop".into(),
+            build_profile: "dev-sim".into(),
             ..Default::default()
         }
     }
@@ -662,8 +728,8 @@ mod tests {
             |e| e.slug = "--json".into(),
             |e| e.scheme = "acme://".into(),
             |e| e.pr_branch = "previews".into(),
-            |e| e.base_branch = String::new(),
-            |e| e.build_profile = "$(id)".into(),
+            |e| e.base_branch = "$(id)".into(),
+            |e| e.build_profile = String::new(),
             |e| e.minutes = MAX_MINUTES + 1,
             |e| e.minutes = 0,
             |e| e.label = " ".into(),
@@ -681,9 +747,59 @@ mod tests {
             change(&mut e);
             assert!(e.validate().is_err(), "case {i}");
         }
-        // The whole proof fits in the sandbox's 15 minutes.
+        // The sandbox's 12 minutes keep some for the install and the frames.
+        const { assert!(MAX_MINUTES + 4 <= 12) };
         assert!(budget(MAX_MINUTES).total_ms < u64::from(MAX_MINUTES) * 60_000);
         assert_eq!(budget(8).side_ms * 2, budget(8).total_ms);
+    }
+
+    fn pull() -> Pull<'static> {
+        Pull {
+            number: 7,
+            head: "aaa1",
+            merge: "bbb2",
+            head_ref: "feature/cart",
+            base_ref: "main",
+        }
+    }
+
+    #[test]
+    fn the_update_branches_fit_how_a_team_publishes() {
+        let mut e = shop();
+        let of = |e: &ExpoProof| e.branches(&pull()).unwrap();
+        assert_eq!(of(&e), ("pr-7".into(), "main".into()));
+        e.pr_branch = "{branch}".into();
+        e.base_branch = "staging".into();
+        assert_eq!(e.validate(), Ok(()));
+        assert_eq!(of(&e), ("feature/cart".into(), "staging".into()));
+        let odd = Pull {
+            head_ref: "a`b",
+            ..pull()
+        };
+        assert!(e.branches(&odd).is_err());
+    }
+
+    #[test]
+    fn the_driver_knows_both_commits_and_when_the_sandbox_stops() {
+        let e = shop();
+        let cfg = config(&e, vec![], "main");
+        let v: Value = serde_json::from_str(&config_json(&cfg, &e, &pull(), 99).unwrap()).unwrap();
+        assert_eq!(v["expo"]["commits"], json!(["aaa1", "bbb2"]));
+        assert_eq!(v["expo"]["ends_at"], 99);
+        // GitHub has no test merge of a pull request in conflict.
+        let p = Pull {
+            merge: "",
+            ..pull()
+        };
+        let v: Value = serde_json::from_str(&config_json(&cfg, &e, &p, 99).unwrap()).unwrap();
+        assert_eq!(v["expo"]["commits"], json!(["aaa1"]));
+    }
+
+    #[test]
+    fn the_install_runs_no_package_script_and_never_the_driver() {
+        assert!(setup_command().contains("--ignore-scripts"));
+        assert!(!setup_command().contains("expo.mjs"));
+        assert!(!COMMAND.contains("npm"));
     }
 
     #[test]
@@ -721,7 +837,7 @@ mod tests {
         for text in [
             e.view(&s).to_string(),
             format!("{s:?}"),
-            config_json(&config(&e, vec![], "main"), &e, 7, "abc"),
+            config_json(&config(&e, vec![], "main"), &e, &pull(), 1).unwrap(),
         ] {
             for held in s.held() {
                 assert!(!text.contains(&held), "{text}");
@@ -865,7 +981,9 @@ mod tests {
     #[test]
     fn the_update_is_waited_for_through_the_other_checks() {
         let c = |app: &str, status: &str| json!({"app": {"slug": app}, "status": status});
-        assert!(checks_done(&[]));
+        // Right after a push there is no check yet, or only CoderHelm's.
+        assert!(!checks_done(&[]));
+        assert!(!checks_done(&[c("CoderHelm-beta", "completed")]));
         assert!(checks_done(&[
             c("github-actions", "completed"),
             c("CoderHelm-beta", "in_progress")
