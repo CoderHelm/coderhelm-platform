@@ -1384,6 +1384,9 @@ fn a_conflict_a_machine_settles_without_the_fix_still_keeps_it() {
             ("local_written_by", ana()),
         ];
         t.set_run(TEAM, &r.run, &hers).await.unwrap();
+        // The hand-off to a machine keeps the ticket with the run.
+        let key = Tables::blob_key(TEAM, &r.run, 0, "ticket");
+        t.put_blob(&key, &r.retry(Some(ANA))).await.unwrap();
 
         on_main(&mut r.git.lock().unwrap(), &typed_hero(50));
         let started =
