@@ -480,6 +480,42 @@ pub fn restart() {
     }
 }
 
+/// Starts the unit [`stop`] stopped, when this home has one.
+pub fn start() {
+    if std::env::var_os("CODERHELM_NO_UNIT").is_some() || may_touch_service().is_err() {
+        return;
+    }
+    if cfg!(target_os = "macos") {
+        let p = plist_path();
+        if p.exists() {
+            // SAFETY: getuid has no preconditions.
+            let uid = unsafe { libc::getuid() };
+            let domain = format!("gui/{uid}");
+            quiet(
+                Command::new(launchctl())
+                    .args(["bootstrap", &domain])
+                    .arg(&p),
+            );
+        }
+    } else if systemd_path().exists() {
+        quiet(Command::new("systemctl").args(["--user", "start", "coderhelm-runner.service"]));
+    }
+}
+
+/// Stops the unit until the next [`start`] or [`install`], only when it is this home's.
+pub fn stop() {
+    if std::env::var_os("CODERHELM_NO_UNIT").is_some() || may_touch_service().is_err() {
+        return;
+    }
+    if cfg!(target_os = "macos") {
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        quiet(Command::new(launchctl()).args(["bootout", &format!("gui/{uid}/{LABEL}")]));
+    } else {
+        quiet(Command::new("systemctl").args(["--user", "stop", "coderhelm-runner.service"]));
+    }
+}
+
 /// Stops and removes the unit (not with `CODERHELM_NO_UNIT`, as tests run
 /// it beside a real runner).
 pub fn uninstall() {

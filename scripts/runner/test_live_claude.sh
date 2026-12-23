@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the runner's sandbox tests with real Claude Code clients: the oldest
+# Runs the runner's live tests with real Claude Code clients: the oldest
 # the runner allows and a current one, each pinned by its checksum. No
 # account and no model: the tests answer for the model itself. CI only.
 # Usage: test_live_claude.sh <scratch folder>, from services/.
@@ -42,7 +42,7 @@ try() {
 		exit 1
 	}
 	cat "$dir.log"
-	grep -q "3 passed" "$dir.log"
+	grep -q "4 passed" "$dir.log"
 }
 
 try "$1" 2.1.341 "$old"

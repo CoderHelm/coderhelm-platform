@@ -63,6 +63,8 @@ pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     // Security fixes: an alert, an advisory, a push or a check now.
     "security_event",
     "health_check",
+    // A merged change watched after it deploys.
+    "after_deploy",
     "await_merge",
     "release_steps",
     "tag_sweep",

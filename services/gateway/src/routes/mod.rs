@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod admin;
+pub mod after_deploy;
 pub mod agent_policy;
 pub mod alerts;
 pub mod analytics;

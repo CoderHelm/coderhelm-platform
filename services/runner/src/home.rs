@@ -247,6 +247,13 @@ pub struct Config {
     pub team_name: String,
     #[serde(default)]
     pub person_name: String,
+    /// Who the machine is connected as. Empty until a server that says it
+    /// has answered.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub person_id: String,
+    /// The server it was connected to (`server` is what setup was told).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub connected_to: String,
     #[serde(default)]
     pub machine_name: String,
     /// Repositories picked on this machine (`owner/name`); empty follows the
@@ -340,6 +347,19 @@ impl Config {
         }
     }
 
+    /// Remembers who this machine is connected as, once the server says it.
+    pub fn remember_person(device_id: &str, person_id: &str) {
+        if person_id.is_empty() {
+            return;
+        }
+        if let Ok(mut c) = Config::try_load() {
+            if c.device_id == device_id && c.person_id != person_id {
+                c.person_id = person_id.to_string();
+                let _ = c.save();
+            }
+        }
+    }
+
     pub fn enrolled(&self) -> bool {
         !self.device_id.is_empty()
     }
@@ -412,6 +432,11 @@ impl PersonClaude {
             &Config::load().claude_config_dir,
             &user_home(),
         )
+    }
+
+    /// What the background service goes by, whatever this terminal has.
+    pub fn recorded() -> PersonClaude {
+        PersonClaude::resolve(None, &Config::load().claude_config_dir, &user_home())
     }
 
     /// What `coderhelm setup` records from the person's terminal: the

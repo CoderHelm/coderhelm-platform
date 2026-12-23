@@ -2639,6 +2639,10 @@ async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() 
         .to_string(),
     )
     .unwrap();
+    // It is merged, as her clone last heard from GitHub.
+    git(&clone, &["add", ".mcp.json"]);
+    git(&clone, &["commit", "-q", "-m", "The servers"]);
+    git(&clone, &["update-ref", "refs/remotes/origin/HEAD", "HEAD"]);
 
     let dir = w.person_config_dir();
     let said = w.setup_with(&[("CLAUDE_CONFIG_DIR", &dir)]).await;

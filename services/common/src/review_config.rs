@@ -23,6 +23,8 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::after_deploy;
+
 pub type Item = HashMap<String, AttributeValue>;
 
 /// The item's sort key.
@@ -163,6 +165,10 @@ fn view_raw(item: &Item) -> Value {
         "tag_prefix": item_str(item, "tag_prefix", "v"),
         "tag_batch_minutes": item_num(item, "tag_batch_minutes", 15),
         "health_check": item_bool(item, "health_check", false),
+        // Watching a merged change after it deploys (`crate::after_deploy`).
+        "after_deploy": after_deploy::Who::parse(&item_str(item, "after_deploy", "")).as_str(),
+        "after_deploy_hours": after_deploy::hours(item_num(item, "after_deploy_hours", 0)),
+        "after_deploy_auto_fix": item_bool(item, "after_deploy_auto_fix", false),
         "verify_tests": item_bool(item, "verify_tests", false),
         "require_tests": item_bool(item, "require_tests", false),
         "auto_labels": item_bool(item, "auto_labels", false),
@@ -529,6 +535,32 @@ pub fn build(
         AttributeValue::N(tag_batch_minutes.to_string()),
     );
     put("health_check", flag("health_check", false));
+    // A form that doesn't name these (a page from before them) keeps what
+    // was saved.
+    let kept = prior.map(view).unwrap_or(Value::Null);
+    let now_or_kept = |k: &str| match &body[k] {
+        Value::Null => kept[k].clone(),
+        v => v.clone(),
+    };
+    put(
+        "after_deploy",
+        s(after_deploy::Who::parse(now_or_kept("after_deploy").as_str().unwrap_or("")).as_str()),
+    );
+    put(
+        "after_deploy_hours",
+        AttributeValue::N(
+            after_deploy::hours(now_or_kept("after_deploy_hours").as_u64().unwrap_or(0))
+                .to_string(),
+        ),
+    );
+    put(
+        "after_deploy_auto_fix",
+        AttributeValue::Bool(
+            now_or_kept("after_deploy_auto_fix")
+                .as_bool()
+                .unwrap_or(false),
+        ),
+    );
     put("verify_tests", flag("verify_tests", false));
     put("deploy_label", s(&deploy_label));
     put("deploy_workflows", s(&deploy_workflows));
@@ -614,6 +646,7 @@ mod tests {
             "tag_mode": "date", "tag_prefix": "rel-", "tag_batch_minutes": 30,
             "reminders_enabled": true, "reminder_cooldown_hours": 12,
             "health_log_groups": ["/aws/lambda/x"],
+            "after_deploy": "every", "after_deploy_hours": 72, "after_deploy_auto_fix": true,
         });
         let item = build("T", "o/r", &body, None, "now", W).unwrap();
         let v = view(&item);
@@ -632,9 +665,23 @@ mod tests {
             "reminders_enabled",
             "reminder_cooldown_hours",
             "health_log_groups",
+            "after_deploy",
+            "after_deploy_hours",
+            "after_deploy_auto_fix",
         ] {
             assert_eq!(v[k], body[k], "{k}");
         }
+        // A page from before these settings doesn't undo them.
+        let mut older = v.clone();
+        for k in [
+            "after_deploy",
+            "after_deploy_hours",
+            "after_deploy_auto_fix",
+        ] {
+            older.as_object_mut().unwrap().remove(k);
+        }
+        let kept = build("T", "o/r", &older, Some(&item), "now", W).unwrap();
+        assert_eq!(kept, item);
         // A save of the page's own view changes nothing.
         let again = build("T", "o/r", &v, Some(&item), "now", W).unwrap();
         assert_eq!(again, item);

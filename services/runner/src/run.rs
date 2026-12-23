@@ -134,6 +134,16 @@ pub struct Journal {
     /// What the round still has to send, when it couldn't (no network).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<crate::checkpoint::Pending>,
+    /// The round's other repositories, each with a copy of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<PartCopy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartCopy {
+    pub repo: String,
+    pub worktree: String,
+    pub base_sha: String,
 }
 
 pub fn journal_path(run_id: &str) -> PathBuf {
@@ -1120,6 +1130,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             run_dir: &run_dir,
             repo: &b.repo,
             clones,
+            tree: &worktree,
             choices: &ctx.person.mcp,
             always: &ctx.person.allowed_tools,
             owners_ticket: c.owners_ticket,
@@ -1539,7 +1550,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         let mut cmd = Command::new(&program[0]);
         cmd.args(&program[1..]).args(args);
         if !plan_round {
-            cmd.args(own.args()).args(mine.args());
+            let (args, out) = mine.args_now(&cwd);
+            for (name, why) in out {
+                crate::runlog::write(&c.run_id, "mcp", &format!("{name} was left out: {why}"));
+            }
+            cmd.args(own.args()).args(args);
         }
         cmd.current_dir(&cwd)
             .env_clear()
@@ -1623,6 +1638,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         written: 0,
         interrupted: false,
         pending: None,
+        parts: part_copies
+            .borrow()
+            .iter()
+            .map(|p| PartCopy {
+                repo: p.repo.clone(),
+                worktree: p.worktree.to_string_lossy().into(),
+                base_sha: p.base_sha.clone(),
+            })
+            .collect(),
     };
     write_journal(&journal);
 

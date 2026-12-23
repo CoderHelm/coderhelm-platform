@@ -76,6 +76,26 @@ async fn members(state: &WorkerState, team_id: &str) -> Vec<Member> {
     out
 }
 
+/// Emails the member with this GitHub login; false when the team has none or
+/// it wasn't sent.
+pub(crate) async fn tell(
+    state: &WorkerState,
+    team_id: &str,
+    login: &str,
+    kind: &'static str,
+    subject: &str,
+    text: &str,
+) -> bool {
+    let all = members(state, team_id).await;
+    match all
+        .iter()
+        .find(|m| m.github_login.eq_ignore_ascii_case(login))
+    {
+        Some(m) => send_email(state, team_id, kind, &m.email, subject, text).await,
+        None => false,
+    }
+}
+
 async fn send_email(
     state: &WorkerState,
     team_id: &str,

@@ -221,13 +221,18 @@ fn connect(api: &Api, cfg: &mut home::Config) -> Result<(), String> {
             device_code: started.device_code.clone(),
         }) {
             Ok(t) => {
-                api.keep(&t)?;
-                cfg.device_id = t.device_id;
+                let same = crate::owner::settle(cfg, &t)?;
+                cfg.connected_to = cfg.server();
+                cfg.device_id = t.device_id.clone();
                 cfg.signin_ended = false;
-                cfg.team_id = t.team_id;
-                cfg.team_name = t.team_name;
-                cfg.person_name = t.person_name;
-                cfg.save().map_err(|e| e.to_string())?;
+                cfg.team_id = t.team_id.clone();
+                cfg.team_name = t.team_name.clone();
+                cfg.person_name = t.person_name.clone();
+                cfg.person_id = t.person_id.clone();
+                api.keep(&t, || cfg.save().map_err(|e| e.to_string()))?;
+                if same {
+                    unit::start();
+                }
                 println!("Connected as {} ({}).", cfg.person_name, cfg.team_name);
                 return Ok(());
             }
@@ -353,6 +358,10 @@ pub fn setup(args: &[String]) -> i32 {
         println!("{l}");
     }
     let mut cfg = home::Config::load();
+    if cfg.enrolled() && cfg.connected_to.is_empty() {
+        // Before `--server` says another one.
+        cfg.connected_to = cfg.server();
+    }
     if let Some(s) = flag(args, "--server") {
         cfg.server = s.trim_end_matches('/').to_string();
     }

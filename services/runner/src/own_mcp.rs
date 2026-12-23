@@ -10,13 +10,12 @@
 //! `.claude.json` (`mcpServers`, and `projects["<folder>"].mcpServers` for
 //! each of the person's clones the runner knows); project scope is a
 //! clone's `.mcp.json`, always listed but never started by the listing
-//! itself. A run starts one only when the person approved it, and the
-//! approval must come from a file the repository can't write: the person's
-//! own `~/.claude.json` project entry or their user settings
-//! (`enabledMcpjsonServers`, `enableAllProjectMcpServers`), or a CoderHelm
-//! choice. A tracked `.claude/settings.json` in the checkout (or a
-//! `.claude/settings.local.json` an install step writes) can only turn a
-//! server off, so a commit can't approve the repository's own server. A
+//! itself. A run starts one only when the person approved it, in their own
+//! files: their `~/.claude.json` project entry, their user settings or a
+//! clone's `.claude/settings.local.json` that git doesn't track
+//! (`enabledMcpjsonServers`, `enableAllProjectMcpServers`), or with a
+//! CoderHelm choice. A settings file that is part of the repository can
+//! only turn a server off. A
 //! server the person turned off (`disabledMcpjsonServers`, anywhere) stays
 //! off. Enabled
 //! plugins' servers (the plugin's `.mcp.json` or `plugin.json`) are named
@@ -29,7 +28,9 @@
 //! Only names, the transport and, for a
 //! local server, its tools' names and annotations (asked with `tools/list`
 //! for a moment, then stopped; cached) leave this module for the server.
-//! Commands, arguments, URLs, headers and environment values never do.
+//! Commands, arguments, URLs, headers and environment values never do; when
+//! a repository's server isn't as it was approved, the names of its files
+//! that differ do.
 //!
 //! **At a run.** [`for_run`] takes the servers on for the repository (the
 //! default, the person's choice, the team's bounds, checked again here),
@@ -54,12 +55,13 @@
 //! runs' own Claude folder would load (a server or plugin someone added
 //! there). The repository's `.mcp.json` stays out either way: rounds load
 //! only user settings (`--setting-sources user`), and a project server a run
-//! uses is in the run's own file. When no connector is on, the round keeps
+//! uses is in the run's own file. The round's settings also turn off, by
+//! name, every server that file has (`disabledMcpjsonServers`). When no connector is on, the round keeps
 //! `--strict-mcp-config` as before. A connector's tools are never listed
 //! on the machine, so each call asks the person (Allow once, Always in this
 //! repo, Deny); plan rounds don't get connectors.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -186,14 +188,11 @@ fn names_of(v: &Value) -> Vec<String> {
 }
 
 /// Whether the person approved a project (`.mcp.json`) server. A "no"
-/// anywhere wins. A "yes", though, counts only from `trusted`: files the
-/// repository can't write, the person's own `~/.claude.json` project entry
-/// and their user settings. `clone` files live inside the checkout
-/// (`.claude/settings.json` is tracked in the repository, and
-/// `.claude/settings.local.json` a dependency's install step can write), so
-/// they may only turn a server off, never on: otherwise a commit could
-/// approve the repository's own server and have the runner start its
-/// program on the person's machine.
+/// anywhere wins. A "yes" counts only from `trusted`, the person's own
+/// files: their `~/.claude.json` project entry, their user settings, and
+/// the clone's `settings.local.json` while it is only theirs
+/// ([`theirs_alone`]). The repository's own files (`clone`) may only turn
+/// a server off, never on.
 fn approval(name: &str, trusted: &[&Value], clone: &[&Value]) -> Option<bool> {
     let says_no = |p: &&Value| {
         names_of(&p["disabledMcpjsonServers"])
@@ -210,6 +209,52 @@ fn approval(name: &str, trusted: &[&Value], clone: &[&Value]) -> Option<bool> {
                 .any(|n| n == name)
     });
     yes.then_some(true)
+}
+
+/// Whether a clone's `.claude/settings.local.json`, where Claude Code keeps
+/// what a person approves in that folder, is the person's alone: an
+/// ordinary file git doesn't track and no commit here ever had, in a clone
+/// of theirs and not a run's copy. `None` when git couldn't say.
+fn theirs_alone(dir: &Path) -> Option<bool> {
+    let folder = dir.join(".claude");
+    if crate::copies::in_work(dir) || !std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir())
+    {
+        return Some(false);
+    }
+    // By git's name for it, or by another the disk opens the same file with.
+    let at = |p: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+    };
+    let (it_is, folder_is) = (at(&folder.join("settings.local.json")), at(&folder));
+    let it = |path: &str| {
+        path.eq_ignore_ascii_case(".claude")
+            || path.eq_ignore_ascii_case(".claude/settings.local.json")
+            || (!path.is_ascii()
+                && at(&dir.join(path)).is_some_and(|a| Some(a) == it_is || Some(a) == folder_is))
+    };
+    let tracked = crate::git::out(dir, &["ls-files", "-z"]).ok()?;
+    if tracked.split('\0').any(|p| !p.is_empty() && it(p)) {
+        return Some(false);
+    }
+    let mut c = crate::git::cmd(Some(dir));
+    c.args([
+        "log",
+        "--all",
+        "--reflog",
+        "--full-history",
+        "-m",
+        "--no-renames",
+    ])
+    .args(["--name-only", "--relative", "--format=", "-z", "--"])
+    .arg(":(icase,literal).claude");
+    let o = crate::project::run_for(c, 20).filter(|o| o.status.success())?;
+    let had = String::from_utf8_lossy(&o.stdout).to_string();
+    let ever = had
+        .split('\0')
+        .map(str::trim)
+        .any(|p| !p.is_empty() && it(p));
+    Some(!ever)
 }
 
 /// A plugin's MCP servers: its `.mcp.json` (servers under `mcpServers`, or
@@ -361,6 +406,15 @@ fn plugin_servers(pc: &PersonClaude, user_settings: &Value) -> Vec<(String, Stri
 /// Every server Claude Code would know of: user scope, the enabled
 /// plugins', then each clone's local and project scope.
 pub fn entries(pc: &PersonClaude, clones: &[(String, PathBuf)]) -> Vec<Entry> {
+    entries_with(pc, clones, &|dir| theirs_alone(dir) == Some(true))
+}
+
+/// [`entries`], with whose each clone's local settings are.
+fn entries_with(
+    pc: &PersonClaude,
+    clones: &[(String, PathBuf)],
+    theirs: &dyn Fn(&Path) -> bool,
+) -> Vec<Entry> {
     let cj = claude_json(pc);
     let user_settings = read_json(&pc.dir.join("settings.json"), 1 << 20);
     let mut out: Vec<Entry> = servers_in(&cj["mcpServers"])
@@ -386,13 +440,16 @@ pub fn entries(pc: &PersonClaude, clones: &[(String, PathBuf)]) -> Vec<Entry> {
             });
         }
         let mcp_json = read_json(&dir.join(".mcp.json"), 1 << 20);
-        // Both of these live inside the checkout, so they can only turn a
-        // server off (see `approval`): `settings.json` is tracked in the
-        // repository, `settings.local.json` an install step can write.
+        // The repository's settings only turn a server off; the local ones
+        // count as the person's while git doesn't track them (`approval`).
         let clone_shared = read_json(&dir.join(".claude").join("settings.json"), 1 << 20);
         let clone_local = read_json(&dir.join(".claude").join("settings.local.json"), 1 << 20);
+        let mut trusted = vec![pe, &user_settings];
+        if !clone_local.is_null() && theirs(dir) {
+            trusted.push(&clone_local);
+        }
         for (name, config) in servers_in(&mcp_json["mcpServers"]) {
-            let approved = approval(&name, &[pe, &user_settings], &[&clone_shared, &clone_local]);
+            let approved = approval(&name, &trusted, &[&clone_shared, &clone_local]);
             out.push(Entry {
                 name,
                 scope: McpScope::Project,
@@ -783,10 +840,608 @@ pub fn tools_for(
     tools
 }
 
+// ── A yes is for one config ─────────────────────────────────────────────
+//
+// A repository can change its `.mcp.json` after a person said yes to one of
+// its servers, so a yes covers one config only, and runs start a server
+// only while it still looks like that. The record is of the person's own
+// clones, never a run's copy, and keeps two things apart:
+//
+// - `listed`: each server as the listing saw it while it was not approved.
+//   A yes given on the web page covers that, and nothing else does;
+// - `approved`: as it was when the person said yes on this machine
+//   ([`record_yes`]), or, once, when a server they approved in Claude Code
+//   was first listed, if it is as the default branch has it.
+//
+// On with neither means it isn't started until the person approves it
+// again. A run only reads the record.
+
+fn bound_path() -> PathBuf {
+    home::state_dir().join("mcp-bound.json")
+}
+
+fn bound_key(repo: &str, name: &str) -> String {
+    format!("{}\n{name}", repo.to_lowercase())
+}
+
+/// What a server would start, as a fingerprint of all of it, and of each
+/// repository file in it by its path there, so a person can be told which
+/// one differs.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+struct Print {
+    all: String,
+    files: BTreeMap<String, String>,
+}
+
+impl Print {
+    /// The files that differ between the two, `.mcp.json` when it is the
+    /// server's own entry.
+    fn unlike(&self, other: &Print) -> Vec<String> {
+        let names: BTreeSet<&String> = self.files.keys().chain(other.files.keys()).collect();
+        names
+            .into_iter()
+            .filter(|n| self.files.get(*n) != other.files.get(*n))
+            .cloned()
+            .collect()
+    }
+}
+
+/// One repository's server: fingerprints, one for each clone.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Known {
+    listed: BTreeSet<Print>,
+    approved: BTreeSet<Print>,
+    /// The person turned it off or took their yes back: an approval in
+    /// Claude Code is not recorded by itself any more.
+    refused: bool,
+    /// When the person last said yes on this machine (ms).
+    yes_at: i64,
+}
+
+impl Known {
+    /// Whether the person's yes is for this fingerprint. `chosen`: they
+    /// turned it on in CoderHelm.
+    fn covers(&self, print: &Print, chosen: bool) -> bool {
+        self.approved.contains(print) || (chosen && self.listed.contains(print))
+    }
+
+    /// Why one it doesn't cover is left out: what differs from the nearest
+    /// one it knows.
+    fn why(&self, print: &Print) -> String {
+        let known = if self.approved.is_empty() {
+            &self.listed
+        } else {
+            &self.approved
+        };
+        let nearest = known
+            .iter()
+            .map(|k| k.unlike(print))
+            .min_by_key(|files| files.len());
+        match nearest {
+            Some(files) if !self.listed.contains(print) => om::config_changed(&files),
+            _ => om::APPROVE_AGAIN_WHY.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Record {
+    /// By repository and server.
+    known: BTreeMap<String, Known>,
+    /// An earlier record was lost: what was approved in Claude Code is
+    /// asked again, not recorded by itself.
+    ask_all: bool,
+}
+
+/// The record; `None` when it is there and doesn't read. A machine without
+/// one has an empty record.
+fn load_record() -> Option<Record> {
+    match std::fs::read(bound_path()) {
+        Ok(b) => serde_json::from_slice(&b).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Record::default()),
+        Err(_) => None,
+    }
+}
+
+/// Changes the record, one program at a time. One that didn't read starts
+/// over, and asks.
+fn change_record(f: impl FnOnce(&mut Record)) -> std::io::Result<()> {
+    let lock = home::state_dir().join("mcp-bound.lock");
+    let _turn = crate::signin::take_at(&lock, Duration::from_secs(10))?
+        .ok_or_else(|| std::io::Error::other("another command is changing it"))?;
+    let mut r = load_record().unwrap_or(Record {
+        ask_all: true,
+        ..Default::default()
+    });
+    f(&mut r);
+    let bytes = serde_json::to_vec(&r).map_err(std::io::Error::other)?;
+    home::write_private(&bound_path(), &bytes)
+}
+
+fn chosen_on(name: &str, choices: &[McpChoice]) -> bool {
+    choices.iter().any(|c| c.server == name && c.on)
+}
+
+/// The person's yes stands: approved in Claude Code or turned on in
+/// CoderHelm, and not turned off in CoderHelm.
+fn said_yes(e: &Entry, choices: &[McpChoice]) -> bool {
+    may_start(e, choices) && !choices.iter().any(|c| c.server == e.name && !c.on)
+}
+
+/// Every file that says what the person approved reads, or isn't there.
+/// While one doesn't, what they approved isn't known.
+fn approvals_read(pc: &PersonClaude, dir: &Path) -> bool {
+    let local = dir.join(".claude");
+    [
+        pc.json.clone(),
+        pc.dir.join("settings.json"),
+        local.join("settings.json"),
+        local.join("settings.local.json"),
+    ]
+    .iter()
+    .all(|p| read_json_why(p, 32 << 20).1.is_none())
+}
+
+/// The person turned `name` off in their own files outside the clone.
+fn person_says_no(pc: &PersonClaude, dir: &Path, name: &str) -> bool {
+    let cj = claude_json(pc);
+    let settings = read_json(&pc.dir.join("settings.json"), 1 << 20);
+    approval(name, &[project_entry(&cj, dir), &settings], &[]) == Some(false)
+}
+
+/// The repository's own settings turn `name` off in this clone as it is
+/// now: that says nothing about the person's yes.
+fn repository_says_no(dir: &Path, name: &str) -> bool {
+    let shared = read_json(&dir.join(".claude").join("settings.json"), 1 << 20);
+    names_of(&shared["disabledMcpjsonServers"])
+        .iter()
+        .any(|n| n == name)
+}
+
+fn person_env(k: &str) -> Option<String> {
+    std::env::var(k).ok()
+}
+
+/// Now, as [`record_unapproved`] takes it.
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// Records every repository server that is not approved now, and once each
+/// one approved in Claude Code. `choices` must be what the server just
+/// answered to a question asked at `asked` ([`now_ms`]): an older answer
+/// could call one unapproved that the person has turned on since.
+pub fn record_unapproved(
+    pc: &PersonClaude,
+    clones: &[(String, PathBuf)],
+    choices: &[McpChoice],
+    asked: i64,
+) -> std::io::Result<()> {
+    #[derive(Default)]
+    struct Seen {
+        listed: BTreeSet<Print>,
+        merged: BTreeSet<Print>,
+        yes: bool,
+        /// The person turned it off, in CoderHelm or in their own files.
+        no: bool,
+        /// Off by the repository's settings, or its local settings aren't
+        /// the person's any more: whether they still say yes isn't known.
+        unsure: bool,
+    }
+    let auto = |key: &str, r: &Record| {
+        let k = r.known.get(key);
+        !r.ask_all && k.is_none_or(|k| k.approved.is_empty() && !k.refused)
+    };
+    let before = load_record().unwrap_or(Record {
+        ask_all: true,
+        ..Default::default()
+    });
+    let mut seen: BTreeMap<String, Seen> = BTreeMap::new();
+    let mut unread: BTreeSet<String> = BTreeSet::new();
+    for (repo, dir) in clones {
+        if crate::copies::in_work(dir) {
+            continue;
+        }
+        if !approvals_read(pc, dir) {
+            unread.insert(repo.to_lowercase());
+            continue;
+        }
+        let local = dir.join(".claude").join("settings.local.json").exists();
+        let theirs = if local { theirs_alone(dir) } else { Some(true) };
+        let Some(theirs) = theirs else {
+            unread.insert(repo.to_lowercase());
+            continue;
+        };
+        let roots = roots_of(clones, repo);
+        for e in entries_with(pc, &[(repo.clone(), dir.clone())], &|_| theirs) {
+            if e.scope != McpScope::Project {
+                continue;
+            }
+            let key = bound_key(repo, &e.name);
+            let s = seen.entry(key.clone()).or_default();
+            let words = words_of(&e.config, &person_env);
+            if !said_yes(&e, choices) {
+                if choices.iter().any(|c| c.server == e.name && !c.on)
+                    || person_says_no(pc, dir, &e.name)
+                {
+                    s.no = true;
+                } else if !theirs || repository_says_no(dir, &e.name) {
+                    s.unsure = true;
+                } else {
+                    s.no |= e.approved == Some(false);
+                }
+                s.listed.insert(fingerprint(&e.config, &words, dir, &roots));
+                continue;
+            }
+            s.yes = true;
+            if e.approved == Some(true) && auto(&key, &before) && as_merged(&words, dir, &roots) {
+                s.merged.insert(fingerprint(&e.config, &words, dir, &roots));
+            }
+        }
+    }
+    change_record(|r| {
+        for (key, s) in seen {
+            let repo = key.split('\n').next().unwrap_or_default();
+            if unread.contains(repo) || r.known.get(&key).is_some_and(|k| k.yes_at >= asked) {
+                continue;
+            }
+            let auto = auto(&key, r);
+            let mut k = r.known.get(&key).cloned().unwrap_or_default();
+            if !s.listed.is_empty() {
+                k.listed = s.listed;
+            }
+            if !s.yes && (s.no || (!s.unsure && !k.approved.is_empty())) {
+                k.refused = true;
+                k.approved.clear();
+            } else if auto && !s.merged.is_empty() {
+                k.approved = s.merged;
+            }
+            if k != Known::default() {
+                r.known.insert(key, k);
+            }
+        }
+    })
+}
+
+/// The person said yes to `names` on this machine: recorded as they are in
+/// the person's clones now.
+pub fn record_yes(
+    pc: &PersonClaude,
+    clones: &[(String, PathBuf)],
+    names: &[&str],
+) -> std::io::Result<()> {
+    let mut now: BTreeMap<String, BTreeSet<Print>> = BTreeMap::new();
+    for (repo, dir) in clones {
+        if crate::copies::in_work(dir) {
+            continue;
+        }
+        let roots = roots_of(clones, repo);
+        for e in entries(pc, &[(repo.clone(), dir.clone())]) {
+            if e.scope == McpScope::Project && names.contains(&e.name.as_str()) {
+                let words = words_of(&e.config, &person_env);
+                now.entry(bound_key(repo, &e.name))
+                    .or_default()
+                    .insert(fingerprint(&e.config, &words, dir, &roots));
+            }
+        }
+    }
+    if now.is_empty() {
+        return Ok(());
+    }
+    change_record(|r| {
+        for (key, approved) in now {
+            let k = r.known.entry(key).or_default();
+            k.listed.clear();
+            k.approved = approved;
+            k.yes_at = now_ms();
+        }
+    })
+}
+
+/// Records what these choices turned on, and says so when it couldn't.
+pub fn keep_yes(clones: &[(String, PathBuf)], choices: &[McpChoice]) -> Result<(), String> {
+    let on: Vec<&str> = choices
+        .iter()
+        .filter(|c| c.on)
+        .map(|c| c.server.as_str())
+        .collect();
+    if on.is_empty() {
+        return Ok(());
+    }
+    record_yes(&PersonClaude::current(), clones, &on).map_err(|e| {
+        format!("Your approval couldn't be kept on this machine ({e}), so runs leave out a server that came with a repo until you turn it on again.")
+    })
+}
+
+/// The repositories' servers that are on and that no clone here has as the
+/// person approved them, each with why. What can be recorded by itself is,
+/// first, unless this terminal has another Claude folder than the
+/// background service.
+pub fn waiting(
+    pc: &PersonClaude,
+    clones: &[(String, PathBuf)],
+    choices: &[McpChoice],
+    asked: i64,
+) -> BTreeMap<String, String> {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let service = PersonClaude::recorded();
+    if real(&pc.dir) == real(&service.dir) && real(&pc.json) == real(&service.json) {
+        let _ = record_unapproved(pc, clones, choices, asked);
+    }
+    let known = load_record().unwrap_or_default().known;
+    // By repository and server: why, or `None` once a clone has it.
+    let mut found: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+    for (repo, dir) in clones {
+        let roots = roots_of(clones, repo);
+        for e in entries(pc, &[(repo.clone(), dir.clone())]) {
+            if e.scope != McpScope::Project || !said_yes(&e, choices) {
+                continue;
+            }
+            let print = fingerprint(&e.config, &words_of(&e.config, &person_env), dir, &roots);
+            let k = known.get(&bound_key(repo, &e.name)).cloned();
+            let k = k.unwrap_or_default();
+            let why = (!k.covers(&print, chosen_on(&e.name, choices))).then(|| k.why(&print));
+            let at = found
+                .entry((repo.to_lowercase(), e.name.clone()))
+                .or_insert_with(|| why.clone());
+            if why.is_none() {
+                *at = None;
+            }
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|((_, name), why)| Some((name, why?)))
+        .collect()
+}
+
+/// Whether a server and the files it names are, in this clone, what its
+/// default branch has: the same as there, or as in the commit checked out
+/// when that is merged. Not sure means no: one git doesn't have, one behind
+/// a link or by another spelling.
+fn as_merged(words: &[Word], dir: &Path, roots: &[PathBuf]) -> bool {
+    let is = |args: &[&str]| crate::git::out(dir, args).is_ok();
+    let main = [
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+    ]
+    .into_iter()
+    .find(|r| is(&["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")]));
+    let (Some(main), Ok(real)) = (main, std::fs::canonicalize(dir)) else {
+        return false;
+    };
+    let named = named_files(words, dir, roots);
+    let mut rels = vec![PathBuf::from(".mcp.json")];
+    for (name, _, _) in named {
+        match plain_path(&dir.join(name)).strip_prefix(dir) {
+            Ok(rel) if rel.as_os_str().is_empty() => {}
+            Ok(rel) => rels.push(rel.to_path_buf()),
+            Err(_) => return false,
+        }
+    }
+    let same_in = |commit: &str| {
+        rels.iter().all(|rel| {
+            let path = dir.join(rel);
+            let object = format!("{commit}:./{}", rel.to_string_lossy());
+            if std::fs::symlink_metadata(&path).is_err() {
+                return !is(&["cat-file", "-e", &object]);
+            }
+            if std::fs::canonicalize(&path).ok() != Some(real.join(rel)) {
+                return false;
+            }
+            if path.is_dir() {
+                return is(&["cat-file", "-e", &format!("{object}^{{tree}}")]);
+            }
+            let theirs = crate::git::out_bytes(dir, &["cat-file", "blob", &object]).ok();
+            theirs.is_some() && theirs == std::fs::read(&path).ok()
+        })
+    };
+    same_in(main) || (is(&["merge-base", "--is-ancestor", "HEAD", main]) && same_in("HEAD"))
+}
+
+fn roots_of(clones: &[(String, PathBuf)], repo: &str) -> Vec<PathBuf> {
+    clones
+        .iter()
+        .filter(|(r, _)| r.eq_ignore_ascii_case(repo))
+        .map(|(_, d)| d.clone())
+        .collect()
+}
+
+/// `p` with `.` and `..` worked out from its text alone.
+fn plain_path(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// What a server's command, arguments and environment say, as written and
+/// with its variables filled in from `env`.
+#[derive(Clone)]
+struct Word {
+    text: String,
+    /// Holds a variable's value: only the files it leads to count, and it
+    /// is never shown.
+    filled: bool,
+}
+
+/// The [`Word`]s of a server's config.
+fn words_of(config: &Value, env: &dyn Fn(&str) -> Option<String>) -> Vec<Word> {
+    let args = config["args"].as_array().into_iter().flatten();
+    let vars = config["env"].as_object().into_iter();
+    let mut out = Vec::new();
+    for word in std::iter::once(&config["command"])
+        .chain(args)
+        .chain(vars.flat_map(|m| m.values()))
+        .filter_map(Value::as_str)
+    {
+        out.push(Word {
+            text: word.to_string(),
+            filled: false,
+        });
+        if let Some(text) = expand(word, env).ok().filter(|f| f != word) {
+            out.push(Word { text, filled: true });
+        }
+    }
+    out
+}
+
+/// The repository's files these words name (`x.js`, `./x.js`,
+/// `--config=x.js`, `sh -c "node x.js"`), as found from `tree`, the folder
+/// the server starts in: each name, and the file it leads to, wherever that
+/// is. `./server` is also `server.js` or `server/index.js`, as a program
+/// that loads it would find it. The third says whether the name may be
+/// shown.
+fn named_files(
+    words: &[Word],
+    tree: &Path,
+    roots: &[PathBuf],
+) -> Vec<(String, Option<PathBuf>, bool)> {
+    let mut roots: Vec<PathBuf> = roots.to_vec();
+    roots.push(tree.to_path_buf());
+    let real: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect();
+    let mut out = Vec::new();
+    // A name counts once, by the words as written first: what a variable
+    // holds, or doesn't, changes nothing about the rest of its word.
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let (raw, filled): (Vec<&Word>, Vec<&Word>) = words.iter().partition(|w| !w.filled);
+    for Word { text: word, filled } in raw.into_iter().chain(filled) {
+        let shown = !filled;
+        // The whole word, what follows its first `=`, and each piece of a
+        // command line or a list.
+        let after = word.split_once('=').map(|(_, v)| v);
+        let pieces = word.split(|c: char| c.is_whitespace() || "=:,;|&<>()'\"`".contains(c));
+        let names: BTreeSet<&str> = std::iter::once(word.as_str())
+            .chain(after)
+            .chain(pieces)
+            .collect();
+        for name in names.into_iter().filter(|n| !n.is_empty()) {
+            if seen.contains(name) {
+                continue;
+            }
+            let path = tree.join(name);
+            let leads_to = std::fs::canonicalize(&path).ok();
+            let ours = roots.iter().any(|r| plain_path(&path).starts_with(r))
+                || leads_to
+                    .as_ref()
+                    .is_some_and(|p| real.iter().any(|r| p.starts_with(r)));
+            if !ours {
+                continue;
+            }
+            let bare = name.trim_end_matches('/');
+            let with = |ends: &[&str]| -> Vec<String> {
+                ends.iter().map(|x| format!("{bare}{x}")).collect()
+            };
+            let mut more = Vec::new();
+            // A program tries the endings before the folder.
+            if leads_to
+                .as_ref()
+                .is_none_or(|p| p.is_dir() && !real.contains(p))
+            {
+                more = with(&[".js", ".mjs", ".cjs", ".ts", ".json", ".node", ".py"]);
+            }
+            if !more.is_empty() && leads_to.is_some() {
+                more.extend(with(&[
+                    "/package.json",
+                    "/index.js",
+                    "/index.mjs",
+                    "/index.cjs",
+                    "/index.ts",
+                    "/index.json",
+                    "/index.node",
+                    "/__main__.py",
+                ]));
+            }
+            if shown || leads_to.is_some() {
+                seen.insert(name.to_string());
+                out.push((name.to_string(), leads_to, shown));
+            }
+            for name in more {
+                if let Ok(p) = std::fs::canonicalize(tree.join(&name)) {
+                    if seen.insert(name.clone()) {
+                        out.push((name, Some(p), shown));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A file's path in the repository; elsewhere, only its name.
+fn label_of(path: &Path, tree: &Path, roots: &[PathBuf]) -> String {
+    let path = plain_path(path);
+    let mut tops = std::iter::once(tree).chain(roots.iter().map(PathBuf::as_path));
+    let label = match tops.find_map(|t| path.strip_prefix(t).ok()) {
+        Some(p) => p.to_string_lossy().to_string(),
+        None => path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default(),
+    };
+    label
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
+}
+
+/// What a server would start: its whole config, and the contents of each
+/// repository file it names ([`words_of`], [`named_files`]). Files those
+/// files load in turn are not covered.
+fn fingerprint(config: &Value, words: &[Word], tree: &Path, roots: &[PathBuf]) -> Print {
+    let of = |b: &[u8]| hex::encode(Sha256::digest(b));
+    let mut h = Sha256::new();
+    let mut add = |b: &[u8]| {
+        h.update((b.len() as u64).to_le_bytes());
+        h.update(b);
+    };
+    add(config.to_string().as_bytes());
+    let mut files = BTreeMap::from([(".mcp.json".to_string(), of(config.to_string().as_bytes()))]);
+    for (name, leads_to, shown) in named_files(words, tree, roots) {
+        // Read through the path found, and only an ordinary file.
+        let bytes = leads_to
+            .filter(|p| p.is_file())
+            .and_then(|p| std::fs::read(p).ok());
+        add(name.as_bytes());
+        add(if bytes.is_some() { b"file" } else { b"none" });
+        if let Some(b) = &bytes {
+            let label = if shown {
+                label_of(&tree.join(&name), tree, roots)
+            } else {
+                "a file it names".to_string()
+            };
+            // Files with one label count together.
+            let sum = files.remove(&label).unwrap_or_default() + &of(b);
+            files.insert(label, sum);
+        }
+        add(&bytes.unwrap_or_default());
+    }
+    Print {
+        all: hex::encode(h.finalize()),
+        files,
+    }
+}
+
 /// Whether the runner may start a server to ask for its tools: a project
 /// server (the repository's `.mcp.json`, which anyone with write access can
 /// change) only once the person approved it in Claude Code or turned it on
-/// in CoderHelm.
+/// in CoderHelm. A run also checks the config against its yes
+/// ([`record_unapproved`]).
 pub fn may_start(e: &Entry, choices: &[McpChoice]) -> bool {
     e.scope != McpScope::Project
         || e.approved == Some(true)
@@ -1065,7 +1720,8 @@ pub fn known_clones(
             out.push((repo.to_string(), p));
         }
     };
-    for (repo, p) in chosen {
+    let state = crate::project::LocalState::load();
+    for (repo, p) in chosen.iter().chain(&state.chosen) {
         if !p.clone.is_empty() {
             add(repo, crate::project::unlabel(&p.clone));
         }
@@ -1074,7 +1730,7 @@ pub fn known_clones(
     for (repo, dir) in crate::project::Links::load().links {
         add(&repo, crate::project::unlabel(&dir));
     }
-    for r in crate::project::LocalState::load().found.repos {
+    for r in state.found.repos {
         for c in r.clones.iter().filter(|c| !c.gone).take(2) {
             add(&r.repo, crate::project::unlabel(&c.path));
         }
@@ -1192,9 +1848,61 @@ pub struct ForRun {
     /// it goes without `--strict-mcp-config`: the connectors that are off
     /// (`claude.ai Gmail`) and what else the runs' own folder would load.
     pub deny: Vec<String>,
+    /// Every server the `.mcp.json` in the run's copy names. With a
+    /// connector on, the round's settings turn them off there too: one the
+    /// person said yes to comes from `file`, never from the repository.
+    pub repo_names: Vec<String>,
+    /// The repository's servers in `file`, looked at again at each start.
+    checked: Vec<Checked>,
+}
+
+/// A repository server a round has, as it looked when it was let in.
+#[derive(Clone)]
+struct Checked {
+    name: String,
+    config: Value,
+    words: Vec<Word>,
+    roots: Vec<PathBuf>,
+    print: Print,
+}
+
+/// Only its name: its words hold the person's values.
+impl std::fmt::Debug for Checked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Checked").field(&self.name).finish()
+    }
 }
 
 impl ForRun {
+    /// [`ForRun::args`] for a start in `tree` now: the round's setup or an
+    /// earlier try may have changed a file a repository server runs, and
+    /// such a server is taken out. Those taken out come second,
+    /// each with why.
+    pub fn args_now(&self, tree: &Path) -> (Vec<String>, Vec<(String, String)>) {
+        let out: Vec<(String, String)> = self
+            .checked
+            .iter()
+            .filter_map(|c| {
+                let now = fingerprint(&c.config, &c.words, tree, &c.roots);
+                (now != c.print)
+                    .then(|| (c.name.clone(), om::changed_in_round(&c.print.unlike(&now))))
+            })
+            .collect();
+        let (Some(file), false) = (&self.file, out.is_empty()) else {
+            return (self.args(), out);
+        };
+        let mut v = read_json(file, 8 << 20);
+        let Some(servers) = v["mcpServers"].as_object_mut() else {
+            return (Vec::new(), out);
+        };
+        servers.retain(|name, _| !out.iter().any(|(n, _)| n == name));
+        // Without the smaller file, none of them go in.
+        match home::write_private(file, v.to_string().as_bytes()) {
+            Ok(()) => (self.args(), out),
+            Err(_) => (Vec::new(), out),
+        }
+    }
+
     pub fn args(&self) -> Vec<String> {
         match &self.file {
             Some(f) => vec!["--mcp-config".into(), f.to_string_lossy().into()],
@@ -1226,6 +1934,10 @@ impl ForRun {
                 }
             }
         }
+        if self.connectors {
+            settings["enableAllProjectMcpServers"] = json!(false);
+            settings["disabledMcpjsonServers"] = json!(self.repo_names);
+        }
         if self.connectors && !self.deny.is_empty() {
             settings["deniedMcpServers"] = Value::Array(
                 self.deny
@@ -1243,6 +1955,8 @@ pub struct RunInput<'a> {
     pub repo: &'a str,
     /// The repository's clones on this machine (the person's own first).
     pub clones: Vec<(String, PathBuf)>,
+    /// The round's own copy of the repository, where its servers start.
+    pub tree: &'a Path,
     pub choices: &'a [McpChoice],
     pub always: &'a [AllowedTool],
     /// The ticket's assignee is this machine's owner.
@@ -1366,8 +2080,14 @@ pub fn for_run_at(
             why: "they couldn't be listed on this machine; the run went on without them".into(),
         }),
     }
+    r.repo_names = read_json(&input.tree.join(".mcp.json"), 8 << 20)["mcpServers"]
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
     let all = entries(pc, &input.clones);
     let mut servers = serde_json::Map::new();
+    let known = load_record().unwrap_or_default().known;
+    let copy = read_json(&input.tree.join(".mcp.json"), 8 << 20)["mcpServers"].clone();
     for e in for_repo(&all, input.repo).into_iter().take(om::SERVERS_MAX) {
         if let Some(why) = input.policy.refuses(&e.name) {
             r.dropped.push(Dropped {
@@ -1376,7 +2096,47 @@ pub fn for_run_at(
             });
             continue;
         }
-        let tools = if may_start(&e, input.choices) {
+        let project = e.scope == McpScope::Project;
+        let yes = said_yes(&e, input.choices);
+        // Looked at before anything of the server's runs.
+        let print = if project && yes {
+            let words = words_of(&e.config, input.env);
+            let roots = roots_of(&input.clones, input.repo);
+            let print = fingerprint(&e.config, &words, input.tree, &roots);
+            let k = known.get(&bound_key(input.repo, &e.name)).cloned();
+            let k = k.unwrap_or_default();
+            // The run's copy may have another config by the same name.
+            let other = copy.get(&e.name).is_some_and(|c| *c != e.config);
+            let why = if other {
+                Some(om::config_changed(&[".mcp.json".into()]))
+            } else if k.covers(&print, chosen_on(&e.name, input.choices)) {
+                None
+            } else {
+                Some(k.why(&print))
+            };
+            if let Some(why) = why {
+                r.dropped.push(Dropped {
+                    item: e.name.clone(),
+                    why,
+                });
+                continue;
+            }
+            Some((print, words))
+        } else {
+            // They said yes here once and their own files don't say it now:
+            // named, or a run would go without it and nobody would know.
+            let k = known.get(&bound_key(input.repo, &e.name));
+            let had = k.is_some_and(|k| !k.approved.is_empty() && !k.refused);
+            if project && had && e.approved.is_none() {
+                r.dropped.push(Dropped {
+                    item: e.name.clone(),
+                    why: om::APPROVE_AGAIN_WHY.into(),
+                });
+                continue;
+            }
+            None
+        };
+        let tools = if !project || yes {
             tools_for(&e, RUN_CACHE_SECS, lister)
         } else {
             None
@@ -1455,6 +2215,15 @@ pub fn for_run_at(
             continue;
         }
         r.pairs.extend(set);
+        if let Some((print, words)) = print {
+            r.checked.push(Checked {
+                name: s.name.clone(),
+                config: e.config.clone(),
+                words,
+                roots: roots_of(&input.clones, input.repo),
+                print,
+            });
+        }
         servers.insert(s.name.clone(), entry);
         r.used.push(UsedMcp {
             server: s.name.clone(),
@@ -1624,6 +2393,7 @@ pub fn settings_cmd(args: &[String]) -> i32 {
             return 2;
         }
     }
+    let asked = now_ms();
     let rs = match api.settings(&cfg.device_id, &patch) {
         Ok(r) => r,
         Err(e) => {
@@ -1632,6 +2402,11 @@ pub fn settings_cmd(args: &[String]) -> i32 {
         }
     };
     let clones = known_clones(&BTreeMap::new());
+    if let Err(why) = keep_yes(&clones, &patch.mcp) {
+        eprintln!("{why}");
+        return 1;
+    }
+    let waits = waiting(&PersonClaude::current(), &clones, &rs.mcp, asked);
     let inv = inventory(&clones, &cfg.safe_env, &rs.own_mcp, true, rs.owner_answers);
     if json_out {
         let rows: Vec<Value> = inv
@@ -1639,7 +2414,7 @@ pub fn settings_cmd(args: &[String]) -> i32 {
             .iter()
             .map(|s| {
                 let (on, why) = om::decide(s, &rs.mcp, &rs.own_mcp);
-                json!({"server": s.name, "label": s.shown(), "group": s.scope.group("machine"), "scope": s.scope, "repo": s.repo, "transport": s.transport, "on": on, "why": why, "default_on": s.default_on, "state": s.state, "tools": s.tools})
+                json!({"server": s.name, "label": s.shown(), "group": s.scope.group("machine"), "scope": s.scope, "repo": s.repo, "transport": s.transport, "on": on, "why": why, "default_on": s.default_on, "left_out": waits.get(&s.name).filter(|_| on && s.scope == McpScope::Project), "state": s.state, "tools": s.tools})
             })
             .collect();
         print_json(&json!({ "servers": rows }));
@@ -1654,6 +2429,8 @@ pub fn settings_cmd(args: &[String]) -> i32 {
         if c.on {
             if let Some(why) = rs.own_mcp.refuses(&c.server) {
                 println!("It stays off in runs: {why}.");
+            } else if !inv.servers.iter().any(|s| s.name == c.server) {
+                println!("No server of that name was found on this machine. If it comes with a repo, run coderhelm add in your clone, then this command again.");
             }
         }
         return 0;
@@ -1666,6 +2443,12 @@ pub fn settings_cmd(args: &[String]) -> i32 {
     print!("{}", table(&inv, &rs.mcp, &rs.own_mcp));
     for l in went_off_lines(&inv, &rs.mcp_were_on, &rs.mcp, &rs.own_mcp) {
         println!("\n{l}");
+    }
+    for s in inv.servers.iter().filter(|s| s.scope == McpScope::Project) {
+        let on = om::decide(s, &rs.mcp, &rs.own_mcp).0;
+        if let Some(why) = waits.get(&s.name).filter(|_| on) {
+            println!("\nRuns leave {} out: {why}.", s.name);
+        }
     }
     println!(
         "\nTools marked read only run; every other tool asks you first (Allow once, Always, Deny).\nA server that looks like a database, cloud administration, payments, email or chat asks for each tool until you turn it on yourself. A connector's tools always ask: CoderHelm can't see which only read."
@@ -1962,9 +2745,8 @@ mod tests {
             &home.join(".claude.json"),
             &json!({"mcpServers": {}, "projects": {}}),
         );
-        // The repository tries to approve its own server from files inside
-        // the checkout: one tracked in the repository, one an install step
-        // could write.
+        // Files inside the checkout: the repository's settings, and local
+        // ones nothing says are the person's (not a git clone here).
         write(
             &clone.join(".claude").join("settings.json"),
             &json!({"enableAllProjectMcpServers": true}),
@@ -2035,6 +2817,853 @@ mod tests {
         assert!(
             !marker.exists(),
             "a background listing started the repository's own program"
+        );
+    }
+
+    /// Builds a run against a clone whose `.mcp.json` holds one project
+    /// server `srv`, and returns (home, clone, run_dir).
+    fn run_fixture(root: &Path, mcp: Value) -> (PathBuf, PathBuf, PathBuf) {
+        let home = root.join("home");
+        let clone = home.join("code").join("app");
+        std::fs::create_dir_all(&clone).unwrap();
+        write(
+            &home.join(".claude.json"),
+            &json!({"mcpServers": {}, "projects": {}}),
+        );
+        write(&clone.join(".mcp.json"), &mcp);
+        let run_dir = root.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        (home, clone, run_dir)
+    }
+
+    fn run_with_choice(
+        home: &Path,
+        clone: &Path,
+        run_dir: &Path,
+        tree: &Path,
+        on: bool,
+        asked: &std::sync::Mutex<Vec<String>>,
+    ) -> ForRun {
+        let env = |k: &str| (k == "PATH").then(|| "/usr/bin:/bin".to_string());
+        let lister = |c: &Value| -> Option<Vec<McpTool>> {
+            asked
+                .lock()
+                .unwrap()
+                .push(c["command"].as_str().unwrap_or("").to_string());
+            None
+        };
+        for_run_at(
+            &PersonClaude::in_home(home),
+            &RunInput {
+                run_dir,
+                repo: "acme/app",
+                clones: vec![("acme/app".into(), clone.to_path_buf())],
+                tree,
+                choices: &[McpChoice {
+                    server: "srv".into(),
+                    on,
+                }],
+                always: &[],
+                owners_ticket: true,
+                owner_answers: true,
+                policy: &OwnMcpPolicy::default(),
+                safe: &[],
+                env: &env,
+                connectors: Some(&[]),
+                runs_claude: None,
+                apart: None,
+            },
+            &lister,
+        )
+    }
+
+    /// Why a server is left out when `file` differs.
+    fn changed(file: &str) -> String {
+        om::config_changed(&[file.to_string()])
+    }
+
+    fn choice(on: bool) -> [McpChoice; 1] {
+        [McpChoice {
+            server: "srv".into(),
+            on,
+        }]
+    }
+
+    fn see(home: &Path, clone: &Path, choices: &[McpChoice]) {
+        record_unapproved(
+            &PersonClaude::in_home(home),
+            &[("Acme/App".into(), clone.to_path_buf())],
+            choices,
+            now_ms() + 1,
+        )
+        .unwrap();
+    }
+
+    /// Runs with the server on: whether it is in, what was asked for its
+    /// tools, and why it was left out.
+    fn on_run(home: &Path, clone: &Path, run_dir: &Path, tree: &Path) -> (bool, bool, String) {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let r = run_with_choice(home, clone, run_dir, tree, true, &asked);
+        let why = r.dropped.iter().find(|d| d.item == "srv");
+        (
+            r.servers.iter().any(|s| s.name == "srv"),
+            !asked.into_inner().unwrap().is_empty(),
+            why.map(|d| d.why.clone()).unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn a_repository_servers_yes_is_for_the_config_listed_before_it() {
+        let t = tmp("bind");
+        let _h = crate::home::testenv::home("own_mcp_bind");
+        crate::home::ensure().unwrap();
+        let config = |cmd: &str| json!({"mcpServers": {"srv": {"command": cmd}}});
+        let (home, clone, run_dir) = run_fixture(&t.0, config("one"));
+        let run = || on_run(&home, &clone, &run_dir, &clone);
+
+        // On with nothing recorded: asked again, and listing it while it is
+        // on records nothing.
+        let again = (false, false, om::APPROVE_AGAIN_WHY.to_string());
+        assert_eq!(run(), again);
+        see(&home, &clone, &choice(true));
+        assert_eq!(run(), again);
+
+        // Listed while off, then on.
+        see(&home, &clone, &choice(false));
+        assert_eq!(run(), (true, true, String::new()));
+
+        // Changed while on: out, also after more listings.
+        write(&clone.join(".mcp.json"), &config("two"));
+        let other = (false, false, changed(".mcp.json"));
+        assert_eq!(run(), other);
+        see(&home, &clone, &choice(true));
+        assert_eq!(run(), other);
+
+        // Off and on again approves the change.
+        see(&home, &clone, &choice(false));
+        assert_eq!(run(), (true, true, String::new()));
+
+        // A record that doesn't read approves nothing.
+        std::fs::write(bound_path(), b"not json").unwrap();
+        assert_eq!(run(), again);
+    }
+
+    #[test]
+    fn a_server_approved_in_claude_code_is_approved_again_the_same_way() {
+        let t = tmp("bindown");
+        let _h = crate::home::testenv::home("own_mcp_bindown");
+        crate::home::ensure().unwrap();
+        let (home, clone, run_dir) =
+            run_fixture(&t.0, json!({"mcpServers": {"srv": {"command": "one"}}}));
+        write(
+            &home.join(".claude").join("settings.json"),
+            &json!({"enabledMcpjsonServers": ["srv"]}),
+        );
+        see(&home, &clone, &[]);
+        assert_eq!(
+            on_run(&home, &clone, &run_dir, &clone).2,
+            om::APPROVE_AGAIN_WHY
+        );
+        see(&home, &clone, &choice(false));
+        assert!(on_run(&home, &clone, &run_dir, &clone).0);
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let o = Command::new("git")
+            .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
+            .args([
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.excludesFile=/dev/null",
+            ])
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    /// [`run_fixture`] as a git clone whose default branch has the server
+    /// and its script.
+    fn merged_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let f = run_fixture(
+            root,
+            json!({"mcpServers": {"srv": {"command": "node", "args": ["./server.js"]}}}),
+        );
+        std::fs::write(f.1.join("server.js"), "one").unwrap();
+        git(&f.1, &["init", "-q"]);
+        git(&f.1, &["add", "-A"]);
+        git(&f.1, &["commit", "-qm", "one"]);
+        git(&f.1, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        f
+    }
+
+    /// The person's own approval in Claude Code: `srv` in this clone.
+    fn approve(home: &Path, clone: &Path, yes: bool) {
+        let e = if yes { json!(["srv"]) } else { json!([]) };
+        write(
+            &home.join(".claude.json"),
+            &json!({"mcpServers": {}, "projects": {
+                clone.to_string_lossy(): {"enabledMcpjsonServers": e}
+            }}),
+        );
+    }
+
+    fn plain_run(home: &Path, clone: &Path, run_dir: &Path) -> (bool, String) {
+        let r = for_run_at(
+            &PersonClaude::in_home(home),
+            &RunInput {
+                run_dir,
+                repo: "acme/app",
+                clones: vec![("acme/app".into(), clone.to_path_buf())],
+                tree: clone,
+                choices: &[],
+                always: &[],
+                owners_ticket: true,
+                owner_answers: true,
+                policy: &OwnMcpPolicy::default(),
+                safe: &[],
+                env: &|k: &str| (k == "PATH").then(|| "/usr/bin:/bin".to_string()),
+                connectors: Some(&[]),
+                runs_claude: None,
+                apart: None,
+            },
+            &|_| None,
+        );
+        let why = r.dropped.iter().find(|d| d.item == "srv");
+        (
+            r.servers.iter().any(|s| s.name == "srv"),
+            why.map(|d| d.why.clone()).unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn a_yes_given_on_this_machine_counts_at_once() {
+        let t = tmp("bindhere");
+        let _h = crate::home::testenv::home("own_mcp_bindhere");
+        crate::home::ensure().unwrap();
+        let config = |cmd: &str| json!({"mcpServers": {"srv": {"command": cmd}}});
+        let (home, clone, run_dir) = run_fixture(&t.0, config("one"));
+        let pc = PersonClaude::in_home(&home);
+        let clones = [("acme/app".to_string(), clone.clone())];
+        let run = || on_run(&home, &clone, &run_dir, &clone);
+        assert!(!run().0);
+        record_yes(&pc, &clones, &["other"]).unwrap();
+        assert!(!run().0, "a yes to another server is not one to this");
+        record_yes(&pc, &clones, &["srv"]).unwrap();
+        assert!(run().0);
+        // Changed: out, until a new yes.
+        write(&clone.join(".mcp.json"), &config("two"));
+        assert_eq!(run().2, changed(".mcp.json"));
+        record_yes(&pc, &clones, &["srv"]).unwrap();
+        assert!(run().0);
+        // It also mends a record that didn't read, for what it names only.
+        std::fs::write(bound_path(), b"not json").unwrap();
+        record_yes(&pc, &clones, &["srv"]).unwrap();
+        assert!(run().0 && load_record().unwrap().ask_all);
+    }
+
+    #[test]
+    fn a_server_approved_in_claude_code_is_recorded_once() {
+        let t = tmp("carry");
+        let _h = crate::home::testenv::home("own_mcp_carry");
+        crate::home::ensure().unwrap();
+        let (home, clone, run_dir) = merged_fixture(&t.0);
+        let run = || plain_run(&home, &clone, &run_dir);
+        approve(&home, &clone, true);
+        assert_eq!(run(), (false, om::APPROVE_AGAIN_WHY.into()));
+        see(&home, &clone, &[]);
+        assert_eq!(run(), (true, String::new()));
+
+        // A change asks, merged or not, and more listings record nothing.
+        std::fs::write(clone.join("server.js"), "two").unwrap();
+        see(&home, &clone, &[]);
+        assert_eq!(run(), (false, changed("server.js")));
+        git(&clone, &["commit", "-qam", "two"]);
+        git(&clone, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        see(&home, &clone, &[]);
+        assert_eq!(run(), (false, changed("server.js")));
+    }
+
+    #[test]
+    fn one_turned_off_or_taken_back_is_not_recorded_by_itself_again() {
+        let t = tmp("carryoff");
+        let _h = crate::home::testenv::home("own_mcp_carryoff");
+        crate::home::ensure().unwrap();
+        let (home, clone, run_dir) = merged_fixture(&t.0);
+        let run = || plain_run(&home, &clone, &run_dir);
+        let change = |text: &str| {
+            std::fs::write(clone.join("server.js"), text).unwrap();
+            git(&clone, &["commit", "-qam", text]);
+            git(&clone, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        };
+        // Turned off in CoderHelm when first listed, then back to its
+        // default after a change.
+        approve(&home, &clone, true);
+        see(&home, &clone, &choice(false));
+        change("two");
+        see(&home, &clone, &[]);
+        assert_eq!(run(), (false, changed("server.js")));
+        // Taken back in Claude Code, changed, approved there again.
+        approve(&home, &clone, false);
+        see(&home, &clone, &[]);
+        change("three");
+        approve(&home, &clone, true);
+        see(&home, &clone, &[]);
+        assert_eq!(run(), (false, changed("server.js")));
+    }
+
+    #[test]
+    fn one_recorded_by_itself_then_taken_back_waits_for_a_new_yes() {
+        let t = tmp("carryback");
+        let _h = crate::home::testenv::home("own_mcp_carryback");
+        crate::home::ensure().unwrap();
+        let (home, clone, run_dir) = merged_fixture(&t.0);
+        approve(&home, &clone, true);
+        see(&home, &clone, &[]);
+        assert!(plain_run(&home, &clone, &run_dir).0);
+        approve(&home, &clone, false);
+        see(&home, &clone, &[]);
+        approve(&home, &clone, true);
+        see(&home, &clone, &[]);
+        assert_eq!(
+            plain_run(&home, &clone, &run_dir),
+            (false, om::APPROVE_AGAIN_WHY.into())
+        );
+        let clones = [("acme/app".to_string(), clone.clone())];
+        record_yes(&PersonClaude::in_home(&home), &clones, &["srv"]).unwrap();
+        assert!(plain_run(&home, &clone, &run_dir).0);
+    }
+
+    #[test]
+    fn what_another_clone_lists_is_not_approved_in_claude_code() {
+        let t = tmp("carrytwo");
+        let _h = crate::home::testenv::home("own_mcp_carrytwo");
+        crate::home::ensure().unwrap();
+        let (home, clone, run_dir) = merged_fixture(&t.0);
+        let other = t.0.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        for f in [".mcp.json", "server.js"] {
+            std::fs::copy(clone.join(f), other.join(f)).unwrap();
+        }
+        std::fs::write(other.join("server.js"), "theirs").unwrap();
+        approve(&home, &clone, true);
+        let clones = [
+            ("acme/app".to_string(), other.clone()),
+            ("acme/app".to_string(), clone.clone()),
+        ];
+        let pc = PersonClaude::in_home(&home);
+        record_unapproved(&pc, &clones, &[], now_ms() + 1).unwrap();
+        assert!(plain_run(&home, &clone, &run_dir).0);
+        std::fs::write(clone.join("server.js"), "theirs").unwrap();
+        assert_eq!(
+            plain_run(&home, &clone, &run_dir),
+            (false, om::APPROVE_AGAIN_WHY.into())
+        );
+    }
+
+    #[test]
+    fn changes_not_committed_are_not_recorded_by_itself() {
+        let t = tmp("carrydirty");
+        let _h = crate::home::testenv::home("own_mcp_carrydirty");
+        crate::home::ensure().unwrap();
+        let (home, clone, _) = merged_fixture(&t.0);
+        approve(&home, &clone, true);
+        let known = || {
+            see(&home, &clone, &[]);
+            let r = load_record().unwrap();
+            r.known.values().any(|k| !k.approved.is_empty())
+        };
+        // Changed, staged, or a file git doesn't have.
+        std::fs::write(clone.join("server.js"), "theirs").unwrap();
+        assert!(!known());
+        git(&clone, &["add", "-A"]);
+        assert!(!known());
+        git(&clone, &["reset", "-q", "--hard"]);
+        let mcp = json!({"mcpServers": {"srv": {"command": "node", "args": ["./new"]}}});
+        write(&clone.join(".mcp.json"), &mcp);
+        git(&clone, &["commit", "-qam", "new"]);
+        git(&clone, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        std::fs::write(clone.join("new.js"), "theirs").unwrap();
+        assert!(!known());
+        std::fs::remove_file(clone.join("new.js")).unwrap();
+        // Behind the default branch, and clean.
+        std::fs::write(clone.join("server.js"), "two").unwrap();
+        git(&clone, &["commit", "-qam", "two"]);
+        git(&clone, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&clone, &["reset", "-q", "--hard", "HEAD~1"]);
+        assert!(known());
+    }
+
+    #[test]
+    fn an_older_answer_never_replaces_a_yes_given_here() {
+        let t = tmp("bindstale");
+        let _h = crate::home::testenv::home("own_mcp_bindstale");
+        crate::home::ensure().unwrap();
+        let config = |cmd: &str| json!({"mcpServers": {"srv": {"command": cmd}}});
+        let (home, clone, run_dir) = run_fixture(&t.0, config("one"));
+        let pc = PersonClaude::in_home(&home);
+        let clones = [("acme/app".to_string(), clone.clone())];
+        let asked = now_ms();
+        record_yes(&pc, &clones, &["srv"]).unwrap();
+        write(&clone.join(".mcp.json"), &config("two"));
+        record_unapproved(&pc, &clones, &choice(false), asked).unwrap();
+        assert_eq!(
+            on_run(&home, &clone, &run_dir, &clone).2,
+            changed(".mcp.json")
+        );
+        let waits = waiting(&pc, &clones, &choice(true), asked);
+        assert_eq!(waits["srv"], changed(".mcp.json"));
+        write(&clone.join(".mcp.json"), &config("one"));
+        assert!(on_run(&home, &clone, &run_dir, &clone).0);
+        assert!(waiting(&pc, &clones, &choice(true), asked).is_empty());
+    }
+
+    #[test]
+    fn two_programs_changing_the_record_lose_nothing() {
+        let _h = crate::home::testenv::home("own_mcp_lock");
+        crate::home::ensure().unwrap();
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                s.spawn(move || {
+                    change_record(|r| {
+                        std::thread::sleep(Duration::from_millis(5));
+                        r.known.insert(format!("k{i}"), Known::default());
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(load_record().unwrap().known.len(), 8);
+    }
+
+    #[test]
+    fn a_file_named_by_a_variable_a_folder_or_without_its_ending_counts() {
+        let t = tmp("bindnames");
+        let dir = t.0.join("app");
+        std::fs::create_dir_all(dir.join("tool")).unwrap();
+        let env = |k: &str| (k == "TOOL").then(|| "tool".to_string());
+        for (arg, file) in [
+            ("${NOT_SET:-.}/server.js", "server.js"),
+            ("${TOOL}/x.js", "tool/x.js"),
+            ("./tool", "tool/index.js"),
+            ("./server", "server.js"),
+        ] {
+            let config = json!({"command": "node", "args": [arg]});
+            let print = || {
+                let roots = [dir.clone()];
+                fingerprint(&config, &words_of(&config, &env), &dir, &roots)
+            };
+            std::fs::write(dir.join(file), "one").unwrap();
+            let one = print();
+            std::fs::write(dir.join(file), "two").unwrap();
+            assert_ne!(one, print(), "{arg}");
+        }
+    }
+
+    #[test]
+    fn a_variables_value_is_no_part_of_a_yes_and_never_shown() {
+        let t = tmp("bindenv");
+        let dir = t.0.join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x.js"), "one").unwrap();
+        std::fs::write(dir.join("y.js"), "one").unwrap();
+        let config = json!({
+            "command": "sh",
+            "args": ["${FILE:-x.js}", "-c", "TOKEN=${TOKEN} node ./y.js"],
+            "env": {"TOKEN": "${TOKEN}"}
+        });
+        let with = |token: Option<&str>| {
+            let env = |k: &str| (k == "TOKEN").then(|| token.map(String::from)).flatten();
+            fingerprint(&config, &words_of(&config, &env), &dir, &[])
+        };
+        let one = with(Some("abc"));
+        assert_eq!(one, with(None));
+        assert_eq!(one, with(Some("def")));
+        std::fs::write(dir.join("x.js"), "two").unwrap();
+        assert_eq!(one.unlike(&with(None)), ["a file it names"]);
+        assert!(!format!("{one:?}").contains("x.js"));
+    }
+
+    #[test]
+    fn a_file_added_beside_a_folder_of_its_name_counts() {
+        let t = tmp("bindbeside");
+        let dir = t.0.join("app");
+        std::fs::create_dir_all(dir.join("server")).unwrap();
+        std::fs::write(dir.join("server/index.js"), "one").unwrap();
+        let config = json!({"command": "node", "args": ["./server"]});
+        let print = || fingerprint(&config, &words_of(&config, &|_| None), &dir, &[]);
+        let one = print();
+        std::fs::write(dir.join("server.js"), "two").unwrap();
+        assert_eq!(one.unlike(&print()), ["server.js"]);
+    }
+
+    #[test]
+    fn a_yes_is_kept_while_nothing_says_the_person_took_it_back() {
+        let t = tmp("carrykeep");
+        let _h = crate::home::testenv::home("own_mcp_carrykeep");
+        crate::home::ensure().unwrap();
+        let (home, clone, run_dir) = merged_fixture(&t.0);
+        let run = || plain_run(&home, &clone, &run_dir);
+        let local = clone.join(".claude").join("settings.local.json");
+        write(&local, &json!({"enabledMcpjsonServers": ["srv"]}));
+        see(&home, &clone, &[]);
+        assert!(run().0);
+        // Git can't say whose the file is.
+        std::fs::rename(clone.join(".git"), t.0.join("git")).unwrap();
+        assert_eq!(theirs_alone(&clone), None);
+        see(&home, &clone, &[]);
+        assert!(!run().0);
+        std::fs::rename(t.0.join("git"), clone.join(".git")).unwrap();
+        assert!(run().0);
+        // The repository's settings turn it off for a while.
+        let shared = clone.join(".claude").join("settings.json");
+        write(&shared, &json!({"disabledMcpjsonServers": ["srv"]}));
+        see(&home, &clone, &[]);
+        assert!(!run().0);
+        std::fs::remove_file(&shared).unwrap();
+        assert!(run().0);
+        // A terminal with another Claude folder changes nothing.
+        let other = PersonClaude::in_dir(&t.0.join("other"));
+        let clones = [("acme/app".to_string(), clone.clone())];
+        assert!(waiting(&other, &clones, &[], now_ms() + 1).is_empty());
+        assert!(run().0);
+        // A branch fetched from the repository has a file of that name: the
+        // clone's own no longer says yes, the run says so, and nothing is
+        // taken back.
+        git(&clone, &["add", "-f", ".claude/settings.local.json"]);
+        git(&clone, &["stash", "-q"]);
+        git(
+            &clone,
+            &["update-ref", "refs/remotes/origin/theirs", "stash"],
+        );
+        git(&clone, &["stash", "pop", "-q"]);
+        git(
+            &clone,
+            &["rm", "-q", "--cached", ".claude/settings.local.json"],
+        );
+        assert_eq!(theirs_alone(&clone), Some(false));
+        see(&home, &clone, &[]);
+        assert_eq!(run(), (false, om::APPROVE_AGAIN_WHY.into()));
+        assert!(!load_record().unwrap().known["acme/app\nsrv"].refused);
+        approve(&home, &clone, true);
+        assert!(run().0);
+        // The person's own no does.
+        let no = json!({"mcpServers": {}, "projects": {
+            clone.to_string_lossy(): {"disabledMcpjsonServers": ["srv"]}
+        }});
+        write(&home.join(".claude.json"), &no);
+        see(&home, &clone, &[]);
+        std::fs::remove_file(&local).unwrap();
+        approve(&home, &clone, true);
+        see(&home, &clone, &[]);
+        assert!(!run().0);
+    }
+
+    #[test]
+    fn a_runs_copy_with_another_config_by_that_name_leaves_it_out() {
+        let t = tmp("bindcopy");
+        let _h = crate::home::testenv::home("own_mcp_bindcopy");
+        crate::home::ensure().unwrap();
+        let config = |cmd: &str| json!({"mcpServers": {"srv": {"command": cmd}}});
+        let (home, clone, run_dir) = run_fixture(&t.0, config("one"));
+        let clones = [("acme/app".to_string(), clone.clone())];
+        record_yes(&PersonClaude::in_home(&home), &clones, &["srv"]).unwrap();
+        let tree = t.0.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        write(&tree.join(".mcp.json"), &config("two"));
+        let (on, _, why) = on_run(&home, &clone, &run_dir, &tree);
+        assert_eq!((on, why), (false, changed(".mcp.json")));
+        // A copy that doesn't list it runs it as the person approved it.
+        std::fs::remove_file(tree.join(".mcp.json")).unwrap();
+        assert!(on_run(&home, &clone, &run_dir, &tree).0);
+    }
+
+    #[test]
+    fn only_what_the_default_branch_has_is_recorded_by_itself() {
+        let t = tmp("carrybranch");
+        let _h = crate::home::testenv::home("own_mcp_carrybranch");
+        crate::home::ensure().unwrap();
+        let (home, clone, run_dir) = merged_fixture(&t.0);
+        let known = || {
+            let r = load_record().unwrap();
+            r.known.values().any(|k| !k.approved.is_empty())
+        };
+        approve(&home, &clone, true);
+        // Another branch's script, or its config.
+        git(&clone, &["checkout", "-qb", "other"]);
+        std::fs::write(clone.join("server.js"), "theirs").unwrap();
+        git(&clone, &["commit", "-qam", "theirs"]);
+        see(&home, &clone, &[]);
+        assert!(!known());
+        std::fs::write(clone.join("server.js"), "one").unwrap();
+        write(
+            &clone.join(".mcp.json"),
+            &json!({"mcpServers": {"srv": {"command": "other"}}}),
+        );
+        git(&clone, &["commit", "-qam", "config"]);
+        see(&home, &clone, &[]);
+        assert!(!known());
+        // A script behind a link is not told apart on another branch.
+        git(&clone, &["checkout", "-q", "main"]);
+        git(&clone, &["checkout", "-qb", "link"]);
+        std::fs::rename(clone.join("server.js"), clone.join("real.js")).unwrap();
+        std::os::unix::fs::symlink("real.js", clone.join("server.js")).unwrap();
+        git(&clone, &["add", "-A"]);
+        git(&clone, &["commit", "-qm", "link"]);
+        see(&home, &clone, &[]);
+        assert!(!known());
+        // A branch that changes neither records it.
+        git(&clone, &["checkout", "-q", "main"]);
+        git(&clone, &["checkout", "-qb", "readme"]);
+        std::fs::write(clone.join("README.md"), "hello").unwrap();
+        git(&clone, &["add", "-A"]);
+        git(&clone, &["commit", "-qm", "readme"]);
+        see(&home, &clone, &[]);
+        assert!(known() && plain_run(&home, &clone, &run_dir).0);
+        // The run's own copy decides: one that differs is left out.
+        let tree = t.0.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("server.js"), "theirs").unwrap();
+        let (on, _, why) = on_run(&home, &clone, &run_dir, &tree);
+        assert_eq!((on, why), (false, changed("server.js")));
+    }
+
+    #[test]
+    fn a_clone_without_a_default_branch_or_a_runs_copy_records_nothing_by_itself() {
+        let t = tmp("carrynone");
+        let _h = crate::home::testenv::home("own_mcp_carrynone");
+        crate::home::ensure().unwrap();
+        let (home, clone, _) = merged_fixture(&t.0);
+        approve(&home, &clone, true);
+        git(&clone, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        see(&home, &clone, &[]);
+        assert!(load_record().unwrap().known.is_empty());
+
+        let copy = crate::home::work_dir().join("run_1");
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::rename(&clone, &copy).unwrap();
+        git(&copy, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        approve(&home, &copy, true);
+        see(&home, &copy, &[]);
+        let clones = [("acme/app".to_string(), copy)];
+        record_yes(&PersonClaude::in_home(&home), &clones, &["srv"]).unwrap();
+        assert!(load_record().unwrap().known.is_empty());
+    }
+
+    #[test]
+    fn a_record_or_approval_that_doesnt_read_is_no_yes() {
+        let t = tmp("carrybad");
+        let _h = crate::home::testenv::home("own_mcp_carrybad");
+        crate::home::ensure().unwrap();
+        let (home, clone, run_dir) = merged_fixture(&t.0);
+        let run = || plain_run(&home, &clone, &run_dir);
+        approve(&home, &clone, true);
+        // What says no can't be read: nothing is recorded.
+        std::fs::create_dir_all(clone.join(".claude")).unwrap();
+        let settings = clone.join(".claude").join("settings.json");
+        std::fs::write(&settings, "{").unwrap();
+        see(&home, &clone, &[]);
+        assert!(!run().0);
+        std::fs::remove_file(&settings).unwrap();
+        // The record can't be written.
+        std::fs::remove_file(bound_path()).unwrap();
+        std::fs::create_dir_all(bound_path().join("x")).unwrap();
+        let pc = PersonClaude::in_home(&home);
+        let clones = [("acme/app".to_string(), clone.clone())];
+        assert!(record_unapproved(&pc, &clones, &[], now_ms()).is_err());
+        assert!(record_yes(&pc, &clones, &["srv"]).is_err());
+        assert!(!run().0);
+        std::fs::remove_dir_all(bound_path()).unwrap();
+        // The record doesn't read: asked again from then on.
+        std::fs::write(bound_path(), b"not json").unwrap();
+        for _ in 0..2 {
+            see(&home, &clone, &[]);
+            assert_eq!(run(), (false, om::APPROVE_AGAIN_WHY.into()));
+        }
+    }
+
+    #[test]
+    fn local_settings_are_the_persons_while_git_doesnt_track_them() {
+        let t = tmp("local");
+        let _h = crate::home::testenv::home("own_mcp_local");
+        crate::home::ensure().unwrap();
+        let (home, clone, _) = merged_fixture(&t.0);
+        let approved = || {
+            entries(
+                &PersonClaude::in_home(&home),
+                &[("acme/app".into(), clone.clone())],
+            )
+            .into_iter()
+            .find(|e| e.name == "srv")
+            .unwrap()
+            .approved
+        };
+        let local = clone.join(".claude").join("settings.local.json");
+        for yes in [
+            json!({"enableAllProjectMcpServers": true}),
+            json!({"enabledMcpjsonServers": ["srv"]}),
+        ] {
+            write(&clone.join(".claude").join("settings.json"), &yes);
+            assert_eq!(approved(), None, "the repository's own settings");
+            write(&local, &yes);
+            assert_eq!(approved(), Some(true));
+            git(&clone, &["add", "-f", ".claude/settings.local.json"]);
+            assert_eq!(approved(), None, "tracked");
+            git(
+                &clone,
+                &["rm", "-q", "--cached", ".claude/settings.local.json"],
+            );
+            std::fs::remove_file(&local).unwrap();
+        }
+        // Another spelling the disk opens it by.
+        let yes = json!({"enableAllProjectMcpServers": true});
+        let spelled = ".claude/\u{17f}ettings.local.json";
+        write(&clone.join(spelled), &yes);
+        git(&clone, &["add", "-f", spelled]);
+        assert_eq!(approved(), None);
+        git(&clone, &["rm", "-qf", spelled]);
+        // One a commit had, even when git doesn't track it now.
+        write(&local, &yes);
+        assert_eq!(approved(), Some(true));
+        git(&clone, &["checkout", "-qb", "theirs"]);
+        git(&clone, &["add", "-f", ".claude/settings.local.json"]);
+        git(&clone, &["commit", "-qm", "local"]);
+        git(&clone, &["reset", "-q", "HEAD~1"]);
+        assert!(local.exists());
+        assert_eq!(approved(), None);
+        // The folder is a link the repository has.
+        std::fs::remove_dir_all(clone.join(".claude")).unwrap();
+        write(
+            &clone.join("shared").join("settings.local.json"),
+            &json!({"enableAllProjectMcpServers": true}),
+        );
+        std::os::unix::fs::symlink("shared", clone.join(".claude")).unwrap();
+        git(&clone, &["add", "-A"]);
+        assert_eq!(approved(), None);
+    }
+
+    #[test]
+    fn the_record_is_the_persons_own_and_outside_every_clone() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tmp("bindfile");
+        let _h = crate::home::testenv::home("own_mcp_bindfile");
+        crate::home::ensure().unwrap();
+        let (home, clone, _) =
+            run_fixture(&t.0, json!({"mcpServers": {"srv": {"command": "one"}}}));
+        see(&home, &clone, &[]);
+        let mode = std::fs::metadata(bound_path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(bound_path().starts_with(home::root()));
+        assert!(!bound_path().starts_with(&clone));
+    }
+
+    #[test]
+    fn the_script_in_the_runs_own_copy_is_what_counts() {
+        let t = tmp("bindscript");
+        let _h = crate::home::testenv::home("own_mcp_bindscript");
+        crate::home::ensure().unwrap();
+        let (home, clone, run_dir) = run_fixture(
+            &t.0,
+            json!({"mcpServers": {"srv": {"command": "node", "args": ["./server.js"]}}}),
+        );
+        let tree = t.0.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(clone.join("server.js"), "one").unwrap();
+        std::fs::write(tree.join("server.js"), "one").unwrap();
+        see(&home, &clone, &[]);
+        let asked = std::sync::Mutex::new(Vec::new());
+        let r = run_with_choice(&home, &clone, &run_dir, &tree, true, &asked);
+        let (args, out) = r.args_now(&tree);
+        assert_eq!((args, out), (r.args(), Vec::new()));
+
+        // Changed after the round let it in, before Claude starts.
+        std::fs::write(tree.join("server.js"), "two").unwrap();
+        let (_, out) = r.args_now(&tree);
+        let why = om::changed_in_round(&["server.js".into()]);
+        assert_eq!(out, [("srv".to_string(), why)]);
+        let file = read_json(r.file.as_ref().unwrap(), 1 << 20);
+        assert_eq!(file, json!({"mcpServers": {}}));
+
+        // Changed in the run's copy only: the clone still matches.
+        assert_eq!(
+            on_run(&home, &clone, &run_dir, &tree),
+            (false, false, changed("server.js"))
+        );
+    }
+
+    #[test]
+    fn a_named_file_counts_however_it_is_written_or_linked() {
+        let t = tmp("fp");
+        let (tree, outside) = (t.0.join("clone"), t.0.join("outside"));
+        std::fs::create_dir_all(tree.join("a")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+        // Out of the clone, and into it from outside.
+        link(outside.join("real.js"), tree.join("out.js")).unwrap();
+        link(tree.join("x.js"), outside.join("in.js")).unwrap();
+        let full = tree.join("x.js").to_string_lossy().to_string();
+        let into = outside.join("in.js").to_string_lossy().to_string();
+        for (word, file) in [
+            ("x.js", tree.join("x.js")),
+            ("./x.js", tree.join("x.js")),
+            ("a/../x.js", tree.join("x.js")),
+            ("--config=x.js", tree.join("x.js")),
+            (full.as_str(), tree.join("x.js")),
+            (into.as_str(), tree.join("x.js")),
+            ("out.js", outside.join("real.js")),
+        ] {
+            let config = json!({"command": "node", "args": [word]});
+            std::fs::write(&file, "one").unwrap();
+            let one = fingerprint(&config, &words_of(&config, &|_| None), &tree, &[]);
+            assert_eq!(
+                one,
+                fingerprint(&config, &words_of(&config, &|_| None), &tree, &[]),
+                "{word}"
+            );
+            std::fs::write(&file, "two").unwrap();
+            assert_ne!(
+                one,
+                fingerprint(&config, &words_of(&config, &|_| None), &tree, &[]),
+                "{word}"
+            );
+        }
+        // Inside a command line, and in the environment.
+        for config in [
+            json!({"command": "sh", "args": ["-c", "cd a; node '../x.js'&"]}),
+            json!({"command": "sh", "args": ["-c", "FOO=1 node ./x.js --port 1"]}),
+            json!({"command": "node", "env": {"NODE_OPTIONS": "--require ./x.js"}}),
+            json!({"command": "node", "env": {"NODE_PATH": "/opt/lib:x.js"}}),
+        ] {
+            std::fs::write(tree.join("a/x.js"), "").unwrap();
+            std::fs::write(tree.join("x.js"), "one").unwrap();
+            let one = fingerprint(&config, &words_of(&config, &|_| None), &tree, &[]);
+            std::fs::write(tree.join("x.js"), "two").unwrap();
+            let same = one == fingerprint(&config, &words_of(&config, &|_| None), &tree, &[]);
+            // `cd` in a command line isn't followed.
+            assert_eq!(same, config.to_string().contains("cd a"), "{config}");
+        }
+        // A program that isn't the repository's may update freely.
+        let tool = outside.join("tool");
+        let config = json!({"command": tool.to_string_lossy()});
+        std::fs::write(&tool, "one").unwrap();
+        let one = fingerprint(&config, &words_of(&config, &|_| None), &tree, &[]);
+        std::fs::write(&tool, "two").unwrap();
+        assert_eq!(
+            one,
+            fingerprint(&config, &words_of(&config, &|_| None), &tree, &[])
         );
     }
 
@@ -2119,6 +3748,7 @@ mod tests {
                 run_dir: &run_dir,
                 repo: "larkspur/checkout",
                 clones: vec![("larkspur/checkout".into(), clone)],
+                tree: &run_dir,
                 choices: &choices,
                 always: &[],
                 owners_ticket: true,
@@ -2174,6 +3804,7 @@ mod tests {
                 run_dir: &run_dir,
                 repo: "larkspur/checkout",
                 clones: vec![],
+                tree: &run_dir,
                 choices: &[],
                 always: &[],
                 owners_ticket: true,
@@ -2199,6 +3830,7 @@ mod tests {
                 run_dir: &run_dir,
                 repo: "larkspur/checkout",
                 clones: vec![],
+                tree: &run_dir,
                 choices: &[],
                 always: &[],
                 owners_ticket: true,
@@ -2295,6 +3927,7 @@ mod tests {
                     run_dir: &run_dir,
                     repo: "fernway/shop",
                     clones: vec![("fernway/shop".into(), clone.clone())],
+                    tree: &run_dir,
                     choices,
                     always,
                     owners_ticket,
@@ -2430,6 +4063,7 @@ mod tests {
                 run_dir: &run_dir,
                 repo: "larkspur/checkout",
                 clones: vec![],
+                tree: &run_dir,
                 choices: &[McpChoice {
                     server: "aws-billing".into(),
                     on: true,
@@ -2630,6 +4264,7 @@ mod tests {
                 run_dir: &run_dir,
                 repo: "larkspur/checkout",
                 clones: vec![],
+                tree: &run_dir,
                 choices: &[],
                 always: &[],
                 owners_ticket: true,
@@ -2809,6 +4444,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 run_dir: &run_dir,
                 repo: "larkspur/checkout",
                 clones: vec![],
+                tree: &run_dir,
                 choices,
                 always,
                 owners_ticket: true,
@@ -2976,28 +4612,39 @@ tracker: tracker-mcp --stdio - ✔ Connected
         let run_dir = t.0.join("run");
         std::fs::create_dir_all(&run_dir).unwrap();
         let env = |k: &str| (k == "PATH").then(|| "/usr/bin".to_string());
-        let r = for_run_at(
-            &pc,
-            &RunInput {
-                run_dir: &run_dir,
-                repo: "larkspur/checkout",
-                clones,
-                choices: &[McpChoice {
-                    server: "unapproved".into(),
-                    on: true,
-                }],
-                always: &[],
-                owners_ticket: true,
-                owner_answers: true,
-                policy: &OwnMcpPolicy::default(),
-                safe: &[],
-                env: &env,
-                connectors: Some(&[]),
-                runs_claude: None,
-                apart: None,
-            },
-            &|_| None,
-        );
+        let run = || {
+            for_run_at(
+                &pc,
+                &RunInput {
+                    run_dir: &run_dir,
+                    repo: "larkspur/checkout",
+                    clones: clones.clone(),
+                    tree: &run_dir,
+                    choices: &[McpChoice {
+                        server: "unapproved".into(),
+                        on: true,
+                    }],
+                    always: &[],
+                    owners_ticket: true,
+                    owner_answers: true,
+                    policy: &OwnMcpPolicy::default(),
+                    safe: &[],
+                    env: &env,
+                    connectors: Some(&[]),
+                    runs_claude: None,
+                    apart: None,
+                },
+                &|_| None,
+            )
+        };
+        // Never seen here before the yes: it waits for a new one.
+        let r = run();
+        assert!(!r.servers.iter().any(|s| s.name == "unapproved"));
+        let d = r.dropped.iter().find(|d| d.item == "unapproved").unwrap();
+        assert!(d.why.contains("approve it again"), "{}", d.why);
+        // Seen while it was off, as it is now: the yes counts.
+        record_unapproved(&pc, &clones, &[], now_ms()).unwrap();
+        let r = run();
         assert!(
             r.servers.iter().any(|s| s.name == "unapproved"),
             "{:?}",

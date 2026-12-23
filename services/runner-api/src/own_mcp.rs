@@ -601,6 +601,33 @@ pub const ACCOUNT_NOT_CONNECTED_WHY: &str = "not connected on claude.ai yet; con
 /// machine was never told to use is off. Turning it on here is the approval
 /// runs need: it goes in the run's own MCP file, not in Claude Code's.
 pub const PROJECT_NOT_USED_WHY: &str = "came with the repo; turn it on to use it in runs";
+/// A repository's server that isn't as it was at the person's yes, after
+/// the files that differ ([`config_changed`]).
+pub const CONFIG_CHANGED_WHY: &str =
+    "as you approved it; to approve it as it is now, update your clone on this machine and run coderhelm settings mcp on with its name";
+/// [`CONFIG_CHANGED_WHY`] with the files that differ, `.mcp.json` when it
+/// is the server's own entry.
+pub fn config_changed(files: &[String]) -> String {
+    let more = files.len().saturating_sub(3);
+    let shown = files.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    match (files.len(), more) {
+        (0, _) => format!("it isn't {CONFIG_CHANGED_WHY}"),
+        (1, _) => format!("{shown} isn't {CONFIG_CHANGED_WHY}"),
+        (_, 0) => format!("{shown} aren't {CONFIG_CHANGED_WHY}"),
+        _ => format!("{shown} and {more} more aren't {CONFIG_CHANGED_WHY}"),
+    }
+}
+/// Why a server is taken out when the round itself changed its files.
+pub fn changed_in_round(files: &[String]) -> String {
+    format!(
+        "the round's setup changed {}, so it isn't as you approved it",
+        files.join(", ")
+    )
+}
+/// A repository's server that is on, with nothing on this machine saying
+/// which config the yes was for.
+pub const APPROVE_AGAIN_WHY: &str =
+    "approve it again on this machine: run coderhelm settings mcp on with its name";
 
 /// The default for one server and why. See the module's notes for the
 /// order; the first that fits decides.
