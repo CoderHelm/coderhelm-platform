@@ -661,6 +661,29 @@ class FollowUp(unittest.TestCase):
         self.assertIn("due=true", lines)
         self.assertIn("again=false", lines)
 
+    def test_a_waiter_github_held_takes_no_time_of_its_own(self):
+        d = tempfile.mkdtemp()
+        rec, out = os.path.join(d, "rec.json"), os.path.join(d, "out")
+        now = datetime.now(timezone.utc)
+        with open(rec, "w") as f:
+            json.dump({"commit": SHA, "skipped_at": ar._iso(now), "due": ar._iso(now + timedelta(hours=3))}, f)
+        real, clock = (ar._busy, ar.time.sleep, ar.wait_for_due), self.Clock(now)
+        ar._busy, ar.time.sleep = lambda repo: False, clock.sleep
+        ar.wait_for_due = lambda r, rel, busy, _, sleep, minutes: real[2](r, rel, busy, clock, sleep, minutes)
+        try:
+            # (minutes since the run was started, seconds it sleeps here)
+            for held, sleeps in ((16, 0), (None, 900), (5, 600)):
+                clock.now, clock.slept = now, []
+                since = [] if held is None else ["--since", ar._iso(now - timedelta(minutes=held))]
+                open(out, "w").close()
+                self.assertEqual(ar.main(["follow-up", "--repo", "o/r", "--record", rec, "--wait-minutes", "15",
+                                          "--github-output", out] + since), 0)
+                self.assertAlmostEqual(sum(clock.slept), sleeps, delta=5, msg=str(held))
+                with open(out) as f:
+                    self.assertIn("again=true", f.read().splitlines())
+        finally:
+            ar._busy, ar.time.sleep, ar.wait_for_due = real
+
     def test_follow_up_writes_its_answer(self):
         d = tempfile.mkdtemp()
         rec, out = os.path.join(d, "rec.json"), os.path.join(d, "out")
@@ -688,13 +711,16 @@ class FollowUp(unittest.TestCase):
         self.assertIn("auto_release.py follow-up", step["run"])
         self.assertIn('--record "$RUNNER_TEMP/record.json" --wait-minutes "$WAIT"', step["run"])
         self.assertEqual(step["env"]["RECORD"], "${{ inputs.record }}")
-        # The waiter outlasts the gap and its margin, inside GitHub's 6-hour job limit.
-        wait = float(step["env"]["WAIT"])
+        # GitHub holds a waiter, on no machine, for its environment's timer; the backstop checks at once.
+        self.assertEqual(due["environment"], "${{ inputs.record != '' && 'beta-gap' || '' }}")
+        self.assertIn('--since "$since"', step["run"])
         _, auto = Wiring.load("auto-release.yml")
-        self.assertGreater(wait, float(auto["env"]["BETA_GAP_HOURS"]) * 60 + ar.DUE_MARGIN.total_seconds() / 60 + 30)
+        # Without the timer it sleeps itself, for a short while.
+        wait = float(step["env"]["WAIT"])
+        self.assertLessEqual(wait, 15)
         self.assertGreater(due["timeout-minutes"], wait)
-        self.assertLess(due["timeout-minutes"], 360)
-        # Out of minutes: a new waiter with the same record.
+        self.assertLessEqual(due["timeout-minutes"], 30)
+        # No answer yet: a new waiter with the same record.
         self.assertEqual(again["if"], "success() && needs.due.outputs.again == 'true'")
         self.assertEqual(again["permissions"], {"actions": "write"})
         self.assertEqual(again["steps"][-1]["env"]["RECORD"], "${{ inputs.record }}")

@@ -5,7 +5,7 @@
         [--commit SHA] [--version vX.Y.Z] [--evidence FILE] [--min-gap-hours H] \\
         [--due-file FILE] --notes-dir DIR [--github-output "$GITHUB_OUTPUT"]
     python3 .github/scripts/auto_release.py follow-up --repo OWNER/NAME \\
-        [--record FILE] [--wait-minutes M] [--github-output "$GITHUB_OUTPUT"]
+        [--record FILE] [--wait-minutes M] [--since TIME] [--github-output "$GITHUB_OUTPUT"]
 
 Run in a full clone of main (all tags fetched). Two update channels
 (docs/self-host/updates.md, "Channels"):
@@ -84,12 +84,14 @@ commit released meanwhile is skipped. A record older than FOLLOW_UP_HOURS
 past its time is left to the nightly. Two ways it runs:
 
   the waiter   the run that skipped starts beta-follow-up.yml with its own
-               record (--record) and --wait-minutes: it sleeps until the
-               record is due, checks, and while a run of auto-release.yml is
-               queued or running checks again every POLL_SECONDS. When the
-               minutes run out first it writes again=true, and the workflow
-               starts a new waiter with the same record. So the beta never
-               waits on GitHub's schedule. A newer skip's waiter replaces it;
+               record (--record). GitHub holds that run for its environment's
+               wait timer, on no machine, then it checks. While the answer
+               may still change it writes again=true, and the workflow starts
+               a new waiter with the same record. So the beta never waits on
+               GitHub's schedule. A newer skip's waiter replaces it. A run
+               GitHub didn't hold (no timer set) sleeps here instead, for what
+               is left of --wait-minutes since --since, so waiters never
+               follow each other without a pause;
   the backstop every 30 minutes (when GitHub runs the schedule), or by
                hand: one check of the newest record (the "beta-due" artifact
                of a run of auto-release.yml on main).
@@ -97,8 +99,8 @@ past its time is left to the nightly. Two ways it runs:
 Outputs (GITHUB_OUTPUT): releases (a JSON list of {kind, channel, tag,
 commit, previous, stable_tag, beta}), count, summary, and due (when the gap
 ends) and due_record (the skip record, JSON) on a skip for the gap;
-follow-up writes due (true or false), why, and again (true when a waiter ran
-out of minutes before an answer). Notes for each release
+follow-up writes due (true or false), why, and again (true when a waiter
+has no final answer yet). Notes for each release
 go to DIR/<tag>.md. Only the standard library is used; git and gh must be on
 PATH.
 """
@@ -685,7 +687,9 @@ def main(argv):
     f.add_argument("--repo", required=True)
     f.add_argument("--record", help="the skip record (JSON); default: the newest %s artifact" % DUE_ARTIFACT)
     f.add_argument("--wait-minutes", type=float, default=0,
-                   help="a waiter: check again until the record's answer is final, for at most this long")
+                   help="a waiter: how long it waits before a new one carries on, counted from --since")
+    f.add_argument("--since", type=_when, default=None,
+                   help="when the waiter's run was started: the time GitHub held it already counts")
     f.add_argument("--github-output")
     p = sub.add_parser("plan")
     p.add_argument("--repo", required=True)
@@ -774,10 +778,13 @@ def main_follow_up(a):
     released = lambda c, since: _released_in(a.repo, c, since)  # noqa: E731
     busy = lambda: _busy(a.repo)  # noqa: E731
     if a.wait_minutes > 0:
+        held = (now - a.since).total_seconds() / 60 if a.since else 0
+
         def sleep(s):
             print("follow-up: checking again in %d second(s)" % s, flush=True)
             time.sleep(s)
-        r = wait_for_due(record, released, busy, lambda: datetime.now(timezone.utc), sleep, a.wait_minutes)
+        r = wait_for_due(record, released, busy, lambda: datetime.now(timezone.utc), sleep,
+                         max(0, a.wait_minutes - max(0, held)))
     else:
         r = follow_up(record, now, released, busy)
     print("follow-up: " + r["reason"])
