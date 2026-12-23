@@ -2875,8 +2875,56 @@ async fn run_passes(
         let mut resolved: Option<String> = None;
         let mut stop: Option<String> = None;
 
+        // The planner on a person's machine may have been left to say which
+        // repository the work is in (`local_run::pick_here`).
+        match local_run::pick_here::settled(state, msg, run_id).await {
+            local_run::pick_here::Settled::Stays => {}
+            local_run::pick_here::Settled::ChooseHere => {
+                msg.repo_owner.clear();
+                msg.repo_name.clear();
+            }
+            local_run::pick_here::Settled::Moves { repo: r, planned } => {
+                match repo_pick::pin_state(&r, &team_repos) {
+                    repo_pick::PinState::Enabled(r) => {
+                        add_progress_note(
+                            state,
+                            &msg.team_id,
+                            run_id,
+                            &format!(
+                                "The planner found the work belongs in {r}: the run moves there"
+                            ),
+                        )
+                        .await;
+                        if !planned {
+                            if let Some(next) =
+                                local_run::pick_here::plan_there(state, msg, run_id).await
+                            {
+                                *msg = next;
+                            }
+                        }
+                        let why = "the planner found the work belongs there.".to_string();
+                        auto_pick = Some((r.clone(), why));
+                        let (owner, name) = r.split_once('/').unwrap_or(("", ""));
+                        msg.repo_owner = owner.to_string();
+                        msg.repo_name = name.to_string();
+                        // Its instructions were loaded for the first one.
+                        repo_instructions =
+                            load_repo_instructions(&github, &msg.repo_owner, &msg.repo_name).await;
+                        msg.team_instructions = run_team_instructions(state, msg).await;
+                    }
+                    repo_pick::PinState::Disabled(r) => {
+                        stop = Some(repo_pick::not_enabled_message(&r));
+                    }
+                    // Not one of the team's: the plan stays where it is.
+                    repo_pick::PinState::NotListed => {
+                        warn!(run_id, repo = %r, "The planner named a repository the team doesn't have");
+                    }
+                }
+            }
+        }
+
         // A retry or an explicit pin names the repo outright.
-        if !msg.repo_owner.is_empty() && !msg.repo_name.is_empty() {
+        if stop.is_none() && !msg.repo_owner.is_empty() && !msg.repo_name.is_empty() {
             let pin = format!("{}/{}", msg.repo_owner, msg.repo_name);
             match repo_pick::pin_state(&pin, &team_repos) {
                 repo_pick::PinState::Enabled(r) => {
@@ -2968,6 +3016,13 @@ async fn run_passes(
                     "it is the only repo turned on for runs.".to_string(),
                 ));
                 resolved = Some(repos[0].clone());
+            } else if let Some((repo, why)) =
+                local_run::pick_here::pick(state, msg, run_id, &repos, &disabled, &github).await
+            {
+                // The plan is written on a person's machine: its planner
+                // settles the repository, and no model is asked here.
+                auto_pick = Some((repo.clone(), why));
+                resolved = Some(repo);
             } else {
                 // Ask the LLM to pick based on ticket content; it also judges
                 // whether the ticket belongs in a repo that isn't turned on.
@@ -8600,7 +8655,17 @@ false,
         update_pass(state, &msg.team_id, run_id, "pr").await?;
 
         // Resolve conflicts with main before PR
-        match pr::resolve_conflicts(state, msg, &github, &branch_name, &provider, usage).await {
+        match pr::resolve_conflicts(
+            state,
+            msg,
+            &github,
+            &branch_name,
+            &provider,
+            usage,
+            overlap_of(checked_there.is_some()),
+        )
+        .await
+        {
             Ok(true) => info!(run_id, "Resolved merge conflicts with main"),
             Ok(false) => {}
             Err(e) => warn!(run_id, error = %e, "Conflict resolution failed, proceeding"),
@@ -10156,6 +10221,18 @@ async fn run_repo_pipeline(
         .await;
     }
 
+    // The person's machine built this repository's part, checked it in a
+    // fresh copy and reviewed it (`machine_checks`): nothing below asks a
+    // model or starts a sandbox for it again.
+    let checked_there = local_run::machine_checks::load_in(
+        state,
+        &msg.team_id,
+        run_id,
+        &format!("{repo_owner}/{repo_name}"),
+    )
+    .await
+    .filter(|_| kept_own && implemented_before);
+
     // Build a per-repo plan with overridden tasks
     let mut repo_plan = plan::PlanResult {
         proposal: plan_result.proposal.clone(),
@@ -10177,7 +10254,7 @@ async fn run_repo_pipeline(
     // full step for them. The checkpoint alone ("implemented") is never
     // taken as the work being done: a run once skipped its coder on that
     // word over a branch that held none of the work.
-    let resume_feedback = if kept_own {
+    let resume_feedback = if kept_own && checked_there.is_none() {
         continuation_feedback(
             state,
             run_id,
@@ -10339,7 +10416,19 @@ async fn run_repo_pipeline(
     )
     .await;
     let mut plan_optional: Vec<proof::Finding> = Vec::new();
-    if let Some(cov) = plan_coverage::close_gaps(
+    if let Some(k) = &checked_there {
+        plan_optional.extend(local_run::machine_checks::open_items(k));
+        plan_optional.extend(
+            covering::unfinished_tasks(github, msg, branch_name, &repo_plan.tasks)
+                .await
+                .into_iter()
+                .map(|t| proof::Finding {
+                    point: "optional_task".into(),
+                    detail: format!("Planned and not in the change: {t}"),
+                    ..Default::default()
+                }),
+        );
+    } else if let Some(cov) = plan_coverage::close_gaps(
         &plan_coverage::Work {
             state,
             msg,
@@ -10380,7 +10469,7 @@ async fn run_repo_pipeline(
 
     // --- Adversarial Test (catches bugs before security/PR) ---
     check_cancelled(state, &msg.team_id, run_id).await?;
-    if has_time_for_remediation(start) {
+    if checked_there.is_none() && has_time_for_remediation(start) {
         update_pass(state, &msg.team_id, run_id, "test").await?;
         let pass_start = std::time::Instant::now();
         let usage_before = usage.clone();
@@ -10459,21 +10548,26 @@ async fn run_repo_pipeline(
     update_pass(state, &msg.team_id, run_id, "security").await?;
     let pass_start = std::time::Instant::now();
     let usage_before = usage.clone();
-    let mut security_verdict = security::Verdict::of(
-        security::run(
-            state,
-            msg,
-            github,
-            &repo_plan,
-            branch_name,
-            repo_instructions,
-            provider,
-            usage,
-            file_cache,
-            Some(run_id),
+    let reviewed_there = checked_there.as_ref().filter(|k| k.recheck.reviewed);
+    let mut security_verdict = if reviewed_there.is_some() {
+        security::Verdict::Passed
+    } else {
+        security::Verdict::of(
+            security::run(
+                state,
+                msg,
+                github,
+                &repo_plan,
+                branch_name,
+                repo_instructions,
+                provider,
+                usage,
+                file_cache,
+                Some(run_id),
+            )
+            .await,
         )
-        .await,
-    );
+    };
     if let security::Verdict::NotChecked(e) = &security_verdict {
         warn!(run_id, error = %e, "Security pass errored: the PR opens as a draft with it under Open items");
     }
@@ -10506,6 +10600,9 @@ async fn run_repo_pipeline(
         &msg.team_id,
         run_id,
         match &security_verdict {
+            security::Verdict::Passed if reviewed_there.is_some() => {
+                "Reviewed on the person's machine, for security too"
+            }
             security::Verdict::Passed => "Security audit passed",
             security::Verdict::Findings(_) => "Security issues found, fixing",
             security::Verdict::NotChecked(_) => {
@@ -10678,7 +10775,17 @@ async fn run_repo_pipeline(
         update_pass(state, &msg.team_id, run_id, "pr").await?;
     }
 
-    match pr::resolve_conflicts(state, msg, github, branch_name, provider, usage).await {
+    match pr::resolve_conflicts(
+        state,
+        msg,
+        github,
+        branch_name,
+        provider,
+        usage,
+        overlap_of(checked_there.is_some()),
+    )
+    .await
+    {
         Ok(true) => info!(run_id, "Resolved merge conflicts"),
         Ok(false) => {}
         Err(e) => warn!(run_id, error = %e, "Conflict resolution failed, proceeding"),
@@ -10782,137 +10889,139 @@ async fn run_repo_pipeline(
         pr_result
     };
 
-    // --- The checks, on the open pull request. What they leave goes under
-    // Open items: nothing here can stop it ---
-    update_pass(state, &msg.team_id, run_id, PASS_CHECKS).await?;
-    let mut evidence = impl_result.evidence.clone();
-    let work = proof::Work {
-        state,
-        msg,
-        github,
-        plan: &repo_plan,
-        branch: branch_name,
-        rules,
-        repo_instructions,
-        provider,
-        file_cache,
-        run_id,
-        deadline: implement_deadline,
-        generated: &settled_generated,
-        ledger: &ledger,
-    };
-    let mut gaps = proof::prove(&work, &mut evidence, usage, || {
-        has_time_for_remediation(start)
-    })
-    .await;
-    let unproven_claims = file_claims::settle(state, msg, github, work.branch, &evidence).await;
-    if !unproven_claims.is_empty() {
-        add_progress_note(
+    if checked_there.is_none() {
+        // --- The checks, on the open pull request. What they leave goes under
+        // Open items: nothing here can stop it ---
+        update_pass(state, &msg.team_id, run_id, PASS_CHECKS).await?;
+        let mut evidence = impl_result.evidence.clone();
+        let work = proof::Work {
             state,
-            &msg.team_id,
+            msg,
+            github,
+            plan: &repo_plan,
+            branch: branch_name,
+            rules,
+            repo_instructions,
+            provider,
+            file_cache,
             run_id,
-            &file_claims::note(&unproven_claims),
+            deadline: implement_deadline,
+            generated: &settled_generated,
+            ledger: &ledger,
+        };
+        let mut gaps = proof::prove(&work, &mut evidence, usage, || {
+            has_time_for_remediation(start)
+        })
+        .await;
+        let unproven_claims = file_claims::settle(state, msg, github, work.branch, &evidence).await;
+        if !unproven_claims.is_empty() {
+            add_progress_note(
+                state,
+                &msg.team_id,
+                run_id,
+                &file_claims::note(&unproven_claims),
+            )
+            .await;
+        }
+        // Planned work still not done after the fix rounds: this repository's
+        // pull request stays a draft with it listed at the top.
+        let unfinished = proof::unfinished_section(&gaps);
+        gaps.extend(known_open);
+        let links = match link_checks::gate(&work, &mut evidence, usage, || {
+            has_time_for_remediation(start)
+        })
+        .await
+        {
+            Ok(l) => l,
+            Err(why) => {
+                gaps.push(proof::check_item("The link and redirect check", &why));
+                String::new()
+            }
+        };
+        // A failing- or flaky-test fix: no waits without evidence, no helper
+        // that walks every row, test packages checked where they live.
+        let test_pr = match test_fix::gate(&work, &mut evidence, usage, || {
+            has_time_for_remediation(start)
+        })
+        .await
+        {
+            Ok(t) => t,
+            Err(why) => {
+                gaps.push(proof::check_item("The failing-test rules", &why));
+                None
+            }
+        };
+        // This path has no step of its own to give: with too little time the
+        // tests are recorded as not run, with why.
+        ledger.update(|l| l.no_proof_step = true);
+        let habits_pr = match habits_check::gate(
+            &work,
+            &mut evidence,
+            usage,
+            || has_time_for_remediation(start),
+            || remaining_secs(start),
+        )
+        .await
+        {
+            Ok(h) => h,
+            Err(habits_check::GateStop::NeedsTime) => None,
+            Err(habits_check::GateStop::Why(why)) => {
+                gaps.push(proof::check_item("The tests and scope check", &why));
+                None
+            }
+        };
+        if let Some(h) = &habits_pr {
+            gaps.extend(habits_check::open_findings(h, &repo_plan));
+        }
+        gaps.extend(stop_judge::assumptions(state, &msg.team_id, run_id).await);
+        // Settle, as the single-repository path does. A run across repositories
+        // has no step that resumes one repository at its checks, so what needs
+        // a fresh step is written as it stands.
+        let triage_intent = repo_plan.fix.as_ref().map(|d| d.intent).unwrap_or_default();
+        let (s, rec) = match settle::run(
+            &work,
+            &gaps,
+            triage_intent,
+            pr_result.pr_number,
+            &mut evidence,
+            usage,
+            || has_time_for_remediation(start),
+        )
+        .await
+        {
+            settle::Ran::Settled(s, rec) => (*s, rec),
+            settle::Ran::Again(_) => {
+                let (s, rec) = settle::finish(&work, &gaps, triage_intent, &mut evidence).await;
+                (*s, rec)
+            }
+        };
+        let (gaps, settled) = (s.open.clone(), settle::settled_section(&s, &rec));
+        let items_head = work.head().await;
+        pr::apply_checks(
+            state,
+            msg,
+            github,
+            run_id,
+            &repo_plan,
+            pr_result.pr_number,
+            &pr::Proof {
+                evidence: &evidence.for_pr(),
+                gaps: &settle::stamp(&proof::gaps_section(&gaps), &items_head),
+                settled: &settled,
+                unfinished: &unfinished,
+                manual: &proof::manual_steps(&gaps),
+                ci: &evidence.ci_commands,
+                mirrors: &completeness::parse_mirrors(&evidence.notes),
+                log: repo_ev.as_ref(),
+                links: &links,
+                test_fix: test_pr.as_ref(),
+                feature: None,
+                habits: habits_pr.as_ref(),
+                keep_commits: false,
+            },
         )
         .await;
     }
-    // Planned work still not done after the fix rounds: this repository's
-    // pull request stays a draft with it listed at the top.
-    let unfinished = proof::unfinished_section(&gaps);
-    gaps.extend(known_open);
-    let links = match link_checks::gate(&work, &mut evidence, usage, || {
-        has_time_for_remediation(start)
-    })
-    .await
-    {
-        Ok(l) => l,
-        Err(why) => {
-            gaps.push(proof::check_item("The link and redirect check", &why));
-            String::new()
-        }
-    };
-    // A failing- or flaky-test fix: no waits without evidence, no helper
-    // that walks every row, test packages checked where they live.
-    let test_pr = match test_fix::gate(&work, &mut evidence, usage, || {
-        has_time_for_remediation(start)
-    })
-    .await
-    {
-        Ok(t) => t,
-        Err(why) => {
-            gaps.push(proof::check_item("The failing-test rules", &why));
-            None
-        }
-    };
-    // This path has no step of its own to give: with too little time the
-    // tests are recorded as not run, with why.
-    ledger.update(|l| l.no_proof_step = true);
-    let habits_pr = match habits_check::gate(
-        &work,
-        &mut evidence,
-        usage,
-        || has_time_for_remediation(start),
-        || remaining_secs(start),
-    )
-    .await
-    {
-        Ok(h) => h,
-        Err(habits_check::GateStop::NeedsTime) => None,
-        Err(habits_check::GateStop::Why(why)) => {
-            gaps.push(proof::check_item("The tests and scope check", &why));
-            None
-        }
-    };
-    if let Some(h) = &habits_pr {
-        gaps.extend(habits_check::open_findings(h, &repo_plan));
-    }
-    gaps.extend(stop_judge::assumptions(state, &msg.team_id, run_id).await);
-    // Settle, as the single-repository path does. A run across repositories
-    // has no step that resumes one repository at its checks, so what needs
-    // a fresh step is written as it stands.
-    let triage_intent = repo_plan.fix.as_ref().map(|d| d.intent).unwrap_or_default();
-    let (s, rec) = match settle::run(
-        &work,
-        &gaps,
-        triage_intent,
-        pr_result.pr_number,
-        &mut evidence,
-        usage,
-        || has_time_for_remediation(start),
-    )
-    .await
-    {
-        settle::Ran::Settled(s, rec) => (*s, rec),
-        settle::Ran::Again(_) => {
-            let (s, rec) = settle::finish(&work, &gaps, triage_intent, &mut evidence).await;
-            (*s, rec)
-        }
-    };
-    let (gaps, settled) = (s.open.clone(), settle::settled_section(&s, &rec));
-    let items_head = work.head().await;
-    pr::apply_checks(
-        state,
-        msg,
-        github,
-        run_id,
-        &repo_plan,
-        pr_result.pr_number,
-        &pr::Proof {
-            evidence: &evidence.for_pr(),
-            gaps: &settle::stamp(&proof::gaps_section(&gaps), &items_head),
-            settled: &settled,
-            unfinished: &unfinished,
-            manual: &proof::manual_steps(&gaps),
-            ci: &evidence.ci_commands,
-            mirrors: &completeness::parse_mirrors(&evidence.notes),
-            log: repo_ev.as_ref(),
-            links: &links,
-            test_fix: test_pr.as_ref(),
-            feature: None,
-            habits: habits_pr.as_ref(),
-            keep_commits: false,
-        },
-    )
-    .await;
     // The outside steps CoderHelm does itself, on this repository's pull
     // request, as the single-repository path does them.
     if owns_outside
@@ -10956,6 +11065,17 @@ async fn run_repo_pipeline(
         pr_number: pr_result.pr_number,
         pr_url: pr_result.pr_url,
     })
+}
+
+/// Who settles a conflict with the base as the pull request opens: for a
+/// machine's work nobody yet. It opens as it is, and its conflict round
+/// goes to the machine (`resume::run_conflict_round`).
+fn overlap_of<'a>(on_a_machine: bool) -> pr::Overlap<'a> {
+    if on_a_machine {
+        pr::Overlap::Leave
+    } else {
+        pr::Overlap::Model
+    }
 }
 
 /// Flip a continuation's existing run back to "running" — but ONLY if it still

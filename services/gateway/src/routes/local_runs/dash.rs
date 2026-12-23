@@ -2070,6 +2070,7 @@ pub async fn run_held(
         upload_key: key,
         regenerate: Vec::new(),
         flags,
+        cloud: String::new(),
     });
     if let Err(e) = super::to_worker(&state, &msg).await {
         return unavailable("Landing not queued", e);

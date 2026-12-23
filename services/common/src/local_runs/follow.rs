@@ -172,7 +172,7 @@ pub fn decide(i: &FollowInput<'_>) -> Step {
     };
     let is_fix = matches!(
         kind,
-        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix
+        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix | RoundKind::Conflict
     );
     // 2. The team.
     let p = i.policy;
@@ -388,6 +388,7 @@ pub fn round_line(round: u32, place: Place, person: &str, what: &str) -> String 
 pub fn what_of(kind: RoundKind, findings: usize, comments: usize, asker: &str) -> String {
     match kind {
         RoundKind::CiFix => "CI fix".to_string(),
+        RoundKind::Conflict => "merge conflict".to_string(),
         RoundKind::ReviewFix => match findings {
             0 => "review findings".to_string(),
             1 => "1 review finding".to_string(),
@@ -409,6 +410,7 @@ pub fn what_of(kind: RoundKind, findings: usize, comments: usize, asker: &str) -
 pub fn merge_status_line(kind: RoundKind, person: &str, working: bool) -> String {
     let what = match kind {
         RoundKind::CiFix => "the failed check",
+        RoundKind::Conflict => "the merge conflict",
         RoundKind::HumanReview => "review comments",
         _ => "review findings",
     };
@@ -417,6 +419,7 @@ pub fn merge_status_line(kind: RoundKind, person: &str, working: bool) -> String
     } else {
         let w = match kind {
             RoundKind::CiFix => "The fix for the failed check waits",
+            RoundKind::Conflict => "The merge conflict waits",
             RoundKind::HumanReview => "Review comments wait",
             _ => "Review findings wait",
         };

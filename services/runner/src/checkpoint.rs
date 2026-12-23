@@ -78,6 +78,10 @@ pub fn send(
     ob: &mut Outbox,
     kind: UploadKind,
 ) -> Result<Option<Verdict>, ApiError> {
+    // Half a merge is of no use to whoever goes on.
+    if kind == UploadKind::Checkpoint && crate::conflict::started(worktree).is_some() {
+        return Ok(None);
+    }
     let msg = format!("{ticket_key}: checkpoint");
     let tip = match kind {
         UploadKind::Checkpoint => {

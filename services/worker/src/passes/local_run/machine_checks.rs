@@ -82,6 +82,39 @@ pub(crate) async fn load(state: &WorkerState, team: &str, run: &str) -> Option<K
     tables(state).blob(&key(team, run)).await.ok().flatten()
 }
 
+/// Where one repository's re-check is kept, in a run across several.
+fn repo_key(team: &str, run: &str, repo: &str) -> String {
+    Tables::part_key(team, run, 0, &format!("{NAME}-{repo}"))
+}
+
+/// Keeps what one repository's landing found, in a run across several:
+/// nothing when the cloud checked it.
+pub(crate) async fn keep_in(
+    state: &WorkerState,
+    team: &str,
+    run: &str,
+    repo: &str,
+    kept: Option<&Kept>,
+) -> Result<(), String> {
+    tables(state)
+        .put_blob(&repo_key(team, run, repo), &kept)
+        .await
+}
+
+/// The re-check of the run's work in `repo` (`owner/name`): that
+/// repository's own in a run across several, else the run's.
+pub(crate) async fn load_in(
+    state: &WorkerState,
+    team: &str,
+    run: &str,
+    repo: &str,
+) -> Option<Kept> {
+    match tables(state).blob(&repo_key(team, run, repo)).await {
+        Ok(Some(k)) => Some(k),
+        _ => load(state, team, run).await,
+    }
+}
+
 /// What stays open after it: a check that failed there, one no CI job
 /// covers, tests that say nothing about the change.
 pub(crate) fn open_items(k: &Kept) -> Vec<Finding> {

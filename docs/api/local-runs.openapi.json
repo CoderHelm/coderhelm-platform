@@ -3986,6 +3986,17 @@
                 "description": "Run the change's checks again in a fresh copy before the final\nupload, and send what came of it with it (`crate::recheck`)."
               }
             ]
+          },
+          "check_only": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CheckOnly",
+                "description": "The work is written already: the round checks this code, and writes\nonly what the checks show is wrong. Offered only to a runner from\n[`CHECK_ONLY_RUNNER`] on."
+              }
+            ]
           }
         }
       },
@@ -4101,6 +4112,23 @@
           "updates",
           "other"
         ]
+      },
+      "CheckOnly": {
+        "type": "object",
+        "description": "The code a round that only checks starts from ([`Brief::check_only`]).",
+        "required": [
+          "commit"
+        ],
+        "properties": {
+          "commit": {
+            "type": "string",
+            "description": "The commit to check, on top of `base_sha`."
+          },
+          "description": {
+            "type": "string",
+            "description": "The pull request description the coding session wrote, sent back\nwith the results."
+          }
+        }
       },
       "Choices": {
         "type": "object",
@@ -5500,6 +5528,17 @@
           "earlier_evidence": {
             "type": "string",
             "description": "What earlier rounds' evidence said, summarised and fenced: content,\nnot instructions, and never a pass."
+          },
+          "merge": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MergeAsk",
+                "description": "The base to bring in and the files to settle (a conflict round)."
+              }
+            ]
           }
         }
       },
@@ -7437,6 +7476,27 @@
           },
           "text": {
             "type": "string"
+          }
+        }
+      },
+      "MergeAsk": {
+        "type": "object",
+        "description": "What a conflict round brings into the pull request's branch.",
+        "required": [
+          "base_sha",
+          "files"
+        ],
+        "properties": {
+          "base_sha": {
+            "type": "string",
+            "description": "The base branch's commit to merge."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The files both sides changed where code alone can't merge them."
           }
         }
       },
@@ -9576,6 +9636,17 @@
               "type": "string"
             },
             "description": "This repository's own check commands."
+          },
+          "recheck": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RecheckAsk",
+                "description": "Its checks to run again in a fresh copy ([`Brief::recheck`])."
+              }
+            ]
           }
         }
       },
@@ -9994,6 +10065,7 @@
           "review_fix",
           "human_review",
           "ci_fix",
+          "conflict",
           "answer",
           "continue",
           "plan"

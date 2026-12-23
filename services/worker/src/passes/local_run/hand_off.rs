@@ -423,6 +423,7 @@ pub(crate) async fn offer(
         plan_prompt: None,
         parts: Vec::new(),
         recheck: super::machine_checks::of(&probe),
+        check_only: None,
     };
     // What the round knows of the brain: the plan's reasons from the
     // planner's own words, lessons, skills, the map and memories.
@@ -487,6 +488,8 @@ pub(crate) struct FollowWork {
     pub late_reason: RouteReason,
     pub triggers: Vec<String>,
     pub what: Vec<String>,
+    /// The person's yes to the round before it holds for this one.
+    pub approved: bool,
 }
 
 /// Writes a round for the person's machines: the brief, the message the
@@ -523,7 +526,7 @@ pub(crate) async fn write_round(
     // (a fix round's is a smaller one, never kept over it).
     if !matches!(
         kind,
-        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix
+        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix | RoundKind::Conflict
     ) {
         t.put_blob(&Tables::blob_key(team, run_id, 0, "ticket"), msg)
             .await?;
@@ -548,6 +551,7 @@ pub(crate) async fn write_round(
         late_reason: follow.map(|f| f.late_reason),
         triggers: follow.map(|f| f.triggers.clone()).unwrap_or_default(),
         what: follow.map(|f| f.what.clone()).unwrap_or_default(),
+        start_approved: follow.is_some_and(|f| f.approved),
         ..Default::default()
     };
     // Team work goes only to the machine it was routed to, as that kind.

@@ -12,6 +12,7 @@ pub mod checkpoint;
 pub mod claude;
 pub mod cli;
 pub mod completion;
+pub mod conflict;
 pub mod copies;
 pub mod crypto;
 pub mod daemon;

@@ -219,6 +219,19 @@ impl World {
     }
 
     fn round(&self, run_id: &str, base: &str, setup: &str, steps: Value, answer: &str) -> Round {
+        self.round_of(run_id, base, setup, steps, answer, Value::Null)
+    }
+
+    /// `check_only`: the round's, when it only checks.
+    fn round_of(
+        &self,
+        run_id: &str,
+        base: &str,
+        setup: &str,
+        steps: Value,
+        answer: &str,
+        check_only: Value,
+    ) -> Round {
         let claude = self.h.dir.join("claude-bin");
         std::fs::create_dir_all(&claude).unwrap();
         let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/session_claude.js");
@@ -237,7 +250,7 @@ impl World {
                 "expires_at": "2026-12-22T18:00:00Z"},
             "brief": {"run_id": run_id, "round": 1, "kind": "initial", "ticket_key": "SHOP-412",
                 "ticket_title": "Keep the postcode", "repo": REPO, "base_branch": "main",
-                "base_sha": base,
+                "base_sha": base, "check_only": check_only,
                 "limits": {"max_turns": 4, "wall_minutes": 15, "stall_minutes": 15}}
         }))
         .unwrap();
@@ -296,8 +309,11 @@ impl World {
             .collect();
         let used = events.iter().rev().find(|e| e["kind"] == "project");
         let finish = to("/finish").pop().unwrap_or_default();
-        let did = std::fs::read_to_string(claude.join("did.json"))
-            .unwrap_or_else(|_| panic!("the session didn't run: {finish}"));
+        let did = match std::fs::read_to_string(claude.join("did.json")) {
+            Ok(did) => did,
+            Err(_) if check_only.is_object() => "null".into(),
+            Err(_) => panic!("the session didn't run: {finish}"),
+        };
         Round {
             did: serde_json::from_str(&did).unwrap(),
             used: used.map(|e| e["used"].clone()).unwrap_or_default(),
@@ -472,4 +488,22 @@ fn a_package_the_session_cant_have_is_installed_with_one_yes() {
         .as_str()
         .unwrap()
         .contains("no yes from the machine's owner"));
+}
+
+/// A round that only checks starts from the code that lands: no coding
+/// session runs, and that code comes back as it is.
+#[test]
+fn a_round_that_only_checks_writes_nothing_of_its_own() {
+    let w = World::new("rounds_check_only");
+    let lands = w.branch("lands", |w| put(&w.origin, "change.txt", "as it lands\n"));
+    let r = w.round_of(
+        "run_1",
+        &w.main,
+        "",
+        json!([]),
+        "",
+        json!({"commit": lands, "description": "Keeps the postcode."}),
+    );
+    r.done();
+    assert!(r.did.is_null(), "a session ran: {}", r.did);
 }

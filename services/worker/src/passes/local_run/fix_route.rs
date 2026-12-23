@@ -2,8 +2,8 @@
 //! machine or the cloud (`common::local_runs::fix_router`, then the
 //! assignee rule read at the time of the round).
 //!
-//! Mechanical rounds (a flaky rerun, a conflict, a rebase) never come here:
-//! they stay on the server. A round sent to a machine gets a brief the
+//! Mechanical rounds (a flaky rerun, a merge code can make alone, a rebase)
+//! never come here: they stay on the server. A round sent to a machine gets a brief the
 //! server built (tasks from the findings and comments; people's words and
 //! the scrubbed CI log as fenced data), and lands through `round::land`
 //! when it comes back (`super::land`). A round the machine doesn't take
@@ -101,7 +101,7 @@ pub(crate) fn today_count(day: &str, today: &str, n: u32) -> u32 {
 pub(crate) fn counts_toward_cap(kind: RoundKind) -> bool {
     matches!(
         kind,
-        RoundKind::CiFix | RoundKind::ReviewFix | RoundKind::HumanReview
+        RoundKind::CiFix | RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::Conflict
     )
 }
 
@@ -309,12 +309,22 @@ pub(crate) async fn route_round(
         .ok()
         .flatten()
         .filter(|w| w.follow_up);
-    match follow::merge(
+    let conflict = RoundKind::Conflict;
+    let joined = follow::merge(
         Round::Code(kind),
         &ids,
         open.as_ref()
             .map(|w| (w.state.as_str(), w.triggers.as_slice())),
-    ) {
+    );
+    // A conflict round is one merge and nothing else: what comes with it
+    // waits for the round after.
+    let joined = match joined {
+        Merge::Join if kind == conflict || open.as_ref().is_some_and(|w| w.kind() == conflict) => {
+            Merge::Next
+        }
+        other => other,
+    };
+    match joined {
         Merge::New => {}
         Merge::Covered => {
             info!(run_id, "Local runs: the open round already covers this");
@@ -356,7 +366,18 @@ pub(crate) async fn route_round(
         return Routed::Cloud;
     };
     let settings = t.settings_of(team, &person_id).await.unwrap_or_default();
-    let devices = t.devices(team).await.unwrap_or_default();
+    let mut devices = t.devices(team).await.unwrap_or_default();
+    if kind == conflict {
+        // A runner from before these rounds is never offered one.
+        devices.retain(|d| {
+            d.beat.as_ref().is_some_and(|b| {
+                common::local_runs::api::at_least(
+                    &b.runner_version,
+                    common::local_runs::api::run::CONFLICT_RUNNER,
+                )
+            })
+        });
+    }
     let works = t.team_works(team).await.unwrap_or_default();
     // The pull request's rounds today, on machines and in the cloud: the cap
     // follows the run, so moving between executors never resets it.
@@ -468,6 +489,15 @@ pub(crate) async fn route_round(
                 count_cloud_round(state, team, run_id, kind, cloud_today).await;
                 return Routed::Cloud;
             }
+            if kind == conflict
+                && !d
+                    .device
+                    .as_ref()
+                    .is_some_and(|id| devices.iter().any(|v| v.device_id == *id))
+            {
+                count_cloud_round(state, team, run_id, kind, cloud_today).await;
+                return Routed::Cloud;
+            }
             if *reason != RouteReason::AssigneeRunner {
                 d.reason = *reason;
             }
@@ -549,6 +579,7 @@ pub(crate) async fn route_round(
         late_reason: late,
         triggers: ids,
         what: vec![what.clone()],
+        approved: false,
     };
     if let Err(e) = super::hand_off::write_round(
         state,
@@ -640,6 +671,7 @@ async fn brief_for(
         plan_prompt: None,
         parts: Vec::new(),
         recheck,
+        check_only: None,
     })
 }
 
@@ -859,6 +891,8 @@ async fn tell_cloud_round(
 ) {
     use common::local_runs::api::machines::Moment;
     let (moment, words) = match kind {
+        // Nothing for them to do: the run's log says it.
+        RoundKind::Conflict => return,
         RoundKind::CiFix => (Moment::CiFailed, "ci_failed_cloud"),
         _ => (Moment::ReviewFindings, "review_findings_cloud"),
     };

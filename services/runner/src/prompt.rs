@@ -72,6 +72,7 @@ pub fn build(b: &Brief) -> String {
             RoundKind::CiFix => "CI failed on the pull request.",
             RoundKind::ReviewFix => "CoderHelm's reviewer asked for changes.",
             RoundKind::HumanReview => "A person reviewed the pull request.",
+            RoundKind::Conflict => "The pull request conflicts with its base branch.",
             _ => "This round fixes earlier work.",
         };
         p.push_str(&format!("This round: {what} The tasks are:\n\n"));
@@ -85,7 +86,16 @@ pub fn build(b: &Brief) -> String {
         for t in &tasks {
             p.push_str(&format!("- {}\n", one_line(t)));
         }
-        if tasks.is_empty() {
+        if let Some(m) = &fix.merge {
+            p.push_str(&format!(
+                "- The runner brought {} into this folder already, and committed it. Both sides changed these files, and they still hold git's conflict markers (this branch's lines, then the common ancestor's, then the base's): {}\n\
+- Settle each: keep what both sides meant to do, drop nothing either side added, and leave no marker. Read the code around it, and `history` for why the base changed it.\n\
+- A lockfile among them is already the base's: write it again with its package manager.\n\
+- Then run the repository's checks: the code here is the merged code. Change another file only when the merge breaks it. Commit, and never undo the commit that brought the base in.\n",
+                b.base_branch,
+                m.files.join(", ")
+            ));
+        } else if tasks.is_empty() {
             p.push_str("- Fix what the data below shows is wrong.\n");
         }
         p.push('\n');
@@ -193,6 +203,7 @@ pub fn build(b: &Brief) -> String {
         "## How to work\n\n\
 - Call the `report_step` tool of the coderhelm server when you start and when you finish each plan task, with the task id, a status (`started`, `done`, `blocked` or `skipped`) and a plain note of at most {NOTE_MAX} characters. Never put secrets, keys or tokens in a note.\n\
 - Use the repository's own test, build and lint commands to check your work.\n\
+- When you change a package manifest, write its lockfile with the repository's own package manager (never by hand) and commit both.\n\
 - Commit your work locally with `git add` and `git commit` as you finish tasks. Never push: CoderHelm uploads and checks the work itself.\n\
 - Network access, credentials and anything outside this folder are blocked. A blocked action stays blocked: do the work another way, don't retry it.\n\
 - Use the `ask` tool only when a person must decide (the ticket is ambiguous, a product decision, access you lack), with at most {QUESTIONS_MAX} questions. After `ask`, stop: the run waits for the answer.\n\
@@ -464,6 +475,7 @@ mod parts_prompt_tests {
             }],
             scope: vec!["src/refund.ts".into()],
             commands: Vec::new(),
+            recheck: None,
         }];
         let p = build(&b);
         assert!(p.contains("which changes 2 repositories"), "{p}");
@@ -533,6 +545,7 @@ mod tests {
             plan_prompt: None,
             parts: Vec::new(),
             recheck: None,
+            check_only: None,
         }
     }
 

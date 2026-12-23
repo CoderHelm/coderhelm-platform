@@ -14,9 +14,10 @@
 //!    MCP settings, shell and registry files, other CI configuration. A
 //!    team can unlock one per repository; the pull request is then never
 //!    merged by CoderHelm on its own.
-//! 3. **Lockfiles** are never taken as written: they are dropped, and when
-//!    a manifest changed the server writes the lockfile again in its own
-//!    sandbox.
+//! 3. **Lockfiles** are never taken as written: they are kept aside, and
+//!    when a manifest changed the server takes one only after it found every
+//!    line it adds in the public registry (`super::lock_check`), else writes
+//!    it again in its own sandbox.
 //! 4. **Guide files** (AGENTS.md, CLAUDE.md) only when the plan names them.
 //! 5. **Shape**: no symlinks, no submodules, no other modes, no executable
 //!    files outside `scripts/` and `bin/` unless the plan names them, no file
@@ -71,6 +72,10 @@ pub struct Outcome {
     pub notes: Vec<GateNote>,
     /// Never merged by CoderHelm on its own.
     pub flags: Vec<GateNote>,
+    /// The lockfiles the upload held, as it last wrote them: taken only
+    /// when the landing finds every new line in the public registry
+    /// (`super::lock_check`).
+    pub lockfiles: BTreeMap<String, String>,
     /// Folders whose lockfile the server writes again (a manifest there
     /// changed).
     pub regenerate: BTreeSet<String>,
@@ -121,6 +126,7 @@ pub fn check(req: &UploadRequest, cx: &Context<'_>) -> Outcome {
     let mut held: Vec<GateNote> = Vec::new();
     let mut flags: Vec<GateNote> = Vec::new();
     let mut regenerate = BTreeSet::new();
+    let mut lockfiles = BTreeMap::new();
     let mut commits = Vec::new();
 
     if req.base_sha != cx.base_sha {
@@ -170,6 +176,7 @@ pub fn check(req: &UploadRequest, cx: &Context<'_>) -> Outcome {
             flags,
             regenerate,
             commits,
+            lockfiles: Default::default(),
         };
     }
 
@@ -278,6 +285,17 @@ pub fn check(req: &UploadRequest, cx: &Context<'_>) -> Outcome {
                 ));
                 continue;
             };
+            if runner_api::scan::is_lockfile(&path) {
+                // Never taken as written: kept aside for the landing, which
+                // checks it against the public registry or writes it again,
+                // when a manifest beside it changed.
+                if bytes.len() <= super::lock_check::MAX_BYTES {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        lockfiles.insert(path, text);
+                    }
+                }
+                continue;
+            }
             if bytes.len() > upload::MAX_FILE_BYTES {
                 refused.push(note("too_large", &path, 0, format!("{path} is over 1 MB.")));
                 continue;
@@ -307,11 +325,6 @@ pub fn check(req: &UploadRequest, cx: &Context<'_>) -> Outcome {
                     0,
                     format!("{path} is changed only when the plan names it."),
                 ));
-                continue;
-            }
-            if runner_api::scan::is_lockfile(&path) {
-                // Never taken as written; the server writes it again when a
-                // manifest beside it changed.
                 continue;
             }
             let text = String::from_utf8_lossy(&bytes);
@@ -402,6 +415,7 @@ pub fn check(req: &UploadRequest, cx: &Context<'_>) -> Outcome {
         notes,
         flags,
         regenerate,
+        lockfiles,
         commits,
     }
 }
@@ -651,7 +665,22 @@ mod tests {
         ]));
         assert_eq!(o.verdict, Verdict::Accepted, "{:?}", o.notes);
         assert!(o.regenerate.contains("web"));
+        assert_eq!(
+            o.lockfiles["web/package-lock.json"], "{\"lockfileVersion\":3}",
+            "kept aside for the landing to check"
+        );
         assert!(!o.commits[0].1.contains_key("web/package-lock.json"));
+    }
+
+    #[test]
+    fn a_large_lockfile_never_refuses_the_change() {
+        let mut cx = Cx::new();
+        cx.plan.push("package.json".into());
+        let o = cx.run(&req(vec![
+            f("package.json", "{}"),
+            f("package-lock.json", &"a".repeat(upload::MAX_FILE_BYTES + 1)),
+        ]));
+        assert_eq!(o.verdict, Verdict::Accepted, "{:?}", o.notes);
     }
 
     #[test]
