@@ -16,6 +16,9 @@
 //! - `checks_failing`, `needs_merge_main`, `ready_to_merge`,
 //!   `approval_dismissed`: the author's own pull requests.
 //! - `re_review`: the reviewer whose review is out of date after a push.
+//! - `change_worse`: the person who merged a change (its author when a bot
+//!   did) after which something got worse in production
+//!   (`crate::after_deploy`).
 //! - `deploy_failed`: the authors and mergers of the changes in a deploy
 //!   that failed, until a later deploy of the same environment succeeds.
 //! - `security_sla`: the owners of a repository with an alert or a security
@@ -34,6 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
+use crate::after_deploy::{self, Notice};
 use crate::pr_ci::{blocked_by_main, MainCi};
 use crate::pr_overview::{Alert, Sla};
 use crate::pr_record::{flaky_checks, PrRecord};
@@ -145,6 +149,8 @@ pub struct Ctx<'a> {
     pub mains: &'a [MainCi],
     pub repos: &'a [RepoFacts],
     pub deploys: &'a [Deploy],
+    /// Merged changes after which something got worse.
+    pub worse: &'a [Notice],
     pub alerts: &'a [Alert],
     pub sla: Sla,
     pub risk: &'a [RiskTicket],
@@ -908,6 +914,40 @@ fn deploys(ctx: &Ctx, out: &mut Signals) {
     }
 }
 
+/// A change of yours is in production and something got worse since.
+fn worse_changes(ctx: &Ctx, out: &mut Signals) {
+    for n in ctx.worse {
+        let Some(who) = after_deploy::person(&n.merged_by, &n.author) else {
+            continue;
+        };
+        if !is_me(ctx.login, &who) || ctx.now - n.at > after_deploy::WORSE_KEEP_SECS {
+            continue;
+        }
+        let key = n.key();
+        let on_it = on_it_of(ctx.claims, &key, &["fix", "revert"]);
+        let item = json!({
+            "key": key,
+            "group": "fix",
+            "kind": "change_worse",
+            "label": "Worse after deploy",
+            "where": n.repo,
+            "title": format!("Something got worse after #{} was deployed", n.pr),
+            "why": n.why.replace('`', ""),
+            "since": iso(n.at),
+            "who": Value::Null,
+            "by_coderhelm": false,
+            "action": action("Open pull request", &n.url),
+            "more": [
+                {"label": "Fix with CoderHelm", "op": "fix"},
+                {"label": "Revert", "op": "revert"},
+            ],
+            "href": n.url,
+            "pr": {"repo": n.repo, "number": n.pr},
+        });
+        out.fix.push(with_on_it(item, on_it));
+    }
+}
+
 fn security(ctx: &Ctx, out: &mut Signals) {
     let day = 86_400;
     let owns = |repo: &str| {
@@ -1211,6 +1251,7 @@ pub fn compute(ctx: &Ctx) -> Signals {
     own_prs(ctx, &mut out);
     re_reviews(ctx, &mut out);
     deploys(ctx, &mut out);
+    worse_changes(ctx, &mut out);
     security(ctx, &mut out);
     sprint_risk(ctx, &mut out);
     admin(ctx, &mut out);
@@ -1284,6 +1325,50 @@ pub fn claim_from_item(item: &crate::pr_record::Item, now: i64) -> Option<ActCla
         href: claim_attr(item, "href").to_string(),
         what: claim_attr(item, "what").to_string(),
     })
+}
+
+/// Writes the ask of `by` unless the same ask is live (`Ok(false)`).
+#[allow(clippy::too_many_arguments)]
+pub async fn take_claim(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    key: &str,
+    op: &str,
+    by: &str,
+    what: &str,
+    t: i64,
+) -> Result<bool, String> {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    let s = |v: &str| AttributeValue::S(v.to_string());
+    let n = |v: i64| AttributeValue::N(v.to_string());
+    let r = dynamo
+        .put_item()
+        .table_name(table)
+        .item("pk", s(team))
+        .item("sk", s(&claim_sk(key, op)))
+        .item("item_key", s(key))
+        .item("op", s(op))
+        .item("by", s(by))
+        .item("what", s(what))
+        .item("href", s(""))
+        .item("at", n(t))
+        .item("ttl", n(t + CLAIM_SECS + 3_600))
+        .condition_expression("attribute_not_exists(sk) OR #a < :old")
+        .expression_attribute_names("#a", "at")
+        .expression_attribute_values(":old", n(t - CLAIM_SECS))
+        .send()
+        .await;
+    match r {
+        Ok(_) => Ok(true),
+        Err(e)
+            if e.as_service_error()
+                .is_some_and(|x| x.is_conditional_check_failed_exception()) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// A claim's words, by what was asked.

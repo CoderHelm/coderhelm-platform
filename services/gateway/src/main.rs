@@ -841,6 +841,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/foryou/give/start", post(routes::give_start::change_start))
         .route("/foryou/plan", get(routes::foryou_plan::plan))
         .route("/foryou/act", post(routes::foryou_signals::act))
+        .route("/after-deploy", get(routes::after_deploy::get))
+        .route("/after-deploy/ask", post(routes::after_deploy::post))
         .route(
             "/foryou/nudge",
             post(routes::foryou_nudge::nudge).delete(routes::foryou_nudge::undo),

@@ -105,6 +105,7 @@ fn signals_for(login: &str, claims: &[ActClaim]) -> sig::Signals {
         mains: &mains,
         repos: &repos,
         deploys: &[],
+        worse: &[],
         alerts: &[],
         sla: Sla::default(),
         risk: &[],
@@ -217,7 +218,9 @@ fn a_second_ask_is_refused_while_the_first_is_live() {
     let act = code("gateway/src/routes/foryou_signals.rs");
     // The claim is a conditional write, made before anything starts, and
     // released when nothing could be started.
-    assert!(act.contains("attribute_not_exists(sk) OR #a < :old"));
+    let signals = code("common/src/foryou_signals.rs");
+    assert!(signals.contains("attribute_not_exists(sk) OR #a < :old"));
+    assert!(act.contains("sig::take_claim("));
     let flat: String = act.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(flat.contains("release_claim(&state,team,key,op).await"));
 }

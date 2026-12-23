@@ -14,6 +14,9 @@ pub mod dynamo_names;
 pub mod dynamo_projection;
 pub mod identity;
 
+/// Watching a merged change after it deploys: did the problem it was for
+/// stop, and did anything get worse?
+pub mod after_deploy;
 /// A repository's generated agent file: which files shape it, when a push
 /// makes it stale, and when the sweep writes it again by itself.
 pub mod agent_file;

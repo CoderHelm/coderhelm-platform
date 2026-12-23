@@ -557,6 +557,7 @@ fn github_caller(message: &models::WorkerMessage) -> &'static str {
         M::AwaitMerge(_)
         | M::ReleaseSteps(_)
         | M::HealthCheck(_)
+        | M::AfterDeploy(_)
         | M::Restack(_)
         | M::TagSweep(_)
         | M::ReleaseNotes(_) => who::MERGE,
@@ -949,6 +950,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // waiting for someone to open Analytics.
             let resumed = as_sweep(who::SWEEP_DEPLOYS, passes::deploy_stats::sweep(&state)).await;
             info!(resumed, "Deploys backfill sweep done");
+            // Merged changes being watched after their deploy: each look
+            // that is due goes out as its own message.
+            let looks = as_sweep(who::SWEEP_DEPLOYS, passes::after_deploy::sweep(&state)).await;
+            info!(looks, "After a deploy sweep done");
             // Merged changes no release tag holds (merged while nothing was
             // listening, or before this CoderHelm release): a release window
             // opens, hourly at most and once after each release.
@@ -1246,6 +1251,12 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             info!(team_id = %msg.team_id, pr = msg.pr_number, attempt = msg.attempts, "Post-merge health check");
             if let Err(e) = passes::health_check::run(&state, msg).await {
                 error!("Health check failed: {e:?}");
+            }
+        }
+        models::WorkerMessage::AfterDeploy(msg) => {
+            let (repo, pr, step) = (msg.repo.clone(), msg.pr_number, msg.step);
+            if let Err(e) = passes::after_deploy::run(&state, msg).await {
+                warn!(repo, pr, ?step, "After a deploy: this step failed: {e:?}");
             }
         }
         models::WorkerMessage::WebhookEmit(msg) => {

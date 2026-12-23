@@ -1420,6 +1420,7 @@ fn has_time_for_remediation(start: &Instant) -> bool {
     remaining_secs(start) >= MIN_TIME_FOR_REMEDIATION_SECS
 }
 
+pub(crate) mod after_deploy;
 pub mod agent_file;
 pub mod agent_tools;
 pub mod alert_episodes;

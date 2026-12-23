@@ -117,6 +117,11 @@ pub enum WorkerMessage {
     /// that are NEW vs. the pre-merge baseline.
     #[serde(rename = "health_check")]
     HealthCheck(HealthCheckMessage),
+    /// Watching a merged change after it deploys (`crate::after_deploy`):
+    /// what should change is written down when the pull request opens, the
+    /// watch starts at its merge, and the sweep sends each look.
+    #[serde(rename = "after_deploy")]
+    AfterDeploy(AfterDeployMessage),
     /// Armed auto-merge (self-scheduled). Merges the PR only once BOTH keys are
     /// present (bot APPROVE + human approval) AND every CI check is green — waits
     /// for pending checks (e.g. a staging deploy); never merges on failing CI.
@@ -640,6 +645,7 @@ impl WorkerMessage {
             WorkerMessage::AwaitMerge(_)
             | WorkerMessage::ReleaseSteps(_)
             | WorkerMessage::HealthCheck(_)
+            | WorkerMessage::AfterDeploy(_)
             | WorkerMessage::StackMerged(_)
             | WorkerMessage::ChangeWaitCheck(_) => f::FEEDBACK,
             // Records, deliveries and sweeps. They call no model today; one
@@ -729,6 +735,7 @@ impl WorkerMessage {
             | WorkerMessage::SetupAnalyze(_)
             | WorkerMessage::SecurityEvent(_)
             | WorkerMessage::HealthCheck(_)
+            | WorkerMessage::AfterDeploy(_)
             | WorkerMessage::AwaitMerge(_)
             | WorkerMessage::ReleaseSteps(_)
             | WorkerMessage::RelayRetry(_)
@@ -955,7 +962,7 @@ pub struct ForYouRevertMessage {
     pub pr_number: u64,
     pub merge_sha: String,
     pub base_branch: String,
-    /// `main_red` or `deploy_failed`.
+    /// `main_red`, `deploy_failed` or `got_worse`.
     pub cause: String,
     /// One line each: the failing checks or jobs the revert answers.
     #[serde(default)]
@@ -1274,6 +1281,29 @@ pub struct HealthCheckMessage {
     /// never quiet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
+}
+
+/// One step of watching a merged change (`worker::passes::after_deploy`).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct AfterDeployMessage {
+    pub team_id: String,
+    pub installation_id: u64,
+    /// `owner/name`.
+    pub repo: String,
+    pub pr_number: u64,
+    pub step: AfterDeployStep,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterDeployStep {
+    /// The pull request is open: write down what should change.
+    Open,
+    /// It merged: start watching.
+    Merged,
+    /// A look that is due.
+    #[default]
+    Look,
 }
 
 /// A deploy run of the merge commit that was superseded, and the later run on

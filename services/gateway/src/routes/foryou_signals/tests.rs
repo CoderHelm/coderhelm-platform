@@ -37,6 +37,7 @@ fn item_for(login: &str, mains: &[MainCi], recs: &[PrRecord]) -> Option<Value> {
         mains,
         repos: &[],
         deploys: &[],
+        worse: &[],
         alerts: &[],
         sla: common::pr_overview::Sla::default(),
         risk: &[],
@@ -113,6 +114,23 @@ fn a_failed_deploy_is_reverted_at_the_commit_the_deploy_ran() {
     pr.merge_sha = "9999999".into();
     pr.head_sha = "8888888".into();
     assert_eq!(plan_of(&item, "revert", &[], &[pr], &deploys), None);
+}
+
+#[test]
+fn a_change_that_made_something_worse_offers_a_fix_and_a_revert_only() {
+    let item = json!({"kind": "change_worse", "key": "worse:acme/api#412"});
+    for op in ["fix", "revert"] {
+        assert_eq!(
+            plan_of(&item, op, &[], &[], &[]),
+            Some(Plan::Worse {
+                repo: "acme/api".into(),
+                number: 412
+            })
+        );
+    }
+    assert_eq!(plan_of(&item, "merge", &[], &[], &[]), None);
+    let odd = json!({"kind": "change_worse", "key": "worse:nothing"});
+    assert_eq!(plan_of(&odd, "fix", &[], &[], &[]), None);
 }
 
 #[test]
