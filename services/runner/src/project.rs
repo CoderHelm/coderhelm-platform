@@ -1366,7 +1366,7 @@ pub fn inventory_with(
                 .count() as u32
         })
         .unwrap_or(0);
-    out.disk_mb = disk_mb(&work) + disk_mb(&home::repos_dir());
+    out.disk_mb = disk_mb(&work) + disk_mb(&home::repos_dir()) + disk_mb(&crate::history::dir());
     out.fit()
 }
 
@@ -2016,6 +2016,7 @@ pub fn sweep_copies(held: &[String]) -> u32 {
         remove_worktree_of(&clone.unwrap_or_default(), &e.path());
         n += 1;
     }
+    crate::history::sweep(held);
     let more = [work.join(".scratch"), home::root().join("fresh")];
     let more = more.iter().filter_map(|d| std::fs::read_dir(d).ok());
     for e in more.flatten().flatten() {

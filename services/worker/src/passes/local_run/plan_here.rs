@@ -508,8 +508,8 @@ pub(crate) async fn goes_to_machine(
 /// What the cloud reads before it plans, as the machine's planner's own
 /// first steps. The cloud does none of it for a machine that plans.
 pub(crate) const BEFORE_PLANNING: &str = "\n\n## Read this first, in the code\n\
-Nobody has read the code or sized this ticket for you. Do it before you plan. Git doesn't run in \
-this folder: commits, pull requests and blame come from CoderHelm's `history` tool.\n\
+Nobody has read the code or sized this ticket for you. Do it before you plan. \
+CoderHelm's `history` tool has the commits, pull requests and blame.\n\
 1. **Already done?** Search for what the ticket asks for by its own names, and look through the \
 recent commits and pull requests of those files for the ticket's key. When a change on this branch already does all of it, set \
 tasks.md to EXACTLY `NO_CHANGES_NEEDED: <reason>`, naming the commit or pull request and the \

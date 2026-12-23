@@ -116,6 +116,7 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
 - **Shared machines.** The runner refuses to run as root, keeps everything under `~/.coderhelm` with mode 0700, and runs one runner per OS user. Other admins of the machine can still read what is there: the OS user is the boundary.
 - **Disk encryption.** By default a team requires FileVault on macOS or an encrypted root on Linux, and the runner isn't ready without it.
 - **Sessions.** Claude sessions are not kept by default (`--no-session-persistence`), and the runner deletes Claude's file history and shell snapshots after each run. A team can keep sessions for 1 to 7 days.
+- **Git history.** While Claude plans, git in the ticket's repository reads a git folder the runner made: a clean config with no remote and no token, and the commits the base branch reaches. Your clone's config, hooks, stashes and branches you haven't pushed aren't in it, and Claude can write none of it. The runner keeps that history in `~/.coderhelm/history`, about the size of the repository's own history, for the next run. It goes after 14 days without a run, when the clone is gone, and when you disconnect the machine. The runner keeps none when less than 10 GB would stay free, or when your team doesn't keep clones; older commits then come from CoderHelm's history tool.
 - **Logs.** The runner logs codes, ids, counts and durations, never code, commands or tokens. Claude's output is read in memory and never written to disk. Offline progress is encrypted with a key in the OS keychain and deleted once CoderHelm has it. Logs rotate after 7 days or 10 MB.
 - **Git.** Every git command the runner runs ignores the person's git configuration and the repository's hooks, filters, fsmonitor and submodules.
 - **Notifications** show only the ticket key and a fixed phrase, and follow the OS's setting for hiding previews.
@@ -125,7 +126,7 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
 
 - **Remove this machine,** on the person's page or the admin's list of runners, ends its grant and every run token at once. Any run in progress moves to CoderHelm's cloud.
 - When a person is removed from the team, or loses access through single sign on, their machines' grants end, the runner stops Claude within 30 seconds, uploads from them are refused, and their runs move to the cloud.
-- On its next contact, a removed machine deletes its repository copies, worktrees, buffers and CoderHelm's Claude folder.
+- On its next contact, a removed machine deletes its repository copies, git history, worktrees, buffers and CoderHelm's Claude folder.
 - A machine that never connects again keeps what it had, encrypted at rest, like any developer's own clones. Admins see machines that haven't checked in since their person was removed.
 
 ## A compromised CoderHelm server
