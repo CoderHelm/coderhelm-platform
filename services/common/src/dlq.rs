@@ -27,6 +27,7 @@ pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     "LocalTick",
     "auto_task",
     "PrCare",
+    "ApprovalRisk",
     "LocalNotice",
     "relay_retry",
     "relay_replay",

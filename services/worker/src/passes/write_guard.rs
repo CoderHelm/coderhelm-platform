@@ -120,6 +120,17 @@ impl RoundFor {
         matches!(self, RoundFor::CiFix | RoundFor::PersonAsk)
     }
 
+    /// What the round may not take out of a fix the pull request's checks
+    /// passed with.
+    pub(crate) fn holds(self) -> Option<super::green_fix::Hold> {
+        use super::green_fix::Hold;
+        match self {
+            RoundFor::PersonAsk => None,
+            RoundFor::CiFix | RoundFor::AppBug => Some(Hold::Tests),
+            _ => Some(Hold::Fixes),
+        }
+    }
+
     /// Whether the round has a file boundary at all.
     pub fn bounded(self) -> bool {
         !matches!(

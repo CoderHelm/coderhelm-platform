@@ -619,10 +619,21 @@ async fn stop_run(state: &WorkerState, t: &Ticket<'_>, by: &str) {
         .send()
         .await;
     match res {
-        Ok(_) => info!(
-            run_id = t.run_id,
-            "Run stopped: a person said to stop on the ticket"
-        ),
+        Ok(_) => {
+            info!(
+                run_id = t.run_id,
+                "Run stopped: a person said to stop on the ticket"
+            );
+            // The same stop as Cancel on the run page (`common::run_cancel`).
+            common::run_cancel::after_cancel(
+                &state.dynamo,
+                &state.config.runs_table_name,
+                t.team_id,
+                t.run_id,
+                chrono::Utc::now().timestamp(),
+            )
+            .await;
+        }
         Err(e) => {
             warn!(run_id = t.run_id, error = %e, "Could not stop the run for the ticket comment (it may have ended already)")
         }

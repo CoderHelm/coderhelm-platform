@@ -52,6 +52,9 @@ pub struct HeldRun {
     /// Claude is still running for it.
     #[serde(default)]
     pub alive: bool,
+    /// The person interrupted it at the machine: it waits for them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
 }
 
 /// `POST /api/runner/poll`.
@@ -186,6 +189,10 @@ pub struct Offer {
     /// The person pressed Start on the dashboard: claim without asking.
     #[serde(default)]
     pub approved: bool,
+    /// The person interrupted this round: it waits for their yes whatever
+    /// they chose about asking.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask: bool,
     /// The run's signed-in page (an "ask before starting" notification
     /// opens it).
     #[serde(default, skip_serializing_if = "String::is_empty")]

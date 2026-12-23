@@ -613,7 +613,7 @@ fn answers() -> Value {
         {"run_id": "r5", "status": "running", "step": "implement"},
         {"run_id": "r6", "status": "completed", "pr_number": 412, "pr_url": "https://github.com/fernway/shop/pull/412"},
         {"run_id": "r7", "status": "no_change"},
-        {"run_id": "r8", "status": "failed", "reason": "the size chart test fails the same way each time"},
+        {"run_id": "r8", "status": "failed", "can_retry": true, "reason": "the size chart test fails the same way each time"},
         {"run_id": "r9", "status": "merged", "pr_number": 398, "pr_url": "https://github.com/fernway/shop/pull/398"},
         {"run_id": "r10", "status": "cancelled"},
         {"run_id": "c1", "status": "running", "step": "review", "mine": true, "ticket": "FERN-130",
@@ -770,6 +770,11 @@ fn afternoon(name: &str) -> (Machine, Seen) {
             json!({"run_id": "r1", "route": "live", "said": "CoderHelm reads it at its next step and replies here."}),
         ),
         ("/api/runner/runs/r1/cancel", json!({"status": "cancelled"})),
+        ("/api/runner/runs/r8/retry", json!({"status": "retrying"})),
+        (
+            "/api/runner/start",
+            json!({"ticket": "FERN-140", "said": "Starting FERN-140 on this machine. It shows here within a minute."}),
+        ),
         ("/api/runner/runs/r1/conversation", talk()),
     ]);
     let m = Machine::new(name, &url);
@@ -807,6 +812,75 @@ fn afternoon(name: &str) -> (Machine, Seen) {
 }
 
 // ── The tests ──────────────────────────────────────────────────────────
+
+/// The round of r1 heard the interrupt and its turn ended.
+fn interrupted(m: &Machine) {
+    let p = m.state().join("runs.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    let r1 = v.as_array_mut().unwrap().iter_mut();
+    for r in r1.filter(|r| r["run_id"] == "r1") {
+        r["state"] = "interrupted".into();
+        r["action"] = "".into();
+    }
+    m.runs(v);
+}
+
+/// The keys that change what a run does: each reaches the run's round, or
+/// CoderHelm, and the screen says what came of it.
+#[test]
+fn a_run_is_interrupted_goes_on_and_is_tried_again() {
+    let (m, seen) = afternoon("interrupt");
+    let mut t = m.open(&["watch"], (110, 34), &[]);
+    t.shows("Claude wants to reach");
+    t.shows("pull request #412");
+    let orders = || {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(m.state().join("orders/r1"))
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        v.sort();
+        v.iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect::<Vec<_>>()
+    };
+    t.press("\x1b[B\x1b[B");
+    t.shows("▎FERN-128");
+    t.press("i");
+    t.shows("Interrupting FERN-128.");
+    assert_eq!(orders(), ["\"interrupt\""]);
+    // Its round ended the turn: it waits, on top, for a word or a key.
+    interrupted(&m);
+    t.shows("Interrupted. Its work is kept");
+    t.shows("Needs you  3");
+    let tab = "\x1b]0;3 need you · CoderHelm\x07";
+    let titled = || String::from_utf8_lossy(&t.bytes.lock().unwrap()).contains(tab);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !titled() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(titled(), "the tab's title");
+    t.press("c");
+    t.shows("FERN-128 goes on.");
+    assert_eq!(orders().last().unwrap(), "\"go_on\"");
+    // A ticket by its key, and an ended run once more.
+    t.press("+");
+    t.shows("Start which ticket");
+    t.press("FERN-140\r");
+    t.shows("Starting FERN-140 on this machine");
+    for _ in 0..12 {
+        t.press("\x1b[B");
+        if t.screen().text().contains("▎✗ FERN-117") {
+            break;
+        }
+    }
+    t.shows("try again");
+    t.press("r");
+    t.shows("Trying FERN-117 again");
+    let seen = seen.lock().unwrap();
+    assert!(seen
+        .iter()
+        .any(|(p, b)| p.ends_with("/runner/start") && b.contains("FERN-140")));
+    assert!(seen.iter().any(|(p, _)| p.ends_with("/runs/r8/retry")));
+}
 
 /// The person reads what is on the screen before a key answers it.
 fn read() {
@@ -1335,6 +1409,15 @@ fn shots() {
     keep("said", &t);
     t.press("x");
     keep("cancel", &t);
+    interrupted(&m);
+    let mut t = m.open(&["watch", "FERN-128"], (100, 28), &[]);
+    t.shows("Its work is kept");
+    keep("interrupted", &t);
+    t.press("\x1b");
+    keep("interrupted-list", &t);
+    let mut t = m.open(&["show", "FERN-128"], (110, 26), &[]);
+    t.ends();
+    keep("cmd-show", &t);
     let t = m.open(&["watch"], (100, 28), &[("NO_COLOR", "1")]);
     t.shows("Claude wants to reach");
     keep("nocolor", &t);

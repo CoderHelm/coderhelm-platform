@@ -286,7 +286,7 @@ fn reload_service() {
 /// notification asks and the offer waits (and goes to the cloud when it
 /// expires).
 pub fn may_claim(offer: &Offer, ask_before_start: bool) -> bool {
-    if !ask_before_start || offer.approved {
+    if !(ask_before_start || offer.ask) || offer.approved {
         return true;
     }
     let flag = home::state_dir()
@@ -561,7 +561,13 @@ fn daemon_run(once: bool) -> i32 {
         let free = if paused || !readiness.is_empty() || (once && claimed_once) {
             0
         } else {
-            slots.saturating_sub(held.len() as u32)
+            // An interrupted run waits for its person and does nothing:
+            // its place is free for the next ticket.
+            let busy = held
+                .values()
+                .filter(|h| !h.shared.interrupted.load(Ordering::SeqCst))
+                .count();
+            slots.saturating_sub(busy as u32)
         };
         if !team.own_setup.on {
             own_setup = None;
@@ -638,6 +644,7 @@ fn daemon_run(once: bool) -> i32 {
                     epoch: h.shared.epoch.load(Ordering::SeqCst),
                     acked_seq: h.shared.acked_seq.load(Ordering::SeqCst),
                     alive: h.shared.alive.load(Ordering::SeqCst),
+                    interrupted: h.shared.interrupted.load(Ordering::SeqCst),
                 })
                 .collect(),
             wait_secs: if held.is_empty() { LONG_POLL_SECS } else { 0 },
@@ -929,6 +936,7 @@ fn daemon_run(once: bool) -> i32 {
                         token: Arc::new(Mutex::new(claimed.run_token.clone())),
                         signal: Mutex::new(None),
                         alive: AtomicBool::new(false),
+                        interrupted: AtomicBool::new(false),
                         done: AtomicBool::new(false),
                         acked_seq: AtomicU64::new(0),
                         started: Instant::now(),
@@ -1382,6 +1390,7 @@ mod tests {
     fn offer(approved: bool) -> Offer {
         Offer {
             offer_id: "off_1".into(),
+            ask: false,
             run_id: "run_1".into(),
             round: 1,
             round_kind: RoundKind::Initial,
@@ -1400,6 +1409,11 @@ mod tests {
         home::ensure().unwrap();
         // Not asking: claim.
         assert!(may_claim(&offer(false), false));
+        let interrupted = Offer {
+            ask: true,
+            ..offer(false)
+        };
+        assert!(!may_claim(&interrupted, false));
         // Asking, no yes yet: wait.
         assert!(!may_claim(&offer(false), true));
         // Start on the dashboard: claim without asking.

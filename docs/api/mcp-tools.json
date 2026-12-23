@@ -1301,6 +1301,29 @@
       "capabilities": [
         "view"
       ],
+      "description": "How risky a pull request is at its exact commit (low, medium or high) with the reasons, whether the repository's policy would let it be approved without a person and what stands in the way, and what people decided. It can't approve anything.",
+      "inputs": [
+        {
+          "description": "The pull request's URL, or owner/name#number.",
+          "name": "pr_url",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "name": "get_pr_risk",
+      "role": "viewer",
+      "role_by_kind": false,
+      "role_max": "viewer",
+      "scopes": [
+        "runs:read"
+      ],
+      "title": "Read a pull request's risk"
+    },
+    {
+      "access": "read",
+      "capabilities": [
+        "view"
+      ],
       "description": "Navigator, CoderHelm's project manager, for the team's Jira sprint or board: the forecast (how many tickets are likely done by the sprint's end, and which are at risk and why), how many tickets are in each stage, the waves (what can go now in parallel, what follows what, the deploy order, what goes after the sprint is out), and what could not be read. Say board (a Jira project key) or sprint (an id) to look at another one.",
       "inputs": [
         {

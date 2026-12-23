@@ -7,6 +7,7 @@
 //!   watch, `coderhelm cancel`).
 //! - `POST /api/runner/runs/{run_id}/retry`: tries a run again
 //!   (`coderhelm retry`).
+//! - `POST /api/runner/start`: starts a ticket on this machine.
 //! - `POST /api/runner/runs/{run_id}/say`: `coderhelm say` and the lines
 //!   typed in `coderhelm attach`, as the machine's person
 //!   (`run_messages::say`, the run page's own path and checks).
@@ -27,7 +28,8 @@ use axum::{Extension, Json};
 use common::dynamo_projection::Projection;
 use common::steer::{self, Source};
 use runner_api::steer::{
-    CancelAnswer, Conversation, RetryAnswer, RetryPost, RunRow, RunRows, SayAnswer, SayPost, Taken,
+    CancelAnswer, Conversation, RetryAnswer, RetryPost, RunRow, RunRows, SayAnswer, SayPost,
+    StartAnswer, StartPost, Taken,
 };
 use runner_api::ErrorCode;
 
@@ -175,6 +177,7 @@ fn row_of(i: &Item, person: &str) -> RunRow {
     ]
     .contains(&person)
         || (rec.assignee_id.is_empty() && rec.person == person);
+    let interrupted = rec.state == Some(runner_api::machines::LocalState::Interrupted);
     RunRow {
         run_id: rec.run_id.clone(),
         ticket: rec.ticket_key.clone(),
@@ -200,6 +203,8 @@ fn row_of(i: &Item, person: &str) -> RunRow {
         } else {
             String::new()
         },
+        interrupted,
+        can_retry: crate::routes::api::RETRIED_FROM.contains(&status.as_str()),
         can_move: mine && move_run::may_move(&rec, &status, move_run::MoveTo::Assignee).is_ok(),
         status,
     }
@@ -360,6 +365,59 @@ pub async fn cancel(
     }
 }
 
+/// `POST /api/runner/start`: starts a ticket on the machine that asks, as
+/// its person (`run_start::start`, its checks and limits).
+#[utoipa::path(post, path = "/api/runner/start", tag = "Runner", request_body = StartPost,
+    responses((status = 200, body = StartAnswer), (status = 400, body = runner_api::ErrorBody),
+        (status = 403, body = runner_api::ErrorBody), (status = 409, body = runner_api::ErrorBody)))]
+pub async fn start(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<StartPost>,
+) -> Response {
+    let c = match caller(&state, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
+    if c.member.require_role(1).is_err() {
+        return fail(
+            StatusCode::FORBIDDEN,
+            ErrorCode::AccessDenied,
+            "Your role doesn't allow starting runs.",
+        );
+    }
+    let body = crate::routes::run_start::StartRunBody {
+        ticket: req.ticket,
+        run_where: format!("machine:{}", c.device.device_id),
+        ..Default::default()
+    };
+    // A ticket only: an empty one would read as an empty task.
+    if body.ticket.trim().is_empty() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::Invalid,
+            "Give a ticket: a GitHub issue, or a key such as WEB-42.",
+        );
+    }
+    let key = format!("terminal:{}", ulid::Ulid::new());
+    match crate::routes::run_start::start(&state, &c.member, &body, &key).await {
+        Ok(r) => ok(StartAnswer {
+            // One that has a run already is told so, and nothing starts.
+            said: if r.created {
+                format!(
+                    "Starting {} on this machine. It shows here within a minute.",
+                    r.ticket_id
+                )
+            } else {
+                r.message
+            },
+            ticket: r.ticket_id,
+        }),
+        Err(r) => refused(r),
+    }
+}
+
 /// `POST /api/runner/runs/{run_id}/retry`: tries a run that ended again, as
 /// the button on its page does and checked the same way.
 #[utoipa::path(post, path = "/api/runner/runs/{run_id}/retry", tag = "Runner", request_body = RetryPost,
@@ -447,6 +505,13 @@ pub async fn say(
             run_id: s.run_id,
             route: s.route,
             followup_run_id: s.followup_run_id,
+            message: s.message.waiting().then_some(runner_api::steer::Steer {
+                id: s.message.id,
+                at: s.message.at,
+                by_name: s.message.by_name,
+                source: s.message.source,
+                text: s.message.text,
+            }),
             said: s.said,
         }),
         Err(r) => refused(r),

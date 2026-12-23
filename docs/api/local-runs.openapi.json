@@ -1026,6 +1026,67 @@
         }
       }
     },
+    "/api/runner/start": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/start`: starts a ticket on the machine that asks, as\nits person (`run_start::start`, its checks and limits).",
+        "operationId": "start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/runs/{run_id}/conversation": {
       "get": {
         "tags": [
@@ -5847,6 +5908,10 @@
           "alive": {
             "type": "boolean",
             "description": "Claude is still running for it."
+          },
+          "interrupted": {
+            "type": "boolean",
+            "description": "The person interrupted it at the machine: it waits for them."
           }
         }
       },
@@ -6875,7 +6940,8 @@
           "refused",
           "moved_to_cloud",
           "pushed",
-          "taken_over"
+          "taken_over",
+          "interrupted"
         ]
       },
       "MacOff": {
@@ -7676,6 +7742,10 @@
           "approved": {
             "type": "boolean",
             "description": "The person pressed Start on the dashboard: claim without asking."
+          },
+          "ask": {
+            "type": "boolean",
+            "description": "The person interrupted this round: it waits for their yes whatever\nthey chose about asking."
           },
           "link": {
             "type": "string",
@@ -10445,6 +10515,14 @@
           "can_move": {
             "type": "boolean",
             "description": "Whether it can still move to a machine of the person's (before its\ncoding starts)."
+          },
+          "interrupted": {
+            "type": "boolean",
+            "description": "The person interrupted it on their machine: it waits for them."
+          },
+          "can_retry": {
+            "type": "boolean",
+            "description": "Whether it can be tried again."
           }
         }
       },
@@ -10606,6 +10684,17 @@
           "said": {
             "type": "string",
             "description": "What happens next."
+          },
+          "message": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Steer",
+                "description": "The message as the run keeps it, while the run works: the machine\nit works on may read it before the server hands it over."
+              }
+            ]
           }
         }
       },
@@ -11195,6 +11284,35 @@
           "other_os",
           "github_value"
         ]
+      },
+      "StartAnswer": {
+        "type": "object",
+        "description": "The answer to [`StartPost`].",
+        "required": [
+          "ticket",
+          "said"
+        ],
+        "properties": {
+          "ticket": {
+            "type": "string"
+          },
+          "said": {
+            "type": "string"
+          }
+        }
+      },
+      "StartPost": {
+        "type": "object",
+        "description": "`POST /api/runner/start`: a ticket the person starts from their\nterminal.",
+        "required": [
+          "ticket"
+        ],
+        "properties": {
+          "ticket": {
+            "type": "string",
+            "description": "A ticket key, or a GitHub issue (`owner/name#42` or its address)."
+          }
+        }
       },
       "Stats": {
         "type": "object",

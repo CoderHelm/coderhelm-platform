@@ -126,6 +126,22 @@ async fn cancel(state: &AppState, tok: &str, run: &str) -> (StatusCode, Value) {
     read(steer::cancel(State(state.clone()), bearer(tok), Path(run.into())).await).await
 }
 
+/// A cancel is answered `stop` with `cancelled: true` on the machine's
+/// next beat. What each runner does with that:
+///
+/// - 0.1.21 and later: Stop ends Claude's process group, then the round
+///   tries its checkpoint, which is refused (the run ended); a refused
+///   upload keeps what wasn't sent as a patch in `~/.coderhelm/kept`, named
+///   in the run's log. `cancelled` only quiets the "moved to the cloud"
+///   notice, which Stop never shows.
+/// - 0.1.13 to 0.1.18 (no `cancelled` field, no kept patches): Stop ends
+///   Claude the same way and the refused checkpoint ends the round as
+///   moved on. These runners delete the copy whatever the verdict
+///   (`epoch_moved` did the same), so their unsent work is not kept.
+///
+/// On every version the work ends, nothing it sends afterwards lands, the
+/// lease is given back, and the run is never offered again: it has left
+/// the person's queue and its status is cancelled.
 #[tokio::test]
 async fn a_cancelled_run_ends_on_the_machine_too_and_is_never_offered_again() {
     let (f, state) = setup().await;
@@ -159,6 +175,7 @@ async fn a_cancelled_run_ends_on_the_machine_too_and_is_never_offered_again() {
         epoch: 1,
         acked_seq: 0,
         alive: true,
+        interrupted: false,
     }];
     let (_, v) = poll(&state, &tok, b.clone()).await;
     assert_eq!(v["leases"][0]["verdict"], "held", "{v}");
@@ -181,10 +198,12 @@ async fn a_cancelled_run_ends_on_the_machine_too_and_is_never_offered_again() {
     .is_err());
     // The machine hears at its next poll, and gives it up.
     let (_, v) = poll(&state, &tok, b).await;
-    assert_eq!(v["leases"][0]["verdict"], "epoch_moved", "{v}");
+    assert_eq!(v["leases"][0]["verdict"], "stop", "{v}");
     assert_eq!(v["leases"][0]["cancelled"], true);
     let t = tables(&state);
     assert!(t.work(TEAM, PRIYA, "RUNS1").await.unwrap().is_none());
+    let rec = t.run_local(TEAM, "RUNS1").await.unwrap().unwrap();
+    assert!(rec.lease.holder.is_empty(), "{:?}", rec.lease);
     let (_, v) = poll(&state, &tok, beat()).await;
     assert!(v["offers"].as_array().is_none_or(|o| o.is_empty()), "{v}");
 
@@ -207,6 +226,60 @@ async fn a_run_cancelled_while_it_waits_leaves_the_queue() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// `coderhelm start` goes through the one start: a ticket that has a run
+/// answers with it, and one that ended starts once more on this machine.
+#[tokio::test]
+async fn a_ticket_starts_from_the_terminal_and_one_at_work_is_shown() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let set = |status: &str| {
+        put_run(
+            &f,
+            "RUNS8",
+            status,
+            &[
+                ("repo", json!("larkspur/checkout")),
+                ("ticket_source", json!("jira")),
+                ("installation_id", json!(7)),
+                ("assignee_id", json!(PRIYA)),
+                ("updated_at", json!(chrono::Utc::now().to_rfc3339())),
+            ],
+        )
+    };
+    f.store.put(
+        "main",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("META")),
+            ("github_install_id", json!(7)),
+        ],
+    );
+    let start = |ticket: &'static str| {
+        let (state, tok) = (state.clone(), tok.clone());
+        async move {
+            let ask = runner_api::steer::StartPost {
+                ticket: ticket.into(),
+            };
+            read(steer::start(State(state), bearer(&tok), Json(ask)).await).await
+        }
+    };
+    set("running");
+    let (s, v) = start("SHOP-1").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["said"], "CoderHelm is already working on SHOP-1.");
+    for bad in ["", "Show the order total"] {
+        let (s, v) = start(bad).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    set("failed");
+    let (s, v) = start("SHOP-1").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["said"],
+        "Starting SHOP-1 on this machine. It shows here within a minute."
+    );
 }
 
 /// `coderhelm retry` is the page's Retry: the same checks, and the old run
@@ -275,6 +348,85 @@ async fn an_ended_run_is_tried_again_from_the_terminal_once() {
         "retried"
     );
     assert_eq!(retry("").await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn an_interrupted_run_waits_on_its_machine_and_never_goes_on_by_itself() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUNS3", "SHOP-502").await;
+    f.store.put(
+        "main",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("META")),
+            ("github_install_id", json!(7)),
+        ],
+    );
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let claim = super::runner::claim(
+        State(state.clone()),
+        bearer(&tok),
+        Path("RUNS3".into()),
+        Json(ClaimRequest { offer_id: offer }),
+    );
+    assert_eq!(read(claim.await).await.0, StatusCode::OK);
+    let held = |interrupted: bool| {
+        let mut b = beat();
+        b.held = vec![HeldRun {
+            run_id: "RUNS3".into(),
+            round: 1,
+            epoch: 1,
+            acked_seq: 0,
+            alive: true,
+            interrupted,
+        }];
+        b
+    };
+    // The run's page and the terminal say it waits, and that it goes on.
+    poll(&state, &tok, held(true)).await;
+    assert_eq!(
+        rows(&state, &tok, "RUNS3", false).await[0]["interrupted"],
+        true
+    );
+    poll(&state, &tok, held(false)).await;
+    assert!(rows(&state, &tok, "RUNS3", false).await[0]["interrupted"].is_null());
+
+    // The machine restarted while it waited: the round is offered to this
+    // machine again, only for a yes, and the cloud never takes it.
+    let done = super::runner::finish(
+        State(state.clone()),
+        bearer(&tok),
+        Path("RUNS3".into()),
+        Json(runner_api::run::FinishRequest {
+            round: 1,
+            epoch: 1,
+            outcome: runner_api::run::Outcome::Stopped,
+            code: "R-INTERRUPTED".into(),
+            resets_at: String::new(),
+            readiness: None,
+        }),
+    );
+    let (s, v) = read(done.await).await;
+    assert_eq!((s, &v["next"]), (StatusCode::OK, &json!("waiting")), "{v}");
+    let w = tables(&state)
+        .work(TEAM, PRIYA, "RUNS3")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(w.ask && w.fallback_at == 0 && w.hold_until == 0, "{w:?}");
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"][0]["ask"], true, "{v}");
+    let rec = tables(&state)
+        .run_local(TEAM, "RUNS3")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec.state,
+        Some(runner_api::machines::LocalState::AwaitingStart)
+    );
 }
 
 /// A command typed, or a key pressed on the screen, is the person using

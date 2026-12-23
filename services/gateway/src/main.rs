@@ -824,6 +824,9 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/prs/care",
             get(routes::pr_care::get_care).post(routes::pr_care::set_care),
         )
+        .route("/prs/risk", get(routes::approval_risk::get_risk))
+        .route("/prs/risk/list", get(routes::approval_risk::list))
+        .route("/prs/risk/mode", put(routes::approval_risk::put_mode))
         .route("/prs/care/settings", get(routes::pr_care::get_settings))
         .route("/prs/care/mine", put(routes::pr_care::put_mine))
         .route("/prs/care/repo", put(routes::pr_care::put_repo))
@@ -2700,6 +2703,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/runs/:run_id/retry",
             post(routes::local_runs::steer::retry),
         )
+        .route("/start", post(routes::local_runs::steer::start))
         .route(
             "/runs/:run_id/conversation",
             get(routes::local_runs::steer::conversation),

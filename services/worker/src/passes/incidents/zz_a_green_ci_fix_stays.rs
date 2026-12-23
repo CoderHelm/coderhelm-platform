@@ -59,6 +59,7 @@ fn commit(sha: &str, parent: &str, message: &str, green: bool, f: &[(&str, &str)
         message: message.into(),
         files: files(f),
         green,
+        person: false,
     }
 }
 
@@ -231,6 +232,64 @@ fn retry_puts_back_a_green_fix_a_round_took_back() {
     assert!(s.undone.is_empty());
     assert_eq!(s.fixes.len(), 1, "the one put back holds now");
 
+    // Put back by CoderHelm it holds at once, before the checks ran on it,
+    // with the test that came back.
+    let back = format!(
+        "{CI_FIX}\n\nc3 took back the fix in b2, which the checks passed with. It is back, with \
+         its test."
+    );
+    commits.pop();
+    commits.push(commit(
+        "d4",
+        "c3",
+        &back,
+        false,
+        &[(HERO, FIX), (SPEC, "+x")],
+    ));
+    let s = green_fix::standing(&commits);
+    assert!(s.undone.is_empty());
+    assert_eq!(s.fixes.len(), 1);
+    assert_eq!(s.fixes[0].sha, "b2", "its owner isn't asked again");
+    assert!(green_fix::refusal(PLANNED, &s.fixes, &files(&[(SPEC, NOTE)]), false).is_some());
+
+    // The checks fail on it again: a CI fix chooses another value. That one
+    // holds, the first isn't put back over it, and the test stays held.
+    let third = FIX.replace("80%", "90%");
+    let mut again = commits.clone();
+    again.push(commit(
+        "e5",
+        "d4",
+        CI_FIX,
+        true,
+        &[(HERO, &third.replace("60%", "80%"))],
+    ));
+    let s = green_fix::standing(&again);
+    assert!(s.undone.is_empty(), "{s:?}");
+    let held = |s: &green_fix::Standing, p: &str| {
+        s.fixes.iter().any(|f| f.files.iter().any(|(q, _)| q == p))
+    };
+    assert!(held(&s, HERO) && held(&s, SPEC), "{s:?}");
+    assert_eq!(
+        green_fix::refusal(CI_FIX, &s.fixes, &files(&[(HERO, BACK)]), true),
+        None
+    );
+
+    // A person's own commit wins, whatever its title says: one that took
+    // the fix out by hand, before or after it came back, and one that
+    // changed the check.
+    for (parent, message) in [("d4", PLANNED), ("d4", "Use the ticket's shade")] {
+        for change in [(HERO, BACK), (SPEC, "@@\n-x\n+y")] {
+            let mut theirs = commits.clone();
+            let mut c = commit("e5", parent, message, false, &[change]);
+            c.person = true;
+            theirs.push(c);
+            assert!(green_fix::standing(&theirs).undone.is_empty(), "{message}");
+        }
+    }
+    let mut theirs = commits[..3].to_vec();
+    theirs[2].person = true;
+    assert_eq!(green_fix::standing(&theirs), Default::default());
+
     // A person asked for the old value: it is theirs, nothing comes back.
     commits.truncate(2);
     commits.push(commit(
@@ -278,7 +337,9 @@ fn a_read_github_refused_holds_the_landing_and_waits() {
     let refuses = &src[src.find("pub(crate) async fn refuses(").unwrap()..];
     let refuses = &refuses[..refuses.find("\n}\n").unwrap()];
     assert!(refuses.contains("Err(why) => return Some(why)"));
-    assert!(refuses.contains("for wait in REREAD_SECS"));
+    assert!(refuses.contains("read_again(github, owner, repo, number)"));
+    let again = &src[src.find("async fn read_again(").unwrap()..];
+    assert!(again[..again.find("\n}\n").unwrap()].contains("for wait in REREAD_SECS"));
     use crate::passes::round::github_wait_of;
     for error in ["(503 Service Unavailable)", "API rate limit exceeded"] {
         let why = format!("the pull request's commits couldn't be read from GitHub ({error})");
@@ -311,14 +372,124 @@ fn the_steps_are_wired_in_the_order_they_need() {
         .unwrap()..];
     let end = refused.find("RoundEnd::Done { files: 0 }").unwrap();
     assert!(end < refused.find("round_fault(").unwrap());
-    // Back before the review, and before a missed webhook completes the run.
-    let green = &resume[resume
-        .find("CiVerdict::Green | CiVerdict::NoChecks =>")
-        .unwrap()..];
+    // Back before a parked round, a red check's fix or a missed webhook
+    // (the whole order is replayed in `zz_b_retry_puts_the_fix_back`).
     assert!(
-        green.find("green_fix::put_back(").unwrap()
-            < green.find("CI passed — running review").unwrap()
+        resume.find("green_fix::before_resume(").unwrap()
+            < resume.find("return run_pending_round(").unwrap()
     );
-    let missed = resume.find("CI passed on a branch where a check's fix was taken back");
-    assert!(missed.unwrap() < resume.find("CI passed (missed webhook)").unwrap());
+}
+
+/// A merge of the base, file by file (`green_fix::InMerge`): what the base
+/// changed itself is the base's, everything else a fix needed stays.
+#[test]
+fn a_merge_of_the_base_keeps_the_fix_and_its_test() {
+    use crate::passes::green_fix::{GreenFix, InMerge, Sides};
+    let (code, test) = ("src/badge.ts", "src/badge.test.ts");
+    let patch = |path: &str, old: &str, new: &str| {
+        (
+            path.to_string(),
+            crate::clients::kept::patch(path, old, new),
+        )
+    };
+    let badge = |size: &str| format!("const a = 1;\nconst size = \"{size}\";\nconst b = 2;\n");
+    let check = |line: &str| format!("test(\"size\", () => {{\n{line}}});\n");
+    let asserts = "  expect(width(badge)).toBeGreaterThan(20);\n";
+    let fix = GreenFix {
+        sha: "abcdef0123".into(),
+        files: vec![
+            patch(code, &badge("12px"), &badge("24px")),
+            patch(test, &check(""), &check(asserts)),
+        ],
+        ..Default::default()
+    };
+    let new = || InMerge::of(vec![fix.clone()]);
+    let (was, ours) = (badge("12px"), badge("24px"));
+
+    // The base wrote the line another way: the fix's value stays.
+    let base = was.replace("const size", "export const size");
+    let mut m = new();
+    let s = Sides {
+        ancestor: &was,
+        base: &base,
+        branch: &ours,
+    };
+    assert_eq!(m.ours(code, s), ours);
+    assert!(m.keeps(code, s, &base).unwrap_err().contains("abcdef0"));
+    let both = ours.replace("const size", "export const size");
+    assert_eq!(m.keeps(code, s, &both), Ok(()));
+    assert!(m.message().is_empty() && m.note("main").is_empty());
+
+    // The base chose a value of its own: it stands, and the merge says so.
+    let base = badge("16px");
+    let s = Sides {
+        ancestor: &was,
+        base: &base,
+        branch: &ours,
+    };
+    let given = m.ours(code, s);
+    assert_eq!(given, was);
+    assert_eq!(
+        m.keeps(
+            code,
+            Sides {
+                branch: &given,
+                ..s
+            },
+            &base
+        ),
+        Ok(())
+    );
+    assert!(m
+        .message()
+        .contains("The base's `src/badge.ts` stays over the fix in abcdef0."));
+    assert!(m
+        .note("main")
+        .contains("`src/badge.ts` (the fix in abcdef0)"));
+
+    // The base chose the same value: nothing gave way.
+    let base = badge("24px").replace("const size", "export const size");
+    let mut m = new();
+    let s = Sides {
+        ancestor: &was,
+        base: &base,
+        branch: &ours,
+    };
+    assert_eq!(m.ours(code, s), ours);
+    assert!(m.note("main").is_empty());
+
+    // The test: a merge may not drop its check, the base's own words may.
+    let (was, ours) = (check(""), check(asserts));
+    let base = check("  expect(badge).toBeDefined();\n");
+    let s = Sides {
+        ancestor: &was,
+        base: &base,
+        branch: &ours,
+    };
+    assert_eq!(m.ours(test, s), ours);
+    assert!(m.keeps(test, s, &base).is_err());
+    let both = check(&format!("  expect(badge).toBeDefined();\n{asserts}"));
+    assert_eq!(m.keeps(test, s, &both), Ok(()));
+
+    // Dropped lines go back at their place without a model, or not at all.
+    // The check follows the line it followed on the branch.
+    let back = check(&format!("{asserts}  expect(badge).toBeDefined();\n"));
+    assert_eq!(m.put_back(test, s, &base), Ok(back));
+    assert_eq!(m.put_back(test, s, &both), Ok(both));
+    let (was, ours) = (badge("12px"), badge("24px"));
+    let typed = |b: &str| b.replace("const size", "export const size");
+    let base = typed(&was);
+    let s = Sides {
+        ancestor: &was,
+        base: &base,
+        branch: &ours,
+    };
+    assert_eq!(m.put_back(code, s, &base), Ok(typed(&ours)));
+    let twice = was.replace("\"12px\"", "wide ? \"12px\" : \"12px\"");
+    let s = Sides { base: &twice, ..s };
+    let why = m.put_back(code, s, &twice).unwrap_err();
+    assert!(
+        why.contains("no clear place for `const size = \"24px\";`"),
+        "{why}"
+    );
 }

@@ -1594,6 +1594,10 @@ pub struct Run {
     /// The status it had when it was closed.
     #[schema(example = json!(null))]
     pub closed_from: Option<String>,
+    /// For a run a person cancelled or closed: `cancelling` while its work
+    /// is still stopping, `cancelled` once it has stopped (at most two
+    /// minutes after the ask, even if the worker died).
+    pub cancel_state: Option<common::run_stop::CancelState>,
     /// When the run started (RFC 3339).
     #[schema(example = "2026-10-22T14:03:11Z")]
     pub created_at: Option<String>,
@@ -2405,6 +2409,7 @@ pub(crate) fn run_of(
         codegen_env_missing,
         own_review,
         ui_proof,
+        cancel_state,
     } = super::run_facts::of_item(item);
     let (models, plan_where) = super::local_runs::plan_on::run_facts(item);
     Run {
@@ -2488,6 +2493,7 @@ pub(crate) fn run_of(
         closed_at: st("closed_at"),
         close_reason: st("close_reason"),
         closed_from: st("closed_from"),
+        cancel_state,
         created_at: st("created_at"),
         updated_at: st("updated_at"),
         pass_history: maps("pass_history").map(|v| {
@@ -2890,6 +2896,17 @@ pub struct RunActionResult {
     pub status: String,
 }
 
+/// The states a run is retried from.
+pub(crate) const RETRIED_FROM: [&str; 7] = [
+    "failed",
+    "needs_input",
+    "needs_outside_change",
+    "covered_by_pr",
+    "no_change",
+    "cancelled",
+    "closed",
+];
+
 /// POST /api/runs/:run_id/retry — re-enqueue a failed run to the ticket queue.
 #[utoipa::path(
     post,
@@ -3001,16 +3018,7 @@ pub async fn retry_run(
             status: "resuming".into(),
         }));
     }
-    if !matches!(
-        status,
-        "failed"
-            | "needs_input"
-            | "needs_outside_change"
-            | "covered_by_pr"
-            | "no_change"
-            | "cancelled"
-            | "closed"
-    ) {
+    if !RETRIED_FROM.contains(&status) {
         return Err(StatusCode::BAD_REQUEST);
     }
 
@@ -4023,6 +4031,16 @@ pub async fn cancel_run(
         })?;
 
     info!(run_id, "Run cancelled by user");
+    // Its work stops within seconds, its machine's lease moves on
+    // (`common::run_cancel`).
+    common::run_cancel::after_cancel(
+        &state.dynamo,
+        &state.config.runs_table_name,
+        &claims.team_id,
+        &run_id,
+        chrono::Utc::now().timestamp(),
+    )
+    .await;
     // A security fix run: the findings it claimed are released now (the
     // run opened no pull request, or the pull request's own state decides).
     let ticket = state
