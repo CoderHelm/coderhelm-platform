@@ -126,6 +126,22 @@ async fn cancel(state: &AppState, tok: &str, run: &str) -> (StatusCode, Value) {
     read(steer::cancel(State(state.clone()), bearer(tok), Path(run.into())).await).await
 }
 
+/// A cancel is answered `stop` with `cancelled: true` on the machine's
+/// next beat. What each runner does with that:
+///
+/// - 0.1.21 and later: Stop ends Claude's process group, then the round
+///   tries its checkpoint, which is refused (the run ended); a refused
+///   upload keeps what wasn't sent as a patch in `~/.coderhelm/kept`, named
+///   in the run's log. `cancelled` only quiets the "moved to the cloud"
+///   notice, which Stop never shows.
+/// - 0.1.13 to 0.1.18 (no `cancelled` field, no kept patches): Stop ends
+///   Claude the same way and the refused checkpoint ends the round as
+///   moved on. These runners delete the copy whatever the verdict
+///   (`epoch_moved` did the same), so their unsent work is not kept.
+///
+/// On every version the work ends, nothing it sends afterwards lands, the
+/// lease is given back, and the run is never offered again: it has left
+/// the person's queue and its status is cancelled.
 #[tokio::test]
 async fn a_cancelled_run_ends_on_the_machine_too_and_is_never_offered_again() {
     let (f, state) = setup().await;
@@ -182,10 +198,12 @@ async fn a_cancelled_run_ends_on_the_machine_too_and_is_never_offered_again() {
     .is_err());
     // The machine hears at its next poll, and gives it up.
     let (_, v) = poll(&state, &tok, b).await;
-    assert_eq!(v["leases"][0]["verdict"], "epoch_moved", "{v}");
+    assert_eq!(v["leases"][0]["verdict"], "stop", "{v}");
     assert_eq!(v["leases"][0]["cancelled"], true);
     let t = tables(&state);
     assert!(t.work(TEAM, PRIYA, "RUNS1").await.unwrap().is_none());
+    let rec = t.run_local(TEAM, "RUNS1").await.unwrap().unwrap();
+    assert!(rec.lease.holder.is_empty(), "{:?}", rec.lease);
     let (_, v) = poll(&state, &tok, beat()).await;
     assert!(v["offers"].as_array().is_none_or(|o| o.is_empty()), "{v}");
 

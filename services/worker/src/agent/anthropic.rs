@@ -929,6 +929,8 @@ pub async fn converse_tool_loop(
     let mut written = String::new();
 
     loop {
+        // A person cancelled the run (`common::run_stop`): no next turn.
+        common::run_stop::check()?;
         turns += 1;
         if turns > max_turns {
             if answer_now || tools.is_empty() {
@@ -1338,6 +1340,8 @@ pub async fn converse_tool_loop(
             let tool_name: &str = tool_name.as_ref();
             let tool_input: &Value = tool_input.as_ref();
             let tool_start = std::time::Instant::now();
+            // Cancelled while the model answered: its tool calls never run.
+            common::run_stop::check()?;
             info!(tool = %tool_name, "Executing tool");
 
             let (gated, noted, remarks) =

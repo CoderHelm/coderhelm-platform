@@ -1673,6 +1673,7 @@ pub mod run_guard;
 pub(crate) mod run_lists;
 pub mod run_map;
 pub mod run_notice;
+pub mod run_stop;
 pub mod run_wake;
 pub(crate) mod scope_ledger;
 mod security;
@@ -1759,6 +1760,8 @@ pub async fn orchestrate_ticket(
                 .filter(|s| ulid::Ulid::from_string(s).is_ok())
         })
         .unwrap_or_else(|| ulid::Ulid::new().to_string());
+    // A cancel stops this run's work at once from here (`run_stop`).
+    run_stop::attach(state, &msg.team_id, &run_id).await;
     let mut usage = TokenUsage::default();
     let start = std::time::Instant::now();
 
@@ -3206,10 +3209,11 @@ async fn run_passes(
     if !is_internal_ticket(&msg.ticket_id) {
         let repo_full = format!("{}/{}", msg.repo_owner, msg.repo_name);
         if let Some(own) = history.own_open_pr(&repo_full) {
-            let (number, url, title) = (
+            let (number, url, title, branch) = (
                 own.number,
                 pr_url_of(&repo_full, own.number),
                 own.title.clone(),
+                own.branch.clone(),
             );
             let earlier = pr_holder::holder_runs(&history, &repo_full, number);
             match pr_holder::claim(state, &msg.team_id, run_id, &earlier).await {
@@ -3242,6 +3246,15 @@ async fn run_passes(
                     }
                     pr_writer_guards.extend(guards);
                     claimed_pr = Some(number);
+                    // Before anything reads or writes the branch: a check's
+                    // fix an earlier round took back comes back, and every
+                    // agent of the run is told which fixes stay.
+                    let on = (run_id, number, branch.as_str());
+                    let stays = green_fix::at_start(state, &github, msg, on).await;
+                    if !stays.is_empty() {
+                        msg.team_instructions =
+                            format!("{stays}\n\n{}", msg.team_instructions.trim());
+                    }
                 }
             }
         }
