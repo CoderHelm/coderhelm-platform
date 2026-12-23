@@ -1378,7 +1378,11 @@ fn a_conflict_a_machine_settles_without_the_fix_still_keeps_it() {
         let here = common::local_runs::api::machines::Executor::Local;
         t.set_origin(TEAM, &r.run, here, "mbp").await.unwrap();
         let ana = || aws_sdk_dynamodb::types::AttributeValue::S(ANA.into());
-        let hers = [("runner_person", ana()), ("assignee_id", ana())];
+        let hers = [
+            ("runner_person", ana()),
+            ("assignee_id", ana()),
+            ("local_written_by", ana()),
+        ];
         t.set_run(TEAM, &r.run, &hers).await.unwrap();
 
         on_main(&mut r.git.lock().unwrap(), &typed_hero(50));

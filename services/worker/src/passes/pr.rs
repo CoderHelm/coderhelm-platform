@@ -3487,7 +3487,10 @@ mod settled_on_a_machine_tests {
             base,
             branch: &branch,
         };
-        let text = Some(("100644".to_string(), machine.as_bytes().to_vec()));
+        let text = Some((
+            crate::clients::git_mode::FILE.to_string(),
+            machine.as_bytes().to_vec(),
+        ));
         let files = [(PATH.to_string(), text)];
         let s = Settled {
             base_sha: "b45e",
