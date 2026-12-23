@@ -530,12 +530,15 @@ pub fn says_why(account: &str, sha: &str) -> bool {
 /// a package folder prints it (`src/form.test.tsx(11,3)`), or an absolute
 /// path to it.
 pub fn named_by(said: &str, path: &str) -> bool {
-    said.split(|c: char| {
-        c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | ':' | ',' | ';')
-    })
-    .map(|w| w.trim_start_matches("./"))
-    .filter(|w| w.contains('/'))
-    .any(|w| w == path || path.ends_with(&format!("/{w}")) || w.ends_with(&format!("/{path}")))
+    // GitHub prints its marker right against the path.
+    said.replace("##[error]", " ")
+        .replace("##[warning]", " ")
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | ':' | ',' | ';')
+        })
+        .map(|w| w.trim_start_matches("./"))
+        .filter(|w| w.contains('/'))
+        .any(|w| w == path || path.ends_with(&format!("/{w}")) || w.ends_with(&format!("/{path}")))
 }
 
 /// The words every undo refusal carries.
@@ -611,6 +614,7 @@ mod undo_tests {
             "##[error]src/test/form-block.test.tsx(11,3): error TS1117: An object literal",
             "/home/runner/work/shop/shop/apps/web/src/test/form-block.test.tsx",
             "FAIL ./apps/web/src/test/form-block.test.tsx > renders",
+            "##[error]./src/test/form-block.test.tsx:11:3 no-dupe-keys",
         ] {
             assert!(named_by(said, path), "{said}");
         }
@@ -618,6 +622,7 @@ mod undo_tests {
             "",
             "src/test/other-form-block.test.tsx(1,1): error",
             "form-block.test.tsx failed",
+            "##[error]app/[id]/page.tsx(4,1): error",
             "web#check-types: ERROR command exited (2)",
         ] {
             assert!(!named_by(said, path), "{said}");
