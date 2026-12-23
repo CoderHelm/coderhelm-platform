@@ -277,9 +277,9 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CancelState {
-    /// Asked, and its work hasn't said it stopped yet.
+    // Asked, and its work hasn't said it stopped yet.
     Cancelling,
-    /// Its work has stopped.
+    // Its work has stopped.
     Cancelled,
 }
 

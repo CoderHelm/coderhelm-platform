@@ -1597,8 +1597,6 @@ pub struct Run {
     /// For a run a person cancelled or closed: `cancelling` while its work
     /// is still stopping, `cancelled` once it has stopped (at most two
     /// minutes after the ask, even if the worker died).
-    #[schema(example = json!(null))]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cancel_state: Option<common::run_stop::CancelState>,
     /// When the run started (RFC 3339).
     #[schema(example = "2026-10-22T14:03:11Z")]
