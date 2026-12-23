@@ -22,6 +22,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use runner_api::plan_here::{self as ph, FolderWhy, Picked};
@@ -301,12 +303,65 @@ fn home_remove(p: &Path) {
     crate::home::remove(p);
 }
 
-/// Makes every sibling's worktree; answers the ones made, with how.
-pub fn make_siblings(l: &Layout) -> Vec<(PathBuf, PathBuf, Made)> {
-    l.siblings
-        .iter()
-        .map(|(clone, at)| (clone.clone(), at.clone(), make_sibling(clone, at)))
-        .collect()
+/// How many of them are made at the same time.
+const AT_ONCE: usize = 4;
+
+type Siblings = Vec<(PathBuf, PathBuf, Made)>;
+
+/// Makes every sibling's worktree, a few at a time (each is a checkout of
+/// a whole repository), until `stop`; answers the ones made, with how, in
+/// their order.
+pub fn make_siblings(l: &Layout, stop: &AtomicBool) -> Siblings {
+    let next = AtomicUsize::new(0);
+    let made = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..AT_ONCE.min(l.siblings.len()) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                let Some((clone, at)) = l.siblings.get(i) else {
+                    return;
+                };
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let how = make_sibling(clone, at);
+                let mut m = made.lock().unwrap_or_else(|e| e.into_inner());
+                m.push((i, (clone.clone(), at.clone(), how)));
+            });
+        }
+    });
+    let mut made = made.into_inner().unwrap_or_else(|e| e.into_inner());
+    made.sort_by_key(|m| m.0);
+    made.into_iter().map(|m| m.1).collect()
+}
+
+/// The siblings being made while Claude reads the ticket's repository
+/// already: none of them holds up the start.
+pub struct Copying {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Siblings>,
+}
+
+impl Copying {
+    /// `done` hears which ones were made, once.
+    pub fn start(l: Layout, done: impl FnOnce(&Siblings) + Send + 'static) -> Copying {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let made = make_siblings(&l, &s);
+            if !s.load(Ordering::SeqCst) {
+                done(&made);
+            }
+            made
+        });
+        Copying { stop, thread }
+    }
+
+    /// Starts no more of them, and answers the ones made.
+    pub fn finish(self) -> Siblings {
+        self.stop.store(true, Ordering::SeqCst);
+        self.thread.join().unwrap_or_default()
+    }
 }
 
 /// Removes the siblings' worktrees (and files) with the coding step's
@@ -605,7 +660,8 @@ mod tests {
                             true,
                         )
                         .unwrap();
-                        l.map(|l| make_siblings(&l)).unwrap_or_default()
+                        l.map(|l| make_siblings(&l, &AtomicBool::new(false)))
+                            .unwrap_or_default()
                     })
                 })
                 .collect();

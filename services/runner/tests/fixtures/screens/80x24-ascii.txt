@@ -1,0 +1,250 @@
+== busy
+ CoderHelm  * Ready  Priya's MacBook - Fernway                   2 of 2 running
+-------------------------------------------------------------------------------
+
+ Needs you  2
+ FERN-131  Load the brand font from our own server                       5m ago
+ ? Claude wants to reach fonts.example.com - no by itself in 7m
+   y allow once   w always allow   n deny
+
+ FERN-133  Sort sizes by their real order in the filter                  4m ago
+ ? waiting for your yes                                              y start it
+
+ Running  2
+>FERN-128  Let shoppers save a cart for later                           12m 00s
+>| Coding - editing src/cart/SavedItems.tsx                  shop - 416k tokens
+>######---------  3 of 7 tasks  Show saved items under the cart
+
+ FERN-130  Say when the shop is closed                                  21m 00s
+ * Reviewing                                        in CoderHelm's cloud - shop
+
+ Recent
+ o FERN-126  Keep the gift note when an...     planned      3m ago   58k tokens
+ ... more below
+-------------------------------------------------------------------------------
+ enter look inside   s say   t take over   x cancel   ? help   q quit
+== asked
+ CoderHelm  * Ready  Priya's MacBook - Fernway                   2 of 2 running
+-------------------------------------------------------------------------------
+
+ Needs you  2
+>FERN-131  Load the brand font from our own server                       5m ago
+>? Claude wants to reach fonts.example.com - no by itself in 7m
+>  y allow once   w always allow   n deny
+
+ FERN-133  Sort sizes by their real order in the filter                  4m ago
+ ? waiting for your yes                                              y start it
+
+ Running  2
+ FERN-128  Let shoppers save a cart for later                           12m 00s
+ | Coding - editing src/cart/SavedItems.tsx                  shop - 416k tokens
+ ######---------  3 of 7 tasks  Show saved items under the cart
+
+ FERN-130  Say when the shop is closed                                  21m 00s
+ * Reviewing                                        in CoderHelm's cloud - shop
+
+ Recent
+ o FERN-126  Keep the gift note when an...     planned      3m ago   58k tokens
+ ... more below
+-------------------------------------------------------------------------------
+ y allow once   w always allow   n deny   enter look inside   ? help   q quit
+== quiet
+ CoderHelm  * Ready  Priya's MacBook - Fernway
+-------------------------------------------------------------------------------
+
+ Nothing is running. The next ticket shows up here as soon as it starts.
+
+ Recent
+ o FERN-126  Keep the gift note when an...     planned      3m ago   58k tokens
+>+ FERN-121  Show the delivery date on the...  PR #412      1h ago  1.2M tokens
+ + FERN-119  Round prices the same way in...   no change    2h ago   96k tokens
+ x FERN-117  Load the size chart without...    failed       5h ago  802k tokens
+ + FERN-112  配送日を商品ページに表示する      merged       1d ago  377k tokens
+
+
+
+
+
+
+
+
+
+
+
+-------------------------------------------------------------------------------
+ enter look inside   s say   o web page   p pull request   ? help   q quit
+== not ready
+ CoderHelm  * Not ready  Priya's MacBook - Fernway
+-------------------------------------------------------------------------------
+ Not running tickets: Claude is signed out for CoderHelm runs.
+ Sign in to Claude for CoderHelm. Run coderhelm claude-login
+-------------------------------------------------------------------------------
+
+ Nothing is running. The next ticket shows up here as soon as it starts.
+
+ Recent
+ o FERN-126  Keep the gift note when an...     planned      3m ago   58k tokens
+ + FERN-121  Show the delivery date on the...  PR #412      1h ago  1.2M tokens
+ + FERN-119  Round prices the same way in...   no change    2h ago   96k tokens
+>x FERN-117  Load the size chart without...    failed       5h ago  802k tokens
+ + FERN-112  配送日を商品ページに表示する      merged       1d ago  377k tokens
+
+
+
+
+
+
+
+
+-------------------------------------------------------------------------------
+ enter look inside   s say   o web page   l log   L copy link   ? help   q quit
+== nothing yet
+ CoderHelm  * Ready  Priya's MacBook - Fernway
+-------------------------------------------------------------------------------
+
+ No tickets have run here yet. Assign one to yourself with the coderhelm
+ label, and it shows up here as soon as it starts.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+-------------------------------------------------------------------------------
+ ? help   q quit
+== inside
+ FERN-128  Let shoppers save a cart for later                           12m 00s
+ | Coding
+   fernway/shop - 416k tokens on your Claude plan - 800k reread from cache
+   https://app.coderhelm.com/runs/detail?id=r1
+-------------------------------------------------------------------------------
+ Plan  3 of 7 done
+ + Keep saved items after sign in
+ + Add the save and move back buttons
+ * Show saved items under the cart
+ o Say when a saved item is sold out
+-------------------------------------------------------------------------------
+>  +   const items = useSaved();
+>  +   return <SavedList items={items} />;
+ x Run the cart tests  failed
+   RUN  cart
+    saved.test.ts
+     keeps the order
+     moves back
+   Tests  2 failed | 41 passed
+ * Check the types
+
+ | Checking the types  12s
+-------------------------------------------------------------------------------
+ up down pick   enter open   e open all   s say   esc back   ? help
+== typing
+ FERN-128  Let shoppers save a cart for later                           12m 00s
+ | Coding
+   fernway/shop - 416k tokens on your Claude plan - 800k reread from cache
+   https://app.coderhelm.com/runs/detail?id=r1
+-------------------------------------------------------------------------------
+ Plan  3 of 7 done
+ + Keep saved items after sign in
+ + Add the save and move back buttons
+ * Show saved items under the cart
+ o Say when a saved item is sold out
+-------------------------------------------------------------------------------
+>  +   return <SavedList items={items} />;
+ x Run the cart tests  failed
+   RUN  cart
+    saved.test.ts
+     keeps the order
+     moves back
+   Tests  2 failed | 41 passed
+ * Check the types
+
+ | Checking the types  12s
+-------------------------------------------------------------------------------
+ To FERN-128 > Use the label from the wish list
+ enter send   esc cancel
+== the whole log
+ FERN-128  Log  Let shoppers save a cart for later                         live
+-------------------------------------------------------------------------------
+
+ < Claude: I'll reuse the wish list button for saving and moving back.
+ - Task 4 started: Show saved items under the cart
+
+ * The saved list can use the same row as the cart. I'll read it, then add the
+   list under it.
+
+ * Read src/cart/CartLine.tsx  84 lines
+ * Edit src/cart/SavedItems.tsx  +2 -1
+   -   return null;
+   +   const items = useSaved();
+   +   return <SavedList items={items} />;
+ x Run the cart tests  failed
+   RUN  cart
+    saved.test.ts
+     keeps the order
+     moves back
+   Tests  2 failed | 41 passed
+ * Check the types
+-------------------------------------------------------------------------------
+ Find > saved
+ enter find   esc don't
+== cancelling
+ CoderHelm  * Ready  Priya's MacBook - Fernway                   2 of 2 running
+-------------------------------------------------------------------------------
+
+ Needs you  2
+ FERN-131  Load the brand font from our own server                       5m ago
+ ? Claude wants to reach fonts.example.com - no by itself in 7m
+   y allow once   w always allow   n deny
+
+ FERN-133  Sort sizes by their real order in the filter                  4m ago
+ ? waiting for your yes                                              y start it
+
+ Running  2
+>FERN-128  Let shoppers save a cart for later                           12m 00s
+>| Coding - editing src/cart/SavedItems.tsx                  shop - 416k tokens
+>######---------  3 of 7 tasks  Show saved items under the cart
+
+ FERN-130  Say when the shop is closed                                  21m 00s
+ * Reviewing                                        in CoderHelm's cloud - shop
+ ... more below
+-------------------------------------------------------------------------------
+ Cancel FERN-131? The run ends and can't go on. Work it hasn't sent yet is
+ kept as a patch on this machine; its log says where. No pull request opens,
+ and its branch and ticket stay as they are.
+ y cancel the run   n keep going
+== inside a failed run
+ FERN-117  Load the size chart without moving the page                      40m
+ x failed: the same test kept failing
+   fernway/shop - 802k tokens on your Claude plan - 5h ago
+   https://app.coderhelm.com/runs/detail?id=r8
+-------------------------------------------------------------------------------
+ This run's steps aren't kept here. Open its page to read them.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+-------------------------------------------------------------------------------
+ s say   o web page   l log   L copy link   esc back   ? help

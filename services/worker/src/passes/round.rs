@@ -1043,10 +1043,19 @@ pub(crate) async fn land_agreeing(
         let fixes =
             super::round_agree::review_fixes(pr.github, pr.owner, pr.repo, number, with_checks)
                 .await;
-        if !fixes.is_empty() {
+        let own = super::green_fix::own_round(message);
+        if !fixes.is_empty() || own {
             if let Ok(Some((_, counts))) = round_changes(pr, wip, base_sha).await {
                 let ours: Vec<(String, String)> =
                     counts.into_iter().map(|c| (c.path, c.patch)).collect();
+                // A fix the checks passed with stays whatever the account
+                // says, and the round takes no check out of a test.
+                let on = (pr.owner, pr.repo, number);
+                if let Some(why) =
+                    super::green_fix::refuses(pr.github, on, base_sha, message, &ours).await
+                {
+                    return Landed::Refused(why);
+                }
                 let unsaid: Vec<super::round_agree::Undo> =
                     super::round_agree::undoes(&fixes, &ours)
                         .into_iter()

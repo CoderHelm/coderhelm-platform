@@ -67,11 +67,26 @@ pub async fn after_cancel(
             warn!(run_id = run, error = %e, "A machine's lease not moved at a cancel");
         }
     }
-    // Nothing holds it: stopped now.
-    let r = key(dynamo.update_item())
+    settle_if_idle(dynamo, runs_table, team, run, now).await;
+}
+
+/// A cancelled run no worker and no machine holds any more reads as
+/// stopped (`cancel_stopped_at`), once.
+pub async fn settle_if_idle(
+    dynamo: &aws_sdk_dynamodb::Client,
+    runs_table: &str,
+    team: &str,
+    run: &str,
+    now: i64,
+) {
+    let r = dynamo
+        .update_item()
+        .table_name(runs_table)
+        .key("team_id", s(team))
+        .key("run_id", s(run))
         .update_expression("SET cancel_stopped_at = :now")
         .condition_expression(
-            "attribute_not_exists(cancel_stopped_at) \
+            "attribute_exists(cancel_asked_at) AND attribute_not_exists(cancel_stopped_at) \
              AND (attribute_not_exists(writer_until) OR writer_until < :now) \
              AND (attribute_not_exists(lease_until) OR lease_until < :now)",
         )

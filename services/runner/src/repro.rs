@@ -193,6 +193,7 @@ pub fn macos_profile(
         "logs",
         "reports",
         "bin",
+        "kept",
         "config.json",
     ] {
         p.push_str(&format!("  (subpath \"{}\")\n", sbpl_str(&root.join(sub))));
@@ -271,7 +272,7 @@ pub fn wrap(
                     ]);
                 }
             }
-            for sub in ["state", "run", "setup", "logs", "reports", "bin"] {
+            for sub in ["state", "run", "setup", "logs", "reports", "bin", "kept"] {
                 let p = root.join(sub);
                 if p.is_dir() {
                     a.extend(["--tmpfs".into(), p.to_string_lossy().into()]);
@@ -1763,5 +1764,29 @@ mod tests {
         assert!(a.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == ssh));
         assert_eq!(&a[a.len() - 3..], &["--", "pnpm", "test"]);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn work_kept_from_another_run_is_hidden_from_commands() {
+        let _h = crate::home::testenv::home("repro-kept");
+        // There from the start: Linux can only hide a folder that exists.
+        crate::home::ensure().unwrap();
+        let kept = crate::kept::dir().to_string_lossy().to_string();
+        let none = Path::new("/nowhere");
+        let mac = macos_profile(none, none, none, &crate::home::root(), &[], &[]);
+        let hidden = mac.split("(deny file-read*").nth(1).unwrap();
+        assert!(hidden.contains(&format!("(subpath \"{kept}\")")), "{mac}");
+        let linux = wrap(
+            &Sandbox::Bwrap("/usr/bin/bwrap".into()),
+            &["pnpm".into()],
+            none,
+            none,
+            none,
+            &crate::home::root(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(linux.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == kept));
     }
 }

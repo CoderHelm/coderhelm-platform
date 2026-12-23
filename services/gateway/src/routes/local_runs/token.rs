@@ -394,7 +394,8 @@ mod tests {
         assert!(!given_to(&t, "dev2", S), "another machine's");
         assert!(!given_to(&t, "dev1", "another-secret-at-least-thirty-two!"));
         let (body, sig) = t.split_once('.').unwrap();
-        for bad in [
+        // Numbered, so a failure names the case and never prints a token.
+        for (case, bad) in [
             body.to_string(),
             format!("{body}."),
             format!("{body}x.{sig}"),
@@ -402,8 +403,11 @@ mod tests {
             secret(REFRESH_PREFIX),
             String::new(),
             ".".into(),
-        ] {
-            assert!(!given_to(&bad, "dev1", S), "{bad}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!given_to(&bad, "dev1", S), "case {case}");
         }
     }
 

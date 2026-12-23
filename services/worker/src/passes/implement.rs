@@ -1667,6 +1667,8 @@ pub async fn run(
             data_change: false,
             // Run by the settle stage, after the coder.
             audits: Vec::new(),
+            // Read from the pull request each time the change is judged.
+            check_fixes: Vec::new(),
         },
         description_rebuild,
     })
