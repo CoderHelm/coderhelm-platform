@@ -1012,6 +1012,18 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Respo
             "This run is in CoderHelm's cloud. Takeover is for a run on your machine; to finish a cloud run yourself, cancel it on its page, then pull its branch.",
         );
     }
+    // The machine finished and gave the run back; its work is on its way to
+    // the branch, and its copy is gone. Taken over now, the person would
+    // have neither. While the machine still holds the run it has the copy.
+    if matches!(
+        rec.state,
+        Some(LocalState::Uploading) | Some(LocalState::Checking)
+    ) && !rec.lease.holder.starts_with("local:")
+    {
+        return conflict(
+            "Your machine finished this round, and CoderHelm is checking its work before it goes on the branch. Take the run over once that's done.",
+        );
+    }
     let at = now();
     let was_writing = writing_now(&rec, &claims.sub, at);
     let who = name_of(&rec, claims);

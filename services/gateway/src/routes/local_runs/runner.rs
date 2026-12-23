@@ -950,12 +950,21 @@ async fn renew_held(
                     _ => None,
                 };
                 if let Some(st) = shown {
+                    // Only while this machine still holds the round: a
+                    // person may have taken it over since it was read, and
+                    // "taken over" is what keeps their copy.
                     let word = common::local_runs::store::state_str(st);
-                    if let Err(e) = t
-                        .set_run(&c.device.team_id, &h.run_id, &[("local_state", s(word))])
+                    let set = [("local_state", s(word))];
+                    match t
+                        .fenced(&c.device.team_id, &h.run_id, &holder, h.epoch, &set, None)
                         .await
                     {
-                        warn!(error = %e, run = %h.run_id, "Interrupted state not kept");
+                        Ok(Write::Done) => {}
+                        // The next beat says whose it is now.
+                        Ok(Write::Refused) => continue,
+                        Err(e) => {
+                            warn!(error = %e, run = %h.run_id, "Interrupted state not kept")
+                        }
                     }
                 }
                 // The data claims are worked out again: an admin who turned
@@ -986,7 +995,9 @@ async fn renew_held(
                     },
                 });
             }
-            Ok(Write::Refused) => out.push(moved(h, "The run moved on.")),
+            // Someone took it since it was read: the next look says who, and
+            // whether this machine keeps the copy.
+            Ok(Write::Refused) => {}
             Err(e) => warn!(error = %e, "Lease not renewed"),
         }
     }
@@ -1162,8 +1173,8 @@ async fn make_offers(
                 } else {
                     "offered"
                 };
-                let _ = t
-                    .set_run(
+                let said = t
+                    .set_run_unless_taken(
                         &w.team_id,
                         &w.run_id,
                         &[
@@ -1173,6 +1184,12 @@ async fn make_offers(
                         ],
                     )
                     .await;
+                if let Ok(Write::Refused) = said {
+                    // Its person took it over just now: nothing waits for a
+                    // machine any more.
+                    forget_work(&t, &w.team_id, &w.person_id, &w.run_id).await;
+                    continue;
+                }
                 t.audit(
                     &w.team_id,
                     &format!("runner:{}", c.device.device_id),
@@ -2379,7 +2396,7 @@ async fn parts_only(
         .await
     {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => return moved_on(&state, &c, &run_id).await,
+        Ok(Write::Refused) => return moved_on(state, c, run_id).await,
         Err(e) => return unavailable("Upload state not written", e),
     }
     let msg = common::messages::WorkerMessage::LocalLand(common::local_runs::LandMessage {

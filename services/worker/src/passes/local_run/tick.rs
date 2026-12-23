@@ -139,6 +139,13 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
     Ok(())
 }
 
+/// Whether the run may go to the cloud for this reason. One its person took
+/// over stays with them, also when the move was decided before they did;
+/// only somebody's own choice of the cloud moves it.
+fn may_move(rec: &RunRecord, reason: RouteReason) -> bool {
+    rec.state != Some(LocalState::TakenOver) || reason == RouteReason::OverrideCloud
+}
+
 /// Moves the run to the cloud now: the cloud takes the lease, the waiting
 /// round goes, the person's machine is told, and the run goes on in the
 /// cloud. `landing`: the round's landing that failed its checks (its work
@@ -154,6 +161,13 @@ pub(crate) async fn to_cloud(
     let Ok(Some(rec)) = t.run_local(team, run_id).await else {
         return;
     };
+    if !may_move(&rec, reason) {
+        info!(
+            run_id,
+            "Local runs: a person took the run over; it stays with them"
+        );
+        return;
+    }
     let holder = cloud_holder("worker");
     let sets = [
         ("executor", s("cloud")),
@@ -392,6 +406,16 @@ mod tests {
         // A long wait hops.
         let far = work("offered", NOW + 4 * 3600);
         assert_eq!(decide(&r, Some(&far), 0, 1, 600, NOW), Due::Later(900));
+    }
+
+    #[test]
+    fn only_a_persons_choice_moves_a_run_somebody_took_over() {
+        let mut r = rec(2, "user:priya", NOW - 500);
+        assert!(may_move(&r, RouteReason::AssigneeOfflineWaited));
+        r.state = Some(LocalState::TakenOver);
+        assert!(!may_move(&r, RouteReason::AssigneeOfflineWaited));
+        assert!(!may_move(&r, RouteReason::RunnerNotReady));
+        assert!(may_move(&r, RouteReason::OverrideCloud));
     }
 
     #[test]

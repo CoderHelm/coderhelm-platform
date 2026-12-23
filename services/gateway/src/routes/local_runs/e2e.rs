@@ -5565,38 +5565,55 @@ async fn taken_over_just_before(
     w
 }
 
+/// A message, by its path's end and what its body holds.
+const PROGRESS: (&str, &str) = ("/events", "");
+const CHECKPOINT: (&str, &str) = ("/upload", "\"kind\":\"checkpoint\"");
+const LAST_UPLOAD: (&str, &str) = ("/upload", "\"kind\":\"final\"");
+const FINISH: (&str, &str) = ("/finish", "");
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_takeover_before_a_progress_message_keeps_the_copy() {
-    let m = ("/events", "");
-    taken_over_just_before("raceev1", "run_660", m, Beat::After, true).await;
-    taken_over_just_before("raceev2", "run_661", m, Beat::Before, true).await;
+    taken_over_just_before("raceev1", "run_660", PROGRESS, Beat::After, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_and_a_heartbeat_before_a_progress_message_keep_the_copy() {
+    taken_over_just_before("raceev2", "run_661", PROGRESS, Beat::Before, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_takeover_before_a_checkpoint_keeps_the_copy() {
-    let m = ("/upload", "\"kind\":\"checkpoint\"");
-    taken_over_just_before("racecp1", "run_662", m, Beat::After, true).await;
-    taken_over_just_before("racecp2", "run_663", m, Beat::Before, true).await;
+    taken_over_just_before("racecp1", "run_662", CHECKPOINT, Beat::After, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_and_a_heartbeat_before_a_checkpoint_keep_the_copy() {
+    taken_over_just_before("racecp2", "run_663", CHECKPOINT, Beat::Before, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_takeover_before_the_last_upload_keeps_the_copy() {
-    let m = ("/upload", "\"kind\":\"final\"");
-    taken_over_just_before("raceup1", "run_664", m, Beat::After, false).await;
-    taken_over_just_before("raceup2", "run_665", m, Beat::Before, false).await;
+    taken_over_just_before("raceup1", "run_664", LAST_UPLOAD, Beat::After, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_and_a_heartbeat_before_the_last_upload_keep_the_copy() {
+    taken_over_just_before("raceup2", "run_665", LAST_UPLOAD, Beat::Before, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_takeover_before_the_finish_keeps_the_copy() {
-    let m = ("/finish", "");
-    taken_over_just_before("racefi1", "run_666", m, Beat::After, false).await;
-    taken_over_just_before("racefi2", "run_667", m, Beat::Before, false).await;
+    taken_over_just_before("racefi1", "run_666", FINISH, Beat::After, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_and_a_heartbeat_before_the_finish_keep_the_copy() {
+    taken_over_just_before("racefi2", "run_667", FINISH, Beat::Before, false).await;
 }
 
 /// No heartbeat gets through any more: Claude works to its own end, every
 /// message is told to try again, and the copy waits on the machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_takeover_with_no_heartbeat_after_it_keeps_the_copy() {
-    let m = ("/events", "");
-    taken_over_just_before("racenv", "run_668", m, Beat::Never, false).await;
+    taken_over_just_before("racenv", "run_668", PROGRESS, Beat::Never, false).await;
 }

@@ -226,6 +226,113 @@ async fn a_takeover_from_the_terminal_keeps_the_copy_on_the_machine() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
+/// Priya takes the run over while a heartbeat is on its way, after CoderHelm
+/// read the run for it and before it wrote: that heartbeat changes nothing
+/// any more, and the machine is never told to delete her copy.
+#[tokio::test]
+async fn a_heartbeat_read_before_the_takeover_leaves_it_alone() {
+    for (run, what) in [
+        ("RUNH7", "interrupts"),
+        ("RUNH8", "goes on"),
+        ("RUNH9", "renews"),
+    ] {
+        let (f, state) = setup().await;
+        let (tok, device) = claimed(&f, &state, run).await;
+        let mut b = beat();
+        b.can = vec![CAN_HAND_OVER.into()];
+        b.held = vec![held(run)];
+        let writes = match what {
+            "interrupts" => {
+                b.held[0].interrupted = true;
+                "interrupted".to_string()
+            }
+            "goes on" => {
+                b.held[0].interrupted = true;
+                poll(&state, &tok, b.clone()).await;
+                b.held[0].interrupted = false;
+                "running".to_string()
+            }
+            _ => {
+                let soon = super::now() + 60;
+                let soon = AttributeValue::N(soon.to_string());
+                let t = tables(&state);
+                t.set_run(TEAM, run, &[("lease_until", soon)])
+                    .await
+                    .unwrap();
+                // The lease's holder, in the renewal's condition.
+                format!("local:{device}")
+            }
+        };
+        let stop = f.store.stop_update(&writes);
+        let beating = {
+            let (state, tok, b) = (state.clone(), tok.clone(), b.clone());
+            tokio::spawn(async move { poll(&state, &tok, b).await })
+        };
+        stop.came.notified().await;
+        let (s, v) = read(
+            handed::runner_takeover(State(state.clone()), bearer(&tok), Path(run.into())).await,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{what}: {v}");
+        stop.go.notify_one();
+        let (s, v) = beating.await.unwrap();
+        assert_eq!(s, StatusCode::OK, "{what}: {v}");
+        assert!(!v.to_string().contains("epoch_moved"), "{what}: {v}");
+
+        let rec = tables(&state).run_local(TEAM, run).await.unwrap().unwrap();
+        assert_eq!(rec.state, Some(LocalState::TakenOver), "{what}");
+        let more = commit("src/cart.ts", "export const total = 3;\n");
+        let (s, v) = upload(&state, &tok, run, 1, more, None).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{what}: {v}");
+        let (_, v) = poll(&state, &tok, b).await;
+        assert_eq!(v["leases"][0]["verdict"], "handed_over", "{what}: {v}");
+    }
+}
+
+/// The same with a round offered to her machine: the offer that was on its
+/// way doesn't put the run back in the queue.
+#[tokio::test]
+async fn an_offer_on_its_way_leaves_a_takeover_alone() {
+    let (f, state) = setup().await;
+    let (tok, _) = claimed(&f, &state, "RUNH10").await;
+    let t = tables(&state);
+    // Its round waits for the machine again.
+    let s_of = |v: &str| AttributeValue::S(v.into());
+    let mut w = t.work(TEAM, PRIYA, "RUNH10").await.unwrap().unwrap();
+    w.state = "queued".into();
+    w.device.clear();
+    t.put_work(&w).await.unwrap();
+    let free = [
+        ("lease_holder", s_of("")),
+        ("lease_until", AttributeValue::N("0".into())),
+        ("local_state", s_of("queued")),
+    ];
+    t.set_run(TEAM, "RUNH10", &free).await.unwrap();
+    let stop = f.store.stop_update("Priya's MacBook");
+    let polling = {
+        let (state, tok) = (state.clone(), tok.clone());
+        tokio::spawn(async move { poll(&state, &tok, beat()).await })
+    };
+    stop.came.notified().await;
+    let (s, v) = read(
+        super::session::takeover(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path("RUNH10".into()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    stop.go.notify_one();
+    let (s, v) = polling.await.unwrap();
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(!v.to_string().contains("RUNH10"), "not offered: {v}");
+    let rec = t.run_local(TEAM, "RUNH10").await.unwrap().unwrap();
+    assert_eq!(rec.state, Some(LocalState::TakenOver));
+    assert!(t.work(TEAM, PRIYA, "RUNH10").await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn a_give_back_goes_on_once_and_only_from_the_person() {
     let (f, state) = setup().await;
