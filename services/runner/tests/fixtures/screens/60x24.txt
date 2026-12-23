@@ -22,7 +22,7 @@
  Recent
  … more below
 ───────────────────────────────────────────────────────────
- enter look inside   s say   t take over   ? help   q quit
+ enter look inside   s say   i interrupt   ? help   q quit
 == asked
  CoderHelm  ● Ready  Priya's MacBook         2 of 2 running
 ───────────────────────────────────────────────────────────

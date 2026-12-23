@@ -497,6 +497,9 @@ pub enum LocalState {
     /// (`/coderhelm:takeover`): the round ended at its next checkpoint and
     /// nothing writes for the run until they hand it back.
     TakenOver,
+    /// The person interrupted it on the machine: the session there keeps
+    /// its work and waits for them.
+    Interrupted,
 }
 
 /// A machine, as the person's card and the admin's list show it.

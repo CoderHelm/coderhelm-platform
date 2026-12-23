@@ -7,6 +7,7 @@
 //!   watch, `coderhelm cancel`).
 //! - `POST /api/runner/runs/{run_id}/retry`: tries a run again
 //!   (`coderhelm retry`).
+//! - `POST /api/runner/start`: starts a ticket on this machine.
 //! - `POST /api/runner/runs/{run_id}/say`: `coderhelm say` and the lines
 //!   typed in `coderhelm attach`, as the machine's person
 //!   (`run_messages::say`, the run page's own path and checks).
@@ -27,7 +28,8 @@ use axum::{Extension, Json};
 use common::dynamo_projection::Projection;
 use common::steer::{self, Source};
 use runner_api::steer::{
-    CancelAnswer, Conversation, RetryAnswer, RetryPost, RunRow, RunRows, SayAnswer, SayPost, Taken,
+    CancelAnswer, Conversation, RetryAnswer, RetryPost, RunRow, RunRows, SayAnswer, SayPost,
+    StartAnswer, StartPost, Taken,
 };
 use runner_api::ErrorCode;
 
@@ -175,6 +177,7 @@ fn row_of(i: &Item, person: &str) -> RunRow {
     ]
     .contains(&person)
         || (rec.assignee_id.is_empty() && rec.person == person);
+    let interrupted = rec.state == Some(runner_api::machines::LocalState::Interrupted);
     RunRow {
         run_id: rec.run_id.clone(),
         ticket: rec.ticket_key.clone(),
@@ -200,6 +203,8 @@ fn row_of(i: &Item, person: &str) -> RunRow {
         } else {
             String::new()
         },
+        interrupted,
+        can_retry: crate::routes::api::RETRIED_FROM.contains(&status.as_str()),
         can_move: mine && move_run::may_move(&rec, &status, move_run::MoveTo::Assignee).is_ok(),
         status,
     }
@@ -360,6 +365,37 @@ pub async fn cancel(
     }
 }
 
+/// `POST /api/runner/start`: starts a ticket on the machine that asks, as
+/// its person (`run_start::start_run`, its checks and limits).
+#[utoipa::path(post, path = "/api/runner/start", tag = "Runner", request_body = StartPost,
+    responses((status = 200, body = StartAnswer), (status = 400, body = runner_api::ErrorBody),
+        (status = 403, body = runner_api::ErrorBody), (status = 409, body = runner_api::ErrorBody)))]
+pub async fn start(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<StartPost>,
+) -> Response {
+    let c = match caller(&state, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
+    let body = crate::routes::run_start::StartBody {
+        ticket: req.ticket,
+        run_where: Some(format!("machine:{}", c.device.device_id)),
+    };
+    match crate::routes::run_start::start_run(State(state), Extension(c.member), Json(body)).await {
+        Ok(Json(v)) => {
+            let ticket = v["ticket_id"].as_str().unwrap_or_default().to_string();
+            ok(StartAnswer {
+                said: format!("Starting {ticket} on this machine. It shows here within a minute."),
+                ticket,
+            })
+        }
+        Err(r) => refused(r),
+    }
+}
+
 /// `POST /api/runner/runs/{run_id}/retry`: tries a run that ended again, as
 /// the button on its page does and checked the same way.
 #[utoipa::path(post, path = "/api/runner/runs/{run_id}/retry", tag = "Runner", request_body = RetryPost,
@@ -447,6 +483,13 @@ pub async fn say(
             run_id: s.run_id,
             route: s.route,
             followup_run_id: s.followup_run_id,
+            message: s.message.waiting().then_some(runner_api::steer::Steer {
+                id: s.message.id,
+                at: s.message.at,
+                by_name: s.message.by_name,
+                source: s.message.source,
+                text: s.message.text,
+            }),
             said: s.said,
         }),
         Err(r) => refused(r),

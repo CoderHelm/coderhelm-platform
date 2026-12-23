@@ -94,6 +94,7 @@ fn held(run: &str) -> HeldRun {
         epoch: 1,
         acked_seq: 0,
         alive: true,
+        interrupted: false,
     }
 }
 

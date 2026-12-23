@@ -2676,6 +2676,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/runs/:run_id/retry",
             post(routes::local_runs::steer::retry),
         )
+        .route("/start", post(routes::local_runs::steer::start))
         .route(
             "/runs/:run_id/conversation",
             get(routes::local_runs::steer::conversation),

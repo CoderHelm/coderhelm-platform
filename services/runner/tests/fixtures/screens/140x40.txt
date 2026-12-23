@@ -38,7 +38,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   t take over   x cancel   o web page   l log   L copy link   ? help   q quit
+ enter look inside   s say   i interrupt   t take over   d changes   x cancel   o web page   l log   L copy link   ? help   q quit
 == asked
  CoderHelm  ● Ready  Priya's MacBook · Fernway                                                                               2 of 2 running
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -243,7 +243,7 @@
                                                                                            │
                                                                                            │
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- up down pick   enter open   e open all   s say   t take over   x cancel   o web page   l log   L copy link   esc back   ? help
+ up down pick   enter open   e open all   s say   i interrupt   t take over   d changes   x cancel   o web page   l log   esc back   ? help
 == typing
  FERN-128  Let shoppers save a cart for later                                                                                       12m 00s
  ⠋ Coding · fernway/shop · 416k tokens on your Claude plan · 800k reread from cache

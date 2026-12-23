@@ -22,7 +22,7 @@
  ○ FERN-126  Keep the gift note when an…       planned      3m ago   58k tokens
  … more below
 ───────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   t take over   x cancel   ? help   q quit
+ enter look inside   s say   i interrupt   t take over   ? help   q quit
 == asked
  CoderHelm  ● Ready  Priya's MacBook · Fernway                   2 of 2 running
 ───────────────────────────────────────────────────────────────────────────────
