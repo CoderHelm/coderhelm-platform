@@ -96,9 +96,11 @@ impl Entry {
     }
 }
 
-/// This computer, as a person calls it.
+/// This computer, as a person calls it. Tests always name a Mac: the two
+/// names differ in length, so lines would break at other words and the kept
+/// screens would only hold on one system.
 pub fn here() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", test)) {
         "this Mac"
     } else {
         "this machine"
@@ -2554,36 +2556,6 @@ mod tests {
         out
     }
 
-    /// The kept screens name this computer as a Mac does (`here`). The
-    /// longer name another machine has takes its room from the gap after it.
-    fn as_on_a_mac(l: &str) -> String {
-        let (mac, other) = ("on this Mac, 7 tasks", "on this machine, 7 tasks");
-        let Some((before, after)) = l.split_once(other) else {
-            return l.to_string();
-        };
-        match after.split_once('│') {
-            Some((gap, side)) => format!("{before}{mac}{gap}    │{side}"),
-            None => format!("{before}{mac}{after}"),
-        }
-    }
-
-    #[test]
-    fn a_kept_screen_reads_the_same_from_any_machine() {
-        for (mac, other) in [
-            (
-                " ● Coding on this Mac, 7 tasks      │ Plan",
-                " ● Coding on this machine, 7 tasks  │ Plan",
-            ),
-            (
-                " ● Coding on this Mac, 7 tasks",
-                " ● Coding on this machine, 7 tasks",
-            ),
-        ] {
-            assert_eq!(as_on_a_mac(other), mac);
-            assert_eq!(as_on_a_mac(mac), mac);
-        }
-    }
-
     /// Each state at each width against the text kept in
     /// `tests/fixtures/screens`. To write them again after a change that is
     /// meant: `UPDATE_SCREENS=1 cargo test -p coderhelm-runner screens`.
@@ -2611,7 +2583,7 @@ mod tests {
                 text.push_str(&format!("== {state}\n"));
                 for l in &lines {
                     assert!(l.width() < w, "{state} at {name}: {}", l.plain());
-                    text.push_str(&as_on_a_mac(&no_clock(&l.plain())));
+                    text.push_str(&no_clock(&l.plain()));
                     text.push('\n');
                 }
             }
