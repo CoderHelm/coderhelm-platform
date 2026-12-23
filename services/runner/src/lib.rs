@@ -23,6 +23,7 @@ pub mod follow;
 pub mod form;
 pub mod git;
 pub mod handover;
+pub mod history;
 pub mod home;
 pub mod kept;
 pub mod keystore;

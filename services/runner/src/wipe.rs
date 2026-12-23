@@ -23,6 +23,7 @@ pub fn wipe(reason: &str, everything: bool) {
         home::work_dir(),
         home::root().join("fresh"),
         home::state_dir().join("history"),
+        crate::history::dir(),
         home::repos_dir(),
         home::run_dir(),
         home::setup_dir(),

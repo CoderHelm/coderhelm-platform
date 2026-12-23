@@ -389,6 +389,7 @@ impl RunProfile {
             "state",
             "run",
             "setup",
+            "history",
             "logs",
             "reports",
             "bin",
@@ -567,6 +568,17 @@ impl RunProfile {
         }
         s
     }
+}
+
+/// Lets git in a run's copy read the copy's own git folder and the history
+/// it borrows ([`crate::history`]), and nothing else kept there.
+pub fn with_history(s: &mut Value, here: &crate::history::Here) {
+    let fs = &mut s["sandbox"]["filesystem"];
+    let mut read = fs["allowRead"].as_array().cloned().unwrap_or_default();
+    for p in [&here.own, &here.objects] {
+        read.push(json!(p.to_string_lossy()));
+    }
+    fs["allowRead"] = json!(read);
 }
 
 /// A plan round's `claude` arguments: plan mode (Claude reads and writes
@@ -879,6 +891,28 @@ mod tests {
         assert!(a.contains(&PROMPT_TOOL.to_string()));
         assert_eq!(a.iter().filter(|x| *x == "--permission-mode").count(), 1);
         assert!(a.windows(2).any(|w| w[0] == "--model" && w[1] == "opus"));
+    }
+
+    #[test]
+    fn a_plan_reads_its_own_history_and_writes_none_of_it() {
+        let p = profile(&[], false);
+        let here = crate::history::Here {
+            own: p.root.join("history/runs/run_1"),
+            objects: p.root.join("history/ab12/objects"),
+        };
+        let mut s = p.plan_settings();
+        with_history(&mut s, &here);
+        let files = &s["sandbox"]["filesystem"];
+        // Every other history stays hidden, and every way into the clone.
+        assert!(strings(&files["denyRead"])
+            .contains(&p.root.join("history").to_string_lossy().to_string()));
+        assert_eq!(
+            strings(&files["allowRead"]),
+            [&here.own, &here.objects].map(|p| p.to_string_lossy().to_string())
+        );
+        assert!(strings(&files["allowWrite"]).is_empty());
+        let deny = strings(&s["permissions"]["deny"]);
+        assert!(deny.contains(&"Bash(git commit *)".to_string()));
     }
 
     #[test]

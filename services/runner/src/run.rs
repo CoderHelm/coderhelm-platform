@@ -688,6 +688,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         crate::project::remove_worktree_of(&owner, worktree);
         crate::project::remember_brought(&c.run_id, &[]);
         home::remove_run_files(&c.run_id);
+        crate::history::forget(&c.run_id);
         home::remove(&home::runs_state_dir().join(&c.run_id));
         if !ctx.team.keep_clones {
             home::remove(&home::clone_dir(&b.repo));
@@ -966,6 +967,21 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             }
         });
         siblings.replace(Some(copying));
+    }
+    // Git for the ticket's repository in a plan: a folder of its own with
+    // the history of the base commit. A team that keeps no code here between
+    // runs has the history tool alone.
+    let history = (plan_round && ctx.team.keep_clones)
+        .then(|| crate::history::folders(&c.run_id, &clone).ok())
+        .flatten();
+    if let Some(h) = &history {
+        crate::history::start(
+            c.run_id.clone(),
+            clone.clone(),
+            worktree.clone(),
+            b.base_sha.clone(),
+            h.clone(),
+        );
     }
     // "Continue from my current work": the person's snapshot, when they
     // asked for this ticket to start from it here.
@@ -1290,7 +1306,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         },
     };
     let run_settings = if plan_round {
-        profile::with_asks(prof.plan_settings(), &[])
+        let mut s = profile::with_asks(prof.plan_settings(), &[]);
+        if let Some(h) = &history {
+            profile::with_history(&mut s, h);
+        }
+        s
     } else {
         let mut s = match &services {
             Some(_) => crate::services::with_local_binding(prof.settings()),

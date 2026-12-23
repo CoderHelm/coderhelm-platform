@@ -195,6 +195,7 @@ pub fn ensure() -> io::Result<()> {
         runs_state_dir(),
         logs_dir(),
         crate::kept::dir(),
+        crate::history::dir(),
     ] {
         private_dir(&d)?;
     }
