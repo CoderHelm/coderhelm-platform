@@ -484,6 +484,7 @@ pub mod rewards;
 /// Fix rounds on an open pull request: each with its own time budget,
 /// resumable, and never a failed run when one doesn't finish.
 pub mod round_step;
+pub mod run_cancel;
 /// The one gate every run status write goes through: done with what it
 /// delivered, waiting on someone named with the evidence, or stopped with a
 /// typed reason and what was tried.
@@ -503,6 +504,7 @@ pub mod run_questions;
 pub mod run_recovery;
 pub mod run_round;
 pub mod run_status;
+pub mod run_stop;
 /// What a run waiting on a person is waiting for: never nothing.
 pub mod run_wait;
 /// A run that waits on a person goes on by itself when the input arrives.

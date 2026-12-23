@@ -460,6 +460,10 @@ fn any_messages_url_or_sdk_counts_as_a_call() {
 /// Files whose spawned tasks call no model, and what they do instead.
 const SPAWNS_WITHOUT_A_CALL: &[(&str, &str)] = &[
     (
+        "services/worker/src/passes/run_stop.rs",
+        "reads the run's status and cancel epoch every few seconds; the work it stops runs outside the spawn",
+    ),
+    (
         "services/worker/src/passes/plan_wake.rs",
         "sends the refused model key email off the run's path",
     ),

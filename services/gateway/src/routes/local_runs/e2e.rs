@@ -2120,6 +2120,19 @@ async fn a_cancelled_run_ends_on_the_machine_and_its_unsent_work_is_kept() {
     let rec = w.record().await;
     assert_eq!(rec.status, "cancelled");
     assert!(rec.lease.holder.is_empty(), "{:?}", rec.lease);
+    // The beat that answered Stop gave the lease back, so the cancel reads
+    // as stopped (the page says Cancelled, not Cancelling).
+    let row =
+        w.f.store
+            .rows("runs")
+            .into_iter()
+            .find(|r| r["run_id"] == "run_413")
+            .unwrap();
+    assert!(
+        row.get("cancel_asked_at").is_some_and(|v| !v.is_null())
+            && row.get("cancel_stopped_at").is_some_and(|v| !v.is_null()),
+        "{row}"
+    );
     assert!(w
         .tables()
         .work(TEAM, USER, "run_413")

@@ -409,6 +409,14 @@
         ],
         "type": "object"
       },
+      "CancelState": {
+        "description": "What the run page says of a run a person ended.",
+        "enum": [
+          "cancelling",
+          "cancelled"
+        ],
+        "type": "string"
+      },
       "CapacityList": {
         "description": "Who has room this week.",
         "properties": {
@@ -8435,6 +8443,17 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "cancel_state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CancelState",
+                "description": "For a run a person cancelled or closed: `cancelling` while its work\nis still stopping, `cancelled` once it has stopped (at most two\nminutes after the ask, even if the worker died)."
+              }
+            ]
           },
           "checks": {
             "oneOf": [
