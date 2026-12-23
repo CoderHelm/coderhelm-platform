@@ -520,11 +520,7 @@ impl Replay {
     }
 
     async fn brief(&self, round: u32) -> Option<Brief> {
-        self.tables()
-            .blob(&Tables::blob_key(TEAM, &self.run, round, "brief"))
-            .await
-            .ok()
-            .flatten()
+        brief_of(&self.tables(), TEAM, &self.run, round).await
     }
 
     /// The machine sends `text` as its plan (or none) and its round ends.
@@ -545,6 +541,18 @@ impl Replay {
 }
 
 const NOTED: &str = "export function summary(cart: Cart): string[] {\n  return cart.lines.flatMap((l) => (l.note ? [l.name, l.note] : [l.name]));\n}\n";
+
+/// The brief a machine was given for a round. With every one the run's saved
+/// ticket names the same repository: the machine's work lands by it.
+pub(crate) async fn brief_of(t: &Tables, team: &str, run: &str, round: u32) -> Option<Brief> {
+    let key = |of: u32, what: &str| Tables::blob_key(team, run, of, what);
+    let brief: Brief = t.blob(&key(round, "brief")).await.ok().flatten()?;
+    let ticket: Option<TicketMessage> = t.blob(&key(0, "ticket")).await.unwrap();
+    let ticket = ticket.expect("a machine has the round and the run's ticket wasn't saved");
+    let saved = format!("{}/{}", ticket.repo_owner, ticket.repo_name);
+    assert_eq!(saved, brief.repo, "the saved ticket's repository");
+    Some(brief)
+}
 
 /// What Ana's machine found in its fresh copy: everything passed.
 pub(crate) fn all_passed() -> Recheck {

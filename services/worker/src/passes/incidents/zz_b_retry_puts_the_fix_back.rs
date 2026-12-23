@@ -698,8 +698,7 @@ impl Shop {
     }
 
     async fn brief(&self, round: u32) -> Option<Brief> {
-        let key = Tables::blob_key(TEAM, &self.run, round, "brief");
-        self.tables().blob(&key).await.ok().flatten()
+        replay_local::brief_of(&self.tables(), TEAM, &self.run, round).await
     }
 
     /// Everything a failed assertion needs to be read without running it.
@@ -1384,9 +1383,17 @@ fn a_conflict_a_machine_settles_without_the_fix_still_keeps_it() {
             ("local_written_by", ana()),
         ];
         t.set_run(TEAM, &r.run, &hers).await.unwrap();
-        // The hand-off to a machine keeps the ticket with the run.
-        let key = Tables::blob_key(TEAM, &r.run, 0, "ticket");
-        t.put_blob(&key, &r.retry(Some(ANA))).await.unwrap();
+        // The hand-off to a machine keeps the ticket with the run, its
+        // repository known by then.
+        let ticket = TicketMessage {
+            repo_owner: "fernway".into(),
+            repo_name: "shop".into(),
+            ..r.retry(Some(ANA))
+        };
+        use crate::passes::local_run::hand_off::keep_ticket;
+        let unnamed = keep_ticket(&t, &r.retry(Some(ANA)), &r.run).await;
+        assert!(unnamed.is_err(), "kept without a repository");
+        keep_ticket(&t, &ticket, &r.run).await.unwrap();
 
         on_main(&mut r.git.lock().unwrap(), &typed_hero(50));
         let started =

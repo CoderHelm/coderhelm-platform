@@ -312,10 +312,7 @@ pub(crate) async fn keep_for_move(
     } else {
         common::local_runs::move_run::CAN_ANY
     };
-    if let Err(e) = t
-        .put_blob(&Tables::blob_key(&msg.team_id, run_id, 0, "ticket"), msg)
-        .await
-    {
+    if let Err(e) = keep_ticket(&t, msg, run_id).await {
         warn!(run_id, error = %e, "Local runs: the run can't move to a machine (its ticket wasn't kept)");
         return;
     }
@@ -326,6 +323,21 @@ pub(crate) async fn keep_for_move(
             &[("local_branch", s(branch)), ("can_move", s(can))],
         )
         .await;
+}
+
+/// Keeps the run's ticket message, which every later step of the run reads
+/// to know the repository its work lands in. One without a repository is
+/// refused: that work could never land.
+pub(crate) async fn keep_ticket(
+    t: &Tables,
+    msg: &TicketMessage,
+    run_id: &str,
+) -> Result<(), String> {
+    if msg.repo_owner.is_empty() || msg.repo_name.is_empty() {
+        return Err("the run's ticket has no repository yet".into());
+    }
+    t.put_blob(&Tables::blob_key(&msg.team_id, run_id, 0, "ticket"), msg)
+        .await
 }
 
 /// Keep why the run codes where it does, for the run page.
@@ -528,8 +540,7 @@ pub(crate) async fn write_round(
         kind,
         RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix | RoundKind::Conflict
     ) {
-        t.put_blob(&Tables::blob_key(team, run_id, 0, "ticket"), msg)
-            .await?;
+        keep_ticket(t, msg, run_id).await?;
     }
     let at = now();
     let (fallback_at, hold_until) = wait_until(d, policy.local_runs.max_hold_hours, at);
