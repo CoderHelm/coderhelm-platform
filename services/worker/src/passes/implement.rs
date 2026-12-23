@@ -302,6 +302,9 @@ pub async fn run(
     // their answer.
     let _person_asked =
         github.person_asked_round(round_for == super::write_guard::RoundFor::PersonAsk);
+    // Nor does it take out a fix the checks passed with
+    // (`green_fix::refuses_write`).
+    let _holding = github.holding(round_for.holds());
     let rules_block = super::format_rules_block(rules);
     // Trim repo instructions for simple issues to reduce per-turn token cost
     let trimmed_instructions = if complexity == "simple" && repo_instructions.len() > 2000 {

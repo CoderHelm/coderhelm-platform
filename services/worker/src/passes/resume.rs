@@ -2037,6 +2037,14 @@ pub async fn run(
         return resume_multi_repo(state, &msg, &run_record, created_at, &start).await;
     }
 
+    // A check's fix an earlier round took back comes back before the checks
+    // are read, a failure is fixed or a parked round goes on. The checks run
+    // on that first; the events stay for the next look.
+    if super::green_fix::before_resume(state, &msg, &run_record).await {
+        send_delayed_resume(state, &msg, 120).await;
+        return Ok(());
+    }
+
     // A fix round parked for a fresh invocation runs first, with its whole
     // budget: its own clock, never the run's.
     if let Some(pending) =
@@ -2292,28 +2300,6 @@ pub async fn run(
                     &msg.run_id,
                     branch_head.as_deref(),
                     Some((&github, &repo_owner, &repo_name, &branch)),
-                )
-                .await;
-                send_delayed_resume(state, &msg, 0).await;
-                return Ok(());
-            }
-            CiVerdict::Green
-                if super::green_fix::read(&github, &repo_owner, &repo_name, pr_number)
-                    .await
-                    .is_ok_and(|s| !s.undone.is_empty()) =>
-            {
-                // A round took a check's fix back on this branch: the next
-                // resume takes the passed path, which puts it back.
-                info!(
-                    run_id = msg.run_id,
-                    "CI passed on a branch where a check's fix was taken back"
-                );
-                record_synthetic(
-                    state,
-                    &msg.team_id,
-                    &msg.run_id,
-                    "ci_passed",
-                    &[serde_json::json!({ "head_sha": branch_head.as_deref().unwrap_or("") })],
                 )
                 .await;
                 send_delayed_resume(state, &msg, 0).await;
@@ -4821,35 +4807,6 @@ pub async fn run(
                 // its description and its proof are theirs.
                 if super::pr_care::let_go(state, &msg.run_id, super::pr_care::End::Done).await {
                     mark_events_processed(state, &msg.run_id, &events).await;
-                    return Ok(());
-                }
-                // Green, because an earlier round took a check's fix back
-                // and loosened its test: the fix comes back first, and CI
-                // judges that (`green_fix::put_back`).
-                if super::green_fix::put_back(
-                    state,
-                    &github,
-                    &ticket_msg,
-                    (&msg.run_id, pr_number, &branch),
-                )
-                .await
-                .is_some()
-                {
-                    mark_events_processed(state, &msg.run_id, &events).await;
-                    if set_run_awaiting_ci(
-                        state,
-                        &ticket_msg,
-                        &msg.run_id,
-                        &pr_url,
-                        pr_number,
-                        &branch,
-                        &usage,
-                        wall_clock_secs(created_at, &start),
-                    )
-                    .await?
-                    {
-                        send_delayed_resume(state, &msg, 120).await;
-                    }
                     return Ok(());
                 }
             }
