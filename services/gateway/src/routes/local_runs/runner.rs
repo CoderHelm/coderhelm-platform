@@ -454,6 +454,7 @@ pub async fn enrol_token(State(state): State<Shared>, Json(req): Json<EnrolToken
         team_id: e.team_id,
         team_name: e.team_name,
         person_name: e.person_name,
+        person_id: e.person_id,
         scope: runner_api::SCOPE.into(),
     })
 }
@@ -591,6 +592,7 @@ pub async fn refresh(State(state): State<Shared>, Json(req): Json<Refresh>) -> R
         team_id: team,
         team_name,
         person_name: d.person_name,
+        person_id: d.person_id,
         scope: runner_api::SCOPE.into(),
     })
 }
@@ -672,6 +674,19 @@ pub fn person_state(
         services: services_grants(set, device, team),
         local_review: set.local_review && team.policy.local_runs.local_review,
         setup: own_setup_for(set, device, team),
+        setup_off: team.policy.local_runs.own_setup.on.then(|| {
+            set.setup_off
+                .get(&device.device_id)
+                .cloned()
+                .unwrap_or_default()
+        }),
+        list_again: device.looked_at,
+        owner_answers: true,
+        mcp_were_on: set
+            .mcp_were_on
+            .get(&device.device_id)
+            .cloned()
+            .unwrap_or_default(),
         mcp: if team.policy.local_runs.own_mcp.on {
             set.mcp.get(&device.device_id).cloned().unwrap_or_default()
         } else {
@@ -728,7 +743,9 @@ pub fn projects_for(
 }
 
 /// This machine's "Use my setup" picks, per repository, within the team's
-/// bounds and the machine's own list (only tools it says are read only).
+/// bounds and the machine's own list (only tools it says are read only),
+/// without what the person turned off everywhere. An entry with nothing on
+/// is kept: it says the person wants none of it there.
 pub fn own_setup_for(
     set: &runner_api::machines::PersonSettings,
     device: &Device,
@@ -736,13 +753,17 @@ pub fn own_setup_for(
 ) -> std::collections::BTreeMap<String, runner_api::setup::RepoSetup> {
     let policy = &team.policy.local_runs.own_setup;
     let inv = device.beat.as_ref().and_then(|b| b.setup.as_ref());
+    let off = set
+        .setup_off
+        .get(&device.device_id)
+        .cloned()
+        .unwrap_or_default();
     set.setup
         .get(&device.device_id)
         .map(|by_repo| {
             by_repo
                 .iter()
-                .map(|(repo, pick)| (repo.clone(), pick.within(policy, inv)))
-                .filter(|(_, pick)| !pick.is_empty())
+                .map(|(repo, pick)| (repo.clone(), off.cut(&pick.within(policy, inv))))
                 .collect()
         })
         .unwrap_or_default()
@@ -919,6 +940,24 @@ async fn renew_held(
                 } else {
                     rec.lease.until
                 };
+                // Interrupted at the machine, or going on again: the run's
+                // page says so.
+                let shown = match (h.interrupted, rec.state) {
+                    (true, st) if st != Some(LocalState::Interrupted) => {
+                        Some(LocalState::Interrupted)
+                    }
+                    (false, Some(LocalState::Interrupted)) => Some(LocalState::Running),
+                    _ => None,
+                };
+                if let Some(st) = shown {
+                    let word = common::local_runs::store::state_str(st);
+                    if let Err(e) = t
+                        .set_run(&c.device.team_id, &h.run_id, &[("local_state", s(word))])
+                        .await
+                    {
+                        warn!(error = %e, run = %h.run_id, "Interrupted state not kept");
+                    }
+                }
                 // The data claims are worked out again: an admin who turned
                 // a source off, or a person who lost access, is seen here.
                 // A failed read renews with no data claims for this lease
@@ -1113,7 +1152,7 @@ async fn make_offers(
                 w2.offer_device = c.device.device_id.clone();
                 w2.offer_until = until;
                 // Held for the person's yes when they ask before each start.
-                let shown = if person.ask_before_start && !w.start_approved {
+                let shown = if (person.ask_before_start || w.ask) && !w.start_approved {
                     "awaiting_start"
                 } else {
                     "offered"
@@ -1156,6 +1195,7 @@ fn offer_of(w: &Work) -> Offer {
         repo: w.repo.clone(),
         expires_at: rfc(w.offer_until),
         approved: w.start_approved,
+        ask: w.ask,
         link: common::local_runs::links::Page::Run(&w.run_id).url(),
         team_kind: w.team_kind,
     }
@@ -1698,7 +1738,19 @@ pub async fn claim(
         )
         .await;
     }
+    // Whose ticket it is, for what the person's own servers may do unasked.
+    // Not known is not theirs.
+    let owners_ticket = match t.run_local(&team_id, &run_id).await {
+        Ok(Some(r)) => {
+            w.team_kind.is_none()
+                && r.team_kind.is_none()
+                && !r.assignee_id.is_empty()
+                && r.assignee_id == c.device.person_id
+        }
+        _ => false,
+    };
     ok(Claimed {
+        owners_ticket,
         run_id: run_id.clone(),
         round: w.round,
         epoch: lease.epoch,
@@ -2429,6 +2481,9 @@ pub async fn finish(
                 _ => ("waiting", LocalState::Limit, None),
             }
         }
+        // Interrupted, and its session is gone (the machine started again):
+        // it stays the person's, on that machine, until they say go on.
+        Outcome::Stopped if req.code == INTERRUPTED => ("waiting", LocalState::AwaitingStart, None),
         Outcome::Stopped => ("cloud", LocalState::MovedToCloud, Some("stopped")),
         Outcome::NotReady => ("cloud", LocalState::MovedToCloud, Some("runner_not_ready")),
         Outcome::Failed => ("cloud", LocalState::MovedToCloud, Some("failed")),
@@ -2463,6 +2518,22 @@ pub async fn finish(
         Err(e) => return unavailable("Lease not released", e),
     }
     match req.outcome {
+        Outcome::Stopped if to_cloud.is_none() => match t.work(&team_id, &person, &run_id).await {
+            Ok(Some(mut w)) => {
+                w.state = "queued".into();
+                w.device.clear();
+                w.target_device = c.device.device_id.clone();
+                w.start_approved = false;
+                w.ask = true;
+                w.fallback_at = 0;
+                w.hold_until = 0;
+                if let Err(e) = t.put_work(&w).await {
+                    return unavailable("Interrupted round not kept", e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return unavailable("Interrupted round not read", e),
+        },
         Outcome::Limit if to_cloud.is_none() => {
             // The round waits for the reset, then is offered again.
             if let Ok(Some(mut w)) = t.work(&team_id, &person, &run_id).await {
@@ -2519,6 +2590,9 @@ pub async fn finish(
     .await;
     ok(Finished { next: next.into() })
 }
+
+/// The finish code of a round the person interrupted.
+const INTERRUPTED: &str = "R-INTERRUPTED";
 
 /// A finish code worth keeping: the runner's `R-` codes, capitals, digits
 /// and dashes, at most 40 characters.
@@ -2815,6 +2889,18 @@ pub async fn settings(
             .cloned()
             .unwrap_or_default(),
         own_mcp: team.policy.local_runs.own_mcp.clone(),
+        own_setup: Some(team.policy.local_runs.own_setup.clone()),
+        setup_off: set
+            .setup_off
+            .get(&c.device.device_id)
+            .cloned()
+            .unwrap_or_default(),
+        owner_answers: true,
+        mcp_were_on: set
+            .mcp_were_on
+            .get(&c.device.device_id)
+            .cloned()
+            .unwrap_or_default(),
     })
 }
 
@@ -3023,6 +3109,49 @@ mod services_tests {
         // Old runner: the gate turns it off, and nothing is served.
         team.policy.local_runs.own_mcp.on = false;
         assert!(person_state(&set, &device, &team).mcp.is_empty());
+    }
+
+    #[test]
+    fn a_repository_saved_as_off_stays_off_and_one_never_saved_gets_the_default() {
+        use runner_api::setup::{RepoSetup, SetupOff};
+        let device = Device {
+            device_id: "dev_mac".into(),
+            ..Default::default()
+        };
+        let mut set = PersonSettings::default();
+        let steps = RepoSetup {
+            skills: vec!["user:steps".into(), "user:release-notes".into()],
+            ..Default::default()
+        };
+        set.setup.insert(
+            "dev_mac".into(),
+            [
+                ("acme/web".to_string(), RepoSetup::default()),
+                ("acme/api".to_string(), steps),
+            ]
+            .into(),
+        );
+        let off = SetupOff {
+            skill_ids: vec!["user:steps".into()],
+            ..Default::default()
+        };
+        set.setup_off.insert("dev_mac".into(), off.clone());
+        let mut team = super::super::Team {
+            policy: Default::default(),
+        };
+        let p = person_state(&set, &device, &team);
+        // Saved with nothing on: the runner is told, so it doesn't use the
+        // default there.
+        assert_eq!(p.setup["acme/web"], RepoSetup::default());
+        assert_eq!(p.setup["acme/api"].skills, ["user:release-notes"]);
+        assert_eq!(p.setup_off, Some(off));
+        // The runner may turn live systems on: only the owner answers.
+        assert!(p.owner_answers);
+        // An admin turned people's own setup off: no default at all.
+        team.policy.local_runs.own_setup.on = false;
+        let p = person_state(&set, &device, &team);
+        assert_eq!(p.setup_off, None);
+        assert!(p.setup.values().all(RepoSetup::is_empty));
     }
 
     #[test]

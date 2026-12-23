@@ -130,6 +130,9 @@ pub struct Device {
     pub removed_reason: String,
     /// Paused from the dashboard.
     pub paused: bool,
+    /// Epoch seconds the person last opened its page.
+    #[serde(default)]
+    pub looked_at: i64,
     pub refresh_hash: String,
     /// Epoch seconds the refresh token lasts to (7 days from last use).
     pub refresh_until: i64,
@@ -177,6 +180,7 @@ impl Device {
             .and_then(|v| v.as_bool().ok())
             .copied()
             .unwrap_or(false);
+        d.looked_at = gn(i, "looked_at");
         d.refresh_hash = gs(i, "refresh_hash");
         d.refresh_until = gn(i, "refresh_until");
         d.refresh_used = gs(i, "refresh_used");
@@ -403,6 +407,29 @@ impl Tables {
             .await
             .map(|_| ())
             .map_err(err)
+    }
+
+    /// The machine's owner opened its page.
+    pub async fn device_looked_at(
+        &self,
+        team: &str,
+        device: &str,
+        at: i64,
+    ) -> Result<Write, String> {
+        let r = self
+            .dynamo
+            .update_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{RUNNER_PREFIX}{device}")))
+            .update_expression("SET looked_at = :at")
+            .condition_expression("#st = :active")
+            .expression_attribute_names("#st", "state")
+            .expression_attribute_values(":at", n(at))
+            .expression_attribute_values(":active", s("active"))
+            .send()
+            .await;
+        cond(r)
     }
 
     pub async fn set_device_paused(
@@ -1235,6 +1262,7 @@ pub fn state_str(s: LocalState) -> &'static str {
             "refused" => "refused",
             "moved_to_cloud" => "moved_to_cloud",
             "taken_over" => "taken_over",
+            "interrupted" => "interrupted",
             _ => "pushed",
         },
         _ => "",
@@ -1368,6 +1396,10 @@ pub struct Work {
     /// Its line on Your machine ("Team work: ..., routed by ...").
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub team_line: String,
+    /// The person interrupted this round and its session is gone: it goes
+    /// on when they say so, never by itself, here or in the cloud.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask: bool,
 }
 
 impl Work {

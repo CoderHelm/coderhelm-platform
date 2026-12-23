@@ -1764,6 +1764,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             mains: &g.mains,
             repos: &g.repos,
             deploys: &g.deploys,
+            worse: &g.worse,
             alerts: &g.alerts,
             sla: common::pr_overview::Sla::default(),
             risk: &risk,

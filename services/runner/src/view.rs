@@ -50,6 +50,7 @@ pub enum Foot {
 }
 
 /// Everything a page reads.
+#[derive(Clone, Copy)]
 pub struct Page<'a> {
     pub status: Option<&'a Status>,
     pub rows: &'a [Row],
@@ -62,9 +63,17 @@ pub struct Page<'a> {
     pub tick: usize,
     pub w: usize,
     pub h: usize,
+    /// Columns the list wants, when its titles need more than [`WIDEST`].
+    pub wide: usize,
     pub p: Paint,
     /// The newest steps of the picked run, under it on the list.
     pub peek: &'a [Line],
+}
+
+impl Page<'_> {
+    fn inner(&self) -> usize {
+        self.w.saturating_sub(1).clamp(1, WIDEST.max(self.wide))
+    }
 }
 
 /// A line of a run's log, from this machine or from CoderHelm.
@@ -87,9 +96,11 @@ impl Entry {
     }
 }
 
-/// This computer, as a person calls it.
+/// This computer, as a person calls it. Tests always name a Mac: the two
+/// names differ in length, so lines would break at other words and the kept
+/// screens would only hold on one system.
 pub fn here() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", test)) {
         "this Mac"
     } else {
         "this machine"
@@ -143,7 +154,7 @@ fn slots(status: Option<&Status>, busy: usize) -> (String, String) {
 }
 
 fn header(g: &Page) -> Vec<Line> {
-    let (w, p) = (inner(g.w), &g.p);
+    let (w, p) = (g.inner(), &g.p);
     let (tone, word, state) = machine_state(g.status, g.now);
     let busy = g.rows.iter().filter(|r| r.since > 0).count();
     let (long, short) = slots(g.status, busy);
@@ -206,6 +217,9 @@ fn header(g: &Page) -> Vec<Line> {
 
 // ── The keys ───────────────────────────────────────────────────────────
 
+/// What a run does from the interrupt to the end of its turn.
+pub const INTERRUPTING: &str = "interrupting";
+
 /// The keys that do something for the picked run now, most used first.
 pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
     let mut v: Vec<Hint> = Vec::new();
@@ -228,24 +242,48 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
             v.extend([("enter", "look inside"), ("s", "say")]);
             v.extend([("t", "take over"), ("x", "cancel"), ("o", "web page")]);
         }
+        (Group::NeedsYou, "interrupted") => {
+            v.extend([("s", "tell it something"), ("c", "go on")]);
+            v.extend([("enter", "look inside"), ("d", "changes")]);
+            v.extend([("t", "take over"), ("x", "cancel"), ("o", "open")]);
+        }
         (Group::NeedsYou, _) => {
             v.extend([("s", "answer"), ("enter", "look inside"), ("o", "web page")]);
+            if r.runs > 1 {
+                v.push(("e", "earlier runs"));
+            }
         }
         (Group::Working, _) => {
             v.extend([("enter", "look inside"), ("s", "say")]);
             if r.since > 0 {
+                if r.state == "running" && r.action != INTERRUPTING {
+                    v.push(("i", "interrupt"));
+                }
                 v.push(("t", "take over"));
+                v.push(("d", "changes"));
             }
             v.push(("x", "cancel"));
+            if r.runs > 1 {
+                v.push(("e", "earlier runs"));
+            }
             if r.can_move {
                 v.push(("m", "move"));
             }
             v.push(("o", "web page"));
         }
         (Group::Recent, _) => {
-            v.extend([("enter", "look inside"), ("s", "say"), ("o", "web page")]);
+            v.push(("enter", "look inside"));
+            if r.earlier {
+                v.push(("e", "hide earlier runs"));
+            } else if r.runs > 1 {
+                v.push(("e", "earlier runs"));
+            }
+            v.extend([("s", "say"), ("o", "web page")]);
             if !r.pr_url.is_empty() {
                 v.push(("p", "pull request"));
+            }
+            if r.can_retry {
+                v.push(("r", "try again"));
             }
             if r.status == "running" {
                 v.push(("x", "cancel"));
@@ -303,7 +341,7 @@ fn hints(first: &[Hint], last: &[Hint], w: usize) -> Line {
 
 /// The last lines: a rule, then the keys, a note or a question.
 fn footer(g: &Page, keys: &[Hint], last: &[Hint]) -> Vec<Line> {
-    let (w, p) = (inner(g.w), &g.p);
+    let (w, p) = (g.inner(), &g.p);
     let mut out = vec![rule(w, p)];
     match g.foot {
         Foot::Keys => out.push(hints(keys, last, w)),
@@ -424,9 +462,16 @@ fn mark(on: bool, p: &Paint) -> Line {
     }
 }
 
-/// A run's ticket and title, the ticket opening its page.
+/// A run's ticket and title, the ticket opening its page. Only the picked
+/// run is bold.
 fn name(r: &Row, tw: usize, room: usize, on: bool, p: &Paint) -> Line {
-    let l = Line::new().bold(cut(&r.ticket, tw, p)).link(&r.link).to(tw);
+    let ticket = cut(&r.ticket, tw, p);
+    let l = if on {
+        Line::new().bold(ticket)
+    } else {
+        Line::new().text(ticket)
+    };
+    let l = l.link(&r.link).to(tw);
     let t = cut(
         &crate::style::clean(&r.title),
         room.saturating_sub(tw + 2),
@@ -472,7 +517,7 @@ fn lower_first(s: &str) -> String {
 }
 
 fn working(r: &Row, on: bool, tw: usize, repo: &str, g: &Page) -> Vec<Line> {
-    let (w, p) = (inner(g.w), &g.p);
+    let (w, p) = (g.inner(), &g.p);
     let secs = if r.seconds > 0 {
         clock(r.seconds)
     } else {
@@ -489,6 +534,9 @@ fn working(r: &Row, on: bool, tw: usize, repo: &str, g: &Page) -> Vec<Line> {
     if !tokens.is_empty() {
         facts.push(tokens);
     }
+    if r.runs > 1 {
+        facts.push(runs_words(r.runs));
+    }
     let facts = Line::new().dim(facts.join(p.dot()));
     let facts = if w >= 60 { facts } else { Line::new() };
     let lead = mark(on, p)
@@ -497,6 +545,8 @@ fn working(r: &Row, on: bool, tw: usize, repo: &str, g: &Page) -> Vec<Line> {
             // It turns for work on this machine; elsewhere it only stands.
             if r.since > 0 {
                 spin(g.tick, p)
+            } else if r.queued {
+                p.sym("○", "o")
             } else {
                 p.sym("●", "*")
             },
@@ -535,7 +585,7 @@ fn working(r: &Row, on: bool, tw: usize, repo: &str, g: &Page) -> Vec<Line> {
 }
 
 fn waiting(r: &Row, on: bool, tw: usize, g: &Page) -> Vec<Line> {
-    let (w, p) = (inner(g.w), &g.p);
+    let (w, p) = (g.inner(), &g.p);
     let since = ago_words(r.at, g.now);
     let mut out = vec![mark(on, p)
         .join(name(r, tw, w.saturating_sub(width(&since) + 3), on, p))
@@ -546,7 +596,7 @@ fn waiting(r: &Row, on: bool, tw: usize, g: &Page) -> Vec<Line> {
     };
     let keys: Vec<Hint> = keys_for(Some(r), g.asks)
         .into_iter()
-        .take_while(|(k, _)| matches!(*k, "y" | "w" | "n" | "s"))
+        .take_while(|(k, _)| matches!(*k, "y" | "w" | "n" | "s" | "c"))
         .collect();
     let keys = hints(&keys, &[], w / 2);
     let lead = || mark(on, p).tone(Tone::Need, "? ");
@@ -580,19 +630,46 @@ fn sign(s: &Said, r: &Row, p: &Paint) -> Line {
     Line::new().tone(tone, m)
 }
 
-/// The columns of the runs that ended (or went on elsewhere).
+/// The columns of the runs that ended (or went on elsewhere): what came of
+/// it, where, when, how long. Each is as wide as its widest word, 0 when it
+/// isn't shown.
+#[derive(Debug, Clone, Copy, Default)]
 struct Columns {
     ticket: usize,
     title: usize,
     outcome: usize,
-    /// The long words, or the short ones.
-    long: bool,
-    ago: bool,
-    time: bool,
-    tokens: bool,
+    say: Say,
     repo: usize,
-    /// Where it ran, once one of them ran elsewhere.
     place: usize,
+    ago: usize,
+    time: usize,
+    runs: usize,
+    tokens: usize,
+}
+
+/// How much of what came of a run its row says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Say {
+    /// All of it: a list nobody picks from.
+    Whole,
+    /// What happened. Why comes under the picked one.
+    #[default]
+    Result,
+    Short,
+}
+
+impl Say {
+    /// The most columns a result takes before its short words do.
+    const MOST: usize = 26;
+
+    fn of(self, s: &Said) -> &str {
+        let result = s.words.split(": ").next().unwrap_or_default();
+        match self {
+            Say::Whole => &s.words,
+            Say::Result if width(result) <= Say::MOST => result,
+            Say::Result | Say::Short => &s.short,
+        }
+    }
 }
 
 /// The place as a column says it.
@@ -603,51 +680,153 @@ fn place_short(place: &str) -> &str {
     }
 }
 
-fn columns(rows: &[&Row], tw: usize, w: usize, now: i64, name: &dyn Fn(&str) -> String) -> Columns {
+fn runs_words(n: usize) -> String {
+    match n {
+        0 | 1 => String::new(),
+        n => format!("{n} runs"),
+    }
+}
+
+/// When it ended, or how long it works so far.
+fn when(r: &Row, now: i64) -> String {
+    if r.group == Group::Working {
+        time_words(r.seconds)
+    } else {
+        ago_words(r.at, now)
+    }
+}
+
+fn how_long(r: &Row) -> String {
+    if r.group == Group::Working {
+        String::new()
+    } else {
+        time_words(r.seconds)
+    }
+}
+
+impl Columns {
+    /// What stands before the title.
+    fn lead(&self) -> usize {
+        3 + self.ticket + 2
+    }
+
+    /// The whole row with `title` columns for the title.
+    fn row(&self, title: usize) -> usize {
+        let rest = [
+            self.repo,
+            self.outcome,
+            self.place,
+            self.ago,
+            self.time,
+            self.runs,
+            self.tokens,
+        ];
+        self.lead()
+            + title
+            + rest
+                .iter()
+                .filter(|c| **c > 0)
+                .map(|c| c + 2)
+                .sum::<usize>()
+    }
+}
+
+/// Every column at the width its words need.
+fn natural(rows: &[&Row], tw: usize, say: Say, now: i64, name: &dyn Fn(&str) -> String) -> Columns {
     let most = |f: &dyn Fn(&Row) -> usize| rows.iter().map(|r| f(r)).max().unwrap_or(0);
-    let long = w >= 98;
-    let outcome = most(&|r| width(if long { &r.said.words } else { &r.said.short }));
-    let mut c = Columns {
-        ticket: tw,
-        title: 0,
-        outcome: 0,
-        long,
-        ago: w >= 50 && rows.iter().any(|r| !ago_words(r.at, now).is_empty()),
-        time: w >= 118 && rows.iter().any(|r| r.seconds > 0),
-        tokens: w >= 74 && rows.iter().any(|r| r.tokens > 0),
-        repo: 0,
-        place: if w >= 86 && rows.iter().any(|r| r.place != "here") {
-            most(&|r| width(place_short(&r.place))).min(16)
-        } else {
-            0
-        },
-    };
-    let repos = most(&|r| width(&name(&r.repo)));
     let many = rows
         .iter()
         .any(|r| !r.repo.eq_ignore_ascii_case(&rows[0].repo));
-    if many && w >= 124 {
-        c.repo = repos.min(22);
+    Columns {
+        ticket: tw,
+        title: most(&|r| {
+            if r.earlier {
+                0
+            } else {
+                width(&crate::style::clean(&r.title))
+            }
+        }),
+        outcome: most(&|r| width(say.of(&r.said))),
+        say,
+        repo: if many {
+            most(&|r| width(&name(&r.repo))).min(22)
+        } else {
+            0
+        },
+        place: most(&|r| width(place_short(&r.place))).min(16),
+        ago: most(&|r| width(&when(r, now))),
+        time: most(&|r| width(&how_long(r))),
+        runs: most(&|r| width(&runs_words(r.runs))),
+        tokens: most(&|r| width(&r.new_tokens())),
     }
-    let fixed = 3
-        + tw
-        + 2
-        + 2
-        + if c.ago { 10 } else { 0 }
-        + if c.time { 9 } else { 0 }
-        + if c.tokens { 13 } else { 0 }
-        + if c.repo > 0 { c.repo + 2 } else { 0 }
-        + if c.place > 0 { c.place + 2 } else { 0 };
-    // The titles get what they need before a long reason does; the run's
-    // own page has the reason whole.
-    let room = w.saturating_sub(fixed);
-    let title = most(&|r| width(&r.title));
-    c.outcome = outcome.min(
-        room.saturating_sub(title)
-            .max(room * 2 / 5)
-            .max(14.min(room)),
-    );
-    c.title = title.min(room - c.outcome);
+}
+
+/// The columns that fit in `w`. A title gets the room there is: the extras
+/// go before it is cut much, and tokens before it is cut at all.
+fn columns(
+    rows: &[&Row],
+    tw: usize,
+    w: usize,
+    say: Say,
+    now: i64,
+    name: &dyn Fn(&str) -> String,
+) -> Columns {
+    let mut c = natural(rows, tw, say, now, name);
+    let title = c.title;
+    if say == Say::Whole {
+        c.outcome = c.outcome.min(w / 2);
+    }
+    if c.row(title) > w {
+        c.tokens = 0;
+    }
+    if c.row(title) > w {
+        c.repo = 0;
+    }
+    // "here" on every row says nothing a title wouldn't say better.
+    if c.row(title) > w && rows.iter().all(|r| place_short(&r.place) == "here") {
+        c.place = 0;
+    }
+    // Short words that leave the titles whole beat long ones that don't.
+    let short = natural(rows, tw, Say::Short, now, name).outcome;
+    if say == Say::Result && c.row(title) > w {
+        let brief = Columns {
+            outcome: short,
+            say: Say::Short,
+            ..c
+        };
+        for fits in [brief, Columns { time: 0, ..brief }] {
+            if fits.row(title) <= w {
+                c = fits;
+                break;
+            }
+        }
+    }
+    let want = title.min((w * 2 / 5).max(24));
+    if c.row(want) > w {
+        c.time = 0;
+    }
+    if c.row(want) > w && say != Say::Short {
+        if say == Say::Result {
+            (c.outcome, c.say) = (short, Say::Short);
+        } else {
+            c.outcome = c.outcome.min(w / 3).max(short);
+        }
+    }
+    if c.row(want) > w {
+        c.place = 0;
+    }
+    if c.row(want) > w {
+        c.ago = 0;
+    }
+    if c.row(want) > w {
+        c.runs = 0;
+    }
+    // What is left on the narrowest: the ticket and what came of it.
+    let least = title.min(12);
+    if c.row(least) > w {
+        c.outcome = c.outcome.saturating_sub(c.row(least) - w);
+    }
+    c.title = title.min(w.saturating_sub(c.row(0)));
     c
 }
 
@@ -663,55 +842,80 @@ fn ended(
     name: &dyn Fn(&str) -> String,
     p: &Paint,
 ) -> Line {
-    let title = cut(&crate::style::clean(&r.title), c.title, p);
-    let mut l = mark(on, p)
-        .join(sign(&r.said, r, p))
-        .text(" ")
-        .bold(cut(&r.ticket, c.ticket, p))
-        .link(&r.link)
-        .to(3 + c.ticket + 2);
-    l = if on { l.bold(title) } else { l.text(title) };
-    let mut at = 3 + c.ticket + 2 + c.title + 2;
-    if c.repo > 0 {
-        l = l.to(at).dim(cut(&name(&r.repo), c.repo, p));
-        at += c.repo + 2;
-    }
-    let words = if c.long { &r.said.words } else { &r.said.short };
-    let tone = match r.said.tone {
-        Tone::Bad => Tone::Bad,
-        Tone::Need => Tone::Need,
-        Tone::Dim => Tone::Dim,
-        _ => Tone::Text,
+    let mut l = mark(on, p);
+    let title = if r.earlier {
+        // Under its ticket's row, whose title it has.
+        l = l.text("  ").to(c.lead());
+        cut("earlier run", c.title, p)
+    } else {
+        let t = cut(&r.ticket, c.ticket, p);
+        l = l.join(sign(&r.said, r, p)).text(" ");
+        l = if on { l.bold(t) } else { l.text(t) };
+        l = l.link(&r.link).to(c.lead());
+        cut(&crate::style::clean(&r.title), c.title, p)
     };
-    l = l.to(at).tone(tone, cut(words, c.outcome, p));
-    if !r.pr_url.is_empty() && r.said.words.starts_with("pull request") {
-        l = l.link(&r.pr_url);
+    l = match (on, r.earlier) {
+        (true, _) => l.bold(title),
+        (_, true) => l.dim(title),
+        _ => l.text(title),
+    };
+    let mut at = c.lead() + c.title;
+    let mut col = |l: Line, w: usize| {
+        let l = l.to(at + 2);
+        at += 2 + w;
+        l
+    };
+    if c.repo > 0 {
+        l = col(l, c.repo).dim(cut(&name(&r.repo), c.repo, p));
     }
-    at += c.outcome;
+    if c.outcome > 0 {
+        let tone = match r.said.tone {
+            t @ (Tone::Bad | Tone::Need | Tone::Dim) => t,
+            _ if r.earlier => Tone::Dim,
+            _ => Tone::Text,
+        };
+        l = col(l, c.outcome).tone(tone, cut(c.say.of(&r.said), c.outcome, p));
+        if !r.pr_url.is_empty() && r.said.words.starts_with("pull request") {
+            l = l.link(&r.pr_url);
+        }
+    }
     if c.place > 0 {
-        l = l.to(at + 2).dim(cut(place_short(&r.place), c.place, p));
-        at += 2 + c.place;
+        l = col(l, c.place).dim(cut(place_short(&r.place), c.place, p));
     }
-    for (show, text, w) in [
-        (
-            c.ago,
-            // How long it works so far, or when it ended.
-            if r.group == Group::Working {
-                time_words(r.seconds)
-            } else {
-                ago_words(r.at, now)
-            },
-            8,
-        ),
-        (c.time, time_words(r.seconds), 7),
-        (c.tokens, r.new_tokens(), 11),
+    for (w, text) in [
+        (c.ago, when(r, now)),
+        (c.time, how_long(r)),
+        (c.tokens, r.new_tokens()),
+        (c.runs, runs_words(r.runs)),
     ] {
-        if show {
-            l = l.to(at + 2).dim(pad_left(&text, w));
-            at += 2 + w;
+        if w > 0 {
+            l = col(l, w).dim(pad_left(&text, w));
         }
     }
     l
+}
+
+/// Why the picked run ended as it did, in one line under it. Empty when its
+/// row says all there is.
+fn why_line(r: &Row, c: &Columns) -> String {
+    let shown = c.say.of(&r.said);
+    let why = if !r.reason.is_empty() {
+        &r.reason
+    } else if let Some((_, why)) = r.said.words.split_once(": ") {
+        why
+    } else if r.said.words.replace("pull request", "PR") != shown && r.said.words != shown {
+        &r.said.words
+    } else {
+        return String::new();
+    };
+    if why == shown {
+        return String::new();
+    }
+    let why = why.trim();
+    match why.chars().next() {
+        Some(a) => a.to_uppercase().chain(why.chars().skip(1)).collect(),
+        None => String::new(),
+    }
 }
 
 fn ticket_width(rows: &[Row]) -> usize {
@@ -722,72 +926,164 @@ fn ticket_width(rows: &[Row]) -> usize {
         .clamp(4, 14)
 }
 
+fn some(n: usize, one: &str, more: &str) -> String {
+    match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {more}"),
+    }
+}
+
+/// With nothing running: whether this computer is ready, what waits, and
+/// the key that starts a ticket.
+fn idle(g: &Page) -> Vec<Line> {
+    let (w, p) = (g.inner(), &g.p);
+    let ready = machine_state(g.status, g.now).0 == Tone::Good;
+    let of = |f: &dyn Fn(&Row) -> bool| g.rows.iter().filter(|r| !r.earlier && f(r)).count();
+    let asks = of(&|r| r.group == Group::NeedsYou);
+    let queued = of(&|r| r.queued);
+    let open: Vec<&Row> = g
+        .rows
+        .iter()
+        .filter(|r| {
+            !r.earlier
+                && r.group == Group::Recent
+                && !r.pr_url.is_empty()
+                && matches!(r.status.as_str(), "completed" | "success")
+        })
+        .collect();
+    let mut waits = Vec::new();
+    if asks > 0 {
+        waits.push(some(asks, "ticket needs you", "tickets need you"));
+    }
+    if queued > 0 {
+        waits.push(some(queued, "ticket queued", "tickets queued"));
+    }
+    if !open.is_empty() {
+        let names: Vec<&str> = open.iter().take(3).map(|r| r.ticket.as_str()).collect();
+        let more = if open.len() > 3 { " and more" } else { "" };
+        waits.push(format!(
+            "{}: {}{more}",
+            some(
+                open.len(),
+                "pull request to review",
+                "pull requests to review"
+            ),
+            names.join(", ")
+        ));
+    }
+    let mut out = vec![Line::new()];
+    let mut say = |t: &str, tone: Tone| {
+        for l in wrap(t, w.saturating_sub(2)) {
+            out.push(Line::new().text(" ").tone(tone, l));
+        }
+    };
+    let first = match (ready, waits.is_empty()) {
+        (true, true) => {
+            let mut h = here().to_string();
+            h.replace_range(..1, "T");
+            format!("{h} is ready. Nothing is running and nothing waits for you.")
+        }
+        (true, false) => format!("Nothing is running, and {} is ready.", here()),
+        (false, _) => "Nothing is running.".to_string(),
+    };
+    say(&first, Tone::Text);
+    if !waits.is_empty() {
+        say(&waits.join(p.dot()), Tone::Text);
+    }
+    if g.rows.is_empty() {
+        say(
+            "No tickets have run here yet. Assign one to yourself with the coderhelm label, or start one here.",
+            Tone::Dim,
+        );
+    }
+    if ready {
+        out.push(Line::new().text(" ").bold("+").dim(" start a ticket"));
+    }
+    out
+}
+
 /// The runs, grouped, and where each one's lines are.
 fn list_body(g: &Page) -> (Vec<Line>, Vec<(usize, usize)>) {
-    let (w, p) = (inner(g.w), &g.p);
-    let mut out: Vec<Line> = Vec::new();
+    let (w, p) = (g.inner(), &g.p);
     let mut at: Vec<(usize, usize)> = Vec::new();
-    if g.rows.is_empty() {
-        out.push(Line::new());
-        for l in wrap(
-            "No tickets have run here yet. Assign one to yourself with the coderhelm label, and it shows up here as soon as it starts.",
-            w.saturating_sub(2).min(76),
-        ) {
-            out.push(Line::new().text(" ").text(l));
-        }
-        return (out, at);
-    }
+    let works = |r: &Row| r.group == Group::Working && !r.queued;
+    let mut out = if g.rows.iter().any(works) {
+        Vec::new()
+    } else {
+        idle(g)
+    };
     let tw = ticket_width(g.rows);
     let names = repo_names(g.rows);
-    let of = |k: Group| g.rows.iter().filter(move |r| r.group == k);
-    if of(Group::Working).next().is_none() && of(Group::NeedsYou).next().is_none() {
-        out.push(Line::new());
-        for l in wrap(
-            "Nothing is running. The next ticket shows up here as soon as it starts.",
-            w.saturating_sub(2),
-        ) {
-            out.push(Line::new().text(" ").text(l));
-        }
-    }
-    let recent: Vec<&Row> = of(Group::Recent).collect();
-    let cols = (!recent.is_empty()).then(|| columns(&recent, tw, w, g.now, &names));
-    for (group, title, tone) in [
-        (Group::NeedsYou, "Needs you", Tone::Need),
-        (Group::Working, "Running", Tone::Run),
-        (Group::Recent, "Recent", Tone::Text),
-    ] {
-        let mut first = true;
-        for r in of(group) {
-            if first {
+    let ends: Vec<&Row> = g.rows.iter().filter(|r| r.group == Group::Recent).collect();
+    let cols = (!ends.is_empty()).then(|| columns(&ends, tw, w, Say::Result, g.now, &names));
+    let section = |r: &Row| match r.group {
+        Group::NeedsYou => ("Needs you", Tone::Need),
+        Group::Working if r.queued => ("Queued", Tone::Dim),
+        Group::Working => ("Running", Tone::Run),
+        Group::Recent => ("Recent", Tone::Text),
+    };
+    let mut last = "";
+    for r in g.rows {
+        let (title, tone) = section(r);
+        if !r.earlier {
+            if title != last {
                 out.push(Line::new());
                 let head = Line::new().text(" ").bold(title);
-                out.push(if group == Group::Recent {
+                let n = g
+                    .rows
+                    .iter()
+                    .filter(|x| !x.earlier && section(x).0 == title);
+                out.push(if r.group == Group::Recent {
                     head
                 } else {
-                    head.tone(tone, format!("  {}", of(group).count()))
+                    head.tone(tone, format!("  {}", n.count()))
                 });
-            } else if group != Group::Recent {
+            } else if r.group != Group::Recent {
                 out.push(Line::new());
             }
-            first = false;
-            let on = r.run_id == g.picked;
-            let from = out.len();
-            match (&group, &cols) {
-                (Group::Working, _) => out.extend(working(r, on, tw, &names(&r.repo), g)),
-                (Group::NeedsYou, _) => out.extend(waiting(r, on, tw, g)),
-                (Group::Recent, Some(c)) => out.push(ended(r, on, c, g.now, &names, p)),
-                (Group::Recent, None) => {}
-            }
-            at.push((from, out.len()));
+            last = title;
         }
+        let on = r.run_id == g.picked;
+        let from = out.len();
+        match (r.group, &cols) {
+            (Group::Working, _) => out.extend(working(r, on, tw, &names(&r.repo), g)),
+            (Group::NeedsYou, _) => out.extend(waiting(r, on, tw, g)),
+            (Group::Recent, Some(c)) => {
+                out.push(ended(r, on, c, g.now, &names, p));
+                let why = if on { why_line(r, c) } else { String::new() };
+                if !why.is_empty() {
+                    let l = mark(true, p).to(c.lead());
+                    let room = w.saturating_sub(c.lead());
+                    out.push(l.dim(cut(&why, room, p)));
+                }
+            }
+            (Group::Recent, None) => {}
+        }
+        at.push((from, out.len()));
     }
     (out, at)
+}
+
+/// The columns the list needs to show each title whole, tokens aside.
+fn list_width(g: &Page) -> usize {
+    let ends: Vec<&Row> = g.rows.iter().filter(|r| r.group == Group::Recent).collect();
+    if ends.is_empty() {
+        return 0;
+    }
+    let names = repo_names(g.rows);
+    let mut c = natural(&ends, ticket_width(g.rows), Say::Result, g.now, &names);
+    c.tokens = 0;
+    c.row(c.title)
 }
 
 const LIST_LAST: [Hint; 2] = [("?", "help"), ("q", "quit")];
 
 /// `coderhelm watch`: the machine, its runs and the keys that work now.
 pub fn list_page(g: &Page) -> Vec<Line> {
+    let g = &Page {
+        wide: list_width(g),
+        ..*g
+    };
     let picked = g.rows.iter().position(|r| r.run_id == g.picked);
     let (body, at) = list_body(g);
     let keys = keys_for(picked.map(|i| &g.rows[i]), g.asks);
@@ -1468,7 +1764,7 @@ fn window(
 /// One run: what it does, step by step, and its plan. Answers the page and
 /// how many lines its steps have.
 pub fn run_page(g: &Page, r: &Row, s: &Steps) -> (Vec<Line>, usize) {
-    let (w, p) = (inner(g.w), &g.p);
+    let (w, p) = (g.inner(), &g.p);
     let secs = if r.since > 0 {
         clock(r.seconds)
     } else {
@@ -1655,7 +1951,7 @@ pub fn log_page(
     top: Option<usize>,
     find: &str,
 ) -> (Vec<Line>, usize) {
-    let (w, p) = (inner(g.w), &g.p);
+    let (w, p) = (g.inner(), &g.p);
     let keys: Vec<Hint> = [
         ("up down", "scroll"),
         ("space", "page"),
@@ -1714,8 +2010,12 @@ pub const HELP: [(&str, &[Hint]); 3] = [
         &[
             ("up, down", "pick a run, or a step inside one (j, k)"),
             ("enter", "look inside a run; open a step there"),
-            ("e", "inside a run: open every step, and close them"),
+            (
+                "e",
+                "a ticket's earlier runs; inside a run, open every step",
+            ),
             ("page up, page down", "scroll; g and G go to the ends"),
+            ("+", "start a ticket on this machine"),
             ("esc", "back to the list"),
             ("q", "leave; your runs go on"),
         ],
@@ -1724,8 +2024,16 @@ pub const HELP: [(&str, &[Hint]); 3] = [
         "The picked run",
         &[
             ("s", "say something to it; it reads it at its next step"),
+            (
+                "ctrl-s",
+                "while you write: it reads it now, not after this step",
+            ),
+            ("i", "interrupt it: it stops where it is and waits for you"),
+            ("c", "after an interrupt: go on without a message"),
             ("t", "take it over: its copy opens here for you"),
             ("x", "cancel it; it asks first and says what that does"),
+            ("r", "try a run again that failed or was cancelled"),
+            ("d", "what it changed so far"),
             ("m", "move it before its coding starts"),
             ("o", "open its page in the browser"),
             ("l", "its whole log, with times; / finds a word in it"),
@@ -1743,8 +2051,9 @@ pub const HELP: [(&str, &[Hint]); 3] = [
     ),
 ];
 
-pub fn help_page(g: &Page) -> Vec<Line> {
-    let w = inner(g.w);
+/// Every key, from line `at` on. `at` stops where the last line shows.
+pub fn help_page(g: &Page, at: &mut usize) -> Vec<Line> {
+    let w = g.inner();
     let kw = 20.min(w / 3);
     let mut body = Vec::new();
     for (title, keys) in HELP {
@@ -1764,12 +2073,18 @@ pub fn help_page(g: &Page) -> Vec<Line> {
             }
         }
     }
-    let foot = footer(g, &[("any key", "back")], &[]);
+    let mut foot = footer(g, &[("any key", "back")], &[]);
     let head = vec![Line::new().bold(" CoderHelm").dim("  keys"), rule(w, &g.p)];
     // On a short terminal the keys come without the empty lines.
     if body.len() + head.len() + foot.len() > g.h {
         body.retain(|l| !l.is_empty());
     }
+    let most = (body.len() + head.len() + foot.len()).saturating_sub(g.h);
+    if most > 0 {
+        foot = footer(g, &[("up, down", "more"), ("any other key", "back")], &[]);
+    }
+    *at = (*at).min(most);
+    body.drain(..*at);
     assemble(g, head, body, (0, 1), foot)
 }
 
@@ -1824,6 +2139,7 @@ pub struct Team<'a> {
 /// This machine's runs, then the team's, each one line.
 pub fn runs_page(rows: &[Row], team: Option<&Team>, w: usize, now: i64, p: &Paint) -> Vec<Line> {
     let w = inner(w);
+    let one = |rows: &[Row]| crate::runs::by_ticket(rows, &HashSet::new());
     let theirs: Vec<Row> = team
         .map(|t| {
             t.runs
@@ -1833,6 +2149,8 @@ pub fn runs_page(rows: &[Row], team: Option<&Team>, w: usize, now: i64, p: &Pain
                 .collect()
         })
         .unwrap_or_default();
+    let (mine, theirs) = (one(rows), one(&theirs));
+    let rows = mine.as_slice();
     let mut all: Vec<Row> = rows.to_vec();
     all.extend(theirs.iter().cloned());
     if all.is_empty() {
@@ -1858,7 +2176,7 @@ pub fn runs_page(rows: &[Row], team: Option<&Team>, w: usize, now: i64, p: &Pain
             out.push(Line::new());
         }
         let refs: Vec<&Row> = part.iter().collect();
-        let c = columns(&refs, tw, w, now, &names);
+        let c = columns(&refs, tw, w, Say::Whole, now, &names);
         out.push(Line::new().text(" ").bold(title));
         for r in part {
             let l = ended(r, false, &c, now, &names, p);
@@ -1906,7 +2224,7 @@ pub fn elsewhere(c: &runner_api::steer::Conversation, server: &str, now: i64) ->
 mod tests {
     use super::*;
     use crate::runs::tests::{answered, at, entry, held, status, NOW, SERVER};
-    use crate::runs::{rows, Known};
+    use crate::runs::{by_ticket, rows, Known};
     use runner_api::run::RoundKind;
 
     /// A few of Claude's steps, as its stream gives them.
@@ -2050,7 +2368,55 @@ mod tests {
         all.extend(past.clone());
         let busy = rows(&all, Some(&st), &known, SERVER, NOW);
         known.remove("c1");
-        let quiet = rows(&past, None, &known, SERVER, NOW);
+        // A ticket with two runs before the one that says how it went.
+        if let Some(k) = known.get_mut("r7") {
+            k.reason = "The cart and checkout already round with the same helper".into();
+        }
+        for (id, status, mins, reason) in [
+            ("c4", "retried", 400, "The sandbox didn't start"),
+            ("c3", "retried", 1_600, ""),
+        ] {
+            known.insert(
+                id.into(),
+                runner_api::steer::RunRow {
+                    run_id: id.into(),
+                    status: status.into(),
+                    ticket: "FERN-119".into(),
+                    title: past[2].title.clone(),
+                    repo: "fernway/shop".into(),
+                    updated_at: at(mins),
+                    reason: reason.into(),
+                    mine: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let every = rows(&past, None, &known, SERVER, NOW);
+        let quiet = by_ticket(&every, &HashSet::new());
+        let unfolded = by_ticket(&every, &HashSet::from(["fern-119".to_string()]));
+        let one: Vec<Row> = quiet
+            .iter()
+            .filter(|r| r.ticket == "FERN-119")
+            .cloned()
+            .collect();
+        // One waits for its turn on this machine.
+        known.insert(
+            "c5".into(),
+            runner_api::steer::RunRow {
+                run_id: "c5".into(),
+                status: "running".into(),
+                queued: true,
+                ticket: "FERN-140".into(),
+                title: "Remember the last size a shopper picked".into(),
+                repo: "fernway/shop".into(),
+                started_at: at(2),
+                machine: "Priya's MacBook".into(),
+                mine: true,
+                ..Default::default()
+            },
+        );
+        let queued = rows(&past, Some(&status(Vec::new())), &known, SERVER, NOW);
+        let queued = by_ticket(&queued, &HashSet::new());
         let free = status(Vec::new());
         let mut out_of = status(Vec::new());
         out_of.readiness = vec![runner_api::Readiness::ClaudeSignedOut];
@@ -2072,6 +2438,7 @@ mod tests {
                 tick: 0,
                 w,
                 h,
+                wide: 0,
                 p,
                 peek: &[],
             };
@@ -2155,6 +2522,10 @@ mod tests {
             ("busy", page(&st, &busy, "r1", &keys, false)),
             ("asked", page(&st, &busy, "r2", &keys, false)),
             ("quiet", page(&free, &quiet, "r6", &keys, false)),
+            ("no change", page(&free, &quiet, "r7", &keys, false)),
+            ("earlier runs", page(&free, &unfolded, "c4", &keys, false)),
+            ("one ticket", page(&free, &one, "r7", &keys, false)),
+            ("queued", page(&free, &queued, "c5", &keys, false)),
             ("not ready", page(&out_of, &quiet, "r8", &keys, false)),
             ("nothing yet", page(&free, &[], "", &keys, false)),
             ("inside", page(&st, &busy, "r1", &keys, true)),
@@ -2185,36 +2556,6 @@ mod tests {
         out
     }
 
-    /// The kept screens name this computer as a Mac does (`here`). The
-    /// longer name another machine has takes its room from the gap after it.
-    fn as_on_a_mac(l: &str) -> String {
-        let (mac, other) = ("on this Mac, 7 tasks", "on this machine, 7 tasks");
-        let Some((before, after)) = l.split_once(other) else {
-            return l.to_string();
-        };
-        match after.split_once('│') {
-            Some((gap, side)) => format!("{before}{mac}{gap}    │{side}"),
-            None => format!("{before}{mac}{after}"),
-        }
-    }
-
-    #[test]
-    fn a_kept_screen_reads_the_same_from_any_machine() {
-        for (mac, other) in [
-            (
-                " ● Coding on this Mac, 7 tasks      │ Plan",
-                " ● Coding on this machine, 7 tasks  │ Plan",
-            ),
-            (
-                " ● Coding on this Mac, 7 tasks",
-                " ● Coding on this machine, 7 tasks",
-            ),
-        ] {
-            assert_eq!(as_on_a_mac(other), mac);
-            assert_eq!(as_on_a_mac(mac), mac);
-        }
-    }
-
     /// Each state at each width against the text kept in
     /// `tests/fixtures/screens`. To write them again after a change that is
     /// meant: `UPDATE_SCREENS=1 cargo test -p coderhelm-runner screens`.
@@ -2242,7 +2583,7 @@ mod tests {
                 text.push_str(&format!("== {state}\n"));
                 for l in &lines {
                     assert!(l.width() < w, "{state} at {name}: {}", l.plain());
-                    text.push_str(&as_on_a_mac(&no_clock(&l.plain())));
+                    text.push_str(&no_clock(&l.plain()));
                     text.push('\n');
                 }
             }
@@ -2372,15 +2713,77 @@ mod tests {
         let last = |i: usize| pages(100, 30, Paint::PLAIN)[i].1.last().unwrap().plain();
         assert_eq!(
             last(0),
-            " enter look inside   s say   t take over   x cancel   o web page   l log   ? help   q quit"
+            " enter look inside   s say   i interrupt   t take over   d changes   x cancel   ? help   q quit"
         );
         assert!(last(1).contains("y allow once   w always allow   n deny"));
         assert!(last(2).contains("p pull request"));
         assert!(!last(2).contains("cancel"));
-        assert_eq!(last(4), " ? help   q quit");
+        assert!(last(3).contains("e earlier runs"));
+        assert!(last(4).contains("e hide earlier runs"));
+        assert_eq!(last(8), " ? help   q quit");
         assert_eq!(
-            last(5),
-            " up down pick   enter open   e open all   s say   t take over   x cancel   esc back   ? help"
+            last(9),
+            " up down pick   enter open   e open all   s say   i interrupt   t take over   esc back   ? help"
+        );
+    }
+
+    #[test]
+    fn only_the_picked_run_is_bold() {
+        let _h = crate::home::testenv::home("view-bold");
+        let p = Paint {
+            color: true,
+            attrs: true,
+            unicode: true,
+            links: false,
+        };
+        let (_, quiet) = &pages(140, 40, p)[2];
+        let bold: Vec<String> = quiet
+            .iter()
+            .filter(|l| l.plain().contains("FERN-") && l.render(&p).contains("\x1b[1m"))
+            .map(|l| l.plain())
+            .collect();
+        assert_eq!(bold.len(), 1, "{bold:?}");
+        assert!(bold[0].contains("FERN-121"), "{bold:?}");
+    }
+
+    #[test]
+    fn a_long_title_is_whole_while_there_is_room() {
+        let _h = crate::home::testenv::home("view-long");
+        let mut e = entry("r1", "FERN-119", "done");
+        e.title = "Round prices the same way ".repeat(5).trim().to_string();
+        let mut all = rows(
+            &[e.clone()],
+            None,
+            &answered(&[("r1", "no_change", 0)]),
+            SERVER,
+            NOW,
+        );
+        all[0].runs = 3;
+        let shown = |w: usize| {
+            list_page(&Page {
+                status: None,
+                rows: &all,
+                asks: &[],
+                now: NOW,
+                picked: "r1",
+                foot: &Foot::Keys,
+                tick: 0,
+                w,
+                h: 24,
+                wide: 0,
+                p: Paint::PLAIN,
+                peek: &[],
+            })
+            .iter()
+            .map(|l| l.plain() + "\n")
+            .collect::<String>()
+        };
+        assert!(shown(200).contains(&e.title), "{}", shown(200));
+        assert!(shown(172).contains(&e.title), "{}", shown(172));
+        let narrow = shown(80);
+        assert!(
+            narrow.contains("no change") && narrow.contains("3 runs"),
+            "{narrow}"
         );
     }
 

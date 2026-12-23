@@ -19,16 +19,16 @@
  ● Reviewing                                                            in CoderHelm's cloud · shop
 
  Recent
- ○ FERN-126  Keep the gift note when an address…    planned, coding comes…      3m ago   58k tokens
- ✓ FERN-121  Show the delivery date on the…         pull request #412           1h ago  1.2M tokens
- ✓ FERN-119  Round prices the same way in the…      no change needed            2h ago   96k tokens
- ✗ FERN-117  Load the size chart without moving…    failed: the same test…      5h ago  802k tokens
- ✓ FERN-112  配送日を商品ページに表示する           pull request #398 merged    1d ago  377k tokens
+ ○ FERN-126  Keep the gift note when an address changes             planned    3m ago  40m
+ ✓ FERN-121  Show the delivery date on the product page             PR #412    1h ago  40m
+ ✓ FERN-119  Round prices the same way in the cart and at checkout  no change  2h ago  40m
+ ✗ FERN-117  Load the size chart without moving the page            failed     5h ago  40m
+ ✓ FERN-112  配送日を商品ページに表示する                           merged     1d ago  40m
 
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   t take over   x cancel   o web page   l log   ? help   q quit
+ enter look inside   s say   i interrupt   t take over   d changes   x cancel   ? help   q quit
 == asked
  CoderHelm  ● Ready  Priya's MacBook · Fernway                                       2 of 2 running
 ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -50,11 +50,11 @@
  ● Reviewing                                                            in CoderHelm's cloud · shop
 
  Recent
- ○ FERN-126  Keep the gift note when an address…    planned, coding comes…      3m ago   58k tokens
- ✓ FERN-121  Show the delivery date on the…         pull request #412           1h ago  1.2M tokens
- ✓ FERN-119  Round prices the same way in the…      no change needed            2h ago   96k tokens
- ✗ FERN-117  Load the size chart without moving…    failed: the same test…      5h ago  802k tokens
- ✓ FERN-112  配送日を商品ページに表示する           pull request #398 merged    1d ago  377k tokens
+ ○ FERN-126  Keep the gift note when an address changes             planned    3m ago  40m
+ ✓ FERN-121  Show the delivery date on the product page             PR #412    1h ago  40m
+ ✓ FERN-119  Round prices the same way in the cart and at checkout  no change  2h ago  40m
+ ✗ FERN-117  Load the size chart without moving the page            failed     5h ago  40m
+ ✓ FERN-112  配送日を商品ページに表示する                           merged     1d ago  40m
 
 
 
@@ -64,16 +64,16 @@
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────
 
- Nothing is running. The next ticket shows up here as soon as it starts.
+ Nothing is running, and this Mac is ready.
+ 1 pull request to review: FERN-121
+ + start a ticket
 
  Recent
- ○ FERN-126  Keep the gift note when an address…    planned, coding comes…      3m ago   58k tokens
-▎✓ FERN-121  Show the delivery date on the…         pull request #412           1h ago  1.2M tokens
- ✓ FERN-119  Round prices the same way in the…      no change needed            2h ago   96k tokens
- ✗ FERN-117  Load the size chart without moving…    failed: the same test…      5h ago  802k tokens
- ✓ FERN-112  配送日を商品ページに表示する           pull request #398 merged    1d ago  377k tokens
-
-
+ ○ FERN-126  Keep the gift note when an address changes             planned    3m ago  40m
+▎✓ FERN-121  Show the delivery date on the product page             PR #412    1h ago  40m
+ ✓ FERN-119  Round prices the same way in the cart and at checkout  no change  2h ago  40m  3 runs
+ ✗ FERN-117  Load the size chart without moving the page            failed     5h ago  40m
+ ✓ FERN-112  配送日を商品ページに表示する                           merged     1d ago  40m
 
 
 
@@ -91,6 +91,130 @@
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────
  enter look inside   s say   o web page   p pull request   l log   L copy link   ? help   q quit
+== no change
+ CoderHelm  ● Ready  Priya's MacBook · Fernway
+───────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Nothing is running, and this Mac is ready.
+ 1 pull request to review: FERN-121
+ + start a ticket
+
+ Recent
+ ○ FERN-126  Keep the gift note when an address changes             planned    3m ago  40m
+ ✓ FERN-121  Show the delivery date on the product page             PR #412    1h ago  40m
+▎✓ FERN-119  Round prices the same way in the cart and at checkout  no change  2h ago  40m  3 runs
+▎            The cart and checkout already round with the same helper
+ ✗ FERN-117  Load the size chart without moving the page            failed     5h ago  40m
+ ✓ FERN-112  配送日を商品ページに表示する                           merged     1d ago  40m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────────────────────────────────────────────────────────────────
+ enter look inside   e earlier runs   s say   o web page   l log   L copy link   ? help   q quit
+== earlier runs
+ CoderHelm  ● Ready  Priya's MacBook · Fernway
+───────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Nothing is running, and this Mac is ready.
+ 1 pull request to review: FERN-121
+ + start a ticket
+
+ Recent
+ ○ FERN-126  Keep the gift note when an address changes          planned      here   3m ago
+ ✓ FERN-121  Show the delivery date on the product page          PR #412      here   1h ago
+ ✓ FERN-119  Round prices the same way in the cart and at…       no change    here   2h ago  3 runs
+▎            earlier run                                         tried again  cloud  6h ago
+▎            The sandbox didn't start
+             earlier run                                         tried again  cloud  1d ago
+ ✗ FERN-117  Load the size chart without moving the page         failed       here   5h ago
+ ✓ FERN-112  配送日を商品ページに表示する                        merged       here   1d ago
+
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────────────────────────────────────────────────────────────────
+ enter look inside   e hide earlier runs   s say   o web page   L copy link   ? help   q quit
+== one ticket
+ CoderHelm  ● Ready  Priya's MacBook · Fernway
+───────────────────────────────────────────────────────────────────────────────────────────────────
+
+ This Mac is ready. Nothing is running and nothing waits for you.
+ + start a ticket
+
+ Recent
+▎✓ FERN-119  Round prices the same way in the cart and at checkout  no change  2h ago  40m  3 runs
+▎            The cart and checkout already round with the same helper
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────────────────────────────────────────────────────────────────
+ enter look inside   e earlier runs   s say   o web page   l log   L copy link   ? help   q quit
+== queued
+ CoderHelm  ● Ready  Priya's MacBook · Fernway
+───────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Nothing is running, and this Mac is ready.
+ 1 ticket queued · 1 pull request to review: FERN-121
+ + start a ticket
+
+ Queued  1
+▎FERN-140  Remember the last size a shopper picked                                           2m 00s
+▎○ Waiting for its turn                                                                        shop
+
+ Recent
+ ○ FERN-126  Keep the gift note when an address changes             planned    3m ago  40m
+ ✓ FERN-121  Show the delivery date on the product page             PR #412    1h ago  40m
+ ✓ FERN-119  Round prices the same way in the cart and at checkout  no change  2h ago  40m  3 runs
+ ✗ FERN-117  Load the size chart without moving the page            failed     5h ago  40m
+ ✓ FERN-112  配送日を商品ページに表示する                           merged     1d ago  40m
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────────────────────────────────────────────────────────────────
+ enter look inside   s say   x cancel   o web page   L copy link   ? help   q quit
 == not ready
  CoderHelm  ● Not ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -98,16 +222,16 @@
  Sign in to Claude for CoderHelm. Run coderhelm claude-login
 ───────────────────────────────────────────────────────────────────────────────────────────────────
 
- Nothing is running. The next ticket shows up here as soon as it starts.
+ Nothing is running.
+ 1 pull request to review: FERN-121
 
  Recent
- ○ FERN-126  Keep the gift note when an address…    planned, coding comes…      3m ago   58k tokens
- ✓ FERN-121  Show the delivery date on the…         pull request #412           1h ago  1.2M tokens
- ✓ FERN-119  Round prices the same way in the…      no change needed            2h ago   96k tokens
-▎✗ FERN-117  Load the size chart without moving…    failed: the same test…      5h ago  802k tokens
- ✓ FERN-112  配送日を商品ページに表示する           pull request #398 merged    1d ago  377k tokens
-
-
+ ○ FERN-126  Keep the gift note when an address changes             planned    3m ago  40m
+ ✓ FERN-121  Show the delivery date on the product page             PR #412    1h ago  40m
+ ✓ FERN-119  Round prices the same way in the cart and at checkout  no change  2h ago  40m  3 runs
+▎✗ FERN-117  Load the size chart without moving the page            failed     5h ago  40m
+▎            The same test kept failing
+ ✓ FERN-112  配送日を商品ページに表示する                           merged     1d ago  40m
 
 
 
@@ -126,9 +250,9 @@
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────
 
- No tickets have run here yet. Assign one to yourself with the coderhelm
- label, and it shows up here as soon as it starts.
-
+ This Mac is ready. Nothing is running and nothing waits for you.
+ No tickets have run here yet. Assign one to yourself with the coderhelm label, or start one here.
+ + start a ticket
 
 
 
@@ -183,7 +307,7 @@
 
  ⠋ Checking the types  12s
 ───────────────────────────────────────────────────────────────────────────────────────────────────
- up down pick   enter open   e open all   s say   t take over   x cancel   esc back   ? help
+ up down pick   enter open   e open all   s say   i interrupt   t take over   esc back   ? help
 == typing
  FERN-128  Let shoppers save a cart for later                                               12m 00s
  ⠋ Coding · fernway/shop · 416k tokens on your Claude plan · 800k reread from cache
@@ -267,11 +391,11 @@
  ● Reviewing                                                            in CoderHelm's cloud · shop
 
  Recent
- ○ FERN-126  Keep the gift note when an address…    planned, coding comes…      3m ago   58k tokens
- ✓ FERN-121  Show the delivery date on the…         pull request #412           1h ago  1.2M tokens
- ✓ FERN-119  Round prices the same way in the…      no change needed            2h ago   96k tokens
- ✗ FERN-117  Load the size chart without moving…    failed: the same test…      5h ago  802k tokens
- ✓ FERN-112  配送日を商品ページに表示する           pull request #398 merged    1d ago  377k tokens
+ ○ FERN-126  Keep the gift note when an address changes             planned    3m ago  40m
+ ✓ FERN-121  Show the delivery date on the product page             PR #412    1h ago  40m
+ ✓ FERN-119  Round prices the same way in the cart and at checkout  no change  2h ago  40m
+ ✗ FERN-117  Load the size chart without moving the page            failed     5h ago  40m
+ ✓ FERN-112  配送日を商品ページに表示する                           merged     1d ago  40m
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────
  Cancel FERN-131? The run ends and can't go on. Work it hasn't sent yet is kept as a patch on this

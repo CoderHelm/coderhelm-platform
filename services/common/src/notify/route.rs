@@ -79,9 +79,8 @@ pub fn kind_of(what: &str) -> Option<Kind> {
         "alert" | "alert_pr" | "alert_no_change" | "log_incident" => Kind::Alert,
         // A person has to act.
         "merge_gate_wait" | "webhook_disabled" | "knowledge sign-in" | "plugin review"
-        | "aws_permissions" | "agent approval" | "review_reminder" | "release_notes" => {
-            Kind::Action
-        }
+        | "aws_permissions" | "agent approval" | "review_reminder" | "release_notes"
+        | "after_deploy" => Kind::Action,
         // News.
         "log_fix_pr" | "log_fix_pr_closed" | "findings" | "agent notice" => Kind::Update,
         // Security cards are an alert or an update by tier and stage

@@ -49,10 +49,10 @@ async fn release(state: &WorkerState, msg: &ForYouRevertMessage) {
 }
 
 pub fn cause_of(s: &str) -> Cause {
-    if s == "main_red" {
-        Cause::MainRed
-    } else {
-        Cause::DeployFailed
+    match s {
+        "main_red" => Cause::MainRed,
+        "got_worse" => Cause::GotWorse,
+        _ => Cause::DeployFailed,
     }
 }
 
@@ -150,6 +150,9 @@ mod tests {
     fn the_cause_decides_the_words_of_the_pull_request() {
         assert!(matches!(cause_of("main_red"), Cause::MainRed));
         assert!(matches!(cause_of("deploy_failed"), Cause::DeployFailed));
+        assert!(matches!(cause_of("got_worse"), Cause::GotWorse));
+        let body = deploy_revert::body(412, "b2b2b2b2c3", &Cause::GotWorse, &[], &[], "");
+        assert!(body.contains("timing alone does not show"), "{body}");
         let body = deploy_revert::body(412, "b2b2b2b2c3", &Cause::MainRed, &[], &[], "");
         assert!(body.contains("default branch turned red"), "{body}");
     }

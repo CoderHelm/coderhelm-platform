@@ -315,7 +315,8 @@ pub fn ensure_clone(
         if let Some(parent) = dir.parent() {
             home::private_dir(parent).map_err(|_| GitError { class: "failed" })?;
         }
-        home::remove(&dir);
+        // No repository, so no copy's commits.
+        home::remove_now(&dir);
         let mut c = cmd(None);
         c.args([
             "clone",
@@ -328,7 +329,7 @@ pub fn ensure_clone(
         pass.apply(&mut c);
         if let Err(e) = run_moving(c) {
             // Half a clone would be taken for a whole one next time.
-            home::remove(&dir);
+            home::remove_now(&dir);
             return Err(e);
         }
     }
@@ -380,6 +381,9 @@ pub fn add_worktree(
     branch: &str,
     base_sha: &str,
 ) -> Result<(), GitError> {
+    if crate::handover::keeps(worktree) {
+        return Err(GitError { class: "failed" });
+    }
     let _ = remove_worktree(clone, worktree);
     if let Some(parent) = worktree.parent() {
         home::private_dir(parent).map_err(|_| GitError { class: "failed" })?;
@@ -393,6 +397,9 @@ pub fn add_worktree(
 }
 
 pub fn remove_worktree(clone: &Path, worktree: &Path) -> Result<(), GitError> {
+    if crate::handover::keeps(worktree) {
+        return Err(GitError { class: "failed" });
+    }
     let wt = worktree.to_string_lossy().to_string();
     let r = out(clone, &["worktree", "remove", "--force", &wt]);
     home::remove(worktree);

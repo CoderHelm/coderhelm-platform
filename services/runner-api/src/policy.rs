@@ -237,7 +237,10 @@ pub struct LocalRunsPolicy {
 }
 
 /// The defaults [`LocalRunsPolicy::defaults`] names now.
-pub const DEFAULTS: u32 = 2;
+///
+/// - 2: capabilities are on, work waits for the machine.
+/// - 3: people's own setup and every MCP server they set up are on.
+pub const DEFAULTS: u32 = 3;
 
 /// A switch that lets runs do more. On unless an admin turns it off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -402,7 +405,7 @@ impl LocalRunsPolicy {
     /// "wait 10 minutes, then the cloud" was the old default too: it reads
     /// as waiting for the machine. Idempotent.
     pub fn upgraded(mut self) -> Self {
-        if self.defaults < DEFAULTS {
+        if self.defaults < 2 {
             for c in Capability::ALL {
                 if !c.was_off_by_default()
                     || self.capability(c)
@@ -426,8 +429,8 @@ impl LocalRunsPolicy {
             {
                 self.fallback = Fallback::Wait;
             }
-            self.defaults = DEFAULTS;
         }
+        self.defaults = DEFAULTS;
         let on: Vec<Capability> = Capability::ALL
             .into_iter()
             .filter(|c| self.capability(*c))

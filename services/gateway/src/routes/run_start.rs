@@ -72,12 +72,12 @@ pub fn parse_ticket(raw: &str) -> Option<TicketRef> {
 
 #[derive(Deserialize)]
 pub struct StartBody {
-    ticket: String,
+    pub(crate) ticket: String,
     /// Where this run goes: `cloud`, or `machine:<device id>` (an admin's
     /// pick, or the machine's owner's, with its owner's consent). Absent:
     /// the team's "Where work runs".
     #[serde(default, rename = "where")]
-    run_where: Option<String>,
+    pub(crate) run_where: Option<String>,
 }
 
 /// What the gate's answer means for a person asking.

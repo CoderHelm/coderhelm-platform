@@ -754,6 +754,7 @@ async fn a_renewed_token_keeps_the_one_repository_coderhelm_chose() {
         epoch: 1,
         acked_seq: 0,
         alive: true,
+        interrupted: false,
     }];
     let (_, v) = poll(&state, &tok, b).await;
     assert_eq!(v["leases"][0]["verdict"], "held", "{v}");
@@ -832,6 +833,7 @@ async fn a_stale_epoch_is_refused_everywhere_after_a_take_over() {
         epoch: 1,
         acked_seq: 0,
         alive: true,
+        interrupted: false,
     }];
     let (_, v) = poll(&state, &tok, b).await;
     assert_eq!(v["leases"][0]["verdict"], "epoch_moved", "{v}");

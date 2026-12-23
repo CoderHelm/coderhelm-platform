@@ -35,7 +35,7 @@ pub fn take(wait: Duration) -> std::io::Result<Option<Turn>> {
     take_at(&path(), wait)
 }
 
-fn take_at(p: &Path, wait: Duration) -> std::io::Result<Option<Turn>> {
+pub(crate) fn take_at(p: &Path, wait: Duration) -> std::io::Result<Option<Turn>> {
     let until = Instant::now() + wait;
     loop {
         if let Some(dir) = p.parent() {

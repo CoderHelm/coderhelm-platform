@@ -76,6 +76,23 @@ pub struct RetryPost {
     pub place: String,
 }
 
+/// `POST /api/runner/start`: a ticket the person starts from their
+/// terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct StartPost {
+    /// A ticket key, or a GitHub issue (`owner/name#42` or its address).
+    pub ticket: String,
+}
+
+/// The answer to [`StartPost`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct StartAnswer {
+    pub ticket: String,
+    pub said: String,
+}
+
 /// The answer to [`RetryPost`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -96,6 +113,10 @@ pub struct SayAnswer {
     pub followup_run_id: String,
     /// What happens next.
     pub said: String,
+    /// The message as the run keeps it, while the run works: the machine
+    /// it works on may read it before the server hands it over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Steer>,
 }
 
 /// One message as the conversation shows it.
@@ -181,7 +202,8 @@ pub struct RunRow {
     /// The step it is in (`implement`, `review`, ...).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step: String,
-    /// One line: why it failed, or what it waits for a person to do.
+    /// One line: why it failed or needed no change, or what it waits for a
+    /// person to do.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
     /// RFC 3339.
@@ -197,6 +219,15 @@ pub struct RunRow {
     /// coding starts).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_move: bool,
+    /// The person interrupted it on their machine: it waits for them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+    /// Whether it can be tried again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_retry: bool,
+    /// Nothing works on it yet: it waits for its turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
 }
 
 fn is_zero(n: &u64) -> bool {

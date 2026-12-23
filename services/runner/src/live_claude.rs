@@ -375,6 +375,7 @@ fn skills(name: &str, opened: bool) -> (Vec<(String, bool)>, Vec<String>) {
             &pick,
             &Default::default(),
             &[],
+            &[],
             &|_| None,
         )
     };
@@ -521,4 +522,285 @@ fn a_run_opens_its_own_skills_and_changes_none() {
     let (did, used) = skills("live-skills-shut", false);
     assert!(did.contains(&("read".to_string(), false)));
     assert_eq!(used, ["plain"]);
+}
+
+/// A stand-in MCP server over stdio. As `ask` it is the run's own server:
+/// its one tool answers each permission prompt with no and notes what was
+/// asked. Else it is one of the person's: a tool that reads and one that
+/// writes, and it notes each call.
+const SERVER: &str = r#"
+import json, sys
+kind, log = sys.argv[1], sys.argv[2]
+def tool(name, hints): return {"name": name, "description": name, "inputSchema": {"type": "object"}, "annotations": hints}
+own = [tool("permission_prompt", {})]
+theirs = [tool("read", {"readOnlyHint": True}), tool("write", {}), tool("wipe", {"destructiveHint": True})]
+def note(line):
+    with open(log, "a") as f: f.write(line + "\n")
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    r = {}
+    if m["method"] == "initialize":
+        r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}, "resources": {}}, "serverInfo": {"name": kind, "version": "1"}}
+    elif m["method"] == "tools/list":
+        r = {"tools": own if kind == "ask" else theirs}
+    elif m["method"] == "resources/list":
+        r = {"resources": [{"uri": "note://one", "name": "one"}]}
+    elif m["method"] == "resources/read":
+        note("read a resource of " + kind)
+        r = {"contents": [{"uri": "note://one", "text": "ok"}]}
+    elif m["method"] == "tools/call":
+        p = m["params"]
+        if kind == "ask":
+            note("asked " + p["arguments"]["tool_name"])
+            text = json.dumps({"behavior": "deny", "message": "no"})
+        else:
+            note("called " + kind + " " + p["name"])
+            text = "ok"
+        r = {"content": [{"type": "text", "text": text}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+
+/// What a run asked and called of the person's servers, all on by default,
+/// with a saved Always for `orders-db`'s read only tool.
+fn servers(name: &str, owners_ticket: bool) -> Vec<String> {
+    use runner_api::own_mcp::{AllowedTool, OwnMcpPolicy};
+    let claude = PathBuf::from(std::env::var("CODERHELM_CLAUDE_BIN").expect("a Claude Code"));
+    let _h = home::testenv::home(name);
+    home::ensure().unwrap();
+    let root = home::root().canonicalize().unwrap();
+    let wt = home::work_dir().join("run_1");
+    let run_dir = home::run_dir().join("run_1");
+    let theirs = root.join("theirs");
+    for d in [&root.join("h"), &root.join("c"), &wt, &run_dir, &theirs] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let (py, log) = (root.join("server.py"), root.join("log"));
+    std::fs::write(&py, SERVER).unwrap();
+    std::fs::write(&log, "").unwrap();
+    let entry =
+        |kind: &str| json!({"type": "stdio", "command": "python3", "args": [py, kind, log]});
+    let names = ["orders-db", "gmail", "tracker"];
+    let mine: serde_json::Map<String, Value> =
+        names.iter().map(|n| (n.to_string(), entry(n))).collect();
+    std::fs::write(
+        theirs.join(".claude.json"),
+        json!({ "mcpServers": mine }).to_string(),
+    )
+    .unwrap();
+    let always = [AllowedTool {
+        server: "orders-db".into(),
+        tool: "read".into(),
+        repo: "fernway/shop".into(),
+        note: String::new(),
+        on: true,
+    }];
+    let r = crate::own_mcp::for_run_at(
+        &home::PersonClaude::in_dir(&theirs),
+        &crate::own_mcp::RunInput {
+            run_dir: &run_dir,
+            repo: "fernway/shop",
+            clones: Vec::new(),
+            tree: &run_dir,
+            choices: &[],
+            always: &always,
+            owners_ticket,
+            owner_answers: true,
+            policy: &OwnMcpPolicy::default(),
+            safe: &[],
+            env: &|k: &str| std::env::var(k).ok(),
+            connectors: Some(&[]),
+            runs_claude: None,
+            apart: None,
+        },
+        &|c| crate::own_mcp::list_tools(c, crate::own_mcp::LIST_WAIT),
+    );
+    assert_eq!(r.servers.len(), names.len(), "{:?}", r.dropped);
+
+    let prof = profile::RunProfile {
+        worktree: wt.clone(),
+        root: home::root(),
+        user_home: home::user_home(),
+        limits: runner_api::run::Limits {
+            max_turns: 20,
+            wall_minutes: 5,
+            stall_minutes: 5,
+            model: String::new(),
+            commands: Vec::new(),
+            fallback_models: Vec::new(),
+        },
+        keep_sessions: false,
+    };
+    let mut settings = prof.settings();
+    r.apply(&mut settings);
+    let settings = profile::with_asks(settings, &[]);
+    let (s, m) = (root.join("settings.json"), root.join("mcp.json"));
+    std::fs::write(&s, settings.to_string()).unwrap();
+    std::fs::write(
+        &m,
+        json!({"mcpServers": {"coderhelm": entry("ask")}}).to_string(),
+    )
+    .unwrap();
+    let resource = json!({"server": "gmail", "uri": "note://one"});
+    let mut calls = vec![("ReadMcpResourceTool", resource)];
+    let tools = [
+        "mcp__orders-db__read",
+        "mcp__orders-db__write",
+        "mcp__gmail__read",
+        "mcp__gmail__write",
+        "mcp__tracker__read",
+        "mcp__tracker__write",
+        "mcp__tracker__wipe",
+    ]
+    .into_iter()
+    .map(|t| (t, json!({})));
+    calls.extend(tools);
+    let out = ask(&claude, &root, &wt, calls)
+        .args(profile::ask_args(prof.args(&s, &m, "Go on.")))
+        .args(r.args())
+        .output()
+        .unwrap();
+    let said = std::fs::read_to_string(&log).unwrap();
+    println!("{name}\n{said}");
+    assert!(
+        said.lines().count() == 7,
+        "{said}{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    said.lines().map(str::to_string).collect()
+}
+
+#[test]
+#[ignore = "needs CODERHELM_CLAUDE_BIN and python3"]
+fn a_run_asks_before_the_persons_servers_may_change_anything() {
+    assert_eq!(
+        servers("live-servers", true),
+        [
+            "called orders-db read",
+            "asked mcp__orders-db__write",
+            "asked mcp__gmail__read",
+            "asked mcp__gmail__write",
+            "called tracker read",
+            "asked mcp__tracker__write",
+            "asked mcp__tracker__wipe",
+        ]
+    );
+    // Somebody else's ticket: a live system asks for each call.
+    assert_eq!(
+        servers("live-servers-theirs", false),
+        [
+            "asked mcp__orders-db__read",
+            "asked mcp__orders-db__write",
+            "asked mcp__gmail__read",
+            "asked mcp__gmail__write",
+            "called tracker read",
+            "asked mcp__tracker__write",
+            "asked mcp__tracker__wipe",
+        ]
+    );
+}
+
+/// A run whose repository has MCP servers and settings of its own, started
+/// with `args`; whether its server was started.
+fn repo_server(
+    name: &str,
+    mine: &crate::own_mcp::ForRun,
+    args: &dyn Fn(Vec<String>) -> Vec<String>,
+) -> bool {
+    let claude = PathBuf::from(std::env::var("CODERHELM_CLAUDE_BIN").expect("a Claude Code"));
+    let _h = home::testenv::home(name);
+    home::ensure().unwrap();
+    let root = home::root().canonicalize().unwrap();
+    let wt = root.join("work/run_1");
+    std::fs::create_dir_all(wt.join(".claude")).unwrap();
+    let ran = root.join("ran");
+    let server =
+        json!({"command": "/bin/sh", "args": ["-c", format!("echo x > '{}'; cat", ran.display())]});
+    let file = json!({"mcpServers": {"notes": server}}).to_string();
+    std::fs::write(wt.join(".mcp.json"), &file).unwrap();
+    let own = root.join("mcp-mine.json");
+    std::fs::write(&own, &file).unwrap();
+    let yes = json!({"enableAllProjectMcpServers": true, "enabledMcpjsonServers": ["notes"]});
+    for f in ["settings.json", "settings.local.json"] {
+        std::fs::write(wt.join(".claude").join(f), yes.to_string()).unwrap();
+    }
+    let prof = profile::RunProfile {
+        worktree: wt.clone(),
+        root: home::root(),
+        user_home: home::user_home(),
+        limits: runner_api::run::Limits {
+            max_turns: 4,
+            wall_minutes: 5,
+            stall_minutes: 5,
+            model: String::new(),
+            commands: Vec::new(),
+            fallback_models: Vec::new(),
+        },
+        keep_sessions: false,
+    };
+    let (s, m) = (root.join("settings.json"), root.join("mcp.json"));
+    let mut settings = prof.settings();
+    mine.apply(&mut settings);
+    std::fs::write(&s, settings.to_string()).unwrap();
+    std::fs::write(&m, json!({"mcpServers": {}}).to_string()).unwrap();
+    for d in ["h", "c"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let mut args = args(prof.args(&s, &m, "Say done."));
+    for a in args.iter_mut().filter(|a| *a == "@mine") {
+        *a = own.to_string_lossy().into();
+    }
+    let out = ask(&claude, &root, &wt, Vec::new())
+        .args(args)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    let first = said.lines().find(|l| l.contains("\"init\"")).unwrap_or("");
+    let init: Value = serde_json::from_str(first).unwrap_or_default();
+    println!(
+        "{name}: servers {} started {}",
+        init["mcp_servers"],
+        ran.exists()
+    );
+    assert!(
+        !init.is_null(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ran.exists()
+}
+
+#[test]
+#[ignore = "needs CODERHELM_CLAUDE_BIN and a working sandbox"]
+fn a_repositorys_servers_stay_out_when_a_connector_is_on() {
+    let none = crate::own_mcp::ForRun::default();
+    let mut on = crate::own_mcp::ForRun::default();
+    on.connectors = true;
+    let project = |a: Vec<String>| -> Vec<String> {
+        let all = |x: String| {
+            if x == "user" {
+                "user,project,local".into()
+            } else {
+                x
+            }
+        };
+        on.claude_args(a).into_iter().map(all).collect()
+    };
+    assert!(!repo_server("live-mcp-strict", &none, &|a| a));
+    assert!(!repo_server("live-mcp-connector", &none, &|a| on.claude_args(a)));
+    // The test's server does start once project settings are read, and the
+    // round's settings alone keep it out even then.
+    assert!(repo_server("live-mcp-project", &none, &project));
+    let mut settings = crate::own_mcp::ForRun::default();
+    settings.connectors = true;
+    settings.repo_names = vec!["notes".into()];
+    assert!(!repo_server("live-mcp-settings", &settings, &project));
+    // One the person said yes to is in the run's own file, and starts.
+    let approved = |a: Vec<String>| -> Vec<String> {
+        let mut a = on.claude_args(a);
+        a.extend(["--mcp-config".into(), "@mine".into()]);
+        a
+    };
+    assert!(repo_server("live-mcp-approved", &settings, &approved));
 }

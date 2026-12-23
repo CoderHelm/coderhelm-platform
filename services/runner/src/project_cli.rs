@@ -489,6 +489,9 @@ fn clean() -> i32 {
         before.saturating_sub(after)
     );
     let _ = Path::new("");
+    for p in crate::handover::copies() {
+        println!("Kept: {}, a copy you took over.", project::label(&p));
+    }
     0
 }
 

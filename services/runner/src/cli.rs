@@ -1,6 +1,7 @@
 //! The commands a person types.
 
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use runner_api::enrol::{EnrolStart, EnrolToken};
@@ -14,7 +15,7 @@ pub const HELP: &str =
     "coderhelm: runs your CoderHelm tickets on this machine with your own Claude Code.
 
 Start
-  coderhelm                     this machine's state and the next step
+  coderhelm                     every run of yours on one screen, live (watch is the same; --plain: as lines)
   coderhelm setup [--yes] [--plain] [--set setting=value]... [--scan-all] [--server URL] [--proxy URL] [--ca PATH]
                                 connect, and choose what runs here (Enter takes the defaults)
   coderhelm status [--json] [--follow] [--repo owner/name]
@@ -40,11 +41,16 @@ Settings
 
 Runs
   coderhelm runs [--json] [--here]   what runs here, what waits for your yes, and your team's runs
-  coderhelm say <run> \"...\"   tell a run what to do differently; it reads it at its next step
+  coderhelm say <run> \"...\"   tell a run what to do differently; it reads it at its next step (--now: at once)
   coderhelm attach [run]        look inside a run: its plan, its live log, and a word to it (q leaves; the run goes on)
+  coderhelm interrupt <run>     stop it where it is; its work is kept and it waits for you
+  coderhelm continue <run>      let an interrupted run go on
+  coderhelm diff <run>          what it changed so far
+  coderhelm show <run> [--json]   one run: its state, plan, question and changed files
+  coderhelm wait <run> [--for done|needs-me] [--timeout 30m]   come back when it ended or needs you
   coderhelm retry <run> [--here|--cloud] [--json]   try a run again that failed or was cancelled
   coderhelm cancel <run> [--yes] [--json]   end a run; it says first what that does
-  coderhelm start <ticket>      say yes to a ticket waiting to start here
+  coderhelm start <ticket>      start a ticket on this machine, or say yes to one that waits here
   coderhelm asks                what runs are asking you to allow
   coderhelm allow <ask> once|always|deny   answer one
   coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
@@ -216,13 +222,18 @@ fn connect(api: &Api, cfg: &mut home::Config) -> Result<(), String> {
             device_code: started.device_code.clone(),
         }) {
             Ok(t) => {
-                api.keep(&t)?;
-                cfg.device_id = t.device_id;
+                let same = crate::owner::settle(cfg, &t)?;
+                cfg.connected_to = cfg.server();
+                cfg.device_id = t.device_id.clone();
                 cfg.signin_ended = false;
-                cfg.team_id = t.team_id;
-                cfg.team_name = t.team_name;
-                cfg.person_name = t.person_name;
-                cfg.save().map_err(|e| e.to_string())?;
+                cfg.team_id = t.team_id.clone();
+                cfg.team_name = t.team_name.clone();
+                cfg.person_name = t.person_name.clone();
+                cfg.person_id = t.person_id.clone();
+                api.keep(&t, || cfg.save().map_err(|e| e.to_string()))?;
+                if same {
+                    unit::start();
+                }
                 println!("Connected as {} ({}).", cfg.person_name, cfg.team_name);
                 return Ok(());
             }
@@ -348,6 +359,10 @@ pub fn setup(args: &[String]) -> i32 {
         println!("{l}");
     }
     let mut cfg = home::Config::load();
+    if cfg.enrolled() && cfg.connected_to.is_empty() {
+        // Before `--server` says another one.
+        cfg.connected_to = cfg.server();
+    }
     if let Some(s) = flag(args, "--server") {
         cfg.server = s.trim_end_matches('/').to_string();
     }
@@ -743,6 +758,9 @@ pub fn status() -> i32 {
         for l in crate::unknown::lines(&s.unchecked) {
             say!("Couldn't check: {l}");
         }
+        for l in &s.servers_off {
+            say!("{l}");
+        }
     }
     if let Some(s) = s {
         for r in &s.runs {
@@ -820,8 +838,27 @@ pub fn start(args: &[String]) -> i32 {
             return ok;
         }
     }
-    println!("{}", say_yes(t));
-    0
+    // A ticket that waits here only needs the yes; any other is started.
+    let waits = crate::runs::list()
+        .iter()
+        .any(|e| e.state == "awaiting_start" && e.ticket.eq_ignore_ascii_case(t));
+    let remote = crate::steer_cli::remote_of(&home::Config::load());
+    let (Some(r), false) = (remote, waits) else {
+        println!("{}", say_yes(t));
+        return 0;
+    };
+    match r.start(t) {
+        Ok(a) => {
+            // The yes for its offer, for who asks before each start.
+            say_yes(t);
+            println!("{}", a.said);
+            0
+        }
+        Err(why) => {
+            eprintln!("{why}");
+            5
+        }
+    }
 }
 
 fn yes_file(ticket: &str) -> std::path::PathBuf {
@@ -1215,11 +1252,35 @@ fn remove_path_lines() {
     }
 }
 
-pub fn uninstall() -> i32 {
+/// Lists the copies people took over, whatever is in them, and answers
+/// whether they may be deleted: `yes` said so already, or `ask` does.
+fn copies_may_go(copies: &[PathBuf], yes: bool, ask: impl FnOnce() -> bool) -> bool {
+    if copies.is_empty() {
+        return true;
+    }
+    println!("You took these over. Your work in them may be only here:");
+    for p in copies {
+        println!("  {}", p.display());
+    }
+    if yes || ask() {
+        return true;
+    }
+    println!("Nothing was changed. Give them back, or copy what you need out of those folders first. To delete them too: coderhelm uninstall --yes");
+    false
+}
+
+pub fn uninstall(args: &[String]) -> i32 {
     // A development build never uninstalls the person's real CoderHelm
     // (its folder, login item, PATH lines): only a throwaway home.
     if let Err(why) = home::guard_dev("coderhelm uninstall", true) {
         eprintln!("{why}.");
+        return 1;
+    }
+    // Before anything is touched: a person's work in a copy they took over
+    // may be nowhere else.
+    let yes = args.iter().any(|a| a == "--yes" || a == "-y");
+    let asked = || interactive(args) && ask("Delete them too? [y/N] ").eq_ignore_ascii_case("y");
+    if !copies_may_go(&crate::handover::copies(), yes, asked) {
         return 1;
     }
     unit::uninstall();
@@ -1631,6 +1692,30 @@ mod tests {
             !l.contains("Remove it") && !l.contains("Your machine"),
             "{l}"
         );
+    }
+
+    #[test]
+    fn uninstall_asks_before_a_copy_somebody_took_over_goes() {
+        let _h = home::testenv::home("unasks");
+        home::ensure().unwrap();
+        let copy = home::work_dir().join("run_8");
+        std::fs::create_dir_all(&copy).unwrap();
+        let (shop, base) = ("larkspur/shop", "0".repeat(40));
+        let none = || panic!("nothing to ask about");
+        assert!(copies_may_go(&crate::handover::copies(), false, none));
+        crate::handover::keep("run_8", "SHOP-8", shop, 1, &base, &copy, "", false);
+        let mine = crate::handover::copies();
+        assert_eq!(mine, std::slice::from_ref(&copy));
+        for answer in [false, true] {
+            let mut asked = false;
+            let go = copies_may_go(&mine, false, || {
+                asked = true;
+                answer
+            });
+            assert_eq!((go, asked), (answer, true));
+        }
+        assert!(copies_may_go(&mine, true, || panic!("--yes was said")));
+        assert!(copy.is_dir());
     }
 
     #[test]

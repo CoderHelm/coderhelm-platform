@@ -68,7 +68,9 @@ pub fn make(c: &Claimed, run_root: &Path) -> Result<Vec<Copy>, &'static str> {
             return Err("R-CLONE-FAILED");
         };
         let wt = run_root.join(part_folder(&repos, &p.repo));
-        let branch = format!("coderhelm/{}", c.run_id);
+        // The run's folder's name, so a copy taken over keeps its branch.
+        let folder = run_root.file_name().unwrap_or_default().to_string_lossy();
+        let branch = format!("coderhelm/{folder}");
         if git::add_worktree(&clone, &wt, &branch, &p.base_sha).is_err() {
             remove(&out, true);
             return Err("R-WORKTREE");

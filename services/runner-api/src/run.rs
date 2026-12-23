@@ -84,10 +84,10 @@ pub enum RoundKind {
 }
 
 /// The first runner that settles a merge conflict.
-pub const CONFLICT_RUNNER: &str = "0.1.23";
+pub const CONFLICT_RUNNER: &str = "0.1.25";
 
 /// The first runner that takes a round which only checks ([`Brief::check_only`]).
-pub const CHECK_ONLY_RUNNER: &str = "0.1.23";
+pub const CHECK_ONLY_RUNNER: &str = "0.1.25";
 
 impl RoundKind {
     pub fn as_str(self) -> &'static str {
@@ -382,6 +382,10 @@ pub struct Claimed {
     /// ([`Brief::parts`], in its order).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub part_clones: Vec<CloneGrant>,
+    /// The machine's owner is the ticket's assignee and nobody else routed
+    /// it here. Absent (an older server): no.
+    #[serde(default)]
+    pub owners_ticket: bool,
 }
 
 /// How a round ended on the machine.

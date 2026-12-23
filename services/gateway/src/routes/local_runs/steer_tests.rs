@@ -122,6 +122,41 @@ async fn runs_say_how_they_went_whose_they_are_and_where() {
     assert_eq!(rows(&state, &tok, "", false).await.len(), 4);
 }
 
+/// Why a run needed no change, and whether one only waits for its turn.
+#[tokio::test]
+async fn a_run_says_why_nothing_changed_and_whether_it_waits_for_its_turn() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let why = |t: &str| json!(json!({"reason": t, "checks": []}).to_string());
+    put_run(
+        &f,
+        "RUN1",
+        "no_change",
+        &[("no_change", why("The total already shows.\nMore."))],
+    );
+    put_run(
+        &f,
+        "RUN2",
+        "covered_by_pr",
+        &[("covered_by", why("Another change adds it"))],
+    );
+    put_run(&f, "RUN3", "no_change", &[]);
+    let there = [
+        ("executor", json!("local")),
+        ("runner_machine", json!("Priya's MacBook")),
+    ];
+    let with = |state: &str| [&there[..], &[("local_state", json!(state))]].concat();
+    put_run(&f, "RUN4", "running", &with("queued"));
+    put_run(&f, "RUN5", "running", &with("running"));
+    put_run(&f, "RUN6", "pending", &[]);
+    let r = rows(&state, &tok, "RUN1,RUN2,RUN3,RUN4,RUN5,RUN6", false).await;
+    assert_eq!(r[0]["reason"], "The total already shows.");
+    assert_eq!(r[1]["reason"], "Another change adds it");
+    assert!(r[2]["reason"].is_null());
+    let waits: Vec<bool> = r.iter().map(|x| x["queued"] == true).collect();
+    assert_eq!(waits, [false, false, false, true, false, true]);
+}
+
 async fn cancel(state: &AppState, tok: &str, run: &str) -> (StatusCode, Value) {
     read(steer::cancel(State(state.clone()), bearer(tok), Path(run.into())).await).await
 }
@@ -175,6 +210,7 @@ async fn a_cancelled_run_ends_on_the_machine_too_and_is_never_offered_again() {
         epoch: 1,
         acked_seq: 0,
         alive: true,
+        interrupted: false,
     }];
     let (_, v) = poll(&state, &tok, b.clone()).await;
     assert_eq!(v["leases"][0]["verdict"], "held", "{v}");
@@ -293,6 +329,85 @@ async fn an_ended_run_is_tried_again_from_the_terminal_once() {
         "retried"
     );
     assert_eq!(retry("").await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn an_interrupted_run_waits_on_its_machine_and_never_goes_on_by_itself() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUNS3", "SHOP-502").await;
+    f.store.put(
+        "main",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("META")),
+            ("github_install_id", json!(7)),
+        ],
+    );
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let claim = super::runner::claim(
+        State(state.clone()),
+        bearer(&tok),
+        Path("RUNS3".into()),
+        Json(ClaimRequest { offer_id: offer }),
+    );
+    assert_eq!(read(claim.await).await.0, StatusCode::OK);
+    let held = |interrupted: bool| {
+        let mut b = beat();
+        b.held = vec![HeldRun {
+            run_id: "RUNS3".into(),
+            round: 1,
+            epoch: 1,
+            acked_seq: 0,
+            alive: true,
+            interrupted,
+        }];
+        b
+    };
+    // The run's page and the terminal say it waits, and that it goes on.
+    poll(&state, &tok, held(true)).await;
+    assert_eq!(
+        rows(&state, &tok, "RUNS3", false).await[0]["interrupted"],
+        true
+    );
+    poll(&state, &tok, held(false)).await;
+    assert!(rows(&state, &tok, "RUNS3", false).await[0]["interrupted"].is_null());
+
+    // The machine restarted while it waited: the round is offered to this
+    // machine again, only for a yes, and the cloud never takes it.
+    let done = super::runner::finish(
+        State(state.clone()),
+        bearer(&tok),
+        Path("RUNS3".into()),
+        Json(runner_api::run::FinishRequest {
+            round: 1,
+            epoch: 1,
+            outcome: runner_api::run::Outcome::Stopped,
+            code: "R-INTERRUPTED".into(),
+            resets_at: String::new(),
+            readiness: None,
+        }),
+    );
+    let (s, v) = read(done.await).await;
+    assert_eq!((s, &v["next"]), (StatusCode::OK, &json!("waiting")), "{v}");
+    let w = tables(&state)
+        .work(TEAM, PRIYA, "RUNS3")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(w.ask && w.fallback_at == 0 && w.hold_until == 0, "{w:?}");
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"][0]["ask"], true, "{v}");
+    let rec = tables(&state)
+        .run_local(TEAM, "RUNS3")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec.state,
+        Some(runner_api::machines::LocalState::AwaitingStart)
+    );
 }
 
 /// A command typed, or a key pressed on the screen, is the person using
