@@ -435,6 +435,10 @@ fn daemon_run(once: bool) -> i32 {
     let own_mcp: std::sync::Arc<std::sync::Mutex<Option<runner_api::own_mcp::OwnMcpInventory>>> =
         Default::default();
     let mut own_mcp_at: Option<Instant> = None;
+    // When the person last opened this machine's page, as listed for, and
+    // whether that listing is still to be made.
+    let mut listed_for: i64 = 0;
+    let mut look_now = false;
     let own_mcp_busy = std::sync::Arc::new(AtomicBool::new(false));
     // "How this repo runs on your machine": what the runner finds of each
     // repo's own project, every 10 minutes, off the poll's thread (a slow
@@ -563,6 +567,13 @@ fn daemon_run(once: bool) -> i32 {
         } else {
             slots.saturating_sub(held.len() as u32)
         };
+        // The person opened this machine's page: what it lists is read now.
+        if person.list_again > listed_for {
+            look_now = true;
+            listed_for = person.list_again;
+            own_setup_at = None;
+            own_mcp_at = None;
+        }
         if !team.own_setup.on {
             own_setup = None;
             own_setup_at = None;
@@ -580,10 +591,11 @@ fn daemon_run(once: bool) -> i32 {
             let clones = crate::own_mcp::known_clones(&person.projects);
             let safe = cfg.safe_env.clone();
             let policy = team.own_mcp.clone();
+            let now = std::mem::take(&mut look_now);
             let slot = own_mcp.clone();
             let busy = own_mcp_busy.clone();
             std::thread::spawn(move || {
-                let inv = crate::own_mcp::inventory(&clones, &safe, &policy);
+                let inv = crate::own_mcp::inventory(&clones, &safe, &policy, now);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(inv);
                 busy.store(false, Ordering::SeqCst);
             });

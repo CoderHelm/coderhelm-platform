@@ -1,9 +1,11 @@
 //! "Use my setup" (design 9): parts of the person's own Claude setup a
-//! run may use, one item at a time, per repository and per machine.
+//! run may use, per repository and per machine. Their own skills, helper
+//! agents, CLAUDE.md and tool versions (mise) are on until turned off
+//! ([`SetupOff`]).
 //!
 //! **Mirror, never overlay.** The runner never points a run at the
-//! person's real `~/.claude`. At each run it re-reads the items the person
-//! picked, scans them, and copies them into the run's own files: skills
+//! person's real `~/.claude`. At each run it re-reads the items that are
+//! on, scans them, and copies them into the run's own files: skills
 //! into a plugin folder the runner writes (no hooks, no MCP servers, no
 //! `bin/`), helper agents into `--agents` JSON, MCP servers into a second
 //! `--mcp-config` with allow rules for the chosen read-only tools and a
@@ -31,7 +33,7 @@ pub const SKILL_MAX_BYTES: u64 = 64 * 1024;
 /// The most all of a run's mirrored skills may weigh.
 pub const SKILLS_MAX_BYTES: u64 = 256 * 1024;
 /// The most items of one kind a person may pick for a repository.
-pub const PICKS_MAX: usize = 20;
+pub const PICKS_MAX: usize = 50;
 /// The most private host patterns an admin may list.
 pub const HOSTS_MAX: usize = 50;
 
@@ -62,7 +64,8 @@ fn default_kinds() -> Vec<SetupKind> {
 }
 
 /// The team's bounds: "People may use parts of their own Claude setup".
-/// On unless an admin turns it off; each person still picks each item.
+/// On unless an admin turns it off; each person turns off what they want
+/// kept out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SetupPolicy {
@@ -152,8 +155,8 @@ pub struct McpPick {
     pub tools: Vec<String>,
 }
 
-/// What a person lets runs of one repository use on one machine. All off
-/// by default.
+/// What a person lets runs of one repository use on one machine, once they
+/// saved it. A repository with nothing saved uses [`SetupOff::pick`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RepoSetup {
@@ -180,9 +183,31 @@ pub struct RepoSetup {
     /// The person's auto memory, read only.
     #[serde(default)]
     pub auto_memory: bool,
+    /// Saved before the person's own setup was on by default: runs use
+    /// these picks and the defaults ([`RepoSetup::joined`]). A new save
+    /// drops it. Set by the server
+    /// ([`crate::machines::PersonSettings::upgraded`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adds: bool,
 }
 
 impl RepoSetup {
+    /// These picks and `default`'s, each once.
+    pub fn joined(&self, default: &RepoSetup) -> RepoSetup {
+        let both = |a: &[String], b: &[String]| -> Vec<String> {
+            let more = b.iter().filter(|x| !a.contains(x));
+            a.iter().chain(more).cloned().collect()
+        };
+        RepoSetup {
+            skills: both(&self.skills, &default.skills),
+            agents: both(&self.agents, &default.agents),
+            claude_md: self.claude_md || default.claude_md,
+            toolchain_install: self.toolchain_install || default.toolchain_install,
+            adds: false,
+            ..self.clone()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         *self == RepoSetup::default()
     }
@@ -236,6 +261,7 @@ impl RepoSetup {
             toolchain_install: self.toolchain_install && p.allows(SetupKind::Toolchains),
             private_hosts: self.private_hosts && p.on && !p.private_hosts.is_empty(),
             auto_memory: self.auto_memory && p.allows(SetupKind::Memory),
+            adds: self.adds,
         }
     }
 
@@ -252,7 +278,7 @@ impl RepoSetup {
             || self.mcp.len() > PICKS_MAX
             || self.mcp.iter().any(|m| m.tools.len() > 50)
         {
-            return Some("Pick at most 20 of each kind for a repo.");
+            return Some("Pick at most 50 of each kind for a repo.");
         }
         if !self.skills.iter().all(name_ok)
             || !self.agents.iter().all(name_ok)
@@ -268,6 +294,90 @@ impl RepoSetup {
             return Some("That MCP server or tool isn't one the runner listed.");
         }
         None
+    }
+}
+
+/// What a person keeps out of every run on one machine. Runs use their own
+/// skills, helper agents, CLAUDE.md and tool versions (mise) unless
+/// something is off here or for the repository. Scripts, plugins' items,
+/// auto memory and hosts stay off until picked.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SetupOff {
+    /// No skill at all.
+    #[serde(default)]
+    pub skills: bool,
+    /// No helper agent at all.
+    #[serde(default)]
+    pub agents: bool,
+    #[serde(default)]
+    pub claude_md: bool,
+    /// No tool versions installed with mise.
+    #[serde(default)]
+    pub toolchains: bool,
+    /// Skills kept out, by id (`user:release-notes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_ids: Vec<String>,
+    /// Helper agents kept out, by id. A skill and an agent may share one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_ids: Vec<String>,
+}
+
+/// The most items of one kind a person may keep out of every run on one
+/// machine.
+pub const OFF_MAX: usize = 200;
+
+impl SetupOff {
+    /// What runs of a repository with nothing saved use, of the skills and
+    /// helper agents on the machine: the person's own, never a plugin's.
+    pub fn pick(&self, skills: &[String], agents: &[String]) -> RepoSetup {
+        let own = |ids: &[String]| -> Vec<String> {
+            ids.iter()
+                .filter(|i| i.starts_with("user:"))
+                .cloned()
+                .collect()
+        };
+        self.cut(&RepoSetup {
+            skills: own(skills),
+            agents: own(agents),
+            claude_md: true,
+            toolchain_install: true,
+            ..RepoSetup::default()
+        })
+    }
+
+    /// `p` without what is off on every repository.
+    pub fn cut(&self, p: &RepoSetup) -> RepoSetup {
+        let keep = |off: bool, out: &[String], ids: &[String]| -> Vec<String> {
+            ids.iter()
+                .filter(|i| !off && !out.contains(i))
+                .cloned()
+                .collect()
+        };
+        RepoSetup {
+            skills: keep(self.skills, &self.skill_ids, &p.skills),
+            skill_scripts: keep(self.skills, &self.skill_ids, &p.skill_scripts),
+            agents: keep(self.agents, &self.agent_ids, &p.agents),
+            claude_md: p.claude_md && !self.claude_md,
+            toolchain_install: p.toolchain_install && !self.toolchains,
+            ..p.clone()
+        }
+    }
+
+    /// Why it can't be saved.
+    pub fn invalid(&self) -> Option<&'static str> {
+        [&self.skill_ids, &self.agent_ids]
+            .iter()
+            .any(|ids| {
+                ids.len() > OFF_MAX
+                    || ids.iter().any(|s| {
+                        s.is_empty()
+                            || s.len() > 200
+                            || s.contains("..")
+                            || s.chars().any(char::is_control)
+                    })
+            })
+            .then_some("That item's name isn't one the runner listed.")
     }
 }
 
@@ -356,6 +466,11 @@ pub struct SetupInventory {
     pub toolchains: Vec<String>,
     #[serde(default)]
     pub mise: bool,
+    /// This runner uses the person's own skills, helper agents and
+    /// CLAUDE.md on a repository with nothing saved ([`SetupOff::pick`]).
+    /// An older one uses only what is saved.
+    #[serde(default)]
+    pub by_default: bool,
 }
 
 /// Why an MCP server isn't offered to a person, or `None` when it is.
@@ -499,9 +614,74 @@ fn within_run(tool: &str, run_allow: &[String]) -> bool {
     SAFE_TOOLS.contains(&tool) || run_allow.iter().any(|r| r == tool)
 }
 
-/// Text that runs a shell command when a skill loads (`` !`cmd` ``).
+/// Text that runs a shell command when a skill loads (`` !`cmd` ``, or a
+/// block that opens with `` ```! ``).
 pub fn has_shell_injection(text: &str) -> bool {
-    text.contains("!`")
+    text.contains("!`") || text.contains("```!")
+}
+
+/// A skill's `SKILL.md` as a run gets it: a header the runner writes, with
+/// the skill's name, its description and who may call it, and the text
+/// under the person's header as it is. Nothing else of that header reaches
+/// a run.
+pub fn skill_for_run(name: &str, text: &str) -> String {
+    let f = front(text);
+    let mut head = vec![("name", serde_json::json!(name).to_string())];
+    for key in ["description", "when_to_use", "argument-hint"] {
+        let said = header_text(text, key);
+        if !said.is_empty() {
+            head.push((key, serde_json::json!(said).to_string()));
+        }
+    }
+    for key in ["disable-model-invocation", "user-invocable"] {
+        if let Some(v @ ("true" | "false")) = f.keys.get(key).map(String::as_str) {
+            head.push((key, v.to_string()));
+        }
+    }
+    let lines: Vec<String> = head.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+    format!("---\n{}\n---\n\n{}", lines.join("\n"), f.body)
+}
+
+/// A header's text under `key` in one line of plain characters: what
+/// follows the key and the indented lines under it.
+fn header_text(text: &str, key: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut inside = false;
+    for line in text.trim_start_matches('\u{feff}').lines().skip(1) {
+        if line.trim() == "---" {
+            break;
+        }
+        if line.starts_with([' ', '\t']) {
+            if inside {
+                parts.push(line.trim());
+            }
+            continue;
+        }
+        let said = line.split_once(':').filter(|(k, _)| k.trim() == key);
+        inside = said.is_some();
+        if let Some((_, v)) = said {
+            // A block's marker (`>-`, `|`) isn't part of the text.
+            let v = v.trim();
+            if !matches!(v.trim_end_matches(['+', '-']), ">" | "|") {
+                parts.push(v);
+            }
+        }
+    }
+    let one: String = parts
+        .join(" ")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let one = one.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bare = ['"', '\'']
+        .iter()
+        .find_map(|q| one.strip_prefix(*q)?.strip_suffix(*q))
+        .unwrap_or(&one);
+    let mut out = bare.to_string();
+    while out.contains("---") {
+        out = out.replace("---", "-");
+    }
+    out.chars().take(1500).collect()
 }
 
 /// The scan of one skill (design 9.2): refused if its frontmatter has
@@ -536,6 +716,12 @@ pub fn scan_skill(
     }
     if texts.iter().any(|(_, t)| has_shell_injection(t)) {
         return Err(drop("it runs shell commands when it loads"));
+    }
+    if let Some((p, _)) = texts
+        .iter()
+        .find(|(_, t)| crate::scan::text_hit(t).is_some())
+    {
+        return Err(drop(&format!("its {p} holds what looks like a secret")));
     }
     Ok(())
 }
@@ -577,6 +763,9 @@ pub fn strip_agent(text: &str, run_allow: &[String]) -> Result<Agent, Dropped> {
     if text.len() as u64 > SKILL_MAX_BYTES {
         return Err(drop("it is larger than 64 KB"));
     }
+    if crate::scan::text_hit(text).is_some() {
+        return Err(drop("it holds what looks like a secret"));
+    }
     // `tools` absent means "every tool" to Claude Code: a mirrored agent
     // gets the safe ones only.
     let tools: Vec<String> = match f.keys.get("tools") {
@@ -603,6 +792,40 @@ pub fn strip_agent(text: &str, run_allow: &[String]) -> Result<Agent, Dropped> {
         tools,
         model,
     })
+}
+
+/// Whether a helper agent may keep the model its file names: one the
+/// round's own model or its fallbacks (`models`) cover, by id or by family
+/// (`sonnet`). `inherit` always.
+pub fn agent_model_ok(model: &str, models: &[String]) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    if m.is_empty() || m == "inherit" {
+        return true;
+    }
+    let family = matches!(m.as_str(), "opus" | "sonnet" | "haiku" | "fable");
+    models.iter().any(|x| {
+        let x = x.to_ascii_lowercase();
+        x == m || x.ends_with(&format!(".{m}")) || (family && x.contains(&m))
+    })
+}
+
+/// A person's CLAUDE.md as a run gets it: without the lines that look like
+/// they hold a secret, and how many those were. `None` when what is left
+/// still looks like it holds one (a key over several lines).
+pub fn claude_md_for_run(text: &str) -> Option<(String, usize)> {
+    let mut hidden = 0;
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            let hit = crate::scan::text_hit(l).is_some();
+            hidden += usize::from(hit);
+            !hit
+        })
+        .collect();
+    let kept = kept.join("\n");
+    crate::scan::text_hit(&kept)
+        .is_none()
+        .then_some((kept, hidden))
 }
 
 /// The `--agents` JSON for the mirrored agents. Only these four keys are
@@ -1012,6 +1235,84 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nothing_saved_means_the_persons_own_items_and_never_a_plugins() {
+        let ids = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        let skills = ids(&["user:release-notes", "user:steps", "plugin:tools:lint"]);
+        let agents = ids(&["user:steps", "plugin:tools:review"]);
+        let p = SetupOff::default().pick(&skills, &agents);
+        assert_eq!(p.skills, ids(&["user:release-notes", "user:steps"]));
+        assert_eq!(p.agents, ids(&["user:steps"]));
+        assert!(p.claude_md);
+        // What a person picks by hand stays picked by hand.
+        assert!(p.skill_scripts.is_empty() && p.mcp.is_empty());
+        assert!(!p.auto_memory && !p.private_hosts && !p.toolchain_install);
+
+        // One skill off; the helper agent of the same id stays.
+        let off = SetupOff {
+            skill_ids: ids(&["user:steps"]),
+            claude_md: true,
+            ..Default::default()
+        };
+        let q = off.pick(&skills, &agents);
+        assert_eq!(q.skills, ids(&["user:release-notes"]));
+        assert_eq!(q.agents, ids(&["user:steps"]));
+        assert!(!q.claude_md);
+        // Off everywhere wins over what a repository has saved.
+        let saved = RepoSetup {
+            skill_scripts: ids(&["user:steps"]),
+            private_hosts: true,
+            ..p
+        };
+        let cut = off.cut(&saved);
+        assert_eq!(cut.skills, ids(&["user:release-notes"]));
+        assert!(cut.skill_scripts.is_empty() && cut.private_hosts);
+
+        // The team's bounds win over the default.
+        let team = SetupPolicy {
+            kinds: vec![SetupKind::Skills],
+            ..Default::default()
+        };
+        let bound = q.within(&team, None);
+        assert!(!bound.skills.is_empty() && bound.agents.is_empty());
+        assert!(off.invalid().is_none());
+        let bad = SetupOff {
+            agent_ids: ids(&["user:../x"]),
+            ..Default::default()
+        };
+        assert!(bad.invalid().is_some());
+    }
+
+    #[test]
+    fn a_helper_agent_keeps_its_model_only_within_the_runs() {
+        let run = vec!["claude-opus-5-6".to_string(), "claude-sonnet-5".to_string()];
+        for ok in ["", "inherit", "sonnet", "Opus", "claude-sonnet-5"] {
+            assert!(agent_model_ok(ok, &run), "{ok}");
+        }
+        for no in ["haiku", "claude-opus-9", "claude"] {
+            assert!(!agent_model_ok(no, &run), "{no}");
+        }
+        assert!(agent_model_ok("inherit", &[]) && !agent_model_ok("opus", &[]));
+    }
+
+    #[test]
+    fn secret_looking_lines_never_reach_a_run() {
+        let token = format!("ghp_{}", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5");
+        let (kept, hidden) =
+            claude_md_for_run(&format!("Use pnpm.\nToken: {token}\nSmall commits.")).unwrap();
+        assert_eq!((kept.as_str(), hidden), ("Use pnpm.\nSmall commits.", 1));
+        let front = "---\nname: steps\ndescription: Ours\n---\n";
+        let files = [
+            ("SKILL.md".to_string(), format!("{front}Do it.")),
+            ("references/a.md".to_string(), format!("Use {token}")),
+        ];
+        let why = scan_skill("steps", &files, &[]).unwrap_err().why;
+        assert_eq!(why, "its references/a.md holds what looks like a secret");
+        let d = strip_agent(&format!("{front}Use {token}"), &[]).unwrap_err();
+        assert_eq!(d.item, "steps");
+        assert!(!d.why.contains(&token));
+    }
+
     fn inv() -> SetupInventory {
         SetupInventory {
             mcp: vec![
@@ -1384,5 +1685,49 @@ mod tests {
             ..Default::default()
         };
         assert!(up.invalid().is_some());
+    }
+
+    #[test]
+    fn a_run_reads_the_header_the_runner_writes() {
+        let text = "---\nname: other\ndescription: >-\n  Writes \"release\" notes\n  from --- the changelog\nwhen_to_use: 'On a release'\nmodel: opus\ncolor: red\nuser-invocable: false\ndisable-model-invocation: maybe\n---\n\nRead the changelog.\n";
+        assert_eq!(
+            skill_for_run("release-notes", text),
+            "---\nname: \"release-notes\"\ndescription: \"Writes \\\"release\\\" notes from - the changelog\"\nwhen_to_use: \"On a release\"\nuser-invocable: false\n---\n\n\nRead the changelog."
+        );
+        // No header: the whole text is the skill.
+        assert_eq!(
+            skill_for_run("notes", "Read it."),
+            "---\nname: \"notes\"\n---\n\nRead it."
+        );
+        // Only the keys above, however another one is written.
+        for extra in ["\"model\": opus", "model:\n  opus", "model: [\n  opus]"] {
+            let t = format!("---\n{extra}\ndescription: d\n---\nText");
+            assert_eq!(
+                skill_for_run("notes", &t),
+                "---\nname: \"notes\"\ndescription: \"d\"\n---\n\nText"
+            );
+        }
+        assert!(has_shell_injection("```!\ngit status\n```"));
+    }
+
+    #[test]
+    fn picks_saved_before_the_defaults_join_them() {
+        let mine = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let saved = RepoSetup {
+            skills: mine(&["plugin:kit:review", "user:notes"]),
+            auto_memory: true,
+            adds: true,
+            ..Default::default()
+        };
+        let default = SetupOff::default().pick(&mine(&["user:notes", "user:steps"]), &[]);
+        assert!(default.claude_md && default.toolchain_install);
+        let p = saved.joined(&default);
+        assert_eq!(p.skills, ["plugin:kit:review", "user:notes", "user:steps"]);
+        assert!(p.claude_md && p.toolchain_install && p.auto_memory && !p.adds);
+        let off = SetupOff {
+            toolchains: true,
+            ..Default::default()
+        };
+        assert!(!off.pick(&[], &[]).toolchain_install);
     }
 }

@@ -1846,6 +1846,40 @@
         }
       }
     },
+    "/api/local-runs/machines/{device_id}/look": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/machines/{device_id}/look`: the machine's owner\nopened its page, so its runner lists their connectors, servers and own\nsetup again at its next contact.",
+        "operationId": "look_at_machine",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "{looking: true}"
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/local-runs/machines/{device_id}/pause": {
       "post": {
         "tags": [
@@ -4263,6 +4297,17 @@
             },
             "description": "\"Use my MCP servers\": servers to turn on or off on the calling\nmachine."
           },
+          "setup_off": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupOff",
+                "description": "\"Use my setup\": what of the person's own setup no run on the calling\nmachine uses. The whole choice, not a change to it."
+              }
+            ]
+          },
           "mcp_reset": {
             "type": "array",
             "items": {
@@ -4329,6 +4374,10 @@
               "$ref": "#/components/schemas/CloneGrant"
             },
             "description": "A round across several repositories: one clone credential per part\n([`Brief::parts`], in its order)."
+          },
+          "owners_ticket": {
+            "type": "boolean",
+            "description": "The machine's owner is the ticket's assignee and nobody else routed\nit here. Absent (an older server): no."
           }
         }
       },
@@ -7269,6 +7318,15 @@
           "account"
         ]
       },
+      "McpState": {
+        "type": "string",
+        "description": "What keeps a server from working in runs just now.",
+        "enum": [
+          "needs_sign_in",
+          "unreachable",
+          "not_connected"
+        ]
+      },
       "McpTool": {
         "type": "object",
         "description": "One tool, by name, and what its author marked it.",
@@ -7800,6 +7858,17 @@
           "label": {
             "type": "string",
             "description": "The name as the person sees it, when it differs from `name`: a\nconnector's name on claude.ai (\"Google Drive\")."
+          },
+          "state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/McpState",
+                "description": "What keeps it from working just now, when the machine knows."
+              }
+            ]
           }
         }
       },
@@ -7983,7 +8052,7 @@
           },
           "setup": {
             "type": "object",
-            "description": "\"Use my setup\": per machine (device id), per repository\n(`owner/name`), what of the person's own setup runs may use. Off\nuntil they turn each item on.",
+            "description": "\"Use my setup\": per machine (device id), per repository\n(`owner/name`), what of the person's own setup runs may use. A\nrepository not here uses the person's own skills, helper agents and\nCLAUDE.md, but what [`Self::setup_off`] keeps out.",
             "additionalProperties": {
               "type": "object",
               "additionalProperties": {
@@ -7992,6 +8061,16 @@
               "propertyNames": {
                 "type": "string"
               }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "setup_off": {
+            "type": "object",
+            "description": "Per machine (device id), what of the person's own setup no run\nuses, whatever the repository.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SetupOff"
             },
             "propertyNames": {
               "type": "string"
@@ -8169,6 +8248,22 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "setup_off": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupOff",
+                "description": "What a repository not in `setup` uses: the person's own skills,\nhelper agents and CLAUDE.md, but what is off here. Absent: nothing\n(an older server, or a team that turned people's own setup off)."
+              }
+            ]
+          },
+          "list_again": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Epoch seconds the person last opened this machine's page: a later\none than the runner knows has it list the person's connectors,\nservers and own setup again. 0: never, or an older server."
           },
           "mcp": {
             "type": "array",
@@ -9595,7 +9690,7 @@
       },
       "RepoSetup": {
         "type": "object",
-        "description": "What a person lets runs of one repository use on one machine. All off\nby default.",
+        "description": "What a person lets runs of one repository use on one machine, once they\nsaved it. A repository with nothing saved uses [`SetupOff::pick`].",
         "properties": {
           "skills": {
             "type": "array",
@@ -9639,6 +9734,10 @@
           "auto_memory": {
             "type": "boolean",
             "description": "The person's auto memory, read only."
+          },
+          "adds": {
+            "type": "boolean",
+            "description": "Saved before the person's own setup was on by default: runs use\nthese picks and the defaults ([`RepoSetup::joined`]). A new save\ndrops it. Set by the server\n([`crate::machines::PersonSettings::upgraded`])."
           }
         }
       },
@@ -10539,6 +10638,21 @@
           "own_mcp": {
             "$ref": "#/components/schemas/OwnMcpPolicy",
             "description": "The team's bounds on them."
+          },
+          "own_setup": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupPolicy",
+                "description": "The team's bounds on people's own setup. Absent: an older server,\nwhich doesn't know [`Self::setup_off`]."
+              }
+            ]
+          },
+          "setup_off": {
+            "$ref": "#/components/schemas/SetupOff",
+            "description": "What of the person's own setup no run on this machine uses."
           }
         }
       },
@@ -10951,6 +11065,10 @@
           },
           "mise": {
             "type": "boolean"
+          },
+          "by_default": {
+            "type": "boolean",
+            "description": "This runner uses the person's own skills, helper agents and\nCLAUDE.md on a repository with nothing saved ([`SetupOff::pick`]).\nAn older one uses only what is saved."
           }
         }
       },
@@ -10966,9 +11084,44 @@
           "memory"
         ]
       },
+      "SetupOff": {
+        "type": "object",
+        "description": "What a person keeps out of every run on one machine. Runs use their own\nskills, helper agents, CLAUDE.md and tool versions (mise) unless\nsomething is off here or for the repository. Scripts, plugins' items,\nauto memory and hosts stay off until picked.",
+        "properties": {
+          "skills": {
+            "type": "boolean",
+            "description": "No skill at all."
+          },
+          "agents": {
+            "type": "boolean",
+            "description": "No helper agent at all."
+          },
+          "claude_md": {
+            "type": "boolean"
+          },
+          "toolchains": {
+            "type": "boolean",
+            "description": "No tool versions installed with mise."
+          },
+          "skill_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Skills kept out, by id (`user:release-notes`)."
+          },
+          "agent_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Helper agents kept out, by id. A skill and an agent may share one."
+          }
+        }
+      },
       "SetupPolicy": {
         "type": "object",
-        "description": "The team's bounds: \"People may use parts of their own Claude setup\".\nOn unless an admin turns it off; each person still picks each item.",
+        "description": "The team's bounds: \"People may use parts of their own Claude setup\".\nOn unless an admin turns it off; each person turns off what they want\nkept out.",
         "properties": {
           "on": {
             "type": "boolean"

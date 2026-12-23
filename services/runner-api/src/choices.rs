@@ -152,6 +152,10 @@ pub struct ChoicesPatch {
     /// machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<crate::own_mcp::McpChoice>,
+    /// "Use my setup": what of the person's own setup no run on the calling
+    /// machine uses. The whole choice, not a change to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_off: Option<crate::setup::SetupOff>,
     /// Servers to put back to their default on the calling machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_reset: Vec<String>,
@@ -244,6 +248,15 @@ impl ChoicesPatch {
             } else {
                 set.team_work.insert(device.to_string(), k);
             }
+        }
+        match &self.setup_off {
+            Some(o) if *o == Default::default() => {
+                set.setup_off.remove(device);
+            }
+            Some(o) => {
+                set.setup_off.insert(device.to_string(), o.clone());
+            }
+            None => {}
         }
         if self.mcp.is_empty() && self.mcp_reset.is_empty() {
             return;
@@ -368,6 +381,13 @@ pub struct RunnerSettings {
     /// The team's bounds on them.
     #[serde(default)]
     pub own_mcp: crate::own_mcp::OwnMcpPolicy,
+    /// The team's bounds on people's own setup. Absent: an older server,
+    /// which doesn't know [`Self::setup_off`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_setup: Option<crate::setup::SetupPolicy>,
+    /// What of the person's own setup no run on this machine uses.
+    #[serde(default)]
+    pub setup_off: crate::setup::SetupOff,
 }
 
 /// What kind of value a setting takes.

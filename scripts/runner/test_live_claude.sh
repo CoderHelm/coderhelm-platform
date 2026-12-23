@@ -42,7 +42,7 @@ try() {
 		exit 1
 	}
 	cat "$dir.log"
-	grep -q "2 passed" "$dir.log"
+	grep -q "3 passed" "$dir.log"
 }
 
 try "$1" 2.1.341 "$old"

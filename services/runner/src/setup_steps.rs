@@ -20,6 +20,7 @@ use runner_api::team_work::{self, WorkKind};
 
 use crate::form::{Answer, Cancelled, Opt, Ui};
 use crate::repos_cli::{screen_label, McpRow, Screen};
+use crate::setup::{OwnKind, OwnRow};
 
 /// What the steps need from the machine, so tests give stand-ins.
 pub struct Machine<'a> {
@@ -140,6 +141,11 @@ pub fn first_run(ui: &mut Ui, s: &mut Screen, m: &mut Machine, given: &[String])
         mcp_step(ui, &mut s.mcp, mac)?;
     }
 
+    // Their own skills, helper agents and CLAUDE.md.
+    if !s.own.is_empty() {
+        own_step(ui, &mut s.own, mac)?;
+    }
+
     // Notifications, with the OS's own prompt right away.
     let mut ending = Ending::Save;
     if !asked("notifications") {
@@ -175,16 +181,19 @@ pub fn first_run(ui: &mut Ui, s: &mut Screen, m: &mut Machine, given: &[String])
             1 => {
                 let words = s.plan_folder_words();
                 let mut mcp = std::mem::take(&mut s.mcp);
+                let mut own = std::mem::take(&mut s.own);
                 // Escape in the editor comes back here.
                 let _ = editor(
                     ui,
                     &mut s.choices,
                     &mut mcp,
+                    &mut own,
                     m,
                     &words,
                     "Back to the summary",
                 );
                 s.mcp = mcp;
+                s.own = own;
             }
             _ => return Err(Cancelled),
         }
@@ -212,6 +221,9 @@ pub fn review(s: &Screen, mac: &str) -> String {
     }
     if !s.mcp.is_empty() {
         lines.push(format!("Your MCP servers: {}", mcp_words(&s.mcp)));
+    }
+    if !s.own.is_empty() {
+        lines.push(format!("Your Claude setup: {}", own_words(&s.own)));
     }
     lines.join("\n")
 }
@@ -404,7 +416,7 @@ fn mcp_step(ui: &mut Ui, rows: &mut [McpRow], mac: &str) -> Answer<()> {
     let ticked: Vec<bool> = rows.iter().map(|r| r.on).collect();
     let on = ui.multiselect(
         &format!("Which of these can runs on this {mac} use?"),
-        "Tools marked read only run; every other tool asks you first. A connector's tools always ask first.",
+        "Tools marked read only run; every other tool asks you first. Each tool of a connector asks, and of a server that looks like a database, cloud administration, payments, email or chat.",
         &opts,
         &ticked,
     )?;
@@ -416,6 +428,67 @@ fn mcp_step(ui: &mut Ui, rows: &mut [McpRow], mac: &str) -> Answer<()> {
             } else {
                 "you turned it off".into()
             };
+        }
+    }
+    Ok(())
+}
+
+/// "2 skills, 1 helper agent and CLAUDE.md on; 1 off".
+fn own_words(rows: &[OwnRow]) -> String {
+    let n = |k: OwnKind| rows.iter().filter(|r| r.on && r.kind == k).count();
+    let mut on = Vec::new();
+    for (count, one, many) in [
+        (n(OwnKind::Skill), "skill", "skills"),
+        (n(OwnKind::Agent), "helper agent", "helper agents"),
+    ] {
+        match count {
+            0 => {}
+            1 => on.push(format!("1 {one}")),
+            c => on.push(format!("{c} {many}")),
+        }
+    }
+    if n(OwnKind::ClaudeMd) > 0 {
+        on.push("CLAUDE.md".into());
+    }
+    if n(OwnKind::Toolchains) > 0 {
+        on.push("mise".into());
+    }
+    let off = rows.iter().filter(|r| !r.on).count();
+    match (on.is_empty(), off) {
+        (true, _) => "none on".into(),
+        (false, 0) => format!("{} on", on.join(", ")),
+        (false, n) => format!("{} on; {n} off", on.join(", ")),
+    }
+}
+
+fn own_step(ui: &mut Ui, rows: &mut [OwnRow], mac: &str) -> Answer<()> {
+    let opts: Vec<Opt> = rows
+        .iter()
+        .map(|r| {
+            let what = match r.kind {
+                OwnKind::Skill => "skill",
+                OwnKind::Agent => "helper agent",
+                OwnKind::ClaudeMd => "your own notes",
+                OwnKind::Toolchains => "installs the versions a repo pins",
+            };
+            let o = Opt::new(&r.name).hint(what);
+            if r.refused.is_empty() {
+                o
+            } else {
+                o.locked(&r.refused)
+            }
+        })
+        .collect();
+    let ticked: Vec<bool> = rows.iter().map(|r| r.on).collect();
+    let on = ui.multiselect(
+        &format!("Which of your own Claude setup can runs on this {mac} use?"),
+        "Your team's rules win over it. Scripts, plugins and hooks stay out.",
+        &opts,
+        &ticked,
+    )?;
+    for (r, on) in rows.iter_mut().zip(on) {
+        if r.refused.is_empty() {
+            r.on = on;
         }
     }
     Ok(())
@@ -497,12 +570,14 @@ pub fn editor(
     ui: &mut Ui,
     c: &mut Choices,
     mcp: &mut [McpRow],
+    own: &mut [OwnRow],
     m: &mut Machine,
     folder_words: &str,
     leave: &str,
 ) -> Answer<bool> {
     let start = c.clone();
     let start_mcp: Vec<bool> = mcp.iter().map(|r| r.on).collect();
+    let start_own: Vec<bool> = own.iter().map(|r| r.on).collect();
     let mut at = 0usize;
     loop {
         let mut opts = vec![Opt::new(leave)];
@@ -517,6 +592,9 @@ pub fn editor(
         if !mcp.is_empty() {
             opts.push(Opt::new("Your MCP servers").hint(mcp_words(mcp)));
         }
+        if !own.is_empty() {
+            opts.push(Opt::new("Your Claude setup").hint(own_words(own)));
+        }
         at = ui.select(
             "Which setting?",
             "Enter changes one. Saved only when you leave from the first line.",
@@ -524,15 +602,20 @@ pub fn editor(
             at,
         )?;
         if at == 0 {
-            let changed = &start != c || mcp.iter().map(|r| r.on).ne(start_mcp.iter().copied());
+            let changed = &start != c
+                || mcp.iter().map(|r| r.on).ne(start_mcp.iter().copied())
+                || own.iter().map(|r| r.on).ne(start_own.iter().copied());
             return Ok(changed);
         }
         match SETTINGS.get(at - 1) {
             Some(set) => {
                 let _ = edit_one(ui, set, c, m);
             }
-            None => {
+            None if at == SETTINGS.len() + 1 && !mcp.is_empty() => {
                 let _ = mcp_step(ui, mcp, m.mac);
+            }
+            None => {
+                let _ = own_step(ui, own, m.mac);
             }
         }
     }
@@ -899,6 +982,7 @@ mod tests {
                 &mut ui,
                 &mut c,
                 &mut [],
+                &mut [],
                 &mut m,
                 "~/code (picked)",
                 "Save and leave",
@@ -907,6 +991,40 @@ mod tests {
         assert_eq!(r, Err(Cancelled));
         // The caller keeps its own copy: `c` changed, the saved one didn't.
         assert_ne!(c, start);
+    }
+
+    #[test]
+    fn setup_lists_the_persons_own_items_by_name_with_a_switch_each() {
+        let row = |kind, name: &str, refused: &str| OwnRow {
+            kind,
+            id: format!("user:{name}"),
+            name: name.into(),
+            on: refused.is_empty(),
+            was: refused.is_empty(),
+            refused: refused.into(),
+        };
+        let mut rows = vec![
+            row(OwnKind::Skill, "release-notes", ""),
+            row(OwnKind::Skill, "hooky", "it has hooks"),
+            row(OwnKind::Agent, "tester", ""),
+            row(OwnKind::ClaudeMd, "CLAUDE.md", ""),
+        ];
+        assert_eq!(
+            own_words(&rows),
+            "1 skill, 1 helper agent, CLAUDE.md on; 1 off"
+        );
+        let mut script = Script::keys(&[Space, Down, Space, Enter]);
+        let mut out = Vec::new();
+        {
+            let mut ui = Ui::new(&mut script, &mut out, Look::test());
+            own_step(&mut ui, &mut rows, "Mac").unwrap();
+        }
+        let on: Vec<bool> = rows.iter().map(|r| r.on).collect();
+        assert_eq!(on, [false, false, true, true]);
+        let out = String::from_utf8_lossy(&out);
+        for said in ["release-notes", "it has hooks", "tester", "CLAUDE.md"] {
+            assert!(out.contains(said), "{said}: {out}");
+        }
     }
 
     #[test]
@@ -1081,7 +1199,7 @@ mod tests {
             "larkspur/checkout's .mcp.json: ",
             "What runs on this Mac get:",
             "From your Claude account: none",
-            "From this repository: design-tokens, preview on",
+            "From this repository: design-tokens on; preview off",
         ] {
             assert!(out.contains(line), "{line} isn't shown:\n{out}");
         }
@@ -1089,8 +1207,10 @@ mod tests {
         let preview = s.mcp.iter().find(|r| r.name == "preview").unwrap();
         assert_eq!(preview.why, runner_api::own_mcp::PROJECT_NOT_USED_WHY);
         assert_eq!(preview.kind, McpScope::Project);
-        // Every one ticked: none is the team's or production's to keep off.
-        assert!(s.mcp.iter().all(|r| r.on), "{:?}", s.mcp);
+        // Every one the person set up or approved is ticked.
+        assert!(!preview.on);
+        let on = s.mcp.iter().filter(|r| r.on).count();
+        assert_eq!(on, s.mcp.len() - 1, "{:?}", s.mcp);
         assert_eq!(s.mcp.len(), 5);
     }
 

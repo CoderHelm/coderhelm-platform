@@ -391,6 +391,16 @@ pub struct PersonState {
     /// team's bounds.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub setup: std::collections::BTreeMap<String, crate::setup::RepoSetup>,
+    /// What a repository not in `setup` uses: the person's own skills,
+    /// helper agents and CLAUDE.md, but what is off here. Absent: nothing
+    /// (an older server, or a team that turned people's own setup off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_off: Option<crate::setup::SetupOff>,
+    /// Epoch seconds the person last opened this machine's page: a later
+    /// one than the runner knows has it list the person's connectors,
+    /// servers and own setup again. 0: never, or an older server.
+    #[serde(default)]
+    pub list_again: i64,
     /// "Use my MCP servers": the person's on and off for this machine's
     /// servers (none: each server's default).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

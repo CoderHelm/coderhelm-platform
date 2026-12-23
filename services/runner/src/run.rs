@@ -1087,6 +1087,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             clones,
             choices: &ctx.person.mcp,
             always: &ctx.person.allowed_tools,
+            owners_ticket: c.owners_ticket,
             policy: &ctx.team.own_mcp,
             safe: &ctx.cfg.safe_env,
             env: &env,
@@ -1254,26 +1255,39 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let own_pick = if plan_round {
         Default::default()
     } else {
-        ctx.person
+        // A repository with nothing saved uses the person's own skills,
+        // helper agents and CLAUDE.md, but what they turned off.
+        let saved = ctx
+            .person
             .setup
-            .get(&b.repo)
-            .cloned()
-            .map(|mut p| {
-                p.mcp.clear();
-                p
-            })
-            .unwrap_or_default()
+            .iter()
+            .find(|(r, _)| r.eq_ignore_ascii_case(&b.repo))
+            .map(|(_, p)| p.clone());
+        let mut p = match (saved, &ctx.person.setup_off) {
+            (Some(p), Some(off)) if p.adds => p.joined(&setup::default_pick(off)),
+            (Some(p), _) => p,
+            (None, Some(off)) => setup::default_pick(off),
+            (None, None) => Default::default(),
+        };
+        p.mcp.clear();
+        p
     };
     let own = if own_pick.is_empty() {
         setup::Mirrored::default()
     } else {
         let (run_allow, _) = profile::command_rules(&prof.limits.commands);
+        let models: Vec<String> = std::iter::once(&prof.limits.model)
+            .chain(&prof.limits.fallback_models)
+            .filter(|m| !m.is_empty())
+            .cloned()
+            .collect();
         setup::mirror(
             &run_dir,
             &b.repo,
             &own_pick,
             &ctx.team.own_setup,
             &run_allow,
+            &models,
         )
     };
     // Where package managers keep what the session downloads.
@@ -2118,6 +2132,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         review::ReviewEnd::Skipped("R-REVIEW-OFF")
     };
     end.upload = review::upload_after_review(end.upload, &review_end);
+    if own_usage.listed {
+        crate::own_mcp::keep_states(&mine.servers, &own_usage.failed);
+    }
     let own_items = own_evidence::items(
         c.round,
         match &review_end {

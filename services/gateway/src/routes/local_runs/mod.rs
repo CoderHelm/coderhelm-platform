@@ -142,6 +142,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "dash::pause_machine",
     ),
     (
+        "POST",
+        "/local-runs/machines/:device_id/look",
+        "dash::look_at_machine",
+    ),
+    (
         "DELETE",
         "/local-runs/machines/:device_id",
         "dash::remove_machine",

@@ -1,5 +1,5 @@
 //! "Use my MCP servers": the person's own MCP servers in runs on their
-//! machine, on by default for the common, safe ones.
+//! machine, on by default.
 //!
 //! **What the runner reads.** The servers Claude Code would load for the
 //! repository: user scope (`~/.claude.json`, `mcpServers`), local scope
@@ -20,19 +20,21 @@
 //!
 //! - **Off** when its settings name production (the runner's production
 //!   check), when Claude Code itself doesn't load it for the repository (a
-//!   project server the person hasn't approved, or turned off), when it signs
-//!   in through Claude Code (runs keep their own sign-ins), when one of its
-//!   tools is marked destructive, and when it looks like a server that writes
-//!   to live systems (a database, cloud administration, payments, email or
-//!   chat) and nothing says it only reads.
-//! - **On** otherwise: every tool marked read only, a server the person set
-//!   up for this repository, a name that says it only reads, and any other
-//!   server whose tools ask first.
+//!   project server the person hasn't approved, or turned off), when it is a
+//!   connector that isn't connected, and when it has CoderHelm's own name
+//!   ([`reserved`]).
+//! - **On** otherwise, also a server that can change or delete things: what
+//!   isn't marked read only asks first.
 //!
 //! **What a run may call.** A tool its server marks read only
 //! (`readOnlyHint: true`, and not `destructiveHint: true`) is allowed.
 //! Every other tool goes to the person as an ask (Allow once, Always in this
-//! repo, Deny): nothing writes without a yes ([`tool_rules`]).
+//! repo, Deny): nothing writes without a yes ([`tool_rules`]). A server
+//! that looks like a live system (a database, cloud administration,
+//! payments, email or chat) and is on only by default asks for its read
+//! only tools as well, and on a ticket that isn't the machine owner's own
+//! each of its calls asks, whatever was saved ([`Ticket`]). Only the
+//! machine's owner answers.
 
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +47,8 @@ pub const MIN_SAFE_VERSION: &str = "0.1.14";
 
 /// The most servers a machine reports.
 pub const SERVERS_MAX: usize = 40;
+/// The most servers and connectors one run takes.
+pub const RUN_MAX: usize = 20;
 /// The most tools reported per server.
 pub const TOOLS_MAX: usize = 80;
 
@@ -145,6 +149,20 @@ impl McpTool {
     }
 }
 
+/// What keeps a server from working in runs just now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum McpState {
+    /// It signs in through Claude Code and isn't signed in for runs, as far
+    /// as the machine knows.
+    NeedsSignIn,
+    /// It didn't answer when it was last asked.
+    Unreachable,
+    /// A connector the person hasn't connected on claude.ai.
+    NotConnected,
+}
+
 /// One of the person's servers, as the machine reports it: names and
 /// annotations, never a value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +188,9 @@ pub struct OwnServer {
     /// connector's name on claude.ai ("Google Drive").
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// What keeps it from working just now, when the machine knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<McpState>,
 }
 
 impl OwnServer {
@@ -300,6 +321,19 @@ impl OwnMcpPolicy {
     }
 }
 
+/// CoderHelm's own server in every run, whose name no other server has.
+pub const OWN_NAME: &str = "coderhelm";
+
+/// Why a server with CoderHelm's own name is off.
+pub const RESERVED_WHY: &str =
+    "runs keep the name coderhelm for CoderHelm's own tools; rename it to use it in runs";
+
+/// A name that reads as CoderHelm's own server.
+pub fn reserved(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == OWN_NAME || n.starts_with("coderhelm__")
+}
+
 /// An MCP server or tool name as Claude Code writes it in a rule.
 pub fn server_name_ok(n: &str) -> bool {
     crate::setup::server_name_ok(n)
@@ -309,6 +343,9 @@ pub fn server_name_ok(n: &str) -> bool {
 pub fn decide(s: &OwnServer, choices: &[McpChoice], policy: &OwnMcpPolicy) -> (bool, String) {
     if let Some(why) = policy.refuses(&s.name) {
         return (false, why);
+    }
+    if reserved(&s.name) {
+        return (false, RESERVED_WHY.into());
     }
     match choices.iter().find(|c| c.server == s.name) {
         Some(c) if c.on => (true, "you turned it on".into()),
@@ -336,9 +373,11 @@ pub struct Facts<'a> {
     /// For a connector: claude.ai says it is connected (`Some(true)`), not
     /// connected or needing a sign in (`Some(false)`), or nothing.
     pub connected: Option<bool>,
+    /// For a connector: claude.ai couldn't reach it when it was listed.
+    pub unreachable: bool,
 }
 
-/// Kinds of servers that write to live systems.
+/// Kinds of live systems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Writes {
     Database,
@@ -450,47 +489,6 @@ const READ_ONLY_WORDS: &[&str] = &[
     "docs",
 ];
 
-/// First words of tool names that change things.
-const WRITE_VERBS: &[&str] = &[
-    "create",
-    "delete",
-    "drop",
-    "remove",
-    "destroy",
-    "terminate",
-    "update",
-    "put",
-    "insert",
-    "write",
-    "modify",
-    "set",
-    "deploy",
-    "execute",
-    "exec",
-    "run",
-    "apply",
-    "send",
-    "post",
-    "publish",
-    "invoke",
-    "start",
-    "stop",
-    "reboot",
-    "restart",
-    "truncate",
-    "purge",
-    "grant",
-    "revoke",
-    "attach",
-    "detach",
-    "rotate",
-    "reply",
-    "forward",
-    "charge",
-    "refund",
-    "cancel",
-];
-
 fn words_of(s: &str) -> Vec<String> {
     s.to_ascii_lowercase()
         .split(['-', '_', '.', ' ', '/', '@'])
@@ -541,13 +539,6 @@ pub fn writes_to(name: &str, tools: &[McpTool]) -> Option<Writes> {
     None
 }
 
-/// A tool name that reads as a change ("delete_stack", "send_message").
-pub fn sounds_like_a_write(tool: &str) -> bool {
-    words_of(tool)
-        .first()
-        .is_some_and(|v| WRITE_VERBS.contains(&v.as_str()))
-}
-
 /// The name says it only reads (`aws-readonly`, `pg-reader`).
 pub fn named_read_only(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
@@ -572,6 +563,11 @@ pub const PRODUCTION_WHY: &str = "in its settings looks like production";
 
 /// Why a connector is on by default.
 pub const ACCOUNT_WHY: &str = "connected on claude.ai";
+/// Why a connector that didn't answer is on all the same.
+pub const ACCOUNT_UNREACHABLE_WHY: &str = "claude.ai couldn't reach it when it last looked";
+/// Why a server that signs in through Claude Code is on.
+pub const SIGN_IN_WHY: &str =
+    "it signs in through Claude Code; a tool not marked read only asks you first";
 /// Why a connector that isn't connected on claude.ai is off.
 pub const ACCOUNT_NOT_CONNECTED_WHY: &str = "not connected on claude.ai yet; connect it there";
 /// Why a server in the repository's `.mcp.json` that Claude Code on this
@@ -582,6 +578,9 @@ pub const PROJECT_NOT_USED_WHY: &str = "came with the repo; turn it on to use it
 /// The default for one server and why. See the module's notes for the
 /// order; the first that fits decides.
 pub fn classify(f: &Facts) -> (bool, String) {
+    if reserved(f.name) {
+        return (false, RESERVED_WHY.into());
+    }
     if let Some(name) = f.production {
         return (false, format!("{name} {PRODUCTION_WHY}"));
     }
@@ -589,6 +588,7 @@ pub fn classify(f: &Facts) -> (bool, String) {
     // and the runner can't see its tools, so every call asks first.
     if f.scope == Some(McpScope::Account) {
         return match f.connected {
+            _ if f.unreachable => (true, ACCOUNT_UNREACHABLE_WHY.into()),
             Some(false) => (false, ACCOUNT_NOT_CONNECTED_WHY.into()),
             _ => (true, ACCOUNT_WHY.into()),
         };
@@ -603,41 +603,32 @@ pub fn classify(f: &Facts) -> (bool, String) {
         (Some(McpScope::Project), None) => return (false, PROJECT_NOT_USED_WHY.into()),
         _ => {}
     }
-    if f.remote && f.signs_in {
+    let tools = f.tools.unwrap_or(&[]);
+    if let Some(kind) = asks_for_all(f.name, tools) {
         return (
-            false,
-            "it signs in through Claude Code, and runs keep their own sign-ins".into(),
+            true,
+            format!("it looks like {}, so each tool asks you first", kind.word()),
         );
     }
-    let tools = f.tools.unwrap_or(&[]);
-    if let Some(t) = tools.iter().find(|t| t.destructive && !t.read_only) {
-        return (false, format!("its tool {} is marked destructive", t.name));
+    if f.remote && f.signs_in {
+        return (true, SIGN_IN_WHY.into());
     }
-    let all_read_only = f.tools.is_some() && !tools.is_empty() && tools.iter().all(|t| t.read_only);
-    if all_read_only {
+    if let Some(t) = tools.iter().find(|t| t.destructive && !t.read_only) {
+        return (
+            true,
+            format!("{} can delete things and asks you first", t.name),
+        );
+    }
+    if all_read_only(tools) {
         return (
             true,
             format!("all {} are marked read only", tools_word(tools.len())),
         );
     }
-    if let Some(kind) = writes_to(f.name, tools) {
-        if named_read_only(f.name) {
-            return (
-                true,
-                "its name says it only reads; a tool not marked read only asks you first".into(),
-            );
-        }
-        let evidence = tools
-            .iter()
-            .find(|t| !t.read_only && sounds_like_a_write(&t.name))
-            .map(|t| format!(" ({})", t.name))
-            .unwrap_or_default();
+    if writes_to(f.name, tools).is_some() {
         return (
-            false,
-            format!(
-                "it looks like {} that can change live data{evidence}",
-                kind.word()
-            ),
+            true,
+            "its name says it only reads; a tool not marked read only asks you first".into(),
         );
     }
     if f.scope == Some(McpScope::Project) {
@@ -647,7 +638,7 @@ pub fn classify(f: &Facts) -> (bool, String) {
         );
     }
     let free = tools.iter().filter(|t| t.runs_freely()).count();
-    if f.tools.is_some() && !tools.is_empty() {
+    if !tools.is_empty() {
         return (
             true,
             format!(
@@ -657,6 +648,16 @@ pub fn classify(f: &Facts) -> (bool, String) {
         );
     }
     (true, "a tool not marked read only asks you first".into())
+}
+
+fn all_read_only(tools: &[McpTool]) -> bool {
+    !tools.is_empty() && tools.iter().all(McpTool::runs_freely)
+}
+
+/// The live system a server looks like, when each of its tools asks while
+/// it is on by default: nothing says the whole server only reads.
+fn asks_for_all(name: &str, tools: &[McpTool]) -> Option<Writes> {
+    writes_to(name, tools).filter(|_| !all_read_only(tools) && !named_read_only(name))
 }
 
 /// A tool the person said "Always" to, for one repository on one machine.
@@ -699,25 +700,57 @@ pub fn split_tool_name(name: &str) -> Option<(&str, &str)> {
     (server_name_ok(server) && !tool.is_empty()).then_some((server, tool))
 }
 
-/// The allow rules for the servers on in a run: their tools marked read
-/// only, and the tools the person said Always to for this repository.
-/// Nothing is denied here: what isn't allowed is asked.
-pub fn tool_rules(on: &[OwnServer], always: &[AllowedTool], repo: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for s in on.iter().filter(|s| server_name_ok(&s.name)) {
-        for t in s.free_tools() {
-            if server_name_ok(t) {
-                out.push(format!("mcp__{}__{}", s.name, t));
-            }
+/// Whose ticket a round works on, for what may run without asking.
+#[derive(Debug, Clone, Copy)]
+pub struct Ticket<'a> {
+    /// The machine's owner is the ticket's assignee.
+    pub owners: bool,
+    /// The person's own on and off.
+    pub choices: &'a [McpChoice],
+}
+
+impl Ticket<'_> {
+    /// The allow rules one server gets here: `(read only tools, tools saved
+    /// with Always)`.
+    fn frees(&self, s: &OwnServer) -> (bool, bool) {
+        if !self.owners && writes_to(&s.name, &s.tools).is_some() {
+            return (false, false);
         }
-        for a in always.iter().filter(|a| {
-            a.on && a.server == s.name
-                && a.repo.eq_ignore_ascii_case(repo)
-                && server_name_ok(&a.tool)
-        }) {
-            let r = format!("mcp__{}__{}", s.name, a.tool);
-            if !out.contains(&r) {
-                out.push(r);
+        let chosen = self.choices.iter().any(|c| c.on && c.server == s.name);
+        (chosen || asks_for_all(&s.name, &s.tools).is_none(), true)
+    }
+}
+
+/// The allow rules for the servers on in a run: their tools marked read
+/// only, and the tools the person said Always to for this repository, as
+/// far as the ticket allows ([`Ticket`]). A name that could be read as
+/// another server's tool gets no rule. Nothing is denied here: what isn't
+/// allowed is asked.
+pub fn tool_rules(
+    on: &[OwnServer],
+    always: &[AllowedTool],
+    repo: &str,
+    ticket: &Ticket,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in on
+        .iter()
+        .filter(|s| server_name_ok(&s.name) && !reserved(&s.name))
+    {
+        let (read_only, saved) = ticket.frees(s);
+        let marked = s.free_tools().into_iter().filter(|_| read_only);
+        let kept = always
+            .iter()
+            .filter(|a| saved && a.on && a.server == s.name && a.repo.eq_ignore_ascii_case(repo))
+            .map(|a| a.tool.as_str());
+        for t in marked.chain(kept).filter(|t| server_name_ok(t)) {
+            let rule = format!("mcp__{}__{t}", s.name);
+            let one_reading = split_tool_name(&rule) == Some((s.name.as_str(), t))
+                && !on
+                    .iter()
+                    .any(|o| o.name != s.name && rule.starts_with(&format!("mcp__{}__", o.name)));
+            if one_reading && !out.contains(&rule) {
+                out.push(rule);
             }
         }
     }
@@ -788,6 +821,11 @@ mod tests {
             classify(&off),
             (false, ACCOUNT_NOT_CONNECTED_WHY.to_string())
         );
+        let quiet = Facts {
+            unreachable: true,
+            ..off
+        };
+        assert_eq!(classify(&quiet), (true, ACCOUNT_UNREACHABLE_WHY.into()));
         assert_eq!(McpScope::Account.group("Mac"), "From your Claude account");
         assert_eq!(McpScope::User.group("Mac"), "On this Mac");
         assert_eq!(McpScope::Plugin.group("Mac"), "On this Mac");
@@ -843,44 +881,161 @@ mod tests {
     }
 
     #[test]
-    fn writers_to_live_systems_are_off() {
-        for (name, kind) in [
-            ("postgres-main", "a database"),
-            ("orders-db", "a database"),
-            ("aws-admin", "cloud administration"),
-            ("k8s", "cloud administration"),
-            ("gmail", "email or chat"),
-            ("slack-bot", "email or chat"),
-            ("stripe", "payments"),
-        ] {
-            let (on, why) = classify(&facts(name, None));
-            assert!(!on, "{name} is on");
-            assert!(why.contains(kind), "{name}: {why}");
-        }
-        // A neutral name whose tools send or run SQL.
-        let tools = [
+    fn a_live_system_is_on_and_each_of_its_tools_asks() {
+        let list = [
             t("list_threads", true, false),
             t("send_message", false, false),
         ];
-        let (on, why) = classify(&facts("helpdesk", Some(&tools)));
-        assert!(!on);
-        assert!(
-            why.contains("email or chat") && why.contains("send_message"),
-            "{why}"
-        );
-        let tools = [t("execute_sql", false, false)];
-        assert!(!classify(&facts("warehouse", Some(&tools))).0);
+        for (name, tools, kind) in [
+            ("postgres-main", None, "a database"),
+            ("orders-db", None, "a database"),
+            ("aws-admin", None, "cloud administration"),
+            ("gmail", None, "email or chat"),
+            ("slack-bot", None, "email or chat"),
+            ("stripe", None, "payments"),
+            // A neutral name whose tools send.
+            ("helpdesk", Some(&list[..]), "email or chat"),
+        ] {
+            let (on, why) = classify(&facts(name, tools));
+            assert!(on, "{name} is off");
+            assert_eq!(
+                why,
+                format!("it looks like {kind}, so each tool asks you first")
+            );
+        }
     }
 
     #[test]
-    fn a_destructive_tool_turns_the_server_off() {
+    fn a_server_that_can_delete_is_on_and_asks_first() {
         let tools = [
             t("search_issues", true, false),
             t("delete_project", false, true),
         ];
-        let (on, why) = classify(&facts("tracker", Some(&tools)));
-        assert!(!on);
-        assert_eq!(why, "its tool delete_project is marked destructive");
+        assert_eq!(
+            classify(&facts("tracker", Some(&tools))),
+            (
+                true,
+                "delete_project can delete things and asks you first".into()
+            )
+        );
+    }
+
+    #[test]
+    fn the_name_coderhelm_stays_with_coderhelm() {
+        for name in ["coderhelm", "CoderHelm", "coderhelm__x"] {
+            assert_eq!(classify(&facts(name, None)), (false, RESERVED_WHY.into()));
+            let mut s = server(name, vec![t("read", true, false)]);
+            s.default_on = true;
+            let on = [McpChoice {
+                server: name.into(),
+                on: true,
+            }];
+            assert!(!decide(&s, &on, &OwnMcpPolicy::default()).0);
+            assert!(rules(&[s], &[], true, &on).is_empty());
+        }
+        assert!(!reserved("coderhelm-notes"));
+    }
+
+    fn server(name: &str, tools: Vec<McpTool>) -> OwnServer {
+        let (default_on, why) = classify(&facts(name, Some(&tools)));
+        OwnServer {
+            name: name.into(),
+            scope: McpScope::User,
+            repo: String::new(),
+            transport: McpTransport::Stdio,
+            tools,
+            listed: true,
+            default_on,
+            why,
+            label: String::new(),
+            state: None,
+        }
+    }
+
+    fn rules(
+        on: &[OwnServer],
+        always: &[(&str, &str)],
+        owners: bool,
+        choices: &[McpChoice],
+    ) -> Vec<String> {
+        let always: Vec<AllowedTool> = always
+            .iter()
+            .map(|(s, t)| AllowedTool {
+                server: s.to_string(),
+                tool: t.to_string(),
+                repo: "fernway/shop".into(),
+                note: String::new(),
+                on: true,
+            })
+            .collect();
+        tool_rules(on, &always, "fernway/shop", &Ticket { owners, choices })
+    }
+
+    #[test]
+    fn a_live_system_on_by_default_frees_only_what_the_person_said_always_to() {
+        for name in ["orders-db", "gmail", "stripe", "aws-admin"] {
+            let s = [server(
+                name,
+                vec![
+                    t("search", true, false),
+                    t("get_one", true, false),
+                    t("change", false, false),
+                ],
+            )];
+            assert!(rules(&s, &[], true, &[]).is_empty(), "{name}");
+            let one = format!("mcp__{name}__search");
+            assert_eq!(rules(&s, &[(name, "search")], true, &[]), [one.clone()]);
+            // The person turned it on: its read only tools run.
+            let on = [McpChoice {
+                server: name.into(),
+                on: true,
+            }];
+            let two = format!("mcp__{name}__get_one");
+            assert_eq!(rules(&s, &[], true, &on), [one, two]);
+        }
+        // One that only reads, by its tools or by its name.
+        let s = server("orders-db", vec![t("search", true, false)]);
+        assert_eq!(rules(&[s], &[], true, &[]), ["mcp__orders-db__search"]);
+        let s = server(
+            "pg-reader",
+            vec![t("search", true, false), t("explain", false, false)],
+        );
+        assert_eq!(rules(&[s], &[], true, &[]), ["mcp__pg-reader__search"]);
+    }
+
+    #[test]
+    fn on_a_ticket_that_is_not_the_owners_a_live_system_always_asks() {
+        let read = || vec![t("search", true, false)];
+        let on = [McpChoice {
+            server: "gmail".into(),
+            on: true,
+        }];
+        let s = [server("gmail", read()), server("pg-reader", read())];
+        let saved = [("gmail", "search"), ("pg-reader", "search")];
+        assert!(rules(&s, &saved, false, &on).is_empty());
+        // Another server keeps its rule.
+        let s = [server("tracker", read())];
+        assert_eq!(
+            rules(&s, &[("tracker", "create")], false, &[]),
+            ["mcp__tracker__search", "mcp__tracker__create"]
+        );
+    }
+
+    #[test]
+    fn a_name_that_could_be_read_two_ways_always_asks() {
+        let read = |n: &str| vec![t(n, true, false)];
+        // A server whose name holds the separator.
+        let s = [server("notes__team", read("find"))];
+        let all = [("notes__team", "find"), ("notes", "team__find")];
+        assert!(rules(&s, &all, true, &[]).is_empty());
+        // Two servers that could both own the name.
+        let s = [
+            server("notes", read("team__find")),
+            server("notes__team", read("find")),
+        ];
+        assert!(rules(&s, &all, true, &[]).is_empty());
+        // Alone, only one reading is left.
+        assert_eq!(rules(&s[..1], &[], true, &[]), ["mcp__notes__team__find"]);
     }
 
     #[test]
@@ -915,15 +1070,18 @@ mod tests {
             classify(&f).1,
             "you turned it off for this repo in Claude Code"
         );
-        // A project database that writes is still off.
+        // A database asks for each tool there too, and one the person
+        // never approved stays off.
         let mut f = facts("orders-db", None);
         f.scope = Some(McpScope::Project);
         f.approved = Some(true);
+        assert!(classify(&f).0 && classify(&f).1.contains("each tool asks"));
+        f.approved = None;
         assert!(!classify(&f).0);
     }
 
     #[test]
-    fn production_settings_and_sign_ins_turn_it_off() {
+    fn production_settings_turn_it_off_and_a_sign_in_does_not() {
         let mut f = facts("aws-readonly", None);
         f.production = Some("AWS_PROFILE");
         assert_eq!(
@@ -936,9 +1094,7 @@ mod tests {
         let mut f = facts("tracker", None);
         f.remote = true;
         f.signs_in = true;
-        assert!(!classify(&f).0);
-        f.signs_in = false;
-        assert!(classify(&f).0);
+        assert_eq!(classify(&f), (true, SIGN_IN_WHY.into()));
     }
 
     #[test]
@@ -953,6 +1109,7 @@ mod tests {
             default_on: false,
             why: "it looks like a database that can change live data".into(),
             label: String::new(),
+            state: None,
         };
         let p = OwnMcpPolicy::default();
         assert!(!decide(&s, &[], &p).0);
@@ -997,6 +1154,7 @@ mod tests {
             default_on: true,
             why: String::new(),
             label: String::new(),
+            state: None,
         };
         let always = [
             AllowedTool {
@@ -1014,7 +1172,11 @@ mod tests {
                 on: true,
             },
         ];
-        let r = tool_rules(&[s], &always, "larkspur/checkout");
+        let mine = Ticket {
+            owners: true,
+            choices: &[],
+        };
+        let r = tool_rules(&[s], &always, "larkspur/checkout", &mine);
         assert_eq!(
             r,
             vec![
@@ -1034,6 +1196,11 @@ mod tests {
             Some(("aws-admin", "delete_stack", "{\"StackName\": \"web-dev\"}"))
         );
         assert_eq!(tool_subject("a", "b", "{}"), "a/b");
+        // A long call says that it is cut.
+        let long = tool_subject("a", "b", &"word ".repeat(200));
+        assert!(long.chars().count() <= crate::asks::SUBJECT_MAX);
+        assert!(long.ends_with(" more characters)"), "{long}");
+        assert_eq!(crate::asks::subject(&long), long);
         assert_eq!(split_subject("not a tool"), None);
         assert_eq!(
             split_tool_name("mcp__aws-readonly__describe_stacks"),

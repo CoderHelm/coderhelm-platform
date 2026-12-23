@@ -871,10 +871,15 @@ pub struct PersonSettings {
     #[serde(default = "yes")]
     pub local_review: bool,
     /// "Use my setup": per machine (device id), per repository
-    /// (`owner/name`), what of the person's own setup runs may use. Off
-    /// until they turn each item on.
+    /// (`owner/name`), what of the person's own setup runs may use. A
+    /// repository not here uses the person's own skills, helper agents and
+    /// CLAUDE.md, but what [`Self::setup_off`] keeps out.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub setup: BTreeMap<String, BTreeMap<String, crate::setup::RepoSetup>>,
+    /// Per machine (device id), what of the person's own setup no run
+    /// uses, whatever the repository.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub setup_off: BTreeMap<String, crate::setup::SetupOff>,
     /// "Use my MCP servers": per machine (device id), the person's on or
     /// off for each of their own MCP servers. A server with no choice
     /// follows its default.
@@ -1055,12 +1060,20 @@ impl PersonSettings {
 
     /// Stored settings read under today's defaults. Saved before
     /// [`crate::policy::DEFAULTS`] 2, `accept_voyage_items: false` was the
-    /// old default, never a choice: it reads on. Idempotent.
+    /// old default, never a choice: it reads on. Saved before 3, a
+    /// repository's own-setup picks said what to add to nothing: they get
+    /// the new defaults too, and an entry with nothing on stays off.
+    /// Idempotent.
     pub fn upgraded(mut self) -> Self {
-        if self.defaults < crate::policy::DEFAULTS {
+        if self.defaults < 2 {
             self.accept_voyage_items = true;
-            self.defaults = crate::policy::DEFAULTS;
         }
+        if self.defaults < 3 {
+            for p in self.setup.values_mut().flat_map(|m| m.values_mut()) {
+                p.adds = !p.is_empty();
+            }
+        }
+        self.defaults = crate::policy::DEFAULTS;
         self
     }
 }
@@ -1508,6 +1521,17 @@ mod defaults_tests {
             assert!(set.my_db_on("dev_mac"), "{json}");
         }
         assert!(PersonSettings::default().accept_voyage_items);
+        // Own-setup picks from before the defaults join them; an entry with
+        // nothing on stays off.
+        let was: PersonSettings = serde_json::from_value(serde_json::json!({
+            "defaults": 2,
+            "setup": {"dev_mac": {"fernway/shop": {"skills": ["user:a"]}, "fernway/mail": {}}},
+        }))
+        .unwrap();
+        let now = was.upgraded();
+        assert!(now.setup["dev_mac"]["fernway/shop"].adds);
+        assert!(!now.setup["dev_mac"]["fernway/mail"].adds);
+        assert_eq!(now.clone().upgraded(), now);
         // Saved since (the server writes `defaults` on every save): the
         // person's off is kept, for both.
         let mut mine = PersonSettings {
