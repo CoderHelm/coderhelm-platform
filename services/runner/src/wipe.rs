@@ -6,6 +6,9 @@ use crate::{home, keystore, log};
 /// The reason when the server ended the sign-in on its own.
 pub const SIGNIN_REUSED: &str = "signinreused";
 
+/// The reason when setup makes room for another sign-in.
+pub const ANOTHER_OWNER: &str = "anotherowner";
+
 /// Deletes clones, worktrees, run folders, buffers, the CoderHelm Claude
 /// folder and the tokens, and forgets the enrolment. The log stays (codes
 /// only) unless `everything`.
@@ -19,6 +22,14 @@ pub fn wipe(reason: &str, everything: bool) {
     // After a refresh that is still under way, so it doesn't save its token
     // once this is done; a wipe never waits long for it.
     let _turn = crate::signin::take(std::time::Duration::from_secs(5));
+    // Everything goes, a copy a person took over too: the machine lost its
+    // access, or they said yes to it (`cli::uninstall`). Only making room
+    // for another sign-in leaves those (`crate::owner`).
+    let remove = if reason == ANOTHER_OWNER {
+        home::remove
+    } else {
+        home::remove_now
+    };
     for d in [
         home::work_dir(),
         home::root().join("fresh"),
@@ -33,7 +44,7 @@ pub fn wipe(reason: &str, everything: bool) {
         crate::runlog::dir(),
         home::state_dir().join("runs.json"),
     ] {
-        home::remove(&d);
+        remove(&d);
     }
     keystore::delete(keystore::REFRESH);
     keystore::delete(keystore::BUFFER_KEY);
@@ -41,7 +52,7 @@ pub fn wipe(reason: &str, everything: bool) {
     keystore::delete(crate::mydb::KEY);
     home::remove(&crate::mydb::QueryLog::default_path());
     if everything {
-        home::remove(&home::root());
+        remove(&home::root());
         return;
     }
     home::remove(&home::state_dir().join("askpass.sh"));
@@ -105,6 +116,21 @@ mod tests {
         let after = home::Config::load();
         assert!(!after.enrolled());
         assert_eq!(after.server, "https://coderhelm.larkspur.example");
+    }
+
+    /// A machine that lost its access keeps no code, a copy a person took
+    /// over included.
+    #[test]
+    fn a_removed_machine_keeps_no_copy_somebody_took_over() {
+        let _h = home::testenv::home("wipetaken");
+        home::ensure().unwrap();
+        let copy = home::work_dir().join("run_3");
+        std::fs::create_dir_all(&copy).unwrap();
+        let (shop, base) = ("larkspur/shop", "0".repeat(40));
+        crate::handover::keep("run_3", "SHOP-3", shop, 1, &base, &copy, "", false);
+        assert_eq!(crate::handover::copies(), std::slice::from_ref(&copy));
+        wipe("devicerevoked", false);
+        assert!(!home::work_dir().exists());
     }
 
     #[test]

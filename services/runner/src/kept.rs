@@ -54,6 +54,10 @@ pub fn keep(run: &str, ticket: &str, copies: &[(&str, &Path, &str)]) -> Vec<Path
             Err(why) => {
                 crate::log::event("work_not_kept", &[("run", run), ("error", why)]);
                 home::remove(&to);
+                if crate::handover::keeps(copy) {
+                    // Its person took it over: it stays where it is.
+                    continue;
+                }
                 let whole = dir().join(&stem);
                 home::remove(&whole);
                 // Its files only: git's in it may say what the run wanted,

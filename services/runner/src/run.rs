@@ -693,7 +693,14 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // A plan round reads the plan folder's mirror and writes nothing
     // (`crate::plan_space`); everything else is the coding round's.
     let plan_round = b.kind == runner_api::run::RoundKind::Plan;
-    let run_root = home::work_dir().join(&c.run_id);
+    // A copy of this run its person took over stays theirs: this round's
+    // own goes beside it.
+    let Some(folder) = crate::handover::folder_for(&c.run_id) else {
+        let e = End::new(Outcome::NotReady, "R-WORKTREE", None);
+        finish(ctx, c, shared, &e);
+        return e;
+    };
+    let run_root = home::work_dir().join(&folder);
     let mut worktree = run_root.clone();
     // A round across several repositories: one copy each under the run's
     // folder, the brief's own in its folder (`crate::parts`).
@@ -944,7 +951,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             return e;
         }
     };
-    let branch = format!("coderhelm/{}", c.run_id);
+    let branch = format!("coderhelm/{folder}");
     if !from_clone {
         crate::runs::preparing(&c.run_id, "Making this run's copy");
     }
