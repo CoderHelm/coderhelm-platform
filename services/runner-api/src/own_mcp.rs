@@ -331,7 +331,7 @@ pub const RESERVED_WHY: &str =
 /// A name that reads as CoderHelm's own server.
 pub fn reserved(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n == OWN_NAME || n.starts_with("coderhelm__")
+    n == OWN_NAME || n.starts_with("coderhelm_")
 }
 
 /// An MCP server or tool name as Claude Code writes it in a rule.
@@ -473,7 +473,8 @@ const PAYMENT_WORDS: &[&str] = &[
 
 const MESSAGE_WORDS: &[&str] = &[
     "gmail", "mail", "email", "smtp", "sendgrid", "mailgun", "postmark", "ses", "slack", "discord",
-    "teams", "telegram", "twilio", "sms", "whatsapp", "intercom", "outlook",
+    "teams", "telegram", "twilio", "sms", "whatsapp", "intercom", "outlook", "imap", "mailbox",
+    "mailer", "slackbot",
 ];
 
 /// Words in a server's name that say it only reads.
@@ -497,6 +498,32 @@ fn words_of(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// Every word a name may hold: also where the case changes or a number
+/// starts (`sendEmail`, `postgres1`), each part before its whole.
+fn parts_of(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in s.split(['-', '_', '.', ' ', '/', '@']) {
+        let c: Vec<char> = word.chars().collect();
+        let mut from = 0;
+        for i in 1..=c.len() {
+            let cut = i == c.len()
+                || (c[i - 1].is_lowercase() && c[i].is_uppercase())
+                || (c[i - 1].is_ascii_digit() != c[i].is_ascii_digit())
+                || (c[i - 1].is_uppercase()
+                    && c[i].is_uppercase()
+                    && c.get(i + 1).is_some_and(|n| n.is_lowercase()));
+            if cut {
+                out.push(c[from..i].iter().collect::<String>().to_lowercase());
+                from = i;
+            }
+        }
+        if out.last().is_some_and(|l| *l != word.to_lowercase()) && !word.is_empty() {
+            out.push(word.to_lowercase());
+        }
+    }
+    out
+}
+
 fn names(words: &[String], list: &[&str]) -> bool {
     words.iter().any(|w| list.contains(&w.as_str()))
 }
@@ -504,7 +531,7 @@ fn names(words: &[String], list: &[&str]) -> bool {
 /// The kind of live system a server writes to, by its name and its tools'
 /// names, if it looks like one.
 pub fn writes_to(name: &str, tools: &[McpTool]) -> Option<Writes> {
-    let w = words_of(name);
+    let w = parts_of(name);
     if names(&w, PAYMENT_WORDS) {
         return Some(Writes::Payments);
     }
@@ -519,7 +546,7 @@ pub fn writes_to(name: &str, tools: &[McpTool]) -> Option<Writes> {
     }
     // A neutral name: what its tools do.
     for t in tools.iter().filter(|t| !t.read_only) {
-        let tw = words_of(&t.name);
+        let tw = parts_of(&t.name);
         let verb = tw.first().map(String::as_str).unwrap_or("");
         if matches!(verb, "send" | "post" | "reply" | "forward")
             && names(
@@ -713,7 +740,9 @@ impl Ticket<'_> {
     /// The allow rules one server gets here: `(read only tools, tools saved
     /// with Always)`.
     fn frees(&self, s: &OwnServer) -> (bool, bool) {
-        if !self.owners && writes_to(&s.name, &s.tools).is_some() {
+        // All of its tools are known.
+        let known = s.listed && s.tools.len() < TOOLS_MAX;
+        if !self.owners && (!known || writes_to(&s.name, &s.tools).is_some()) {
             return (false, false);
         }
         let chosen = self.choices.iter().any(|c| c.on && c.server == s.name);
@@ -723,8 +752,10 @@ impl Ticket<'_> {
 
 /// The allow rules for the servers on in a run: their tools marked read
 /// only, and the tools the person said Always to for this repository, as
-/// far as the ticket allows ([`Ticket`]). A name that could be read as
-/// another server's tool gets no rule. Nothing is denied here: what isn't
+/// far as the ticket allows ([`Ticket`]). On a ticket that isn't the
+/// owner's, neither a live system nor a server whose tools aren't known
+/// gets one. A name that could be read as another server's tool gets no
+/// rule. Nothing is denied here: what isn't
 /// allowed is asked.
 pub fn tool_rules(
     on: &[OwnServer],
@@ -746,9 +777,11 @@ pub fn tool_rules(
         for t in marked.chain(kept).filter(|t| server_name_ok(t)) {
             let rule = format!("mcp__{}__{t}", s.name);
             let one_reading = split_tool_name(&rule) == Some((s.name.as_str(), t))
-                && !on
+                && on
                     .iter()
-                    .any(|o| o.name != s.name && rule.starts_with(&format!("mcp__{}__", o.name)));
+                    .filter(|o| rule.starts_with(&format!("mcp__{}__", o.name)))
+                    .count()
+                    == 1;
             if one_reading && !out.contains(&rule) {
                 out.push(rule);
             }
@@ -922,7 +955,7 @@ mod tests {
 
     #[test]
     fn the_name_coderhelm_stays_with_coderhelm() {
-        for name in ["coderhelm", "CoderHelm", "coderhelm__x"] {
+        for name in ["coderhelm", "CoderHelm", "coderhelm_", "coderhelm__x"] {
             assert_eq!(classify(&facts(name, None)), (false, RESERVED_WHY.into()));
             let mut s = server(name, vec![t("read", true, false)]);
             s.default_on = true;
@@ -1013,12 +1046,41 @@ mod tests {
         let s = [server("gmail", read()), server("pg-reader", read())];
         let saved = [("gmail", "search"), ("pg-reader", "search")];
         assert!(rules(&s, &saved, false, &on).is_empty());
+        // So does one whose tools aren't known.
+        let mut quiet = server("helpdesk", vec![]);
+        quiet.listed = false;
+        assert!(rules(&[quiet], &[("helpdesk", "send")], false, &[]).is_empty());
         // Another server keeps its rule.
         let s = [server("tracker", read())];
         assert_eq!(
             rules(&s, &[("tracker", "create")], false, &[]),
             ["mcp__tracker__search", "mcp__tracker__create"]
         );
+    }
+
+    #[test]
+    fn a_live_system_is_known_by_every_word_of_its_name() {
+        for name in [
+            "awsAdmin",
+            "PostgresMCP",
+            "postgres1",
+            "slackbot",
+            "MySQL",
+            "AWSTools",
+            "ec2",
+            "team-gmail2",
+        ] {
+            assert!(writes_to(name, &[]).is_some(), "{name}");
+        }
+        for tool in ["sendEmail", "executeSql", "send_message", "runQuery"] {
+            assert!(
+                writes_to("helper", &[t(tool, false, false)]).is_some(),
+                "{tool}"
+            );
+        }
+        for name in ["tracker", "GitHub", "designTokens", "notes2"] {
+            assert!(writes_to(name, &[]).is_none(), "{name}");
+        }
     }
 
     #[test]
@@ -1034,6 +1096,12 @@ mod tests {
             server("notes__team", read("find")),
         ];
         assert!(rules(&s, &all, true, &[]).is_empty());
+        // Two servers of one name.
+        let s2 = [
+            server("notes", read("find")),
+            server("notes", read("change")),
+        ];
+        assert!(rules(&s2, &[], true, &[]).is_empty());
         // Alone, only one reading is left.
         assert_eq!(rules(&s[..1], &[], true, &[]), ["mcp__notes__team__find"]);
     }

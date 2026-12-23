@@ -971,6 +971,20 @@ pub async fn save_settings(
     }
     let expect = if_match(&headers).unwrap_or(set.version);
     let t = tables(&state);
+    if set.setup.values().any(|m| m.values().any(|p| p.adds)) {
+        // Picks changed here are the whole choice from now on.
+        let was = match t.settings_of(&claims.team_id, &claims.sub).await {
+            Ok(w) => w,
+            Err(e) => return unavailable("Settings not read for a save", e),
+        };
+        for (device, repos) in &mut set.setup {
+            for (repo, p) in repos.iter_mut() {
+                let stored = was.setup.get(device).and_then(|m| m.get(repo));
+                let same = stored.is_some_and(|w| *w == *p);
+                p.adds &= same;
+            }
+        }
+    }
     match t
         .save_settings(&claims.team_id, &claims.sub, &set, expect)
         .await

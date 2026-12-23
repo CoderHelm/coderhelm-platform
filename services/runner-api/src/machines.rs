@@ -1062,7 +1062,8 @@ impl PersonSettings {
     /// [`crate::policy::DEFAULTS`] 2, `accept_voyage_items: false` was the
     /// old default, never a choice: it reads on. Saved before 3, a
     /// repository's own-setup picks said what to add to nothing: they get
-    /// the new defaults too, and an entry with nothing on stays off.
+    /// the new defaults too, and an entry with nothing on stays off. An MCP
+    /// server turned on then takes its default; one turned off stays off.
     /// Idempotent.
     pub fn upgraded(mut self) -> Self {
         if self.defaults < 2 {
@@ -1072,6 +1073,10 @@ impl PersonSettings {
             for p in self.setup.values_mut().flat_map(|m| m.values_mut()) {
                 p.adds = !p.is_empty();
             }
+            for m in self.mcp.values_mut() {
+                m.retain(|c| !c.on);
+            }
+            self.mcp.retain(|_, m| !m.is_empty());
         }
         self.defaults = crate::policy::DEFAULTS;
         self
@@ -1526,12 +1531,23 @@ mod defaults_tests {
         let was: PersonSettings = serde_json::from_value(serde_json::json!({
             "defaults": 2,
             "setup": {"dev_mac": {"fernway/shop": {"skills": ["user:a"]}, "fernway/mail": {}}},
+            "mcp": {"dev_mac": [{"server": "gmail", "on": true}, {"server": "orders-db", "on": false}]},
         }))
         .unwrap();
         let now = was.upgraded();
         assert!(now.setup["dev_mac"]["fernway/shop"].adds);
         assert!(!now.setup["dev_mac"]["fernway/mail"].adds);
+        let mcp = &now.mcp["dev_mac"];
+        assert!(mcp.len() == 1 && mcp[0].server == "orders-db" && !mcp[0].on);
         assert_eq!(now.clone().upgraded(), now);
+        // Turned on again: their own choice.
+        let mut again = now.clone();
+        let patch: crate::choices::ChoicesPatch =
+            serde_json::from_value(serde_json::json!({"mcp": [{"server": "gmail", "on": true}]}))
+                .unwrap();
+        patch.apply_on(&mut again, "dev_mac");
+        assert!(again.mcp["dev_mac"][1].on);
+        assert_eq!(again.clone().upgraded(), again);
         // Saved since (the server writes `defaults` on every save): the
         // person's off is kept, for both.
         let mut mine = PersonSettings {

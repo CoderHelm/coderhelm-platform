@@ -1246,7 +1246,8 @@ mod tests {
         assert!(p.claude_md);
         // What a person picks by hand stays picked by hand.
         assert!(p.skill_scripts.is_empty() && p.mcp.is_empty());
-        assert!(!p.auto_memory && !p.private_hosts && !p.toolchain_install);
+        assert!(!p.auto_memory && !p.private_hosts);
+        assert!(p.toolchain_install);
 
         // One skill off; the helper agent of the same id stays.
         let off = SetupOff {
@@ -1668,7 +1669,7 @@ mod tests {
     fn picks_are_checked_before_they_are_saved() {
         assert_eq!(RepoSetup::default().invalid(), None);
         let many = RepoSetup {
-            skills: (0..21).map(|i| format!("user:s{i}")).collect(),
+            skills: (0..=PICKS_MAX).map(|i| format!("user:s{i}")).collect(),
             ..Default::default()
         };
         assert!(many.invalid().is_some());

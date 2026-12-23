@@ -492,8 +492,8 @@ pub fn own_changes(rows: &[OwnRow], off: &su::SetupOff) -> Option<su::SetupOff> 
         if of(k).all(|r| r.on == r.was) {
             return;
         }
-        *whole = false;
-        for r in of(k).filter(|r| r.refused.is_empty()) {
+        let all_off = std::mem::take(whole);
+        for r in of(k).filter(|r| all_off || r.refused.is_empty()) {
             ids.retain(|i| *i != r.id);
             if !r.on {
                 ids.push(r.id.clone());
@@ -1893,7 +1893,9 @@ mod tests {
         let mut rows = own_rows(&inv, &policy(), &all);
         assert!(!rows[0].on);
         rows[0].on = true;
-        assert_eq!(own_changes(&rows, &all), Some(Default::default()));
+        let new = own_changes(&rows, &all).unwrap();
+        assert!(!new.skills);
+        assert_eq!(new.skill_ids, ["user:hooky"]);
     }
 
     #[test]

@@ -1374,13 +1374,13 @@ mod tests {
             s.mcp_changes(),
             vec![runner_api::own_mcp::McpChoice {
                 server: "design-tokens".into(),
-                on: true
+                on: true,
             }]
         );
         s.mcp[0].on = false;
         assert!(s.mcp_changes().contains(&runner_api::own_mcp::McpChoice {
             server: "aws-readonly".into(),
-            on: false
+            on: false,
         }));
         // A choice the person made before stays as they made it.
         let chosen = [runner_api::own_mcp::McpChoice {

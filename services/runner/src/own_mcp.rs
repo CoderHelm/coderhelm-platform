@@ -409,12 +409,14 @@ pub fn entries(pc: &PersonClaude, clones: &[(String, PathBuf)]) -> Vec<Entry> {
 /// project over user over plugin, as Claude Code orders them.
 pub fn for_repo(all: &[Entry], repo: &str) -> Vec<Entry> {
     let mut by: BTreeMap<String, Entry> = BTreeMap::new();
-    let rank = |s: McpScope| match s {
+    // A project server the person hasn't approved comes after their own.
+    let rank = |e: &Entry| match e.scope {
         McpScope::Local => 0,
-        McpScope::Project => 1,
+        McpScope::Project if e.approved == Some(true) => 1,
         McpScope::User => 2,
         McpScope::Plugin => 3,
         McpScope::Account => 4,
+        McpScope::Project => 5,
     };
     for e in all {
         if matches!(e.scope, McpScope::Local | McpScope::Project)
@@ -423,7 +425,7 @@ pub fn for_repo(all: &[Entry], repo: &str) -> Vec<Entry> {
             continue;
         }
         match by.get(&e.name) {
-            Some(cur) if rank(cur.scope) <= rank(e.scope) => {}
+            Some(cur) if rank(cur) <= rank(e) => {}
             _ => {
                 by.insert(e.name.clone(), e.clone());
             }
@@ -687,15 +689,25 @@ pub fn list_tools(config: &Value, wait: Duration) -> Option<Vec<McpTool>> {
 /// The tools in a `tools/list` answer: read only only when the author
 /// marked it (`readOnlyHint: true`), destructive only when said outright.
 pub fn tools_of(answer: &Value) -> Vec<McpTool> {
+    // Two tools a rule would write the same way are one to the rules.
+    let as_rule = |t: &Value| -> String {
+        let n = t["name"].as_str().unwrap_or_default();
+        n.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_")
+    };
     answer["result"]["tools"]
         .as_array()
         .map(|a| {
+            let writes: Vec<String> = a
+                .iter()
+                .filter(|t| t["annotations"]["readOnlyHint"] != json!(true))
+                .map(as_rule)
+                .collect();
             a.iter()
                 .filter_map(|t| {
                     let name = t["name"].as_str()?;
                     om::server_name_ok(name).then(|| McpTool {
                         name: name.to_string(),
-                        read_only: t["annotations"]["readOnlyHint"] == json!(true),
+                        read_only: !writes.contains(&as_rule(t)),
                         destructive: t["annotations"]["destructiveHint"] == json!(true),
                     })
                 })
@@ -1177,8 +1189,7 @@ impl ForRun {
     }
 
     pub fn apply(&self, settings: &mut Value) {
-        // What a server offers besides its tools has no rule and no ask of
-        // its own, so a run doesn't read it.
+        // A run uses a server's tools, never its resources.
         if let Some(d) = settings["permissions"]["deny"].as_array_mut() {
             d.extend(RESOURCE_TOOLS.iter().map(|t| json!(t)));
         }
@@ -2307,14 +2318,7 @@ mod tests {
 
         // Somebody else's ticket: a live system asks whatever was saved.
         let r = run(&on, &always, false);
-        assert_eq!(
-            r.allow,
-            [
-                "mcp__claude_ai_Notion__read",
-                "mcp__cleaner__read",
-                "mcp__tracker__read"
-            ]
-        );
+        assert_eq!(r.allow, ["mcp__cleaner__read", "mcp__tracker__read"]);
     }
 
     #[test]
@@ -2754,6 +2758,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 clones: vec![],
                 choices,
                 always,
+                owners_ticket: true,
                 policy,
                 safe: &[],
                 env: &env,
@@ -2814,13 +2819,12 @@ tracker: tracker-mcp --stdio - ✔ Connected
         assert!(r.connectors);
         assert_eq!(r.file, None);
         let on: Vec<&str> = r.servers.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(on, vec!["claude_ai_Notion"]);
+        assert_eq!(on, vec!["claude_ai_Notion", "claude_ai_Fernway_Orders"]);
         assert_eq!(
             r.deny,
             vec![
                 "claude.ai Google Drive",
                 "claude.ai Gmail",
-                "claude.ai Fernway Orders",
                 "stray-admin",
                 "stray-local",
             ]
@@ -2833,7 +2837,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 why: "you turned it off".into(),
             }]
         );
-        assert_eq!(r.used.len(), 1);
+        assert_eq!(r.used.len(), 2);
         // The arguments: every one kept but `--strict-mcp-config`.
         let args = r.claude_args(base_args());
         assert!(!args.contains(&"--strict-mcp-config".to_string()));
@@ -2848,7 +2852,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
             settings["deniedMcpServers"][0],
             json!({"serverName": "claude.ai Google Drive"})
         );
-        assert_eq!(settings["deniedMcpServers"].as_array().unwrap().len(), 5);
+        assert_eq!(settings["deniedMcpServers"].as_array().unwrap().len(), 4);
         assert_eq!(
             settings["permissions"]["allow"],
             json!(["mcp__claude_ai_Notion__notion-search"])
@@ -2952,10 +2956,13 @@ tracker: tracker-mcp --stdio - ✔ Connected
             {"name": "describe_stacks", "annotations": {"readOnlyHint": true}},
             {"name": "delete_stack", "annotations": {"destructiveHint": true}},
             {"name": "tag_resource"},
-            {"name": "bad name"}
+            {"name": "bad name"},
+            {"name": "get_item", "annotations": {"readOnlyHint": true}},
+            {"name": "get.item"}
         ]}});
         let t = tools_of(&a);
-        assert_eq!(t.len(), 3);
+        assert_eq!(t.len(), 4);
+        assert!(!t[3].read_only);
         assert!(t[0].read_only && !t[0].destructive);
         assert!(!t[1].read_only && t[1].destructive);
         assert!(!t[2].read_only && !t[2].destructive);
@@ -2996,6 +3003,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                     default_on: true,
                     why: "all 4 tools are marked read only".into(),
                     label: String::new(),
+                    state: None,
                 },
                 OwnServer {
                     name: "orders-db".into(),
@@ -3007,6 +3015,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                     default_on: false,
                     why: "it looks like a database that can change live data".into(),
                     label: String::new(),
+                    state: None,
                 },
             ],
         };
