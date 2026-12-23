@@ -2409,6 +2409,7 @@ pub(crate) fn run_of(
         codegen_env_missing,
         own_review,
         ui_proof,
+        cancel_state,
     } = super::run_facts::of_item(item);
     let (models, plan_where) = super::local_runs::plan_on::run_facts(item);
     Run {
@@ -2492,19 +2493,7 @@ pub(crate) fn run_of(
         closed_at: st("closed_at"),
         close_reason: st("close_reason"),
         closed_from: st("closed_from"),
-        cancel_state: {
-            let num = |k: &str| {
-                item.get(k)
-                    .and_then(|v| v.as_n().ok())
-                    .and_then(|n| n.parse::<i64>().ok())
-            };
-            common::run_stop::cancel_state(
-                st("status").as_deref().unwrap_or(""),
-                num("cancel_asked_at"),
-                num("cancel_stopped_at"),
-                chrono::Utc::now().timestamp(),
-            )
-        },
+        cancel_state,
         created_at: st("created_at"),
         updated_at: st("updated_at"),
         pass_history: maps("pass_history").map(|v| {

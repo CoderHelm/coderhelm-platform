@@ -3134,10 +3134,11 @@ mod cancel_tests {
     /// seconds: a held run beats every `HELD_POLL_MS` (an older runner takes
     /// the smaller of that and its own 30 seconds), and the beat answers
     /// Stop, which every runner knows, before anything about the lease.
+    const _: () = assert!(HELD_POLL_MS <= 5_000);
+    const _: () = assert!(HELD_POLL_MS <= runner_api::HEARTBEAT_SECS * 1000);
+
     #[test]
     fn a_cancelled_run_is_answered_stop_on_a_beat_a_few_seconds_apart() {
-        assert!(HELD_POLL_MS <= 5_000);
-        assert!(HELD_POLL_MS <= runner_api::HEARTBEAT_SECS * 1000);
         let src = include_str!("runner.rs");
         let body = &src[src.find("async fn renew_held(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];

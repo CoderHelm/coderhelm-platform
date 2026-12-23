@@ -84,6 +84,24 @@ pub struct RunFacts {
     pub own_review: Option<RunOwnReview>,
     /// The UI proof of the pull request's head (`common::ui_proof`).
     pub ui_proof: Option<super::run_ui_proof::RunUiProof>,
+    /// For a run a person cancelled or closed: still stopping, or stopped.
+    pub cancel_state: Option<common::run_stop::CancelState>,
+}
+
+/// Whether the work of a run a person ended has stopped yet
+/// (`common::run_stop::cancel_state`); `None` for a run no person ended.
+pub fn cancel_state_of(item: &Item) -> Option<common::run_stop::CancelState> {
+    let secs = |k: &str| {
+        item.get(k)
+            .and_then(|v| v.as_n().ok())
+            .and_then(|n| n.parse::<i64>().ok())
+    };
+    common::run_stop::cancel_state(
+        s(item, "status").unwrap_or(""),
+        secs("cancel_asked_at"),
+        secs("cancel_stopped_at"),
+        chrono::Utc::now().timestamp(),
+    )
 }
 
 fn s<'a>(item: &'a Item, k: &str) -> Option<&'a str> {
@@ -161,6 +179,7 @@ pub fn of_item(item: &Item) -> RunFacts {
         codegen_env_missing: api::codegen_env_missing_of(item),
         own_review: own_review_of(item),
         ui_proof: super::run_ui_proof::of_item(item),
+        cancel_state: cancel_state_of(item),
     }
 }
 
@@ -190,8 +209,20 @@ impl RunFacts {
             codegen_env_missing,
             own_review,
             ui_proof,
+            cancel_state,
         } = self;
         let mut out: Vec<(&'static str, String)> = Vec::new();
+        match cancel_state {
+            Some(common::run_stop::CancelState::Cancelling) => out.push((
+                "cancel_state",
+                "Cancel: asked, and its work is still stopping (within seconds; the page says Cancelling).".to_string(),
+            )),
+            Some(common::run_stop::CancelState::Cancelled) => out.push((
+                "cancel_state",
+                "Cancel: its work has stopped; nothing more is sent for it.".to_string(),
+            )),
+            None => {}
+        }
         if let Some(m) = merge_standing {
             let mut l = format!(
                 "Merge standing (CoderHelm's own, code {}): {} Next: {} A person has to act: {}.",
@@ -632,28 +663,60 @@ mod tests {
         }
     }
 
+    /// The same run, cancelled by a person a moment ago: its work is still
+    /// stopping. (A `needs_input` run can't also be cancelled, so the one
+    /// fact of a run a person ended is set on this copy.)
+    pub fn cancelled_fact() -> Item {
+        let mut i = every_fact();
+        put(&mut i, "status", json!("cancelled"));
+        i.insert(
+            "cancel_asked_at".into(),
+            A::N(chrono::Utc::now().timestamp().to_string()),
+        );
+        i
+    }
+
     /// Chat's record of a run with every fact shows every one of them.
     #[test]
     fn chat_carries_every_fact_the_run_page_shows() {
-        let item = every_fact();
-        let facts = of_item(&item);
-        let set: BTreeSet<String> = serde_json::to_value(&facts)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter(|(_, v)| !v.is_null())
-            .map(|(k, _)| k.clone())
-            .collect();
-        // The fixture keeps up with the facts.
-        assert_eq!(set, fact_fields(), "every_fact() leaves a fact unset");
-        let lines = facts.lines();
-        let keyed: BTreeSet<String> = lines.iter().map(|(k, _)| k.to_string()).collect();
-        assert_eq!(keyed, set, "a fact has no line in Chat's record");
-        let passage = super::super::chat_work_runs::record(&item).passage;
-        for (k, l) in &lines {
-            assert!(passage.contains(l.as_str()), "{k} missing from:\n{passage}");
+        let mut set = BTreeSet::new();
+        for item in [every_fact(), cancelled_fact()] {
+            let facts = of_item(&item);
+            let here: BTreeSet<String> = serde_json::to_value(&facts)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, _)| k.clone())
+                .collect();
+            let lines = facts.lines();
+            let keyed: BTreeSet<String> = lines.iter().map(|(k, _)| k.to_string()).collect();
+            assert_eq!(keyed, here, "a fact has no line in Chat's record");
+            let passage = super::super::chat_work_runs::record(&item).passage;
+            for (k, l) in &lines {
+                assert!(passage.contains(l.as_str()), "{k} missing from:\n{passage}");
+            }
+            set.extend(here);
         }
+        // The fixtures keep up with the facts.
+        assert_eq!(set, fact_fields(), "the fixtures leave a fact unset");
+    }
+
+    /// "Is it cancelled yet?": Chat reads whether the work has stopped.
+    #[test]
+    fn chat_says_whether_a_cancel_has_stopped_the_work() {
+        let item = cancelled_fact();
+        let passage = super::super::chat_work_runs::record(&item).passage;
+        assert!(passage.contains("still stopping"), "{passage}");
+        let mut done = item;
+        done.insert(
+            "cancel_stopped_at".into(),
+            A::N(chrono::Utc::now().timestamp().to_string()),
+        );
+        let passage = super::super::chat_work_runs::record(&done).passage;
+        assert!(passage.contains("its work has stopped"), "{passage}");
+        assert!(of_item(&every_fact()).cancel_state.is_none());
     }
 
     /// The run page and Chat read the same facts for the same run.
@@ -672,6 +735,19 @@ mod tests {
             assert_eq!(&page[k], v, "the run page's {k} differs from Chat's");
         }
         assert_eq!(page["merge_standing"]["code"], "review_changes_requested");
+        let item = cancelled_fact();
+        let page = serde_json::to_value(super::super::api::run_of(
+            &item,
+            "01FERNWAYRUN000000000000001",
+            Default::default(),
+            &Default::default(),
+        ))
+        .unwrap();
+        assert_eq!(page["cancel_state"], "cancelling");
+        assert_eq!(
+            page["cancel_state"],
+            serde_json::to_value(of_item(&item)).unwrap()["cancel_state"]
+        );
     }
 
     #[test]
