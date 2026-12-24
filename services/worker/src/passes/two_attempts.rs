@@ -361,6 +361,16 @@ pub struct Live<'a> {
 }
 
 impl Live<'_> {
+    /// Whether a person has the attempt's run: it is neither closed nor
+    /// ended for them.
+    async fn with_person(&self, rec: &PairRecord, run: &SideView) -> bool {
+        let item = run_item(self.state, &rec.team, &run.run_id).await;
+        item.is_some_and(|i| {
+            let rec = common::local_runs::store::RunRecord::from_item(&i);
+            super::local_run::fix_route::person_with(&rec).is_some()
+        })
+    }
+
     fn github(&self) -> Option<crate::clients::github::GitHubClient> {
         crate::clients::github::GitHubClient::new(
             &self.state.secrets.github_app_id,
@@ -593,8 +603,12 @@ impl World for Live<'_> {
             .is_ok()
     }
 
-    async fn close_loser(&self, _rec: &PairRecord, loser: &SideView, line: &str) {
+    async fn close_loser(&self, rec: &PairRecord, loser: &SideView, line: &str) {
         if loser.pr == 0 {
+            return;
+        }
+        if self.with_person(rec, loser).await {
+            info!(run_id = %loser.run_id, "The attempt that was not kept stays with its person");
             return;
         }
         let Some(gh) = self.github() else { return };
@@ -617,6 +631,9 @@ impl World for Live<'_> {
     async fn end_run(&self, rec: &PairRecord, run: &SideView, kept: Option<&SideView>) {
         let (winner_run, winner_pr) =
             kept.map_or((rec.first.as_str(), 0), |k| (k.run_id.as_str(), k.pr));
+        if self.with_person(rec, run).await {
+            return;
+        }
         let now = chrono::Utc::now().to_rfc3339();
         let res = self
             .state

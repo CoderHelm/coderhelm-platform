@@ -5,7 +5,8 @@
 //!
 //! - Nothing here deletes, resets or forces anything. The copy stays where
 //!   it is for [`KEEP_DAYS`] days after CoderHelm took the work
-//!   ([`sweep`]), and as long as it has something the branch doesn't.
+//!   ([`sweep`]), and as long as it has something the branch doesn't. The
+//!   server is asked whose the run is before anything is pushed.
 //! - Every step can be done again: a push that arrived is seen on the
 //!   branch, and the same commit given back twice is one give back.
 //! - Whatever can't be read or decided stops it, with the reason in plain
@@ -42,21 +43,28 @@ const PUSH: Duration = Duration::from_secs(900);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stuck {
     pub why: String,
+    /// What GitHub said itself, when it says more.
+    pub said: String,
     /// What to ask Claude for when the person opens it to settle this.
     pub ask: String,
-    /// Trying again at once can't help.
+    /// Trying again can't help: giving back isn't offered.
     pub closed: bool,
+    /// Something has to change first, somewhere else: trying again is
+    /// offered, and isn't the first choice.
+    pub later: bool,
+    /// The person's name and email for commits are missing: ask for them.
+    pub who: bool,
 }
 
 impl Stuck {
-    fn new(why: impl Into<String>) -> Stuck {
+    pub(crate) fn new(why: impl Into<String>) -> Stuck {
         Stuck::asking(why, "")
     }
     fn asking(why: impl Into<String>, ask: impl Into<String>) -> Stuck {
         Stuck {
             why: why.into(),
             ask: ask.into(),
-            closed: false,
+            ..Stuck::default()
         }
     }
     /// The server has no branch for this run, and says why (an older one
@@ -66,9 +74,10 @@ impl Stuck {
             code: String::new(),
             message: NOT_YET.into(),
         });
+        let message = crate::style::clean(&said.message);
         Stuck {
             closed: !matches!(said.code.as_str(), "updating" | "unknown"),
-            ..Stuck::new(said.message)
+            ..Stuck::new(message)
         }
     }
 }
@@ -225,46 +234,120 @@ fn setting(dir: &Path, k: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Who git says writes a commit in `dir`, from its settings or this
+/// terminal's; never one git makes up from the computer's name.
+fn ident(dir: &Path) -> Option<(String, String)> {
+    let args = ["-c", "user.useConfigOnly=true", "var", "GIT_AUTHOR_IDENT"];
+    let s = here(dir, &args).ok().filter(|s| s.ok)?.text();
+    let (name, rest) = s.split_once(" <")?;
+    let (email, _) = rest.split_once('>')?;
+    (!name.is_empty() && !email.is_empty()).then(|| (name.to_string(), email.to_string()))
+}
+
 /// CoderHelm's own clone sets a name of its own, and no signature. In a
 /// copy of it the person's come from their git settings.
 fn ours(wt: &Path) -> bool {
-    setting(wt, "user.email").is_none_or(|e| e.ends_with("@coderhelm.invalid"))
+    ident(wt).is_none_or(|(_, e)| e.ends_with("@coderhelm.invalid"))
+}
+
+/// The name and email the person gave CoderHelm on this computer for their
+/// commits, because their git has none. Their git settings stay as they are.
+fn who_file() -> PathBuf {
+    home::state_dir().join("git_identity.json")
+}
+
+/// Keeps what the person answered.
+pub fn save_who(name: &str, email: &str) -> Result<(), &'static str> {
+    let bad = |s: &str| s.chars().any(|c| c.is_control() || matches!(c, '<' | '>'));
+    let (name, email) = (name.trim(), email.trim());
+    if name.is_empty() || bad(name) {
+        return Err("Type the name your commits should have.");
+    }
+    let whole = email
+        .split_once('@')
+        .is_some_and(|(a, b)| !a.is_empty() && b.contains('.'));
+    if !whole || bad(email) || email.contains(' ') {
+        return Err("Type the whole email address, as you use it on GitHub.");
+    }
+    let b = serde_json::to_vec(&(name, email)).unwrap_or_default();
+    home::write_private(&who_file(), &b).map_err(|_| "It couldn't be kept on this computer.")
+}
+
+/// The person's GitHub name and the address GitHub has for commits without
+/// their own, as the GitHub CLI they are signed in with says.
+#[cfg(not(test))]
+fn on_github() -> Option<(String, String)> {
+    let mut c = Command::new(crate::keystore::which("gh")?);
+    c.args([
+        "api",
+        "user",
+        "--jq",
+        "[.id, .login, .name // .login] | @tsv",
+    ])
+    .env("GH_PROMPT_DISABLED", "1")
+    .stdin(Stdio::null());
+    let s = run(c, Duration::from_secs(20))
+        .ok()
+        .filter(|s| s.ok)?
+        .text();
+    github_ident(&s)
+}
+
+#[cfg(test)]
+thread_local!(static ON_GITHUB: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+
+#[cfg(test)]
+fn on_github() -> Option<(String, String)> {
+    ON_GITHUB.with(|g| github_ident(&g.borrow()))
+}
+
+fn github_ident(tsv: &str) -> Option<(String, String)> {
+    let mut f = tsv.trim().split('\t');
+    let (id, login, name) = (f.next()?, f.next()?, f.next()?);
+    let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    (id.parse::<u64>().is_ok() && plain(login) && !name.is_empty()).then(|| {
+        (
+            crate::style::clean(name),
+            format!("{id}+{login}@users.noreply.github.com"),
+        )
+    })
 }
 
 /// Who the person is to git, where the copy's settings don't say: as
 /// environment, also for a program that commits in the copy (their Claude).
-pub fn identity(wt: &Path) -> Vec<(String, String)> {
+/// `None`: nobody knows, and a name is never made up.
+pub fn identity(wt: &Path) -> Option<Vec<(String, String)>> {
     if !ours(wt) {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let home = home::user_home();
-    let (Some(n), Some(e)) = (setting(&home, "user.name"), setting(&home, "user.email")) else {
-        return Vec::new();
-    };
-    ["AUTHOR", "COMMITTER"]
-        .into_iter()
-        .flat_map(|w| {
-            [
-                (format!("GIT_{w}_NAME"), n.clone()),
-                (format!("GIT_{w}_EMAIL"), e.clone()),
-            ]
-        })
-        .collect()
+    let said = || serde_json::from_slice(&std::fs::read(who_file()).ok()?).ok();
+    let (n, e) = ident(&home::user_home()).or_else(said).or_else(on_github)?;
+    let all = ["AUTHOR", "COMMITTER"].into_iter().flat_map(|w| {
+        [
+            (format!("GIT_{w}_NAME"), n.clone()),
+            (format!("GIT_{w}_EMAIL"), e.clone()),
+        ]
+    });
+    Some(all.collect())
 }
 
 /// Git for a commit of the person's; whether it is signed is their
 /// setting.
-fn committing(wt: &Path) -> (Command, bool) {
+fn committing(wt: &Path) -> Result<(Command, bool), Stuck> {
     let from = if ours(wt) {
         home::user_home()
     } else {
         wt.to_path_buf()
     };
+    let who = identity(wt).ok_or_else(|| Stuck {
+        who: true,
+        ..Stuck::new("Git on this computer has no name and email for you, and a commit needs both.")
+    })?;
     let signs = here(&from, &["config", "--type=bool", "--get", "commit.gpgsign"])
         .is_ok_and(|s| s.text() == "true");
     let mut c = theirs(wt);
-    c.envs(identity(wt));
-    (c, signs)
+    c.args(["-c", "user.useConfigOnly=true"]).envs(who);
+    Ok((c, signs))
 }
 
 // ── What is in the copy ────────────────────────────────────────────────
@@ -276,10 +359,84 @@ pub struct Look {
     pub files: usize,
     /// Of those, tests that weren't there.
     pub tests: usize,
+    /// Each of them.
+    pub paths: Vec<Changed>,
     /// Worth knowing before it goes back.
     pub notes: Vec<String>,
     /// Why it can't go back as it is.
     pub stuck: Option<Stuck>,
+}
+
+/// One file that differs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changed {
+    pub path: String,
+    /// Git's letter: `A` new, `D` gone, else changed.
+    pub how: char,
+}
+
+/// How many changed files are few enough to name them all.
+const FEW: usize = 6;
+/// How many new files are named.
+const NEW: usize = 20;
+
+impl Look {
+    /// The files that will be sent, in a few lines: all when there are few,
+    /// the new ones, and always those that can run something.
+    pub fn sends(&self) -> Vec<String> {
+        let of = |f: &dyn Fn(&Changed) -> bool| -> Vec<String> {
+            let some = self.paths.iter().filter(|c| f(c));
+            some.map(|c| crate::style::clean(&c.path)).collect()
+        };
+        let line = |head: &str, v: Vec<String>, most: usize| {
+            let over = v.len().saturating_sub(most);
+            let more = match over {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            let shown = v[..v.len() - over].join(", ");
+            (!v.is_empty()).then(|| format!("{head}: {shown}{more}"))
+        };
+        let few = self.paths.len() <= FEW;
+        let quiet = |c: &Changed| !runs_things(&c.path);
+        let mut out = Vec::new();
+        out.extend(line(
+            "Look twice, these can run something",
+            of(&|c| !quiet(c)),
+            usize::MAX,
+        ));
+        out.extend(line("New", of(&|c| c.how == 'A' && quiet(c)), NEW));
+        if few {
+            let changed = of(&|c| !matches!(c.how, 'A' | 'D') && quiet(c));
+            out.extend(line("Changed", changed, FEW));
+            out.extend(line("Deleted", of(&|c| c.how == 'D' && quiet(c)), FEW));
+        }
+        out
+    }
+}
+
+/// A file that makes something run, or says what may: worth a second look.
+fn runs_things(p: &str) -> bool {
+    let name = p.rsplit('/').next().unwrap_or(p);
+    p.starts_with(".github/workflows/")
+        || p.starts_with(".github/actions/")
+        || p.split('/').rev().skip(1).any(|d| {
+            matches!(
+                d,
+                ".claude" | ".husky" | ".githooks" | "hooks" | "git-hooks"
+            )
+        })
+        || matches!(
+            name,
+            ".npmrc"
+                | ".yarnrc.yml"
+                | ".mcp.json"
+                | ".envrc"
+                | ".gitmodules"
+                | ".pre-commit-config.yaml"
+                | "lefthook.yml"
+                | "lefthook.yaml"
+        )
 }
 
 fn is_test(p: &str) -> bool {
@@ -313,13 +470,18 @@ fn zlist(out: &[u8]) -> Vec<String> {
 }
 
 /// `path` is one of the person's local files their setup put in the copy,
-/// or in such a folder. Those never leave the machine.
+/// or in such a folder, or Claude's settings for this computer. Those never
+/// leave the machine.
 fn is_brought(h: &Handed, path: &str) -> bool {
-    h.brought.iter().any(|b| {
-        path.strip_prefix(b.trim_end_matches('/'))
-            .is_some_and(|r| r.is_empty() || r.starts_with('/'))
-    })
+    format!("/{path}").ends_with(&format!("/{CLAUDE_LOCAL}"))
+        || h.brought.iter().any(|b| {
+            path.strip_prefix(b.trim_end_matches('/'))
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        })
 }
+
+/// What Claude Code keeps for one computer.
+const CLAUDE_LOCAL: &str = ".claude/settings.local.json";
 
 /// New files git doesn't ignore; a folder that is a repository of its own
 /// ends in a slash.
@@ -336,9 +498,9 @@ fn untracked(h: &Handed) -> Result<Vec<String>, Stuck> {
     Ok(v)
 }
 
-/// `(path, whether it is new)` for each file that differs from what
-/// CoderHelm left, saved, committed or not.
-fn changed(h: &Handed) -> Result<Vec<(String, bool)>, Stuck> {
+/// Each file that differs from what CoderHelm left, saved, committed or
+/// not.
+fn changed(h: &Handed) -> Result<Vec<Changed>, Stuck> {
     let d = here(
         Path::new(&h.worktree),
         &[
@@ -353,13 +515,16 @@ fn changed(h: &Handed) -> Result<Vec<(String, bool)>, Stuck> {
     if !d.ok {
         return Err(Stuck::new("Git couldn't read what changed in your copy."));
     }
-    let mut out: Vec<(String, bool)> = zlist(&d.out)
+    let mut out: Vec<Changed> = zlist(&d.out)
         .chunks_exact(2)
-        .map(|c| (c[1].clone(), c[0].starts_with('A')))
+        .map(|c| Changed {
+            path: c[1].clone(),
+            how: c[0].chars().next().unwrap_or('M'),
+        })
         .collect();
-    for p in untracked(h)? {
-        if !p.ends_with('/') && !out.iter().any(|(x, _)| *x == p) {
-            out.push((p, true));
+    for path in untracked(h)? {
+        if !path.ends_with('/') && !out.iter().any(|c| c.path == path) {
+            out.push(Changed { path, how: 'A' });
         }
     }
     Ok(out)
@@ -428,7 +593,11 @@ fn look_at(h: &Handed) -> Result<Look, Stuck> {
     let files = changed(h)?;
     let mut l = Look {
         files: files.len(),
-        tests: files.iter().filter(|(p, new)| *new && is_test(p)).count(),
+        tests: files
+            .iter()
+            .filter(|c| c.how == 'A' && is_test(&c.path))
+            .count(),
+        paths: files.clone(),
         ..Default::default()
     };
     if handover::others_changed(h) {
@@ -445,8 +614,8 @@ fn look_at(h: &Handed) -> Result<Look, Stuck> {
     let pick = |f: &dyn Fn(&str) -> bool| -> Vec<String> {
         files
             .iter()
-            .filter(|(p, _)| f(p))
-            .map(|(p, _)| p.clone())
+            .filter(|c| f(&c.path))
+            .map(|c| c.path.clone())
             .collect()
     };
     let marked = pick(&|p| has_markers(&wt.join(p)));
@@ -470,18 +639,105 @@ fn look_at(h: &Handed) -> Result<Look, Stuck> {
     if !big.is_empty() {
         l.notes.push(format!("Large: {}.", names(&big)));
     }
+    for (what, files) in only_here(h)? {
+        l.notes.push(match what {
+            Only::Nested => format!(
+                "{}: a repository of its own, so it stays here.",
+                names(&files)
+            ),
+            Only::Ignored => format!("Git ignores {}, so it stays here.", names(&files)),
+            Only::Local => format!("Your local {} changed. It stays here.", names(&files)),
+        });
+    }
+    if l.files > 0 && has_hooks(wt) {
+        l.notes
+            .push("Your git hooks don't run when this is committed and pushed.".into());
+    }
+    // Only what is new since.
+    let since = taken_at(h);
+    let stashed = here(wt, &["stash", "list", "--format=%ct"]).is_ok_and(|s| {
+        s.text()
+            .lines()
+            .any(|l| l.trim().parse::<i64>().is_ok_and(|t| t > since))
+    });
+    if stashed {
+        l.notes.push("What you stashed stays here.".into());
+    }
+    Ok(l)
+}
+
+/// Why something in the copy is in no commit and never will be by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Only {
+    /// In a repository of its own inside the copy.
+    Nested,
+    /// Git ignores it.
+    Ignored,
+    /// One of the person's local files, changed here.
+    Local,
+}
+
+/// Folders a tool fills by itself, and fills again.
+const MADE: &[&str] = &[
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "coverage",
+    "vendor",
+    "venv",
+    ".venv",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    ".parcel-cache",
+    ".yarn",
+    ".gradle",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+];
+
+/// Whether something under `p` was written after `since`. Yes when it can't
+/// be told, or there is too much to look at.
+fn newer(p: &Path, since: i64, left: &mut usize) -> bool {
+    if *left == 0 {
+        return true;
+    }
+    *left -= 1;
+    let Ok(m) = std::fs::symlink_metadata(p) else {
+        return true;
+    };
+    if m.is_dir() {
+        let made = p
+            .file_name()
+            .is_some_and(|n| MADE.contains(&n.to_string_lossy().as_ref()));
+        if made {
+            return false;
+        }
+        return match std::fs::read_dir(p) {
+            Ok(rd) => rd
+                .into_iter()
+                .any(|e| e.is_ok_and(|e| newer(&e.path(), since, left))),
+            Err(_) => true,
+        };
+    }
+    m.modified()
+        .is_ok_and(|t| chrono::DateTime::<chrono::Utc>::from(t).timestamp() > since)
+}
+
+/// What was written in the copy since the person got it and is in no
+/// commit: it goes when the copy does. Not what a tool makes by itself.
+fn only_here(h: &Handed) -> Result<Vec<(Only, Vec<String>)>, Stuck> {
+    let wt = Path::new(&h.worktree);
+    let since = taken_at(h);
+    let mut left = 20_000;
     let nested: Vec<String> = untracked(h)?
         .iter()
         .filter_map(|p| p.strip_suffix('/').map(str::to_string))
         .collect();
-    if !nested.is_empty() {
-        l.notes.push(format!(
-            "{}: a repository of its own, so it stays here.",
-            names(&nested)
-        ));
-    }
-    // Only what is new since: what a build leaves behind isn't news.
-    let since = taken_at(h);
     let s = here(
         wt,
         &[
@@ -493,30 +749,50 @@ fn look_at(h: &Handed) -> Result<Look, Stuck> {
             "-z",
         ],
     )?;
-    let ignored: Vec<String> = zlist(&s.out)
-        .into_iter()
-        .filter(|p| !p.ends_with('/') && !is_brought(h, p))
-        .filter(|p| {
-            std::fs::symlink_metadata(wt.join(p))
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| chrono::DateTime::<chrono::Utc>::from(t).timestamp() > since)
-        })
-        .collect();
-    if !ignored.is_empty() {
-        l.notes.push(format!(
-            "Git ignores {}, so it stays here.",
-            names(&ignored)
+    if !s.ok {
+        return Err(Stuck::new(
+            "Git couldn't read what it ignores in your copy.",
         ));
     }
-    let stashed = here(wt, &["stash", "list", "--format=%ct"]).is_ok_and(|s| {
-        s.text()
-            .lines()
-            .any(|l| l.trim().parse::<i64>().is_ok_and(|t| t > since))
-    });
-    if stashed {
-        l.notes.push("What you stashed stays here.".into());
+    let ignored = zlist(&s.out)
+        .into_iter()
+        .filter(|p| !is_brought(h, p))
+        .filter(|p| newer(&wt.join(p), since, &mut left))
+        .map(|p| p.trim_end_matches('/').to_string())
+        .collect::<Vec<_>>();
+    let local = h
+        .brought
+        .iter()
+        .map(|b| b.trim_end_matches('/').to_string())
+        .filter(|b| std::fs::symlink_metadata(wt.join(b)).is_ok())
+        .filter(|b| newer(&wt.join(b), since, &mut left))
+        .collect::<Vec<_>>();
+    Ok([
+        (Only::Nested, nested),
+        (Only::Ignored, ignored),
+        (Only::Local, local),
+    ]
+    .into_iter()
+    .filter(|(_, v)| !v.is_empty())
+    .collect())
+}
+
+/// Whether the repository has git hooks of its own: here none of them run.
+fn has_hooks(wt: &Path) -> bool {
+    let set = setting(wt, "core.hooksPath").is_some_and(|p| p != "/dev/null");
+    if set || wt.join(".husky").is_dir() {
+        return true;
     }
-    Ok(l)
+    let Ok(common) = read(
+        wt,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) else {
+        return false;
+    };
+    std::fs::read_dir(Path::new(&common).join("hooks")).is_ok_and(|rd| {
+        rd.flatten()
+            .any(|e| !e.file_name().to_string_lossy().ends_with(".sample"))
+    })
 }
 
 fn taken_at(h: &Handed) -> i64 {
@@ -591,6 +867,9 @@ fn checked(h: &Handed, tip: &str) -> Result<(), Stuck> {
     if up::looks_like_sha(&h.base_sha) {
         args.push(&not);
     }
+    // What was fetched from GitHub is there: a merge of the main branch
+    // isn't read again file by file.
+    args.extend(["--not", "--remotes=origin"]);
     let shas = read(wt, &args)?;
     let _held = crate::secrets::Held::new(&h.run_id, crate::secrets::collect(wt, &[]));
     let head = read(wt, &["rev-parse", "HEAD"])?;
@@ -693,6 +972,7 @@ fn adding(h: &Handed) -> Result<Vec<String>, Stuck> {
         .into_iter()
         .map(str::to_string)
         .chain(left.map(|p| format!(":(top,exclude,literal){p}")))
+        .chain([format!(":(top,exclude,glob)**/{CLAUDE_LOCAL}")])
         .collect())
 }
 
@@ -771,7 +1051,7 @@ fn commit(h: &Handed) -> Result<(), Stuck> {
             ))
         }
     }
-    let (mut c, signs) = committing(wt);
+    let (mut c, signs) = committing(wt)?;
     c.args([
         "-c",
         if signs {
@@ -826,46 +1106,73 @@ impl Door {
 
 const OFFLINE: &str = "GitHub can't be reached from here now.";
 
+const SAFE: &str = "Your work is safe in your copy.";
+
 /// What a failed talk with GitHub means.
-fn github_words(repo: &str, err: &str) -> String {
+fn github(repo: &str, err: &str) -> Stuck {
     let low = err.to_lowercase();
     let has = |ws: &[&str]| ws.iter().any(|w| low.contains(w));
-    if low.contains("push protection") || low.contains("gh013") && low.contains("secret") {
-        return "GitHub found what looks like a secret in it and refused the push.".into();
+    let said = err
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("remote:"))
+        .map(|l| l.trim().trim_start_matches("error: "))
+        .find(|l| l.chars().any(char::is_alphabetic))
+        .map(last_line)
+        .unwrap_or_default();
+    // It answered, and will answer the same until something changes there.
+    let refused = |why: &str| Stuck {
+        why: format!("GitHub didn't accept the push{why}. {SAFE}"),
+        said: said.clone(),
+        later: true,
+        ..Stuck::default()
+    };
+    if low.contains("push protection")
+        || low.contains("contain secrets")
+        || low.contains("gh013") && low.contains("secret")
+    {
+        return Stuck {
+            ask: "GitHub refused this work because something in it looks like a secret. Help me find it and take it out of the history here, without losing the rest, and don't push.".into(),
+            ..refused(", because something in it looks like a secret")
+        };
     }
     if has(&["gh001", "file size limit"]) {
-        return "GitHub refused a file for its size.".into();
+        return refused(", because a file is too large");
     }
-    if has(&[
-        "protected branch",
-        "gh006",
-        "gh013",
-        "declined",
-        "rule violations",
-    ]) {
-        let said = err
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("remote:"))
-            .map(|l| l.trim().trim_start_matches("error: "))
-            .find(|l| !l.is_empty() && !l.chars().all(|c| c == '-'))
-            .map(|l| format!(": {}", last_line(l).trim_end_matches('.')))
-            .unwrap_or_default();
-        return format!("GitHub refused the push{said}.");
+    if has(&["protected branch", "gh006"]) {
+        return refused(", because the branch is protected");
+    }
+    if has(&["gh013", "rule violations"]) {
+        return refused(", because of a rule of the repository");
+    }
+    if has(&["declined"]) {
+        return refused("");
     }
     if has(&[
         "authentication failed",
         "could not read username",
         "could not read password",
         "permission denied",
+        "permission to",
         "host key verification",
         "terminal prompts disabled",
         "403",
         "write access",
+        "read only",
     ]) {
-        return format!("GitHub didn't accept this computer's git sign-in for {repo}.");
+        return Stuck {
+            later: true,
+            ..Stuck::new(format!(
+                "GitHub didn't accept this computer's git sign-in for {repo}."
+            ))
+        };
     }
     if has(&["not found", "does not exist"]) {
-        return format!("This computer's git sign-in can't open {repo} on GitHub.");
+        return Stuck {
+            later: true,
+            ..Stuck::new(format!(
+                "This computer's git sign-in can't open {repo} on GitHub."
+            ))
+        };
     }
     if has(&[
         "could not resolve",
@@ -876,9 +1183,12 @@ fn github_words(repo: &str, err: &str) -> String {
         "connection",
         "early eof",
     ]) {
-        return OFFLINE.into();
+        return Stuck::new(OFFLINE);
     }
-    format!("GitHub didn't answer as expected ({}).", last_line(err))
+    Stuck::new(format!(
+        "GitHub didn't answer as expected ({}).",
+        last_line(err)
+    ))
 }
 
 /// The branch's commit on GitHub; `None` when there is no such branch.
@@ -904,12 +1214,15 @@ fn ask(door: &Door, wt: &Path, branch: &str) -> Result<Option<String>, String> {
 /// The first way to `repo` that opens, with where `branch` is there: as the
 /// clone is set up, over HTTPS with the person's git, with the GitHub CLI's
 /// sign-in, over SSH. With a person to answer (`tty`), then one that may
-/// ask for a passphrase. `wt`: the copy or a clone, or any folder.
+/// ask for a passphrase. `wt`: the copy or a clone, or any folder. `push`:
+/// only a way that may also write there counts, as anybody can read a public
+/// repository.
 pub fn door(
     wt: &Path,
     repo: &str,
     branch: &str,
     tty: bool,
+    push: bool,
 ) -> Result<(Door, Option<String>), Stuck> {
     let https = format!("https://github.com/{repo}.git");
     let tail = repo.to_lowercase();
@@ -947,25 +1260,69 @@ pub fn door(
             ..plain(&ssh)
         });
     }
-    let mut first = None;
+    let (mut first, mut reads) = (None, None);
     for d in ways {
-        match ask(&d, wt, branch) {
+        let tried = ask(&d, wt, branch).and_then(|at| {
+            if push {
+                can_push(&d, wt, branch).inspect_err(|e| {
+                    reads.get_or_insert_with(|| github(repo, e));
+                })?;
+            }
+            Ok(at)
+        });
+        match tried {
             Ok(at) => return Ok((d, at)),
             Err(e) => {
-                let w = github_words(repo, &e);
+                let s = github(repo, &e);
                 // Nothing else gets through either.
-                if w == OFFLINE {
-                    return Err(Stuck::new(w));
+                if s.why == OFFLINE {
+                    return Err(s);
                 }
-                first.get_or_insert(w);
+                first.get_or_insert(s);
             }
         }
     }
-    Err(Stuck::new(first.unwrap_or_default()))
+    Err(reads.or(first).unwrap_or_default())
+}
+
+/// The branch got commits that aren't in what was pushed: whoever hears that
+/// may write there.
+fn moved_ahead(err: &str) -> bool {
+    let low = err.to_lowercase();
+    [
+        "fetch first",
+        "non-fast-forward",
+        "cannot lock ref",
+        "stale info",
+    ]
+    .iter()
+    .any(|w| low.contains(w))
+}
+
+/// Asks GitHub whether this way may write there. Sends nothing.
+fn can_push(door: &Door, wt: &Path, branch: &str) -> Result<(), String> {
+    let mut c = door.git(wt);
+    c.args(["push", "--dry-run", "--quiet", "--no-verify", &door.url]);
+    c.arg(format!("HEAD:refs/heads/{branch}"));
+    let s = run(c, LOCAL).map_err(|s| s.why)?;
+    if s.ok || moved_ahead(&s.err) {
+        Ok(())
+    } else {
+        Err(s.err)
+    }
 }
 
 fn has(wt: &Path, sha: &str) -> bool {
     here(wt, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok_and(|s| s.ok)
+}
+
+/// Whether `sha` is in what the copy at `wt` has. Yes also for a commit of
+/// CoderHelm's with just the copy's files.
+pub fn holds(wt: &Path, sha: &str) -> bool {
+    let tree = |c: &str| read(wt, &["rev-parse", &format!("{c}^{{tree}}")]).ok();
+    has(wt, sha)
+        && (within(wt, sha, "HEAD").unwrap_or(false)
+            || tree(sha).is_some_and(|t| tree("HEAD") == Some(t)))
 }
 
 /// Brings `sha` here, asking for `what` (a branch, or the commit itself).
@@ -988,7 +1345,7 @@ pub fn fetch(door: &Door, wt: &Path, repo: &str, what: &str, sha: &str) -> Resul
     if s.ok && has(wt, sha) {
         Ok(())
     } else {
-        Err(Stuck::new(github_words(repo, &s.err)))
+        Err(github(repo, &s.err))
     }
 }
 
@@ -1012,7 +1369,7 @@ pub fn clone(door: &Door, repo: &str, dir: &Path) -> Result<(), Stuck> {
     }
     // Half a clone would be taken for a whole one next time.
     home::remove_now(dir);
-    Err(Stuck::new(github_words(repo, &s.err)))
+    Err(github(repo, &s.err))
 }
 
 /// Whether the branch's commit is only an earlier state of this copy: what
@@ -1021,13 +1378,20 @@ fn earlier(h: &Handed, wt: &Path, theirs: &str) -> Result<bool, Stuck> {
     if theirs == h.base_sha || theirs == h.sent || within(wt, theirs, from(h))? {
         return Ok(true);
     }
-    if !up::looks_like_sha(&h.base_sha) {
+    if !up::looks_like_sha(&h.base_sha) || !within(wt, &h.base_sha, theirs)? {
         return Ok(false);
     }
-    let tree = read(wt, &["rev-parse", &format!("{theirs}^{{tree}}")])?;
-    let range = format!("{}..{}", h.base_sha, from(h));
-    let trees = read(wt, &["log", "--format=%T", &range])?;
-    Ok(trees.lines().any(|t| t == tree))
+    // CoderHelm's commits there have ids of their own. They are this copy's
+    // when each has the files of one of its commits, in the same order: a
+    // person's commit, also one that takes something back, breaks that.
+    let trees = |to: &str| {
+        let range = format!("{}..{to}", h.base_sha);
+        read(wt, &["log", "--reverse", "--format=%T", &range])
+    };
+    let mine = trees(from(h))?;
+    let mut mine = mine.lines();
+    let there = trees(theirs)?;
+    Ok(!there.is_empty() && there.lines().all(|t| mine.any(|m| m == t)))
 }
 
 /// Makes the copy's commit one the branch can move to without losing
@@ -1037,7 +1401,10 @@ fn join(h: &Handed, wt: &Path, branch: &str, theirs: &str) -> Result<String, Stu
     if within(wt, theirs, &head)? {
         return Ok(head);
     }
-    if within(wt, &head, theirs)? {
+    // Whether the copy still has all it began with, and all it gave before.
+    // If not, the person took that out, and that is part of their work.
+    let whole = within(wt, from(h), &head)? && (h.sent.is_empty() || within(wt, &h.sent, &head)?);
+    if whole && within(wt, &head, theirs)? {
         return Ok(theirs.to_string());
     }
     let settle = |files: &str| {
@@ -1051,7 +1418,7 @@ fn join(h: &Handed, wt: &Path, branch: &str, theirs: &str) -> Result<String, Stu
         // branch still only moves forward.
         let t = read(wt, &["rev-parse", &format!("{head}^{{tree}}")])?;
         (t, format!("{}: go on from my version", h.ticket))
-    } else if !within(wt, &h.base_sha, &head)? {
+    } else if !whole {
         return Err(Stuck::asking(
             "The run's branch has newer commits and your history was rewritten, so git can't join them by itself.",
             settle(""),
@@ -1097,7 +1464,7 @@ fn join(h: &Handed, wt: &Path, branch: &str, theirs: &str) -> Result<String, Stu
             }
         }
     };
-    let (mut c, signs) = committing(wt);
+    let (mut c, signs) = committing(wt)?;
     c.args([
         "commit-tree",
         &tree,
@@ -1151,9 +1518,14 @@ pub fn plain_ref(b: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
 }
 
-/// Puts the copy's work on `branch` and reads it back. Answers the
-/// branch's commit, which holds all of it.
+/// Puts the copy's work on `branch` and reads it back. Answers the copy's
+/// own commit, which the branch holds; the branch may be further on.
 fn put(h: &Handed, branch: &str, tty: bool) -> Result<String, Stuck> {
+    push(h, branch, tty)?;
+    read(Path::new(&h.worktree), &["rev-parse", "HEAD"])
+}
+
+fn push(h: &Handed, branch: &str, tty: bool) -> Result<(), Stuck> {
     let wt = Path::new(&h.worktree);
     if !plain_ref(branch) {
         return Err(Stuck::new(
@@ -1161,7 +1533,7 @@ fn put(h: &Handed, branch: &str, tty: bool) -> Result<String, Stuck> {
         ));
     }
     let whole = format!("refs/heads/{branch}");
-    let (door, mut at) = door(wt, &h.repo, branch, tty)?;
+    let (door, mut at) = door(wt, &h.repo, branch, tty, true)?;
     for _ in 0..3 {
         let want = match &at {
             Some(theirs) => {
@@ -1180,34 +1552,25 @@ fn put(h: &Handed, branch: &str, tty: bool) -> Result<String, Stuck> {
         // What GitHub has now, not what the push said: one that failed may
         // have arrived all the same.
         at = ask(&door, wt, branch).map_err(|e| {
-            Stuck::new(format!(
-                "The run's branch couldn't be read back. {}",
-                github_words(&h.repo, said.as_deref().unwrap_or(&e))
-            ))
+            let s = github(&h.repo, said.as_deref().unwrap_or(&e));
+            Stuck {
+                why: format!("The run's branch couldn't be read back. {}", s.why),
+                ..s
+            }
         })?;
         if let Some(now) = &at {
             if *now == want {
-                return Ok(want);
+                return Ok(());
             }
             fetch(&door, wt, &h.repo, &whole, now)?;
             if within(wt, &want, now)? {
-                return Ok(now.clone());
+                return Ok(());
             }
         }
         // Somebody else's commits came first: joined, and tried again.
-        let moved = said.as_deref().is_some_and(|e| {
-            let low = e.to_lowercase();
-            [
-                "fetch first",
-                "non-fast-forward",
-                "cannot lock ref",
-                "stale info",
-            ]
-            .iter()
-            .any(|w| low.contains(w))
-        });
+        let moved = said.as_deref().is_some_and(moved_ahead);
         match said {
-            Some(e) if !moved => return Err(Stuck::new(github_words(&h.repo, &e))),
+            Some(e) if !moved => return Err(github(&h.repo, &e)),
             None => {
                 return Err(Stuck::new(
                     "Your work was pushed, but GitHub doesn't show it on the run's branch.",
@@ -1227,26 +1590,97 @@ fn put(h: &Handed, branch: &str, tty: bool) -> Result<String, Stuck> {
 pub const NOT_YET: &str =
     "CoderHelm can't take changes back for this run yet, so your work stays here.";
 
-/// Asks the server which branch this run's work goes to, when the copy's
-/// record doesn't say. The run is the person's already: nothing changes.
-pub fn learn_branch(api: &Api, dev: &str, h: &mut Handed) -> Result<(), Stuck> {
-    if !h.push_to.is_empty() {
-        return Ok(());
-    }
-    match handover::take(api, dev, &h.run_id) {
-        Ok(a) if !a.push_to.is_empty() => {
-            h.push_to = a.push_to;
-            handover::save(h);
-            Ok(())
+/// Asks the server whose the run is and which branch its work goes to.
+/// Changes nothing there. `Err`: it isn't the person's any more, or it
+/// can't be asked.
+fn whose(api: &Api, dev: &str, h: &mut Handed) -> Result<Whose, Stuck> {
+    match handover::whose(api, dev, &h.run_id) {
+        Ok(Some(s)) => {
+            if handover::note_whose(h, &s) {
+                if h.push_to != s.push_to {
+                    h.push_to = s.push_to;
+                    handover::save(h);
+                }
+                return Ok(Whose::Theirs(s.no_push));
+            }
+            if s.whose == "given_back" {
+                return Ok(Whose::Back(crate::style::clean(&s.message)));
+            }
+            Err(Stuck {
+                closed: true,
+                ..Stuck::new(format!("{} {STAYS}", sentence(&s.message)))
+            })
         }
-        Ok(a) => Err(Stuck::no_branch(a.no_push)),
-        // An older server says it is theirs already, and no branch.
-        Err(ApiError::Refused { .. }) => Err(Stuck::no_branch(None)),
+        // An older server can't say, so nothing is pushed to it.
+        Ok(None) => {
+            h.push_to.clear();
+            Ok(Whose::Theirs(None))
+        }
+        Err(ApiError::Refused { body, .. }) => Err(Stuck::new(sentence(&body.message))),
         Err(e) => Err(Stuck::new(format!(
             "CoderHelm can't be reached ({}).",
             e.code()
         ))),
     }
+}
+
+/// Whose the run is ([`whose`]).
+enum Whose {
+    /// The person's; why there is no branch, when there is none.
+    Theirs(Option<NoPush>),
+    /// Given back already, in the server's words.
+    Back(String),
+}
+
+const STAYS: &str = "What you have in your copy stays there.";
+
+/// Somebody else's words as one clean sentence.
+fn sentence(m: &str) -> String {
+    let m = crate::style::clean(m.trim());
+    let dot = if m.is_empty() || m.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    format!("{m}{dot}")
+}
+
+/// Whether the work can go back, before the person is asked: `Err` says why
+/// not. Nothing changes anywhere.
+pub fn can_go(api: &Api, dev: &str, h: &mut Handed) -> Result<(), Stuck> {
+    match whose(api, dev, h)? {
+        Whose::Theirs(_) if !h.push_to.is_empty() => Ok(()),
+        Whose::Theirs(no) => Err(Stuck::no_branch(no)),
+        Whose::Back(m) => Err(Stuck {
+            closed: true,
+            ..Stuck::new(format!("{} {STAYS}", sentence(&m)))
+        }),
+    }
+}
+
+/// What to say once it is back: who goes on, where, and the way back.
+pub fn closing(h: &Handed) -> String {
+    let on = if h.sent.is_empty() || h.push_to.is_empty() {
+        String::new()
+    } else {
+        format!(" from the branch {}", h.push_to)
+    };
+    let kept = match only_here(h) {
+        Ok(v) if v.is_empty() => String::new(),
+        Ok(v) => {
+            let v: Vec<String> = v.into_iter().flat_map(|(_, f)| f).collect();
+            format!(
+                "\nOnly in your copy, which stays for that at {}: {}",
+                h.worktree,
+                names(&v)
+            )
+        }
+        Err(_) => format!("\nYour copy stays at {}.", h.worktree),
+    };
+    format!(
+        "It goes on{on}.\nTo take it over again: coderhelm takeover {}, or t in the list.{kept}",
+        h.ticket
+    )
 }
 
 /// The steps, said as they begin.
@@ -1284,10 +1718,29 @@ pub fn give(
     let wt = PathBuf::from(&h.worktree);
     // Everything is read before anything is written, here or there.
     let now = snapshot(h)?;
-    let nothing = now == h.base_sha;
+    // Nothing the person did, and nothing of the run's that is only here.
+    let nothing = now == from(h);
+    let bare = nothing && now == h.base_sha;
+    let no_push = match whose(api, dev, h)? {
+        Whose::Theirs(no) => no,
+        // The yes to an earlier try was lost on its way here.
+        Whose::Back(_) if nothing || now == h.sent => return Ok(done(h, nothing, &now)),
+        Whose::Back(m) => {
+            return Err(Stuck {
+                closed: true,
+                ..Stuck::new(format!("{} {STAYS}", sentence(&m)))
+            })
+        }
+    };
     let mut pushed = None;
-    if !nothing {
-        learn_branch(api, dev, h)?;
+    if bare {
+        // The branch as it is, when there is one. Nothing is pushed.
+        if !h.push_to.is_empty() {
+            pushed = as_it_is(h, &now, tty);
+        }
+    } else if h.push_to.is_empty() {
+        return Err(Stuck::no_branch(no_push));
+    } else {
         checked(h, &now)?;
         commit(h)?;
         // Read again when what was committed isn't what was read.
@@ -1297,15 +1750,17 @@ pub fn give(
             checked(h, &head)?;
         }
         say(Step::Pushing);
-        let head = put(h, &h.push_to, tty)?;
-        h.sent.clone_from(&head);
-        handover::save(h);
-        pushed = Some(Pushed {
-            repo: h.repo.clone(),
-            branch: h.push_to.clone(),
-            head,
-        });
+        pushed = Some(put(h, &h.push_to, tty)?);
     }
+    if let Some(head) = &pushed {
+        h.sent.clone_from(head);
+        handover::save(h);
+    }
+    let pushed = pushed.map(|head| Pushed {
+        repo: h.repo.clone(),
+        branch: h.push_to.clone(),
+        head,
+    });
     say(Step::Telling);
     let post = HandedPost {
         kind: HandedKind::GiveBack,
@@ -1316,35 +1771,19 @@ pub fn give(
         pushed,
         note: note.trim().chars().take(NOTE_MAX).collect(),
     };
-    let there = if nothing {
+    let there = if bare {
         String::new()
     } else {
         format!(" Your work is on the branch {} and still here.", h.push_to)
-    };
-    let said = |m: &str| {
-        let m = crate::style::clean(m.trim());
-        let dot = if m.is_empty() || m.ends_with(['.', '!', '?']) {
-            ""
-        } else {
-            "."
-        };
-        format!("{m}{dot}")
     };
     let answer: Result<HandedAnswer, ApiError> =
         api.call(dev, &handover::path_of(&h.run_id, "handed"), &post);
     match answer {
         Ok(a) if a.verdict == Verdict::Accepted => {
-            log::event("handed_back", &[("run", &h.run_id)]);
-            h.given = true;
-            h.given_at = chrono::Utc::now().to_rfc3339();
-            if nothing {
-                h.sent.clone_from(&now);
-            }
-            handover::save(h);
-            handover::forget_brief(h);
+            let m = done(h, nothing, &now);
             // Work on the branch brings its note along; alone it is said to
             // the run.
-            if nothing && !post.note.is_empty() {
+            if post.pushed.is_none() && !post.note.is_empty() {
                 let words = runner_api::steer::SayPost {
                     text: post.note.clone(),
                 };
@@ -1352,25 +1791,18 @@ pub fn give(
                     api.call(dev, &handover::path_of(&h.run_id, "say"), &words);
                 if r.is_err() {
                     return Ok(format!(
-                        "{} is back with CoderHelm. Your note couldn't be sent, so say it again: {}",
-                        h.ticket, post.note
+                        "{m}\nYour note couldn't be sent, so say it again: {}",
+                        post.note
                     ));
                 }
             }
-            Ok(if nothing {
-                format!("{} is back with CoderHelm. Nothing had changed.", h.ticket)
-            } else {
-                format!(
-                    "{} is back with CoderHelm, which goes on from your work.",
-                    h.ticket
-                )
-            })
+            Ok(m)
         }
         // Anything but a yes: the run stays with the person.
         Ok(a) => {
-            let why: Vec<String> = a.notes.iter().map(|n| said(&n.message)).collect();
+            let why: Vec<String> = a.notes.iter().map(|n| sentence(&n.message)).collect();
             let why = if why.is_empty() {
-                said(&a.message)
+                sentence(&a.message)
             } else {
                 why.join(" ")
             };
@@ -1379,7 +1811,7 @@ pub fn give(
             )))
         }
         Err(ApiError::Refused { body, .. }) => {
-            Err(Stuck::new(format!("{}{there}", said(&body.message))))
+            Err(Stuck::new(format!("{}{there}", sentence(&body.message))))
         }
         Err(ApiError::EpochMoved) => Err(Stuck::new(format!(
             "CoderHelm says this run isn't with you any more.{there}"
@@ -1391,11 +1823,51 @@ pub fn give(
     }
 }
 
+/// The commit the branch holds of a copy nothing was done in, when there is
+/// a branch that holds it.
+fn as_it_is(h: &Handed, now: &str, tty: bool) -> Option<String> {
+    let wt = Path::new(&h.worktree);
+    if !plain_ref(&h.push_to) {
+        return None;
+    }
+    let (door, at) = door(wt, &h.repo, &h.push_to, tty, false).ok()?;
+    let at = at?;
+    fetch(
+        &door,
+        wt,
+        &h.repo,
+        &format!("refs/heads/{}", h.push_to),
+        &at,
+    )
+    .ok()?;
+    within(wt, now, &at).ok()?.then(|| now.to_string())
+}
+
+/// Writes down that CoderHelm took it, and answers what to say.
+fn done(h: &mut Handed, nothing: bool, now: &str) -> String {
+    log::event("handed_back", &[("run", &h.run_id)]);
+    h.given = true;
+    h.over.clear();
+    h.given_at = chrono::Utc::now().to_rfc3339();
+    let m = if nothing {
+        "is back with CoderHelm. Nothing had changed."
+    } else {
+        "is back with CoderHelm, with your work."
+    };
+    let m = format!("{} {m}\n{}", h.ticket, closing(h));
+    if h.sent.is_empty() {
+        h.sent = now.to_string();
+    }
+    handover::save(h);
+    handover::forget_brief(h);
+    m
+}
+
 /// Removes the copies whose work CoderHelm took [`KEEP_DAYS`] days ago and
 /// that have had nothing new since. Any doubt keeps one.
 pub fn sweep() -> u32 {
     let mut n = 0;
-    for h in handover::all() {
+    for mut h in handover::all() {
         let old = chrono::DateTime::parse_from_rfc3339(&h.given_at)
             .is_ok_and(|t| chrono::Utc::now().timestamp() - t.timestamp() > KEEP_DAYS * 86_400);
         if !h.given || h.sent.is_empty() || !old {
@@ -1407,9 +1879,30 @@ pub fn sweep() -> u32 {
         let wt = Path::new(&h.worktree);
         // The branch may have gone on past the copy; never the other way.
         let same = snapshot(&h).is_ok_and(|now| within(wt, &now, &h.sent).unwrap_or(false));
-        if same && !handover::others_changed(&h) {
+        if !same || handover::others_changed(&h) {
+            continue;
+        }
+        let held = match only_here(&h) {
+            Ok(v) => {
+                let v: Vec<String> = v.into_iter().flat_map(|(_, f)| f).collect();
+                names(&v)
+            }
+            Err(_) => "something git can't read".into(),
+        };
+        if held.is_empty() {
             handover::drop_copy(&h);
             n += 1;
+        } else if h.held != held {
+            crate::runlog::write(
+                &h.run_id,
+                "kept",
+                &format!(
+                    "Its copy stays at {}: {held} is nowhere else. Remove the folder when you don't need it.",
+                    h.worktree
+                ),
+            );
+            h.held = held;
+            handover::save(&h);
         }
     }
     crate::take_session::sweep_briefs();

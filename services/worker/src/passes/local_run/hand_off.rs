@@ -615,8 +615,14 @@ pub(crate) async fn write_round(
     } else {
         LocalState::Queued
     };
-    t.set_route(team, run_id, Executor::Local, d.reason, Some(st))
-        .await?;
+    if let Err(e) = t
+        .set_route(team, run_id, Executor::Local, d.reason, Some(st))
+        .await
+    {
+        // Nobody's to offer: its person has the run.
+        let _ = t.delete_work(team, &person.user_id, run_id).await;
+        return Err(e);
+    }
     if let Some(tw) = team_work {
         super::team::record(t, team, run_id, tw).await;
     }

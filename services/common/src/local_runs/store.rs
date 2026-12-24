@@ -741,7 +741,9 @@ impl Tables {
         }
     }
 
-    /// Record where a run goes and why.
+    /// Record where a run goes and why. Refused while a person has the run,
+    /// or gave it back with their work on its branch and it hasn't gone on
+    /// from there yet.
     pub async fn set_route(
         &self,
         team: &str,
@@ -758,14 +760,52 @@ impl Tables {
             .key("run_id", s(run))
             .expression_attribute_values(":x", s(executor_str(executor)))
             .expression_attribute_values(":r", s(reason.as_str()))
-            .condition_expression("attribute_exists(run_id)");
+            .expression_attribute_values(":taken", s(state_str(LocalState::TakenOver)))
+            .expression_attribute_values(":none", s(""))
+            .expression_attribute_values(":cloud", s(executor_str(Executor::Cloud)))
+            .expression_attribute_names("#given", super::given::BRANCH)
+            .condition_expression(
+                "attribute_exists(run_id) AND (attribute_not_exists(local_state) OR local_state <> :taken) AND (attribute_not_exists(#given) OR #given = :none OR executor = :cloud)",
+            );
         q = match state {
             Some(st) => q
                 .update_expression("SET executor = :x, route_reason = :r, local_state = :st")
                 .expression_attribute_values(":st", s(state_str(st))),
             None => q.update_expression("SET executor = :x, route_reason = :r REMOVE local_state"),
         };
-        q.send().await.map(|_| ()).map_err(err)
+        match q.send().await {
+            Ok(_) => Ok(()),
+            Err(e) if failed_condition(&e) => Err("a person has the run, or it is gone".into()),
+            Err(e) => Err(err(aws_sdk_dynamodb::error::DisplayErrorContext(&e))),
+        }
+    }
+
+    /// Replaces the text of field `k` only while it is still `was` ("" when
+    /// unset), for a list several writers add to.
+    pub async fn swap_text(
+        &self,
+        team: &str,
+        run: &str,
+        k: &str,
+        was: &str,
+        now: &str,
+    ) -> Result<Write, String> {
+        let is = match was {
+            "" => "attribute_exists(run_id) AND (attribute_not_exists(#k) OR #k = :was)",
+            _ => "attribute_exists(run_id) AND #k = :was",
+        };
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression("SET #k = :now")
+            .condition_expression(is)
+            .expression_attribute_names("#k", k)
+            .expression_attribute_values(":was", s(was))
+            .expression_attribute_values(":now", s(now));
+        cond(q.send().await)
     }
 
     /// Where the run started, kept once: the first claim (a machine) or the
@@ -824,6 +864,33 @@ impl Tables {
             q = q.expression_attribute_values(k, v);
         }
         q.send().await.map(|_| ()).map_err(err)
+    }
+
+    /// `device` keeps the copy of a run `person` took over, in place of
+    /// `was` ("" when no machine did).
+    pub async fn keep_copy_on(
+        &self,
+        team: &str,
+        run: &str,
+        person: &str,
+        was: &str,
+        device: &str,
+    ) -> Result<Write, String> {
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression("SET local_handed_device = :d")
+            .condition_expression(
+                "local_state = :taken AND local_taken_over_by = :p AND (attribute_not_exists(local_handed_device) OR local_handed_device = :was)",
+            )
+            .expression_attribute_values(":d", s(device))
+            .expression_attribute_values(":p", s(person))
+            .expression_attribute_values(":was", s(was))
+            .expression_attribute_values(":taken", s(state_str(LocalState::TakenOver)));
+        cond(q.send().await)
     }
 
     /// A worker begins to go on from the branch a run was given back on:

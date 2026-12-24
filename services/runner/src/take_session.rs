@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
-use runner_api::handed::TakeoverAnswer;
+use runner_api::handed::{NoPush, TakeoverAnswer};
 use runner_api::run::{Answered, PlanTask, RoundKind};
 use runner_api::steer::RunRow;
 use runner_api::upload as up;
@@ -57,6 +57,8 @@ pub enum Outcome {
     GivenBack,
     /// The run stays theirs, with its copy.
     Kept,
+    /// It isn't theirs, and nothing is to be done; why, already shown.
+    NotTheirs(String),
     /// It couldn't be taken over or opened; the reason, already shown.
     NotOpened(String),
 }
@@ -65,7 +67,7 @@ impl Outcome {
     /// The exit code of a command that ends with this.
     pub fn code(&self) -> i32 {
         match self {
-            Outcome::GivenBack | Outcome::Kept => 0,
+            Outcome::GivenBack | Outcome::Kept | Outcome::NotTheirs(_) => 0,
             Outcome::NotOpened(_) => 1,
         }
     }
@@ -100,6 +102,19 @@ pub fn guard(run_id: &str) -> Option<Seat> {
     (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(Seat(f))
 }
 
+/// [`guard`], for a person who waits: the screen's own upkeep has a run for
+/// a moment, another terminal for as long as it is open.
+pub fn guard_soon(run_id: &str) -> Option<Seat> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let seat = guard(run_id);
+        if seat.is_some() || std::time::Instant::now() >= end {
+            return seat;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn plain(id: &str) -> String {
     id.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
@@ -127,14 +142,16 @@ pub fn give_back(run_id: &str) -> Outcome {
     session(run_id, false, From::Command)
 }
 
+const NO_CLAUDE: &str =
+    "Claude Code isn't installed on this computer. Get it at https://claude.com/claude-code.";
+
 fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
-    let Some(bin) = claude::bin() else {
-        return no(
-            "Claude Code isn't installed on this machine, so nothing was taken over. Get it at https://claude.com/claude-code",
-        );
-    };
+    let bin = claude::bin();
+    if claude_first && bin.is_none() {
+        return no(format!("{NO_CLAUDE} Nothing was taken over."));
+    }
     // Before Claude starts: this terminal has the run, or says who has.
-    let Some(_seat) = guard(run_id) else {
+    let Some(_seat) = guard_soon(run_id) else {
         return no("This run is open in another terminal on this machine already.");
     };
     let Ok((api, dev)) = handover::api() else {
@@ -151,8 +168,18 @@ fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
             return no("This run isn't with you on this machine, so there is nothing to give back.")
         }
         None => match take(&api, &dev, run_id, &entry) {
-            Ok(Some(h)) => h,
-            Ok(None) => return Outcome::Kept,
+            Ok(Got::Copy(h, None)) => *h,
+            Ok(Got::Copy(h, Some(why))) => {
+                if !still_open(&h.ticket, &entry.title, &why.message) {
+                    return kept(&h);
+                }
+                *h
+            }
+            Ok(Got::Later) => return Outcome::Kept,
+            Ok(Got::Left(said)) => {
+                println!("{said}");
+                return Outcome::NotTheirs(said);
+            }
             Err(why) => return no(why),
         },
     };
@@ -164,42 +191,53 @@ fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
     let mut ask = String::new();
     let mut sum = Sum::default();
     loop {
+        let mut unable = None;
         let ended = if std::mem::replace(&mut claude_first, true) {
-            attend(&bin, &mut h, &ask, from).unwrap_or_else(|why| {
-                eprintln!("{why}");
-                Ended::Crashed
-            })
+            let bin = bin.as_deref().ok_or_else(|| NO_CLAUDE.to_string());
+            bin.and_then(|b| attend(b, &mut h, &ask, from))
+                .unwrap_or_else(|why| {
+                    unable = Some(Stuck::new(why));
+                    Ended::Left
+                })
         } else {
             Ended::Left
         };
         if h.given {
-            println!("{} is back with CoderHelm.", h.ticket);
+            println!(
+                "{} is back with CoderHelm.\n{}",
+                h.ticket,
+                give::closing(&h)
+            );
             return Outcome::GivenBack;
         }
         ask.clear();
-        // The branch may be known only now (a run taken over before).
+        // Whose it is, and whether it can go back: asked, never taken again.
         let look = give::look(&h);
         let known = if look.files > 0 && look.stuck.is_none() {
-            give::learn_branch(&api, &dev, &mut h)
+            give::can_go(&api, &dev, &mut h).err()
         } else {
-            Ok(())
+            None
         };
-        sum.fresh(&h, &title, &entry, look, ended, known.err());
+        sum.fresh(&h, &title, &entry, look, ended, unable.or(known));
         // When the summary opens.
         let choice = loop {
             match summary(&mut sum) {
                 Choice::GiveBack => {
                     // While it is sent.
                     let say = |s: give::Step| println!("{}...", s.words());
-                    match give::give(&api, &dev, &mut h, &sum.note(), true, &say) {
+                    let done = loop {
+                        let r = give::give(&api, &dev, &mut h, &sum.note(), true, &say);
+                        match r {
+                            Err(s) if s.who && ask_who(&h.ticket) => continue,
+                            r => break r,
+                        }
+                    };
+                    match done {
                         Ok(m) => {
                             println!("{m}");
                             return Outcome::GivenBack;
                         }
-                        Err(s) => {
-                            eprintln!("{}", s.why);
-                            sum.failed(give::look(&h), s);
-                        }
+                        Err(s) => sum.failed(give::look(&h), s),
                     }
                 }
                 c => break c,
@@ -207,19 +245,30 @@ fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
         };
         match choice {
             Choice::Again => ask.clone_from(&sum.ask()),
-            _ => {
-                println!("{} stays yours, on top of the list in coderhelm.", h.ticket);
-                return Outcome::Kept;
-            }
+            _ => return kept(&h),
         }
     }
+}
+
+/// Left without giving it back.
+fn kept(h: &Handed) -> Outcome {
+    if h.over.is_empty() {
+        println!("{} stays yours, on top of the list in coderhelm.", h.ticket);
+        return Outcome::Kept;
+    }
+    let said = format!(
+        "{} isn't with you any more. Your copy stays at {}.",
+        h.ticket, h.worktree
+    );
+    println!("{said}");
+    Outcome::NotTheirs(said)
 }
 
 /// A round of it works on this machine, as far as the history says.
 fn works(e: &runs::Entry) -> bool {
     matches!(
         e.state.as_str(),
-        "running" | "setting up" | "asking" | "uploading" | "interrupted"
+        "running" | "setting up" | "asking" | "checking" | "uploading" | "interrupted"
     )
 }
 
@@ -230,9 +279,20 @@ fn unreachable(e: &ApiError) -> String {
     )
 }
 
-/// Takes the run over and gets its copy. `None`: the person left while the
-/// round was stopping; the run is theirs and its copy comes by itself.
-fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Option<Handed>, String> {
+/// What taking a run over came to.
+enum Got {
+    /// Its copy, and why its code can't be given back, when the person
+    /// doesn't know yet.
+    Copy(Box<Handed>, Option<NoPush>),
+    /// The person left while the round was stopping; the run is theirs and
+    /// its copy comes by itself.
+    Later,
+    /// It wasn't taken over; what to say.
+    Left(String),
+}
+
+/// Takes the run over and gets its copy.
+fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, String> {
     let before: Vec<String> = handover::all().into_iter().map(|h| h.worktree).collect();
     let runs_here = works(entry);
     let row = if runs_here {
@@ -240,9 +300,11 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Optio
     } else {
         row_of(run_id)
     };
-    if (entry.kind == RoundKind::Plan || row.step == "plan") && !plan_too(entry, &row) {
-        println!("It stays with CoderHelm, which goes on planning.");
-        return Ok(None);
+    let planning = entry.kind == RoundKind::Plan || row.step == "plan";
+    if planning && !plan_too(entry, &row) {
+        return Ok(Got::Left(
+            "It stays with CoderHelm, which goes on planning.".into(),
+        ));
     }
     if !runs_here {
         // The code comes from GitHub with the person's own sign-in: that is
@@ -253,11 +315,11 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Optio
         };
         if !repo.is_empty() {
             println!("Looking for the code of {repo}...");
-            give::door(&home::user_home(), &repo, "main", true)
+            give::door(&home::user_home(), &repo, "main", true, false)
                 .map_err(|s| format!("{} Nothing was taken over.", s.why))?;
         }
     }
-    let a = match handover::take(api, dev, run_id) {
+    let a = match handover::take(api, dev, run_id, true) {
         Ok(a) => a,
         // An older server says so to the person who has it already: a round
         // that is still stopping leaves its copy here.
@@ -275,34 +337,63 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Optio
         Err(ApiError::Refused { body, .. }) => return Err(style::clean(&body.message)),
         Err(e) => return Err(unreachable(&e)),
     };
+    // Said before Claude opens, unless it passes by itself or was said.
+    let news = a.no_push.clone().filter(|n| {
+        let known = match n.code.as_str() {
+            "updating" | "unknown" => true,
+            "planning" => planning,
+            _ => n.message.is_empty(),
+        };
+        !known
+    });
     let here = home::Config::load().machine_name;
-    if runs_here || !a.copy_on.is_empty() && a.copy_on == here {
+    let copy_here = a.copy_on == here;
+    // Only a round that was working stops now. One that was taken over
+    // before may have no copy yet.
+    if runs_here || a.was_writing && copy_here && !here.is_empty() {
         match wait_copy(run_id, entry, &before) {
             Waited::Copy(mut h) => {
                 h.push_to = a.push_to;
                 handover::save(&h);
-                return Ok(Some(*h));
+                return Ok(Got::Copy(h, news));
             }
             Waited::Left => {
                 println!(
                     "{} is yours. Its copy is kept here when the round stops; it is under With you in coderhelm.",
                     a.ticket
                 );
-                return Ok(None);
+                return Ok(Got::Later);
             }
             // It ended before it heard: there is no copy, its branch is.
             Waited::Ended => {}
         }
-    } else if !a.copy_on.is_empty() {
+    } else if !a.copy_on.is_empty() && !copy_here {
         return Err(format!(
             "{} is yours. It was working on {}, which keeps its copy: open CoderHelm there to go on.",
             a.ticket, a.copy_on
         ));
     }
     println!("Getting the code of {}...", a.repo);
-    copy_from_branch(&a, entry.round)
-        .map(Some)
-        .map_err(|why| format!("{} is yours, but its copy couldn't be made. {why} Take it over again to try once more.", a.ticket))
+    // An older server doesn't say the round.
+    let round = if a.round == 0 { entry.round } else { a.round };
+    let h = copy_here_of(&a, round).map_err(|why| {
+        format!(
+            "{} is yours, but its copy couldn't be made. {why} Take it over again to try once more.",
+            a.ticket
+        )
+    })?;
+    for old in before.iter().filter(|b| is_earlier_copy(b, run_id)) {
+        println!("An earlier copy of it stays at {old}.");
+    }
+    Ok(Got::Copy(Box::new(h), news))
+}
+
+/// Whether `copy` is one of this run's that is still there.
+fn is_earlier_copy(copy: &str, run_id: &str) -> bool {
+    let wt = Path::new(copy);
+    let of = handover::folder_root(wt)
+        .and_then(|r| r.file_name().map(|n| n.to_string_lossy().into_owned()));
+    wt.is_dir() && of.is_some_and(|f| handover::run_in(&f) == run_id)
 }
 
 fn row_of(run_id: &str) -> RunRow {
@@ -315,21 +406,61 @@ fn row_of(run_id: &str) -> RunRow {
 /// A run without a plan yet has no branch either: code written now can't go
 /// back. Said before anything is taken over; answers whether to go on.
 fn plan_too(entry: &runs::Entry, row: &RunRow) -> bool {
-    let Some(mut s) = Screen::open(Paint::stdout()) else {
-        return false;
-    };
     let ticket = [&entry.ticket, &row.ticket];
     let ticket = ticket.into_iter().find(|t| !t.is_empty());
-    let ticket = ticket.map_or("This run", String::as_str);
     let title = if entry.title.is_empty() {
         &row.title
     } else {
         &entry.title
     };
+    two_ways(&Ways {
+        ticket: ticket.map_or("This run", String::as_str),
+        title,
+        says: &[
+            "CoderHelm is still planning this. You can write code here with Claude, but you can't give code back yet.",
+            "If you change nothing, you can give it back and the planning goes on.",
+        ],
+        yes: ("Take it over", "Claude opens here"),
+        no: ("Leave it planning", "nothing changes"),
+        esc: "leave it planning",
+    })
+}
+
+/// The run is theirs, and its changes can't go back: said before they
+/// begin. Answers whether Claude opens.
+fn still_open(ticket: &str, title: &str, why: &str) -> bool {
+    let why = style::clean(why);
+    two_ways(&Ways {
+        ticket,
+        title,
+        says: &[
+            why.as_str(),
+            "You can work on it here with Claude all the same. What you change stays in your copy.",
+        ],
+        yes: ("Open Claude", ""),
+        no: ("Not now", "it stays yours, under With you"),
+        esc: "not now",
+    })
+}
+
+/// A question with a yes and a no.
+struct Ways<'a> {
+    ticket: &'a str,
+    title: &'a str,
+    says: &'a [&'a str],
+    yes: (&'a str, &'a str),
+    no: (&'a str, &'a str),
+    esc: &'a str,
+}
+
+fn two_ways(q: &Ways) -> bool {
+    let Some(mut s) = Screen::open(Paint::stdout()) else {
+        return false;
+    };
     let up = Instant::now();
     let mut leave = false;
     loop {
-        let lines = planning_page(ticket, title, leave, s.size().0, &s.paint);
+        let lines = q.page(leave, s.size().0, &s.paint);
         if !s.draw(&lines) {
             return false;
         }
@@ -344,29 +475,125 @@ fn plan_too(entry: &runs::Entry, row: &RunRow) -> bool {
     }
 }
 
-fn planning_page(ticket: &str, title: &str, leave: bool, w: usize, p: &Paint) -> Vec<Line> {
-    let w = w.clamp(20, 100) - 2;
-    let head = Line::new().text(" ").bold(ticket);
-    let mut v = vec![head.text(format!("  {title}")).fit(w, p), Line::new()];
-    for t in [
-        "CoderHelm is still planning this. You can write code here with Claude, but you can't give code back yet.",
-        "If you change nothing, you can give it back and the planning goes on.",
-    ] {
-        v.extend(style::wrap(t, w).into_iter().map(|l| Line::new().text(" ").text(l)));
+impl Ways<'_> {
+    fn page(&self, leave: bool, w: usize, p: &Paint) -> Vec<Line> {
+        let w = w.clamp(20, 100) - 2;
+        let head = Line::new().text(" ").bold(style::clean(self.ticket));
+        let title = style::clean(self.title);
+        let mut v = vec![head.text(format!("  {title}")).fit(w, p), Line::new()];
+        for t in self.says {
+            let l = style::wrap(t, w);
+            v.extend(l.into_iter().map(|l| Line::new().text(" ").text(l)));
+        }
+        v.push(Line::new());
+        v.push(option(!leave, true, self.yes.0, self.yes.1).fit(w, p));
+        v.push(option(leave, true, self.no.0, self.no.1).fit(w, p));
+        v.push(Line::new());
+        let k = [("up/down", "choose"), ("enter", "do it"), ("esc", self.esc)];
+        v.push(keys(&k).fit(w, p));
+        v
     }
-    v.push(Line::new());
-    v.push(option(!leave, true, "Take it over", "Claude opens here").fit(w, p));
-    v.push(option(leave, true, "Leave it planning", "nothing changes").fit(w, p));
-    v.push(Line::new());
-    v.push(
-        keys(&[
-            ("up/down", "choose"),
-            ("enter", "do it"),
-            ("esc", "leave it planning"),
-        ])
-        .fit(w, p),
-    );
-    v
+}
+
+/// Asks once for the name and email of the person's commits, when their git
+/// has none. `false`: they left it.
+fn ask_who(ticket: &str) -> bool {
+    let Some(mut s) = Screen::open(Paint::stdout()) else {
+        return false;
+    };
+    let mut who = Who {
+        name: home::Config::load().person_name,
+        ..Who::default()
+    };
+    let up = Instant::now();
+    loop {
+        let lines = who.page(ticket, s.size().0, &s.paint);
+        if !s.draw(&lines) {
+            return false;
+        }
+        let k = match s.wait(Duration::from_secs(60)) {
+            Event::Gone => return false,
+            Event::Tick => continue,
+            Event::Paste(t) => {
+                let t = t.chars().filter(|c| !c.is_control());
+                who.field().extend(t);
+                continue;
+            }
+            Event::Key(_) if up.elapsed() < READ_FIRST => continue,
+            Event::Key(k) => k,
+        };
+        match k {
+            Key::Esc | Key::Quit => return false,
+            Key::Up | Key::Down | Key::Tab => who.on_email = !who.on_email,
+            Key::Enter if !who.on_email => who.on_email = true,
+            Key::Enter => match give::save_who(&who.name, &who.email) {
+                Ok(()) => return true,
+                Err(why) => who.why = why,
+            },
+            Key::Backspace => {
+                who.field().pop();
+            }
+            Key::Space => who.field().push(' '),
+            Key::Char(c) => who.field().push(c),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct Who {
+    name: String,
+    email: String,
+    on_email: bool,
+    why: &'static str,
+}
+
+impl Who {
+    fn field(&mut self) -> &mut String {
+        if self.on_email {
+            &mut self.email
+        } else {
+            &mut self.name
+        }
+    }
+
+    fn page(&self, ticket: &str, w: usize, p: &Paint) -> Vec<Line> {
+        let w = w.clamp(20, 100) - 2;
+        let mut v = vec![
+            Line::new()
+                .text(" ")
+                .bold(style::clean(ticket))
+                .text("  Who are your commits by?")
+                .fit(w, p),
+            Line::new(),
+        ];
+        let say = "Git on this computer has no name and email for you. CoderHelm puts these on your commits when you give a run back, and keeps them here only. Your git settings stay as they are.";
+        v.extend(
+            style::wrap(say, w)
+                .into_iter()
+                .map(|l| Line::new().text(" ").text(l)),
+        );
+        v.push(Line::new());
+        for (label, text, on) in [
+            ("Name: ", &self.name, !self.on_email),
+            ("Email: ", &self.email, self.on_email),
+        ] {
+            let l = Line::new().text(" ").dim(label).to(9).text(text);
+            v.push(if on { l.cursor(" ") } else { l }.fit(w, p));
+        }
+        if !self.why.is_empty() {
+            v.push(Line::new());
+            v.push(Line::new().text(" ").tone(Tone::Need, self.why).fit(w, p));
+        }
+        v.push(Line::new());
+        let k = [
+            ("up/down", "the other one"),
+            ("enter", "go on"),
+            ("esc", "keep the run for now"),
+        ];
+        v.push(keys(&k).fit(w, p));
+        v
+    }
 }
 
 /// One choice with what it does beside it.
@@ -478,13 +705,17 @@ fn waiting_page(
     } else {
         keys.bold("s").dim(" stop it now   ")
     };
-    v.push(keys.bold("esc").dim(" open it later"));
+    v.push(
+        keys.bold("esc")
+            .dim(" don't wait: it will be under With you"),
+    );
     v
 }
 
-/// The run's copy when no round has one here: made from its branch, in the
-/// clone runs use.
-fn copy_from_branch(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
+/// The run's copy when no round works on it here: the one a round left
+/// behind, unless the run went on without it; else made from its branch, in
+/// the clone runs use. Nothing that is here already is touched.
+fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
     let why = |s: Stuck| s.why;
     let failed = |e: git::GitError| format!("Git couldn't make it ({}).", e.class);
     if a.repo.is_empty() {
@@ -513,7 +744,25 @@ fn copy_from_branch(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
     } else {
         at.clone()
     };
-    let (door, tip) = give::door(&near, &a.repo, ask, true).map_err(why)?;
+    let left = handover::left_behind(&a.run_id, &a.repo);
+    let mine = |h: Handed| {
+        let h = Handed {
+            push_to: a.push_to.clone(),
+            round: if a.round == 0 { h.round } else { a.round },
+            ..h
+        };
+        handover::save(&h);
+        h
+    };
+    let (door, tip) = match give::door(&near, &a.repo, ask, true, false) {
+        Ok(d) => d,
+        // Nothing to compare with, and work of the run's is here.
+        Err(_) if !left.is_empty() => {
+            let h = handover::adopt(&a.run_id, &a.ticket, &a.repo, &left[0]);
+            return Ok(mine(h));
+        }
+        Err(s) => return Err(why(s)),
+    };
     if at == ours && !has_ours {
         give::clone(&door, &a.repo, &ours).map_err(why)?;
     }
@@ -529,16 +778,21 @@ fn copy_from_branch(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
         }
         None => return Err("It has no branch and no code yet.".into()),
     };
-    let folder = handover::folder_for(&a.run_id).ok_or("The work folder can't be read.")?;
+    for l in &left {
+        if tip.as_ref().is_none_or(|t| give::holds(&l.worktree, t)) {
+            let h = handover::adopt(&a.run_id, &a.ticket, &a.repo, l);
+            return Ok(mine(h));
+        }
+        println!(
+            "The run went on after an earlier copy here, which stays at {}.",
+            l.worktree.display()
+        );
+    }
+    let folder = handover::free_folder(&a.run_id).ok_or("The work folder can't be read.")?;
     let wt = home::work_dir().join(&folder);
     git::add_worktree(&at, &wt, &format!("coderhelm/{folder}"), &base).map_err(failed)?;
     let h = handover::keep(&a.run_id, &a.ticket, &a.repo, round, &base, &wt, "", false);
-    let h = Handed {
-        push_to: a.push_to.clone(),
-        ..h
-    };
-    handover::save(&h);
-    Ok(h)
+    Ok(mine(h))
 }
 
 // ── What Claude reads first ────────────────────────────────────────────
@@ -829,7 +1083,10 @@ fn attend(bin: &Path, h: &mut Handed, ask: &str, from: From) -> Result<Ended, St
     let cwd = handover::folder_root(&wt)
         .filter(|r| crate::copies::under(std::slice::from_ref(r)).len() > 1)
         .unwrap_or(wt.clone());
-    let read = if h.opened { None } else { write_brief(h, from) };
+    let last = newest(h, &dir);
+    // Begun before, also when that window was closed on it.
+    let known = last.is_some() && (h.opened || !h.session_kept);
+    let read = if known { None } else { write_brief(h, from) };
     let hello = match &read {
         Some(p) => hello(&h.ticket, p, from),
         None => String::new(),
@@ -839,14 +1096,14 @@ fn attend(bin: &Path, h: &mut Handed, ask: &str, from: From) -> Result<Ended, St
     } else {
         ask.to_string()
     };
-    let resume = newest(h, &dir).or_else(|| {
+    let resume = last.or_else(|| {
         // Kept, and not copied yet to where the person's Claude looks.
         (h.session_kept && !h.opened)
             .then(|| handover::copy_session(&h.session_id, &dir))
             .flatten()
             .map(|_| h.session_id.clone())
     });
-    let env = give::identity(&wt);
+    let env = give::identity(&wt).unwrap_or_default();
     let start = |resume: Option<&str>, id: &str| {
         let mut c = Command::new(bin);
         c.current_dir(&cwd)
@@ -875,17 +1132,22 @@ fn attend(bin: &Path, h: &mut Handed, ask: &str, from: From) -> Result<Ended, St
     };
     let id = new_id();
     log::event("take_session_open", &[("run", &h.run_id)]);
+    // Before it starts: a window that is closed, or a computer that goes
+    // off, says nothing afterwards.
+    if resume.is_none() {
+        h.session_id.clone_from(&id);
+        handover::save(h);
+    }
     let began = Instant::now();
     let mut ended = sit(start(resume.as_deref(), &id))
         .map_err(|e| format!("Claude Code couldn't be started ({e})."))?;
     let quick = began.elapsed() < Duration::from_secs(5);
     if resume.is_some() && quick && ended.code().is_some_and(|c| c == 1) {
         // The conversation didn't open: a new one, with the same brief.
-        h.session_id = id.clone();
+        h.session_id.clone_from(&id);
+        handover::save(h);
         ended =
             sit(start(None, &id)).map_err(|e| format!("Claude Code couldn't be started ({e})."))?;
-    } else if resume.is_none() {
-        h.session_id = id;
     }
     // Its tools may have handed the run back, or written down where its
     // work goes: what is on disk is newer.
@@ -893,10 +1155,13 @@ fn attend(bin: &Path, h: &mut Handed, ask: &str, from: From) -> Result<Ended, St
         let session_id = std::mem::take(&mut h.session_id);
         *h = Handed { session_id, ..now };
     }
-    if !h.opened || resume.is_none() {
+    // Not when it quit before there was a conversation: the next one begins
+    // from the start.
+    let begun = handover::session_file(&dir, &h.session_id).is_some();
+    if begun && !(quick && ended.code() != Some(0)) {
         h.opened = true;
-        handover::save(h);
     }
+    handover::save(h);
     // 130: left with Ctrl-C.
     Ok(match ended.code() {
         Some(0 | 130) => Ended::Left,
@@ -1038,8 +1303,8 @@ impl Sum {
         unknown: Option<Stuck>,
     ) {
         let e = runs::find(&runs::list(), &h.run_id).unwrap_or_else(|| e.clone());
-        self.ticket.clone_from(&h.ticket);
-        self.title = title.to_string();
+        self.ticket = style::clean(&h.ticket);
+        self.title = style::clean(title);
         self.steps = e.plan.len();
         self.open = e.plan.iter().filter(|t| !t.done).count();
         self.ended = ended;
@@ -1050,7 +1315,7 @@ impl Sum {
         self.at = if ended == Ended::Crashed || self.why.as_ref().is_some_and(|w| !w.ask.is_empty())
         {
             2
-        } else if self.can {
+        } else if self.can && !self.why.as_ref().is_some_and(|w| w.later) {
             0
         } else {
             1
@@ -1061,7 +1326,7 @@ impl Sum {
         self.can = look.stuck.is_none() && !s.closed;
         self.ended = Ended::Left;
         self.look = look;
-        self.at = match (s.ask.is_empty(), self.can) {
+        self.at = match (s.ask.is_empty(), self.can && !s.later) {
             (false, _) => 2,
             (true, true) => 0,
             (true, false) => 1,
@@ -1126,18 +1391,29 @@ impl Sum {
             });
         }
         say(&mut v, Tone::Text, &done);
+        for n in self.look.sends() {
+            let tone = if n.starts_with("Look twice") {
+                Tone::Need
+            } else {
+                Tone::Text
+            };
+            say(&mut v, tone, &n);
+        }
         for n in &self.look.notes {
             say(&mut v, Tone::Dim, n);
         }
         if let Some(s) = &self.why {
             v.push(Line::new());
             say(&mut v, Tone::Need, &s.why);
+            if !s.said.is_empty() {
+                say(&mut v, Tone::Dim, &format!("GitHub said: {}", s.said));
+            }
         }
         v.push(Line::new());
         for (i, c) in CHOICES.iter().enumerate() {
             let settle = self.why.as_ref().is_some_and(|s| !s.ask.is_empty());
             let (label, hint) = match c {
-                Choice::GiveBack if !self.can => ("Give it back", "not possible yet, see above"),
+                Choice::GiveBack if !self.can => ("Give it back", "not possible, see above"),
                 Choice::GiveBack if self.why.is_some() => ("Give it back", "try once more"),
                 Choice::GiveBack => ("Give it back", "CoderHelm goes on from your work"),
                 Choice::Keep => ("Keep it for now", "it stays yours; nothing runs"),
@@ -1175,6 +1451,7 @@ impl Sum {
             if self.full {
                 say(&mut v, Tone::Dim, "A note has at most 4,000 characters.");
             }
+            v.push(Line::new());
         }
         v.push(
             keys(&[

@@ -3681,7 +3681,12 @@ pub async fn reset_and_rerun(
         .and_then(|v| v.as_s().ok())
         .map(|s| s.as_str())
         .unwrap_or("");
-    if !reset_allowed(status) {
+    // Starting over deletes the branch: never while a person has the run, or
+    // gave it back with their work and it hasn't gone on yet.
+    let rec = common::local_runs::store::RunRecord::from_item(item);
+    let theirs = rec.state == Some(common::local_runs::api::machines::LocalState::TakenOver)
+        || !rec.given_branch.is_empty();
+    if !reset_allowed(status) || (theirs && !common::run_status::ended_by_person(status)) {
         return Err(StatusCode::CONFLICT);
     }
 

@@ -90,7 +90,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   o web page   p pull request   l log   L copy link   ? help   q quit
+ enter look inside   s say   tab tickets   o web page   p pull request   l log   ? help   q quit
 == no change
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -121,7 +121,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   e earlier runs   s say   o web page   l log   L copy link   ? help   q quit
+ enter look inside   e earlier runs   s say   tab tickets   o web page   l log   ? help   q quit
 == earlier runs
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -152,7 +152,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   e hide earlier runs   s say   o web page   L copy link   ? help   q quit
+ enter look inside   e hide earlier runs   s say   tab tickets   o web page   ? help   q quit
 == one ticket
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -183,7 +183,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   e earlier runs   s say   o web page   l log   L copy link   ? help   q quit
+ enter look inside   e earlier runs   s say   tab tickets   o web page   l log   ? help   q quit
 == queued
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -214,7 +214,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   x cancel   o web page   L copy link   tab tickets   ? help   q quit
+ enter look inside   s say   x cancel   tab tickets   o web page   L copy link   ? help   q quit
 == not ready
  CoderHelm  ● Not ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -245,7 +245,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   o web page   l log   L copy link   tab tickets   ? help   q quit
+ enter look inside   s say   tab tickets   o web page   l log   L copy link   ? help   q quit
 == nothing yet
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────

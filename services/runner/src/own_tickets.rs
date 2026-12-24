@@ -15,7 +15,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use runner_api::handed::{TakeoverAnswer, TakeoverPost};
 use runner_api::project::CopyFrom;
 use runner_api::run::{Brief, CloneGrant};
 use runner_api::tickets::{StartWithMe, StartedWithMe, TicketList, TicketRow};
@@ -243,12 +242,7 @@ pub fn begin(
 /// each time the ticket is opened here, so one that didn't arrive costs
 /// nothing.
 fn holds(r: &Remote, run_id: &str) {
-    let said: Result<TakeoverAnswer, ApiError> = r.api.call(
-        &r.dev,
-        &handover::path_of(run_id, "takeover"),
-        &TakeoverPost { keeps_copy: true },
-    );
-    if let Err(e) = said {
+    if let Err(e) = handover::take(&r.api, &r.dev, run_id, true) {
         log::event(
             "own_ticket_holder",
             &[("run", run_id), ("error", &e.code())],

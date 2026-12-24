@@ -1771,6 +1771,12 @@ pub async fn orchestrate_ticket(
     // A run waiting for GitHub longer than one SQS delay is sent on in hops;
     // a hop touches nothing on the run (see `common::github_wait`).
     if is_continuation {
+        // Its person took it over: the run goes on when they give it back,
+        // with a step of its own.
+        if local_run::fix_route::taken_over(state, &msg.team_id, &run_id).await {
+            info!(run_id, "The run is its person's: this step doesn't start");
+            return Ok(());
+        }
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         if let Some(hop) = common::github_wait::hop(msg.github_wait.until, now) {
             if send_ticket_after(state, &msg, hop).await {
@@ -5214,10 +5220,13 @@ async fn run_passes(
             can_skip_implement || (pass == "implement_started" && !branch.is_empty())
         })
         .map(|(_, branch, _)| branch.clone());
-    let mut branch_name = if let Some(branch) = kept_branch {
+    // A Retry still asks about a pull request somebody else opened for the
+    // ticket since; a later step of the same run was told already.
+    let ask_open_pr = kept_branch.is_none() || (!can_skip_implement && !msg.same_run());
+    let own_branch = if let Some(branch) = kept_branch {
         branch
     } else {
-        let own_branch = match &own_open {
+        match &own_open {
             Some((number, branch)) => {
                 // Said already, with the earlier run, when it was claimed.
                 if claimed_pr != Some(*number) {
@@ -5254,7 +5263,11 @@ async fn run_passes(
                     b
                 }
             },
-        };
+        }
+    };
+    let mut branch_name = if !ask_open_pr {
+        own_branch
+    } else {
         let pair_heads = match msg.attempt.as_ref() {
             Some(_) => two_attempts_heads(&conventions, &tokens, ""),
             None => Vec::new(),
@@ -13865,6 +13878,9 @@ pub(crate) async fn may_close_own_pr(
     number: u64,
 ) -> Result<(), String> {
     use common::agent_policy::{Agent, Outcome, Request, Wait};
+    if let Some(why) = pr_holder::person_on(state, &provider.scope.team, repo, number).await {
+        return Err(why);
+    }
     let ctx = provider.scope.ctx(Agent::Coder).repo(repo);
     let gate = crate::agent::policy::gate(state, ctx, None).with_wait(Wait::Return);
     let args = serde_json::json!({ "repo": repo, "number": number });
@@ -16188,7 +16204,6 @@ async fn save_checkpoint_at(
     }
 }
 
-/// Load an existing checkpoint for a run (if any).
 /// The checkpoint a Retry takes up from the run it retries: one that has
 /// work on a branch. A run stopped before its work finished implements on,
 /// on that branch, also when a person's commits are there.
@@ -16200,6 +16215,16 @@ pub(crate) fn retry_checkpoint(prev: Option<(String, String, u8)>) -> Option<(St
                 "implement_started" | "implement" | "security" | "pr" | "test" | "review"
             )
     })
+}
+
+/// How the pull requests from a branch ended, when nothing goes on from it:
+/// one was merged, or one that isn't CoderHelm's own was closed.
+fn branch_is_over(closed: &[serde_json::Value]) -> Option<&'static str> {
+    if closed.iter().any(|p| p["merged_at"].is_string()) {
+        return Some("merged");
+    }
+    let own = |p: &serde_json::Value| is_own_login(p["user"]["login"].as_str().unwrap_or(""));
+    closed.iter().any(|p| !own(p)).then_some("closed")
 }
 
 /// A Retry (`resume_from`) of a run that has work on a branch: that run's
@@ -16224,6 +16249,20 @@ async fn inherited_checkpoint(
     if recover::branch_missing(github, &msg.repo_owner, &msg.repo_name, &branch).await {
         return None;
     }
+    // What was coded on it is in the base already, or its owner put it away.
+    if last == "implement_started" {
+        let closed = github
+            .closed_pulls_from(&msg.repo_owner, &msg.repo_name, &branch)
+            .await
+            .unwrap_or_default();
+        if let Some(how) = branch_is_over(&closed) {
+            let line = format!(
+                "Retry: the pull request from `{branch}` was {how}, so this run starts on a new branch."
+            );
+            add_progress_note(state, &msg.team_id, run_id, &line).await;
+            return None;
+        }
+    }
     save_checkpoint(state, &msg.team_id, run_id, &last, &branch, cycle, usage).await;
     info!(run_id, retried = %prev, last_pass = %last, branch = %branch, "Retry: going on from the earlier run's finished work");
     let line = match last.as_str() {
@@ -16236,6 +16275,7 @@ async fn inherited_checkpoint(
     Some((last, branch, cycle))
 }
 
+/// Load an existing checkpoint for a run (if any).
 pub(crate) async fn load_checkpoint(
     state: &WorkerState,
     team_id: &str,
@@ -17846,6 +17886,21 @@ mod retry_resume_tests {
             serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!(back.resume_from.as_deref(), Some("01RUN"));
         assert!(!back.retry_of_run);
+    }
+
+    #[test]
+    fn a_branch_is_over_when_merged_or_when_its_owner_closed_it() {
+        use super::branch_is_over;
+        use serde_json::json;
+        let pull = |login: &str, merged: Option<&str>| json!({"user": {"login": login}, "merged_at": merged});
+        assert_eq!(branch_is_over(&[]), None);
+        assert_eq!(branch_is_over(&[pull("coderhelm[bot]", None)]), None);
+        let merged = pull("coderhelm[bot]", Some("2030-01-02T00:00:00Z"));
+        assert_eq!(branch_is_over(&[merged]), Some("merged"));
+        assert_eq!(
+            branch_is_over(&[pull("bo-lindqvist", None)]),
+            Some("closed")
+        );
     }
 
     /// The run that did all 24 tasks and stopped when GitHub refused its

@@ -501,6 +501,7 @@ async fn from_jira(state: &Arc<AppState>, c: &Caller, word: &str) -> FromJira {
                     String::new()
                 },
                 failed: false,
+                none: false,
             }
         }
         Err(team_jira::Missing::Old) => FromJira {

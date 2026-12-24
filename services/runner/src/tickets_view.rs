@@ -698,6 +698,7 @@ pub fn on(s: &mut Screen, r: &Remote, word: &str) -> Left {
                         v.say(Tone::Good, format!("{key} is back with CoderHelm."))
                     }
                     Outcome::Kept => v.say(Tone::Text, format!("{key} stays yours.")),
+                    Outcome::NotTheirs(why) => v.say(Tone::Text, why),
                     Outcome::NotOpened(why) => v.say(Tone::Bad, why),
                 }
                 let word = v.word.clone();

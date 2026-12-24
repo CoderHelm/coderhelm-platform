@@ -572,6 +572,55 @@
       }
     },
     "/api/runner/runs/{run_id}/takeover": {
+      "get": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`GET /api/runner/runs/{run_id}/takeover`.",
+        "operationId": "runner_whose",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "Runner"
@@ -588,6 +637,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TakeoverPost"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "",
@@ -12760,6 +12819,49 @@
           },
           "message": {
             "type": "string"
+          }
+        }
+      },
+      "TakeoverPost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/takeover`. Sent without a body it reads\nas this with nothing set.",
+        "properties": {
+          "keeps_copy": {
+            "type": "boolean",
+            "description": "This machine makes a copy for the person when no other keeps one.\nThe run page's give-back then asks this machine for it."
+          }
+        }
+      },
+      "TakeoverStatus": {
+        "type": "object",
+        "description": "`GET /api/runner/runs/{run_id}/takeover`: whose a run is now. Asking\nchanges nothing. A server that has no such route answers 404 or 405.",
+        "required": [
+          "whose",
+          "message"
+        ],
+        "properties": {
+          "whose": {
+            "type": "string",
+            "description": "`yours`: the machine's person has it. `given_back`: they had it, and\nit went on. `someone_else`: another person has it. `ended`: nothing\ngoes on with it. `not_taken`: nobody has it. Read any other word as\nnot yours."
+          },
+          "push_to": {
+            "type": "string",
+            "description": "As [`TakeoverAnswer::push_to`]; only while it is `yours`."
+          },
+          "no_push": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoPush",
+                "description": "As [`TakeoverAnswer::no_push`]; only while it is `yours`."
+              }
+            ]
+          },
+          "message": {
+            "type": "string",
+            "description": "One sentence for the person."
           }
         }
       },

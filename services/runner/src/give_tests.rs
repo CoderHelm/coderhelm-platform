@@ -23,8 +23,12 @@ struct Heard {
     posts: Mutex<Vec<(String, Value)>>,
     answers: Mutex<Vec<(u16, Value)>>,
     push_to: Mutex<String>,
+    /// Whose the run is, when not the person's; `older` can't say.
+    whose: Mutex<String>,
     /// Why there is no branch, from a server that says so.
     no_push: Mutex<Option<Value>>,
+    /// Somebody asked whose it is.
+    asked: std::sync::atomic::AtomicBool,
 }
 
 fn serve(heard: Arc<Heard>) -> String {
@@ -51,13 +55,17 @@ fn serve(heard: Arc<Heard>) -> String {
             let mut body = vec![0; len];
             r.read_exact(&mut body).unwrap();
             let body = serde_json::from_slice(&body).unwrap_or_default();
-            let (status, a) = if path.ends_with("/takeover") {
+            let whose = heard.whose.lock().unwrap().clone();
+            let (status, a) = if path.ends_with("/takeover") && whose == "older" {
+                (404, json!({}))
+            } else if path.ends_with("/takeover") {
+                heard.asked.store(true, std::sync::atomic::Ordering::SeqCst);
                 let to = heard.push_to.lock().unwrap().clone();
                 let why = heard.no_push.lock().unwrap().clone();
                 (
                     200,
-                    json!({"run_id": "run_1", "ticket": "SHOP-412", "repo": REPO, "push_to": to, "no_push": why,
-                        "was_writing": false, "message": "You already have this run."}),
+                    json!({"whose": if whose.is_empty() { "yours" } else { &whose }, "push_to": to,
+                        "no_push": why, "message": "What the server says"}),
                 )
             } else {
                 let mut next = heard.answers.lock().unwrap();
@@ -101,6 +109,9 @@ fn world(name: &str) -> World {
     let clone = home::clone_dir(REPO);
     std::fs::create_dir_all(&clone).unwrap();
     git_in(&clone, &["init", "-q", "-b", "main"]);
+    // The person's own clone: their name in its settings.
+    git_in(&clone, &["config", "user.name", "Priya Raman"]);
+    git_in(&clone, &["config", "user.email", "priya@larkspur.example"]);
     put(&clone, "total.txt", "1\n2\n3\n4\n5\n6\n7\n8\n");
     put(&clone, ".gitignore", ".env\n");
     let base = commit(&clone, "main");
@@ -196,7 +207,11 @@ fn everything_goes_on_the_branch_and_then_coderhelm_is_told() {
     assert_eq!((l.files, l.stuck), (2, None));
 
     let said = w.give().unwrap();
-    assert!(said.contains("goes on from your work"), "{said}");
+    assert!(
+        said.contains(&format!("from the branch {BRANCH}")),
+        "{said}"
+    );
+    assert!(said.contains("coderhelm takeover SHOP-412"), "{said}");
     assert_eq!(w.file("total.txt"), MINE.trim());
     assert_eq!(w.file("new file.txt"), "new");
     assert_eq!(w.file("saved.txt"), "CoderHelm");
@@ -231,7 +246,13 @@ fn a_push_that_fails_leaves_everything_and_works_the_second_time() {
         "echo 'GH006: Protected branch update failed' >&2; exit 1",
     );
     let s = w.give().unwrap_err();
-    assert!(s.why.starts_with("GitHub refused the push"), "{}", s.why);
+    assert!(
+        s.why.contains("because the branch is protected"),
+        "{}",
+        s.why
+    );
+    assert!(s.why.contains("safe in your copy") && s.later, "{}", s.why);
+    assert_eq!(s.said, "GH006: Protected branch update failed");
     w.still_theirs(MINE);
     assert!(w.told().is_empty() && w.branch().is_empty());
 
@@ -357,6 +378,246 @@ fn a_rewritten_history_goes_back_as_they_have_it() {
     git_in(&w.hub, &["merge-base", "--is-ancestor", &tip, BRANCH]);
 }
 
+/// What was pushed is an earlier state of this copy; what a teammate put on
+/// top of it isn't, however often the give back is tried.
+#[test]
+fn a_teammates_commit_stays_however_often_it_is_tried() {
+    let mut w = world("give-thrice");
+    let later = || (503, json!({"code": "unavailable", "message": "Later"}));
+    *w.heard.answers.lock().unwrap() = vec![later(), later()];
+    put(&w.wt, "total.txt", MINE);
+    w.give().unwrap_err();
+    let other = w.other_push(&w.branch(), "team.txt", "theirs\n");
+    w.give().unwrap_err();
+    put(&w.wt, "more.txt", "more\n");
+    w.give().unwrap();
+    assert_eq!(w.file("team.txt"), "theirs", "a teammate's work was undone");
+    assert_eq!(w.file("more.txt"), "more");
+    git_in(&w.hub, &["merge-base", "--is-ancestor", &other, BRANCH]);
+    // The same work is named by the same commit, so a repeated one is known.
+    let told = w.told();
+    assert_eq!(told[0]["pushed"]["head"], told[1]["pushed"]["head"]);
+}
+
+/// The person threw CoderHelm's last commit away, and wrote nothing.
+#[test]
+fn a_plain_reset_is_taken_as_it_is() {
+    for all in [false, true] {
+        let mut w = world(if all { "give-reset" } else { "give-reset1" });
+        put(&w.wt, "second.txt", "CoderHelm\n");
+        w.h.tip = commit(&w.wt, "CoderHelm's second");
+        handover::save(&w.h);
+        w.coderhelm_pushed();
+        let to = if all { "HEAD~2" } else { "HEAD~1" };
+        git_in(&w.wt, &["reset", "-q", "--hard", to]);
+        w.give().unwrap();
+        let kept = if all {
+            ".gitignore\ntotal.txt"
+        } else {
+            ".gitignore\nsaved.txt\ntotal.txt"
+        };
+        assert_eq!(w.on_hub(&["ls-tree", "--name-only", BRANCH]), kept);
+        assert_eq!(w.told()[0]["pushed"]["head"], json!(w.branch()));
+    }
+}
+
+/// The same with a teammate's commit on top: git can't tell what of it
+/// should go, so nothing is pushed.
+#[test]
+fn a_reset_below_newer_commits_stops() {
+    let mut w = world("give-reset2");
+    let tip = w.coderhelm_pushed();
+    let other = w.other_push(&tip, "team.txt", "theirs\n");
+    git_in(&w.wt, &["reset", "-q", "--hard", "HEAD~1"]);
+    put(&w.wt, "total.txt", MINE);
+    let s = w.give().unwrap_err();
+    assert!(s.why.contains("history was rewritten"), "{}", s.why);
+    assert_eq!(w.branch(), other);
+    assert!(w.told().is_empty());
+}
+
+/// A run fetched from its branch, with nothing changed: the branch is named
+/// as it is.
+#[test]
+fn a_fetched_run_goes_back_unchanged_by_its_branch() {
+    let mut w = world("give-asis");
+    let tip = w.coderhelm_pushed();
+    w.h.base_sha.clone_from(&tip);
+    w.h.push_to = BRANCH.into();
+    handover::save(&w.h);
+    let said = w.give().unwrap();
+    assert!(said.contains("Nothing had changed"), "{said}");
+    assert_eq!(w.branch(), tip);
+    let head = json!({"repo": REPO, "branch": BRANCH, "head": tip});
+    assert_eq!(w.told()[0]["pushed"], head);
+}
+
+/// Anybody can read a public repository. The way that is used is one that
+/// can also push.
+#[test]
+fn a_way_that_only_reads_isnt_used_to_push() {
+    let mut w = world("give-public");
+    put(&w.wt, "total.txt", MINE);
+    git::stand_in::more(&[
+        format!("url.file:///nowhere/.pushInsteadOf={URL}"),
+        format!(
+            "url.file://{}.insteadOf=git@github.com:{REPO}.git",
+            w.hub.display()
+        ),
+    ]);
+    let r = w.give();
+    git::stand_in::more(&[]);
+    r.unwrap();
+    assert_eq!(w.file("total.txt"), MINE.trim());
+}
+
+/// Before anything is pushed the server is asked whose the run is.
+#[test]
+fn a_run_that_isnt_theirs_any_more_gets_nothing_pushed() {
+    let mut w = world("give-whose");
+    put(&w.wt, "total.txt", MINE);
+    // It can't say: the run stays with them, and so does the work.
+    *w.heard.whose.lock().unwrap() = "older".into();
+    assert_eq!(w.give().unwrap_err().why, NOT_YET);
+    *w.heard.whose.lock().unwrap() = "something new".into();
+    assert!(w.give().unwrap_err().closed);
+    w.still_theirs(MINE);
+    for gone in ["ended", "someone_else", "given_back"] {
+        *w.heard.whose.lock().unwrap() = gone.into();
+        let s = w.give().unwrap_err();
+        assert!(s.why.starts_with("What the server says. "), "{}", s.why);
+        assert!(s.closed && w.branch().is_empty() && w.told().is_empty());
+        // Not under With you any more, and the copy is whole.
+        assert!(handover::waiting().is_empty() && handover::keeps(&w.wt));
+        assert!(handover::load("run_1").is_some_and(|h| !h.given));
+    }
+    let now = std::fs::read_to_string(w.wt.join("total.txt")).unwrap();
+    assert_eq!(now, MINE);
+}
+
+/// CoderHelm took it and its yes got lost: the next try says so.
+#[test]
+fn a_lost_yes_is_found_again() {
+    let mut w = world("give-lost");
+    *w.heard.answers.lock().unwrap() = vec![(502, json!({}))];
+    put(&w.wt, "total.txt", MINE);
+    w.give().unwrap_err();
+    *w.heard.whose.lock().unwrap() = "given_back".into();
+    assert!(w.give().unwrap().contains("is back with CoderHelm"));
+    assert_eq!(w.told().len(), 1);
+    assert!(handover::load("run_1").unwrap().given);
+}
+
+/// Somebody whose git has no name: it is what GitHub has, or what they say,
+/// and never one git makes up. Their settings stay as they are.
+#[test]
+fn work_is_never_by_a_name_nobody_gave() {
+    let by = |w: &World| w.on_hub(&["log", "--format=%an <%ae> %cn", "-2", BRANCH]);
+    for (how, says) in [
+        (
+            "github",
+            "Priya R <4127+priya-r@users.noreply.github.com> Priya R",
+        ),
+        ("said", "Priya Raman <priya@larkspur.example> Priya Raman"),
+    ] {
+        let mut w = world(&format!("give-by-{how}"));
+        ON_GITHUB.with(|g| g.borrow_mut().clear());
+        let clone = home::clone_dir(REPO);
+        for k in ["user.name", "user.email"] {
+            git_in(&clone, &["config", "--unset", k]);
+        }
+        let tip = w.coderhelm_pushed();
+        w.other_push(&tip, "team.txt", "theirs\n");
+        put(&w.wt, "total.txt", MINE);
+        let s = w.give().unwrap_err();
+        assert!(s.who && w.told().is_empty(), "{}", s.why);
+        w.still_theirs(MINE);
+        if how == "github" {
+            ON_GITHUB.with(|g| *g.borrow_mut() = "4127\tpriya-r\tPriya R\n".into());
+        } else {
+            assert!(save_who("", "priya@larkspur.example").is_err());
+            assert!(save_who("Priya Raman", "priya").is_err());
+            save_who("Priya Raman", "priya@larkspur.example").unwrap();
+        }
+        w.give().unwrap();
+        ON_GITHUB.with(|g| g.borrow_mut().clear());
+        // The merge with the teammate's commit, and the work itself.
+        assert_eq!(by(&w).lines().next(), Some(says));
+        let own = w.on_hub(&[
+            "log",
+            "-1",
+            "--format=%an <%ae> %cn",
+            &format!("{BRANCH}^1"),
+        ]);
+        assert_eq!(own, says);
+        let set = std::fs::read_to_string(clone.join(".git/config")).unwrap();
+        assert!(!set.to_lowercase().contains("priya"), "{set}");
+    }
+}
+
+/// What can run something is named, Claude's settings for this computer
+/// never leave, and what is only here holds the copy.
+#[test]
+fn what_is_sent_is_named_and_what_is_only_here_keeps_the_copy() {
+    let mut w = world("give-names");
+    w.h.at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    handover::save(&w.h);
+    for d in [".github/workflows", ".claude"] {
+        std::fs::create_dir_all(w.wt.join(d)).unwrap();
+    }
+    put(&w.wt, ".github/workflows/ci.yml", "on: push\n");
+    put(&w.wt, ".claude/settings.json", "{}\n");
+    put(&w.wt, ".claude/settings.local.json", "{\"mine\": 1}\n");
+    put(&w.wt, "new.txt", "new\n");
+    put(&w.wt, "total.txt", MINE);
+    std::fs::remove_file(w.wt.join("saved.txt")).unwrap();
+    assert_eq!(
+        look(&w.h).sends(),
+        [
+            "Look twice, these can run something: .claude/settings.json, .github/workflows/ci.yml",
+            "New: new.txt",
+            "Changed: total.txt",
+            "Deleted: saved.txt"
+        ]
+    );
+    // Written here, and in no commit.
+    put(&w.wt, ".env", "A=1\n");
+    let said = w.give().unwrap();
+    assert!(
+        said.contains("Only in your copy") && said.contains(".env"),
+        "{said}"
+    );
+    let there = w.on_hub(&["ls-tree", "-r", "--name-only", BRANCH]);
+    assert!(there.contains(".claude/settings.json"), "{there}");
+    assert!(!there.contains("local"), "{there}");
+    w.h.given_at = (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
+    handover::save(&w.h);
+    assert_eq!(sweep(), 0, "its .env is nowhere else");
+    assert_eq!(handover::load("run_1").unwrap().held, ".env");
+    std::fs::remove_file(w.wt.join(".env")).unwrap();
+    let nested = w.wt.join("tool");
+    std::fs::create_dir_all(&nested).unwrap();
+    git_in(&nested, &["init", "-q"]);
+    put(&nested, "a.txt", "a\n");
+    assert_eq!(sweep(), 0, "a repository inside it");
+    std::fs::remove_dir_all(&nested).unwrap();
+    assert_eq!(sweep(), 1);
+}
+
+/// What is on GitHub already isn't read again file by file.
+#[test]
+fn a_merge_of_the_main_branch_reads_only_what_is_new() {
+    let mut w = world("give-main");
+    let clone = home::clone_dir(REPO);
+    put(&clone, "big.txt", &format!("AKIA{}\n", "Q3EGZ7XHTBNW5KPD"));
+    let main = commit(&clone, "on main already");
+    git_in(&clone, &["update-ref", "refs/remotes/origin/main", &main]);
+    git_in(&w.wt, &["merge", "-q", "--no-edit", "origin/main"]);
+    put(&w.wt, "total.txt", MINE);
+    w.give().unwrap();
+    assert_eq!(w.file("total.txt"), MINE.trim());
+}
+
 #[test]
 fn a_secret_never_leaves_also_when_it_was_taken_out_later() {
     let key = format!("AKIA{}", "Q3EGZ7XHTBNW5KPD");
@@ -452,6 +713,29 @@ fn a_given_back_copy_goes_after_a_week_unless_something_is_new_in_it() {
     assert!(!w.wt.exists() && handover::all().is_empty());
 }
 
+/// The list asks whose each run is while the person presses keys: a run is
+/// never "open in another terminal" because of that.
+#[test]
+fn asking_whose_it_is_never_keeps_the_person_out() {
+    let w = world("give-refresh");
+    *w.heard.whose.lock().unwrap() = "ended".into();
+    let slow = w.heard.no_push.lock().unwrap();
+    std::thread::scope(|s| {
+        let asks = s.spawn(|| handover::refresh_from(&w.api, "dev_maple"));
+        // The question is with the server, which doesn't answer yet.
+        while !w.heard.asked.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(!asks.is_finished());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!asks.is_finished());
+        assert!(crate::take_session::guard("run_1").is_some());
+        drop(slow);
+        asks.join().unwrap();
+    });
+    assert!(handover::mine("run_1").is_none(), "it ended");
+    assert!(w.wt.exists());
+}
+
 #[test]
 fn what_github_says_in_plain_words() {
     for (err, says) in [
@@ -464,13 +748,13 @@ fn what_github_says_in_plain_words() {
             "fatal: unable to access 'x': Could not resolve host: github.com",
             "can't be reached",
         ),
-        ("remote: error: GH001: Large files detected.", "for its size"),
+        ("remote: error: GH001: Large files detected.", "too large"),
         (
             "remote: error: GH013: Repository rule violations found\nremote: - Push cannot contain secrets",
             "looks like a secret",
         ),
     ] {
-        let w = github_words(REPO, err);
+        let w = github(REPO, err).why;
         assert!(w.contains(says), "{err}: {w}");
     }
     assert!(plain_ref(BRANCH));

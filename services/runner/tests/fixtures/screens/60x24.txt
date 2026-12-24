@@ -72,7 +72,7 @@
 
 
 ───────────────────────────────────────────────────────────
- enter look inside   s say   o web page   ? help   q quit
+ enter look inside   s say   tab tickets   ? help   q quit
 == no change
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────
@@ -197,7 +197,7 @@
 
 
 ───────────────────────────────────────────────────────────
- enter look inside   s say   o web page   ? help   q quit
+ enter look inside   s say   tab tickets   ? help   q quit
 == nothing yet
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────

@@ -7,6 +7,7 @@
 //! data only.
 
 use aws_sdk_dynamodb::types::AttributeValue;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -143,7 +144,13 @@ async fn a_takeover_from_the_terminal_keeps_the_copy_on_the_machine() {
 
     // `coderhelm takeover` on Priya's machine.
     let (s, v) = read(
-        handed::runner_takeover(State(state.clone()), bearer(&tok), Path("RUNH1".into())).await,
+        handed::runner_takeover(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUNH1".into()),
+            Bytes::new(),
+        )
+        .await,
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -275,7 +282,13 @@ async fn a_heartbeat_read_before_the_takeover_leaves_it_alone() {
         };
         stop.came.notified().await;
         let (s, v) = read(
-            handed::runner_takeover(State(state.clone()), bearer(&tok), Path(run.into())).await,
+            handed::runner_takeover(
+                State(state.clone()),
+                bearer(&tok),
+                Path(run.into()),
+                Bytes::new(),
+            )
+            .await,
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{what}: {v}");
@@ -483,10 +496,11 @@ async fn a_give_back_goes_on_once_and_only_from_the_person() {
     set(&state, "RUNH2", "local_handed_device", "").await;
     let (s, v) = press().await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    assert!(v.to_string().contains("start the ticket again"), "{v}");
+    assert!(v.to_string().contains("another machine of yours"), "{v}");
     stays_hers(&state, "RUNH2").await;
     // Nor from a machine that isn't the one with the copy.
     set(&state, "RUNH2", "local_checkpoint", "").await;
+    set(&state, "RUNH2", "local_handed_device", "another").await;
     refused(&state, &tok, "RUNH2", nothing()).await;
     set(&state, "RUNH2", "local_handed_device", &device).await;
 
@@ -522,7 +536,13 @@ async fn the_commands_name_every_copy_and_a_fix_rounds_pull_request() {
     let (f, state) = setup().await;
     let (tok, _) = claimed(&f, &state, "RUNH4").await;
     let (s, _) = read(
-        handed::runner_takeover(State(state.clone()), bearer(&tok), Path("RUNH4".into())).await,
+        handed::runner_takeover(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUNH4".into()),
+            Bytes::new(),
+        )
+        .await,
     )
     .await;
     assert_eq!(s, StatusCode::OK);
@@ -618,7 +638,7 @@ pub(super) async fn set(state: &std::sync::Arc<crate::AppState>, run: &str, fiel
 }
 
 /// The run page's notes.
-async fn notes(state: &std::sync::Arc<crate::AppState>, run: &str) -> Vec<String> {
+pub(super) async fn notes(state: &std::sync::Arc<crate::AppState>, run: &str) -> Vec<String> {
     let o = state
         .dynamo
         .get_item()

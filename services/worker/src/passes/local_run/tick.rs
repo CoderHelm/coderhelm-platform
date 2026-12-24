@@ -195,9 +195,13 @@ async fn given_back(
         // in their copy, and what they pushed takes its place.
         super::check_there::settled(t, team, run_id, rec.round).await;
         // A fix round goes on from its pull request's branch by itself.
-        if !is_fix(rec.kind) {
+        // Work that was done on that branch before is not coded again.
+        let at = "implement_started";
+        let done = crate::passes::load_checkpoint(state, team, run_id)
+            .await
+            .filter(|(pass, on, _)| pass != at && on == branch);
+        if !is_fix(rec.kind) && crate::passes::retry_checkpoint(done).is_none() {
             let usage = crate::models::TokenUsage::default();
-            let at = "implement_started";
             crate::passes::save_checkpoint(state, team, run_id, at, branch, 0, &usage).await;
             let kept = crate::passes::load_checkpoint(state, team, run_id).await;
             if !kept.is_some_and(|(pass, on, _)| pass == at && on == branch) {
@@ -226,6 +230,8 @@ async fn given_back(
             return Err(format!("the given-back run didn't go on: {why}").into());
         }
     }
+    // What was said while the person had the run comes after it.
+    super::fix_route::release_next(state, team, run_id).await;
     t.end_given(team, run_id, begun).await?;
     Ok(())
 }
@@ -351,7 +357,11 @@ pub(crate) async fn to_cloud(
         _ => {
             // A run no machine ever claimed started in the cloud.
             let _ = t.set_origin(team, run_id, Executor::Cloud, "").await;
-            continue_run(state, &t, team, run_id, &rec, landing, reason).await
+            let went = continue_run(state, &t, team, run_id, &rec, landing, reason).await;
+            if matches!(went, Went::On) {
+                super::fix_route::release_next(state, team, run_id).await;
+            }
+            went
         }
     }
 }

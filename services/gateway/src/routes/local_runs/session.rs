@@ -990,18 +990,39 @@ pub async fn takeover(
     if claims.require_role(1).is_err() {
         return forbidden("Your role can't do that.");
     }
-    takeover_as(&state, &claims, &run_id, None).await
+    takeover_as(&state, &claims, &run_id, On::default()).await
+}
+
+/// Where a takeover was asked for: nowhere for the run page or a session,
+/// else the person's machine, and whether it keeps a copy when no other
+/// does.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct On<'a> {
+    pub device: Option<&'a str>,
+    pub keeps_copy: bool,
+}
+
+impl<'a> On<'a> {
+    fn copy(&self) -> Option<&'a str> {
+        self.device.filter(|_| self.keeps_copy)
+    }
+}
+
+/// Whether machine `device` can still send the copy it keeps: one that was
+/// removed or replaced can't, and "" is none.
+async fn sends(t: &Tables, team: &str, device: &str) -> Result<bool, String> {
+    if device.is_empty() {
+        return Ok(false);
+    }
+    let d = t.device(team, device).await?;
+    Ok(d.is_some_and(|d| d.state == "active"))
 }
 
 /// The takeover for `claims`: the person's own click or session, or their
 /// machine's `coderhelm takeover` (the runner route answers for the
-/// machine's person, and `device` is that machine).
-pub async fn takeover_as(
-    state: &Shared,
-    claims: &Claims,
-    run_id: &str,
-    device: Option<&str>,
-) -> Response {
+/// machine's person).
+pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'_>) -> Response {
+    let device = on.device;
     let run_id = run_id.to_string();
     if claims.require_role(1).is_err() {
         return forbidden("Your role can't do that.");
@@ -1050,8 +1071,33 @@ pub async fn takeover_as(
         if super::handed::over(&rec.status) {
             return conflict("This run has ended. Its branch is yours to use.");
         }
-        // Theirs already: the same answer, and nothing changes.
-        let copy_on = match gs("local_handed_device") {
+        // Theirs already: the same answer, and nothing changes but that
+        // this machine keeps the copy when no other does.
+        let mut item = item.clone();
+        let keeps = gs("local_handed_device");
+        if let Some(d) = on.copy().filter(|d| keeps != *d) {
+            match sends(&t, &team, &keeps).await {
+                Ok(true) => {}
+                Ok(false) => match t.keep_copy_on(&team, &run_id, &claims.sub, &keeps, d).await {
+                    Ok(Write::Done) => {
+                        item.insert("local_handed_device".into(), s(d));
+                    }
+                    Ok(Write::Refused) => {
+                        return conflict(
+                            "The run moved on just now. Look at it again and try once more.",
+                        )
+                    }
+                    Err(e) => return unavailable("Machine not kept for a takeover", e),
+                },
+                Err(e) => return unavailable("Machine not read for a takeover", e),
+            }
+        }
+        let copy_on = match item
+            .get("local_handed_device")
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+        {
             d if d.is_empty() => d,
             d => match t.device(&team, &d).await {
                 Ok(Some(d)) if !d.machine_name.is_empty() => d.machine_name,
@@ -1067,6 +1113,7 @@ pub async fn takeover_as(
             "branch": gs("branch"),
             "pull_request": gs("pr_url"),
             "base_sha": rec.base_sha,
+            "round": rec.round,
             "push_to": push_to,
             "no_push": no_push,
             "was_writing": false,
@@ -1108,13 +1155,17 @@ pub async fn takeover_as(
     let who = name_of(&rec, claims);
     // The machine that was writing keeps the run's copy for the person
     // (a runner that can hand over; `runner_api::handed`), also one that
-    // slept past its lease: it has the copy when it wakes.
-    let copy_device = rec
-        .lease
-        .holder
-        .strip_prefix("local:")
-        .unwrap_or("")
-        .to_string();
+    // slept past its lease: it has the copy when it wakes. When none was,
+    // the machine that takes the run over and makes a copy.
+    let writer = rec.lease.holder.strip_prefix("local:").unwrap_or("");
+    let (copy_device, had_writer) = match on.copy().filter(|d| *d != writer) {
+        Some(d) => match sends(&t, &team, writer).await {
+            Ok(true) => (writer.to_string(), true),
+            Ok(false) => (d.to_string(), false),
+            Err(e) => return unavailable("Machine not read for a takeover", e),
+        },
+        None => (writer.to_string(), !writer.is_empty()),
+    };
     let holder = person_holder(&claims.sub);
     // The epoch moves on: nothing more of the machine's round is taken
     // (progress, upload or finish), and its next heartbeat tells it to stop
@@ -1177,10 +1228,11 @@ pub async fn takeover_as(
         "branch": gs("branch"),
         "pull_request": pr_url,
         "base_sha": rec.base_sha,
+        "round": rec.round,
         "push_to": push_to,
         "no_push": no_push,
         "was_writing": was_writing,
-        "copy_on": if copy_device.is_empty() { String::new() } else if rec.machine_name.is_empty() { "your machine".to_string() } else { rec.machine_name.clone() },
+        "copy_on": if !had_writer { String::new() } else if rec.machine_name.is_empty() { "your machine".to_string() } else { rec.machine_name.clone() },
         "message": if was_writing {
             format!("{who} took over. The round on {} stops at its next checkpoint; nothing it already pushed is lost.", if rec.machine_name.is_empty() { "the machine" } else { &rec.machine_name })
         } else {
