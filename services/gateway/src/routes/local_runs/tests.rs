@@ -1518,7 +1518,7 @@ async fn people_rate_a_local_run_once_each() {
 #[tokio::test]
 async fn a_fresh_person_who_enrols_is_on_and_their_next_ticket_routes_to_the_machine() {
     let (_f, state) = setup().await;
-    let t = tables(&state);
+    let t = super::tables(&state);
     let team = claims(PRIYA, "member", Some("priya-raman")).team_id;
     // A person with nothing saved (the fixture's settings removed).
     state
@@ -1581,7 +1581,7 @@ async fn a_fresh_person_who_enrols_is_on_and_their_next_ticket_routes_to_the_mac
 #[tokio::test]
 async fn a_person_who_turned_it_off_stays_off_after_enrolling() {
     let (_f, state) = setup().await;
-    let t = tables(&state);
+    let t = super::tables(&state);
     let team = claims(PRIYA, "member", Some("priya-raman")).team_id;
     let off = runner_api::machines::PersonSettings {
         on: false,
