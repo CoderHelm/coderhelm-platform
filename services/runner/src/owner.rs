@@ -131,16 +131,35 @@ fn learned() -> Vec<PathBuf> {
 
 /// Deletes everything of the last person's, or says what is still there.
 fn clear() -> Result<(), String> {
-    wipe::wipe("anotherowner", false);
+    wipe::wipe(wipe::ANOTHER_OWNER, false);
     let learned = learned();
     learned.iter().for_each(|p| home::remove(p));
-    match theirs().iter().chain(&learned).find(|p| p.exists()) {
+    // What this same person took over is still theirs (`others_copies`).
+    let spared = crate::handover::spared();
+    let kept = |p: &PathBuf| spared.iter().any(|k| k.starts_with(p) || p.starts_with(k));
+    let mut left = theirs().into_iter().chain(learned);
+    match left.find(|p| p.exists() && !kept(p)) {
         Some(p) => Err(format!(
             "What was here from before couldn't be deleted: {}. Delete it and run coderhelm setup again.",
             p.display()
         )),
         None => home::ensure().map_err(|e| format!("CoderHelm's folder can't be written: {e}")),
     }
+}
+
+/// Stops, before anything is deleted, when somebody else took a run over
+/// here: their work may be nowhere else, whatever the copy looks like, and
+/// only a person deletes it.
+fn others_copies(t: &Tokens) -> Result<(), String> {
+    let left = crate::handover::of_others(&t.person_id, &t.team_id);
+    if left.is_empty() {
+        return Ok(());
+    }
+    let left: Vec<String> = left.iter().map(|p| p.display().to_string()).collect();
+    Err(format!(
+        "Somebody took a run over on this machine and their work may be only here: {}. Copy what is needed out, delete it, and run coderhelm setup again.",
+        left.join(", ")
+    ))
 }
 
 /// Before the sign-in `t` is saved: keeps the same person's unsent work, or
@@ -150,13 +169,18 @@ fn clear() -> Result<(), String> {
 pub fn settle(cfg: &mut home::Config, t: &Tokens) -> Result<bool, String> {
     if !cfg.enrolled() {
         if leftover() {
+            others_copies(t)?;
             quiet()?;
             clear()?;
         }
         return Ok(false);
     }
+    let same = same(cfg, &cfg.server(), t);
+    if !same {
+        others_copies(t)?;
+    }
     quiet()?;
-    if same(cfg, &cfg.server(), t) {
+    if same {
         let kept = keep_unsent()?;
         if !kept.is_empty() {
             println!("Work your earlier runs hadn't sent is kept here:");
@@ -375,5 +399,53 @@ mod tests {
         }
         assert!(!settle(&mut home::Config::load(), &dana).unwrap());
         assert!(!d.exists());
+    }
+
+    /// Somebody else's changes are never deleted to make room: setup says
+    /// where they are and changes nothing. The person who made them goes on
+    /// with them on a machine that isn't connected any more.
+    #[test]
+    fn a_run_somebody_took_over_stops_anybody_elses_setup() {
+        let _h = home::testenv::home("owntaken");
+        home::ensure().unwrap();
+        let copy = home::work_dir().join("r2");
+        let base = edited("fernway/shop", &copy);
+        priya().save().unwrap();
+        crate::handover::keep("r2", "FERN-13", "fernway/shop", 1, &base, &copy, "", false);
+        std::fs::write(copy.join("cart.ts"), "one\ntwo\nthree\n").unwrap();
+        home::write_private(&home::state_dir().join("mcp-bound.json"), b"x").unwrap();
+        let edits = || std::fs::read_to_string(copy.join("cart.ts")).unwrap();
+
+        let dana = sign_in("person_dana", "Dana", "team_fernway");
+        let said = settle(&mut priya(), &dana).unwrap_err();
+        assert!(said.contains(&copy.display().to_string()), "{said}");
+        assert!(home::state_dir().join("mcp-bound.json").exists());
+
+        let mut none = home::Config::default();
+        let said = settle(&mut none, &dana).unwrap_err();
+        assert!(said.contains(&copy.display().to_string()), "{said}");
+        let hers = sign_in("person_priya", "Priya Raman", "team_fernway");
+        assert!(!settle(&mut none, &hers).unwrap());
+        assert!(edits().contains("three"));
+
+        home::remove_now(&copy);
+        assert!(!settle(&mut none, &dana).unwrap());
+    }
+
+    /// Nothing looks changed in the copy: what is in it isn't guessed at.
+    #[test]
+    fn a_copy_whose_only_work_is_a_stash_stops_anybody_elses_setup() {
+        let _h = home::testenv::home("ownstash");
+        home::ensure().unwrap();
+        let copy = home::work_dir().join("r4");
+        let base = edited("fernway/shop", &copy);
+        priya().save().unwrap();
+        crate::handover::keep("r4", "FERN-14", "fernway/shop", 1, &base, &copy, "", false);
+        std::fs::write(copy.join("cart.ts"), "one\ntwo\nthree\n").unwrap();
+        crate::handover::tests::stashed(&copy);
+        let dana = sign_in("person_dana", "Dana", "team_fernway");
+        let said = settle(&mut priya(), &dana).unwrap_err();
+        assert!(said.contains(&copy.display().to_string()), "{said}");
+        crate::handover::tests::unstashed(&copy);
     }
 }

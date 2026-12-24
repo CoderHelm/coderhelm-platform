@@ -7,6 +7,8 @@ name: Runner release retry
 # are scarce. runner-release.yml's retry job dispatches this, on main, with
 # the run's id; .github/scripts/release_retry.py waits for that run to
 # finish, checks it, and re-runs its failed jobs, at most twice per run.
+# runner-install-mac.yml asks the same about its runs on main, which are
+# re-run once, and only while no newer push waits for a Mac.
 # A re-run of failed jobs keeps every job that passed and its artifacts.
 # A build or test that failed, or a run someone cancelled, is left for a
 # person.
@@ -17,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: The Runner release run to look at
+        description: The Runner release or Runner install (macOS) run to look at
         required: true
         type: string
 
@@ -33,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
-      actions: write # re-run the release run's failed jobs
+      actions: write # re-run the run's failed jobs
       checks: read # the jobs' annotations
       contents: read # the script, from main
     steps:

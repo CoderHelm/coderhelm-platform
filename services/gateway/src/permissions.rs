@@ -138,6 +138,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "api::list_repos",
             "api::get_stats",
             "analytics::get_analytics",
+            "analytics::merged_prs",
+            "analytics::merged_prs_csv",
             "decisions::get_decisions",
             "plans::list_plans",
             "plans::get_plan",

@@ -68,7 +68,7 @@ impl Since {
 
     /// Whether every run started in a period starting at `start` has a
     /// complete record.
-    fn runs_cover(&self, start: &Window) -> bool {
+    pub(super) fn runs_cover(&self, start: &Window) -> bool {
         self.runs_from() <= start.start.format("%Y-%m-%d").to_string()
     }
 }
@@ -86,7 +86,7 @@ fn run_slice(r: &RunRow) -> UsageSlice {
 
 /// The kind of work a run is, from its record: a security fix (its ticket
 /// id says so), an alert's run, or a ticket run.
-fn run_kind(r: &RunRow) -> &'static str {
+pub(super) fn run_kind(r: &RunRow) -> &'static str {
     if common::security_fixes::is_ticket(&r.ticket_id) {
         work_kind::SECURITY
     } else if r.source == "alert" {
