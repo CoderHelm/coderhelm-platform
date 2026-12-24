@@ -69,6 +69,9 @@ pub(crate) struct FixSource {
     /// The review that asked, when one did.
     #[serde(default)]
     pub review_id: u64,
+    /// The base to bring in and the files to settle (a conflict round).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<common::local_runs::api::run::MergeAsk>,
 }
 
 impl FixSource {
@@ -188,6 +191,7 @@ pub(crate) fn fix_brief(kind: RoundKind, src: &FixSource) -> FixBrief {
     let mut b = FixBrief {
         tasks,
         findings,
+        merge: src.merge.clone(),
         ..Default::default()
     };
     let text = src.text.trim();
@@ -229,6 +233,7 @@ pub(crate) fn merged(parts: &[(RoundKind, FixSource)]) -> FixBrief {
             }
         }
         out.findings.extend(b.findings);
+        out.merge = out.merge.or(b.merge);
         if !b.comments.is_empty() {
             comments.push(b.comments);
         }
@@ -418,19 +423,22 @@ async fn s3_text(state: &WorkerState, key: &str) -> String {
 }
 
 /// The repository's own test, build and lint commands for a fix round at
-/// `head`, as the first round gets them.
+/// `head`, as the first round gets them, and what the machine runs again
+/// in a fresh copy before it uploads.
 pub(crate) async fn commands(
     github: &GitHubClient,
     msg: &TicketMessage,
     head: &str,
     scope: &[String],
-) -> Vec<String> {
-    crate::passes::dep_fix::probe_steps(github, msg, head, scope.to_vec())
-        .await
-        .steps
-        .iter()
-        .map(|s| s.cmd.clone())
-        .collect()
+) -> (
+    Vec<String>,
+    Option<common::local_runs::api::recheck::RecheckAsk>,
+) {
+    let probe = crate::passes::dep_fix::probe_steps(github, msg, head, scope.to_vec()).await;
+    (
+        probe.steps.iter().map(|s| s.cmd.clone()).collect(),
+        super::machine_checks::of(&probe),
+    )
 }
 
 #[cfg(test)]

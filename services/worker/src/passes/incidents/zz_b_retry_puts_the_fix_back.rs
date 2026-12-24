@@ -698,8 +698,7 @@ impl Shop {
     }
 
     async fn brief(&self, round: u32) -> Option<Brief> {
-        let key = Tables::blob_key(TEAM, &self.run, round, "brief");
-        self.tables().blob(&key).await.ok().flatten()
+        replay_local::brief_of(&self.tables(), TEAM, &self.run, round).await
     }
 
     /// Everything a failed assertion needs to be read without running it.
@@ -997,13 +996,29 @@ impl Shop {
 
     /// The machine sends the old stop and the note as its round's work.
     async fn machine_sends(&self, brief: &Brief) {
+        self.machine_sends_as(brief, hero(60), spec(NOTE), None)
+            .await;
+    }
+
+    /// The machine sends these two files, with what it found in them.
+    async fn machine_sends_as(
+        &self,
+        brief: &Brief,
+        shade: String,
+        check: String,
+        recheck: Option<common::local_runs::api::recheck::Recheck>,
+    ) {
         let t = self.tables();
+        let round = brief.round;
         let now = chrono::Utc::now().timestamp();
         let lease = t
-            .claim_lease(TEAM, &self.run, "device:mbp", 1, brief.kind, now, &[])
+            .claim_lease(TEAM, &self.run, "device:mbp", round, brief.kind, now, &[])
             .await
             .unwrap()
             .expect("the machine takes the round");
+        // As the gateway's claim records it.
+        let here = common::local_runs::api::machines::Executor::Local;
+        t.set_origin(TEAM, &self.run, here, "mbp").await.unwrap();
         let file = |path: &str, text: String| FileChange {
             path: path.into(),
             mode: crate::clients::git_mode::FILE.into(),
@@ -1017,27 +1032,171 @@ impl Shop {
             commits: vec![AcceptedCommit {
                 message: "Use the planned shade".into(),
                 files: vec![
-                    file(HERO, hero(60)),
-                    file(SPEC, spec(NOTE)),
+                    file(HERO, shade),
+                    file(SPEC, check),
                     file(FOOTER, "export const Footer = () => null;\n".into()),
                 ],
             }],
+            recheck,
+            lockfiles: Default::default(),
         };
-        let key = Tables::blob_key(TEAM, &self.run, 1, "upload-1");
+        let key = Tables::blob_key(TEAM, &self.run, round, "upload-1");
         t.put_blob(&key, &work).await.unwrap();
         let landing = LandMessage {
             team_id: TEAM.into(),
             run_id: self.run.clone(),
-            round: 1,
+            round,
             epoch: lease.epoch,
             upload_key: key,
             regenerate: vec![],
             flags: vec![],
+            cloud: String::new(),
         };
         crate::passes::local_run::land::run(&self.state, landing)
             .await
             .unwrap();
     }
+}
+
+impl Shop {
+    /// Ana's machine, on `runner`, sent work that took the fix out and had
+    /// checked it: it landed without those files.
+    async fn left_out_on(runner: &str) -> Shop {
+        let r = Shop::left("failed").await;
+        replay_local::ready_machine_with(&r.tables(), runner).await;
+        r.step(r.retry(Some(ANA))).await;
+        let brief = r.brief(1).await;
+        let brief = brief.unwrap_or_else(|| panic!("no round to code\n{}", r.story()));
+        let found = Some(replay_local::all_passed());
+        r.machine_sends_as(&brief, hero(60), spec(NOTE), found)
+            .await;
+        r
+    }
+
+    fn footer(&self) -> Option<String> {
+        self.git.lock().unwrap().read(BRANCH, FOOTER)
+    }
+
+    fn says(&self, what: &str) -> bool {
+        let rows = self.aws.store.rows("runs");
+        rows.iter()
+            .any(|r| r["progress_notes"].to_string().contains(what))
+    }
+}
+
+const OTHER_CODE: &str = "so this isn't the code it checked";
+
+/// What the machine found is about other code than what lands, so the same
+/// machine checks that first, and no check runs in the cloud.
+#[test]
+fn the_machine_checks_the_code_that_lands_without_some_of_its_files() {
+    deep(|| async {
+        let runner = common::local_runs::api::run::CHECK_ONLY_RUNNER;
+        let r = Shop::left_out_on(runner).await;
+        let brief = r.brief(2).await;
+        let brief = brief.unwrap_or_else(|| panic!("nothing to check\n{}", r.story()));
+        let only = brief.check_only.clone().expect("the round only checks");
+        assert!(!only.commit.is_empty() && !only.description.is_empty());
+        assert_eq!(r.footer(), None, "it landed before anyone checked it");
+
+        let (shade, check) = {
+            let g = r.git.lock().unwrap();
+            (g.read(BRANCH, HERO).unwrap(), g.read(BRANCH, SPEC).unwrap())
+        };
+        let found = Some(replay_local::all_passed());
+        r.machine_sends_as(&brief, shade, check, found).await;
+        r.still_there("the machine's checked work");
+        assert!(r.footer().is_some(), "the rest is lost\n{}", r.story());
+        assert!(!r.says(OTHER_CODE), "the cloud checked it\n{}", r.story());
+        assert!(r.brief(3).await.is_none(), "{}", r.story());
+    });
+}
+
+/// The machine went away before it checked: the same work lands with the
+/// cloud's checks, and nothing is written again.
+#[test]
+fn the_cloud_checks_it_when_the_machine_went_away() {
+    deep(|| async {
+        let runner = common::local_runs::api::run::CHECK_ONLY_RUNNER;
+        let r = Shop::left_out_on(runner).await;
+        assert!(r.brief(2).await.is_some(), "{}", r.story());
+        let before = r.aws.store.sent().len();
+        let gone = common::local_runs::TickMessage {
+            team_id: TEAM.into(),
+            run_id: r.run.clone(),
+            round: 2,
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::AssigneeOfflineWaited.as_str().into(),
+            },
+        };
+        crate::passes::local_run::tick::run(&r.state, gone)
+            .await
+            .unwrap();
+        let sent = r.aws.store.sent();
+        assert_eq!(sent.len(), before + 1, "{}", r.story());
+        let Ok(WorkerMessage::LocalLand(m)) = serde_json::from_str(&sent[before]) else {
+            panic!("the work wasn't landed\n{}", r.story());
+        };
+        crate::passes::local_run::land::run(&r.state, m)
+            .await
+            .unwrap();
+        r.still_there("the work the cloud checked");
+        assert!(r.footer().is_some(), "the rest is lost\n{}", r.story());
+        assert!(r.says("didn't take the new checks"), "{}", r.story());
+    });
+}
+
+/// A machine that took the round and went to sleep has five minutes to come
+/// back, however long the team waits for its work.
+#[test]
+fn a_machine_that_sleeps_in_the_checks_is_not_waited_for() {
+    deep(|| async {
+        let runner = common::local_runs::api::run::CHECK_ONLY_RUNNER;
+        let r = Shop::left_out_on(runner).await;
+        let t = r.tables();
+        let brief = r.brief(2).await.expect("a round to check");
+        let mut work = t.work(TEAM, ANA, &r.run).await.unwrap().unwrap();
+        work.state = "claimed".into();
+        work.device = "mbp".into();
+        t.put_work(&work).await.unwrap();
+        // Its lease ended six minutes ago; the team waits longer.
+        let ended = chrono::Utc::now().timestamp() - 360;
+        let taken = ended - common::local_runs::api::LEASE_SECS;
+        let lease = t
+            .claim_lease(TEAM, &r.run, "device:mbp", 2, brief.kind, taken, &[])
+            .await
+            .unwrap()
+            .expect("the machine takes the round");
+        let before = r.aws.store.sent().len();
+        let look = common::local_runs::TickMessage {
+            team_id: TEAM.into(),
+            run_id: r.run.clone(),
+            round: 2,
+            tick: common::local_runs::Tick::Check { epoch: lease.epoch },
+        };
+        crate::passes::local_run::tick::run(&r.state, look)
+            .await
+            .unwrap();
+        let sent = r.aws.store.sent();
+        let landing = sent.get(before).map(|b| serde_json::from_str(b));
+        let Some(Ok(WorkerMessage::LocalLand(m))) = landing else {
+            panic!("still waiting for the machine\n{}", r.story());
+        };
+        assert!(m.cloud.contains("went to sleep"), "{}", m.cloud);
+    });
+}
+
+/// An older runner would write the ticket again: it is never asked, and the
+/// machine's results still don't stand.
+#[test]
+fn an_older_runner_is_never_asked_to_only_check() {
+    deep(|| async {
+        let r = Shop::left_out_on("0.1.22").await;
+        assert!(r.brief(2).await.is_none(), "{}", r.story());
+        r.still_there("the work the cloud checked");
+        assert!(r.footer().is_some(), "the rest is lost\n{}", r.story());
+        assert!(r.says("its runner is too old"), "{}", r.story());
+    });
 }
 
 /// The fix is back on the pull request, `main` gets the hero as `text`, and
@@ -1100,8 +1259,7 @@ fn a_settled_conflict_keeps_the_fix() {
         r.still_there("the merge of main");
         assert!(merged(&r), "never merged\n{}", r.story());
         assert_eq!(asked_to_merge(&r), 2, "{}", r.story());
-        let shade = r.git.lock().unwrap().read(BRANCH, HERO).unwrap_or_default();
-        assert!(shade.contains("const shade: string"), "{shade}");
+        assert_eq!(r.shade(), typed_hero(80), "{}", r.story());
     });
 }
 
@@ -1199,5 +1357,60 @@ fn a_value_main_changed_itself_is_mains() {
             "{}",
             r.story()
         );
+    });
+}
+
+/// The same conflict on the machine that wrote the code. It takes `main`'s
+/// line whole, which drops the fix: the merge that is pushed has both, and
+/// no model settles it here.
+#[test]
+fn a_conflict_a_machine_settles_without_the_fix_still_keeps_it() {
+    deep(|| async {
+        let mut r = Shop::left_on("awaiting_ci", Some(hero(50))).await;
+        r.state.config.sandbox_project_name.clear();
+        r.resume(r.look()).await;
+        r.back_first();
+        // The run is Ana's machine's from here.
+        r.run = r.old.clone();
+        let t = r.tables();
+        replay_local::ready_machine_with(&t, common::local_runs::api::run::CONFLICT_RUNNER).await;
+        let here = common::local_runs::api::machines::Executor::Local;
+        t.set_origin(TEAM, &r.run, here, "mbp").await.unwrap();
+        let ana = || aws_sdk_dynamodb::types::AttributeValue::S(ANA.into());
+        let hers = [
+            ("runner_person", ana()),
+            ("assignee_id", ana()),
+            ("local_written_by", ana()),
+        ];
+        t.set_run(TEAM, &r.run, &hers).await.unwrap();
+        // The hand-off to a machine keeps the ticket with the run, its
+        // repository known by then.
+        let ticket = TicketMessage {
+            repo_owner: "fernway".into(),
+            repo_name: "shop".into(),
+            ..r.retry(Some(ANA))
+        };
+        use crate::passes::local_run::hand_off::keep_ticket;
+        let unnamed = keep_ticket(&t, &r.retry(Some(ANA)), &r.run).await;
+        assert!(unnamed.is_err(), "kept without a repository");
+        keep_ticket(&t, &ticket, &r.run).await.unwrap();
+
+        on_main(&mut r.git.lock().unwrap(), &typed_hero(50));
+        let started =
+            crate::passes::resume::start_conflict_round_on(&r.state, TEAM, 7, &r.run).await;
+        assert!(started, "no conflict round\n{}", r.story());
+        r.go_on(6).await;
+        let brief = r.brief(2).await;
+        let brief = brief.unwrap_or_else(|| panic!("not the machine's\n{}", r.story()));
+        assert_eq!(brief.kind, RoundKind::Conflict);
+        assert!(!merged(&r), "pushed before it was settled\n{}", r.story());
+
+        r.machine_sends_as(&brief, typed_hero(50), spec(CHECK), None)
+            .await;
+        r.go_on(6).await;
+        r.still_there("the merge the machine settled");
+        assert!(merged(&r), "never merged\n{}", r.story());
+        assert_eq!(r.shade(), typed_hero(80), "{}", r.story());
+        assert_eq!(asked_to_merge(&r), 0, "{}", r.story());
     });
 }

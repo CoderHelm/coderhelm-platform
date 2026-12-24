@@ -51,7 +51,7 @@ pub(crate) const PLANNED: &str = "planned";
 pub(crate) const DRAFT: &str = "draft";
 /// The prefix of `TicketMessage::plan_on` for a step the cloud plans after
 /// the machine didn't (`cloud:<reason>`).
-const CLOUD_AFTER: &str = "cloud:";
+pub(crate) const CLOUD_AFTER: &str = "cloud:";
 
 /// The plan pass ended its step: the person's machine writes the plan.
 #[derive(Debug)]
@@ -276,7 +276,8 @@ pub(crate) async fn before_plan(
         }
     };
     let ask = format!(
-        "{ask}{BEFORE_PLANNING}{}",
+        "{ask}{BEFORE_PLANNING}{}{}",
+        super::pick_here::note(state, msg, run_id).await,
         crate::passes::stop_gate::open_work_note(msg, github).await
     );
     match offer(
@@ -762,6 +763,8 @@ async fn offer(
             repos,
         }),
         parts: Vec::new(),
+        recheck: None,
+        check_only: None,
     };
     // A short wait: a plan never holds a run for the coding round's wait.
     let d = Decision {

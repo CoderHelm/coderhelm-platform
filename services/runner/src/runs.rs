@@ -532,6 +532,7 @@ fn doing(kind: RoundKind) -> &'static str {
         RoundKind::ReviewFix => "Fixing what the review found",
         RoundKind::HumanReview => "Answering the review",
         RoundKind::CiFix => "Fixing the failing check",
+        RoundKind::Conflict => "Settling a merge conflict",
     }
 }
 

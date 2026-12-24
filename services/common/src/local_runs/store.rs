@@ -1311,6 +1311,13 @@ pub struct Accepted {
     pub installation_id: u64,
     pub person_id: String,
     pub commits: Vec<AcceptedCommit>,
+    /// The machine's own re-check of this change, when it sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<runner_api::recheck::Recheck>,
+    /// The lockfiles the machine wrote, for the landing to check
+    /// (`super::lock_check`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub lockfiles: std::collections::BTreeMap<String, String>,
 }
 
 /// One part's accepted final upload in a round across several

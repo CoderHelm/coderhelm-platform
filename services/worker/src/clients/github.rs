@@ -1506,11 +1506,12 @@ impl GitHubClient {
     }
 
     /// `ops` held against the commits people made on `branch`
-    /// (`common::person_lines`): a part of a write that takes out a line a
-    /// person added, or puts back one they removed, is not committed, and
-    /// the pull request's one note says what CoderHelm disagrees with and
-    /// asks them. `Err` (the refusal the coder reads) when nothing of the
-    /// write is left.
+    /// (`common::person_lines`): a write that takes out a line a person
+    /// added, or puts back one they removed, is not committed, and the pull
+    /// request's one note says what CoderHelm disagrees with and asks them.
+    /// `Err` is the refusal the coder reads. The write is one piece of work:
+    /// it goes through exactly as given or not at all, so a file is never a
+    /// mix of two versions and what the caller holds is what was written.
     pub async fn hold_for_people(
         &self,
         owner: &str,
@@ -1536,64 +1537,43 @@ impl GitHubClient {
             return Ok(ops);
         }
         let mut kept: Vec<pl::Kept> = Vec::new();
-        let mut out = Vec::with_capacity(ops.len());
-        for op in ops {
-            let path = match &op {
-                FileOp::Write { path, .. } | FileOp::Delete { path } => path.clone(),
+        for op in &ops {
+            let path = match op {
+                FileOp::Write { path, .. } | FileOp::Delete { path } => path,
             };
-            if !edits.iter().any(|e| e.path == path) {
-                out.push(op);
+            if !edits.iter().any(|e| e.path == *path) {
                 continue;
             }
-            let current = match self.read_file_live(owner, repo, &path, branch).await {
+            let current = match self.read_file_live(owner, repo, path, branch).await {
                 Ok(c) => Some(c),
                 Err(e) if is_not_found(&*e) => None,
-                Err(_) => {
-                    out.push(op);
-                    continue;
-                }
+                Err(_) => continue,
             };
             match op {
-                FileOp::Write { path, content } => {
-                    let g = pl::guard(&path, current.as_deref(), &content, &edits);
-                    if g.kept.is_empty() {
-                        out.push(FileOp::Write { path, content });
-                        continue;
-                    }
-                    kept.extend(g.kept);
-                    if current.as_deref() != Some(g.content.as_str()) {
-                        out.push(FileOp::Write {
-                            path,
-                            content: g.content,
-                        });
-                    }
+                FileOp::Write { content, .. } => {
+                    kept.extend(pl::guard(path, current.as_deref(), content, &edits));
                 }
-                FileOp::Delete { path } => {
-                    match current
-                        .as_deref()
-                        .and_then(|c| pl::guard_delete(&path, c, &edits))
-                    {
-                        Some(k) => kept.push(k),
-                        None => out.push(FileOp::Delete { path }),
-                    }
+                FileOp::Delete { .. } => {
+                    kept.extend(
+                        current
+                            .as_deref()
+                            .and_then(|c| pl::guard_delete(path, c, &edits)),
+                    );
                 }
             }
         }
         if kept.is_empty() {
-            return Ok(out);
+            return Ok(ops);
         }
         tracing::warn!(
             branch,
             kept = kept.len(),
-            "a write would undo a person's commit on the branch: their version kept"
+            "a write would undo a person's commit on the branch: not committed"
         );
         if let Some(n) = pr {
             self.note_people_kept(owner, repo, n, &kept).await;
         }
-        if out.is_empty() {
-            return Err(pl::refusal(&kept));
-        }
-        Ok(out)
+        Err(pl::refusal(&kept))
     }
 
     /// Writes the pull request's one note on what CoderHelm left as a person
@@ -4500,7 +4480,7 @@ impl GitHubClient {
                 .await?;
             return Ok(serde_json::json!({"commit": {"sha": sha}}));
         }
-        // A person's lines on the branch stay theirs: what of this write
+        // A person's lines on the branch stay theirs: a write that
         // would undo one is not committed (`hold_for_people`).
         let held = self
             .hold_for_people(
@@ -4657,7 +4637,7 @@ impl GitHubClient {
         files: &[FileOp],
         sources: &HashMap<String, GitEntry>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        // A person's lines on the branch stay theirs: what of this write
+        // A person's lines on the branch stay theirs: a write that
         // would undo one is not committed (`hold_for_people`).
         let held = self
             .hold_for_people(owner, repo, branch, files.to_vec())
