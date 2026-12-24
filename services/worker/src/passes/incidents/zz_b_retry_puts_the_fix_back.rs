@@ -152,18 +152,20 @@ fn accounts(v: &mut Value) {
     match v {
         Value::Array(a) => a.iter_mut().for_each(accounts),
         Value::Object(o) => {
-            let who = o
-                .get("commit")
-                .and_then(|c| c["author"]["name"].as_str().map(str::to_string));
-            if let Some(who) = who {
+            for side in ["author", "committer"] {
+                let who = o
+                    .get("commit")
+                    .and_then(|c| c[side]["name"].as_str().map(str::to_string));
+                let Some(who) = who else { continue };
                 let kind = if who.ends_with("[bot]") {
                     "Bot"
                 } else {
                     "User"
                 };
-                let account = json!({"login": who, "type": kind, "id": 7});
-                o.insert("author".into(), account.clone());
-                o.insert("committer".into(), account);
+                o.insert(
+                    side.into(),
+                    json!({"login": who, "type": kind, "id": 7}),
+                );
             }
             o.values_mut().for_each(accounts);
         }
@@ -1008,6 +1010,20 @@ impl Shop {
         check: String,
         recheck: Option<common::local_runs::api::recheck::Recheck>,
     ) {
+        let landing = self.machine_uploads(brief, shade, check, recheck).await;
+        crate::passes::local_run::land::run(&self.state, landing)
+            .await
+            .unwrap();
+    }
+
+    /// The same files taken by the gate, their landing not started.
+    async fn machine_uploads(
+        &self,
+        brief: &Brief,
+        shade: String,
+        check: String,
+        recheck: Option<common::local_runs::api::recheck::Recheck>,
+    ) -> LandMessage {
         let t = self.tables();
         let round = brief.round;
         let now = chrono::Utc::now().timestamp();
@@ -1042,7 +1058,7 @@ impl Shop {
         };
         let key = Tables::blob_key(TEAM, &self.run, round, "upload-1");
         t.put_blob(&key, &work).await.unwrap();
-        let landing = LandMessage {
+        LandMessage {
             team_id: TEAM.into(),
             run_id: self.run.clone(),
             round,
@@ -1051,11 +1067,238 @@ impl Shop {
             regenerate: vec![],
             flags: vec![],
             cloud: String::new(),
-        };
-        crate::passes::local_run::land::run(&self.state, landing)
-            .await
-            .unwrap();
+        }
     }
+
+    /// Somebody commits on the pull request's branch. The new head.
+    fn somebody_writes(&self, path: &str, text: &str) -> String {
+        let mut git = self.git.lock().unwrap();
+        let head = git.head();
+        let sha = commit_by(
+            &mut git,
+            "sam",
+            &head,
+            "Change by hand",
+            &[(path, text)],
+        );
+        let at = format!("{REPO}/git/refs/heads/{BRANCH}");
+        git.answer("PATCH", &at, json!({"sha": sha}).to_string().as_bytes());
+        sha
+    }
+
+    /// The branch is put at `sha`, as a person's forced push does.
+    fn somebody_moves_it_to(&self, sha: &str) {
+        let at = format!("{REPO}/git/refs/heads/{BRANCH}");
+        let sent = json!({"sha": sha, "force": true}).to_string();
+        self.git
+            .lock()
+            .unwrap()
+            .answer("PATCH", &at, sent.as_bytes());
+    }
+
+    /// Where the pull request's branch is.
+    fn at(&self) -> String {
+        self.git.lock().unwrap().head()
+    }
+
+    /// Whether the branch still has the commit `sha`.
+    fn has_commit(&self, sha: &str) -> bool {
+        let at = format!("{REPO}/compare/{sha}...{BRANCH}");
+        let way = self.git.lock().unwrap().answer("GET", &at, b"").1["status"].clone();
+        way == "ahead" || way == "identical"
+    }
+
+    /// Ana's machine did the work of a Retry; it hasn't landed.
+    async fn finished() -> (Shop, LandMessage) {
+        let r = Shop::left("failed").await;
+        replay_local::ready_machine(&r.tables()).await;
+        r.step(r.retry(Some(ANA))).await;
+        let brief = r.brief(1).await.expect("the machine is asked to code");
+        let landing = r.machine_uploads(&brief, hero(60), spec(NOTE), None).await;
+        (r, landing)
+    }
+
+    /// Its landing pushed the work and got no further.
+    async fn pushed(landing: &LandMessage, r: &Shop) {
+        let held = r.aws.store.stop_update("pushed");
+        tokio::select! {
+            _ = crate::passes::local_run::land::run(&r.state, landing.clone()) => {
+                panic!("never landed\n{}", r.story())
+            }
+            _ = held.came.notified() => {}
+        }
+        assert!(r.footer().is_some(), "nothing was pushed\n{}", r.story());
+    }
+
+    /// The run goes on in the cloud with that landing's work.
+    async fn to_the_cloud(&self, landing: &LandMessage) {
+        let why = RouteReason::RunnerNotReady;
+        crate::passes::local_run::tick::to_cloud(&self.state, TEAM, &self.run, why, Some(landing))
+            .await;
+    }
+
+    fn github(&self) -> crate::clients::github::GitHubClient {
+        let secrets = &self.state.secrets;
+        crate::clients::github::GitHubClient::new(
+            &secrets.github_app_id,
+            &secrets.github_private_key,
+            7,
+            &self.state.http,
+        )
+        .unwrap()
+    }
+}
+
+const BANNER: &str = "src/banner.tsx";
+const THEIRS: &str = "export const Banner = () => null;\n";
+
+/// Somebody committed on the run's branch while the machine worked: the
+/// machine's work goes on top, and nothing of theirs is lost. The earlier
+/// try's commits stay too, under the work that takes their place.
+#[test]
+fn a_round_from_a_machine_keeps_every_commit_on_the_branch() {
+    use crate::passes::local_run::land;
+    deep(|| async {
+        let (r, landing) = Shop::finished().await;
+        let earlier = r.at();
+        land::run(&r.state, landing).await.unwrap();
+        assert!(r.footer().is_some(), "{}", r.story());
+        assert!(r.has_commit(&earlier), "{}", r.story());
+
+        let (r, landing) = Shop::finished().await;
+        let theirs = r.somebody_writes(BANNER, THEIRS);
+        land::run(&r.state, landing).await.unwrap();
+        assert!(r.has_commit(&theirs), "{}", r.story());
+        assert!(r.footer().is_some(), "the work is lost\n{}", r.story());
+        let banner = r.git.lock().unwrap().read(BRANCH, BANNER);
+        assert_eq!(banner.as_deref(), Some(THEIRS), "{}", r.story());
+    });
+}
+
+/// What somebody committed clashes with the work: the branch stays exactly
+/// as they left it, and the run says so.
+#[test]
+fn a_branch_whose_commits_clash_is_left_alone() {
+    use crate::passes::local_run::land;
+    deep(|| async {
+        let (r, landing) = Shop::finished().await;
+        let theirs = r.somebody_writes(FOOTER, "export const Footer = () => 1;\n");
+        land::run(&r.state, landing).await.unwrap();
+        assert_eq!(r.at(), theirs, "{}", r.story());
+        assert!(r.says("The branch stays as it is"), "{}", r.story());
+    });
+}
+
+/// The work was pushed, somebody committed on top, and then the run went to
+/// the cloud with the same work: the branch stays as they left it.
+#[test]
+fn a_move_to_the_cloud_keeps_what_was_pushed_meanwhile() {
+    deep(|| async {
+        let (r, landing) = Shop::finished().await;
+        Shop::pushed(&landing, &r).await;
+        let theirs = r.somebody_writes(BANNER, THEIRS);
+        r.to_the_cloud(&landing).await;
+        assert_eq!(r.at(), theirs, "{}", r.story());
+    });
+}
+
+/// The same when somebody squashed the branch after the push.
+#[test]
+fn a_branch_squashed_after_the_push_stays_as_it_is() {
+    deep(|| async {
+        let (r, landing) = Shop::finished().await;
+        Shop::pushed(&landing, &r).await;
+        let squashed = {
+            let mut g = r.git.lock().unwrap();
+            let read = |p: &str| g.read(BRANCH, p).unwrap();
+            let (h, s, f) = (read(HERO), read(SPEC), read(FOOTER));
+            let files = [(HERO, h.as_str()), (SPEC, &s), (FOOTER, &f)];
+            commit_by(&mut g, "sam", BASE, "Restyle the hero", &files)
+        };
+        r.somebody_moves_it_to(&squashed);
+        r.to_the_cloud(&landing).await;
+        assert_eq!(r.at(), squashed, "{}", r.story());
+    });
+}
+
+/// A person's commit is on the branch before the round is offered: no machine
+/// is asked to write without it.
+#[test]
+fn a_machine_is_not_asked_to_work_over_a_persons_commit() {
+    deep(|| async {
+        let r = Shop::left("failed").await;
+        replay_local::ready_machine(&r.tables()).await;
+        let theirs = r.somebody_writes(BANNER, THEIRS);
+        r.step(r.retry(Some(ANA))).await;
+        assert!(r.brief(1).await.is_none(), "{}", r.story());
+        assert!(r.has_commit(&theirs), "{}", r.story());
+    });
+}
+
+/// Each way a branch can stand when the work gets there.
+#[test]
+fn work_is_put_on_a_branch_without_taking_anything_off() {
+    use crate::passes::local_run::land::put_on_branch;
+    deep(|| async {
+        let r = Shop::left("failed").await;
+        let git = r.github();
+        let paths = [HERO.to_string()];
+        const LEFT: &str = "src/left.ts";
+        let (work, own, alike) = {
+            let mut g = r.git.lock().unwrap();
+            let work = commit(&mut g, BASE, "The work", &[(HERO, &hero(40))]);
+            let mut earlier = |shade: String| {
+                let files = [(HERO, shade.as_str()), (LEFT, "export {};\n")];
+                commit(&mut g, BASE, "An earlier try", &files)
+            };
+            let (own, alike) = (earlier(hero(10)), earlier(hero(40)));
+            (work, own, alike)
+        };
+        let new = ("fernway", "shop", "feature/new");
+        let head = |branch: &str| {
+            let at = format!("{REPO}/git/ref/heads/{branch}");
+            let v = r.git.lock().unwrap().answer("GET", &at, b"").1;
+            v["object"]["sha"].as_str().unwrap_or("").to_string()
+        };
+        let make = |branch: &str, sha: &str| {
+            let sent = json!({"ref": format!("refs/heads/{branch}"), "sha": sha}).to_string();
+            let mut g = r.git.lock().unwrap();
+            g.answer("POST", &format!("{REPO}/git/refs"), sent.as_bytes());
+        };
+
+        // Not read is never "no branch".
+        r.git.lock().unwrap().refuses = Some("git/ref/heads/feature/new");
+        let e = put_on_branch(&git, new, &work, "", &paths).await;
+        assert!(e.unwrap_err().contains("wasn't read"));
+        r.git.lock().unwrap().refuses = None;
+        put_on_branch(&git, new, &work, "", &paths).await.unwrap();
+        assert_eq!(head("feature/new"), work);
+
+        // CoderHelm's own earlier try, where the round was offered or not
+        // known: the work takes its place, on top of it, and what only that try
+        // had is gone.
+        for (branch, was, offered) in [
+            ("feature/a", &own, own.as_str()),
+            ("feature/b", &own, ""),
+            ("feature/d", &alike, alike.as_str()),
+        ] {
+            make(branch, was);
+            let on = ("fernway", "shop", branch);
+            put_on_branch(&git, on, &work, offered, &paths).await.unwrap();
+            let now = head(branch);
+            let g = r.git.lock().unwrap();
+            assert_eq!(g.parents(&now), vec![was.clone(), work.clone()], "{branch}");
+            assert_eq!(g.read(branch, HERO), Some(hero(40)), "{branch}");
+            assert_eq!(g.read(branch, LEFT), None, "{branch}");
+        }
+
+        // CoderHelm's own too, but not what the round was offered on.
+        make("feature/c", &own);
+        let on = ("fernway", "shop", "feature/c");
+        let e = put_on_branch(&git, on, &work, BASE, &paths).await;
+        assert!(e.unwrap_err().contains("didn't expect"));
+        assert_eq!(head("feature/c"), own);
+    });
 }
 
 impl Shop {

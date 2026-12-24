@@ -945,6 +945,17 @@ fn note_mode_changes(branch: &str, changes: &[git_mode::ModeChange]) {
     crate::agent::tool_outcome::remark(line);
 }
 
+/// Whether CoderHelm's own app put the commit there, whoever its author is.
+/// One of its commits that somebody rebased is theirs.
+fn written_by_app(c: &serde_json::Value, app: &str) -> bool {
+    let login = |p: &str| c.pointer(p).and_then(|v| v.as_str()).unwrap_or("");
+    match login("/committer/login") {
+        // GitHub's own name on what the app writes without one.
+        "web-flow" => login("/author/login") == app,
+        by => by == app,
+    }
+}
+
 pub fn is_bot_commit(c: &serde_json::Value) -> bool {
     common::person_lines::is_bot_commit(c, None)
 }
@@ -4342,6 +4353,114 @@ impl GitHubClient {
             );
         }
         Ok((mb, files))
+    }
+
+    /// Moves `branch` on to `to`, which holds everything on it: `false`
+    /// (nothing moved) when it no longer does.
+    pub async fn move_forward(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        to: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let moved = self.update_ref_ff(owner, repo, branch, to).await?;
+        if moved {
+            self.invalidate_snapshot(owner, repo, branch).await;
+        }
+        Ok(moved)
+    }
+
+    /// Makes `branch` at `sha`: `false` (nothing changed) when there is one of
+    /// that name already.
+    pub async fn new_branch_at(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        sha: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        if self.kept_branch(owner, repo, branch).is_some() {
+            return Err(super::kept::no_force());
+        }
+        let url = format!("{API_BASE}/repos/{owner}/{repo}/git/refs");
+        let mut req = self.http.post(&url).json(&serde_json::json!({
+            "ref": format!("refs/heads/{branch}"),
+            "sha": sha,
+        }));
+        for (k, v) in self.auth_headers().await? {
+            req = req.header(k, v);
+        }
+        let resp = self.send_tracked(req).await?;
+        if resp.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            return Ok(false);
+        }
+        resp.error_for_status()?;
+        Ok(true)
+    }
+
+    /// Whether every commit on `head` that `base` doesn't have is CoderHelm's
+    /// own. `false` too when there are more than can be listed.
+    pub async fn only_own(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        const MOST: usize = 250;
+        if head == base {
+            return Ok(true);
+        }
+        let ahead = self.compare_commits(owner, repo, base, head, MOST).await?;
+        if ahead.is_empty() {
+            return Ok(true);
+        }
+        let app = self.app_bot_login().await?;
+        Ok(ahead.len() < MOST && ahead.iter().all(|c| written_by_app(c, &app)))
+    }
+
+    /// The commit `branch` is at, for a round whose work will take the place
+    /// of what is on it since `base`: "" when there is no such branch. `Err`
+    /// when a commit there isn't CoderHelm's own, or that can't be told.
+    pub async fn own_head(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        base: &str,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let head = match self.get_ref(owner, repo, branch).await {
+            Ok(h) => h,
+            Err(e) if is_not_found(&*e) => return Ok(String::new()),
+            Err(e) => return Err(e),
+        };
+        match self.only_own(owner, repo, base, &head).await? {
+            true => Ok(head),
+            false => Err(format!("`{branch}` has commits CoderHelm didn't make").into()),
+        }
+    }
+
+    /// A new commit with the files of `sha`, on top of both `head` and `sha`:
+    /// a branch at `head` can move forward to it. No branch moves here.
+    pub async fn in_place_of(
+        &self,
+        owner: &str,
+        repo: &str,
+        head: &str,
+        sha: &str,
+        message: &str,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let tree = self.git_commit(owner, repo, sha).await?["tree"]["sha"].clone();
+        if !tree.is_string() {
+            return Err("Missing tree sha in commit".into());
+        }
+        let body = serde_json::json!({
+            "message": message,
+            "tree": tree,
+            "parents": [head, sha],
+        });
+        self.new_commit(owner, repo, body).await
     }
 
     /// Moves `branch` to `to` only if it still points at `lease`: `false`

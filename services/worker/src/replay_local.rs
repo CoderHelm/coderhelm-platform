@@ -1506,51 +1506,48 @@ fn plan_of_two() -> String {
     )
 }
 
-/// A ticket across two repositories: each was checked in its own fresh copy
-/// on the machine, so the cloud opens both pull requests with no model and
-/// no sandbox.
-#[test]
-fn a_ticket_across_two_repositories_is_checked_on_the_machine_in_each() {
-    deep(|| async {
-        use base64::Engine;
-        use common::local_runs::store::PartUpload;
-        let mut r = Replay::new().await;
-        r.git.lock().unwrap().mail = Some(Box::new(Git::named("mail")));
-        r.aws.store.put(
-            "repos",
-            &[
-                ("pk", json!(TEAM)),
-                ("sk", json!("REPO#fernway/mail")),
-                ("repo_name", json!("fernway/mail")),
-                ("enabled", json!(true)),
-            ],
-        );
-        r.ready_machine().await;
-        r.step(r.ticket(Some(ANA))).await;
-        let next = r
-            .machine_ends_plan(&plan_of_two(), RouteReason::AssigneeRunner)
-            .await;
-        r.step(next).await;
-        let asked = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
-        let gaps = asked.split_once("## Your plan, sent back");
-        assert!(gaps.is_none(), "{}", gaps.unwrap().1);
-        let brief = r
-            .brief(1)
-            .await
-            .unwrap_or_else(|| panic!("no code round\n{}", r.whole_story()));
-        assert_eq!(brief.repo, "fernway/shop");
-        assert_eq!(brief.parts.len(), 1);
-        assert!(brief.recheck.is_some() && brief.parts[0].recheck.is_some());
+/// A ticket across two repositories, its work done and checked on the
+/// machine; its landing hasn't started.
+async fn two_repositories_done() -> (Replay, LandMessage) {
+    use base64::Engine;
+    use common::local_runs::store::PartUpload;
+    let mut r = Replay::new().await;
+    r.git.lock().unwrap().mail = Some(Box::new(Git::named("mail")));
+    r.aws.store.put(
+        "repos",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("REPO#fernway/mail")),
+            ("repo_name", json!("fernway/mail")),
+            ("enabled", json!(true)),
+        ],
+    );
+    r.ready_machine().await;
+    r.step(r.ticket(Some(ANA))).await;
+    let next = r
+        .machine_ends_plan(&plan_of_two(), RouteReason::AssigneeRunner)
+        .await;
+    r.step(next).await;
+    let asked = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
+    let gaps = asked.split_once("## Your plan, sent back");
+    assert!(gaps.is_none(), "{}", gaps.unwrap().1);
+    let brief = r
+        .brief(1)
+        .await
+        .unwrap_or_else(|| panic!("no code round\n{}", r.whole_story()));
+    assert_eq!(brief.repo, "fernway/shop");
+    assert_eq!(brief.parts.len(), 1);
+    assert!(brief.recheck.is_some() && brief.parts[0].recheck.is_some());
 
-        let t = r.tables();
-        let now = chrono::Utc::now().timestamp();
-        let lease = t
-            .claim_lease(TEAM, &r.run, "device:mbp", 1, brief.kind, now, &[])
-            .await
-            .unwrap()
-            .expect("the machine takes the round");
-        let work = |repo: &str, base: &str| {
-            Accepted {
+    let t = r.tables();
+    let now = chrono::Utc::now().timestamp();
+    let lease = t
+        .claim_lease(TEAM, &r.run, "device:mbp", 1, brief.kind, now, &[])
+        .await
+        .unwrap()
+        .expect("the machine takes the round");
+    let work = |repo: &str, base: &str| {
+        Accepted {
         base_sha: base.into(),
         repo: repo.into(),
         installation_id: 7,
@@ -1575,37 +1572,82 @@ fn a_ticket_across_two_repositories_is_checked_on_the_machine_in_each() {
         recheck: Some(all_passed()),
         lockfiles: Default::default(),
     }
-        };
-        let part = &brief.parts[0];
-        t.put_blob(
-            &Tables::part_key(TEAM, &r.run, 1, &part.repo),
-            &PartUpload {
-                accepted: work(&part.repo, &part.base_sha),
-                regenerate: vec![],
-                flags: vec![],
-            },
-        )
+    };
+    let part = &brief.parts[0];
+    t.put_blob(
+        &Tables::part_key(TEAM, &r.run, 1, &part.repo),
+        &PartUpload {
+            accepted: work(&part.repo, &part.base_sha),
+            regenerate: vec![],
+            flags: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let key = Tables::blob_key(TEAM, &r.run, 1, "upload-1");
+    t.put_blob(&key, &work("fernway/shop", &brief.base_sha))
         .await
         .unwrap();
-        let key = Tables::blob_key(TEAM, &r.run, 1, "upload-1");
-        t.put_blob(&key, &work("fernway/shop", &brief.base_sha))
+    let landing = LandMessage {
+        team_id: TEAM.into(),
+        run_id: r.run.clone(),
+        round: 1,
+        epoch: lease.epoch,
+        upload_key: key,
+        regenerate: vec![],
+        flags: vec![],
+        cloud: String::new(),
+    };
+    (r, landing)
+}
+
+/// Somebody committed on one repository's branch while the machine worked:
+/// their commit stays, with the work on top.
+#[test]
+fn a_commit_in_one_of_two_repositories_stays() {
+    deep(|| async {
+        let (r, landing) = two_repositories_done().await;
+        let key = crate::passes::local_run::multi::landings_key(TEAM, &r.run, 1);
+        let on: Vec<crate::passes::local_run::multi::Landing> =
+            r.tables().blob(&key).await.unwrap().unwrap();
+        let branch = &on.iter().find(|l| l.repo == "fernway/mail").unwrap().branch;
+        let git = "/repos/fernway/mail/git";
+        let theirs = {
+            let mut g = r.git.lock().unwrap();
+            let main = g.answer("GET", &format!("{git}/ref/heads/main"), b"").1;
+            let main = main["object"]["sha"].as_str().unwrap().to_string();
+            let at = g.answer("GET", &format!("{git}/commits/{main}"), b"").1;
+            let made = json!({"message": "A note", "tree": at["tree"]["sha"],
+                "parents": [main], "author": {"name": "Sam"}});
+            let made = made.to_string();
+            let made = g.answer("POST", &format!("{git}/commits"), made.as_bytes());
+            let sha = made.1["sha"].as_str().unwrap().to_string();
+            let new = json!({"ref": format!("refs/heads/{branch}"), "sha": sha}).to_string();
+            g.answer("POST", &format!("{git}/refs"), new.as_bytes());
+            sha
+        };
+        crate::passes::local_run::land::run(&r.state, landing)
             .await
             .unwrap();
-        crate::passes::local_run::land::run(
-            &r.state,
-            LandMessage {
-                team_id: TEAM.into(),
-                run_id: r.run.clone(),
-                round: 1,
-                epoch: lease.epoch,
-                upload_key: key,
-                regenerate: vec![],
-                flags: vec![],
-                cloud: String::new(),
-            },
-        )
-        .await
-        .unwrap();
+        let mut g = r.git.lock().unwrap();
+        let at = format!("/repos/fernway/mail/compare/{theirs}...{branch}");
+        assert_eq!(g.answer("GET", &at, b"").1["status"], json!("ahead"));
+        let mail = g.mail.as_ref().unwrap();
+        let text = mail.read(branch, "src/cart/summary.ts");
+        assert_eq!(text.as_deref(), Some(NOTED));
+    });
+}
+
+/// A ticket across two repositories: each was checked in its own fresh copy
+/// on the machine, so the cloud opens both pull requests with no model and
+/// no sandbox.
+#[test]
+fn a_ticket_across_two_repositories_is_checked_on_the_machine_in_each() {
+    deep(|| async {
+        let (mut r, landing) = two_repositories_done().await;
+        crate::passes::local_run::land::run(&r.state, landing)
+            .await
+            .unwrap();
         r.go_on().await;
         let story = r.whole_story();
         {

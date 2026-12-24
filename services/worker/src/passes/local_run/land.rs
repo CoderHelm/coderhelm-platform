@@ -24,7 +24,7 @@ use tracing::{info, warn};
 
 use super::{check_there, machine_checks, n, now, s, tables};
 use crate::clients::git_mode;
-use crate::clients::github::{GitEntry, GitHubClient};
+use crate::clients::github::{is_not_found, GitEntry, GitHubClient};
 use crate::models::TicketMessage;
 use crate::WorkerState;
 
@@ -806,6 +806,25 @@ pub(crate) async fn run(state: &WorkerState, mut m: LandMessage) -> Result<(), B
     Ok(())
 }
 
+/// Whether each of `paths` reads the same on `branch` as in `sha`: the
+/// round's commit is on the pull request already.
+async fn same_there(
+    github: &GitHubClient,
+    (owner, repo, branch): (&str, &str, &str),
+    sha: &str,
+    paths: &[String],
+) -> bool {
+    for path in paths {
+        let ours = github.read_file_if_exists(owner, repo, path, sha).await;
+        let theirs = github.read_file_if_exists(owner, repo, path, branch).await;
+        match (ours, theirs) {
+            (Ok(a), Ok(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+    !paths.is_empty()
+}
+
 async fn land(
     state: &WorkerState,
     t: &Tables,
@@ -934,7 +953,8 @@ async fn land(
                 )
                 .await;
             }
-            let (verdict, _output) = check(state, &github, &ticket, run_id, &sha, changed).await;
+            let (verdict, _output) =
+                check(state, &github, &ticket, run_id, &sha, changed.clone()).await;
             trust_of(&verdict)?
         }
     };
@@ -967,7 +987,8 @@ async fn land(
                 return Err("the pull request's branch isn't on the run".into());
             }
             let wip = common::run_round::wip_branch(&pr_branch);
-            point_branch(&github, &owner, &repo, &wip, &sha).await?;
+            let on = (owner.as_str(), repo.as_str(), wip.as_str());
+            put_on_branch(&github, on, &sha, "", &changed).await?;
             let pr = crate::passes::round::Pr {
                 github: &github,
                 owner: &owner,
@@ -1043,7 +1064,9 @@ async fn land(
                 }
                 b
             };
-            point_branch(&github, &owner, &repo, &branch, &sha).await?;
+            let offered = rec_text(state, team, run_id, super::hand_off::OFFERED_HEAD).await;
+            let on = (owner.as_str(), repo.as_str(), branch.as_str());
+            put_on_branch(&github, on, &sha, &offered, &changed).await?;
             t.set_route(
                 team,
                 run_id,
@@ -1316,11 +1339,14 @@ async fn land_parts(
                     .await;
                 }
                 let (verdict, _output) =
-                    check(state, github, &repo_msg, run_id, &sha, changed).await;
+                    check(state, github, &repo_msg, run_id, &sha, changed.clone()).await;
                 trust_of(&verdict).map_err(|why| format!("{}: {why}", l.repo))?
             }
         };
-        point_branch(github, owner, name, &l.branch, &sha).await?;
+        let on = (owner, name, l.branch.as_str());
+        put_on_branch(github, on, &sha, &l.head, &changed)
+            .await
+            .map_err(|e| format!("{}: {e}", l.repo))?;
         crate::passes::save_repo_checkpoint(
             state,
             team,
@@ -1429,33 +1455,102 @@ fn trust_of_all(trusts: &[&'static str]) -> &'static str {
     }
 }
 
-/// Points `branch` (the run's own, or its round's WIP branch) at `sha`:
-/// created there, or moved from wherever it was.
-pub(crate) async fn point_branch(
+/// Whether [`put_on_branch`] left the branch as it was for commits that are
+/// on it.
+pub(super) fn left_alone(why: &str) -> bool {
+    why.contains(IN_THE_WAY)
+}
+
+const INSTEAD: &str = "Put the new work in place of the earlier try";
+
+const IN_THE_WAY: &str = "has commits CoderHelm didn't expect, which change the same lines";
+
+/// Puts the work `sha` on `branch`: the only way a round from a machine moves
+/// a branch. No commit ever leaves the branch, and a push made meanwhile makes
+/// the move fail, since GitHub only ever moves it forward:
+///
+/// - no branch: it is made at `sha`;
+/// - the branch has `sha`: it stays as it is;
+/// - `sha` has everything on the branch: it moves there;
+/// - it is at `offered`, where it was when the round was offered, or has only
+///   commits of CoderHelm's own when that isn't known (""): the work takes
+///   their place, in a commit on top of them;
+/// - it has other commits: when it reads the same in each of `paths`, the work
+///   is on it already and it stays as it is. Otherwise what came after
+///   `offered` is merged with the work, and when the two clash the branch is
+///   left alone ([`left_alone`]).
+pub(crate) async fn put_on_branch(
     github: &GitHubClient,
-    owner: &str,
-    repo: &str,
-    branch: &str,
+    (owner, repo, branch): (&str, &str, &str),
     sha: &str,
+    offered: &str,
+    paths: &[String],
 ) -> Result<(), String> {
-    match github.get_ref(owner, repo, branch).await {
-        Ok(head) if head == sha => Ok(()),
-        Ok(head) => github
-            .move_with_lease(owner, repo, branch, &head, sha)
-            .await
-            .map_err(|e| format!("`{branch}` wasn't moved ({e})"))
-            .and_then(|moved| {
-                if moved {
-                    Ok(())
-                } else {
-                    Err(format!("`{branch}` moved meanwhile"))
-                }
-            }),
-        Err(_) => github
-            .create_branch(owner, repo, branch, sha)
-            .await
-            .map(|_| ())
-            .map_err(|e| format!("`{branch}` wasn't created ({e})")),
+    let unread = |e| format!("`{branch}` wasn't read ({e})");
+    let head = match github.get_ref(owner, repo, branch).await {
+        Ok(h) => h,
+        Err(e) if is_not_found(&*e) => {
+            return match github.new_branch_at(owner, repo, branch, sha).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(format!("`{branch}` was made meanwhile")),
+                Err(e) => Err(format!("`{branch}` wasn't created ({e})")),
+            }
+        }
+        Err(e) => return Err(unread(e)),
+    };
+    if head == sha {
+        return Ok(());
+    }
+    let way = github
+        .compare_status(owner, repo, &head, sha)
+        .await
+        .map_err(unread)?;
+    let moved = match way.as_str() {
+        "behind" | "identical" => return Ok(()),
+        "ahead" => github.move_forward(owner, repo, branch, sha).await,
+        _ => {
+            let ours = match offered {
+                "" => github.only_own(owner, repo, sha, &head).await,
+                _ => Ok(head == offered),
+            };
+            if ours.map_err(unread)? {
+                let made = github.in_place_of(owner, repo, &head, sha, INSTEAD).await;
+                let made = made.map_err(|e| format!("`{branch}` wasn't moved ({e})"))?;
+                github.move_forward(owner, repo, branch, &made).await
+            } else if same_there(github, (owner, repo, &head), sha, paths).await {
+                return Ok(());
+            } else {
+                // Over the earlier try first, so that only what came after it
+                // can clash with the work.
+                let since = match offered {
+                    "" => String::new(),
+                    o => github
+                        .compare_status(owner, repo, o, &head)
+                        .await
+                        .map_err(unread)?,
+                };
+                let work = match since.as_str() {
+                    "ahead" => github
+                        .in_place_of(owner, repo, offered, sha, INSTEAD)
+                        .await
+                        .map_err(|e| format!("`{branch}` wasn't moved ({e})"))?,
+                    _ => sha.to_string(),
+                };
+                let message = "Merge the machine's work";
+                return match github
+                    .merge_branch(owner, repo, branch, &work, message)
+                    .await
+                {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(format!("`{branch}` {IN_THE_WAY}")),
+                    Err(e) => Err(format!("`{branch}` wasn't moved ({e})")),
+                };
+            }
+        }
+    };
+    match moved.map_err(|e| format!("`{branch}` wasn't moved ({e})"))? {
+        true => Ok(()),
+        false => Err(format!("`{branch}` moved meanwhile")),
     }
 }
 

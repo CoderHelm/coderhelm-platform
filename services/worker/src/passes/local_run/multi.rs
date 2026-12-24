@@ -43,6 +43,9 @@ pub(crate) struct Landing {
     /// The run's branch in that repository (the cloud's own, so its next
     /// step finds the work there).
     pub branch: String,
+    /// Where that branch was then (`hand_off::OFFERED_HEAD`).
+    #[serde(default)]
+    pub head: String,
 }
 
 /// What the hand-off is given for each repository: `owner`, `name`, its
@@ -276,6 +279,10 @@ async fn offer(
             .get_ref(&p.owner, &p.name, &base_branch)
             .await
             .map_err(|e| format!("{}'s base branch wasn't read ({e})", p.full()))?;
+        let head = github
+            .own_head(&p.owner, &p.name, &p.branch, &base_sha)
+            .await
+            .map_err(|e| format!("{}'s branch can't be worked over ({e})", p.full()))?;
         let tasks = plan_tasks(&p.tasks);
         let repo_msg = for_repo(msg, &p.owner, &p.name, &base_branch);
         let probe =
@@ -294,6 +301,7 @@ async fn offer(
             repo: p.full(),
             base_branch,
             branch: p.branch.clone(),
+            head,
         });
     }
     let own = made.remove(0);
@@ -359,6 +367,7 @@ async fn offer(
             run_id,
             &[
                 ("local_branch", s(&landings[0].branch)),
+                (super::hand_off::OFFERED_HEAD, s(&landings[0].head)),
                 ("assignee_id", s(&person.user_id)),
                 ("run_repos", s(&repos.join(","))),
             ],

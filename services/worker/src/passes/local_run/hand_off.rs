@@ -373,6 +373,11 @@ pub(crate) async fn record_cloud_only(state: &WorkerState, team: &str, run_id: &
     }
 }
 
+/// Where the run's branch was when its round was offered: CoderHelm's own
+/// commits there are what the round's work takes the place of ("" when there
+/// was no branch).
+pub(crate) const OFFERED_HEAD: &str = "local_branch_head";
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn offer(
     state: &WorkerState,
@@ -392,6 +397,15 @@ pub(crate) async fn offer(
         .get_ref(owner, repo, &msg.base_branch)
         .await
         .map_err(|e| format!("the base branch's head wasn't read ({e})"))?;
+    // The machine starts from the base, so somebody else's commits on the
+    // branch would be left out of its work: the cloud goes on from those.
+    let head = match branch {
+        "" => String::new(),
+        b => github
+            .own_head(owner, repo, b, &base_sha)
+            .await
+            .map_err(|e| format!("the run's branch can't be worked over ({e})"))?,
+    };
     let tasks = plan_tasks(&plan.tasks);
     let probe =
         crate::passes::dep_fix::probe_steps(github, msg, &base_sha, plan_scope(&tasks)).await;
@@ -459,6 +473,7 @@ pub(crate) async fn offer(
             run_id,
             &[
                 ("local_branch", s(branch)),
+                (OFFERED_HEAD, s(&head)),
                 ("assignee_id", s(&person.user_id)),
             ],
         )

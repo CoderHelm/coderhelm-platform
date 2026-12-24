@@ -312,7 +312,11 @@ async fn continue_run(
             }
             Ok(false) => {}
             Err(e) => {
-                warn!(run_id, error = %e, "Local runs: the machine's work so far wasn't carried over")
+                warn!(run_id, error = %e, "Local runs: the machine's work so far wasn't carried over");
+                if super::land::left_alone(&e) {
+                    let note = format!("The machine's work isn't on its branch: {e}. The branch stays as it is, and CoderHelm's cloud goes on from there.");
+                    crate::passes::add_progress_note(state, team, run_id, &note).await;
+                }
             }
         }
     }
@@ -380,7 +384,10 @@ async fn carry_work(
     if !left.is_empty() {
         crate::passes::add_progress_note(state, &ticket.team_id, run_id, &left).await;
     }
-    super::land::point_branch(&github, &ticket.repo_owner, &ticket.repo_name, branch, &sha).await?;
+    let offered = super::hand_off::OFFERED_HEAD;
+    let offered = super::land::rec_text(state, &ticket.team_id, run_id, offered).await;
+    let paths = super::land::touched(&acc.commits);
+    super::land::put_on_branch(&github, on, &sha, &offered, &paths).await?;
     Ok(true)
 }
 
