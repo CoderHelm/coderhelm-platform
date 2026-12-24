@@ -28,6 +28,7 @@ pub mod inbox;
 pub mod learning;
 pub mod lease;
 pub mod links;
+pub mod lock_check;
 pub mod move_run;
 pub mod notify;
 pub mod place;
@@ -63,6 +64,10 @@ pub struct LandMessage {
     /// its own when any is set.
     #[serde(default)]
     pub flags: Vec<runner_api::upload::GateNote>,
+    /// Why the machine couldn't check the code that lands: the checks run
+    /// in the cloud. Empty while it still may.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cloud: String,
 }
 
 /// Something about a local run that the worker acts on.

@@ -198,6 +198,12 @@ pub struct LocalRunsPolicy {
     /// off. Advisory: it never approves or blocks.
     #[serde(default = "yes")]
     pub local_review: bool,
+    /// "Check again in the cloud": a change a machine checked in a fresh
+    /// copy is checked once more in CoderHelm's sandbox before its pull
+    /// request opens. Off: the repository's own CI on the pull request
+    /// decides.
+    #[serde(default)]
+    pub cloud_recheck: bool,
     /// "People's own setup": which parts of their own Claude setup people
     /// may let runs use. Off until an admin turns it on.
     #[serde(default)]

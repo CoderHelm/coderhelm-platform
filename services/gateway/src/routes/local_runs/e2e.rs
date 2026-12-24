@@ -799,6 +799,8 @@ impl World {
             my_db: None,
             plan_prompt: None,
             parts: Vec::new(),
+            recheck: None,
+            check_only: None,
         };
         t.put_blob(&Tables::blob_key(TEAM, &self.run_id, 1, "brief"), &brief)
             .await
@@ -1871,6 +1873,7 @@ async fn a_round_across_two_repositories_runs_on_priyas_machine_end_to_end() {
         }],
         scope: Vec::new(),
         commands: vec!["npx vitest".into()],
+        recheck: None,
     }];
     t.put_blob(&key, &brief).await.unwrap();
     w.setup().await;
@@ -4393,6 +4396,8 @@ impl World {
                 repos: vec![REPO.into()],
             }),
             parts: Vec::new(),
+            recheck: None,
+            check_only: None,
         };
         t.put_blob(
             &Tables::blob_key(TEAM, &self.run_id, PLAN_ROUND, "brief"),

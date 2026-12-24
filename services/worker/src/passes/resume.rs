@@ -3063,7 +3063,11 @@ pub async fn run(
             None => None,
         };
         if !repro_head.is_empty() {
-            if let Some(ev) = evidence.as_ref().filter(|e| !e.tests.is_empty()) {
+            // The machine reproduces the failing check itself in its round.
+            let there = super::local_run::machine_checks::load(state, &msg.team_id, &msg.run_id)
+                .await
+                .is_some();
+            if let Some(ev) = evidence.as_ref().filter(|e| !there && !e.tests.is_empty()) {
                 if super::round::may_start(start, std::time::Instant::now()) {
                     super::ci_repro::compare(
                         state,
@@ -3656,7 +3660,12 @@ pub async fn run(
             ci_round.feedback = run_round::cut_feedback(&feedback);
             super::round_step::with_fact(&mut ci_round, &p.line);
         }
-        if !super::round::may_start(start, std::time::Instant::now()) {
+        // Work a person's machine wrote: the round is offered there first
+        // (`run_fix_round`), so it starts from a step of its own.
+        let theirs = super::local_run::land::written_by(state, &msg.team_id, &msg.run_id)
+            .await
+            .is_some();
+        if theirs || !super::round::may_start(start, std::time::Instant::now()) {
             mark_events_processed(state, &msg.run_id, &events).await;
             park_round(
                 state,
@@ -4861,20 +4870,36 @@ pub async fn run(
 
         let pass_start = std::time::Instant::now();
         let usage_before = usage.clone();
-        let review_result = match review::run(
-            state,
-            &ticket_msg,
-            &github,
-            &plan_result,
-            &branch,
-            &rules,
-            &review_repo_instructions,
-            &provider,
-            &mut usage,
-            &file_cache,
-        )
-        .await
-        {
+        // The person's machine reviewed the change before it sent it, with
+        // the team's rules (`local_run::machine_checks`): the run's own
+        // review isn't made a second time here. The team's Reviewer, when
+        // it is on, reviews the pull request as it does any other.
+        let reviewed_there =
+            super::local_run::machine_checks::load(state, &msg.team_id, &msg.run_id)
+                .await
+                .filter(|k| k.recheck.reviewed && review_feedback.is_empty());
+        let review_result = match reviewed_there {
+            Some(k) => Ok(review::ReviewResult {
+                passed: true,
+                summary: format!("Reviewed on {}'s machine before it was sent.", k.person),
+            }),
+            None => {
+                review::run(
+                    state,
+                    &ticket_msg,
+                    &github,
+                    &plan_result,
+                    &branch,
+                    &rules,
+                    &review_repo_instructions,
+                    &provider,
+                    &mut usage,
+                    &file_cache,
+                )
+                .await
+            }
+        };
+        let review_result = match review_result {
             Ok(r) => r,
             Err(e) => {
                 warn!(run_id = msg.run_id, error = %e, "Review pass errored, treating as pass");
@@ -7017,15 +7042,92 @@ async fn run_conflict_round(
     // The run's id rides along, so a refused merge is recorded on this run.
     let mut ticket = ctx.ticket_msg.clone();
     ticket.continuation_run_id = Some(msg.run_id.clone());
-    let merged = super::pr::resolve_conflicts(
+    // A machine's run: code merges what it can here, and the lines both
+    // sides changed go to the machine. The cloud settles them only when the
+    // machine doesn't.
+    let on_a_machine = super::local_run::land::written_by(state, &msg.team_id, &msg.run_id)
+        .await
+        .is_some();
+    let mut merged = super::pr::resolve_conflicts(
         state,
         &ticket,
         &ctx.github,
         pr.branch,
         &ctx.provider,
         &mut ctx.usage,
+        if on_a_machine {
+            super::pr::Overlap::Leave
+        } else {
+            super::pr::Overlap::Model
+        },
     )
     .await;
+    let ask = merged
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<super::pr::ForTheMachine>())
+        .map(|m| m.0.clone());
+    if let Some(ask) = ask {
+        use super::local_run::fix_route::Routed;
+        let files = ask.files.clone();
+        let routed = super::local_run::fix_route::route_round(
+            state,
+            &ctx.github,
+            &ctx.ticket_msg,
+            &msg.run_id,
+            pr.branch,
+            common::local_runs::api::run::RoundKind::Conflict,
+            super::local_run::fix_brief::FixSource {
+                merge: Some(ask),
+                ..Default::default()
+            },
+            files,
+            "",
+            &crate::models::WorkerMessage::Resume(msg.clone()),
+        )
+        .await;
+        if matches!(routed, Routed::Local | Routed::Busy) {
+            super::round::record(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                &round.clone().parked(false),
+            )
+            .await;
+            if let Err(e) = set_run_awaiting_ci(
+                state,
+                &ctx.ticket_msg,
+                &msg.run_id,
+                pr.url,
+                pr.number,
+                pr.branch,
+                &ctx.usage,
+                wall_clock_secs(created_at, start),
+            )
+            .await
+            {
+                warn!(run_id = msg.run_id, error = %e, "Could not park the conflict round");
+            }
+            return RoundEnd::Parked;
+        }
+        super::local_run::land::in_the_cloud(
+            state,
+            &msg.team_id,
+            &msg.run_id,
+            super::local_run::land::CONFLICT_HERE,
+        )
+        .await;
+        merged = super::pr::resolve_conflicts(
+            state,
+            &ticket,
+            &ctx.github,
+            pr.branch,
+            &ctx.provider,
+            &mut ctx.usage,
+            super::pr::Overlap::Model,
+        )
+        .await;
+    }
     let e = match merged {
         Ok(resolved) => {
             super::round::clear(state, &msg.team_id, &msg.run_id).await;

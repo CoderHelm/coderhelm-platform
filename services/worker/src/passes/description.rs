@@ -519,19 +519,10 @@ pub async fn reconcile_read(
     repo: &str,
     number: u64,
     ticket_id: &str,
-    reader: Reader<'_>,
+    reader: Option<Reader<'_>>,
 ) -> Reconciled {
     build(
-        state,
-        github,
-        team_id,
-        owner,
-        repo,
-        number,
-        ticket_id,
-        true,
-        false,
-        Some(reader),
+        state, github, team_id, owner, repo, number, ticket_id, true, false, reader,
     )
     .await
 }
@@ -619,6 +610,8 @@ struct RunBits {
     /// The changed tests' runs with and without the change, and the head
     /// they ran on (`habits_check`).
     test_runs: (String, Vec<common::trace::TestRun>),
+    /// What the machine that wrote the change ran on it (`machine_checks`).
+    on_machine: Vec<common::pr_facts::MachineCheck>,
 }
 
 impl Gathered {
@@ -684,6 +677,7 @@ impl Gathered {
             super::description_facts::with_trace(&mut f, t);
         }
         f.waiting = self.run.waiting.clone();
+        f.on_machine = self.run.on_machine.clone();
         f.e2e_screens = self.screens.clone();
         // The UI proof block, of this head only: a proof of an older head
         // is never shown as this one's.
@@ -833,6 +827,10 @@ async fn run_bits(
             ticket_body: get("ticket_body"),
             design,
             test_runs,
+            on_machine: super::local_run::machine_checks::load(state, team_id, &run_id)
+                .await
+                .map(|k| super::local_run::machine_checks::rows(&k))
+                .unwrap_or_default(),
         },
         run_id,
     )

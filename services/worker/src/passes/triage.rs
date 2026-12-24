@@ -584,31 +584,42 @@ pub(crate) fn extract_ticket_search_terms(title: &str, body: &str) -> Vec<String
     terms
 }
 
-/// Select the best repo for a Jira ticket when no explicit project→repo mapping
-/// exists. Grounds the choice in CODE EVIDENCE — searches each candidate repo for
-/// the ticket's identifiers (`extract_ticket_search_terms`) and short-circuits to
-/// a uniquely-matching repo; otherwise asks the LLM with that evidence in hand,
-/// falling back to repo descriptions only when nothing matched.
-pub async fn select_repo(
+/// What is known about a ticket's possible repositories before anything is
+/// judged: read from GitHub and the team's settings, with no model.
+pub(crate) struct RepoFacts {
+    /// The pick code alone can make: one repository's code holds the ticket's
+    /// identifiers and no other's does.
+    pub picked: Option<(String, String)>,
+    /// Each repository with how many of the identifiers its code holds, and
+    /// in how many files. Empty when the search said nothing.
+    pub scores: Vec<(String, usize, usize)>,
+    list: String,
+    evidence: String,
+    roles: String,
+    instructions: String,
+    disabled: String,
+}
+
+impl RepoFacts {
+    /// Everything a planner needs to say which repository the work is in.
+    pub fn for_planner(&self) -> String {
+        format!(
+            "### Repositories turned on for runs\n{}\n{}{}{}{}",
+            self.list, self.evidence, self.roles, self.instructions, self.disabled
+        )
+    }
+}
+
+/// Reads [`RepoFacts`]: the repositories' descriptions, where the ticket's
+/// identifiers appear in their code, the roles people gave them, the team's
+/// instructions and what isn't turned on.
+pub(crate) async fn repo_facts(
     state: &WorkerState,
     msg: &TicketMessage,
     repos: &[String],
     disabled: &[String],
     github: &GitHubClient,
-    provider: &ModelProvider,
-    usage: &mut TokenUsage,
-) -> Result<RepoPick, Box<dyn std::error::Error + Send + Sync>> {
-    let system = "You are a repo-selection agent. Given a Jira ticket and a list of repositories \
-                  with descriptions, pick the single best repository for implementation. \
-                  Rules: \
-                  1. Read the repository descriptions and languages carefully — match the ticket to the repo that OWNS that feature area. \
-                  2. Data/analytics/ETL/pipeline repos (e.g. airflow, dbt) are ONLY for data pipeline work, NOT for application features or API integrations. \
-                  3. If the ticket mentions specific services, APIs, SDKs, or integrations (e.g. a payments provider, a member-management API, billing), pick the repo that implements or calls those services — typically an API/backend repo, not a data repo. \
-                  4. Terraform/infrastructure repos are ONLY for infra changes (IAM, networking, deployment config). \
-                  5. When unsure, prefer application/API repos over data or infrastructure repos. \
-                  6. If the ticket says its work belongs in a repo listed as NOT turned on for runs, never substitute another repo — answer NOT_ENABLED: owner/name. \
-                  Think step by step: (1) what is this ticket about, (2) which repo owns that area, (3) return ONLY the repo in owner/name format.";
-
+) -> RepoFacts {
     // Enrich repo list with language, description, and top-level directory from GitHub
     let mut repo_lines = Vec::new();
     for r in repos {
@@ -658,6 +669,7 @@ pub async fn select_repo(
     let mut evidence_lines: Vec<String> = Vec::new();
     // (repo, distinct terms matched, total files matched)
     let mut repo_scores: Vec<(String, usize, usize)> = Vec::new();
+    let mut picked: Option<(String, String)> = None;
     let mut searches_attempted = 0usize;
     let mut searches_failed = 0usize;
     // A ticket that may name a connected-but-disabled repo must reach the
@@ -741,7 +753,7 @@ pub async fn select_repo(
                     "its code is the only one that contains the ticket's identifiers ({}).",
                     probe_terms.join(", ")
                 );
-                return Ok(RepoPick::Repo { repo, why });
+                picked = Some((repo, why));
             }
         }
     }
@@ -806,6 +818,55 @@ pub async fn select_repo(
         repo_instructions.push((r.clone(), text));
     }
     let instructions_section = team_instructions_section(&global_instructions, &repo_instructions);
+
+    RepoFacts {
+        picked,
+        scores: repo_scores,
+        list: repo_list,
+        evidence: evidence_section,
+        roles: roles_section,
+        instructions: instructions_section,
+        disabled: disabled_section,
+    }
+}
+
+/// Select the best repo for a Jira ticket when no explicit project→repo mapping
+/// exists. Grounds the choice in CODE EVIDENCE — searches each candidate repo for
+/// the ticket's identifiers (`extract_ticket_search_terms`) and short-circuits to
+/// a uniquely-matching repo; otherwise asks the LLM with that evidence in hand,
+/// falling back to repo descriptions only when nothing matched.
+pub async fn select_repo(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    repos: &[String],
+    disabled: &[String],
+    github: &GitHubClient,
+    provider: &ModelProvider,
+    usage: &mut TokenUsage,
+) -> Result<RepoPick, Box<dyn std::error::Error + Send + Sync>> {
+    let system = "You are a repo-selection agent. Given a Jira ticket and a list of repositories \
+                  with descriptions, pick the single best repository for implementation. \
+                  Rules: \
+                  1. Read the repository descriptions and languages carefully — match the ticket to the repo that OWNS that feature area. \
+                  2. Data/analytics/ETL/pipeline repos (e.g. airflow, dbt) are ONLY for data pipeline work, NOT for application features or API integrations. \
+                  3. If the ticket mentions specific services, APIs, SDKs, or integrations (e.g. a payments provider, a member-management API, billing), pick the repo that implements or calls those services — typically an API/backend repo, not a data repo. \
+                  4. Terraform/infrastructure repos are ONLY for infra changes (IAM, networking, deployment config). \
+                  5. When unsure, prefer application/API repos over data or infrastructure repos. \
+                  6. If the ticket says its work belongs in a repo listed as NOT turned on for runs, never substitute another repo — answer NOT_ENABLED: owner/name. \
+                  Think step by step: (1) what is this ticket about, (2) which repo owns that area, (3) return ONLY the repo in owner/name format.";
+
+    let facts = repo_facts(state, msg, repos, disabled, github).await;
+    if let Some((repo, why)) = facts.picked {
+        return Ok(RepoPick::Repo { repo, why });
+    }
+    let RepoFacts {
+        list: repo_list,
+        evidence: evidence_section,
+        roles: roles_section,
+        instructions: instructions_section,
+        disabled: disabled_section,
+        ..
+    } = facts;
 
     let global_agents = super::load_content(state, &msg.team_id, "AGENTS#GLOBAL").await;
 
