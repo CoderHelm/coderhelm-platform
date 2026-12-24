@@ -525,7 +525,7 @@ pub fn setup_screen(
         let inv =
             crate::own_mcp::inventory(&clones, &cfg.safe_env, &rs.own_mcp, true, rs.owner_answers);
         let pc = home::PersonClaude::current();
-        let waits = crate::own_mcp::waiting(&pc, &clones, &rs.mcp, asked);
+        let waits = crate::own_mcp::waiting(&pc, &clones, &rs.mcp, asked, rs.shows_mcp);
         screen = screen
             .with_mcp(&inv, &rs.mcp, &rs.own_mcp)
             .with_waiting(&waits);
@@ -1160,7 +1160,7 @@ fn edit_settings(
         let inv =
             crate::own_mcp::inventory(&clones, &cfg.safe_env, &rs.own_mcp, true, rs.owner_answers);
         let pc = home::PersonClaude::current();
-        let waits = crate::own_mcp::waiting(&pc, &clones, &rs.mcp, asked);
+        let waits = crate::own_mcp::waiting(&pc, &clones, &rs.mcp, asked, rs.shows_mcp);
         screen = screen
             .with_mcp(&inv, &rs.mcp, &rs.own_mcp)
             .with_waiting(&waits);
@@ -1417,6 +1417,7 @@ mod tests {
             state: None,
             left_out: String::new(),
             look: String::new(),
+            shown: None,
         };
         let inv = OwnMcpInventory {
             servers: vec![
@@ -1509,6 +1510,7 @@ mod tests {
             state: None,
             left_out: String::new(),
             look: String::new(),
+            shown: None,
         };
         let inv = OwnMcpInventory {
             servers: vec![

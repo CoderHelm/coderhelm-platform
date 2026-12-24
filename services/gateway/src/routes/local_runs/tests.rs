@@ -1642,3 +1642,142 @@ async fn the_terminal_and_your_machine_give_the_same_answer() {
     );
     assert_eq!(page(state.clone(), mine).await["verdict"], v["verdict"]);
 }
+
+#[tokio::test]
+async fn what_a_server_would_start_is_shown_only_to_the_machines_person() {
+    use runner_api::mcp_shown::{McpApproval, McpShown, McpView};
+    use runner_api::own_mcp::{McpChoice, OwnMcpInventory, OwnServer};
+    let (_f, state) = setup().await;
+    let (tok, _, device) = enrol(&state, "Priya's MacBook").await;
+    let server: OwnServer = serde_json::from_value(json!({
+        "name": "preview", "scope": "project", "repo": REPO, "transport": "stdio",
+        "default_on": false, "why": "came with the repo",
+    }))
+    .unwrap();
+    let mut b = beat();
+    b.runner_version = "0.1.30".into();
+    b.own_mcp = Some(OwnMcpInventory {
+        servers: vec![OwnServer {
+            shown: Some(Box::new(McpShown {
+                look: "a1".into(),
+                now: McpView {
+                    command: "preview-mcp".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+            ..server
+        }],
+        approved: vec![McpApproval {
+            server: "preview".into(),
+            repo: REPO.into(),
+            ..Default::default()
+        }],
+    });
+    let (s, v) = poll(&state, &tok, b).await;
+    assert_eq!(
+        (s, &v["person"]["shows_mcp"]),
+        (StatusCode::OK, &json!(true))
+    );
+    let me = |c: Claims| {
+        let state = state.clone();
+        async move { read(dash::me(State(state), Extension(c)).await).await.1 }
+    };
+    let mine = claims(PRIYA, "member", Some("priya-raman"));
+    let v = me(mine.clone()).await;
+    let inv = &v["machines"][0]["own_mcp"];
+    assert_eq!(inv["servers"][0]["shown"]["now"]["command"], "preview-mcp");
+    assert_eq!(inv["approved"][0]["server"], "preview");
+
+    // Nobody else: not an admin, a support view or an API key.
+    let others = [
+        me(claims(ADMIN, "admin", None)).await,
+        me(claims(SAM, "member", None)).await,
+        read(
+            dash::machines(
+                State(state.clone()),
+                Extension(claims(ADMIN, "admin", None)),
+            )
+            .await,
+        )
+        .await
+        .1,
+        me(Claims {
+            api_key: Some(crate::models::ApiKeyRef {
+                id: "k1".into(),
+                name: "ci".into(),
+                scopes: Vec::new(),
+                rate_limit_per_minute: 60,
+                expires_at: None,
+                created_by: String::new(),
+                created_by_id: PRIYA.into(),
+                repos: Vec::new(),
+            }),
+            ..mine.clone()
+        })
+        .await,
+    ];
+    for v in &others {
+        assert!(!v.to_string().contains("preview-mcp"), "{v}");
+    }
+
+    // Another person's yes for this machine is not kept, and never sent.
+    let yes = runner_api::machines::PersonSettings {
+        mcp: [(
+            device.clone(),
+            vec![McpChoice {
+                server: "preview".into(),
+                on: true,
+                repo: REPO.into(),
+                look: "a1".into(),
+            }],
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let save = |who: Claims| {
+        let (state, yes) = (state.clone(), yes.clone());
+        async move {
+            let version = tables(&state)
+                .settings_of(TEAM, &who.sub)
+                .await
+                .unwrap()
+                .version;
+            let set = runner_api::machines::PersonSettings { version, ..yes };
+            read(
+                dash::save_settings(State(state), Extension(who), Default::default(), Json(set))
+                    .await,
+            )
+            .await
+        }
+    };
+    let (s, v) = save(claims(ADMIN, "admin", None)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["mcp"].get(&device).is_none(), "{v}");
+    let mut b = beat();
+    b.runner_version = "0.1.30".into();
+    let (_, v) = poll(&state, &tok, b.clone()).await;
+    assert!(!v["person"].to_string().contains("preview"), "{v}");
+    let (s, _) = save(mine).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, v) = poll(&state, &tok, b).await;
+    assert_eq!(v["person"]["mcp"][0]["look"], "a1", "{v}");
+
+    // It goes with the machine.
+    let t = tables(&state);
+    assert!(t
+        .device(TEAM, &device)
+        .await
+        .unwrap()
+        .unwrap()
+        .beat
+        .is_some());
+    t.remove_device(TEAM, &device, "removed").await.unwrap();
+    assert!(t
+        .device(TEAM, &device)
+        .await
+        .unwrap()
+        .unwrap()
+        .beat
+        .is_none());
+}

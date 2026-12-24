@@ -11,7 +11,9 @@
 //! reports ([`OwnServer`]) is a name, a scope, a transport and the tools'
 //! names and annotations: never a command, an argument, a URL, a header or
 //! an environment value. Those stay on the machine; the run's MCP file that
-//! holds them is private to the runner and denied to Claude.
+//! holds them is private to the runner and denied to Claude. The exception
+//! is a repository's server that waits for the person's yes: its person sees
+//! what it would start first ([`crate::mcp_shown`]), without any value.
 //!
 //! **Which are on.** Each server has a default with a reason
 //! ([`classify`]); the person can turn any one on or off ([`McpChoice`],
@@ -83,11 +85,11 @@ impl McpScope {
     }
 
     /// The group a list puts it in: "From your Claude account", "On this
-    /// Mac", "From this repository".
+    /// Mac", "From your repositories".
     pub fn group(self, machine: &str) -> String {
         match self {
             McpScope::Account => "From your Claude account".into(),
-            McpScope::Project => "From this repository".into(),
+            McpScope::Project => "From your repositories".into(),
             _ => format!("On this {machine}"),
         }
     }
@@ -200,6 +202,10 @@ pub struct OwnServer {
     /// ([`McpChoice::look`]).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub look: String,
+    /// A repository's server that waits for the person's yes: what it would
+    /// start, for them to see first ([`crate::poll::PersonState::shows_mcp`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<Box<crate::mcp_shown::McpShown>>,
 }
 
 impl OwnServer {
@@ -256,6 +262,9 @@ impl OwnServer {
 pub struct OwnMcpInventory {
     #[serde(default)]
     pub servers: Vec<OwnServer>,
+    /// The last servers approved on this machine, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved: Vec<crate::mcp_shown::McpApproval>,
 }
 
 impl OwnMcpInventory {
@@ -264,7 +273,17 @@ impl OwnMcpInventory {
         self.servers.truncate(SERVERS_MAX);
         self.servers
             .retain(|s| server_name_ok(&s.name) && (s.repo.is_empty() || s.repo.len() <= 200));
+        self.approved.truncate(crate::mcp_shown::APPROVALS_MAX);
+        self.approved
+            .retain(|a| server_name_ok(&a.server) && a.repo.len() <= 200);
+        let mut left = crate::mcp_shown::ALL_MAX;
         for s in &mut self.servers {
+            // One that doesn't fit is approved on the machine.
+            s.shown = s.shown.take().and_then(|x| {
+                let x = x.fit();
+                left = left.checked_sub(x.size())?;
+                (!x.look.is_empty() && x.look.len() <= LOOK_MAX).then(|| Box::new(x))
+            });
             s.tools.truncate(TOOLS_MAX);
             s.tools.retain(|t| server_name_ok(&t.name));
             s.why = s.why.chars().take(160).collect();
@@ -712,7 +731,7 @@ pub const PROJECT_NOT_USED_WHY: &str = "came with the repo; turn it on to use it
 /// A repository's server that isn't as it was at the person's yes, after
 /// the files that differ ([`config_changed`]).
 pub const CONFIG_CHANGED_WHY: &str =
-    "as you approved it; to approve it as it is now, update your clone on this machine and run coderhelm settings mcp on with its name";
+    "as you approved it; update your clone on this machine, then see what changed and approve it in this machine's settings in CoderHelm, or run coderhelm settings mcp on with its name";
 /// [`CONFIG_CHANGED_WHY`] with the files that differ, `.mcp.json` when it
 /// is the server's own entry.
 pub fn config_changed(files: &[String]) -> String {
@@ -735,7 +754,7 @@ pub fn changed_in_round(files: &[String]) -> String {
 /// A repository's server that is on, with nothing on this machine saying
 /// which config the yes was for.
 pub const APPROVE_AGAIN_WHY: &str =
-    "approve it again on this machine: run coderhelm settings mcp on with its name";
+    "approve it again in this machine's settings in CoderHelm, or run coderhelm settings mcp on with its name";
 
 /// The default for one server and why. See the module's notes for the
 /// order; the first that fits decides.
@@ -1062,6 +1081,7 @@ mod tests {
         }
         let look = McpChoice {
             look: "a b".into(),
+            shown: None,
             ..c("fernway/shop", true)
         };
         assert!(look.invalid().is_some() && c("fernway/shop", true).invalid().is_none());
@@ -1082,6 +1102,7 @@ mod tests {
             state: None,
             left_out: String::new(),
             look: String::new(),
+            shown: None,
         };
         let servers = [
             srv(McpScope::User, ""),
@@ -1141,7 +1162,7 @@ mod tests {
         assert_eq!(McpScope::Account.group("Mac"), "From your Claude account");
         assert_eq!(McpScope::User.group("Mac"), "On this Mac");
         assert_eq!(McpScope::Plugin.group("Mac"), "On this Mac");
-        assert_eq!(McpScope::Project.group("Mac"), "From this repository");
+        assert_eq!(McpScope::Project.group("Mac"), "From your repositories");
         assert_eq!(
             used_line("claude_ai_Google_Drive", 2),
             "Used your Google Drive connector: 2 calls"
@@ -1264,6 +1285,7 @@ mod tests {
             state: None,
             left_out: String::new(),
             look: String::new(),
+            shown: None,
         }
     }
 
@@ -1522,6 +1544,7 @@ mod tests {
             state: None,
             left_out: String::new(),
             look: String::new(),
+            shown: None,
         };
         let p = OwnMcpPolicy::default();
         assert!(!decide(&s, &[], &p).0);
@@ -1570,6 +1593,7 @@ mod tests {
             state: None,
             left_out: String::new(),
             look: String::new(),
+            shown: None,
         };
         let always = [
             AllowedTool {

@@ -32,6 +32,7 @@ mod live_claude;
 pub mod log;
 pub mod mainline;
 pub mod mcp;
+pub mod mcp_kept;
 pub mod models;
 pub mod moves;
 pub mod mydb;

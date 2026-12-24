@@ -3641,6 +3641,15 @@
           }
         }
       },
+      "ApprovedFrom": {
+        "type": "string",
+        "description": "Where a yes came from.",
+        "enum": [
+          "page",
+          "terminal",
+          "claude_code"
+        ]
+      },
       "Ask": {
         "type": "object",
         "description": "One ask, as stored and shown.",
@@ -7410,6 +7419,55 @@
         ],
         "description": "A run's tokens on the person's Claude plan: every round, and their sum."
       },
+      "McpApproval": {
+        "type": "object",
+        "description": "A yes this machine took.",
+        "required": [
+          "server",
+          "repo",
+          "at"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Epoch milliseconds."
+          },
+          "from": {
+            "$ref": "#/components/schemas/ApprovedFrom"
+          }
+        }
+      },
+      "McpChange": {
+        "type": "object",
+        "description": "One difference from the last approved one.",
+        "required": [
+          "part",
+          "how"
+        ],
+        "properties": {
+          "part": {
+            "$ref": "#/components/schemas/McpPart"
+          },
+          "how": {
+            "$ref": "#/components/schemas/McpHow"
+          },
+          "name": {
+            "type": "string",
+            "description": "The variable, header or file."
+          },
+          "unseen": {
+            "type": "boolean",
+            "description": "It differs only in what is hidden or cut."
+          }
+        }
+      },
       "McpChoice": {
         "type": "object",
         "description": "The person's choice for one server on one machine. No choice: the\ndefault. One without `repo` turns on only the person's own server or\nconnector of that name, and turns off every server of that name.",
@@ -7433,6 +7491,28 @@
             "description": "What the person was looking at when they turned it on\n([`OwnServer::look`]). Empty when they did on the machine itself."
           }
         }
+      },
+      "McpHow": {
+        "type": "string",
+        "description": "How that part differs.",
+        "enum": [
+          "added",
+          "removed",
+          "changed"
+        ]
+      },
+      "McpPart": {
+        "type": "string",
+        "description": "Which part of a server differs.",
+        "enum": [
+          "command",
+          "arguments",
+          "address",
+          "env",
+          "header",
+          "file",
+          "other"
+        ]
       },
       "McpPick": {
         "type": "object",
@@ -7471,6 +7551,48 @@
           "account"
         ]
       },
+      "McpShown": {
+        "type": "object",
+        "description": "A server that waits for its person's yes ([`crate::own_mcp::OwnServer::shown`]).",
+        "required": [
+          "look",
+          "now"
+        ],
+        "properties": {
+          "look": {
+            "type": "string",
+            "description": "The word a yes to this carries back\n([`crate::own_mcp::McpChoice::look`]). Only the machine knows what\nit stands for, and it works once."
+          },
+          "now": {
+            "$ref": "#/components/schemas/McpView"
+          },
+          "was": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/McpView",
+                "description": "The last one approved, when the machine kept it."
+              }
+            ]
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpChange"
+            }
+          },
+          "was_unknown": {
+            "type": "boolean",
+            "description": "One was approved, by a runner that didn't keep what it was."
+          },
+          "other_clone": {
+            "type": "boolean",
+            "description": "Another clone here has it another way; the yes is for this one."
+          }
+        }
+      },
       "McpState": {
         "type": "string",
         "description": "What keeps a server from working in runs just now.",
@@ -7508,6 +7630,60 @@
           "http",
           "sse"
         ]
+      },
+      "McpView": {
+        "type": "object",
+        "description": "One server as it would start.",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "address": {
+            "type": "string",
+            "description": "A remote server's address."
+          },
+          "env": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names only."
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names only."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The repository's files it names."
+          },
+          "hidden": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many places are [`HIDDEN`].",
+            "minimum": 0
+          },
+          "cut": {
+            "type": "boolean",
+            "description": "Some of it was too long to show."
+          },
+          "downloads": {
+            "type": "boolean",
+            "description": "It starts a program that downloads what it runs (`npx`, `uvx`)."
+          }
+        }
       },
       "Me": {
         "type": "object",
@@ -7971,6 +8147,13 @@
             "items": {
               "$ref": "#/components/schemas/OwnServer"
             }
+          },
+          "approved": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpApproval"
+            },
+            "description": "The last servers approved on this machine, newest first."
           }
         }
       },
@@ -8055,6 +8238,17 @@
           "look": {
             "type": "string",
             "description": "A repository's server as this listing has it, in a word only the\nmachine can read. A choice made from the listing carries it back\n([`McpChoice::look`])."
+          },
+          "shown": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/McpShown",
+                "description": "A repository's server that waits for the person's yes: what it would\nstart, for them to see first ([`crate::poll::PersonState::shows_mcp`])."
+              }
+            ]
           }
         }
       },
@@ -8467,6 +8661,10 @@
           "owner_answers": {
             "type": "boolean",
             "description": "Only the machine's owner answers what a run asks. Absent (an older\nserver): not promised, and live systems stay off by default\n([`crate::own_mcp::with_older_server`])."
+          },
+          "shows_mcp": {
+            "type": "boolean",
+            "description": "The page shows what a repository's server would start before the\nperson says yes. Absent (an older server): the runner lists one as\nbefore ([`crate::own_mcp::OwnServer::look`])."
           },
           "mcp_were_on": {
             "type": "array",
@@ -11027,6 +11225,10 @@
           "owner_answers": {
             "type": "boolean",
             "description": "Only the machine's owner answers what a run asks. Absent (an older\nserver): not promised, and live systems stay off by default\n([`crate::own_mcp::with_older_server`])."
+          },
+          "shows_mcp": {
+            "type": "boolean",
+            "description": "The page shows what a repository's server would start before the\nperson says yes. Absent (an older server): the runner lists one as\nbefore ([`crate::own_mcp::OwnServer::look`])."
           },
           "mcp_were_on": {
             "type": "array",

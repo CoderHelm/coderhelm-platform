@@ -762,6 +762,9 @@ pub fn status() -> i32 {
             say!("{l}");
         }
     }
+    for l in crate::own_mcp::approval_lines(&crate::own_mcp::approvals()) {
+        say!("{l}");
+    }
     if let Some(s) = s {
         for r in &s.runs {
             let task = if r.task.is_empty() {

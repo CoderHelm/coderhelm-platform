@@ -682,6 +682,7 @@ pub fn person_state(
         }),
         list_again: device.looked_at,
         owner_answers: true,
+        shows_mcp: true,
         mcp_were_on: set
             .mcp_were_on
             .get(&device.device_id)
@@ -2919,6 +2920,7 @@ pub async fn settings(
             .cloned()
             .unwrap_or_default(),
         owner_answers: true,
+        shows_mcp: true,
         mcp_were_on: set
             .mcp_were_on
             .get(&c.device.device_id)
@@ -3170,7 +3172,7 @@ mod services_tests {
         assert_eq!(p.setup["acme/api"].skills, ["user:release-notes"]);
         assert_eq!(p.setup_off, Some(off));
         // The runner may turn live systems on: only the owner answers.
-        assert!(p.owner_answers);
+        assert!(p.owner_answers && p.shows_mcp);
         // An admin turned people's own setup off: no default at all.
         team.policy.local_runs.own_setup.on = false;
         let p = person_state(&set, &device, &team);

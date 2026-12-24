@@ -457,7 +457,7 @@ fn daemon_run(once: bool) -> i32 {
     // When the person last opened this machine's page, as listed for, and
     // whether that listing is still to be made.
     let mut listed_for: i64 = 0;
-    let mut listed_answers = person.owner_answers;
+    let mut listed_answers = (person.owner_answers, person.shows_mcp);
     let mut look_now = false;
     let own_mcp_busy = std::sync::Arc::new(AtomicBool::new(false));
     // Nothing is listed before the server's first answer: until then the
@@ -586,6 +586,13 @@ fn daemon_run(once: bool) -> i32 {
             }
             notified_ready = Some(readiness.clone());
         }
+        // A yes to a server that came from the page is said here, once.
+        if !person.notify.quiet_now {
+            crate::own_mcp::tell_approvals(&|a| {
+                let (title, body) = crate::own_mcp::approval_words(a);
+                let _ = notify::show(&title, &body, "");
+            });
+        }
         let paused_here = home::pause_flag().exists();
         let low = person.pause_on_low_battery && battery_low();
         let paused = paused_here || person.paused || team.paused || low;
@@ -609,8 +616,9 @@ fn daemon_run(once: bool) -> i32 {
             own_mcp_at = None;
         }
         // Their defaults depend on what the server promises.
-        if person.owner_answers != listed_answers {
-            listed_answers = person.owner_answers;
+        let promised = (person.owner_answers, person.shows_mcp);
+        if promised != listed_answers {
+            listed_answers = promised;
             own_mcp_at = None;
         }
         if !team.own_setup.on {
@@ -632,20 +640,21 @@ fn daemon_run(once: bool) -> i32 {
             let safe = cfg.safe_env.clone();
             let policy = team.own_mcp.clone();
             let now = std::mem::take(&mut look_now);
-            let answers = person.owner_answers;
+            let (answers, shows) = (person.owner_answers, person.shows_mcp);
             let (choices, asked) = (person.mcp.clone(), fresh);
             let slot = own_mcp.clone();
             let busy = own_mcp_busy.clone();
             std::thread::spawn(move || {
                 let pc = home::PersonClaude::current();
                 if let Some(at) = asked {
-                    if let Err(e) = crate::own_mcp::record_unapproved(&pc, &clones, &choices, at) {
+                    if let Err(e) = crate::own_mcp::record_listed(&pc, &clones, &choices, at, shows)
+                    {
                         log::event("mcp_record_failed", &[("error", &e.to_string())]);
                     }
                 }
                 let mut inv = crate::own_mcp::inventory(&clones, &safe, &policy, now, answers);
                 let out = crate::own_mcp::left_out(&pc, &clones, &choices);
-                crate::own_mcp::mark(&mut inv, &out);
+                crate::own_mcp::mark(&mut inv, &out, shows);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(inv);
                 busy.store(false, Ordering::SeqCst);
             });
@@ -904,11 +913,11 @@ fn daemon_run(once: bool) -> i32 {
         if !recorded && !resp.offers.is_empty() && team.own_mcp.on {
             recorded = true;
             let clones = crate::own_mcp::known_clones(&person.projects);
-            let choices = person.mcp.clone();
+            let (choices, shows) = (person.mcp.clone(), person.shows_mcp);
             let (done, wait) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let pc = home::PersonClaude::current();
-                let r = crate::own_mcp::record_unapproved(&pc, &clones, &choices, asked);
+                let r = crate::own_mcp::record_listed(&pc, &clones, &choices, asked, shows);
                 if let Err(e) = r {
                     log::event("mcp_record_failed", &[("error", &e.to_string())]);
                 }

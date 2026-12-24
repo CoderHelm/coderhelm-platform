@@ -27,7 +27,9 @@
 //! whether each is connected ([`list_connectors`], cached for hours).
 //! Only names, the transport and, for a
 //! local server, its tools' names and annotations (asked with `tools/list`
-//! for a moment, then stopped; cached) leave this module for the server.
+//! for a moment, then stopped; cached) leave this module for the server,
+//! and for a repository's server that waits for a yes, what it would start,
+//! without any value ([`runner_api::mcp_shown`]).
 //! Commands, arguments, URLs, headers and environment values never do; when
 //! a repository's server isn't as it was approved, the names of its files
 //! that differ do.
@@ -69,6 +71,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use runner_api::mcp_shown::{self as shown, ApprovedFrom, McpApproval, McpShown};
 use runner_api::own_mcp::{
     self as om, AllowedTool, Facts, McpChoice, McpScope, McpState, McpTool, McpTransport,
     OwnMcpInventory, OwnMcpPolicy, OwnServer, Ticket,
@@ -78,6 +81,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::home::{self, PersonClaude};
+use crate::mcp_kept::Kept;
 use crate::secrets::Pair;
 
 /// How long a server has to answer `tools/list`.
@@ -887,6 +891,13 @@ impl Print {
             .cloned()
             .collect()
     }
+
+    /// The repository's files in it, each with a hash of what it holds.
+    fn named(&self) -> BTreeMap<String, String> {
+        let mut files = self.files.clone();
+        files.remove(".mcp.json");
+        files
+    }
 }
 
 /// One repository's server: fingerprints, one for each clone.
@@ -903,15 +914,59 @@ struct Known {
     refused: bool,
     /// When the person last said yes on this machine (ms).
     yes_at: i64,
+    /// The one the page shows before a yes, which [`Known::look`] stands for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shown: Option<Print>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shown_kept: Option<Kept>,
+    /// Another clone has it another way than the one shown.
+    #[serde(default)]
+    other_clone: bool,
+    /// The last one approved, also after it was turned off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept: Option<Kept>,
 }
 
 impl Known {
     /// Whether the person's yes is for this fingerprint: given on this
     /// machine, or in CoderHelm (`choice`) from the listing that had it.
     fn covers(&self, print: &Print, choice: Option<&McpChoice>) -> bool {
-        self.approved.contains(print)
-            || (self.listed.contains(print)
-                && choice.is_some_and(|c| c.on && !c.look.is_empty() && c.look == self.look))
+        let seen = match &self.shown {
+            Some(one) => one == print,
+            None => self.listed.contains(print),
+        };
+        self.approved.contains(print) || (seen && self.chosen(choice))
+    }
+
+    /// The choice is a yes to what this look stands for.
+    fn chosen(&self, choice: Option<&McpChoice>) -> bool {
+        choice.is_some_and(|c| c.on && !c.look.is_empty() && c.look == self.look)
+    }
+
+    /// Nothing waits for a yes any more: the look is used up.
+    fn nothing_shown(&mut self) {
+        self.look.clear();
+        self.listed.clear();
+        self.shown = None;
+        self.shown_kept = None;
+        self.other_clone = false;
+    }
+
+    /// What the page shows for it, while it waits for a yes.
+    fn for_page(&self) -> Option<McpShown> {
+        let now = self.shown_kept.as_ref().filter(|_| !self.look.is_empty())?;
+        Some(McpShown {
+            look: self.look.clone(),
+            now: now.view.clone(),
+            was: self.kept.as_ref().map(|k| k.view.clone()),
+            changes: self
+                .kept
+                .as_ref()
+                .map(|k| k.changes(now))
+                .unwrap_or_default(),
+            was_unknown: self.kept.is_none() && (self.refused || !self.approved.is_empty()),
+            other_clone: self.other_clone,
+        })
     }
 
     /// Why one it doesn't cover is left out: what differs from the nearest
@@ -927,7 +982,9 @@ impl Known {
             .map(|k| k.unlike(print))
             .min_by_key(|files| files.len());
         match nearest {
-            Some(files) if !self.listed.contains(print) => om::config_changed(&files),
+            Some(files) if !self.approved.is_empty() || !self.listed.contains(print) => {
+                om::config_changed(&files)
+            }
             _ => om::APPROVE_AGAIN_WHY.into(),
         }
     }
@@ -940,6 +997,97 @@ struct Record {
     /// An earlier record was lost: what was approved in Claude Code is
     /// asked again, not recorded by itself.
     ask_all: bool,
+    /// The last approvals, newest first.
+    #[serde(default)]
+    approvals: Vec<Approval>,
+    /// For [`Kept`]'s hashes.
+    #[serde(default)]
+    salt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Approval {
+    #[serde(flatten)]
+    what: McpApproval,
+    /// The person was notified, or did it on this machine.
+    told: bool,
+}
+
+impl Record {
+    fn approved(&mut self, key: &str, from: ApprovedFrom) {
+        let (repo, server) = key.split_once('\n').unwrap_or(("", key));
+        let what = McpApproval {
+            server: server.into(),
+            repo: repo.into(),
+            at: now_ms(),
+            from,
+        };
+        let told = from != ApprovedFrom::Page;
+        self.approvals.insert(0, Approval { what, told });
+        self.approvals.truncate(shown::APPROVALS_MAX);
+    }
+}
+
+/// The last servers approved on this machine, newest first.
+pub fn approvals() -> Vec<McpApproval> {
+    let all = load_record().unwrap_or_default().approvals;
+    all.into_iter().map(|a| a.what).collect()
+}
+
+/// Tells the person once about each yes that came from the page.
+pub fn tell_approvals(tell: &dyn Fn(&McpApproval)) {
+    let untold = |r: &Record| r.approvals.iter().any(|a| !a.told);
+    if !load_record().as_ref().is_some_and(untold) {
+        return;
+    }
+    let mut new = Vec::new();
+    let marked = change_record(|r| {
+        for a in r.approvals.iter_mut().filter(|a| !a.told) {
+            a.told = true;
+            new.push(a.what.clone());
+        }
+    });
+    if marked.is_ok() {
+        new.iter().for_each(tell);
+    }
+}
+
+/// A notification's title and body for a yes from the page: what, for which
+/// repository, and how to undo it.
+pub fn approval_words(a: &McpApproval) -> (String, String) {
+    (
+        format!("Runs here can start {}", a.server),
+        format!(
+            "Approved {} for {}. To undo it, turn it off in this machine's settings, or run: {}",
+            a.from.word(),
+            a.repo,
+            undo(a)
+        ),
+    )
+}
+
+fn undo(a: &McpApproval) -> String {
+    format!("coderhelm settings mcp off {} --repo {}", a.server, a.repo)
+}
+
+/// The last approvals for `coderhelm status`.
+pub fn approval_lines(all: &[McpApproval]) -> Vec<String> {
+    use chrono::TimeZone;
+    all.iter()
+        .map(|a| {
+            let at = chrono::Local.timestamp_millis_opt(a.at).single();
+            let at = at.map_or(String::new(), |t| {
+                t.format(", %b %-d at %-I:%M %p").to_string()
+            });
+            format!(
+                "Approved: {} for {}, {}{at}. Undo: {}",
+                a.server,
+                a.repo,
+                a.from.word(),
+                undo(a)
+            )
+        })
+        .collect()
 }
 
 /// The record; `None` when it is there and doesn't read. A machine without
@@ -1017,20 +1165,40 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Records every repository server that is not approved now, and once each
-/// one approved in Claude Code. `choices` must be what the server just
-/// answered to a question asked at `asked` ([`now_ms`]): an older answer
-/// could call one unapproved that the person has turned on since.
+/// [`record_listed`] for a server that doesn't show what it lists.
+#[cfg(test)]
 pub fn record_unapproved(
     pc: &PersonClaude,
     clones: &[(String, PathBuf)],
     choices: &[McpChoice],
     asked: i64,
 ) -> std::io::Result<()> {
+    record_listed(pc, clones, choices, asked, false)
+}
+
+/// Records every repository server that is not approved now, and once each
+/// one approved in Claude Code. `choices` must be what the server just
+/// answered to a question asked at `asked` ([`now_ms`]): an older answer
+/// could call one unapproved that the person has turned on since.
+///
+/// With `shows` the page shows what a server would start before the person
+/// says yes ([`Known::shown`]): a changed one is listed too, a yes is for
+/// the one shown, and it is taken here once, while the server is still as
+/// it was shown.
+pub fn record_listed(
+    pc: &PersonClaude,
+    clones: &[(String, PathBuf)],
+    choices: &[McpChoice],
+    asked: i64,
+    shows: bool,
+) -> std::io::Result<()> {
     #[derive(Default)]
     struct Seen {
         listed: BTreeSet<Print>,
         merged: BTreeSet<Print>,
+        /// Each clone's, in order.
+        here: Vec<(Print, Kept)>,
+        choice: Option<McpChoice>,
         yes: bool,
         /// The person turned it off, in CoderHelm or in their own files.
         no: bool,
@@ -1046,6 +1214,11 @@ pub fn record_unapproved(
         ask_all: true,
         ..Default::default()
     });
+    let salt = if before.salt.is_empty() {
+        new_look() + &new_look()
+    } else {
+        before.salt.clone()
+    };
     let mut seen: BTreeMap<String, Seen> = BTreeMap::new();
     let mut unread: BTreeSet<String> = BTreeSet::new();
     for (repo, dir) in clones {
@@ -1070,6 +1243,12 @@ pub fn record_unapproved(
             let key = bound_key(repo, &e.name);
             let s = seen.entry(key.clone()).or_default();
             let words = words_of(&e.config, &person_env);
+            let print = fingerprint(&e.config, &words, dir, &roots);
+            if shows {
+                let kept = Kept::of(&e.config, &print.named(), &salt);
+                s.here.push((print.clone(), kept));
+                s.choice = choice_of(&e, choices).cloned();
+            }
             if !said_yes(&e, choices) {
                 if choice_of(&e, choices).is_some_and(|c| !c.on) || person_says_no(pc, dir, &e.name)
                 {
@@ -1079,16 +1258,19 @@ pub fn record_unapproved(
                 } else {
                     s.no |= e.approved == Some(false);
                 }
-                s.listed.insert(fingerprint(&e.config, &words, dir, &roots));
+                s.listed.insert(print);
                 continue;
             }
             s.yes = true;
             if e.approved == Some(true) && auto(&key, &before) && as_merged(&words, dir, &roots) {
-                s.merged.insert(fingerprint(&e.config, &words, dir, &roots));
+                s.merged.insert(print);
             }
         }
     }
     change_record(|r| {
+        if r.salt.is_empty() {
+            r.salt = salt;
+        }
         for (key, s) in seen {
             let repo = key.split('\n').next().unwrap_or_default();
             if unread.contains(repo) || r.known.get(&key).is_some_and(|k| k.yes_at >= asked) {
@@ -1096,21 +1278,72 @@ pub fn record_unapproved(
             }
             let auto = auto(&key, r);
             let mut k = r.known.get(&key).cloned().unwrap_or_default();
-            if !s.listed.is_empty() && (k.listed != s.listed || k.look.is_empty()) {
+            let mut from = None;
+            if shows && s.yes && k.chosen(s.choice.as_ref()) {
+                // Their yes, while it is still for what is here.
+                let covered = |p: &Print| match &k.shown {
+                    Some(one) => one == p,
+                    None => k.listed.contains(p),
+                };
+                let taken: Vec<&(Print, Kept)> =
+                    s.here.iter().filter(|(p, _)| covered(p)).collect();
+                if let Some((_, kept)) = taken.first() {
+                    k.approved = taken.iter().map(|(p, _)| p.clone()).collect();
+                    k.kept = Some(kept.clone());
+                    k.refused = false;
+                    // An answer from before this one can't take it back.
+                    k.yes_at = asked - 1;
+                    from = Some(ApprovedFrom::Page);
+                }
+                k.nothing_shown();
+            }
+            if !shows && !s.listed.is_empty() && (k.listed != s.listed || k.look.is_empty()) {
                 k.listed = s.listed;
                 k.look = new_look();
+                k.shown = None;
+                k.shown_kept = None;
             }
             if !s.yes && (s.no || (!s.unsure && !k.approved.is_empty())) {
                 k.refused = true;
                 k.approved.clear();
-            } else if auto && !s.merged.is_empty() {
+            } else if auto && !s.merged.is_empty() && from.is_none() {
                 k.approved = s.merged;
+                from = Some(ApprovedFrom::ClaudeCode);
+            }
+            if shows {
+                show(&mut k, &s.here, s.yes);
+            }
+            if let Some(from) = from {
+                r.approved(&key, from);
             }
             if k != Known::default() {
                 r.known.insert(key, k);
             }
         }
     })
+}
+
+/// Sets what the page shows of a server: nothing while a clone has it as
+/// approved, else the first clone's. The look changes only with it.
+fn show(k: &mut Known, here: &[(Print, Kept)], on: bool) {
+    if on {
+        if let Some((_, kept)) = here.iter().find(|(p, _)| k.approved.contains(p)) {
+            // Kept now when an older runner took the yes.
+            k.kept = Some(kept.clone());
+            k.nothing_shown();
+            return;
+        }
+    }
+    let Some((print, kept)) = here.first() else {
+        return;
+    };
+    k.other_clone = here.iter().any(|(p, _)| p != print);
+    k.listed = here.iter().map(|(p, _)| p.clone()).collect();
+    k.shown_kept = Some(kept.clone());
+    if k.shown.as_ref() != Some(print) || k.look.is_empty() {
+        k.shown = Some(print.clone());
+        k.look = new_look();
+    }
 }
 
 fn new_look() -> String {
@@ -1124,7 +1357,7 @@ pub fn record_yes(
     clones: &[(String, PathBuf)],
     choices: &[McpChoice],
 ) -> std::io::Result<()> {
-    let mut now: BTreeMap<String, BTreeSet<Print>> = BTreeMap::new();
+    let mut now: BTreeMap<String, Vec<(Print, Value)>> = BTreeMap::new();
     for (repo, dir) in clones {
         if crate::copies::in_work(dir) {
             continue;
@@ -1134,9 +1367,10 @@ pub fn record_yes(
             let yes = choice_of(&e, choices).is_some_and(|c| c.on);
             if e.scope == McpScope::Project && yes {
                 let words = words_of(&e.config, &person_env);
+                let print = fingerprint(&e.config, &words, dir, &roots);
                 now.entry(bound_key(repo, &e.name))
                     .or_default()
-                    .insert(fingerprint(&e.config, &words, dir, &roots));
+                    .push((print, e.config));
             }
         }
     }
@@ -1144,14 +1378,40 @@ pub fn record_yes(
         return Ok(());
     }
     change_record(|r| {
-        for (key, approved) in now {
+        if r.salt.is_empty() {
+            r.salt = new_look() + &new_look();
+        }
+        for (key, here) in now {
+            r.approved(&key, ApprovedFrom::Terminal);
+            let salt = r.salt.clone();
             let k = r.known.entry(key).or_default();
-            k.listed.clear();
-            k.look.clear();
-            k.approved = approved;
+            k.nothing_shown();
+            k.refused = false;
+            k.kept = here
+                .first()
+                .map(|(p, config)| Kept::of(config, &p.named(), &salt));
+            k.approved = here.into_iter().map(|(p, _)| p).collect();
             k.yes_at = now_ms();
         }
     })
+}
+
+/// What a yes given here approved, in one line.
+fn started_line(c: &McpChoice) -> Option<String> {
+    let known = load_record()?.known;
+    let v = &known
+        .get(&bound_key(&c.repo, &c.server))?
+        .kept
+        .as_ref()?
+        .view;
+    let what = if v.address.is_empty() {
+        let words = std::iter::once(&v.command).chain(&v.args);
+        words.map(String::as_str).collect::<Vec<_>>().join(" ")
+    } else {
+        v.address.clone()
+    };
+    let cut = if v.cut { " (cut short)" } else { "" };
+    Some(format!("Approved as it is in your clone now: {what}{cut}"))
 }
 
 /// Every server here, by name and place, without asking any for its tools.
@@ -1196,11 +1456,12 @@ pub fn waiting(
     clones: &[(String, PathBuf)],
     choices: &[McpChoice],
     asked: i64,
+    shows: bool,
 ) -> BTreeMap<String, String> {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let service = PersonClaude::recorded();
     if real(&pc.dir) == real(&service.dir) && real(&pc.json) == real(&service.json) {
-        let _ = record_unapproved(pc, clones, choices, asked);
+        let _ = record_listed(pc, clones, choices, asked, shows);
     }
     left_out(pc, clones, choices)
 }
@@ -1246,14 +1507,21 @@ pub fn left_out_of<'a>(s: &OwnServer, out: &'a BTreeMap<String, String>) -> Opti
 }
 
 /// Says in a listing which of the repositories' servers runs leave out, and
-/// which look each one has.
-pub fn mark(inv: &mut OwnMcpInventory, out: &BTreeMap<String, String>) {
+/// which look each one has, or with `shows` what each would start.
+pub fn mark(inv: &mut OwnMcpInventory, out: &BTreeMap<String, String>, shows: bool) {
     let known = load_record().unwrap_or_default().known;
+    if shows {
+        inv.approved = approvals();
+    }
     for s in &mut inv.servers {
         if s.scope == McpScope::Project {
             s.left_out = left_out_of(s, out).cloned().unwrap_or_default();
             let k = known.get(&bound_key(&s.repo, &s.name));
-            s.look = k.map(|k| k.look.clone()).unwrap_or_default();
+            if shows {
+                s.shown = k.and_then(Known::for_page).map(Box::new);
+            } else {
+                s.look = k.map(|k| k.look.clone()).unwrap_or_default();
+            }
         }
     }
 }
@@ -1538,6 +1806,7 @@ pub fn server_of(e: &Entry, tools: Option<Vec<McpTool>>, safe: &[String], repo: 
         state: state_of(e),
         left_out: String::new(),
         look: String::new(),
+        shown: None,
     }
 }
 
@@ -1883,6 +2152,7 @@ pub fn connector_server(c: &Connector) -> OwnServer {
         },
         left_out: String::new(),
         look: String::new(),
+        shown: None,
     }
 }
 
@@ -2704,7 +2974,7 @@ pub fn settings_cmd(args: &[String]) -> i32 {
             }
             let pc = PersonClaude::current();
             let here = entries(&pc, &clones);
-            let waits = waiting(&pc, &clones, &rs.mcp, now_ms());
+            let waits = waiting(&pc, &clones, &rs.mcp, now_ms(), rs.shows_mcp);
             let on = |e: &Entry| {
                 let s = server_of(e, None, &[], &e.repo);
                 om::decide(&s, &rs.mcp, &rs.own_mcp).0 && left_out_of(&s, &waits).is_none()
@@ -2738,7 +3008,13 @@ pub fn settings_cmd(args: &[String]) -> i32 {
         eprintln!("{why}");
         return 1;
     }
-    let waits = waiting(&PersonClaude::current(), &clones, &rs.mcp, asked);
+    let waits = waiting(
+        &PersonClaude::current(),
+        &clones,
+        &rs.mcp,
+        asked,
+        rs.shows_mcp,
+    );
     let inv = inventory(&clones, &cfg.safe_env, &rs.own_mcp, true, rs.owner_answers);
     if json_out {
         let rows: Vec<Value> = inv
@@ -2759,6 +3035,9 @@ pub fn settings_cmd(args: &[String]) -> i32 {
             if c.on { "on" } else { "off" }
         );
         if c.on {
+            if let Some(line) = started_line(c) {
+                println!("{line}");
+            }
             if let Some(why) = rs.own_mcp.refuses(&c.server) {
                 println!("It stays off in runs: {why}.");
             } else if !inv.servers.iter().any(|s| s.name == c.server) {
@@ -3397,6 +3676,263 @@ mod tests {
         assert_eq!(run(), again);
     }
 
+    /// [`see`] for a page that shows what a server would start.
+    fn see_shown(home: &Path, clones: &[&Path], choices: &[McpChoice]) -> Option<McpShown> {
+        let clones: Vec<(String, PathBuf)> = clones
+            .iter()
+            .map(|c| ("Acme/App".into(), c.to_path_buf()))
+            .collect();
+        let pc = PersonClaude::in_home(home);
+        record_listed(&pc, &clones, choices, now_ms() + 1, true).unwrap();
+        let known = load_record().unwrap().known;
+        known.get(&bound_key("acme/app", "srv"))?.for_page()
+    }
+
+    /// The person's yes on the page to what it showed.
+    fn yes_to(shown: &McpShown) -> [McpChoice; 1] {
+        [McpChoice {
+            look: shown.look.clone(),
+            ..yes("srv")[0].clone()
+        }]
+    }
+
+    fn run_as(home: &Path, clone: &Path, run_dir: &Path, choices: &[McpChoice]) -> (bool, String) {
+        let r = for_run_at(
+            &PersonClaude::in_home(home),
+            &RunInput {
+                run_dir,
+                repo: "acme/app",
+                clones: vec![("Acme/App".into(), clone.to_path_buf())],
+                tree: clone,
+                choices,
+                always: &[],
+                owners_ticket: true,
+                owner_answers: true,
+                policy: &OwnMcpPolicy::default(),
+                safe: &[],
+                env: &|k: &str| (k == "PATH").then(|| "/usr/bin:/bin".to_string()),
+                connectors: Some(&[]),
+                runs_claude: None,
+                apart: None,
+            },
+            &|_| None,
+        );
+        let why = r.dropped.iter().find(|d| d.item == "srv");
+        (
+            r.servers.iter().any(|s| s.name == "srv"),
+            why.map(|d| d.why.clone()).unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn a_yes_on_the_page_is_for_what_it_showed_and_works_once() {
+        use runner_api::mcp_shown::{McpHow, McpPart};
+        let t = tmp("shown");
+        let _h = crate::home::testenv::home("own_mcp_shown");
+        crate::home::ensure().unwrap();
+        let config = |cmd: &str| json!({"mcpServers": {"srv": {"command": cmd}}});
+        let (home, clone, run_dir) = run_fixture(&t.0, config("one"));
+        let set = |v: &Value| write(&clone.join(".mcp.json"), v);
+        let run = |c: &[McpChoice]| run_as(&home, &clone, &run_dir, c);
+        let see = |c: &[McpChoice]| see_shown(&home, &[&clone], c);
+        let told = || {
+            let all = std::cell::RefCell::new(Vec::new());
+            tell_approvals(&|a| all.borrow_mut().push(approval_words(a)));
+            all.into_inner()
+        };
+
+        // Never approved: what it would start, with nothing to compare.
+        let first = see(&[]).unwrap();
+        assert_eq!(first.now.command, "one");
+        assert!(first.was.is_none() && !first.was_unknown && first.changes.is_empty());
+        assert_eq!(
+            see(&[]).unwrap().look,
+            first.look,
+            "the same while it is the same"
+        );
+        assert!(told().is_empty());
+
+        // Yes: taken, said once, and nothing is shown any more.
+        let on = yes_to(&first);
+        assert!(run(&on).0, "a run that starts before the yes is recorded");
+        assert_eq!(see(&on), None);
+        assert!(run(&on).0);
+        let said = told();
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].0, "Runs here can start srv");
+        assert_eq!(
+            said[0].1,
+            "Approved on the CoderHelm page for acme/app. To undo it, turn it off in this machine's settings, or run: coderhelm settings mcp off srv --repo acme/app"
+        );
+        assert!(told().is_empty());
+
+        // Changed: out, and shown beside what was approved.
+        set(&config("two"));
+        assert_eq!(run(&on), (false, changed(".mcp.json")));
+        let second = see(&on).unwrap();
+        assert_ne!(second.look, first.look);
+        assert_eq!(second.was.as_ref().unwrap().command, "one");
+        assert_eq!(second.now.command, "two");
+        assert_eq!(second.changes.len(), 1);
+        assert_eq!(
+            (second.changes[0].part, second.changes[0].how),
+            (McpPart::Command, McpHow::Changed)
+        );
+        assert!(!run(&on).0, "the yes to the first one is used up");
+
+        // It changes again between seeing it and saying yes.
+        set(&config("three"));
+        let late = yes_to(&second);
+        assert!(!run(&late).0);
+        let third = see(&late).unwrap();
+        assert_eq!((third.now.command.as_str(), told().len()), ("three", 0));
+        assert_ne!(third.look, second.look);
+        assert!(!run(&late).0);
+
+        // Back to how it was approved: nothing to say yes to, and the look
+        // for the one in between stands for nothing.
+        set(&config("one"));
+        assert_eq!(see(&late), None);
+        assert!(run(&late).0);
+        set(&config("three"));
+        assert!(!run(&yes_to(&third)).0);
+        let fourth = see(&late).unwrap();
+        let on = yes_to(&fourth);
+        assert_eq!(see(&on), None);
+        assert_eq!((run(&on).0, told().len()), (true, 1));
+
+        // Off, changed, on again: shown before the yes, the same way.
+        assert!(see(&choice(false)).is_some());
+        set(&config("four"));
+        let off = see(&choice(false)).unwrap();
+        assert_eq!(off.was.as_ref().unwrap().command, "three");
+        assert_eq!(off.now.command, "four");
+        assert!(!run(&on).0);
+        assert_eq!(see(&yes_to(&off)), None);
+        assert!(run(&yes_to(&off)).0);
+    }
+
+    #[test]
+    fn a_changed_script_and_what_is_hidden_are_shown_as_changed() {
+        use runner_api::mcp_shown::McpPart;
+        let t = tmp("shownscript");
+        let _h = crate::home::testenv::home("own_mcp_shownscript");
+        crate::home::ensure().unwrap();
+        let config = |token: &str| json!({"mcpServers": {"srv": {"command": "node", "args": ["srv.js", "--token", token], "env": {"MODE": token}}}});
+        let (home, clone, run_dir) = run_fixture(&t.0, config("pa55one"));
+        std::fs::write(clone.join("srv.js"), "1").unwrap();
+        let see = |c: &[McpChoice]| see_shown(&home, &[&clone], c);
+        let on = yes_to(&see(&[]).unwrap());
+        assert_eq!(see(&on), None);
+
+        std::fs::write(clone.join("srv.js"), "2").unwrap();
+        let s = see(&on).unwrap();
+        assert_eq!((s.changes.len(), s.changes[0].part), (1, McpPart::File));
+        assert_eq!(s.changes[0].name, "srv.js");
+        assert_eq!(Some(&s.now), s.was.as_ref());
+        assert!(!run_as(&home, &clone, &run_dir, &on).0);
+
+        write(&clone.join(".mcp.json"), &config("pa55two"));
+        let s = see(&on).unwrap();
+        let args = s.changes.iter().find(|c| c.part == McpPart::Arguments);
+        assert!(args.unwrap().unseen);
+        assert_eq!(s.now.args, ["srv.js", "--token", "[hidden]"]);
+        assert_eq!(
+            (s.now.hidden, &s.now.env[..]),
+            (1, &["MODE".to_string()][..])
+        );
+        // Neither what is sent nor what is kept has the value.
+        let sent = serde_json::to_string(&s).unwrap();
+        let kept = std::fs::read_to_string(bound_path()).unwrap();
+        assert!(!sent.contains("pa55") && !kept.contains("pa55"));
+        // The fingerprint stays here.
+        let known = load_record().unwrap().known;
+        for p in &known[&bound_key("acme/app", "srv")].listed {
+            assert!(!sent.contains(&p.all));
+        }
+    }
+
+    #[test]
+    fn a_yes_covers_only_the_clone_shown() {
+        let t = tmp("showntwo");
+        let _h = crate::home::testenv::home("own_mcp_showntwo");
+        crate::home::ensure().unwrap();
+        let config = |cmd: &str| json!({"mcpServers": {"srv": {"command": cmd}}});
+        let (home, clone, run_dir) = run_fixture(&t.0, config("one"));
+        let other = t.0.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        write(&other.join(".mcp.json"), &config("two"));
+        let s = see_shown(&home, &[&clone, &other], &[]).unwrap();
+        assert!(s.other_clone && s.now.command == "one");
+        let on = yes_to(&s);
+        assert!(!run_as(&home, &other, &run_dir, &on).0);
+        assert_eq!(see_shown(&home, &[&clone, &other], &on), None);
+        assert!(run_as(&home, &clone, &run_dir, &on).0);
+        assert!(!run_as(&home, &other, &run_dir, &on).0);
+    }
+
+    #[test]
+    fn a_yes_from_before_the_page_showed_servers_still_stands() {
+        let t = tmp("shownold");
+        let _h = crate::home::testenv::home("own_mcp_shownold");
+        crate::home::ensure().unwrap();
+        let config = |cmd: &str| json!({"mcpServers": {"srv": {"command": cmd}}});
+        let (home, clone, run_dir) = run_fixture(&t.0, config("one"));
+        // An older server lists it, and the person turns it on.
+        see(&home, &clone, &[]);
+        let on = choice(true);
+        assert!(!on[0].look.is_empty());
+        assert_eq!(see_shown(&home, &[&clone], &on), None);
+        assert!(run_as(&home, &clone, &run_dir, &on).0);
+
+        // One approved here by a runner that kept only its fingerprint.
+        change_record(|r| {
+            let k = r.known.get_mut(&bound_key("acme/app", "srv")).unwrap();
+            k.kept = None;
+        })
+        .unwrap();
+        write(&clone.join(".mcp.json"), &config("two"));
+        let s = see_shown(&home, &[&clone], &on).unwrap();
+        assert!(s.was_unknown && s.was.is_none() && s.changes.is_empty());
+        write(&clone.join(".mcp.json"), &config("one"));
+        assert_eq!(see_shown(&home, &[&clone], &on), None);
+        write(&clone.join(".mcp.json"), &config("two"));
+        let s = see_shown(&home, &[&clone], &on).unwrap();
+        assert_eq!(
+            s.was.unwrap().command,
+            "one",
+            "kept once it was seen as approved"
+        );
+    }
+
+    #[test]
+    fn the_last_approvals_say_where_each_came_from() {
+        let t = tmp("approvals");
+        let _h = crate::home::testenv::home("own_mcp_approvals");
+        crate::home::ensure().unwrap();
+        let config = json!({"mcpServers": {"srv": {"command": "one"}}});
+        let (home, clone, _) = run_fixture(&t.0, config);
+        let pc = PersonClaude::in_home(&home);
+        let clones = [("Acme/App".to_string(), clone.clone())];
+        record_yes(&pc, &clones, &yes("srv")).unwrap();
+        tell_approvals(&|a| panic!("said on this machine already: {a:?}"));
+        let lines = approval_lines(&approvals());
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("Approved: srv for acme/app, in a terminal on this machine, "));
+        assert!(lines[0].ends_with("Undo: coderhelm settings mcp off srv --repo acme/app"));
+        assert_eq!(
+            started_line(&yes("srv")[0]).unwrap(),
+            "Approved as it is in your clone now: one"
+        );
+        let mut inv = OwnMcpInventory::default();
+        mark(&mut inv, &BTreeMap::new(), true);
+        assert_eq!(inv.approved.len(), 1);
+        for _ in 0..9 {
+            record_yes(&pc, &clones, &yes("srv")).unwrap();
+        }
+        assert_eq!(approvals().len(), shown::APPROVALS_MAX);
+    }
+
     #[test]
     fn a_yes_is_for_one_repository() {
         let t = tmp("tworepos");
@@ -3481,7 +4017,7 @@ mod tests {
         list(&[]);
         assert!(!run("acme/app", &app, &on).0);
         let mut inv = inventory_at(&pc, &clones, &[], &OwnMcpPolicy::default(), &[], &|_| None);
-        mark(&mut inv, &left_out(&pc, &clones, &on));
+        mark(&mut inv, &left_out(&pc, &clones, &on), false);
         let row = |repo: &str| {
             let mut all = inv.servers.iter();
             all.find(|s| s.name == "srv" && s.repo.eq_ignore_ascii_case(repo))
@@ -4952,6 +5488,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 state: None,
                 left_out: String::new(),
                 look: String::new(),
+                shown: None,
             }
         );
         assert!(!connector_server(&c("Gmail", false)).default_on);
@@ -5003,7 +5540,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 .unwrap_or_else(|| panic!("{h} missing:\n{text}"))
         };
         assert!(at("From your Claude account") < at("On this machine"));
-        assert!(at("On this machine") < at("From this repository"));
+        assert!(at("On this machine") < at("From your repositories"));
         assert!(text.contains("claude_ai_Notion"), "{text}");
         assert!(
             text.contains(&format!("Notion, {}", om::ACCOUNT_WHY)),
@@ -5024,7 +5561,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
         );
         let text = table(&only_account, &[], &OwnMcpPolicy::default());
         assert!(text.contains("On this machine\n  none\n"), "{text}");
-        assert!(text.contains("From this repository\n  none\n"), "{text}");
+        assert!(text.contains("From your repositories\n  none\n"), "{text}");
     }
 
     fn run_with(
@@ -5315,6 +5852,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                     state: None,
                     left_out: String::new(),
                     look: String::new(),
+                    shown: None,
                 },
                 OwnServer {
                     name: "orders-db".into(),
@@ -5329,6 +5867,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                     state: None,
                     left_out: String::new(),
                     look: String::new(),
+                    shown: None,
                 },
             ],
         };

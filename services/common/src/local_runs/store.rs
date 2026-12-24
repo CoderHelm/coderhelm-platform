@@ -397,7 +397,9 @@ impl Tables {
             .table_name(&self.settings)
             .key("pk", s(team))
             .key("sk", s(&format!("{RUNNER_PREFIX}{device}")))
-            .update_expression("SET #st = :removed, removed_reason = :r, refresh_hash = :none")
+            .update_expression(
+                "SET #st = :removed, removed_reason = :r, refresh_hash = :none REMOVE beat",
+            )
             .condition_expression("attribute_exists(pk)")
             .expression_attribute_names("#st", "state")
             .expression_attribute_values(":removed", s("removed"))
