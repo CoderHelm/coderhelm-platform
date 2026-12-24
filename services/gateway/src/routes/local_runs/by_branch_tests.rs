@@ -291,7 +291,7 @@ async fn a_run_closed_and_reopened_is_still_its_persons() {
     assert_eq!(status, StatusCode::OK, "{:?}", said.0);
     assert!(said.0["message"].as_str().unwrap().contains("still has it"));
     let item = run_item(&o.state, o.run).await;
-    let text = |k: &str| item[k].as_s().unwrap().clone();
+    let text = |k: &str| item[k].as_str().unwrap().to_string();
     assert_eq!(text("status"), "needs_input");
     assert_eq!(text("local_state"), "taken_over");
     assert!(text("waiting_on").contains("took over"), "{item:?}");
