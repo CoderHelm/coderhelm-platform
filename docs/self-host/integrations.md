@@ -94,7 +94,7 @@ Two ways. A team picks one in **Settings, Integrations, Jira**.
 - **Alerts and pull request links**\
   Teams paste their own incoming webhook URLs in **Logs, Alert routes** (or on the Slack and Microsoft Teams cards in **Settings, Integrations**). The URLs are sealed with your KMS key. No app registration is needed, with or without hybrid. Setup checks: `slack` and `teams`.
 - **Plugin commands**\
-  A plugin can answer a Slack slash command or a Teams outgoing webhook. The **Plugins** page shows the full addresses to paste: the Slack command's Request URL is `https://coderhelm.example.com/webhooks/slack/plugins`, checked with your Slack app's signing secret, and each Teams outgoing webhook gets its own `https://coderhelm.example.com/webhooks/teams/plugins/<token>`. You need a Slack app of your own for slash commands. There is no shared one, with or without hybrid.
+  A plugin can answer a Slack slash command or a Teams outgoing webhook. The **Plugins** page shows the full addresses to paste: the Slack command's Request URL is `https://coderhelm.example.com/webhooks/slack/plugins`, checked with your Slack app's signing secret, and each Teams outgoing webhook gets its own `https://coderhelm.example.com/webhooks/teams/plugins/<token>`, checked with the secret Teams showed when you made it. A message more than five minutes old is refused, and the same message starts one run. You need a Slack app of your own for slash commands. There is no shared one, with or without hybrid.
 - **Approve and Deny buttons**\
   The buttons in Slack, Teams and email open `https://coderhelm.example.com/agent-approvals/link` and `/plugins/approve` on your install, which CloudFront sends to the API.
 

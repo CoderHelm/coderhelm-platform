@@ -33,9 +33,12 @@
     { "path": "/webhooks/relay", "methods": ["POST"], "auth": "signature", "signature": "relay", "header": "X-CoderHelm-Relay-Signature" },
     { "path": "/webhooks/alerts/sns", "methods": ["POST"], "auth": "signature", "signature": "sns", "header": "x-amz-sns-message-type" },
     { "path": "/webhooks/tasks/{hook}", "methods": ["POST"], "auth": "signature", "signature": "task", "header": "webhook-signature" },
+    { "path": "/webhooks/slack/plugins", "methods": ["POST"], "auth": "signature", "signature": "slack" },
+    { "path": "/webhooks/teams/plugins/{token}", "methods": ["POST"], "auth": "signature", "signature": "teams" },
     { "path": "/webhooks/ci/{proxy+}", "methods": ["GET", "POST"], "auth": "github_oidc" },
     { "path": "/webhooks/jira/{proxy+}", "methods": ["POST"], "auth": "public", "why": "Jira's webhooks: the secret token in the address is the credential, and a signature is sent only when the team set a webhook secret, so no header can be required." },
     { "path": "/webhooks/jira", "methods": ["POST"], "auth": "public", "why": "The Jira app's events: what identifies the team is in the body, checked against the team's Jira setup." },
+    { "path": "/webhooks/jira-link", "methods": ["POST"], "auth": "public", "why": "A person linking their Jira account from the Jira app: the site's secret and the person's one-time code are in the body, and the gateway checks both." },
     { "path": "/webhooks/knowledge/{proxy+}", "methods": ["POST"], "auth": "public", "why": "Knowledge sources: the secret token in the address is the credential; Notion's first verification request carries no signature, so no header can be required." },
     { "path": "/webhooks/relay/proof", "methods": ["GET"], "auth": "public", "why": "CoderHelm's hosted side asks the install to prove it holds its relay key; the answer is the proof, so the question needs no credential." },
 

@@ -1058,4 +1058,37 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
     }
+
+    /// The site's secret comes first: without it nothing is said about the
+    /// code, and a good code isn't used up.
+    #[tokio::test]
+    async fn a_link_needs_the_sites_own_secret_before_the_code_counts() {
+        let f = crate::fake_aws::start().await;
+        let st = crate::fake_aws::state_all_tables(&f.url);
+        st.dynamo
+            .put_item()
+            .table_name(&st.config.jira_config_table_name)
+            .item("pk", s("TEAM#fernway"))
+            .item("sk", s("JIRA#config"))
+            .item("forge_secret", s("site-secret"))
+            .send()
+            .await
+            .unwrap();
+        let send = |team: &str, secret: &str| {
+            let req: LinkRequest = serde_json::from_value(json!({
+                "coderhelm": { "team_id": team, "forge_secret": secret },
+                "account_id": "5b10ac8d82e05b22cc7d4ef5",
+                "code": "ABCDEFGHJKMNPQRS",
+            }))
+            .unwrap();
+            forge_link(State(st.clone()), Ok(Json(req)))
+        };
+        assert_eq!(send("fernway", "").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(send("fernway", "guess").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(send("other", "site-secret").await.0, StatusCode::FORBIDDEN);
+        // The right secret: now the code is looked at, and this one is no code.
+        let (code, said) = send("fernway", "site-secret").await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(said.0["message"].as_str().unwrap().contains("code"));
+    }
 }

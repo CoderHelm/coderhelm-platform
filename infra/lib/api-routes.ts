@@ -17,9 +17,14 @@ export interface ApiRoute {
   path: string;
   methods: RouteMethod[];
   auth: RouteAuth;
-  /** signature: whose header (github, stripe, relay, sns, task). */
+  /** signature: whose header (github, stripe, relay, sns, task, slack, teams). */
   signature?: string;
-  /** signature: the header API Gateway requires before it calls the authorizer. */
+  /**
+   * signature: the header API Gateway requires before it calls the authorizer.
+   * It takes an authorizer of its own, with its own Lambda permission. Without
+   * it the route shares the credential authorizer, and the function alone
+   * refuses a request without the header.
+   */
   header?: string;
   /** Where the route exists: hosted (layout split), self_hosted (single-origin), hybrid (the hosted side of hybrid). */
   only?: "hosted" | "self_hosted" | "hybrid";

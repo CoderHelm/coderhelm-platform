@@ -14,9 +14,10 @@
 //!   with the team's own Slack app signing secret (`v0` HMAC over the
 //!   timestamp and body, at most five minutes old);
 //! - a Teams outgoing webhook message (`brief <plugin> <text>`), verified
-//!   with the webhook's HMAC secret.
+//!   with the webhook's HMAC secret, at most five minutes old by the time
+//!   Teams wrote in the signed body.
 //!
-//! Anything that fails verification is refused before it is read.
+//! Either starts one run: the same call again starts nothing. Anything that fails verification is refused before it is read.
 
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -29,6 +30,9 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Slack requests older than this are refused (replays).
 pub const SLACK_MAX_AGE_SECS: i64 = 300;
+
+/// Teams messages older than this are refused, as Slack's are.
+pub const TEAMS_MAX_AGE_SECS: i64 = 300;
 
 /// The dashboard's address for this deployment (a self-hosted install's
 /// own address, or the stage's).
@@ -108,7 +112,7 @@ pub fn verify_slack(secret: &str, timestamp: &str, body: &[u8], signature: &str,
     let Ok(ts) = timestamp.parse::<i64>() else {
         return false;
     };
-    if (now - ts).abs() > SLACK_MAX_AGE_SECS {
+    if now.abs_diff(ts) > SLACK_MAX_AGE_SECS as u64 {
         return false;
     }
     let Some(hex_sig) = signature.strip_prefix("v0=") else {
@@ -142,6 +146,16 @@ pub fn verify_teams(secret_b64: &str, body: &[u8], authorization: &str) -> bool 
     let mut m = HmacSha256::new_from_slice(&key).expect("HMAC takes any key");
     m.update(body);
     m.verify_slice(&sig).is_ok()
+}
+
+/// Was a Teams message written just now? Teams signs the body alone, so the
+/// time is the message's own `timestamp`, read after the signature is
+/// checked. A message without one is refused.
+pub fn teams_fresh(msg: &serde_json::Value, now: i64) -> bool {
+    msg["timestamp"]
+        .as_str()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .is_some_and(|t| now.abs_diff(t.timestamp()) <= TEAMS_MAX_AGE_SECS as u64)
 }
 
 /// `brief <plugin> <text>` (any leading mention removed): the plugin and
@@ -240,6 +254,20 @@ mod tests {
         );
         assert_eq!(parse_brief("hello"), None);
         assert_eq!(parse_brief("brief Bad/Name x"), None);
+    }
+
+    #[test]
+    fn an_old_or_undated_teams_message_is_refused() {
+        let at = |t: &str| serde_json::json!({ "timestamp": t });
+        let now = chrono::DateTime::parse_from_rfc3339("2026-03-02T10:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert!(teams_fresh(&at("2026-03-02T09:56:00.123Z"), now));
+        assert!(teams_fresh(&at("2026-03-02T11:01:00+01:00"), now));
+        assert!(!teams_fresh(&at("2026-03-02T09:54:00Z"), now));
+        assert!(!teams_fresh(&at("2026-03-02T10:06:00Z"), now));
+        assert!(!teams_fresh(&at("today"), now));
+        assert!(!teams_fresh(&serde_json::json!({}), now));
     }
 
     #[test]

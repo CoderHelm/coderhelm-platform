@@ -99,7 +99,7 @@ fn the_route_table_is_whole() {
                 r.path
             ),
             Auth::Signature => {
-                assert!(r.signature.is_some() && r.header.is_some(), "{}", r.path)
+                assert!(r.signature.is_some(), "{}", r.path)
             }
             _ => {}
         }
@@ -551,13 +551,38 @@ async fn a_tasks_call_needs_its_three_headers() {
     }
 }
 
-/// Outside addresses the gateway answers that no install lets through yet.
-/// Nothing is added here: a new address goes in api-routes.json.
-const NOT_LET_THROUGH: [&str; 3] = [
-    "POST /webhooks/jira-link",
-    "POST /webhooks/slack/plugins",
-    "POST /webhooks/teams/plugins/:token",
-];
+/// The plugin commands' headers, as Slack and Teams send them.
+#[tokio::test]
+async fn a_plugin_command_needs_its_senders_signature() {
+    let a = authorizer(Records::default());
+    let hex = "a".repeat(64);
+    let v0 = format!("v0={hex}");
+    let slack = "POST /webhooks/slack/plugins";
+    let at = ("x-slack-request-timestamp", "1761436800");
+    let sig = ("x-slack-signature", v0.as_str());
+    assert_eq!(a.decide(&ask(slack, &[at, sig], &[])).await, Ok(()));
+    let teams = "POST /webhooks/teams/plugins/{token}";
+    let hmac = "HMAC AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let ok = [("authorization", hmac)];
+    assert_eq!(a.decide(&ask(teams, &ok, &[])).await, Ok(()));
+    let bad: [(&str, &[(&str, &str)]); 8] = [
+        (slack, &[at]),
+        (slack, &[sig]),
+        (slack, &[("x-slack-request-timestamp", "today"), sig]),
+        (slack, &[at, ("x-slack-signature", &hex)]),
+        (slack, &[at, ("x-slack-signature", "v0=abc")]),
+        (teams, &[]),
+        (teams, &[("authorization", "HMAC c2hvcnQ=")]),
+        (teams, &[("authorization", "Bearer abc")]),
+    ];
+    for (route, headers) in bad {
+        assert_eq!(
+            a.decide(&ask(route, headers, &[])).await,
+            Err(Refusal::BadSignatureHeader),
+            "{route} {headers:?}"
+        );
+    }
+}
 
 /// API Gateway answers 404 for a path that isn't in the table, before the
 /// gateway runs: a webhook it serves and the table misses works in every
@@ -605,6 +630,5 @@ fn every_webhook_the_gateway_serves_is_let_through() {
         }
     }
     assert!(seen >= 14, "only {seen} webhook routes read");
-    missing.sort();
-    assert_eq!(missing, NOT_LET_THROUGH, "add new ones to api-routes.json");
+    assert!(missing.is_empty(), "add to api-routes.json: {missing:?}");
 }
