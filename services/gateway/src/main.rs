@@ -24,6 +24,7 @@ mod fake_aws;
 #[cfg(test)]
 mod fake_aws_state;
 mod identity;
+mod key_reach;
 mod knowledge_keys;
 mod lookups;
 mod mcp_data;
@@ -558,9 +559,11 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/search", get(routes::search::search))
         .route("/runs", get(routes::api::list_runs))
         .route("/runs/waits", get(routes::run_waits::list_open_waits))
-        // A person starts a run on a ticket from outside its tracker (a
-        // connected app's start_run).
+        // A person, a script or a connected app starts a run on a task in
+        // words or a ticket.
         .route("/runs/start", post(routes::run_start::start_run))
+        .route("/runs/start/options", get(routes::start_work::options))
+        .route("/runs/start/where", get(routes::start_work::run_where))
         // Close a source's duplicate follow-ups (`followup_dedupe`).
         .route("/followups/dedupe", post(routes::followup_dedupe::dedupe))
         .route("/runs/:run_id", get(routes::api::get_run))
@@ -2028,6 +2031,22 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/skill-runs/:id/run", post(routes::skill_runs::run_now))
         .route("/skill-runs/:id/runs", get(routes::skill_runs::runs))
+        .route(
+            "/auto-tasks",
+            get(routes::auto_tasks::list).post(routes::auto_tasks::create),
+        )
+        .route("/auto-tasks/switch", put(routes::auto_tasks::set_switch))
+        .route(
+            "/auto-tasks/:id",
+            put(routes::auto_tasks::update).delete(routes::auto_tasks::remove),
+        )
+        .route("/auto-tasks/:id/on", post(routes::auto_tasks::set_on))
+        .route("/auto-tasks/:id/test", post(routes::auto_tasks::test))
+        .route(
+            "/auto-tasks/:id/secret",
+            post(routes::auto_tasks::new_secret),
+        )
+        .route("/auto-tasks/:id/history", get(routes::auto_tasks::history))
         .route("/activity/summary", get(routes::activity::summary))
         .route("/data-sources", get(routes::data_sources::list))
         .route("/connectors", get(routes::connectors::list))
@@ -2499,6 +2518,14 @@ fn build_app(state: Arc<AppState>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(JIRA_LINK_BODY_LIMIT)),
         )
         .route("/alerts/sns", post(routes::alerts::handle_sns))
+        // A task a person set up to start by a call of their own system's
+        // (signed with the task's secret).
+        .route(
+            "/tasks/:hook",
+            post(routes::auto_tasks::call).layer(axum::extract::DefaultBodyLimit::max(
+                common::auto_tasks::MAX_BODY,
+            )),
+        )
         // Stripe's billing events (hosted only; 404 on a self-hosted
         // install): signature, marker, team, then queued for the worker.
         .route("/stripe", post(routes::billing::webhook::handle))

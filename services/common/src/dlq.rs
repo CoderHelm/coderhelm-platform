@@ -25,6 +25,7 @@ pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     "ticket",
     "LocalLand",
     "LocalTick",
+    "auto_task",
     "PrCare",
     "ApprovalRisk",
     "LocalNotice",

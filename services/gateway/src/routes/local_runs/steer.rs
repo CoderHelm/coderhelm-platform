@@ -384,7 +384,7 @@ pub async fn cancel(
 }
 
 /// `POST /api/runner/start`: starts a ticket on the machine that asks, as
-/// its person (`run_start::start_run`, its checks and limits).
+/// its person (`run_start::start`, its checks and limits).
 #[utoipa::path(post, path = "/api/runner/start", tag = "Runner", request_body = StartPost,
     responses((status = 200, body = StartAnswer), (status = 400, body = runner_api::ErrorBody),
         (status = 403, body = runner_api::ErrorBody), (status = 409, body = runner_api::ErrorBody)))]
@@ -398,18 +398,40 @@ pub async fn start(
         Err(r) => return r,
     };
     super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
-    let body = crate::routes::run_start::StartBody {
+    if c.member.require_role(1).is_err() {
+        return fail(
+            StatusCode::FORBIDDEN,
+            ErrorCode::AccessDenied,
+            "Your role doesn't allow starting runs.",
+        );
+    }
+    let body = crate::routes::run_start::StartRunBody {
         ticket: req.ticket,
-        run_where: Some(format!("machine:{}", c.device.device_id)),
+        run_where: format!("machine:{}", c.device.device_id),
+        ..Default::default()
     };
-    match crate::routes::run_start::start_run(State(state), Extension(c.member), Json(body)).await {
-        Ok(Json(v)) => {
-            let ticket = v["ticket_id"].as_str().unwrap_or_default().to_string();
-            ok(StartAnswer {
-                said: format!("Starting {ticket} on this machine. It shows here within a minute."),
-                ticket,
-            })
-        }
+    // A ticket only: an empty one would read as an empty task.
+    if body.ticket.trim().is_empty() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::Invalid,
+            "Give a ticket: a GitHub issue, or a key such as WEB-42.",
+        );
+    }
+    let key = format!("terminal:{}", ulid::Ulid::new());
+    match crate::routes::run_start::start(&state, &c.member, &body, &key).await {
+        Ok(r) => ok(StartAnswer {
+            // One that has a run already is told so, and nothing starts.
+            said: if r.created {
+                format!(
+                    "Starting {} on this machine. It shows here within a minute.",
+                    r.ticket_id
+                )
+            } else {
+                r.message
+            },
+            ticket: r.ticket_id,
+        }),
         Err(r) => refused(r),
     }
 }

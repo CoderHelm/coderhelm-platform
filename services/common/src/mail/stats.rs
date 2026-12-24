@@ -67,6 +67,7 @@ pub fn kind_of(template: &str) -> &'static str {
         | "reward_check"
         | "reward_frozen"
         | "webhook_disabled"
+        | "auto_task_off"
         | "relay_paused"
         | "okta_domain_failing"
         | "okta_domain_released"

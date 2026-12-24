@@ -1031,7 +1031,7 @@
         "tags": [
           "Runner"
         ],
-        "summary": "`POST /api/runner/start`: starts a ticket on the machine that asks, as\nits person (`run_start::start_run`, its checks and limits).",
+        "summary": "`POST /api/runner/start`: starts a ticket on the machine that asks, as\nits person (`run_start::start`, its checks and limits).",
         "operationId": "start",
         "requestBody": {
           "content": {

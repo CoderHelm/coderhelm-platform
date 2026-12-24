@@ -5572,6 +5572,7 @@ async fn fix_context(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        origin: None,
     };
 
     let provider = ModelProvider::load_for_team(

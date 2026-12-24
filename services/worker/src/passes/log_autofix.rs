@@ -151,6 +151,7 @@ impl StartEnv for WorkerEnv<'_> {
             // A new run: the one step settles who it is for.
             route_from: None,
             started_by: None,
+            origin: None,
         });
         let body = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
         self.state

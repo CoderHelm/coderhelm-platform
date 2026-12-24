@@ -293,7 +293,7 @@ fn an_alert_run_resumes_or_closes_with_its_alert() {
     assert!(ALERTS.contains("super::run_wake::alert_delivery(state, &route.team_id, &tid, false)"));
     assert!(ALERTS
         .contains("super::run_wake::alert_delivery(state, &route.team_id, &ticket_id(fp), true)"));
-    assert!(PASSES_MOD.contains("common::run_wake::for_alert(&wait.action)"));
+    assert!(PASSES_MOD.contains("common::run_wake::without_ticket(&msg.source, &wait.action)"));
     assert!(PASSES_MOD.contains("alert: matches!(msg.source, TicketSource::Alert),"));
     assert!(RECOVER.contains("alert: matches!(msg.source, crate::models::TicketSource::Alert),"));
     let a = common::run_wake::for_alert(&person_action(HumanOnly::Unrepaired));

@@ -367,7 +367,7 @@ test("APIGateway.8: the /api and /mcp routes are authorized, and what stays publ
   for (const m of ["GET", "POST", "PUT", "DELETE"]) assert.equal(got.get(`${m} /api/{proxy+}`)!.type, "CUSTOM", m);
   for (const m of ["GET", "POST", "DELETE"]) assert.equal(got.get(`${m} /mcp`)!.type, "CUSTOM", m);
   assert.equal(got.get("GET /api/me")!.type, "CUSTOM");
-  for (const k of ["POST /webhooks/github", "POST /webhooks/stripe", "POST /webhooks/relay", "POST /webhooks/alerts/sns"]) assert.equal(got.get(k)!.type, "CUSTOM", k);
+  for (const k of ["POST /webhooks/github", "POST /webhooks/stripe", "POST /webhooks/relay", "POST /webhooks/alerts/sns", "POST /webhooks/tasks/{hook}"]) assert.equal(got.get(k)!.type, "CUSTOM", k);
   for (const k of ["GET /webhooks/ci/{proxy+}", "POST /webhooks/ci/{proxy+}"]) assert.equal(got.get(k)!.type, "JWT", k);
 
   // Every route left public is in the security doc's table with its reason,
