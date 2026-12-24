@@ -174,7 +174,19 @@ The run's Activity says who asked to move it where. The cloud's coder stops befo
 
 ## Take a run over, and give it back
 
-On a running run, **Take over on my machine** on the run page, or `coderhelm takeover <ticket>`, stops Claude at its next check-in and keeps the run's copy on your machine with the work so far, opens it in your editor and shows the command that resumes Claude there. CoderHelm writes nothing for the run while you have it. A run whose finished work is being checked for the branch can be taken over once that's done. **Give it back**, or `coderhelm giveback <ticket>`, goes on from the run's branch when no code changed in the round, and removes the copy. Changes, the person's or Claude's, aren't taken back yet, nor is any run across several repositories: the run and the copy stay the person's, and `coderhelm giveback <ticket>` prints the commands that push the work (one for each repository, to a new branch, or to the pull request's own branch in a fix round; none of them forces). Asked from the run page, the run's activity names that command. The page waits for the machine that has the copy, also one that slept through the takeover; when no machine can send it, the activity says to close the run and start the ticket again. A run that was closed, cancelled or merged isn't opened again.
+Press `t` on a run in `coderhelm`, or run `coderhelm takeover <ticket>`. If a round is working on your machine, it stops within half a minute, or right away with `s`, and its work is kept. Then your own Claude Code opens in the same terminal, in the run's copy, with your settings and your usual permission prompts. It goes on with the run's conversation when there is one. Otherwise it reads a brief first: the ticket, the plan, what is done, what is open, the questions and what people wrote to the run. A run that worked somewhere else is fetched from its branch with your own git sign-in. CoderHelm writes nothing for the run while you have it. **Take over on my machine** on the run page stops the round and keeps the copy the same way, and the run waits under **With you**.
+
+When you leave Claude, however it ends, you see what you changed and choose:
+
+- **Give it back**, with a note if you like (at most 4,000 characters). What you haven't committed is committed under your name. Your work is pushed to the run's branch with your own git sign-in and read back from GitHub, and only then does CoderHelm go on from it. Nothing is ever force pushed. Newer commits on the branch are joined with yours; when they clash, nothing is pushed and Claude can settle it with you.
+- **Keep it for now.** The run stays yours, on top of the list in `coderhelm` under **With you**: `t` opens Claude again, `g` gives it back.
+- **Open Claude again.**
+
+If any step fails, nothing is given back, your copy stays as it is and you can try again. A push stops before it leaves your machine when it has something that looks like a secret, a local file your setup brought in, conflict markers or an unfinished merge. After you give a run back, its copy stays on your machine for 7 days, and longer if you change something in it.
+
+Changes can't be given back yet while a run is still planning (you're told before you take it over) or when they are in more than one repository. The run then stays yours. A run where you changed nothing can always go back.
+
+`coderhelm giveback <ticket>` opens the same choices. In a script, `coderhelm giveback <ticket> --yes --note "..."` gives it back without asking, and `coderhelm takeover <ticket> --no-open` only says where the copy is. One terminal at a time has a run open.
 
 Already started on a ticket yourself? `coderhelm start <ticket> --from-here`, inside your clone, starts the run from your branch and uncommitted changes after a yes. Your branch and files are never touched.
 
