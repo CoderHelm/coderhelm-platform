@@ -184,7 +184,8 @@ pub fn guards(source: &TicketSource, ticket_id: &str) -> bool {
         TicketSource::Github => ticket_id
             .strip_prefix("GH-")
             .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())),
-        TicketSource::Alert => false,
+        // A task is new work in someone's words; nothing merged for it yet.
+        TicketSource::Alert | TicketSource::Task => false,
     }
 }
 

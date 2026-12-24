@@ -6,4 +6,6 @@
 
 Merging the base branch in had the same gap: when both sides had changed the fix's line, the model's merge was committed without a look at the fix. A merge that leaves out the fix or loosens its test is now asked for once more. Then the fix's own lines are put back at their place without a model, and where they no longer fit, a coding step works them into the base's version. All of it is one merge commit. Only when that fails too is nothing pushed, and the run says which lines are missing. A value the base branch changed itself wins, and the run says which fix gave way.
 
+A round from a person's machine never takes a commit off the branch it goes to. Its work goes on top, also of an earlier try whose place it takes. When what somebody else committed clashes with it, the branch stays as it is and the run says so.
+
 Work a machine finished is kept on the run until it is on its branch. A landing that stops halfway or can't start is picked up again by itself, and Retry lands it when the run ended first. However often it is picked up, it is pushed once, and commits made on the branch meanwhile stay.

@@ -370,6 +370,22 @@ pub async fn github_issue_ended_on_merge(
     }
 }
 
+/// Whether a run with this status, last changed `h` hours ago, is still
+/// working on its ticket.
+pub fn in_flight(status: &str, h: i64) -> bool {
+    match status {
+        "running" | "queued" => h < 2,
+        "awaiting_ci" => h < 26,
+        // Waiting for the role's reads goes on by itself (`role_wait`);
+        // a second run would wait for the same item.
+        "awaiting_setup" => h < 24 * 14,
+        // Waiting for another change to merge goes on by itself
+        // (`change_wait`).
+        "awaiting_change" => h < 24 * 30,
+        _ => false,
+    }
+}
+
 /// Decide whether a ticket trigger should enqueue a new run.
 ///
 /// `new_context_hash`: `common::ticket_context_hash` of the incoming ticket
@@ -425,20 +441,7 @@ pub async fn gate_ticket_trigger(
             .map(|t| now.signed_duration_since(t).num_hours())
             .unwrap_or(i64::MAX)
     };
-    if items.iter().any(|i| {
-        let h = age_hours(i);
-        match status_of(i).as_str() {
-            "running" | "queued" => h < 2,
-            "awaiting_ci" => h < 26,
-            // Waiting for the role's reads goes on by itself (`role_wait`);
-            // a second run would wait for the same item.
-            "awaiting_setup" => h < 24 * 14,
-            // Waiting for another change to merge goes on by itself
-            // (`change_wait`).
-            "awaiting_change" => h < 24 * 30,
-            _ => false,
-        }
-    }) {
+    if items.iter().any(|i| in_flight(&status_of(i), age_hours(i))) {
         info!(team_id, ticket_id, "Trigger gate: run in flight — skipping");
         return TicketGate::SkipInFlight;
     }

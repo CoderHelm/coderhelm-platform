@@ -129,11 +129,11 @@ fn a_step_too_short_for_a_check_owes_it_to_the_next_step() {
     assert!(twice.contains("`pnpm test`") && !twice.contains("require('mod')"));
     assert_eq!(owed_first(&twice, &[]), base);
     // The coder's command, `run_checks` and codegen owe what they can't
-    // start, and a pass that owes anything continues in a fresh step.
+    // start; the first two also owe what the step cut off. A pass that owes anything continues in a fresh step.
     let implement = include_str!("../implement.rs");
     assert_eq!(
         implement.matches("self.owe(").count(),
-        3,
+        5,
         "every refusal for time owes"
     );
     assert!(implement.contains("|| !owed.is_empty()"));

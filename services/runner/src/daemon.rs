@@ -633,17 +633,19 @@ fn daemon_run(once: bool) -> i32 {
             let policy = team.own_mcp.clone();
             let now = std::mem::take(&mut look_now);
             let answers = person.owner_answers;
-            let choices = fresh.map(|at| (person.mcp.clone(), at));
+            let (choices, asked) = (person.mcp.clone(), fresh);
             let slot = own_mcp.clone();
             let busy = own_mcp_busy.clone();
             std::thread::spawn(move || {
-                if let Some((choices, at)) = choices {
-                    let pc = home::PersonClaude::current();
+                let pc = home::PersonClaude::current();
+                if let Some(at) = asked {
                     if let Err(e) = crate::own_mcp::record_unapproved(&pc, &clones, &choices, at) {
                         log::event("mcp_record_failed", &[("error", &e.to_string())]);
                     }
                 }
-                let inv = crate::own_mcp::inventory(&clones, &safe, &policy, now, answers);
+                let mut inv = crate::own_mcp::inventory(&clones, &safe, &policy, now, answers);
+                let out = crate::own_mcp::left_out(&pc, &clones, &choices);
+                crate::own_mcp::mark(&mut inv, &out);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(inv);
                 busy.store(false, Ordering::SeqCst);
             });

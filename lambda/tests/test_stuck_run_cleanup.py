@@ -301,6 +301,7 @@ class Landing(unittest.TestCase):
         run = {
             "team_id": "T", "run_id": "R", "status": "running", "executor": "local",
             "local_state": "checking", "local_round": 1, "lease_until": 0,
+            "lease_epoch": 4, "local_landing_epoch": 4,
             "local_fallback_at": 0, "local_landing": json.dumps(self.LANDING),
             "updated_at": (now - dt.timedelta(hours=3)).isoformat(), **more,
         }
@@ -339,12 +340,30 @@ class Landing(unittest.TestCase):
         finally:
             sweep._dynamodb, sweep._sqs, sweep.TICKET_QUEUE_URL = before
         failed = [u for u in updates if u["ExpressionAttributeValues"].get(":new") == "failed"]
+        self.updates = updates
         return sent, failed
 
     def ago(self, minutes):
         import time
 
         return int(time.time()) - minutes * 60
+
+    def test_a_move_to_the_cloud_with_work_goes_on(self):
+        sent, _ = self.sweep_one(
+            executor="cloud", local_state="moved_to_cloud", local_round=2
+        )
+        self.assertEqual(sent, [{**self.LANDING, "type": "LocalLand"}])
+        sent, _ = self.sweep_one(executor="cloud", local_landing="")
+        self.assertEqual(sent, [])
+
+    def test_a_queued_step_that_goes_on_from_it_is_waited_for(self):
+        import datetime as dt
+
+        queued = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=30)
+        sent, updates = self.sweep_one(
+            local_state="pushed", step_queued_at=queued.isoformat()
+        )
+        self.assertEqual((sent, updates), ([], []))
 
     def test_a_quiet_landing_is_sent_again(self):
         sent, failed = self.sweep_one(local_landing_sent_at=self.ago(20))
@@ -375,6 +394,42 @@ class Landing(unittest.TestCase):
         back = {**self.LANDING, "cloud": "it was asleep"}
         sent, _ = self.sweep_one(local_round=2, local_landing=json.dumps(back))
         self.assertEqual(sent, [{**back, "type": "LocalLand"}])
+
+    def test_a_landing_the_run_moved_on_without_is_not_sent(self):
+        for more in (
+            {"lease_epoch": 5},
+            {"local_landing_epoch": None},
+            {"executor": "cloud", "lease_epoch": 6},
+        ):
+            self.assertEqual(self.sweep_one(**more)[0], [], more)
+
+    def test_a_fix_round_of_a_completed_run_is_landed_or_left_to_retry(self):
+        sent, _ = self.sweep_one(status="completed", pr_number=7)
+        self.assertEqual(sent, [{**self.LANDING, "type": "LocalLand"}])
+        done = {
+            "status": "completed", "pr_number": 7,
+            "local_landing_sent_at": self.ago(60),
+            "local_landing_sends": sweep.LANDING_MAX_SENDS,
+        }
+        sent, failed = self.sweep_one(**done)
+        self.assertEqual((sent, failed), ([], []))
+        self.assertIn(":inc", self.updates[0]["ExpressionAttributeValues"])
+        # Said once, and a run with nothing left to land is never touched.
+        self.sweep_one(**done, round_incomplete={"kind": "ci_fix"})
+        self.assertEqual(self.updates, [])
+        self.sweep_one(status="completed", local_landing="")
+        self.assertEqual(self.updates, [])
+
+    def test_a_run_that_waited_for_ci_offers_retry_for_its_landing(self):
+        import datetime as dt
+
+        old = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=40)
+        self.sweep_one(
+            status="awaiting_ci", pr_number=7, updated_at=old.isoformat(),
+            local_landing_sent_at=self.ago(60), local_landing_sends=sweep.LANDING_MAX_SENDS,
+        )
+        self.assertIn("#inc = :inc", self.updates[-1]["UpdateExpression"])
+        self.assertEqual(self.updates[-1]["ExpressionAttributeValues"][":new"], "completed")
 
     def test_the_scan_reads_what_it_needs(self):
         source = HANDLER.read_text()

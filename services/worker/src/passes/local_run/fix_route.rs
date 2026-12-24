@@ -935,10 +935,28 @@ async fn run_number(state: &WorkerState, team: &str, run: &str, field: &str) -> 
 /// runs it, from the messages that started it (one for each trigger
 /// joined into the round), for `reason`. The pull request says where and
 /// why in the round's line.
-pub(crate) async fn to_cloud(state: &WorkerState, team: &str, run_id: &str, reason: RouteReason) {
+///
+/// `Err` when what started it couldn't be read: nothing went on.
+pub(crate) async fn to_cloud(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    reason: RouteReason,
+) -> Result<(), String> {
     let t = tables(state);
-    let Ok(Some(rec)) = t.run_local(team, run_id).await else {
-        return;
+    let Some(rec) = t.run_local(team, run_id).await? else {
+        return Ok(());
+    };
+    let parts: Option<Parts> = t
+        .blob(&Tables::blob_key(team, run_id, rec.round, "parts"))
+        .await?;
+    let messages = match parts {
+        Some(p) if !p.messages.is_empty() => p.messages,
+        _ => t
+            .blob::<serde_json::Value>(&Tables::blob_key(team, run_id, rec.round, "message"))
+            .await?
+            .into_iter()
+            .collect(),
     };
     let _ = t
         .set_run(team, run_id, &[("local_fix_pending", s("cloud"))])
@@ -948,21 +966,6 @@ pub(crate) async fn to_cloud(state: &WorkerState, team: &str, run_id: &str, reas
     let line = follow::round_line(rec.round, Place::Cloud(Some(reason)), &who, &what);
     crate::passes::add_progress_note(state, team, run_id, &line).await;
     record_pr_line(state, team, run_id, "", "", &line).await;
-    let parts: Option<Parts> = t
-        .blob(&Tables::blob_key(team, run_id, rec.round, "parts"))
-        .await
-        .ok()
-        .flatten();
-    let messages = match parts {
-        Some(p) if !p.messages.is_empty() => p.messages,
-        _ => t
-            .blob::<serde_json::Value>(&Tables::blob_key(team, run_id, rec.round, "message"))
-            .await
-            .ok()
-            .flatten()
-            .into_iter()
-            .collect(),
-    };
     if messages.is_empty() {
         warn!(
             run_id,
@@ -974,6 +977,7 @@ pub(crate) async fn to_cloud(state: &WorkerState, team: &str, run_id: &str, reas
         resend(state, m, 5 + 60 * i as i32).await;
     }
     release_next(state, team, run_id).await;
+    Ok(())
 }
 
 /// The run's line for a round a machine landed.

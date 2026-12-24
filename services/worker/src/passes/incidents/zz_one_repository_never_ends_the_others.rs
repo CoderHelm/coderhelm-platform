@@ -18,6 +18,10 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const SHOP: &str = "fernway/shop";
 const MAIL: &str = "fernway/mail";
+/// An installation no other test marks: what GitHub last answered is kept per
+/// installation for the whole process, and the client's tests use 0.
+const INSTALL: u64 = 888_000_071;
+
 const LIMIT: &str = "Monthly new tokens limit reached (4.1M of 4M). New model calls are stopped \
      until the month turns or an admin raises the limit in Settings, Token limits.";
 
@@ -57,7 +61,7 @@ fn an_error_every_repository_meets_reaches_the_runs_error_path() {
         "Run cancelled by user",
     ] {
         let e: Error = text.into();
-        assert!(stops_every_repository(&*e, 0), "{text}");
+        assert!(stops_every_repository(&*e, INSTALL), "{text}");
     }
     // A repository's own verdict stays its own, whatever its tasks say.
     for text in [
@@ -68,7 +72,7 @@ fn an_error_every_repository_meets_reaches_the_runs_error_path() {
         "The type checker found an error nobody expected",
     ] {
         let e: Error = text.into();
-        assert!(!stops_every_repository(&*e, 0), "{text}");
+        assert!(!stops_every_repository(&*e, INSTALL), "{text}");
     }
 }
 

@@ -695,10 +695,16 @@ async fn retry_lands_the_machines_finished_work() {
         regenerate: vec![],
         flags: vec![],
         cloud: String::new(),
+        tries: 0,
     };
     let text = serde_json::to_string(&landing).unwrap();
     let s = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
-    let sets = [("status", s("failed")), ("local_landing", s(&text))];
+    let epoch = aws_sdk_dynamodb::types::AttributeValue::N("1".into());
+    let sets = [
+        ("status", s("failed")),
+        ("local_landing", s(&text)),
+        ("local_landing_epoch", epoch),
+    ];
     t.set_run(TEAM, "RUNL1", &sets).await.unwrap();
     let press = || {
         retry_run(
@@ -727,4 +733,71 @@ async fn retry_lands_the_machines_finished_work() {
     let run = rows.iter().find(|r| r["run_id"] == "RUNL1").unwrap();
     assert_eq!(run["status"], "running");
     assert_eq!(run["local_landing"], json!(text), "kept until it landed");
+
+    // The run stopped on its way to the cloud with the same work.
+    let sets = [("status", s("failed")), ("executor", s("cloud"))];
+    t.set_run(TEAM, "RUNL1", &sets).await.unwrap();
+    let before = f.store.sent().len();
+    let moved = press().await;
+    assert!(moved.is_ok(), "{:?}", moved.err());
+    let sent: Vec<Value> = f.store.sent()[before..]
+        .iter()
+        .filter_map(|m| serde_json::from_str(m).ok())
+        .collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["type"], "LocalLand", "it starts over: {sent:?}");
+
+    // A fix round of a run that is done otherwise.
+    let sets = [("status", s("completed")), ("executor", s("local"))];
+    t.set_run(TEAM, "RUNL1", &sets).await.unwrap();
+    let again = press().await;
+    assert!(again.is_ok(), "{:?}", again.err());
+
+    // Never while a person has the run, or once it moved on without it.
+    let sent = f.store.sent().len();
+    let sets = [("status", s("failed")), ("local_state", s("taken_over"))];
+    t.set_run(TEAM, "RUNL1", &sets).await.unwrap();
+    let _ = press().await;
+    let lands = |from: usize| {
+        let sent = f.store.sent();
+        sent[from..].iter().any(|m| m.contains("LocalLand"))
+    };
+    assert!(!lands(sent), "it lands over the person's work");
+}
+
+/// The machine finished, and its work waits to land: the person's proof
+/// never takes the run from it. Once it landed, the proof is kept and the
+/// run is free again.
+#[tokio::test]
+async fn session_evidence_never_holds_up_a_landing() {
+    use common::local_runs::landing::{self, Pickup};
+    let (f, state) = setup().await;
+    let t = seed_claimed(&f, &state, "RUNL2").await;
+    let priya = claims(PRIYA, "member", Some("priya-raman"));
+    let rec = t.run_local(TEAM, "RUNL2").await.unwrap().unwrap();
+    let m = common::local_runs::LandMessage {
+        team_id: TEAM.into(),
+        run_id: "RUNL2".into(),
+        round: 1,
+        epoch: rec.lease.epoch,
+        upload_key: "local-runs/larkspur/RUNL2/1/upload-1.json".into(),
+        regenerate: vec![],
+        flags: vec![],
+        cloud: String::new(),
+        tries: 0,
+    };
+    let kept = landing::keep(&m, super::now());
+    t.release(TEAM, "RUNL2", &rec.lease.holder, rec.lease.epoch, &kept)
+        .await
+        .unwrap();
+    let (code, v) = post_evidence(&state, priya.clone(), "RUNL2", evidence("24 passed")).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{v}");
+    let rec = t.run_local(TEAM, "RUNL2").await.unwrap().unwrap();
+    assert_eq!(landing::pickup(&rec, &m, super::now()), Pickup::First);
+
+    t.set_run(TEAM, "RUNL2", &landing::done()).await.unwrap();
+    let (code, v) = post_evidence(&state, priya, "RUNL2", evidence("24 passed")).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let rec = t.run_local(TEAM, "RUNL2").await.unwrap().unwrap();
+    assert_eq!(rec.lease.holder, "", "the proof still holds the run");
 }

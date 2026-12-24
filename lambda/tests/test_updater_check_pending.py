@@ -90,6 +90,66 @@ class HourlyCheck(unittest.TestCase):
         self.assertIn(("v1.1.0", "auto", "update"), self.builds)
         self.assertEqual(self.notices, [])
 
+    def poll(self, at, releases=None):
+        # What runs every 5 minutes on an install without a native stack.
+        return u.handle({"action": "domain_status", "scheduled": True}, self.env, self.store, at,
+                        releases or self.releases, self.worker)
+
+    def updates(self):
+        return [b[0] for b in self.builds if b[2] == "update"]
+
+    def test_the_update_starts_minutes_after_its_check_passes(self):
+        self.store.put("AUTO_UPDATE", {"auto": True, "channel": "beta", "day": "any"})
+        self.tick(AT)
+        # Still checking: the poll starts nothing.
+        self.poll(AT + timedelta(minutes=5))
+        self.assertEqual(self.updates(), [])
+        self.verified()
+        self.poll(AT + timedelta(minutes=10))
+        self.assertEqual(self.updates(), ["v1.1.0"])
+        # Once: later polls find nothing waiting.
+        self.assertNotIn(u.CHECK_WAIT, self.store.get("UPDATE_STATE"))
+        self.poll(AT + timedelta(minutes=15))
+        self.assertEqual(self.updates(), ["v1.1.0"])
+
+    def test_a_native_installs_poll_does_the_same(self):
+        self.store.put("AUTO_UPDATE", {"auto": True, "channel": "beta", "day": "any"})
+        self.tick(AT)
+        self.verified()
+        begun = []
+        for name, fake in (("is_native", lambda env: True), ("native_poll", lambda *a, **k: {}),
+                           ("watch_step", lambda *a: None), ("close_window", lambda env: None),
+                           ("begin", lambda store, env, now, version, *a, **k: begun.append(version) or {})):
+            self.addCleanup(setattr, u, name, getattr(u, name))
+            setattr(u, name, fake)
+        u.handle({"action": "native_poll"}, self.env, self.store, AT + timedelta(minutes=5), self.releases, self.worker)
+        self.assertEqual(begun, ["v1.1.0"])
+
+    def test_the_poll_keeps_to_the_settings(self):
+        # Turned off, or outside its window, by the time the check passes.
+        for later in ({"auto": False, "channel": "beta", "day": "any"},
+                      {"auto": True, "channel": "stable", "day": "daily", "hour": (AT.hour + 6) % 24}):
+            with self.subTest(later):
+                self.store.put("UPDATE_STATE", {})
+                self.store.put("AUTO_UPDATE", {"auto": True, "channel": "beta", "day": "any"})
+                self.db.items.pop(("SYSTEM", "MANIFEST#v1.1.0"), None)
+                self.tick(AT)
+                self.assertEqual(self.store.get("UPDATE_STATE")[u.CHECK_WAIT], "v1.1.0")
+                self.verified()
+                self.store.put("AUTO_UPDATE", later)
+                self.poll(AT + timedelta(minutes=10))
+                self.assertEqual(self.updates(), [])
+                self.assertNotIn(u.CHECK_WAIT, self.store.get("UPDATE_STATE"))
+
+    def test_with_automatic_updates_off_no_poll_waits(self):
+        self.store.put("AUTO_UPDATE", {"auto": False, "channel": "beta", "day": "any"})
+        d = self.tick(AT)
+        self.assertEqual(d["check"], "pending")
+        self.assertNotIn(u.CHECK_WAIT, self.store.get("UPDATE_STATE"))
+        self.verified()
+        self.poll(AT + timedelta(minutes=10))
+        self.assertEqual(self.updates(), [])
+
     def test_a_check_that_didnt_finish_is_started_again_and_says_so(self):
         self.tick(AT)
         mc = self.store.get("MODEL_CHECK")

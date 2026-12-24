@@ -760,6 +760,14 @@ impl Tables {
             .expression_attribute_values(":r", s(reason.as_str()))
             .condition_expression("attribute_exists(run_id)");
         q = match state {
+            // A round is offered: what an earlier one left to land is over.
+            Some(st @ (LocalState::Queued | LocalState::WaitingForMachine)) => q
+                .update_expression(
+                    "SET executor = :x, route_reason = :r, local_state = :st, \
+                     local_landing = :none, local_landing_built = :none",
+                )
+                .expression_attribute_values(":none", s(""))
+                .expression_attribute_values(":st", s(state_str(st))),
             Some(st) => q
                 .update_expression("SET executor = :x, route_reason = :r, local_state = :st")
                 .expression_attribute_values(":st", s(state_str(st))),
@@ -1021,6 +1029,34 @@ impl Tables {
         } else {
             q.condition_expression("lease_epoch = :seen")
         };
+        for (k, v) in names {
+            q = q.expression_attribute_names(k, v);
+        }
+        for (k, v) in values {
+            q = q.expression_attribute_values(k, v);
+        }
+        cond(q.send().await)
+    }
+
+    /// A step of the run starts in the cloud: the work it goes on from is on
+    /// its branch, so its landing is over, also when the worker that queued
+    /// the step never came to say so. Sent again, it queues no second step.
+    pub async fn step_began(&self, team: &str, run: &str) -> Result<Write, String> {
+        let (expr, names, values) = set_parts(&super::landing::done());
+        let mut q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression(expr)
+            .condition_expression(
+                "attribute_exists(local_landing) AND local_landing <> :none \
+                 AND (executor = :cloud OR local_state = :pushed)",
+            )
+            .expression_attribute_values(":none", s(""))
+            .expression_attribute_values(":cloud", s(executor_str(Executor::Cloud)))
+            .expression_attribute_values(":pushed", s(state_str(LocalState::Pushed)));
         for (k, v) in names {
             q = q.expression_attribute_names(k, v);
         }
@@ -1487,6 +1523,9 @@ pub struct RunRecord {
     /// The round's finished work on its way to its branch
     /// (`local_landing`, [`super::landing`]).
     pub landing: Option<super::LandMessage>,
+    /// The round's last accepted work, still on its way
+    /// (`local_checkpoint`).
+    pub checkpoint: String,
     /// Other repositories the round may read (`local_repos`, from its
     /// brief), for the run token's `repos` claim at each renewal.
     pub repos: Vec<String>,
@@ -1605,7 +1644,14 @@ impl RunRecord {
             ticket_key: gs(i, "ticket_id"),
             assignee_id: gs(i, "assignee_id"),
             held_upload: gs(i, "local_held_upload"),
-            landing: serde_json::from_str(&gs(i, super::landing::FIELD)).ok(),
+            // One kept for an earlier epoch isn't the run's any more.
+            landing: serde_json::from_str(&gs(i, super::landing::FIELD))
+                .ok()
+                .filter(|_| {
+                    i.contains_key(super::landing::EPOCH)
+                        && gn(i, super::landing::EPOCH) == gn(i, "lease_epoch")
+                }),
+            checkpoint: gs(i, "local_checkpoint"),
             evidence: serde_json::from_str(&gs(i, "local_evidence")).unwrap_or_default(),
             ev_n: gn(i, "local_ev_n").max(0) as u64,
             differs: serde_json::from_str(&gs(i, "local_differs")).ok(),

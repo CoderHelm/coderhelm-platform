@@ -1,0 +1,16 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: an automatic task was turned off
+
+An automatic task was turned off
+
+CoderHelm turned off the automatic task Weekly dependency check.
+
+Why:
+> Its last 3 runs failed.
+
+It starts nothing until someone turns it on again.
+
+Open the task: https://helm.example.org/automatic-tasks?task=01JB8X6F4M2C9QZ3T7V5W1K0HA
+
+--
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

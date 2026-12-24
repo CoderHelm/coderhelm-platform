@@ -329,6 +329,9 @@ pub(crate) async fn at_plan(
         }
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: team work couldn't be offered; the cloud goes on");
+            if super::hand_off::others_work_there(state, &msg.team_id, run_id, &e).await {
+                return Some(HandOff::Cloud);
+            }
             cloud(RouteReason::TeamMachineNotReady).await
         }
     }

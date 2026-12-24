@@ -309,6 +309,11 @@ pub struct ApiKeyRef {
     pub rate_limit_per_minute: u32,
     pub expires_at: Option<String>,
     pub created_by: String,
+    /// The maker's user id: work the key starts is theirs.
+    pub created_by_id: String,
+    /// The repositories it may start runs in; empty is all its maker can
+    /// read on GitHub.
+    pub repos: Vec<String>,
 }
 
 /// What a support-view session may see: one team, until a time, under one

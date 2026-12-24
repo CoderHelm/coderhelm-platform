@@ -695,11 +695,19 @@ pub fn grants_read(permission: &str) -> bool {
     )
 }
 
-/// What was stored of a login's access: repository to may-read, and when.
+/// Whether GitHub's permission word lets a person write to a repository.
+pub fn grants_write(permission: &str) -> bool {
+    matches!(permission, "admin" | "maintain" | "write" | "push")
+}
+
+/// What was stored of a login's access: repository to may-read and to
+/// may-write, and when.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RepoAccess {
     #[serde(default)]
     pub repos: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub writes: BTreeMap<String, bool>,
     #[serde(default)]
     pub checked_at: i64,
 }
@@ -751,35 +759,84 @@ pub async fn visible_repos(
         let known = load_access(state, team_id, &login).await;
         return mirror(repos, &known);
     };
+    let names: Vec<&str> = repos.iter().map(|r| r.name.as_str()).collect();
+    let known = known_access(state, team_id, &login, token, &names, |k| &k.repos).await;
+    mirror(repos, &known)
+}
+
+/// Those of `repos` the login can write to on GitHub, from the same record
+/// of its access.
+pub async fn writable_repos(
+    state: &AppState,
+    team_id: &str,
+    login: &str,
+    github_token: Option<&str>,
+    repos: &[String],
+) -> Vec<String> {
+    let login = login.trim().to_ascii_lowercase();
+    let names: Vec<&str> = repos.iter().map(String::as_str).collect();
+    let known = match github_token {
+        Some(t) => known_access(state, team_id, &login, t, &names, |k| &k.writes).await,
+        None => load_access(state, team_id, &login).await,
+    };
+    writable_of(repos, &known)
+}
+
+/// The repositories known to be writable; unknown and refused ones aren't.
+fn writable_of(repos: &[String], known: &RepoAccess) -> Vec<String> {
+    repos
+        .iter()
+        .filter(|r| known.writes.get(&r.to_ascii_lowercase()) == Some(&true))
+        .cloned()
+        .collect()
+}
+
+/// The login's access, with GitHub asked about those of `repos` that `part`
+/// of the record doesn't hold yet.
+async fn known_access(
+    state: &AppState,
+    team_id: &str,
+    login: &str,
+    token: &str,
+    repos: &[&str],
+    part: fn(&RepoAccess) -> &BTreeMap<String, bool>,
+) -> RepoAccess {
     let now = chrono::Utc::now().timestamp();
-    let mut known = load_access(state, team_id, &login).await;
+    let mut known = load_access(state, team_id, login).await;
     if !known.fresh(now) {
         known = RepoAccess {
-            repos: BTreeMap::new(),
             checked_at: now,
+            ..Default::default()
         };
     }
     let mut asked = 0usize;
     let mut changed = false;
-    for r in &repos {
-        let name = r.name.to_ascii_lowercase();
-        if known.repos.contains_key(&name) || asked >= MAX_ACCESS_CHECKS {
+    for r in repos {
+        let name = r.to_ascii_lowercase();
+        if part(&known).contains_key(&name) || asked >= MAX_ACCESS_CHECKS {
             continue;
         }
         asked += 1;
-        if let Some(ok) = ask_permission(state, token, &r.name, &login).await {
-            known.repos.insert(name, ok);
+        if let Some((read, write)) = ask_permission(state, token, r, login).await {
+            known.repos.insert(name.clone(), read);
+            known.writes.insert(name, write);
             changed = true;
         }
     }
     if changed {
-        save_access(state, team_id, &login, &known).await;
+        save_access(state, team_id, login, &known).await;
     }
-    mirror(repos, &known)
+    known
 }
 
-/// GitHub's answer for one repository: `None` when GitHub couldn't say.
-async fn ask_permission(state: &AppState, token: &str, repo: &str, login: &str) -> Option<bool> {
+/// GitHub's answer for one repository, may read and may write: `None` when
+/// GitHub couldn't say.
+async fn ask_permission(
+    state: &AppState,
+    token: &str,
+    repo: &str,
+    login: &str,
+) -> Option<(bool, bool)> {
     let url = format!(
         "https://api.github.com/repos/{repo}/collaborators/{}/permission",
         urlencoding::encode(login)
@@ -797,12 +854,14 @@ async fn ask_permission(state: &AppState, token: &str, repo: &str, login: &str) 
         200 => {
             let v: Value = r.json().await.ok()?;
             let p = v["user"]["permissions"].clone();
-            let by_flags = ["admin", "maintain", "push", "triage", "pull"]
-                .iter()
-                .any(|k| p[*k].as_bool() == Some(true));
-            Some(by_flags || grants_read(v["permission"].as_str().unwrap_or("")))
+            let flag = |keys: &[&str]| keys.iter().any(|k| p[*k].as_bool() == Some(true));
+            let word = v["permission"].as_str().unwrap_or("");
+            Some((
+                flag(&["admin", "maintain", "push", "triage", "pull"]) || grants_read(word),
+                flag(&["admin", "maintain", "push"]) || grants_write(word),
+            ))
         }
-        403 | 404 => Some(false),
+        403 | 404 => Some((false, false)),
         _ => None,
     }
 }
@@ -1047,6 +1106,28 @@ mod tests {
     }
 
     #[test]
+    fn work_starts_only_where_the_person_can_write() {
+        let known = RepoAccess {
+            repos: [("acme/web".into(), true), ("acme/api".into(), true)].into(),
+            writes: [("acme/web".into(), true), ("acme/api".into(), false)].into(),
+            checked_at: 100,
+        };
+        let all = ["Acme/Web", "acme/api", "acme/infra"].map(String::from);
+        // Readable only, and not known: neither.
+        assert_eq!(writable_of(&all, &known), ["Acme/Web"]);
+        // A record from before writes were kept says nothing of them.
+        let old: RepoAccess =
+            serde_json::from_str(r#"{"repos":{"acme/web":true},"checked_at":100}"#).unwrap();
+        assert!(writable_of(&all, &old).is_empty());
+        for p in ["triage", "read", "pull", "none", ""] {
+            assert!(!grants_write(p), "{p}");
+        }
+        for p in ["admin", "maintain", "write"] {
+            assert!(grants_write(p), "{p}");
+        }
+    }
+
+    #[test]
     fn code_follows_the_persons_github_access() {
         let repos = vec![
             RepoInfo::new("acme/web", "main"),
@@ -1060,6 +1141,7 @@ mod tests {
             ]
             .into(),
             checked_at: 100,
+            ..Default::default()
         };
         let (keep, held) = mirror(repos, &known);
         assert_eq!(

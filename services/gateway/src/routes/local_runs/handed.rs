@@ -473,7 +473,7 @@ async fn resume(
         .key("team_id", s(team))
         .key("run_id", s(run_id))
         .update_expression(
-            "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
+            "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, local_landing = :e, local_landing_built = :e, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
         )
         .condition_expression(format!(
             "local_state = :taken AND #s <> :merged AND {}",

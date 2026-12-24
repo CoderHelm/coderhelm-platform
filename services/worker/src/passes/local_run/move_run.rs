@@ -8,7 +8,7 @@
 //! is offered as at the hand-off. When the machine can't take it, or coding
 //! had started after all, Activity says why and the cloud goes on.
 
-use common::local_runs::api::machines::{Executor, WhereWhy};
+use common::local_runs::api::machines::{Executor, RouteReason, WhereWhy};
 use common::local_runs::move_run::{self as mv, MoveAsk};
 use common::local_runs::store::{RunRecord, Tables, Write};
 use tracing::{info, warn};
@@ -168,14 +168,13 @@ pub(crate) async fn run(state: &WorkerState, team: &str, run_id: &str) -> Result
             info!(run_id, to = %ask.to, "Local runs: moved to a machine before coding");
         }
         HandOff::Cloud => {
-            let why = t
-                .run_local(team, run_id)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|r| r.route_why);
+            let now = t.run_local(team, run_id).await.ok().flatten();
+            let route = now.as_ref().and_then(|r| r.route_reason);
+            let why = now.and_then(|r| r.route_why);
             let words = if why == Some(WhereWhy::ChoseCloud) {
                 "someone chose CoderHelm's cloud for it"
+            } else if (route, why) == (Some(RouteReason::RoundCloudOnly), Some(WhereWhy::Other)) {
+                "its branch may hold commits CoderHelm didn't make"
             } else {
                 mv::why_words(why)
             };

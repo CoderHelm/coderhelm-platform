@@ -31,7 +31,8 @@
 
 use common::local_runs::api::machines::{Executor, LocalState, RouteReason};
 use common::local_runs::api::plan_here::{
-    round_model, PlanOn, PlanPrompt, PlanReason, PLAN_ROUND, PLAN_WAIT_SECS,
+    round_model, PlanOn, PlanPrompt, PlanReason, PlanReview, PlanReviewer, PLAN_ROUND,
+    PLAN_WAIT_SECS,
 };
 use common::local_runs::api::run::{Brief, RoundKind};
 use common::local_runs::route::{Decision, Override};
@@ -78,6 +79,9 @@ pub(crate) struct Draft {
     pub folder: String,
     #[serde(default)]
     pub model: String,
+    /// What the team's plan reviewers said of it there.
+    #[serde(default)]
+    pub reviews: Vec<PlanReview>,
 }
 
 /// What the plan pass does.
@@ -280,8 +284,10 @@ pub(crate) async fn before_plan(
         super::pick_here::note(state, msg, run_id).await,
         crate::passes::stop_gate::open_work_note(msg, github).await
     );
+    let reviewers =
+        crate::passes::skills::plan_reviewers_for_machine(state, &msg.team_id, provider).await;
     match offer(
-        state, msg, run_id, github, provider, system, &ask, team_repos, &chosen, choice,
+        state, msg, run_id, github, provider, system, &ask, team_repos, &chosen, choice, reviewers,
     )
     .await
     {
@@ -569,6 +575,7 @@ pub(crate) fn with_answer(first: &Draft, answer: &Draft) -> Draft {
         text: format!("{}\n\n{}", first.text.trim(), answer.text.trim()),
         folder: answer.folder.clone(),
         model: answer.model.clone(),
+        reviews: first.reviews.clone(),
     }
 }
 
@@ -644,8 +651,19 @@ pub(crate) async fn ask_again(
     // `plan_on` starts over: the round decides it when it ends.
     let mut msg = msg.clone();
     msg.plan_on = None;
+    // The reviewers read the plan once: their notes are in what it is asked.
     if let Err(e) = offer(
-        state, &msg, run_id, github, provider, system, &again, team_repos, &chosen, None,
+        state,
+        &msg,
+        run_id,
+        github,
+        provider,
+        system,
+        &again,
+        team_repos,
+        &chosen,
+        None,
+        Vec::new(),
     )
     .await
     {
@@ -708,6 +726,7 @@ async fn offer(
     team_repos: &[String],
     chosen: &Chosen,
     choice: Option<PlanOn>,
+    reviewers: Vec<PlanReviewer>,
 ) -> Result<(), String> {
     let t = tables(state);
     let Chosen {
@@ -761,6 +780,7 @@ async fn offer(
             system: system.to_string(),
             ask: ask.to_string(),
             repos,
+            reviewers,
         }),
         parts: Vec::new(),
         recheck: None,

@@ -160,6 +160,44 @@ fn build_estimate_from(samples: &[Duration]) -> Duration {
     p90.clamp(Duration::from_secs(90), MAX_WAIT)
 }
 
+/// The most build time one step is asked for: what a fresh step has after
+/// its start and [`DEADLINE_BUFFER`].
+const FULL_STEP_BUILD: Duration = Duration::from_secs(10 * 60);
+
+/// How long one check command takes in this run, kept next to the run's
+/// source so every step reads it. The estimate of every build in the
+/// process says nothing about one long test suite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CheckTime {
+    pub needs_secs: u64,
+}
+
+impl CheckTime {
+    /// What a build that ran for `took` says about the next one of the same
+    /// command. One the step's end cut off says only that it takes longer,
+    /// so the next one gets the most a step can give.
+    pub fn after(o: &CheckOutcome, took: Duration) -> Option<Self> {
+        let needs = if o.ran {
+            took.clamp(Duration::from_secs(90), FULL_STEP_BUILD)
+        } else if o.short_of_time() {
+            FULL_STEP_BUILD
+        } else {
+            return None;
+        };
+        Some(Self {
+            needs_secs: needs.as_secs(),
+        })
+    }
+
+    /// Whether `left` in the step fits this command.
+    pub fn fits(&self, left: Duration) -> bool {
+        enough_runway(left, Duration::from_secs(self.needs_secs))
+    }
+}
+
+/// The reason of a build no step had the time for.
+const NO_TIME: &str = "not enough time left before the pass deadline to run a sandbox build";
+
 fn current_build_estimate() -> Duration {
     let samples: Vec<Duration> = OBSERVED_BUILDS
         .lock()
@@ -304,6 +342,19 @@ impl CheckOutcome {
         o.stall = Some(stall);
         o.blocker = Some(blocker);
         o
+    }
+
+    /// The step was too short for it: none started, or the step's end
+    /// stopped it. Not a result: the check is owed to the next step. A
+    /// named blocker isn't owed again, nor a build that waited on a host the
+    /// network refuses, which more time doesn't help.
+    pub fn short_of_time(&self) -> bool {
+        !self.ran
+            && self.blocker.is_none()
+            && match &self.stall {
+                Some(st) => st.kind == StallKind::Deadline && st.hosts.is_empty(),
+                None => self.reason == NO_TIME,
+            }
     }
 
     /// The line the run page shows for a stopped or blocked build.
@@ -983,12 +1034,21 @@ pub fn counted(prev: Option<StallRecord>, mut o: CheckOutcome) -> (RecordChange,
 /// run's source (`source_key`), so every step of the run (each its own
 /// invocation) reads the same record. `None` for a source of another shape.
 pub fn stall_key(source_key: &str, checks_cmd: &str) -> Option<String> {
+    record_key("stalls", source_key, checks_cmd)
+}
+
+/// Where a run keeps how long one check command takes ([`CheckTime`]).
+pub fn time_key(source_key: &str, checks_cmd: &str) -> Option<String> {
+    record_key("time", source_key, checks_cmd)
+}
+
+fn record_key(what: &str, source_key: &str, checks_cmd: &str) -> Option<String> {
     let (folder, file) = source_key.rsplit_once('/')?;
     if !folder.starts_with("sandbox/") || !file.starts_with("src-") {
         return None;
     }
     let cmd = common::sha256_hex(&[checks_cmd]);
-    Some(format!("{folder}/stalls-{}.json", &cmd[..16]))
+    Some(format!("{folder}/{what}-{}.json", &cmd[..16]))
 }
 
 /// The allowlist one build gets: the team's list (None: the network is
@@ -1266,11 +1326,23 @@ impl<'a> SandboxClient<'a> {
         if let Some(o) = self.blocked(source_key, checks_cmd).await {
             return Ok(o);
         }
-        if !self.has_time(Some(deadline)) {
-            return Ok(CheckOutcome::not_run(
-                "not enough time left before the pass deadline to run a sandbox build",
-            ));
+        // What this command took before in the run, when it ran; else what
+        // builds take.
+        let time_key = time_key(source_key, checks_cmd);
+        let known = match &time_key {
+            Some(k) => self.read_json::<CheckTime>(k).await,
+            None => None,
+        };
+        let fits = match known {
+            Some(t) => {
+                t.fits(step_deadline(Some(deadline)).saturating_duration_since(Instant::now()))
+            }
+            None => self.has_time(Some(deadline)),
+        };
+        if !fits {
+            return Ok(CheckOutcome::not_run(NO_TIME));
         }
+        let started = Instant::now();
         // The source stays for the run's next check of the same commit.
         let o = self
             .build_and_read(
@@ -1281,6 +1353,9 @@ impl<'a> SandboxClient<'a> {
                 deadline,
             )
             .await?;
+        if let (Some(k), Some(t)) = (&time_key, CheckTime::after(&o, started.elapsed())) {
+            self.write_json(k, &t).await;
+        }
         Ok(self.after_build(source_key, checks_cmd, o).await)
     }
 

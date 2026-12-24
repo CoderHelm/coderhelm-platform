@@ -762,6 +762,7 @@ async fn an_api_key_follows_its_maker() {
             last_used_at: None,
             rate_limit_per_minute: 60,
             hint: "chk_…".into(),
+            repos: Vec::new(),
         })
         .await
         .unwrap();

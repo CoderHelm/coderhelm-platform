@@ -219,12 +219,13 @@ impl ChoicesPatch {
         {
             return Some("Repositories are written as owner/name.");
         }
+        if let Some(why) = self.mcp.iter().find_map(|c| c.invalid()) {
+            return Some(why);
+        }
         if self.mcp.len() + self.mcp_reset.len() > 100
             || self
-                .mcp
+                .mcp_reset
                 .iter()
-                .map(|c| &c.server)
-                .chain(&self.mcp_reset)
                 .any(|n| !crate::own_mcp::server_name_ok(n))
         {
             return Some(
@@ -263,10 +264,7 @@ impl ChoicesPatch {
         }
         let list = set.mcp.entry(device.to_string()).or_default();
         for c in &self.mcp {
-            match list.iter_mut().find(|x| x.server == c.server) {
-                Some(x) => x.on = c.on,
-                None => list.push(c.clone()),
-            }
+            c.put_in(list);
         }
         list.retain(|x| !self.mcp_reset.contains(&x.server));
         if list.is_empty() {

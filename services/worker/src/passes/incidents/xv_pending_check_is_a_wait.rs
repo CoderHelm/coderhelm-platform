@@ -32,7 +32,7 @@ fn a_check_still_running_is_a_wait_never_a_refusal() {
         assert!(hold.contains(kind), "{kind}");
     }
     assert!(UPDATER
-        .contains("CHECK_PENDING = \"waiting for the release check; trying again next hour\""));
+        .contains("CHECK_PENDING = \"waiting for the release check, which takes a few minutes\""));
     // Both places that hold an update give the reason check_hold gives.
     assert!(py_fn(UPDATER, "decide").contains("check_hold(model_check, v)"));
     let handle = py_fn(UPDATER, "handle");

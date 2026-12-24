@@ -381,6 +381,12 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
             Some("Acme"),
         ),
         (
+            "auto_task_off",
+            "auto_task_off",
+            json!({"task": "Weekly dependency check", "why": "Its last 3 runs failed.", "link": format!("{APP}/automatic-tasks?task=01JB8X6F4M2C9QZ3T7V5W1K0HA")}),
+            Some("Acme"),
+        ),
+        (
             "two_factor_lockout",
             "two_factor_lockout",
             json!({"minutes": 15, "link": format!("{APP}/settings/sign-in/")}),

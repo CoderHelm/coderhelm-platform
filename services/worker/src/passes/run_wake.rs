@@ -66,11 +66,7 @@ pub fn limit_waits(items: &[Item]) -> HashMap<String, Vec<&Item>> {
 pub fn retry_ticket(item: &Item) -> Option<TicketMessage> {
     let run_id = s(item, "run_id");
     let (owner, name) = s(item, "repo").split_once('/')?;
-    let source = match s(item, "ticket_source") {
-        "jira" => TicketSource::Jira,
-        "alert" => TicketSource::Alert,
-        _ => TicketSource::Github,
-    };
+    let source = TicketSource::parse(s(item, "ticket_source"));
     let (owner, name) = if matches!(source, TicketSource::Jira) {
         (String::new(), String::new())
     } else {

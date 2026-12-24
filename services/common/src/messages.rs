@@ -349,6 +349,10 @@ pub enum WorkerMessage {
     /// admin pressed Run now (`crate::skill_runs`).
     #[serde(rename = "skill_run")]
     SkillRun(crate::skill_runs::SkillRunMessage),
+    /// A task that starts by itself: its schedule, its event or its webhook
+    /// fired (`crate::auto_tasks`).
+    #[serde(rename = "auto_task")]
+    AutoTask(crate::auto_tasks::Fire),
     /// Read the plans and pull requests of a sprint's items for what they add
     /// and use, and keep the facts by head (`crate::course_facts`).
     #[serde(rename = "course_facts")]
@@ -676,6 +680,8 @@ impl WorkerMessage {
             | WorkerMessage::PluginTrigger(_)
             | WorkerMessage::PluginResults(_) => f::PLUGIN,
             WorkerMessage::SkillRun(_) => f::SKILL_RUN,
+            // The start itself calls no model: its run is counted as one.
+            WorkerMessage::AutoTask(_) => f::RUN,
         }
     }
 
@@ -789,7 +795,8 @@ impl WorkerMessage {
             | WorkerMessage::TicketApproach(_)
             | WorkerMessage::PluginTrigger(_)
             | WorkerMessage::PluginResults(_)
-            | WorkerMessage::SkillRun(_) => None,
+            | WorkerMessage::SkillRun(_)
+            | WorkerMessage::AutoTask(_) => None,
         }
     }
 
@@ -1754,6 +1761,11 @@ pub struct TicketMessage {
     /// person did: their own ticket is their choice of their Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<String>,
+    /// Where a task's words came from (`start_work`): the dashboard, the
+    /// API, a chat message, or a task that started by itself. Kept on the
+    /// run record (`start_origin`) for its page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::start_work::Origin>,
 }
 
 fn is_blank(s: &Option<String>) -> bool {
@@ -1879,6 +1891,7 @@ impl Default for TicketMessage {
             voyage_item: None,
             route_from: None,
             started_by: None,
+            origin: None,
         }
     }
 }
@@ -1891,6 +1904,45 @@ pub enum TicketSource {
     Jira,
     /// A monitoring alert (e.g. a CloudWatch alarm) routed to a repo.
     Alert,
+    /// A task in a member's own words, with no ticket anywhere
+    /// (`crate::start_work`). There is nothing to comment on: the run page
+    /// is where it is followed and answered.
+    Task,
+}
+
+impl TicketSource {
+    /// The run record's `ticket_source`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TicketSource::Github => "github",
+            TicketSource::Jira => "jira",
+            TicketSource::Alert => "alert",
+            TicketSource::Task => "task",
+        }
+    }
+
+    /// From a run record's `ticket_source`; a record that names none, or a
+    /// word this version doesn't know, is a GitHub issue's.
+    pub fn parse(s: &str) -> TicketSource {
+        match s {
+            "jira" => TicketSource::Jira,
+            "alert" => TicketSource::Alert,
+            "task" => TicketSource::Task,
+            _ => TicketSource::Github,
+        }
+    }
+
+    /// Whether the ticket's text lives only on the run's record: a GitHub
+    /// issue's is read again from GitHub.
+    pub fn keeps_body(&self) -> bool {
+        !matches!(self, TicketSource::Github)
+    }
+
+    /// Whether people follow and answer the run only on its own page: there
+    /// is no ticket to comment on.
+    pub fn no_thread(&self) -> bool {
+        matches!(self, TicketSource::Alert | TicketSource::Task)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

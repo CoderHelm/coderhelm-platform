@@ -1520,6 +1520,7 @@ pub async fn remove_user(
     for e in &ended.errors {
         tracing::error!(user_id = %sk, team_id = %claims.team_id, error = %e, "A removed member's credential not revoked");
     }
+    super::auto_tasks::end_for_member(&state, &claims.team_id, &sk).await;
     // Their machines too: each is removed, its runs go to the cloud, and it
     // deletes CoderHelm's copies at its next contact.
     crate::member_access::end_runners(&state, &claims.team_id, &sk, &claims.email).await;

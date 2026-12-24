@@ -761,6 +761,12 @@ pub async fn send_evidence(
             "A round is working on this run right now. Send proof once it ends, or take the run over first.",
         );
     }
+    // Its machine finished: the work has the run until it is on its branch.
+    if rec.landing.is_some() {
+        return conflict(
+            "The round's finished work is on its way to its branch. Send proof once it's there.",
+        );
+    }
     if body.round.is_some_and(|r| r != rec.round) {
         return conflict("That round has ended; this proof is for the run's current round only.");
     }
@@ -783,10 +789,15 @@ pub async fn send_evidence(
     let Some(brief) = brief else {
         return conflict("This run has no round on a machine to send proof to.");
     };
+    let max_mb = match super::team(&state, &team).await {
+        Ok(tm) => tm.policy.local_runs.evidence_max_mb,
+        Err(e) => return unavailable("Team policy not read for evidence", e),
+    };
     // The person's session writes for the run under its own holder: the
     // one a takeover left, or taken now (nothing else writes: see above).
     let holder = person_holder(&claims.sub);
-    let epoch = if rec.lease.holder == holder {
+    let taken = rec.lease.holder != holder;
+    let epoch = if !taken {
         rec.lease.epoch
     } else {
         match t
@@ -812,11 +823,7 @@ pub async fn send_evidence(
             .map(|e| session_item(e, &format!("ev_{}", uuid::Uuid::new_v4().simple())))
             .collect(),
     };
-    let max_mb = match super::team(&state, &team).await {
-        Ok(tm) => tm.policy.local_runs.evidence_max_mb,
-        Err(e) => return unavailable("Team policy not read for evidence", e),
-    };
-    let answer = match super::evidence::keep(
+    let kept = super::evidence::keep(
         &state,
         &team,
         &holder,
@@ -826,8 +833,14 @@ pub async fn send_evidence(
         0,
         max_mb,
     )
-    .await
-    {
+    .await;
+    // Taken for this proof only.
+    if taken {
+        if let Err(e) = t.release(&team, &run_id, &holder, epoch, &[]).await {
+            tracing::warn!(run_id, error = %e, "The proof's hold on the run ends by itself");
+        }
+    }
+    let answer = match kept {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -1015,10 +1028,12 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Respo
     // The machine finished and gave the run back; its work is on its way to
     // the branch, and its copy is gone. Taken over now, the person would
     // have neither. While the machine still holds the run it has the copy.
-    if matches!(
-        rec.state,
-        Some(LocalState::Uploading) | Some(LocalState::Checking)
-    ) && !rec.lease.holder.starts_with("local:")
+    if (rec.landing.is_some()
+        || matches!(
+            rec.state,
+            Some(LocalState::Uploading) | Some(LocalState::Checking)
+        ))
+        && !rec.lease.holder.starts_with("local:")
     {
         return conflict(
             "Your machine finished this round, and CoderHelm is checking its work before it goes on the branch. Take the run over once that's done.",

@@ -3983,6 +3983,18 @@ impl<'a> WriteToolExecutor<'a> {
                 }
                 Ok(json!(report))
             }
+            Ok(o) if o.short_of_time() => {
+                note(LogOutcome::soft_fail(
+                    "not finished: owed to the next step, which has its full time",
+                ));
+                self.owe(command);
+                Ok(json!(
+                    "That command needs more time than this step has left, so it has no result \
+                     yet. It is owed, not dropped: this round continues in a fresh step with its \
+                     full time and runs it first. Save what you changed and stop now; don't write \
+                     a result for it."
+                ))
+            }
             Ok(o) => {
                 if o.broken {
                     crate::clients::sandbox::NoResults::record(run_id, &o.reason);
@@ -4311,6 +4323,19 @@ impl<'a> WriteToolExecutor<'a> {
                 note(checks_outcome(passed, &codes));
                 Ok(json!(report))
             }
+            Ok(o) if o.short_of_time() => {
+                note(LogOutcome::soft_fail(
+                    "not finished: owed to the next step, which has its full time",
+                ));
+                self.sandbox_record.lock().unwrap().refused_for_time = true;
+                self.owe(OWED_CHECKS);
+                Ok(json!(
+                    "The checks need more time than this step has left, so they have no result \
+                     yet. Finish your changes now; CoderHelm runs them on the branch in a fresh \
+                     step before the run finishes, and fixes what they find. Do not write that a \
+                     check passed: none has finished on these changes."
+                ))
+            }
             Ok(o) => {
                 let n = if o.broken {
                     crate::clients::sandbox::NoResults::record(run_id, &o.reason)
@@ -4406,7 +4431,9 @@ impl<'a> WriteToolExecutor<'a> {
         }
         let steps = super::push_checks::compare_steps(record, &red);
         match self.run_on(sandbox, run_id, pr_branch, &steps).await {
-            Ok(runs) => {
+            // The step was too short for it: the next one compares.
+            Ok(None) => record.compare_owed = true,
+            Ok(Some(runs)) => {
                 let seen = super::held_fix::record_steps(
                     self.state,
                     &self.team_id,
@@ -4424,14 +4451,16 @@ impl<'a> WriteToolExecutor<'a> {
         }
     }
 
-    /// `steps` run on `git_ref`, each that reported a result.
+    /// `steps` run on `git_ref`, each that reported a result. `None` when
+    /// the step was too short for them.
     async fn run_on(
         &self,
         sandbox: &crate::clients::sandbox::SandboxClient<'_>,
         run_id: &str,
         git_ref: &str,
         steps: &[super::checks::Step],
-    ) -> Result<Vec<common::whose_failure::StepRun>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<Vec<common::whose_failure::StepRun>>, Box<dyn std::error::Error + Send + Sync>>
+    {
         let head = self
             .github
             .get_ref(&self.owner, &self.repo, git_ref)
@@ -4450,14 +4479,19 @@ impl<'a> WriteToolExecutor<'a> {
                 crate::clients::sandbox::step_deadline(self.deadline),
             )
             .await?;
+        if o.short_of_time() {
+            return Ok(None);
+        }
         if !o.ran {
             return Err(o.reason.into());
         }
         let judged = super::check_plan::judge(&Default::default(), steps, &[], &o.output);
-        Ok(super::check_plan::step_runs(steps, &judged, &o.output)
-            .into_iter()
-            .map(|s| s.run)
-            .collect())
+        Ok(Some(
+            super::check_plan::step_runs(steps, &judged, &o.output)
+                .into_iter()
+                .map(|s| s.run)
+                .collect(),
+        ))
     }
 
     /// Records that the sandbox gave no result and why (`n` builds in a row

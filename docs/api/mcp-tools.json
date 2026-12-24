@@ -933,19 +933,24 @@
     {
       "access": "act",
       "capabilities": [
-        "runs",
-        "plans"
+        "start_runs"
       ],
-      "description": "Starts CoderHelm on a piece of work. Give either a ticket (a GitHub issue URL such as https://github.com/acme/web/issues/42, or a Jira key such as WEB-42 that CoderHelm has seen before), or a task in plain words with the repository (owner/name) it is for. CoderHelm opens a pull request when it is done.",
+      "description": "Starts CoderHelm on a piece of work. Give either a ticket (a GitHub issue URL such as https://github.com/acme/web/issues/42, or a Jira key such as WEB-42 that CoderHelm has seen before), or a task in plain words, with the repository (owner/name) when you know it. Answers with the run's id and link. A ticket that already has a run working, or a pull request open, answers with that run. When no repository is given and the task doesn't make it plain, nothing starts and the answer names the ones to pick from: ask the person. CoderHelm opens a pull request when it is done.",
       "inputs": [
         {
-          "description": "The repository for task, owner/name.",
+          "description": "For a task: write the plan and wait for the person's yes before any code.",
+          "name": "plan_first",
+          "required": false,
+          "type": "boolean"
+        },
+        {
+          "description": "The repository for task, owner/name. Leave out to let CoderHelm choose.",
           "name": "repo",
           "required": false,
           "type": "string"
         },
         {
-          "description": "What to do, in plain words. Needs repo.",
+          "description": "What to do, in plain words.",
           "name": "task",
           "required": false,
           "type": "string"
@@ -963,7 +968,7 @@
           "type": "string"
         },
         {
-          "description": "For a ticket: cloud, or machine:<id> (a team machine from where_work_runs; admins, or the machine's owner, and only where its owner allows that kind of team work). Leave out for the team's Where work runs.",
+          "description": "cloud, or machine:<id> (a team machine from where_work_runs; admins, or the machine's owner, and only where its owner allows that kind of team work). Leave out for the team's Where work runs.",
           "name": "where",
           "required": false,
           "type": "string"

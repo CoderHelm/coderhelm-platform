@@ -45,6 +45,7 @@ pub mod own_mcp;
 pub mod owner;
 pub mod parts;
 pub mod permission;
+pub mod plan_review;
 pub mod plan_space;
 pub mod preflight;
 pub mod prodguard;

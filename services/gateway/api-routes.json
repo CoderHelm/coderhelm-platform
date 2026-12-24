@@ -32,6 +32,7 @@
     { "path": "/webhooks/stripe", "methods": ["POST"], "auth": "signature", "signature": "stripe", "header": "Stripe-Signature" },
     { "path": "/webhooks/relay", "methods": ["POST"], "auth": "signature", "signature": "relay", "header": "X-CoderHelm-Relay-Signature" },
     { "path": "/webhooks/alerts/sns", "methods": ["POST"], "auth": "signature", "signature": "sns", "header": "x-amz-sns-message-type" },
+    { "path": "/webhooks/tasks/{hook}", "methods": ["POST"], "auth": "signature", "signature": "task", "header": "webhook-signature" },
     { "path": "/webhooks/ci/{proxy+}", "methods": ["GET", "POST"], "auth": "github_oidc" },
     { "path": "/webhooks/jira/{proxy+}", "methods": ["POST"], "auth": "public", "why": "Jira's webhooks: the secret token in the address is the credential, and a signature is sent only when the team set a webhook secret, so no header can be required." },
     { "path": "/webhooks/jira", "methods": ["POST"], "auth": "public", "why": "The Jira app's events: what identifies the team is in the body, checked against the team's Jira setup." },

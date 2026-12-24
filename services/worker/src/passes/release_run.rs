@@ -927,6 +927,8 @@ pub fn ticket_of_run(
         "github" | "" if n("issue_number") > 0 => TicketSource::Github,
         // A voyage item with no ticket: its release goes on like any ticket's.
         "alert" if common::voyage_run::voyage_item_of(item).is_some() => TicketSource::Alert,
+        // A task has no ticket to speak on; its release goes on all the same.
+        "task" => TicketSource::Task,
         _ => return None,
     };
     let repo = s("repo");
@@ -976,6 +978,7 @@ pub fn ticket_of_run(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        origin: common::start_work::origin_of(item),
     })
 }
 

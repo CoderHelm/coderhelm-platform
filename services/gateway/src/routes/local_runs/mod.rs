@@ -429,6 +429,11 @@ pub fn can_read(permission: &str) -> bool {
     )
 }
 
+/// At least write.
+pub fn can_write(permission: &str) -> bool {
+    matches!(permission, "admin" | "maintain" | "write")
+}
+
 /// The bearer token of a request.
 pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers

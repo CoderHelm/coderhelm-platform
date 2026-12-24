@@ -12,7 +12,8 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use common::local_runs::store::{action, RunRecord, Tables};
 use runner_api::plan_here::{
-    PlanOn, PlanReason, PlanSubmit, PlanTaken, PLAN_MAX_BYTES, PLAN_ROUND,
+    PlanOn, PlanReason, PlanReview, PlanReviewOutcome, PlanSubmit, PlanTaken, PLAN_MAX_BYTES,
+    PLAN_REVIEWS_MAX, PLAN_REVIEW_MAX_BYTES, PLAN_ROUND,
 };
 use runner_api::run::RoundKind;
 use runner_api::{ErrorBody, ErrorCode};
@@ -50,6 +51,35 @@ struct Draft {
     text: String,
     folder: String,
     model: String,
+    #[serde(default)]
+    reviews: Vec<PlanReview>,
+}
+
+/// The reviews as they are kept: capped, and one that holds what looks like
+/// a secret counts as one that gave no answer.
+fn kept_reviews(sent: Vec<PlanReview>) -> Vec<PlanReview> {
+    let cut = |t: &str, n: usize| common::truncate_str(t.trim(), n).to_string();
+    sent.into_iter()
+        .take(PLAN_REVIEWS_MAX)
+        .map(|r| {
+            let mut kept = PlanReview {
+                name: cut(&r.name, 120),
+                repo: cut(&r.repo, 200),
+                path: cut(&r.path, 400),
+                outcome: r.outcome,
+                answer: cut(&r.answer, PLAN_REVIEW_MAX_BYTES),
+            };
+            let usable = !kept.answer.is_empty()
+                && runner_api::scan::secret_hits("review.md", &kept.answer).is_empty();
+            if kept.outcome != PlanReviewOutcome::Answered {
+                kept.answer = String::new();
+            } else if !usable {
+                kept.outcome = PlanReviewOutcome::Failed;
+                kept.answer = String::new();
+            }
+            kept
+        })
+        .collect()
 }
 
 /// `POST /api/runner/runs/{run_id}/plan`: the plan a plan round wrote. The
@@ -104,6 +134,7 @@ pub async fn plan(
         text: req.text,
         folder: folder.clone(),
         model: model.clone(),
+        reviews: kept_reviews(req.reviews),
     };
     if let Err(e) = t
         .put_blob(
@@ -459,6 +490,20 @@ pub async fn record_round_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_review_with_no_answer_is_never_kept_as_one() {
+        let r = |answer: &str| PlanReview {
+            name: "Payments".into(),
+            outcome: PlanReviewOutcome::Answered,
+            answer: answer.into(),
+            ..Default::default()
+        };
+        let kept = kept_reviews(vec![r("none"), r("  "), r("a"), r("b"), r("c")]);
+        assert_eq!(kept.len(), PLAN_REVIEWS_MAX);
+        assert_eq!(kept[0].outcome, PlanReviewOutcome::Answered);
+        assert_eq!(kept[1].outcome, PlanReviewOutcome::Failed);
+    }
 
     fn facts(on: &str, state: &str, pass: &str) -> PlanFacts {
         PlanFacts {

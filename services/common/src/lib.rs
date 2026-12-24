@@ -265,6 +265,8 @@ pub mod knowledge;
 pub mod repo_ci;
 // Reading the team's repositories for Chat (overview, files, search).
 pub mod outbound_text;
+/// Whether a text names a repository, by its full or its short name.
+pub mod repo_named;
 pub mod repo_reach;
 pub mod repo_read;
 // The test that every model call site is a metered helper
@@ -391,6 +393,10 @@ pub mod source_rules;
 pub mod stub_check;
 pub mod waiting_line;
 // review_stats: time-ordered review records for analytics
+/// Who may ask CoderHelm for work from a GitHub comment or review.
+/// Tasks that start by themselves: on a schedule, on an event, or by a
+/// signed webhook.
+pub mod auto_tasks;
 /// A run waiting for another ticket's change to merge, and what it does
 /// when that change moves.
 pub mod change_wait;
@@ -528,8 +534,10 @@ pub mod skills;
 pub mod spend_view;
 /// Stale pull request cleanup: settings, activity and the decision.
 pub mod stale_prs;
-/// Who may ask CoderHelm for work from a GitHub comment or review.
 pub mod standing;
+/// Start work from words, as a member of the team: the one start behind the
+/// dashboard's box, the public API, chat and tasks that start by themselves.
+pub mod start_work;
 pub mod steer;
 pub mod stop_judge;
 pub mod stop_rules;

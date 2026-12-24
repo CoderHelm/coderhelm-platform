@@ -62,6 +62,7 @@ SWEPT_STATUSES = ("running", "awaiting_ci")
 # Runs waiting on a person. Mirrors services/common/src/run_wait.rs (a test
 # there reads these lines).
 NEEDS_INPUT = "needs_input"
+COMPLETED = "completed"
 WAITING_ON_FIELD = "waiting_on"
 REMINDED_FIELD = "wait_reminded_at"
 WAIT_REMIND_AFTER_HOURS = 24
@@ -556,7 +557,10 @@ LANDING_MAX_SENDS = 5
 
 def pending_landing(run):
     """The kept landing of the run's current round, or None."""
-    if run.get("executor") != "local":
+    # The cloud has the run and its work is still kept: it stopped on its way
+    # there.
+    moving = run.get("executor") == "cloud"
+    if not moving and run.get("executor") != "local":
         return None
     try:
         landing = json.loads(run.get("local_landing") or "")
@@ -564,9 +568,15 @@ def pending_landing(run):
         return None
     if not isinstance(landing, dict) or not landing.get("upload_key"):
         return None
+    # Whoever moved the run on without it is done with it.
+    if run.get("local_landing_epoch") is None or _epoch(run["local_landing_epoch"]) != _epoch(
+        run.get("lease_epoch")
+    ):
+        return None
     # An earlier round's work comes back when its machine didn't check it
     # again (`cloud` says why).
-    if _epoch(run.get("local_round")) != landing.get("round") and not landing.get("cloud"):
+    this_round = _epoch(run.get("local_round")) == landing.get("round")
+    if not moving and not this_round and not landing.get("cloud"):
         return None
     return landing
 
@@ -578,6 +588,10 @@ def land_again(runs_table, run, now):
     landing = pending_landing(run)
     if landing is None:
         return False
+    if step_queued(run, now):
+        # The step that goes on from it waits in the queue, and takes the
+        # landing off the run when it starts.
+        return True
     ts = int(now.timestamp())
     last = max(_epoch(run.get("lease_until")), _epoch(run.get("local_landing_sent_at")))
     if ts < last + LANDING_QUIET_SECONDS:
@@ -606,6 +620,30 @@ def land_again(runs_table, run, now):
     except Exception as e:
         logger.error(f"Landing of {run['run_id']} not sent again: {e}")
     return True
+
+
+def leave_to_retry(runs_table, run, now):
+    """A completed run whose finished fix round never landed says so: its
+    page then offers Retry, which lands the work."""
+    if run.get(INCOMPLETE_FIELD):
+        return
+    try:
+        runs_table.update_item(
+            Key={"team_id": run["team_id"], "run_id": run["run_id"]},
+            UpdateExpression="SET #inc = :inc",
+            ConditionExpression="#s = :status AND local_landing = :landing",
+            ExpressionAttributeNames={"#s": "status", "#inc": INCOMPLETE_FIELD},
+            ExpressionAttributeValues={
+                ":inc": incomplete_record(run, last_known_pass(run), now.isoformat()),
+                ":status": COMPLETED,
+                ":landing": run["local_landing"],
+            },
+        )
+        logger.warning(f"Run {run['run_id']}: its finished round never landed; left to Retry")
+    except _db().meta.client.exceptions.ConditionalCheckFailedException:
+        logger.info(f"Run {run['run_id']}: its landing moved on")
+    except Exception as e:
+        logger.error(f"Run {run['run_id']} not marked for Retry: {e}")
 
 
 def local_wait(run, now):
@@ -873,12 +911,16 @@ def handler(event, context):
     over_count = 0
     waiting = {"named": 0, "explained": 0, "reminded": 0, "defaulted": 0}
     scan_kwargs = {
-        "FilterExpression": "#s = :running OR #s = :awaiting OR #s = :ni",
+        # A fix round lands on a run that is completed otherwise.
+        "FilterExpression": "#s = :running OR #s = :awaiting OR #s = :ni "
+        "OR (#s = :done AND local_landing > :none)",
         "ExpressionAttributeNames": {"#s": "status"},
         "ExpressionAttributeValues": {
             ":running": SWEPT_STATUSES[0],
             ":awaiting": SWEPT_STATUSES[1],
             ":ni": NEEDS_INPUT,
+            ":done": COMPLETED,
+            ":none": "",
         },
         "ProjectionExpression": (
             "team_id, run_id, created_at, updated_at, title, current_pass, pass_history, #s, "
@@ -886,6 +928,7 @@ def handler(event, context):
             "#round, pr_number, pr_url, error_message, #q, #w, #r, #oc, #notes, "
             "executor, local_state, lease_until, local_fallback_at, "
             "local_round, local_landing, local_landing_sends, local_landing_sent_at, "
+            "local_landing_epoch, lease_epoch, round_incomplete, "
             + ", ".join(WAIT_FIELDS)
         ),
     }
@@ -901,6 +944,12 @@ def handler(event, context):
         for item in resp.get("Items", []):
             updated = item.get("updated_at", item.get("created_at", ""))
             status = item.get("status", "")
+            if status == COMPLETED:
+                # Only its finished work is looked at: sent again, or Retry
+                # lands it.
+                if pending_landing(item) and not land_again(runs_table, item, now):
+                    leave_to_retry(runs_table, item, now)
+                continue
             if status == NEEDS_INPUT:
                 # Waiting on a person: never failed or completed here, only
                 # named when it names nothing, and reminded once.
@@ -1012,6 +1061,11 @@ def handler(event, context):
                     ":err": "CI did not conclude within 26h — finalized for human review (auto-cleanup)",
                 }
             )
+            if pending_landing(run):
+                # Its finished fix round never landed: Retry lands it.
+                names["#inc"] = INCOMPLETE_FIELD
+                update += ", #inc = :inc"
+                values[":inc"] = incomplete_record(run, pass_name, values[":now"])
         else:
             update = (
                 "SET #s = :new, status_run_id = :sri, run_ending = :run_ending, "

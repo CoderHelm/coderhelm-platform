@@ -187,6 +187,8 @@ pub struct McpRow {
     pub scope: String,
     /// The name shown: a connector's name on claude.ai, else `name`.
     pub label: String,
+    /// The repository it came with; empty for one of the person's own.
+    pub repo: String,
     /// Which group setup shows it in ([`McpScope::group`]).
     pub kind: runner_api::own_mcp::McpScope,
 }
@@ -270,7 +272,12 @@ impl Screen {
         policy: &runner_api::own_mcp::OwnMcpPolicy,
     ) -> Screen {
         for srv in &inv.servers {
-            if self.mcp.iter().any(|r| r.name == srv.name) {
+            let repo = crate::own_mcp::repo_word(srv);
+            if self
+                .mcp
+                .iter()
+                .any(|r| r.name == srv.name && r.repo == repo)
+            {
                 continue;
             }
             let (was, why) = runner_api::own_mcp::decide(srv, chosen, policy);
@@ -289,6 +296,7 @@ impl Screen {
                 locked,
                 scope: srv.scope_word(),
                 label: srv.shown().to_string(),
+                repo: repo.to_string(),
                 kind: srv.scope,
             });
         }
@@ -302,7 +310,7 @@ impl Screen {
             if r.kind != runner_api::own_mcp::McpScope::Project || !r.was {
                 continue;
             }
-            if let Some(why) = waits.get(&r.name) {
+            if let Some(why) = waits.get(&crate::own_mcp::bound_key(&r.repo, &r.name)) {
                 r.why = why.clone();
             }
         }
@@ -317,6 +325,8 @@ impl Screen {
             .map(|r| runner_api::own_mcp::McpChoice {
                 server: r.name.clone(),
                 on: r.on,
+                repo: r.repo.clone(),
+                ..Default::default()
             })
             .collect()
     }
@@ -500,6 +510,7 @@ pub fn setup_screen(
     }
     let mut screen = Screen::new(&rs, found, !cfg.choices_seen, this_machine_slots());
     let mut clones: Vec<(String, PathBuf)> = Vec::new();
+    let mut mine = runner_api::own_mcp::OwnMcpInventory::default();
     if rs.own_mcp.on {
         clones = screen
             .found
@@ -518,6 +529,7 @@ pub fn setup_screen(
         screen = screen
             .with_mcp(&inv, &rs.mcp, &rs.own_mcp)
             .with_waiting(&waits);
+        mine = inv;
     }
     let given = crate::setup_steps::take_flags(args, &mut screen.choices)?;
     let mut asked_os = false;
@@ -577,8 +589,22 @@ pub fn setup_screen(
         api.settings(&cfg.device_id, &patch)
             .map_err(|e| said(&e, "coderhelm setup"))?
     };
-    if let Err(why) = crate::own_mcp::keep_yes(&clones, &patch.mcp) {
+    if let Err(why) = crate::own_mcp::keep_yes(&clones, &patch.mcp, &saved.mcp) {
         println!("{why}");
+    }
+    if asking {
+        for s in crate::own_mcp::need_sign_in(&mine, &saved.mcp, &rs.own_mcp) {
+            let a = ask(&format!(
+                "Sign in to {} so runs can use it? Your browser opens. [Y/n] ",
+                s.shown()
+            ));
+            let yes = a.is_empty() || a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes");
+            match yes.then(|| crate::own_mcp::sign_in_listed(&clones, &s)) {
+                Some(Ok(())) => println!("{}: signed in for runs.", s.name),
+                Some(Err(why)) => println!("{why} Runs go on without it until then."),
+                None => println!("Later: coderhelm settings mcp"),
+            }
+        }
     }
     // Each picked clone, as this machine's way to run its repo, unless
     // the person already chose one.
@@ -1177,7 +1203,7 @@ fn edit_settings(
                 Ok(saved) => {
                     let mut lines = Vec::new();
                     let clones = crate::own_mcp::known_clones(&std::collections::BTreeMap::new());
-                    lines.extend(crate::own_mcp::keep_yes(&clones, &patch.mcp).err());
+                    lines.extend(crate::own_mcp::keep_yes(&clones, &patch.mcp, &saved.mcp).err());
                     for set in SETTINGS {
                         let (a, b) = (
                             choices::value_words(&rs.choices, set.key),
@@ -1188,7 +1214,11 @@ fn edit_settings(
                         }
                     }
                     for c in &patch.mcp {
-                        lines.push(format!("{}: {}", c.server, if c.on { "on" } else { "off" }));
+                        lines.push(format!(
+                            "{}: {}",
+                            c.shown(),
+                            if c.on { "on" } else { "off" }
+                        ));
                     }
                     for r in screen.own.iter().filter(|r| r.on != r.was) {
                         lines.push(format!("{}: {}", r.name, if r.on { "on" } else { "off" }));
@@ -1385,6 +1415,8 @@ mod tests {
             why: why.into(),
             label: String::new(),
             state: None,
+            left_out: String::new(),
+            look: String::new(),
         };
         let inv = OwnMcpInventory {
             servers: vec![
@@ -1408,17 +1440,20 @@ mod tests {
             vec![runner_api::own_mcp::McpChoice {
                 server: "design-tokens".into(),
                 on: true,
+                ..Default::default()
             }]
         );
         s.mcp[0].on = false;
         assert!(s.mcp_changes().contains(&runner_api::own_mcp::McpChoice {
             server: "aws-readonly".into(),
             on: false,
+            ..Default::default()
         }));
         // A choice the person made before stays as they made it.
         let chosen = [runner_api::own_mcp::McpChoice {
             server: "aws-readonly".into(),
             on: false,
+            ..Default::default()
         }];
         let s2 = Screen::new(&rs(&[], &[]), vec![], true, 1).with_mcp(
             &inv,
@@ -1464,7 +1499,7 @@ mod tests {
         let srv = |name: &str, scope: McpScope| OwnServer {
             name: name.into(),
             scope,
-            repo: String::new(),
+            repo: "larkspur/checkout".into(),
             transport: McpTransport::Stdio,
             tools: vec![],
             listed: false,
@@ -1472,6 +1507,8 @@ mod tests {
             why: "you use it in this repo".into(),
             label: String::new(),
             state: None,
+            left_out: String::new(),
+            look: String::new(),
         };
         let inv = OwnMcpInventory {
             servers: vec![
@@ -1480,7 +1517,10 @@ mod tests {
             ],
         };
         let waits = ["tokens", "docs"]
-            .map(|n| (n.to_string(), "approve it again".to_string()))
+            .map(|n| {
+                let key = crate::own_mcp::bound_key("larkspur/checkout", n);
+                (key, "approve it again".to_string())
+            })
             .into();
         let mut s = Screen::new(&rs(&[], &[]), vec![], true, 1)
             .with_mcp(&inv, &[], &OwnMcpPolicy::default())
@@ -1491,7 +1531,8 @@ mod tests {
         s.mcp[0].on = false;
         let off = McpChoice {
             server: "tokens".into(),
-            on: false,
+            repo: "larkspur/checkout".into(),
+            ..Default::default()
         };
         assert_eq!(s.mcp_changes(), vec![off]);
     }

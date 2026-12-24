@@ -2096,7 +2096,7 @@ def invoke_worker(env, payload):
 # release's signature still being checked) passes by itself within minutes;
 # a check that didn't finish is started again; only a model the release
 # calls that was refused needs a person, and is told once.
-CHECK_PENDING = "waiting for the release check; trying again next hour"
+CHECK_PENDING = "waiting for the release check, which takes a few minutes"
 CHECK_STALLED = "the release check didn't finish; starting it again, trying again next hour"
 CHECK_REFUSED = "a model this release calls was refused; checking again daily"
 
@@ -2114,6 +2114,32 @@ def check_hold(record, version):
     if record.get("pending"):
         return "pending", CHECK_PENDING
     return None
+
+
+CHECK_WAIT = "check_wait"  # UPDATE_STATE: the release an hourly check would install but for its release check
+
+
+def wait_for_check(store, version):
+    """Remembers the release that only waits for its release check, so the
+    poll carries it on (check_passed); None forgets it."""
+    state = store.get("UPDATE_STATE", {}) or {}
+    if state.get(CHECK_WAIT) == version:
+        return
+    if version:
+        state[CHECK_WAIT] = version
+    else:
+        state.pop(CHECK_WAIT)
+    store.put("UPDATE_STATE", state)
+
+
+def check_passed(store, now):
+    """True when the release the last hourly check waited for has been
+    verified since. The check then runs again at the next poll, minutes
+    later: an hour later a newer release could be out, whose own check
+    would hold the update again."""
+    state = store.get("UPDATE_STATE", {}) or {}
+    version = state.get(CHECK_WAIT)
+    return bool(version) and not running(state, now) and bool(verified_manifest(store, version)[0])
 
 
 def blocking(record, version):
@@ -6845,6 +6871,15 @@ def handle(event, env, store, now, fetch=fetch_releases, probe=None, hint=None, 
         rel = releases_cached(store, repo, ts, fetch, max_age, newer=known, gap=gap)
         latest, behind = offer(store, rel, settings, current, ts, known)
         return rel, latest, behind
+
+    def after_check():
+        """The hourly check again, once the release check it waited for passed."""
+        try:
+            if check_passed(store, now):
+                handle({"action": "tick"}, env, store, now, fetch=fetch, probe=probe, hint=hint, health=health)
+        except Exception as e:  # noqa: BLE001  the next poll tries again
+            logger.warning(f"update not carried on after its release check: {e}")
+
     if action in ("tick", "status", "update_now", "model_check", "native_poll", "domain_status") and ((store.get("UPDATE_STATE", {}) or {}).get("verifying") or {}).get("claim"):
         confirm_check(store, env, now, probe)
     state = store.get("UPDATE_STATE", {})
@@ -7137,6 +7172,7 @@ def handle(event, env, store, now, fetch=fetch_releases, probe=None, hint=None, 
             w = watch_step(store, env, now, health)
             if w:
                 out = dict(out, health_watch=w)
+            after_check()
         return out
 
     if action == "native_poll":
@@ -7150,6 +7186,7 @@ def handle(event, env, store, now, fetch=fetch_releases, probe=None, hint=None, 
             logger.warning(f"waiting update not followed: {e}")
         # The release just installed: probed and watched, rolled back when it fails.
         w = watch_step(store, env, now, health)
+        after_check()
         return dict(out, health_watch=w) if w else out
 
     if action == "domain_set":
@@ -7182,6 +7219,7 @@ def handle(event, env, store, now, fetch=fetch_releases, probe=None, hint=None, 
             d = decide(now, settings, current, rel, state, mc, last_install=last_install_at(store))
             if stalled and d.get("check") == "pending":
                 d = dict(d, reason=CHECK_STALLED, check="stalled")
+        wait_for_check(store, d["version"] if settings["auto"] and d.get("check") in ("pending", "stalled") else None)
         if d["action"] in ("notify", "update") and state.get("notified_version") != d.get("version"):
             # Seen once. No email: Settings, System shows a new release
             # (a major one too), and the digest sums them up.
@@ -7196,6 +7234,7 @@ def handle(event, env, store, now, fetch=fetch_releases, probe=None, hint=None, 
                 # Only a refused model is told (once); a check still running is a wait.
                 notify_blocked(store, env, mc)
                 d = {"action": "none", "version": d["version"], "reason": hold[1], "check": hold[0]}
+                wait_for_check(store, d["version"] if hold[0] in ("pending", "stalled") else None)
             else:
                 try:
                     started = begin(store, env, now, d["version"], "auto", "update", scheduled=True) or {}

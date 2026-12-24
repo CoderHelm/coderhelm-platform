@@ -3149,12 +3149,14 @@ fn landing_to_retry(
     status: &str,
 ) -> Option<common::local_runs::LandMessage> {
     let rec = common::local_runs::store::RunRecord::from_item(item);
-    let ended = status == common::run_status::FAILED
-        || (status == common::run_status::COMPLETED
-            && common::run_round::Incomplete::from_item(item).is_some());
-    let here = rec.executor == common::local_runs::api::machines::Executor::Local;
+    // A fix round lands on a run that is done otherwise.
+    let ended = [common::run_status::FAILED, common::run_status::COMPLETED].contains(&status);
+    let theirs = rec.state == Some(common::local_runs::api::machines::LocalState::TakenOver);
+    // On its way to its branch, or to the cloud with the run.
+    let moving = rec.executor == common::local_runs::api::machines::Executor::Cloud;
     let landing = rec.landing.clone()?;
-    (ended && here && common::local_runs::landing::of_this_round(&rec, &landing)).then_some(landing)
+    let ours = moving || common::local_runs::landing::of_this_round(&rec, &landing);
+    (ended && ours && !theirs).then_some(landing)
 }
 
 /// Puts the run back to work and sends its landing again. The write finds the
@@ -3174,7 +3176,13 @@ async fn retry_landing(
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(&claims.team_id))
         .key("run_id", attr_s(run_id))
-        .condition_expression("#s = :from AND local_landing = :landing")
+        .condition_expression("#s = :from AND local_landing = :landing AND lease_epoch = :epoch")
+        .expression_attribute_values(
+            ":epoch",
+            item.get("lease_epoch")
+                .cloned()
+                .unwrap_or_else(|| AttributeValue::N("0".into())),
+        )
         .update_expression(
             "SET #s = :s, status_run_id = :sri, updated_at = :t, local_state = :checking, \
              local_landing_sends = :zero, local_landing_sent_at = :now \
@@ -3429,11 +3437,7 @@ pub(crate) async fn retry_message_as(
         .and_then(|v| v.as_s().ok())
         .map(|s| s.as_str())
         .unwrap_or("github");
-    let source = match ticket_source {
-        "jira" => TicketSource::Jira,
-        "alert" => TicketSource::Alert,
-        _ => TicketSource::Github,
-    };
+    let source = TicketSource::parse(ticket_source);
 
     let ticket_id = item
         .get("ticket_id")
@@ -3451,7 +3455,7 @@ pub(crate) async fn retry_message_as(
     };
 
     // For Jira, restore the ticket body from the run record (GitHub re-fetches from API)
-    let body = if matches!(source, TicketSource::Jira | TicketSource::Alert) {
+    let body = if source.keeps_body() {
         item.get("ticket_body")
             .and_then(|v| v.as_s().ok())
             .map(|s| s.to_string())
@@ -3492,6 +3496,7 @@ pub(crate) async fn retry_message_as(
         merged_note: super::trigger_gate::retry_note(item),
         attempt: None,
         voyage_item: common::voyage_run::voyage_item_of(item),
+        origin: common::start_work::origin_of(item),
         ..Default::default()
     };
     // The run routes as the one it follows did: its assignee, an unsettled
@@ -3820,11 +3825,7 @@ pub async fn reset_and_rerun(
         .and_then(|v| v.as_s().ok())
         .map(|s| s.as_str())
         .unwrap_or("github");
-    let source = match ticket_source {
-        "jira" => TicketSource::Jira,
-        "alert" => TicketSource::Alert,
-        _ => TicketSource::Github,
-    };
+    let source = TicketSource::parse(ticket_source);
     let ticket_id = item
         .get("ticket_id")
         .and_then(|v| v.as_s().ok())
@@ -3843,7 +3844,7 @@ pub async fn reset_and_rerun(
     } else {
         (parts[0].to_string(), parts[1].to_string())
     };
-    let body = if matches!(source, TicketSource::Jira | TicketSource::Alert) {
+    let body = if source.keeps_body() {
         item.get("ticket_body")
             .and_then(|v| v.as_s().ok())
             .map(|s| s.to_string())
@@ -3881,6 +3882,7 @@ pub async fn reset_and_rerun(
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default(),
         voyage_item: common::voyage_run::voyage_item_of(item),
+        origin: common::start_work::origin_of(item),
         ..Default::default()
     };
     // Start over routes as the run it replaces: without its assignee the
