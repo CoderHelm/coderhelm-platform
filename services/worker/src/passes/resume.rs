@@ -1872,6 +1872,15 @@ pub async fn run(
         .unwrap_or(&String::new())
         .clone();
 
+    // The run is its person's: the checks are looked at once it goes on, and
+    // nothing here sets its status meanwhile.
+    if matches!(status.as_str(), "awaiting_ci" | "running") {
+        let again = crate::models::WorkerMessage::Resume(msg.clone());
+        if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await {
+            return Ok(());
+        }
+    }
+
     // A person's Retry sent the run back to its red check: the fix loop
     // counts its cycles afresh, once. What the earlier fixes learned stays.
     if status == "awaiting_ci" && run_record.contains_key(run_round::RETRY_RED_CI_FIELD) {
@@ -1951,12 +1960,6 @@ pub async fn run(
             );
             return Ok(());
         }
-    }
-
-    // The run is its person's: the checks are looked at once it goes on.
-    let again = crate::models::WorkerMessage::Resume(msg.clone());
-    if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await {
-        return Ok(());
     }
 
     // ONE PLATFORM WRITER PER RUN: take the writer slot NOW — before ANY branch
@@ -14255,7 +14258,11 @@ pub(crate) async fn claim_waiting(state: &WorkerState, team_id: &str, run_id: &s
             "SET #s = :new_s, status_run_id = :sri, current_pass = :cp, updated_at = :t \
              REMOVE #given",
         )
-        .condition_expression("#s = :expected")
+        .condition_expression(format!(
+            "#s = :expected AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#given", common::local_runs::given::BRANCH)
         .expression_attribute_values(":expected", attr_s("awaiting_ci"))
@@ -14271,15 +14278,10 @@ pub(crate) async fn claim_waiting(state: &WorkerState, team_id: &str, run_id: &s
         .is_ok()
 }
 
-/// Sends a round's own resume, not a check on CI: whether the queue has it.
+/// Sends a round's own resume, or one that waited (`local_run::fix_route`),
+/// not another check on CI: whether the queue has it.
 pub(crate) async fn resume_round(state: &WorkerState, msg: &ResumeMessage, delay: u64) -> bool {
     send_resume_message(state, msg, delay).await
-}
-
-/// Sends a resume again after `delay_seconds`: the cloud runs a fix round
-/// a person's machine didn't take (`local_run::fix_route`).
-pub(crate) async fn resume_again(state: &WorkerState, msg: &ResumeMessage, delay_seconds: i32) {
-    send_delayed_resume(state, msg, delay_seconds).await
 }
 
 #[cfg(test)]

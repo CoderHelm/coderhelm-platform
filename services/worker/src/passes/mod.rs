@@ -1569,7 +1569,7 @@ pub mod plan_sync;
 pub mod plugins;
 mod pr;
 pub mod pr_care;
-mod pr_holder;
+pub(crate) mod pr_holder;
 pub mod pr_notify;
 pub mod pr_outcomes;
 pub mod pr_records;
@@ -1773,7 +1773,7 @@ pub async fn orchestrate_ticket(
     if is_continuation {
         // Its person took it over: the run goes on when they give it back,
         // with a step of its own.
-        if local_run::fix_route::taken_over(state, &msg.team_id, &run_id).await {
+        if local_run::fix_route::taken_over(state, &msg.team_id, &run_id).await? {
             info!(run_id, "The run is its person's: this step doesn't start");
             return Ok(());
         }
@@ -11123,9 +11123,11 @@ async fn resume_run_to_running(state: &WorkerState, team_id: &str, run_id: &str)
         .update_expression("SET #s = :r, status_run_id = :sri, updated_at = :t REMOVE github_wait")
         // Nor a run the guard stopped: a step already queued doesn't undo it.
         .condition_expression(format!(
-            "attribute_exists(run_id) AND attribute_not_exists(guard_open) AND {}",
-            common::run_status::not_ended("#s")
+            "attribute_exists(run_id) AND attribute_not_exists(guard_open) AND {} AND {}",
+            common::run_status::not_ended("#s"),
+            common::local_runs::store::NOT_TAKEN
         ))
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
         .expression_attribute_names("#s", "status")
         .expression_attribute_values(":r", attr_s("running"))
         .expression_attribute_values(
@@ -16217,14 +16219,45 @@ pub(crate) fn retry_checkpoint(prev: Option<(String, String, u8)>) -> Option<(St
     })
 }
 
-/// How the pull requests from a branch ended, when nothing goes on from it:
-/// one was merged, or one that isn't CoderHelm's own was closed.
-fn branch_is_over(closed: &[serde_json::Value]) -> Option<&'static str> {
-    if closed.iter().any(|p| p["merged_at"].is_string()) {
+/// How the pull request with the branch's commits ended, when nothing goes on
+/// from them: merged, or closed when it isn't CoderHelm's own. `head` is the
+/// branch's commit: an older pull request says nothing about newer ones.
+fn branch_is_over(closed: &[serde_json::Value], head: &str) -> Option<&'static str> {
+    let mut of = closed
+        .iter()
+        .filter(|p| !head.is_empty() && p["head"]["sha"] == head);
+    if of.clone().any(|p| p["merged_at"].is_string()) {
         return Some("merged");
     }
     let own = |p: &serde_json::Value| is_own_login(p["user"]["login"].as_str().unwrap_or(""));
-    closed.iter().any(|p| !own(p)).then_some("closed")
+    of.any(|p| !own(p)).then_some("closed")
+}
+
+/// [`branch_is_over`] as GitHub says now. A branch with an open pull request
+/// isn't over, and one GitHub says nothing about is kept.
+async fn how_it_ended(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> Option<&'static str> {
+    let read = async {
+        if github
+            .find_open_pr_for_branch(owner, repo, branch)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let head = github.get_ref(owner, repo, branch).await?;
+        let closed = github.closed_pulls_from(owner, repo, branch).await?;
+        Ok(branch_is_over(&closed, &head))
+    };
+    let read: Result<_, Box<dyn std::error::Error + Send + Sync>> = read.await;
+    read.unwrap_or_else(|e| {
+        warn!(branch, error = %e, "Retry: the branch's pull requests couldn't be read; its work is kept");
+        None
+    })
 }
 
 /// A Retry (`resume_from`) of a run that has work on a branch: that run's
@@ -16251,13 +16284,9 @@ async fn inherited_checkpoint(
     }
     // What was coded on it is in the base already, or its owner put it away.
     if last == "implement_started" {
-        let closed = github
-            .closed_pulls_from(&msg.repo_owner, &msg.repo_name, &branch)
-            .await
-            .unwrap_or_default();
-        if let Some(how) = branch_is_over(&closed) {
+        if let Some(how) = how_it_ended(github, &msg.repo_owner, &msg.repo_name, &branch).await {
             let line = format!(
-                "Retry: the pull request from `{branch}` was {how}, so this run starts on a new branch."
+                "Retry: the pull request from `{branch}` was {how}, so this run doesn't go on from it."
             );
             add_progress_note(state, &msg.team_id, run_id, &line).await;
             return None;
@@ -17892,15 +17921,20 @@ mod retry_resume_tests {
     fn a_branch_is_over_when_merged_or_when_its_owner_closed_it() {
         use super::branch_is_over;
         use serde_json::json;
-        let pull = |login: &str, merged: Option<&str>| json!({"user": {"login": login}, "merged_at": merged});
-        assert_eq!(branch_is_over(&[]), None);
-        assert_eq!(branch_is_over(&[pull("coderhelm[bot]", None)]), None);
-        let merged = pull("coderhelm[bot]", Some("2030-01-02T00:00:00Z"));
-        assert_eq!(branch_is_over(&[merged]), Some("merged"));
+        let pull = |login: &str, merged: Option<&str>, head: &str| json!({"user": {"login": login}, "merged_at": merged, "head": {"sha": head}});
+        let at = Some("2030-01-02T00:00:00Z");
+        assert_eq!(branch_is_over(&[], "a1"), None);
+        let own = "coderhelm[bot]";
+        assert_eq!(branch_is_over(&[pull(own, None, "a1")], "a1"), None);
+        assert_eq!(branch_is_over(&[pull(own, at, "a1")], "a1"), Some("merged"));
+        let theirs = pull("bo-lindqvist", None, "a1");
         assert_eq!(
-            branch_is_over(&[pull("bo-lindqvist", None)]),
+            branch_is_over(std::slice::from_ref(&theirs), "a1"),
             Some("closed")
         );
+        // Commits that came after them aren't in either.
+        assert_eq!(branch_is_over(&[pull(own, at, "a1"), theirs], "b2"), None);
+        assert_eq!(branch_is_over(&[pull(own, at, "")], ""), None);
     }
 
     /// The run that did all 24 tasks and stopped when GitHub refused its

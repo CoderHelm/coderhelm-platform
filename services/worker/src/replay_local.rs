@@ -2175,6 +2175,26 @@ fn a_retry_goes_on_from_the_commits_that_were_given_back() {
     });
 }
 
+/// A comment of `id` on the run's pull request, as the webhook sends it.
+fn comment_on(r: &Replay, id: u64) -> common::messages::FeedbackMessage {
+    serde_json::from_value(json!({"team_id": TEAM, "run_id": r.run,
+        "installation_id": 7, "repo_owner": "fernway", "repo_name": "shop",
+        "pr_number": 1, "review_id": id, "review_body": "Say it shorter.",
+        "comments": [], "trigger_author": "bo-lindqvist"}))
+    .unwrap()
+}
+
+/// The comments sent on since the queue held `from` messages.
+fn reviews_sent(r: &Replay, from: usize) -> Vec<u64> {
+    r.aws.store.sent()[from..]
+        .iter()
+        .filter_map(|b| match serde_json::from_str(b) {
+            Ok(WorkerMessage::Feedback(m)) => Some(m.review_id),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A comment on the pull request while a person has the run, and another
 /// between their give-back and its start: neither takes the run from them,
 /// nothing is written on the branch, and both come after the given-back
@@ -2186,19 +2206,14 @@ fn comments_wait_while_a_person_has_the_run() {
     deep(|| async {
         let mut r = Replay::new().await;
         let branch = r.given_back_by_branch(NOTED).await;
-        let comment = |id: u64| -> common::messages::FeedbackMessage {
-            serde_json::from_value(json!({"team_id": TEAM, "run_id": r.run,
-                "installation_id": 7, "repo_owner": "fernway", "repo_name": "shop",
-                "pr_number": 1, "review_id": id, "review_body": "Say it shorter.",
-                "comments": [], "trigger_author": "bo-lindqvist"}))
-            .unwrap()
-        };
+        let comment = |id: u64| comment_on(&r, id);
         let round = WorkerMessage::Feedback(comment(1));
         let key = Tables::blob_key(TEAM, &r.run, 1, "message");
         r.tables().put_blob(&key, &round).await.unwrap();
         let sets = [
             ("local_round_kind", text("human_review")),
             ("local_state", text("taken_over")),
+            ("local_taken_over_at", text("2030-01-02T00:00:00Z")),
             ("status", text("needs_input")),
             (given::BRANCH, text("")),
         ];
@@ -2212,6 +2227,8 @@ fn comments_wait_while_a_person_has_the_run() {
         assert_eq!(row["local_state"], json!("taken_over"), "{}", r.story());
         assert_eq!(row["executor"], json!("local"), "{}", r.story());
         assert_eq!(r.story().matches("waits until the run goes on").count(), 1);
+        // Who wrote it is answered once for this takeover.
+        assert_eq!(row["local_told_waiting"], row["local_taken_over_at"]);
 
         // Given back, and its start hasn't come yet.
         let sets = [
@@ -2228,17 +2245,83 @@ fn comments_wait_while_a_person_has_the_run() {
         assert_eq!(now, at, "nothing was written on the branch");
 
         tick::run(&r.state, r.given()).await.unwrap();
-        let after = r.aws.store.sent();
-        let reviews: Vec<u64> = after[sent..]
-            .iter()
-            .filter_map(|b| match serde_json::from_str(b) {
-                Ok(WorkerMessage::Feedback(m)) => Some(m.review_id),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(reviews, [1, 2, 3], "{}", r.whole_story());
+        assert_eq!(reviews_sent(&r, sent), [1, 2, 3], "{}", r.whole_story());
         assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
         assert_eq!(r.row()[given::BRANCH], json!(""), "{}", r.whole_story());
+    });
+}
+
+/// A run that was coding goes on with a step of its own: what was said
+/// meanwhile comes once that step is over, or once the run ended without
+/// it, and stays on the run while the queue refuses it.
+#[test]
+fn comments_come_after_the_given_back_step() {
+    use crate::passes::{feedback, local_run::tick};
+    use common::local_runs::given;
+    deep(|| async {
+        for (starts, ends) in [(true, "awaiting_ci"), (false, "failed")] {
+            let mut r = Replay::new().await;
+            r.given_back_by_branch(NOTED).await;
+            let sent = r.aws.store.sent().len();
+            for id in [2, 3] {
+                let m = comment_on(&r, id);
+                feedback::run(&r.state, m).await.unwrap();
+            }
+            if starts {
+                tick::run(&r.state, r.given()).await.unwrap();
+                assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
+                assert_eq!(r.row()[given::BRANCH], json!(""), "{}", r.whole_story());
+                // The next look finds the step still at it.
+                tick::run(&r.state, r.given()).await.unwrap();
+                assert_eq!(reviews_sent(&r, sent), Vec::<u64>::new());
+            }
+            let sets = [("status", text(ends))];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            let queue = std::mem::take(&mut r.state.config.feedback_queue_url);
+            assert!(tick::run(&r.state, r.given()).await.is_err(), "{ends}");
+            r.state.config.feedback_queue_url = queue;
+            tick::run(&r.state, r.given()).await.unwrap();
+            assert_eq!(reviews_sent(&r, sent), [2, 3], "{ends}");
+            tick::run(&r.state, r.given()).await.unwrap();
+            assert_eq!(reviews_sent(&r, sent), [2, 3], "{ends}: once");
+        }
+    });
+}
+
+/// The machine's finished work landed, checked there. Its person took the
+/// run over, pushed one more commit and gave it back: the cloud checks what
+/// is on the branch now.
+#[test]
+fn a_commit_after_finished_work_is_checked_in_the_cloud() {
+    use crate::passes::local_run::{machine_checks, tick};
+    use common::local_runs::given;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+        assert!(machine_checks::load(&r.state, TEAM, &r.run).await.is_some());
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        let more = "export const more = 1;\n";
+        let _ = r
+            .git
+            .lock()
+            .unwrap()
+            .somebody_writes(&branch, "src/cart/more.ts", more);
+        let sets = [
+            ("local_state", text("running")),
+            ("status", text("running")),
+            (given::BRANCH, text(&branch)),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        r.taken = r.aws.store.sent().len();
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert!(machine_checks::load(&r.state, TEAM, &r.run).await.is_none());
+        let step = r.next();
+        r.step(step).await;
+        assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
+        let kept = r.git.lock().unwrap().read(&branch, "src/cart/more.ts");
+        assert_eq!(kept.as_deref(), Some(more), "{}", r.whole_story());
     });
 }
 
@@ -2284,7 +2367,7 @@ fn finished_work_given_back_unchanged_is_not_coded_again() {
         r.reach_the_code().await;
         r.machine_sends(1, NOTED, Some(all_passed())).await;
         let kept = crate::passes::load_checkpoint(&r.state, TEAM, &r.run).await;
-        let (pass, branch, _) = kept.clone().expect("the landed work is kept");
+        let (pass, branch, _) = kept.expect("the landed work is kept");
         assert_ne!(pass, "implement_started", "{}", r.whole_story());
         let sets = [
             ("local_state", text("running")),
@@ -2296,7 +2379,8 @@ fn finished_work_given_back_unchanged_is_not_coded_again() {
         tick::run(&r.state, r.given()).await.unwrap();
         assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
         let after = crate::passes::load_checkpoint(&r.state, TEAM, &r.run).await;
-        assert_eq!(after, kept, "{}", r.whole_story());
+        let done = Some(("implement".to_string(), branch, 0));
+        assert_eq!(after, done, "{}", r.whole_story());
     });
 }
 
@@ -2382,7 +2466,10 @@ fn cleanups_leave_what_a_person_has() {
         let branch = r.given_back_by_branch(NOTED).await;
         let on = [
             ("team_repo", text(&format!("{TEAM}#fernway/shop"))),
-            ("pr_urls", text("https://github.com/fernway/shop/pull/1")),
+            (
+                "pr_number",
+                aws_sdk_dynamodb::types::AttributeValue::N("1".into()),
+            ),
             ("status", text("needs_input")),
         ];
         r.tables().set_run(TEAM, &r.run, &on).await.unwrap();
@@ -2403,10 +2490,34 @@ fn cleanups_leave_what_a_person_has() {
             let open = [("status", text("needs_input"))];
             r.tables().set_run(TEAM, &r.run, &open).await.unwrap();
         }
+        // Also the pull request in the run's second repository.
+        let list = |urls: &[&str]| {
+            let urls = urls.iter().map(|u| text(u)).collect();
+            aws_sdk_dynamodb::types::AttributeValue::L(urls)
+        };
+        let shop = "https://github.com/fernway/shop/pull/1";
+        let mail = "https://github.com/fernway/mail/pull/1";
+        let sets = [
+            ("local_state", text("taken_over")),
+            (
+                "status_run_id",
+                common::run_ending::working(common::run_ending::Working::AwaitingCi, &r.run)
+                    .sri_attr(),
+            ),
+            ("pr_urls", list(&[shop, mail])),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let second = stale_prs::held_by_coderhelm(&r.state, TEAM, "fernway", "mail", 1).await;
+        assert!(second.is_some_and(|w| w.contains("has its run")));
+        assert!(pr_holder::keeps_branch(&r.state, TEAM, "fernway/mail", 1).await);
         // It went on: it is cleaned up like any other.
         let sets = [("local_state", text("")), (given::BRANCH, text(""))];
         r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
         assert_eq!(held().await, None);
         assert!(!keeps().await);
+        // When its runs can't be looked up, nothing is closed or deleted.
+        r.aws.store.fail_index("runs", "repo-index");
+        assert!(held().await.is_some_and(|w| w.contains("couldn't be read")));
+        assert!(keeps().await);
     });
 }

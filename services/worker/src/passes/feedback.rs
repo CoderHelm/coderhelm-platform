@@ -2105,7 +2105,11 @@ Rules:
             // A held round stays on the record (round::hold) until it lands.
             if held.is_empty() { ", #inc" } else { "" }
         ))
-        .condition_expression(common::run_status::not_ended("#s"))
+        .condition_expression(format!(
+            "{} AND {}",
+            common::run_status::not_ended("#s"),
+            common::local_runs::store::NOT_TAKEN
+        ))
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#err", "error")
         // The round finished.
@@ -2117,6 +2121,10 @@ Rules:
     }
     let update = update
         .ended_values()
+        .expression_attribute_values(
+            ":taken",
+            aws_sdk_dynamodb::types::AttributeValue::S(common::local_runs::store::TAKEN.into()),
+        )
         .expression_attribute_values(
             ":ti",
             aws_sdk_dynamodb::types::AttributeValue::N(usage.input_tokens.to_string()),
