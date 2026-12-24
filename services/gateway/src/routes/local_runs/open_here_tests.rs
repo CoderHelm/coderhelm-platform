@@ -237,3 +237,49 @@ async fn presses_are_limited() {
     // Two minutes' worth at the most, however the clock falls.
     assert!(limited >= 5, "{limited}");
 }
+
+#[tokio::test]
+async fn give_it_back_is_offered_only_when_the_branch_can_take_the_work() {
+    let (f, mut state) = setup().await;
+    std::sync::Arc::get_mut(&mut state)
+        .expect("nobody else has the state")
+        .config
+        .worker_function_name = "worker".into();
+    let (tok, _) = claimed(&f, &state, "RUNO6").await;
+    poll(&state, &tok, able()).await;
+    let (s, v) = press(&state, "RUNO6").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let mut b = keeping("RUNO6");
+    b.can.push(CAN_GIVE_BACK_BY_BRANCH.into());
+    poll(&state, &tok, b).await;
+    let way = |v: Value| v["claude"]["give_back"].as_str().unwrap_or("").to_string();
+
+    // No branch the server could take it from.
+    assert_eq!(way(page(&state, PRIYA, "RUNO6").await), "not");
+
+    tables(&state)
+        .set_run(
+            TEAM,
+            "RUNO6",
+            &[
+                ("local_branch", AttributeValue::S("shop-500-runo6".into())),
+                ("base_branch", AttributeValue::S("main".into())),
+            ],
+        )
+        .await
+        .unwrap();
+    let key = common::local_runs::store::Tables::blob_key(TEAM, "RUNO6", 0, "ticket");
+    tables(&state)
+        .put_blob(&key, &json!({"ticket_id": "SHOP-500"}))
+        .await
+        .unwrap();
+    // The worker that runs now doesn't go on from such a branch.
+    assert_eq!(way(page(&state, PRIYA, "RUNO6").await), "not");
+    f.store
+        .set_worker_takes(&[common::local_runs::given::TAKES]);
+    assert_eq!(way(page(&state, PRIYA, "RUNO6").await), "branch");
+
+    // A runner that can't do it keeps the page honest too.
+    poll(&state, &tok, keeping("RUNO6")).await;
+    assert_eq!(way(page(&state, PRIYA, "RUNO6").await), "not");
+}

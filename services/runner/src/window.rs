@@ -197,6 +197,12 @@ impl Seat {
     pub fn step(&mut self, step: Step) {
         self.step = step;
         self.write(false);
+        // Back in Claude: what the page asked for was answered with that.
+        if step == Step::Claude {
+            if let Some(p) = file(&self.run_id, "back") {
+                home::remove(&p);
+            }
+        }
     }
 
     /// The person is done in this window, one way or the other.
@@ -492,7 +498,10 @@ pub fn cmd_asked() -> i32 {
     };
     match crate::take_session::open(&run, crate::take_session::From::Command) {
         crate::take_session::Outcome::NotOpened(why) => {
-            remember(&run, |k| k.why = Some(NoWindow::Failed));
+            // Open in another window is open.
+            if seated(&run).is_none() {
+                remember(&run, |k| k.why = Some(NoWindow::Failed));
+            }
             log::event("window_not_opened", &[("run", &run), ("why", &why)]);
             1
         }

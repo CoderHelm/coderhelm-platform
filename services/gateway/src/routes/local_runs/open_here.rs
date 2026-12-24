@@ -236,11 +236,6 @@ pub async fn asked_open(state: &AppState, d: &Device, handed: &[String]) -> Vec<
     out
 }
 
-/// Whether this server can take the run's work back from its branch.
-fn takes_branch(_item: &Item, _rec: &RunRecord) -> bool {
-    false
-}
-
 /// The run page's "in Claude Code" part: for the person whose machine has
 /// the run, and nobody else. `None` leaves the page as it was.
 pub async fn view(
@@ -251,6 +246,7 @@ pub async fn view(
     rec: &RunRecord,
 ) -> Option<ClaudeHere> {
     let taken = rec.state == Some(LocalState::TakenOver);
+    let planning = rec.kind == runner_api::run::RoundKind::Plan;
     let id = if taken {
         if text(item, "local_taken_over_by") != claims.sub {
             return None;
@@ -286,6 +282,7 @@ pub async fn view(
             why: None,
             back_asked: false,
             give_back: GiveBackWay::Older,
+            planning,
         });
     };
     let why_not = cant(&d, now());
@@ -306,11 +303,14 @@ pub async fn view(
         back_asked: copy.as_ref().is_some_and(|c| c.back_asked),
         give_back: if !can(&d, CAN_OPEN_CLAUDE) {
             GiveBackWay::Older
-        } else if can(&d, CAN_GIVE_BACK_BY_BRANCH) && takes_branch(item, rec) {
+        } else if can(&d, CAN_GIVE_BACK_BY_BRANCH)
+            && super::by_branch::page_offers(state, team, rec, item).await
+        {
             GiveBackWay::Branch
         } else {
             GiveBackWay::Not
         },
+        planning,
     };
     if !taken {
         return Some(v);

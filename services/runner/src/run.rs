@@ -1910,6 +1910,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // What the person at this machine told it, before the server does.
         let mut at_once: Vec<String> = Vec::new();
         for o in crate::orders::take(&c.run_id) {
+            if o == crate::orders::Order::HandOver {
+                kill_group(&mut child, STOP_GRACE);
+                stopped = Some(End::new(Outcome::Stopped, "R-HANDED-OVER", None));
+                break;
+            }
             let mut slot = input.lock().unwrap_or_else(|e| e.into_inner());
             let open = !turns.closed && !asked;
             match (o, slot.as_mut()) {
@@ -1949,6 +1954,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 }
                 _ => {}
             }
+        }
+        if stopped.is_some() {
+            break;
         }
         // What people told the run: one more user turn for the session,
         // which Claude reads at its next step.
@@ -2230,12 +2238,14 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         home::remove(&home::runs_state_dir().join(&c.run_id));
         home::remove(&scratch);
         crate::handover::send_copy(&ctx.api, &ctx.device_id, &h);
-        crate::handover::open_copy(&worktree);
-        let _ = crate::notify::show(
-            &format!("{} is yours now", b.ticket_key),
-            &format!("Its copy is open. Go on with: {}", h.resume),
-            "",
-        );
+        // Taken over in a terminal here, Claude opens there by itself.
+        if crate::take_session::guard(&c.run_id).is_some() {
+            let _ = crate::notify::show(
+                &format!("{} is yours now", b.ticket_key),
+                "Its copy is on this machine. Open CoderHelm in a terminal: it is on top of the list, under With you.",
+                "",
+            );
+        }
         return End::new(Outcome::Stopped, "R-HANDED-OVER", None);
     }
     clean_session(&parser.session_id);

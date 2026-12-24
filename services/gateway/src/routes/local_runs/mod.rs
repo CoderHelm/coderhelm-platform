@@ -13,6 +13,9 @@ mod asks_tests;
 pub mod brain;
 #[cfg(test)]
 mod brain_tests;
+mod by_branch;
+#[cfg(test)]
+mod by_branch_tests;
 #[cfg(test)]
 mod choices_tests;
 #[cfg(test)]

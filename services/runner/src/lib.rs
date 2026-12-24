@@ -23,6 +23,7 @@ pub mod folder_access;
 pub mod follow;
 pub mod form;
 pub mod git;
+pub mod give;
 pub mod handover;
 pub mod home;
 pub mod kept;

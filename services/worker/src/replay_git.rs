@@ -36,6 +36,8 @@ struct Commit {
     parents: Vec<String>,
     message: String,
     author: Value,
+    /// The author too, when the commit names none.
+    committer: Value,
 }
 
 #[derive(Debug, Clone)]
@@ -55,7 +57,7 @@ pub(crate) struct Git {
     commits: HashMap<String, Commit>,
     trees: HashMap<String, Files>,
     blobs: HashMap<String, Vec<u8>>,
-    refs: BTreeMap<String, String>,
+    pub refs: BTreeMap<String, String>,
     made: u64,
     pub pull: Option<Pull>,
     /// The `tests` check on the pull request's head: `None` while it runs.
@@ -63,6 +65,10 @@ pub(crate) struct Git {
     /// Who approved the head.
     pub approved_by: Vec<&'static str>,
     pub unknown: Vec<String>,
+    /// GitHub answers every request for a path that ends so with an error.
+    pub refuses: Option<&'static str>,
+    /// The same, for the next such request only.
+    pub refuses_once: Option<&'static str>,
     /// What the public npm registry publishes: `zod/3.0.0` and its hash.
     pub published: BTreeMap<&'static str, &'static str>,
 }
@@ -89,6 +95,8 @@ impl Git {
             ci: None,
             approved_by: vec![],
             unknown: vec![],
+            refuses: None,
+            refuses_once: None,
             published: BTreeMap::new(),
         };
         let mut files = Files::new();
@@ -104,6 +112,7 @@ impl Git {
                 parents: vec![],
                 message: "Base".into(),
                 author: json!({"name": "Devon Li", "email": "devon@fernway.example", "date": "2030-01-01T00:00:00Z"}),
+                committer: json!({"name": "Devon Li", "date": "2030-01-01T00:00:00Z"}),
             },
         );
         g.refs.insert("heads/main".into(), BASE.into());
@@ -181,11 +190,17 @@ impl Git {
 
     fn commit_json(&self, sha: &str) -> Value {
         let c = &self.commits[sha];
+        // As GitHub does, each with its account.
+        let account = |who: &Value| {
+            let mut a = who.clone();
+            a["login"] = who["name"].clone();
+            a
+        };
         let parents: Vec<Value> = c.parents.iter().map(|p| json!({"sha": p})).collect();
         json!({
             "sha": sha, "tree": {"sha": c.tree}, "parents": parents, "message": c.message,
-            "author": c.author, "committer": c.author, "files": [],
-            "commit": {"message": c.message, "tree": {"sha": c.tree}, "author": c.author, "committer": c.author}
+            "author": account(&c.author), "committer": account(&c.committer), "files": [],
+            "commit": {"message": c.message, "tree": {"sha": c.tree}, "author": c.author, "committer": c.committer}
         })
     }
 
@@ -301,8 +316,22 @@ impl Git {
                 parents,
                 message: message.into(),
                 author: json!({"name": author, "date": "2030-01-01T00:00:00Z"}),
+                committer: json!({"name": author, "date": "2030-01-01T00:00:00Z"}),
             },
         );
+        sha
+    }
+
+    /// Somebody commits one file on `branch`, or makes it with that commit.
+    pub fn somebody_writes(&mut self, branch: &str, path: &str, text: &str) -> String {
+        let name = format!("heads/{branch}");
+        let at = self.refs.get(&name).unwrap_or(&self.refs["heads/main"]);
+        let at = at.clone();
+        let mut files = self.files(&at).cloned().unwrap_or_default();
+        let blob = self.blob(text.as_bytes().to_vec());
+        files.insert(path.into(), (crate::clients::git_mode::FILE.into(), blob));
+        let sha = self.commit_files(files, vec![at], "Change by hand", "sam");
+        self.refs.insert(name, sha.clone());
         sha
     }
 
@@ -405,6 +434,10 @@ impl Git {
             if path.starts_with("/repos/fernway/mail") {
                 return mail.answer(method, path, body);
             }
+        }
+        let once = self.refuses_once.take_if(|r| path.ends_with(*r));
+        if once.is_some() || self.refuses.is_some_and(|r| path.ends_with(r)) {
+            return (400, json!({"message": "Bad request"}));
         }
         let (p, query) = path.split_once('?').unwrap_or((path, ""));
         let sent: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -558,18 +591,24 @@ impl Git {
                     .flatten()
                     .filter_map(|p| p.as_str().map(str::to_string))
                     .collect();
+                let author = match &sent["author"] {
+                    Value::Null => {
+                        json!({"name": "coderhelm[bot]", "date": "2030-01-01T00:00:00Z"})
+                    }
+                    a => a.clone(),
+                };
+                let committer = match &sent["committer"] {
+                    Value::Null => author.clone(),
+                    c => c.clone(),
+                };
                 self.commits.insert(
                     sha.clone(),
                     Commit {
                         tree: s("tree"),
                         parents,
                         message: s("message"),
-                        author: match &sent["author"] {
-                            Value::Null => {
-                                json!({"name": "coderhelm[bot]", "date": "2030-01-01T00:00:00Z"})
-                            }
-                            a => a.clone(),
-                        },
+                        author,
+                        committer,
                     },
                 );
                 Some((201, self.commit_json(&sha)))
@@ -591,8 +630,12 @@ impl Git {
             }
             ("PATCH", ["git", "refs", name @ ..]) => {
                 let name = urlencoding::decode(&name.join("/")).ok()?.to_string();
-                if !self.refs.contains_key(&name) {
+                let Some(at) = self.refs.get(&name) else {
                     return Some((422, json!({"message": "Reference does not exist"})));
+                };
+                let forward = self.history(&s("sha")).contains(at);
+                if sent["force"].as_bool() == Some(false) && !forward {
+                    return Some((422, json!({"message": "Update is not a fast forward"})));
                 }
                 self.refs.insert(name.clone(), s("sha"));
                 Some((
@@ -628,6 +671,15 @@ impl Git {
                 ))
             }
             ("POST", ["merges"]) => {
+                // Only what a branch has is merged.
+                if !self.refs.contains_key(&format!("heads/{}", s("head")))
+                    && !self
+                        .refs
+                        .values()
+                        .any(|r| self.history(r).contains(&s("head")))
+                {
+                    return Some(missing());
+                }
                 let (into, from) = (self.commit_of(&s("base"))?, self.commit_of(&s("head"))?);
                 if self.history(&into).contains(&from) {
                     return Some((204, Value::Null));

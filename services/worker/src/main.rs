@@ -307,6 +307,8 @@ async fn health(
     Ok(serde_json::json!({
         "ok": true,
         "version": std::env::var("CODERHELM_VERSION").ok(),
+        // What a gateway of another version asks before it relies on it.
+        "takes": [common::local_runs::given::TAKES],
     }))
 }
 

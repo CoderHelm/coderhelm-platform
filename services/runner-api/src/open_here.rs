@@ -144,6 +144,10 @@ pub struct ClaudeHere {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub back_asked: bool,
     pub give_back: GiveBackWay,
+    /// It has no plan yet, so code written now can't go back. The page asks
+    /// before it takes such a run over.
+    #[serde(default)]
+    pub planning: bool,
 }
 
 #[cfg(test)]

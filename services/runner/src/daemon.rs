@@ -327,6 +327,7 @@ pub fn can() -> Vec<String> {
         runner_api::handed::CAN_HAND_OVER.to_string(),
         runner_api::steer::CAN_STEER.to_string(),
         runner_api::open_here::CAN_OPEN_CLAUDE.to_string(),
+        runner_api::open_here::CAN_GIVE_BACK_BY_BRANCH.to_string(),
     ];
     if cfg!(target_os = "macos") || std::env::var_os("CODERHELM_SETTINGS_OPENER").is_some() {
         v.push(runner_api::notify::CAN_OPEN_NOTIFY_SETTINGS.to_string());
@@ -683,6 +684,7 @@ fn daemon_run(once: bool) -> i32 {
             let busy = projects_busy.clone();
             std::thread::spawn(move || {
                 crate::project::sweep_copies(&held_ids);
+                crate::give::sweep();
                 let found = crate::project::inventory_with(&repos, &look_for, &chosen, false);
                 crate::project::LocalState {
                     found: found.clone(),
