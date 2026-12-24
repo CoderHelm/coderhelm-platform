@@ -5,8 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use runner_api::mcp_shown::{self as shown, McpChange, McpHow, McpPart, McpView};
+use runner_api::own_mcp::McpTransport;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::own_mcp::transport;
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Kept {
@@ -62,6 +65,18 @@ fn part_of(key: &str) -> (McpPart, &str) {
     (part, name)
 }
 
+static NOTHING: Value = Value::Null;
+
+/// A key of the config when its transport uses it: a program's
+/// (`starts`), or an address's.
+fn part_used<'a>(config: &'a Value, key: &str, starts: bool) -> &'a Value {
+    if starts == matches!(key, "url" | "headers") {
+        &NOTHING
+    } else {
+        &config[key]
+    }
+}
+
 impl Kept {
     /// `files` are the repository's files it names, each with a hash of
     /// what is in it.
@@ -80,9 +95,12 @@ impl Kept {
         for (name, hash) in files {
             sums.insert(key(McpPart::File, name), sum(hash));
         }
-        let command = config["command"].as_str().unwrap_or_default();
+        // Only what a run would use: the same choice as [`crate::own_mcp::run_entry`].
+        let starts = transport(config) == McpTransport::Stdio;
+        let used = |k: &str| part_used(config, k, starts);
+        let command = used("command").as_str().unwrap_or_default();
         // An argument that isn't text is shown as it is written.
-        let args: Vec<String> = config["args"]
+        let args: Vec<String> = used("args")
             .as_array()
             .into_iter()
             .flatten()
@@ -90,13 +108,13 @@ impl Kept {
             .collect();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let names = |k: &str| -> Vec<String> {
-            let m = config[k].as_object().into_iter().flatten();
+            let m = used(k).as_object().into_iter().flatten();
             m.map(|(k, _)| shown::text(k)).collect()
         };
         let mut view = McpView {
             command: shown::text(command),
-            args: shown::args(&args),
-            address: shown::text(config["url"].as_str().unwrap_or_default()),
+            args: shown::args(command, &args),
+            address: shown::text(used("url").as_str().unwrap_or_default()),
             env: names("env"),
             headers: names("headers"),
             files: files.keys().map(|f| shown::printable(f)).collect(),
@@ -188,6 +206,32 @@ mod tests {
         let all = serde_json::to_string(&[was, now]).unwrap();
         for never in ["pa55", "blue", "green", "gone", "here"] {
             assert!(!all.contains(never), "{never}: {all}");
+        }
+    }
+
+    #[test]
+    fn the_view_has_what_a_run_would_use() {
+        let all = |kind: Value| {
+            let mut c = json!({"command": "node", "args": ["x.js"], "env": {"MODE": "blue"},
+                "url": "https://mcp.example.com", "headers": {"X-Team": "blue"}});
+            if !kind.is_null() {
+                c["type"] = kind;
+            }
+            let run = crate::own_mcp::run_entry(&c, &|_| None).unwrap();
+            let v = kept(c, "1").view;
+            assert_eq!(v.command, run["command"].as_str().unwrap_or_default());
+            assert_eq!(v.address, run["url"].as_str().unwrap_or_default());
+            assert_eq!(v.args.len(), run["args"].as_array().map_or(0, Vec::len));
+            assert_eq!(v.env.len(), run["env"].as_object().map_or(0, |m| m.len()));
+            assert_eq!(
+                v.headers.len(),
+                run["headers"].as_object().map_or(0, |m| m.len())
+            );
+            v.command
+        };
+        assert_eq!(all(json!("stdio")), "node");
+        for kind in [json!("http"), json!("sse"), Value::Null] {
+            assert_eq!(all(kind), "");
         }
     }
 

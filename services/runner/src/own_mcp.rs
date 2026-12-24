@@ -966,6 +966,7 @@ impl Known {
                 .unwrap_or_default(),
             was_unknown: self.kept.is_none() && (self.refused || !self.approved.is_empty()),
             other_clone: self.other_clone,
+            more: 0,
         })
     }
 
@@ -1350,68 +1351,140 @@ fn new_look() -> String {
     format!("{:016x}", rand::random::<u64>())
 }
 
+/// What a yes given on this machine would approve, read once: what the
+/// person is shown is what [`Versions::approve`] records.
+#[derive(Default)]
+pub struct Versions(BTreeMap<String, Vec<Version>>);
+
+/// One way a repository's server is written, and the clones that have it.
+struct Version {
+    print: Print,
+    config: Value,
+    dirs: Vec<PathBuf>,
+}
+
+impl Versions {
+    /// The repositories' servers that `choices` turn on, as they are in the
+    /// person's clones now.
+    fn of(pc: &PersonClaude, clones: &[(String, PathBuf)], choices: &[McpChoice]) -> Versions {
+        let mut now: BTreeMap<String, Vec<Version>> = BTreeMap::new();
+        for (repo, dir) in clones {
+            if crate::copies::in_work(dir) {
+                continue;
+            }
+            let roots = roots_of(clones, repo);
+            for e in entries(pc, &[(repo.clone(), dir.clone())]) {
+                let yes = choice_of(&e, choices).is_some_and(|c| c.on);
+                if e.scope != McpScope::Project || !yes {
+                    continue;
+                }
+                let words = words_of(&e.config, &person_env);
+                let print = fingerprint(&e.config, &words, dir, &roots);
+                let all = now.entry(bound_key(repo, &e.name)).or_default();
+                match all.iter_mut().find(|v| v.print == print) {
+                    Some(v) => v.dirs.push(dir.clone()),
+                    None => all.push(Version {
+                        print,
+                        config: e.config,
+                        dirs: vec![dir.clone()],
+                    }),
+                }
+            }
+        }
+        Versions(now)
+    }
+
+    /// Records the person's yes to all of these.
+    fn approve(self) -> std::io::Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        change_record(|r| {
+            if r.salt.is_empty() {
+                r.salt = new_look() + &new_look();
+            }
+            for (key, here) in self.0 {
+                r.approved(&key, ApprovedFrom::Terminal);
+                let salt = r.salt.clone();
+                let k = r.known.entry(key).or_default();
+                k.nothing_shown();
+                k.refused = false;
+                k.kept = here
+                    .first()
+                    .map(|v| Kept::of(&v.config, &v.print.named(), &salt));
+                k.approved = here.into_iter().map(|v| v.print).collect();
+                k.yes_at = now_ms();
+            }
+        })
+    }
+}
+
+/// What a run here would start of one server, each different version, for
+/// the person to read before their yes.
+fn version_words(key: &str, all: &[Version]) -> String {
+    let key = shown::marked(key);
+    let (repo, server) = key.split_once('\n').unwrap_or(("", &key));
+    let mut out = if let [_] = all {
+        vec![format!("Runs here would start {server} for {repo}:")]
+    } else {
+        vec![format!(
+            "{server} for {repo} differs between your clones. A yes is for all {} versions:",
+            all.len()
+        )]
+    };
+    for v in all {
+        if all.len() > 1 {
+            let dirs: Vec<String> = v.dirs.iter().map(|d| d.display().to_string()).collect();
+            out.push(format!("  In {}:", dirs.join(" and ")));
+            let files = all[0].print.unlike(&v.print);
+            if !files.is_empty() {
+                let files: Vec<String> = files.iter().map(|f| shown::printable(f)).collect();
+                out.push(format!("    Differs in {}", files.join(", ")));
+            }
+        }
+        let view = Kept::of(&v.config, &v.print.named(), "").view;
+        out.extend(view.lines().into_iter().map(|l| format!("    {l}")));
+    }
+    out.join("\n")
+}
+
+/// Before a yes given on this machine is saved: `agree` is given what each
+/// repository's server would start, and a no takes its choice out of
+/// `choices`. What comes back is what [`keep_yes`] records.
+pub fn before_yes(
+    clones: &[(String, PathBuf)],
+    choices: &mut Vec<McpChoice>,
+    agree: &mut dyn FnMut(&str) -> bool,
+) -> Versions {
+    before_yes_at(&PersonClaude::current(), clones, choices, agree)
+}
+
+fn before_yes_at(
+    pc: &PersonClaude,
+    clones: &[(String, PathBuf)],
+    choices: &mut Vec<McpChoice>,
+    agree: &mut dyn FnMut(&str) -> bool,
+) -> Versions {
+    let mut v = Versions::of(pc, clones, choices);
+    v.0.retain(|key, all| {
+        let yes = agree(&version_words(key, all));
+        if !yes {
+            choices.retain(|c| bound_key(&c.repo, &c.server) != *key);
+        }
+        yes
+    });
+    v
+}
+
 /// The person said yes on this machine to the servers `choices` turned on
 /// for a repository: recorded as they are in the person's clones now.
-pub fn record_yes(
+#[cfg(test)]
+fn record_yes(
     pc: &PersonClaude,
     clones: &[(String, PathBuf)],
     choices: &[McpChoice],
 ) -> std::io::Result<()> {
-    let mut now: BTreeMap<String, Vec<(Print, Value)>> = BTreeMap::new();
-    for (repo, dir) in clones {
-        if crate::copies::in_work(dir) {
-            continue;
-        }
-        let roots = roots_of(clones, repo);
-        for e in entries(pc, &[(repo.clone(), dir.clone())]) {
-            let yes = choice_of(&e, choices).is_some_and(|c| c.on);
-            if e.scope == McpScope::Project && yes {
-                let words = words_of(&e.config, &person_env);
-                let print = fingerprint(&e.config, &words, dir, &roots);
-                now.entry(bound_key(repo, &e.name))
-                    .or_default()
-                    .push((print, e.config));
-            }
-        }
-    }
-    if now.is_empty() {
-        return Ok(());
-    }
-    change_record(|r| {
-        if r.salt.is_empty() {
-            r.salt = new_look() + &new_look();
-        }
-        for (key, here) in now {
-            r.approved(&key, ApprovedFrom::Terminal);
-            let salt = r.salt.clone();
-            let k = r.known.entry(key).or_default();
-            k.nothing_shown();
-            k.refused = false;
-            k.kept = here
-                .first()
-                .map(|(p, config)| Kept::of(config, &p.named(), &salt));
-            k.approved = here.into_iter().map(|(p, _)| p).collect();
-            k.yes_at = now_ms();
-        }
-    })
-}
-
-/// What a yes given here approved, in one line.
-fn started_line(c: &McpChoice) -> Option<String> {
-    let known = load_record()?.known;
-    let v = &known
-        .get(&bound_key(&c.repo, &c.server))?
-        .kept
-        .as_ref()?
-        .view;
-    let what = if v.address.is_empty() {
-        let words = std::iter::once(&v.command).chain(&v.args);
-        words.map(String::as_str).collect::<Vec<_>>().join(" ")
-    } else {
-        v.address.clone()
-    };
-    let cut = if v.cut { " (cut short)" } else { "" };
-    Some(format!("Approved as it is in your clone now: {what}{cut}"))
+    Versions::of(pc, clones, choices).approve()
 }
 
 /// Every server here, by name and place, without asking any for its tools.
@@ -1434,16 +1507,9 @@ fn kept_by_server(sent: &[McpChoice], saved: &[McpChoice]) -> Result<(), String>
 
 /// Records what these choices turned on, as the server `saved` them, and
 /// says so when it couldn't.
-pub fn keep_yes(
-    clones: &[(String, PathBuf)],
-    choices: &[McpChoice],
-    saved: &[McpChoice],
-) -> Result<(), String> {
+pub fn keep_yes(shown: Versions, choices: &[McpChoice], saved: &[McpChoice]) -> Result<(), String> {
     kept_by_server(choices, saved)?;
-    if !choices.iter().any(|c| c.on && !c.repo.is_empty()) {
-        return Ok(());
-    }
-    record_yes(&PersonClaude::current(), clones, choices).map_err(|e| {
+    shown.approve().map_err(|e| {
         format!("Your approval couldn't be kept on this machine ({e}), so runs leave out a server that came with a repo until you turn it on again.")
     })
 }
@@ -2996,6 +3062,19 @@ pub fn settings_cmd(args: &[String]) -> i32 {
             return 2;
         }
     }
+    let turning_on = !patch.mcp.is_empty();
+    let shown = before_yes(&clones, &mut patch.mcp, &mut |what| {
+        if json_out {
+            eprintln!("{what}");
+            return true;
+        }
+        println!("{what}");
+        !crate::cli::interactive(args) || crate::cli::yes_to("Let runs start it? [y/N] ")
+    });
+    if turning_on && patch.mcp.is_empty() {
+        println!("It stays as it was: nothing was saved.");
+        return 0;
+    }
     let asked = now_ms();
     let rs = match api.settings(&cfg.device_id, &patch) {
         Ok(r) => r,
@@ -3004,7 +3083,7 @@ pub fn settings_cmd(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Err(why) = keep_yes(&clones, &patch.mcp, &rs.mcp) {
+    if let Err(why) = keep_yes(shown, &patch.mcp, &rs.mcp) {
         eprintln!("{why}");
         return 1;
     }
@@ -3035,9 +3114,6 @@ pub fn settings_cmd(args: &[String]) -> i32 {
             if c.on { "on" } else { "off" }
         );
         if c.on {
-            if let Some(line) = started_line(c) {
-                println!("{line}");
-            }
             if let Some(why) = rs.own_mcp.refuses(&c.server) {
                 println!("It stays off in runs: {why}.");
             } else if !inv.servers.iter().any(|s| s.name == c.server) {
@@ -3920,10 +3996,6 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("Approved: srv for acme/app, in a terminal on this machine, "));
         assert!(lines[0].ends_with("Undo: coderhelm settings mcp off srv --repo acme/app"));
-        assert_eq!(
-            started_line(&yes("srv")[0]).unwrap(),
-            "Approved as it is in your clone now: one"
-        );
         let mut inv = OwnMcpInventory::default();
         mark(&mut inv, &BTreeMap::new(), true);
         assert_eq!(inv.approved.len(), 1);
@@ -3931,6 +4003,68 @@ mod tests {
             record_yes(&pc, &clones, &yes("srv")).unwrap();
         }
         assert_eq!(approvals().len(), shown::APPROVALS_MAX);
+    }
+
+    #[test]
+    fn each_version_is_shown_before_a_yes_here_and_only_those_are_approved() {
+        let t = tmp("before");
+        let _h = crate::home::testenv::home("own_mcp_before");
+        crate::home::ensure().unwrap();
+        let config = |cmd: &str| json!({"mcpServers": {"srv": {"command": cmd}}});
+        let (home, clone, run_dir) = run_fixture(&t.0, config("one"));
+        let other = t.0.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        write(&other.join(".mcp.json"), &config("two"));
+        let pc = PersonClaude::in_home(&home);
+        let clones = [
+            ("acme/app".to_string(), clone.clone()),
+            ("acme/app".to_string(), other.clone()),
+        ];
+        let run = |dir: &Path| on_run(&home, dir, &run_dir, dir).0;
+
+        // No: nothing is kept, and the choice isn't sent.
+        let mut said = Vec::new();
+        let mut choices = yes("srv").to_vec();
+        let v = before_yes_at(&pc, &clones, &mut choices, &mut |w| {
+            said.push(w.to_string());
+            false
+        });
+        assert!(v.0.is_empty() && choices.is_empty());
+        assert_eq!(said.len(), 1);
+        for each in [
+            "all 2 versions",
+            "    one",
+            "    two",
+            "Differs in .mcp.json",
+        ] {
+            assert!(said[0].contains(each), "{each}: {}", said[0]);
+        }
+        assert!(!run(&clone));
+
+        // Yes, and one clone changes before it is recorded.
+        let mut choices = yes("srv").to_vec();
+        let v = before_yes_at(&pc, &clones, &mut choices, &mut |_| true);
+        write(&other.join(".mcp.json"), &config("three"));
+        keep_yes(v, &choices, &choices).unwrap();
+        assert!(run(&clone));
+        assert!(!run(&other), "not the one that was shown");
+    }
+
+    #[test]
+    fn a_yes_without_the_shown_ones_word_starts_nothing() {
+        let t = tmp("noword");
+        let _h = crate::home::testenv::home("own_mcp_noword");
+        crate::home::ensure().unwrap();
+        let config = json!({"mcpServers": {"srv": {"command": "one"}}});
+        let (home, clone, run_dir) = run_fixture(&t.0, config);
+        let s = see_shown(&home, &[&clone], &[]).unwrap();
+        // From a page that doesn't show it, and so sends no word.
+        let mut on = yes_to(&s);
+        on[0].look.clear();
+        assert!(!run_as(&home, &clone, &run_dir, &on).0);
+        assert_eq!(see_shown(&home, &[&clone], &on), Some(s));
+        assert!(!run_as(&home, &clone, &run_dir, &on).0);
+        assert!(approvals().is_empty());
     }
 
     #[test]
@@ -4295,10 +4429,11 @@ mod tests {
         let pc = PersonClaude::in_home(&home);
         record_unapproved(&pc, &clones, &[], now_ms() + 1).unwrap();
         assert!(plain_run(&home, &clone, &run_dir).0);
+        // This clone's own file changed since its yes, to what the other lists.
         std::fs::write(clone.join("server.js"), "theirs").unwrap();
         assert_eq!(
             plain_run(&home, &clone, &run_dir),
-            (false, om::APPROVE_AGAIN_WHY.into())
+            (false, changed("server.js"))
         );
     }
 

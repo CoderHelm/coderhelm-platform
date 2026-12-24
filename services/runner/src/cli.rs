@@ -144,6 +144,12 @@ pub(crate) fn ask(prompt: &str) -> String {
     s.trim().to_string()
 }
 
+/// A question that only a typed yes answers with yes.
+pub(crate) fn yes_to(prompt: &str) -> bool {
+    let a = ask(prompt);
+    a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes")
+}
+
 pub(crate) fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)

@@ -1716,6 +1716,17 @@ async fn what_a_server_would_start_is_shown_only_to_the_machines_person() {
             ..mine.clone()
         })
         .await,
+        me(Claims {
+            support_view: Some(crate::models::SupportView {
+                team_id: TEAM.into(),
+                until: u64::MAX,
+                grant_id: "g1".into(),
+                admin_sub: ADMIN.into(),
+                admin_email: "admin@example.com".into(),
+            }),
+            ..mine.clone()
+        })
+        .await,
     ];
     for v in &others {
         assert!(!v.to_string().contains("preview-mcp"), "{v}");
@@ -1762,6 +1773,13 @@ async fn what_a_server_would_start_is_shown_only_to_the_machines_person() {
     assert_eq!(s, StatusCode::OK);
     let (_, v) = poll(&state, &tok, b).await;
     assert_eq!(v["person"]["mcp"][0]["look"], "a1", "{v}");
+    // Nor does the person's other machine get this one's yes.
+    let (other, _, _) = enrol(&state, "Priya's Mac mini").await;
+    let (_, v) = poll(&state, &other, beat()).await;
+    assert!(
+        v["person"].is_object() && v["person"]["mcp"].is_null(),
+        "{v}"
+    );
 
     // It goes with the machine.
     let t = tables(&state);

@@ -7583,6 +7583,12 @@
               "$ref": "#/components/schemas/McpChange"
             }
           },
+          "more": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many more changes there are than `changes` has.",
+            "minimum": 0
+          },
           "was_unknown": {
             "type": "boolean",
             "description": "One was approved, by a runner that didn't keep what it was."

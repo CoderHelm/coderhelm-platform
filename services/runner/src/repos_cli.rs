@@ -583,13 +583,21 @@ pub fn setup_screen(
     let mut patch = choices::diff(&rs.choices, &want);
     patch.mcp = screen.mcp_changes();
     patch.setup_off = crate::setup::own_changes(&screen.own, &rs.setup_off);
+    let shown = crate::own_mcp::before_yes(&clones, &mut patch.mcp, &mut |what| {
+        println!("{what}");
+        let yes = !asking || crate::cli::yes_to("Let runs start it? [y/N] ");
+        if !yes {
+            println!("It stays as it was.");
+        }
+        yes
+    });
     let saved = if patch.is_empty() {
         rs.clone()
     } else {
         api.settings(&cfg.device_id, &patch)
             .map_err(|e| said(&e, "coderhelm setup"))?
     };
-    if let Err(why) = crate::own_mcp::keep_yes(&clones, &patch.mcp, &saved.mcp) {
+    if let Err(why) = crate::own_mcp::keep_yes(shown, &patch.mcp, &saved.mcp) {
         println!("{why}");
     }
     if asking {
@@ -1199,11 +1207,16 @@ fn edit_settings(
             let mut patch = choices::diff(&rs.choices, &screen.choices);
             patch.mcp = screen.mcp_changes();
             patch.setup_off = crate::setup::own_changes(&screen.own, &rs.setup_off);
+            let clones = crate::own_mcp::known_clones(&std::collections::BTreeMap::new());
+            let shown = crate::own_mcp::before_yes(&clones, &mut patch.mcp, &mut |what| {
+                ui.note(what);
+                let opts = [crate::form::Opt::new("No"), crate::form::Opt::new("Yes")];
+                matches!(ui.select("Let runs start it?", "", &opts, 0), Ok(1))
+            });
             match api.settings(&cfg.device_id, &patch) {
                 Ok(saved) => {
                     let mut lines = Vec::new();
-                    let clones = crate::own_mcp::known_clones(&std::collections::BTreeMap::new());
-                    lines.extend(crate::own_mcp::keep_yes(&clones, &patch.mcp, &saved.mcp).err());
+                    lines.extend(crate::own_mcp::keep_yes(shown, &patch.mcp, &saved.mcp).err());
                     for set in SETTINGS {
                         let (a, b) = (
                             choices::value_words(&rs.choices, set.key),

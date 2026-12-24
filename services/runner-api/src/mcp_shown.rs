@@ -71,6 +71,20 @@ pub enum McpPart {
     Other,
 }
 
+impl McpPart {
+    fn rank(self) -> u8 {
+        match self {
+            McpPart::Command => 0,
+            McpPart::Arguments => 1,
+            McpPart::Address => 2,
+            McpPart::File => 3,
+            McpPart::Env => 4,
+            McpPart::Header => 5,
+            McpPart::Other => 6,
+        }
+    }
+}
+
 /// How that part differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -109,6 +123,9 @@ pub struct McpShown {
     pub was: Option<McpView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<McpChange>,
+    /// How many more changes there are than `changes` has.
+    #[serde(default)]
+    pub more: u32,
     /// One was approved, by a runner that didn't keep what it was.
     #[serde(default)]
     pub was_unknown: bool,
@@ -173,6 +190,49 @@ impl McpView {
         self
     }
 
+    /// It in lines for a terminal, with what isn't shown.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.command.is_empty() {
+            out.push(marked(&self.command));
+            out.extend(self.args.iter().map(|a| format!("  {}", marked(a))));
+        }
+        if !self.address.is_empty() {
+            out.push(marked(&self.address));
+        }
+        let names = |all: &[String], ok: fn(&str) -> bool| -> String {
+            let one = |n: &String| {
+                let odd = if ok(n) { "" } else { " (not a valid name)" };
+                format!("{}{odd}", marked(n))
+            };
+            all.iter().map(one).collect::<Vec<_>>().join(", ")
+        };
+        if !self.env.is_empty() {
+            out.push(format!("Variables: {}", names(&self.env, variable_name)));
+        }
+        if !self.headers.is_empty() {
+            out.push(format!("Headers: {}", names(&self.headers, header_name)));
+        }
+        if !self.files.is_empty() {
+            out.push(format!("Files: {}", names(&self.files, |_| true)));
+        }
+        if self.hidden > 0 {
+            out.push(format!("{HIDDEN} looks like a secret. It can be part of what it runs: read it in the repository's .mcp.json."));
+        }
+        if self.cut {
+            out.push(
+                "Some of it is too long to show: read it in the repository's .mcp.json.".into(),
+            );
+        }
+        if self.downloads {
+            out.push(
+                "It downloads the program it runs, and that can change without a change here."
+                    .into(),
+            );
+        }
+        out
+    }
+
     fn size(&self) -> usize {
         let l = |v: &[String]| v.iter().map(|s| s.len() + 4).sum::<usize>();
         self.command.len()
@@ -188,6 +248,9 @@ impl McpShown {
     pub fn fit(mut self) -> Self {
         self.now = self.now.fit();
         self.was = self.was.map(McpView::fit);
+        // What it runs first: that is never what a long list leaves out.
+        self.changes.sort_by_key(|c| c.part.rank());
+        self.more += self.changes.len().saturating_sub(LIST_MAX) as u32;
         self.changes.truncate(LIST_MAX);
         for c in &mut self.changes {
             shorten(&mut c.name);
@@ -236,6 +299,34 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// `text` with its code beside each letter that isn't plain ASCII: one can
+/// look like another.
+pub fn marked(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii() {
+                c.to_string()
+            } else {
+                format!("{c}(U+{:04X})", c as u32)
+            }
+        })
+        .collect()
+}
+
+/// Whether an environment variable can have this name.
+fn variable_name(n: &str) -> bool {
+    !n.starts_with(|c: char| c.is_ascii_digit())
+        && !n.is_empty()
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether a header can have this name.
+fn header_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+.^_`|~-".contains(c))
+}
+
 /// `user:password@` in an address, and each value of its query.
 static USERINFO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"([A-Za-z][A-Za-z0-9+.\-]*://)([^/\s"'`?#]+)@"#).expect("userinfo pattern")
@@ -258,6 +349,26 @@ static NAMED: LazyLock<Regex> = LazyLock::new(|| {
 /// `--name value` in one text.
 static FLAGGED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(--?[A-Za-z0-9_.\-]+)(\s+["']?)([^\s"'`\-][^\s"'`]*)"#).expect("flag pattern")
+});
+/// Everything after `Authorization:`, to the end of its quotes.
+static AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(authorization["']?\s*[:=]\s*["']?)([^"'`]+)"#)
+        .expect("authorization pattern")
+});
+/// `-H 'Name: value'` and `-e NAME=value` in one text.
+static HEADER_IN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"((?:^|\s)(?:-H|--header)[\s=]*["']?[A-Za-z0-9_\-]+\s*:\s*)([^"'`]+)"#)
+        .expect("header pattern")
+});
+static ENV_IN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"((?:^|\s)(?:-e|--env)[\s=]*["']?[A-Za-z_][A-Za-z0-9_]*=)([^\s"'`]+)"#)
+        .expect("env pattern")
+});
+/// A long hex word or a UUID. The digest of an image is not a secret, and
+/// says which one runs.
+static HEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(sha(?:256|512):)?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{24,})")
+        .expect("hex pattern")
 });
 /// `${NAME}`, `${NAME:-default}`, `$NAME`.
 static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
@@ -285,6 +396,22 @@ fn value(v: &str) -> &str {
     } else {
         HIDDEN
     }
+}
+
+/// The value of a header: a variable is shown, also after a scheme.
+fn header_value(v: &str) -> String {
+    match v.trim().split_once(char::is_whitespace) {
+        Some((scheme, var))
+            if VARIABLE.is_match(var.trim()) && scheme.chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
+            v.to_string()
+        }
+        _ => value(v.trim()).to_string(),
+    }
+}
+
+fn header_hidden(c: &regex::Captures) -> String {
+    format!("{}{}", &c[1], header_value(&c[2]))
 }
 
 /// A piece of an address's path that reads as a key: long, with letters and
@@ -320,6 +447,15 @@ fn address(a: &str) -> String {
 pub fn text(text: &str) -> String {
     let t = printable(text);
     let t = ADDRESS.replace_all(&t, |c: &regex::Captures| address(&c[0]));
+    let t = AUTHORIZATION.replace_all(&t, header_hidden);
+    let t = HEADER_IN.replace_all(&t, header_hidden);
+    let t = ENV_IN.replace_all(&t, |c: &regex::Captures| {
+        format!("{}{}", &c[1], value(&c[2]))
+    });
+    let t = HEX.replace_all(&t, |c: &regex::Captures| match c.get(1) {
+        Some(_) => c[0].to_string(),
+        None => HIDDEN.to_string(),
+    });
     let t = SCHEME.replace_all(&t, |c: &regex::Captures| {
         format!("{}{}{}", &c[1], &c[2], value(&c[3]))
     });
@@ -361,17 +497,73 @@ fn defaults(t: &str) -> String {
         .into_owned()
 }
 
-/// A command's arguments as they may be shown: each by itself, and by the
+/// Programs whose own `-e` and `-p` take code, or a package's name.
+fn takes_code(command: &str) -> bool {
+    matches!(
+        command.rsplit('/').next().unwrap_or(command),
+        "node"
+            | "bun"
+            | "deno"
+            | "tsx"
+            | "perl"
+            | "ruby"
+            | "php"
+            | "npx"
+            | "bunx"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+    )
+}
+
+/// `NAME=value` with the value hidden; anything else as it is.
+fn env_value(a: &str) -> String {
+    match a.split_once('=') {
+        Some((n, v)) if variable_name(n) => format!("{n}={}", value(&printable(v))),
+        _ => text(a),
+    }
+}
+
+/// `Name: value` with the value hidden. Without a name all of it is one.
+fn header_arg(a: &str) -> String {
+    let a = printable(a);
+    match a.split_once(':') {
+        Some((n, v)) if header_name(n.trim()) => format!("{n}: {}", header_value(v)),
+        _ => value(&a).to_string(),
+    }
+}
+
+/// `command`'s arguments as they may be shown: each by itself, and by the
 /// flag before it.
-pub fn args(all: &[&str]) -> Vec<String> {
+pub fn args(command: &str, all: &[&str]) -> Vec<String> {
+    // Up to the first word that isn't a flag's, the flags are its own.
+    let mut own = takes_code(command);
     let mut before = "";
     all.iter()
         .map(|a| {
             let flag = std::mem::replace(&mut before, *a);
+            let code = own
+                && matches!(
+                    flag,
+                    "-p" | "-e" | "-pe" | "--print" | "--eval" | "--package"
+                );
+            own &= code || a.starts_with('-');
+            if code {
+                return text(a);
+            }
             let is_value = flag.starts_with('-') && !flag.contains('=') && !a.starts_with("--");
+            if is_value && matches!(flag, "-H" | "--header") {
+                return header_arg(a);
+            }
+            if is_value && matches!(flag, "-e" | "--env") {
+                return env_value(a);
+            }
             // `-p 8080` is a port; `-p` with a word may be a password.
-            let short = flag == "-p" && !a.chars().all(|c| c.is_ascii_digit() || c == ':');
-            if is_value && (short || says_secret(flag)) {
+            let port = |v: &str| {
+                v.chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.'))
+            };
+            if is_value && ((flag == "-p" && !port(a)) || says_secret(flag)) {
                 return value(&printable(a)).to_string();
             }
             // `-u name:password`
@@ -380,12 +572,25 @@ pub fn args(all: &[&str]) -> Vec<String> {
                     return format!("{}:{HIDDEN}", text(who));
                 }
             }
+            // The value in the same word: `--header=X: v`, `-HX: v`.
+            for f in ["--header=", "-H"] {
+                if let Some(rest) = a.strip_prefix(f).filter(|r| f != "-H" || r.contains(':')) {
+                    return format!("{f}{}", header_arg(rest));
+                }
+            }
+            for f in ["--env=", "-e"] {
+                if let Some(rest) = a.strip_prefix(f).filter(|r| {
+                    f != "-e"
+                        || (!own
+                            && r.contains('=')
+                            && r.starts_with(|c: char| c.is_ascii_uppercase()))
+                }) {
+                    return format!("{f}{}", env_value(rest));
+                }
+            }
             // `-pPASSWORD`
-            if let Some(rest) = a.strip_prefix("-p") {
-                if !rest.is_empty()
-                    && !rest.starts_with(['=', '-'])
-                    && !rest.chars().all(|c| c.is_ascii_digit() || c == ':')
-                {
+            if let Some(rest) = a.strip_prefix("-p").filter(|_| !own) {
+                if !rest.is_empty() && !rest.starts_with(['=', '-']) && !port(rest) {
                     return format!("-p{HIDDEN}");
                 }
             }
@@ -444,9 +649,21 @@ mod tests {
             ("--api-key=abc", "--api-key=[hidden]"),
             ("--api-key=${API_KEY}", "--api-key=${API_KEY}"),
             ("--mode=fast", "--mode=fast"),
+            ("Authorization: Bearer abc", "Authorization: [hidden]"),
             (
-                "Authorization: Bearer abc",
-                "Authorization: Bearer [hidden]",
+                "curl -H 'Authorization: Digest a b, c' -H \"X-Team: blue\" x",
+                "curl -H 'Authorization: [hidden]' -H \"X-Team: [hidden]\" x",
+            ),
+            (
+                "Authorization: Bearer ${API_KEY}",
+                "Authorization: Bearer ${API_KEY}",
+            ),
+            ("docker run -e MODE=blue x", "docker run -e MODE=[hidden] x"),
+            ("0b54d19e-7c1f-4e0e-9a51-0c6f4f0e2d11", "[hidden]"),
+            ("id=0123456789abcdef01234567", "id=[hidden]"),
+            (
+                "acme/x@sha256:0011223344556677001122334455667700112233",
+                "acme/x@sha256:0011223344556677001122334455667700112233",
             ),
             (
                 "DB_PASSWORD=hunter2 node tools/x.js --port 80",
@@ -462,22 +679,25 @@ mod tests {
         ] {
             assert_eq!(text(given), shown, "{given}");
         }
-        let shown = args(&[
-            "--token",
-            "abc",
-            "--port",
-            "8080",
-            "-p",
-            "hunter2",
-            "-p",
-            "8080",
-            "-u",
-            "priya:pa55",
-            "-phunter2",
-            "--password",
-            "$PASS",
+        let shown = args(
             "run",
-        ]);
+            &[
+                "--token",
+                "abc",
+                "--port",
+                "8080",
+                "-p",
+                "hunter2",
+                "-p",
+                "8080",
+                "-u",
+                "priya:pa55",
+                "-phunter2",
+                "--password",
+                "$PASS",
+                "run",
+            ],
+        );
         assert_eq!(
             shown,
             [
@@ -498,6 +718,132 @@ mod tests {
             ]
         );
         assert_eq!(shown.iter().map(|s| hidden_in(s)).sum::<u32>(), 4);
+    }
+
+    #[test]
+    fn a_flags_value_is_hidden_and_code_is_shown() {
+        for (command, given, shown) in [
+            ("node", vec!["-p", "1 + 1"], vec!["-p", "1 + 1"]),
+            ("node", vec!["-pe", "a=1"], vec!["-pe", "a=1"]),
+            ("node", vec!["-e", "a=1"], vec!["-e", "a=1"]),
+            (
+                "npx",
+                vec!["-y", "-p", "@acme/x", "x"],
+                vec!["-y", "-p", "@acme/x", "x"],
+            ),
+            ("npx", vec!["x", "-p", "pa55"], vec!["x", "-p", "[hidden]"]),
+            ("sqlcli", vec!["-ppa55"], vec!["-p[hidden]"]),
+            (
+                "docker",
+                vec![
+                    "run",
+                    "-e",
+                    "MODE=blue",
+                    "-e",
+                    "TEAM",
+                    "--env=A=b",
+                    "-eC=d",
+                    "-p",
+                    "127.0.0.1:80:80",
+                ],
+                vec![
+                    "run",
+                    "-e",
+                    "MODE=[hidden]",
+                    "-e",
+                    "TEAM",
+                    "--env=A=[hidden]",
+                    "-eC=[hidden]",
+                    "-p",
+                    "127.0.0.1:80:80",
+                ],
+            ),
+            (
+                "npx",
+                vec![
+                    "remote",
+                    "--header",
+                    "X-Team:blue",
+                    "-H",
+                    "blue",
+                    "--header",
+                    "X-Key: ${KEY}",
+                    "--header=X: b",
+                ],
+                vec![
+                    "remote",
+                    "--header",
+                    "X-Team: [hidden]",
+                    "-H",
+                    "[hidden]",
+                    "--header",
+                    "X-Key: ${KEY}",
+                    "--header=X: [hidden]",
+                ],
+            ),
+        ] {
+            assert_eq!(args(command, &given), shown, "{command} {given:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_list_of_changes_starts_with_what_it_runs_and_counts_the_rest() {
+        let change = |part, name: String| McpChange {
+            part,
+            how: McpHow::Added,
+            name,
+            unseen: false,
+        };
+        let mut changes: Vec<McpChange> = (0..LIST_MAX)
+            .map(|i| change(McpPart::Env, format!("A{i}")))
+            .collect();
+        for part in [
+            McpPart::File,
+            McpPart::Address,
+            McpPart::Arguments,
+            McpPart::Command,
+        ] {
+            changes.push(change(part, String::new()));
+        }
+        let s = McpShown {
+            changes,
+            ..Default::default()
+        }
+        .fit();
+        let first: Vec<McpPart> = s.changes[..4].iter().map(|c| c.part).collect();
+        assert_eq!(
+            first,
+            [
+                McpPart::Command,
+                McpPart::Arguments,
+                McpPart::Address,
+                McpPart::File
+            ]
+        );
+        assert_eq!((s.changes.len(), s.more), (LIST_MAX, 4));
+        assert_eq!(s.clone().fit(), s, "the same when it is cut again");
+    }
+
+    #[test]
+    fn a_terminal_marks_what_is_easy_to_misread() {
+        let v = McpView {
+            command: "n\u{043e}de".into(),
+            args: vec!["x y".into()],
+            address: "https://mcp.example.com".into(),
+            env: vec!["MODE".into(), "NOT A NAME".into()],
+            hidden: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            v.lines(),
+            [
+                "n\u{043e}(U+043E)de",
+                "  x y",
+                "https://mcp.example.com",
+                "Variables: MODE, NOT A NAME (not a valid name)",
+                "[hidden] looks like a secret. It can be part of what it runs: read it in the repository's .mcp.json.",
+            ]
+        );
     }
 
     #[test]
