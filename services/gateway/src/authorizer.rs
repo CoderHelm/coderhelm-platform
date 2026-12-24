@@ -90,6 +90,10 @@ pub enum Signature {
     /// `X-CoderHelm-Chat-Signature: t=<unix>,v1=<64 hex>`, from this
     /// install's own worker.
     Chat,
+    /// A call that starts a person's automatic task (`common::webhooks::sign`):
+    /// `webhook-id`, `webhook-timestamp` in seconds, and `webhook-signature`
+    /// with a `v1,<base64 of 32 bytes>` entry.
+    Task,
 }
 
 /// One route of the HTTP API.
@@ -278,6 +282,14 @@ fn digits(v: &str) -> bool {
     !v.is_empty() && v.len() <= 12 && v.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// 32 bytes in standard base64.
+fn sha256_base64(v: &str) -> bool {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(v)
+        .is_ok_and(|b| b.len() == 32)
+}
+
 /// `k=v` pairs of a signature header; `None` when one isn't a pair.
 fn pairs(h: &str) -> Option<Vec<(&str, &str)>> {
     h.split(',')
@@ -341,6 +353,16 @@ pub fn signature_well_formed(sig: Signature, ask: &Ask) -> bool {
                 .header("x-amz-sns-topic-arn")
                 .is_some_and(|a| a.starts_with("arn:") && a.split(':').count() == 6);
             kind_ok && topic_ok
+        }
+        Signature::Task => {
+            use common::webhooks::sign;
+            ask.header(sign::ID_HEADER).is_some_and(|v| !v.is_empty())
+                && ask.header(sign::TIMESTAMP_HEADER).is_some_and(digits)
+                && ask.header(sign::SIGNATURE_HEADER).is_some_and(|h| {
+                    h.split_whitespace()
+                        .filter_map(|e| e.strip_prefix("v1,"))
+                        .any(sha256_base64)
+                })
         }
     }
 }

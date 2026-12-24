@@ -62,6 +62,8 @@ pub struct Store {
     /// resource being the table's name, or `table/index/name` for a query of
     /// an index (a transaction is one action per item it writes).
     dynamo_calls: Mutex<Vec<(String, String)>>,
+    /// Sandbox builds asked for (CodeBuild `StartBuild` requests).
+    builds: Mutex<Vec<Value>>,
     /// Milliseconds every AWS call is held before it is answered (0: none),
     /// and how many calls were waiting at once at most: lets a test pin that
     /// reads which don't depend on each other are made together.
@@ -71,6 +73,17 @@ pub struct Store {
     rows_read: std::sync::atomic::AtomicUsize,
     waiting: std::sync::atomic::AtomicUsize,
     most_waiting: std::sync::atomic::AtomicUsize,
+    /// The next update that writes this string waits here (`stop_update`).
+    stopped: Mutex<Option<(String, Arc<Stopped>)>>,
+}
+
+/// An update held between what its caller read and what it writes.
+#[derive(Default)]
+pub struct Stopped {
+    /// The update is here.
+    pub came: tokio::sync::Notify,
+    /// Lets it through.
+    pub go: tokio::sync::Notify,
 }
 
 /// One call being held; counted out when the call is answered.
@@ -98,6 +111,14 @@ impl Store {
     /// Holds every call for `ms` before answering it, from now on.
     pub fn hold_calls(&self, ms: u64) {
         self.hold_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Holds the next `UpdateItem` that writes the string `value`, until the
+    /// test lets it go: another call can come in between.
+    pub fn stop_update(&self, value: &str) -> Arc<Stopped> {
+        let s = Arc::new(Stopped::default());
+        *self.stopped.lock().unwrap() = Some((value.to_string(), s.clone()));
+        s
     }
 
     /// Items DynamoDB read so far.
@@ -144,6 +165,12 @@ impl Store {
             .iter()
             .map(|(_, b)| b.clone())
             .collect()
+    }
+
+    /// The sandbox builds asked for so far. The stand-in runs none.
+    #[allow(dead_code)]
+    pub fn builds(&self) -> Vec<Value> {
+        self.builds.lock().unwrap().clone()
     }
 
     /// The DynamoDB calls made so far, as `(action, resource)` (see
@@ -398,6 +425,21 @@ async fn handle(
     } else {
         None
     };
+    // CodeBuild: a build is counted, and refused.
+    // Newer clients name the call in the path, with a CBOR body.
+    let path = uri.path();
+    if target.starts_with("CodeBuild_") || path.contains("CodeBuild_") {
+        if target.ends_with(".StartBuild") || path.ends_with("/StartBuild") {
+            let req = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            store.builds.lock().unwrap().push(req);
+        }
+        return (
+            StatusCode::BAD_REQUEST,
+            [("content-type", "application/x-amz-json-1.1")],
+            json!({"__type": "InvalidInputException", "message": "no builds here"}).to_string(),
+        )
+            .into_response();
+    }
     // SES v2: every email is kept, none goes anywhere.
     if target.is_empty() && method == Method::POST && uri.path() == "/v2/email/outbound-emails" {
         let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -472,6 +514,17 @@ async fn handle(
     }
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let (service, op) = target.split_once('.').unwrap_or(("", ""));
+    if op == "UpdateItem" {
+        let held = store.stopped.lock().unwrap().take_if(|(v, _)| {
+            req["ExpressionAttributeValues"]
+                .as_object()
+                .is_some_and(|o| o.values().any(|x| x["S"] == v.as_str()))
+        });
+        if let Some((_, held)) = held {
+            held.came.notify_one();
+            held.go.notified().await;
+        }
+    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match service {
         "DynamoDB_20120810" => dynamo(&store, op, &req),
         "AWSCognitoIdentityProviderService" => cognito(&store, op, &req),
@@ -643,7 +696,7 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
         let r = r.strip_suffix(')').expect("IN has a list");
         return have.is_some_and(|h| r.split(',').any(|v| c.value(v.trim()) == h));
     }
-    let attr = |n: &str| item.and_then(|i| i.get(&c.name(n)).cloned());
+    let attr = |n: &str| item.and_then(|i| at(i, n, c));
     if let Some(args) = e
         .strip_prefix("contains(")
         .and_then(|r| r.strip_suffix(')'))
@@ -701,7 +754,7 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
             let plain_name = |n: &str| {
                 !n.is_empty()
                     && n.chars()
-                        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '#')
+                        .all(|ch| ch.is_alphanumeric() || "_#[].".contains(ch))
             };
             if !plain_name(l) || !r.starts_with(':') || c.values.get(r).is_none() {
                 panic!("unsupported condition term {e:?}");
@@ -732,6 +785,26 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
 }
 
 /// What a `SET` gives an attribute: a value, `if_not_exists(..)`,
+/// `#l[2]` as its list's name and the place in it.
+fn place<'a>(part: &'a str, c: &Ctx) -> Option<(String, &'a str)> {
+    let (list, i) = part.trim().strip_suffix(']')?.split_once('[')?;
+    Some((c.name(list), i))
+}
+
+/// What a path such as `#l[2].#r` names in an item.
+fn at(item: &Obj, path: &str, c: &Ctx) -> Option<Value> {
+    let mut here = json!({ "M": item });
+    for part in path.split('.') {
+        here = match place(part, c) {
+            Some((list, i)) => here["M"].get(list)?["L"]
+                .get(i.parse::<usize>().ok()?)?
+                .clone(),
+            None => here["M"].get(c.name(part))?.clone(),
+        };
+    }
+    Some(here)
+}
+
 /// `list_append(..)`, or the sum or difference of two of them.
 fn set_value(item: &Obj, r: &str, c: &Ctx) -> Value {
     let r = r.trim();
@@ -806,10 +879,21 @@ fn update(item: &mut Obj, expr: &str, c: &Ctx) {
                     let Some((l, r)) = part.split_once('=') else {
                         continue;
                     };
-                    let name = c.name(l);
-                    let r = r.trim();
-                    let v = set_value(item, r, c);
-                    item.insert(name, v);
+                    let v = set_value(item, r.trim(), c);
+                    match place(l, c) {
+                        Some((list, i)) => {
+                            let i: usize = i.parse().expect("a place in a list");
+                            let all = item.get_mut(&list).and_then(|l| l["L"].as_array_mut());
+                            let all = all.expect("the update names a list");
+                            match all.get_mut(i) {
+                                Some(old) => *old = v,
+                                None => all.push(v),
+                            }
+                        }
+                        None => {
+                            item.insert(c.name(l), v);
+                        }
+                    }
                 }
                 "REMOVE" => {
                     item.remove(&c.name(part));

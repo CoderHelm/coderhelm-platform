@@ -175,6 +175,7 @@ pub fn review_prompt(b: &Brief, rules: &ReviewRules) -> String {
         "\n## How to review\n\n\
 - Look for real problems in the change: bugs, missing tests for new behaviour, broken team rules, security and data loss. Not style the rules don't ask for.\n\
 - Call `{REPORT_FINDING_TOOL}` once per problem with the file, the line in the new version, a severity (high, medium or low), what is wrong and what to do instead. At most {} findings.\n\
+- Read it once more for security alone: missing access checks, input that reaches a query, a command, a path or a page unescaped, secrets or personal data in code or logs, and data one customer could read of another's. Report those as high.\n\
 - When there is nothing to report, report nothing.\n\
 - Don't edit files, commit or run anything but `git diff` and `git show`. Your notes are advice for the coder; they never approve or block anything.\n\
 - Finish with one short sentence.\n",
@@ -320,7 +321,8 @@ pub fn serve_local(
 
 /// Everything a review needs from the round.
 pub struct ReviewCtx<'a> {
-    pub claude: &'a Path,
+    /// The program and its first arguments (`claude::program`).
+    pub claude: &'a [PathBuf],
     pub runner_bin: &'a Path,
     pub run_id: &'a str,
     pub worktree: &'a Path,
@@ -339,15 +341,17 @@ pub struct ReviewCtx<'a> {
 /// One `claude -p` the review starts: its lines go to `on_line`; it is
 /// killed at `minutes`. Answers the parser (for usage) and whether it
 /// finished by itself.
-fn session(
+pub(crate) fn session(
     rc: &ReviewCtx,
     args: Vec<String>,
     input: String,
     minutes: u64,
     on_line: &mut dyn FnMut(&str),
 ) -> Option<(stream::Parser, bool)> {
-    let mut cmd = Command::new(rc.claude);
-    cmd.args(args)
+    let (program, first) = rc.claude.split_first()?;
+    let mut cmd = Command::new(program);
+    cmd.args(first)
+        .args(args)
         .current_dir(rc.worktree)
         .env_clear()
         .envs(rc.env.clone())
@@ -482,7 +486,12 @@ pub fn run(
         args,
         review_prompt(rc.brief, &rules),
         rv::REVIEW_MINUTES,
-        &mut |_| {},
+        // Its tokens are the round's too: the session's last line says them.
+        &mut |l| {
+            if l.contains("\"type\":\"result\"") {
+                on_fix_line(l);
+            }
+        },
     );
     home::remove(&sock);
     drop(server);

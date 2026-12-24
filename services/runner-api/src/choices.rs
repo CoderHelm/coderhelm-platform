@@ -152,6 +152,10 @@ pub struct ChoicesPatch {
     /// machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<crate::own_mcp::McpChoice>,
+    /// "Use my setup": what of the person's own setup no run on the calling
+    /// machine uses. The whole choice, not a change to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_off: Option<crate::setup::SetupOff>,
     /// Servers to put back to their default on the calling machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_reset: Vec<String>,
@@ -215,12 +219,13 @@ impl ChoicesPatch {
         {
             return Some("Repositories are written as owner/name.");
         }
+        if let Some(why) = self.mcp.iter().find_map(|c| c.invalid()) {
+            return Some(why);
+        }
         if self.mcp.len() + self.mcp_reset.len() > 100
             || self
-                .mcp
+                .mcp_reset
                 .iter()
-                .map(|c| &c.server)
-                .chain(&self.mcp_reset)
                 .any(|n| !crate::own_mcp::server_name_ok(n))
         {
             return Some(
@@ -245,19 +250,33 @@ impl ChoicesPatch {
                 set.team_work.insert(device.to_string(), k);
             }
         }
+        match &self.setup_off {
+            Some(o) if *o == Default::default() => {
+                set.setup_off.remove(device);
+            }
+            Some(o) => {
+                set.setup_off.insert(device.to_string(), o.clone());
+            }
+            None => {}
+        }
         if self.mcp.is_empty() && self.mcp_reset.is_empty() {
             return;
         }
         let list = set.mcp.entry(device.to_string()).or_default();
         for c in &self.mcp {
-            match list.iter_mut().find(|x| x.server == c.server) {
-                Some(x) => x.on = c.on,
-                None => list.push(c.clone()),
-            }
+            c.put_in(list);
         }
         list.retain(|x| !self.mcp_reset.contains(&x.server));
         if list.is_empty() {
             set.mcp.remove(device);
+        }
+        if let Some(were) = set.mcp_were_on.get_mut(device) {
+            were.retain(|n| {
+                !self.mcp_reset.contains(n) && !self.mcp.iter().any(|c| c.server == *n)
+            });
+            if were.is_empty() {
+                set.mcp_were_on.remove(device);
+            }
         }
     }
 
@@ -368,6 +387,22 @@ pub struct RunnerSettings {
     /// The team's bounds on them.
     #[serde(default)]
     pub own_mcp: crate::own_mcp::OwnMcpPolicy,
+    /// The team's bounds on people's own setup. Absent: an older server,
+    /// which doesn't know [`Self::setup_off`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_setup: Option<crate::setup::SetupPolicy>,
+    /// What of the person's own setup no run on this machine uses.
+    #[serde(default)]
+    pub setup_off: crate::setup::SetupOff,
+    /// Only the machine's owner answers what a run asks. Absent (an older
+    /// server): not promised, and live systems stay off by default
+    /// ([`crate::own_mcp::with_older_server`]).
+    #[serde(default)]
+    pub owner_answers: bool,
+    /// Servers on before the defaults changed
+    /// ([`crate::machines::PersonSettings::mcp_were_on`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_were_on: Vec<String>,
 }
 
 /// What kind of value a setting takes.
@@ -643,6 +678,8 @@ pub fn diff(from: &Choices, to: &Choices) -> ChoicesPatch {
             .filter(|r| !to.repos.iter().any(|x| x.eq_ignore_ascii_case(r)))
             .cloned()
             .collect(),
+        // The caller adds these: they aren't among [`Choices`].
+        setup_off: None,
         mcp: Vec::new(),
         mcp_reset: Vec::new(),
     }

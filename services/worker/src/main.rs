@@ -18,6 +18,9 @@ mod fake_aws;
 #[cfg(test)]
 mod fake_aws_state;
 #[cfg(test)]
+#[allow(dead_code)]
+mod replay_git;
+#[cfg(test)]
 mod replay_local;
 
 pub struct WorkerState {
@@ -496,10 +499,14 @@ async fn handle_message(state: Arc<WorkerState>, message: models::WorkerMessage)
         }
     }
     let label = github_caller(&message);
+    // The run this work is for: a cancel stops it at once (`run_stop`).
+    // (A fresh ticket's run is named once its work mints the id.)
+    let run = message.agent_work().map(|(t, _, r)| (t.to_string(), r));
     // Sandbox builds are metered for the team whose work runs them (the
     // Free plan's build minutes; hosted only).
     let work = github_budget::scoped(label, Box::pin(handle_kept(Arc::clone(&state), message)));
-    common::billing::counter::metered(team.clone(), work).await;
+    let work = common::billing::counter::metered(team.clone(), work);
+    passes::run_stop::watched(&state, run, work).await;
     github_budget::scoped(
         common::github_budget::caller::DESCRIPTION,
         passes::description::reconcile_moved(&state, team.as_deref()),
@@ -544,11 +551,13 @@ fn github_caller(message: &models::WorkerMessage) -> &'static str {
         // The CI wait and the CI fix rounds it leads to: a run's own steps,
         // which leave the last of the hour to reviews and people's answers.
         M::Resume(_) | M::PrCare(_) => who::CI,
+        M::ApprovalRisk(_) => who::REVIEW,
         M::Review(_) | M::CustomerGuard(_) => who::REVIEW,
         M::MarkReady(_) => who::READY,
         M::AwaitMerge(_)
         | M::ReleaseSteps(_)
         | M::HealthCheck(_)
+        | M::AfterDeploy(_)
         | M::Restack(_)
         | M::TagSweep(_)
         | M::ReleaseNotes(_) => who::MERGE,
@@ -870,6 +879,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 ),
                 Err(e) => error!("Stuck-review sweep failed: {e:?}"),
             }
+            // A cancel whose worker died says it stopped, bounded.
+            let settled = passes::run_stop::sweep(&state).await;
+            info!(settled, "Cancel sweep done");
             // Finished runs whose pull request is still a draft with no
             // recorded reason: decided again, so none stays silently held.
             let drafts = as_sweep(who::SWEEP_DRAFTS, passes::ready::sweep(&state)).await;
@@ -892,6 +904,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // came (`common::pr_care`).
             let looks = passes::pr_care::sweep(&state).await;
             info!(looks, "Kept pull requests asked to be looked at again");
+            // Approvals by risk whose pull request may have moved unheard.
+            let looks = passes::approval_risk::sweep(&state).await;
+            info!(looks, "Approvals by risk asked to be looked at again");
             // Waits past their deadline move to their next step (a conflict
             // tried again, a review asked for again, a person reminded,
             // the team told); before the watch, which does what the
@@ -936,6 +951,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // waiting for someone to open Analytics.
             let resumed = as_sweep(who::SWEEP_DEPLOYS, passes::deploy_stats::sweep(&state)).await;
             info!(resumed, "Deploys backfill sweep done");
+            // Merged changes being watched after their deploy: each look
+            // that is due goes out as its own message.
+            let looks = as_sweep(who::SWEEP_DEPLOYS, passes::after_deploy::sweep(&state)).await;
+            info!(looks, "After a deploy sweep done");
             // Merged changes no release tag holds (merged while nothing was
             // listening, or before this CoderHelm release): a release window
             // opens, hourly at most and once after each release.
@@ -1124,6 +1143,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             info!(team_id = %msg.team_id, repo = %msg.repo, pr = msg.number, "Looking at a kept pull request");
             passes::pr_care::look(&state, &msg).await;
         }
+        models::WorkerMessage::ApprovalRisk(msg) => {
+            info!(team_id = %msg.team_id, repo = %msg.repo, pr = msg.number, "Rating a pull request's risk");
+            passes::approval_risk::look(&state, &msg).await;
+        }
         models::WorkerMessage::StalePrsPreview(msg) if msg.pr != 0 => {
             info!(team_id = %msg.team_id, repo = %msg.repo, pr = msg.pr, "Stale PR activity");
             passes::stale_prs::activity(&state, &msg).await;
@@ -1235,6 +1258,12 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             info!(team_id = %msg.team_id, pr = msg.pr_number, attempt = msg.attempts, "Post-merge health check");
             if let Err(e) = passes::health_check::run(&state, msg).await {
                 error!("Health check failed: {e:?}");
+            }
+        }
+        models::WorkerMessage::AfterDeploy(msg) => {
+            let (repo, pr, step) = (msg.repo.clone(), msg.pr_number, msg.step);
+            if let Err(e) = passes::after_deploy::run(&state, msg).await {
+                warn!(repo, pr, ?step, "After a deploy: this step failed: {e:?}");
             }
         }
         models::WorkerMessage::WebhookEmit(msg) => {

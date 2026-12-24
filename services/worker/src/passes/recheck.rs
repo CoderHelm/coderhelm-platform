@@ -58,7 +58,7 @@ pub fn message_of(item: &HashMap<String, AttributeValue>) -> Option<(TicketMessa
     if owner.is_empty() || name.is_empty() || branch.is_empty() || installation_id == 0 {
         return None;
     }
-    let source = TicketSource::parse(&s("ticket_source").as_str());
+    let source = TicketSource::parse(s("ticket_source").as_str());
     let requester = Some(s("requester_key"))
         .filter(|k| !k.is_empty())
         .map(|key| common::requester::Requester {

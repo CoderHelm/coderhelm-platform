@@ -44,7 +44,7 @@ import sys
 
 ORG_PK = "ORG"
 ORG_SK = "META"
-# The audit log's rows (services/gateway/src/routes/roles.rs).
+# The audit log's rows (services/common/src/audit_row.rs).
 AUDIT_PREFIX = "ROLE_AUDIT#"
 AUDIT_DAYS = 365
 ACTION = "sign_in_rules"

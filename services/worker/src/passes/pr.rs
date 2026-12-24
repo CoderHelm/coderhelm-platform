@@ -386,28 +386,42 @@ Return ONLY the markdown body text."#,
         deadline: None,
         effort: Some("low"),
     };
-    let mut body_text = provider::converse(
+    // Work its machine checked: the round wrote the description there too
+    // (`local_run::machine_checks`), so no model writes it again here.
+    let checked_there = super::local_run::machine_checks::load_in(
         state,
-        provider,
-        common::agent_policy::Agent::Coder,
-        model_id,
-        &system,
-        &mut messages,
-        &[],
-        &super::triage::NoOpExecutor,
-        usage,
-        write_opts,
-        None,
-        None,
+        &msg.team_id,
+        run_id,
+        &format!("{}/{}", msg.repo_owner, msg.repo_name),
     )
-    .await?;
+    .await;
+    let mut body_text = match &checked_there {
+        Some(k) => super::local_run::machine_checks::description(k, &plan.proposal),
+        None => {
+            provider::converse(
+                state,
+                provider,
+                common::agent_policy::Agent::Coder,
+                model_id,
+                &system,
+                &mut messages,
+                &[],
+                &super::triage::NoOpExecutor,
+                usage,
+                write_opts,
+                None,
+                None,
+            )
+            .await?
+        }
+    };
 
     // The team's prose-review agents read the draft (at most two, each
     // with a time limit); with gaps, the writer gets one revision on the
     // same conversation. Fails open: the draft stands.
     if let Some(s) = standards
         .as_ref()
-        .filter(|s| !s.reviewers_for("prose").is_empty())
+        .filter(|s| checked_there.is_none() && !s.reviewers_for("prose").is_empty())
     {
         let started = std::time::Instant::now();
         let before = usage.clone();
@@ -497,7 +511,7 @@ Return ONLY the markdown body text."#,
 
     // A fix from a log finding: the description is checked against the
     // run's evidence, sent back once, and rewritten where it still fails.
-    let body_text = match proof.log {
+    let body_text = match proof.log.filter(|_| checked_there.is_none()) {
         Some(ev) => {
             super::log_fix_checks::enforce(
                 state,
@@ -518,17 +532,21 @@ Return ONLY the markdown body text."#,
     };
 
     // The description names only entries and files the diff contains.
-    let body_text = super::link_checks::enforce_claims(
-        state,
-        provider,
-        &system,
-        &mut messages,
-        write_opts,
-        usage,
-        &diff,
-        body_text,
-    )
-    .await;
+    let body_text = if checked_there.is_some() {
+        body_text
+    } else {
+        super::link_checks::enforce_claims(
+            state,
+            provider,
+            &system,
+            &mut messages,
+            write_opts,
+            usage,
+            &diff,
+            body_text,
+        )
+        .await
+    };
 
     // A Verification step never asks a person to run what CI runs on the PR.
     let body_text = ci_verification(&body_text, proof.ci);
@@ -907,18 +925,21 @@ Return ONLY the markdown body text."#,
     }
 
     // What GitHub has is what people read: holes a template or Markdown
-    // left in it are filled once.
-    fill_placeholders_once(
-        state,
-        github,
-        &msg.repo_owner,
-        &msg.repo_name,
-        pr_number,
-        &diff_patches,
-        provider,
-        usage,
-    )
-    .await;
+    // left in it are filled once. No model does for a change its machine
+    // checked: that machine wrote the description.
+    if checked_there.is_none() {
+        fill_placeholders_once(
+            state,
+            github,
+            &msg.repo_owner,
+            &msg.repo_name,
+            pr_number,
+            &diff_patches,
+            provider,
+            usage,
+        )
+        .await;
+    }
     // The description names the head it was built for from the start, in
     // its final shape: the lead from the facts, read once as its reviewer
     // will, and everything else collapsed.
@@ -930,7 +951,9 @@ Return ONLY the markdown body text."#,
         &msg.repo_name,
         pr_number,
         &msg.ticket_id,
-        crate::passes::description::Reader { provider, usage },
+        checked_there
+            .is_none()
+            .then_some(crate::passes::description::Reader { provider, usage }),
     )
     .await;
 
@@ -1219,6 +1242,9 @@ pub async fn merge_base_clean(
 /// git makes on its own (`merge3::merge_clean`). A file whose same three
 /// versions were refused before is refused again as it was
 /// (`merge3::Refusals`, kept on the run), however often the base moves.
+///
+/// `how` says who settles what code can't: the model here, or the machine
+/// the run is on ([`Overlap`]).
 pub async fn resolve_conflicts(
     state: &WorkerState,
     msg: &TicketMessage,
@@ -1226,10 +1252,17 @@ pub async fn resolve_conflicts(
     branch: &str,
     provider: &ModelProvider,
     usage: &mut TokenUsage,
+    how: Overlap<'_>,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let merge_message = merge_commit_message(state, msg, branch).await;
+    // The machine merged one commit of the base: that one, wherever the
+    // base is now.
+    let base = match how {
+        Overlap::Settled(s) => s.base_sha,
+        _ => &msg.base_branch,
+    };
     // Try to merge main into the feature branch
-    if merge_base_clean(state, msg, github, branch).await? {
+    if !matches!(how, Overlap::Settled(_)) && merge_base_clean(state, msg, github, branch).await? {
         info!(branch, "Branch is up-to-date with base (no conflicts)");
         return Ok(false);
     }
@@ -1243,13 +1276,18 @@ pub async fn resolve_conflicts(
     let branch_sha = github
         .get_ref(&msg.repo_owner, &msg.repo_name, branch)
         .await?;
-    let base_sha = github
-        .get_ref(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
-        .await?;
+    let base_sha = match how {
+        Overlap::Settled(s) => s.base_sha.to_string(),
+        _ => {
+            github
+                .get_ref(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
+                .await?
+        }
+    };
 
     // Use the compare API to find the merge base and files changed on each side
     let compare = github
-        .get_diff(&msg.repo_owner, &msg.repo_name, &msg.base_branch, branch)
+        .get_diff(&msg.repo_owner, &msg.repo_name, base, branch)
         .await?;
 
     let merge_base_sha = compare
@@ -1259,12 +1297,7 @@ pub async fn resolve_conflicts(
 
     // Get files changed on the BASE side (merge_base → base_branch)
     let base_diff = github
-        .get_diff(
-            &msg.repo_owner,
-            &msg.repo_name,
-            merge_base_sha,
-            &msg.base_branch,
-        )
+        .get_diff(&msg.repo_owner, &msg.repo_name, merge_base_sha, base)
         .await?;
     let base_changed: std::collections::HashSet<String> = base_diff
         .get("files")
@@ -1358,6 +1391,12 @@ pub async fn resolve_conflicts(
     } else {
         super::generators::tools(github, owner, repo, branch).await
     };
+    // The fixes this pull request's checks needed, and what became of them.
+    let mut fixes = if both.is_empty() {
+        super::green_fix::InMerge::default()
+    } else {
+        super::green_fix::InMerge::read(github, owner, repo, branch).await?
+    };
     let planned = merge_plan(
         &base_only,
         &on_base,
@@ -1391,11 +1430,32 @@ pub async fn resolve_conflicts(
     // sandbox, once the rest is merged. A merge outside any run has no
     // sandbox: such a file takes only the merge git makes on its own.
     // Neither is ever put to a model.
-    let (regenerate, unrun) = match run {
+    let (mut regenerate, unrun) = match run {
         Some(_) => (planned.regenerate, Vec::new()),
         None => (Vec::new(), planned.regenerate),
     };
     let mut resolved = planned.take;
+    // What only a person's machine settles, when the run is on one.
+    let mut left: Vec<String> = match how {
+        Overlap::Leave => regenerate.iter().map(|r| r.file.path.clone()).collect(),
+        _ => Vec::new(),
+    };
+    if let Overlap::Settled(s) = how {
+        // A lockfile the machine wrote again is taken once every line that
+        // neither side had is what the public registry publishes.
+        let mut still = Vec::new();
+        for r in regenerate {
+            let path = r.file.path.clone();
+            match settled_tool_file(state, github, owner, repo, &r, s).await {
+                Some(text) => {
+                    let sha = github.put_blob(owner, repo, text.as_bytes()).await?;
+                    resolved.push((path, Some(GitEntry { sha, ..r.entry() })));
+                }
+                None => still.push(r),
+            }
+        }
+        regenerate = still;
+    }
     for r in &regenerate {
         info!(
             branch,
@@ -1406,6 +1466,7 @@ pub async fn resolve_conflicts(
         resolved.push((r.file.path.clone(), Some(r.entry())));
     }
     let mut by_model = 0;
+    let mut unfinished: Vec<Unfinished> = Vec::new();
     let files = planned
         .to_merge
         .into_iter()
@@ -1432,21 +1493,90 @@ pub async fn resolve_conflicts(
             None => None,
         };
 
-        let merged = match &tool {
-            None => {
-                merge_file_or_why(
+        let shared = match &ancestor {
+            Some(a) => a.clone(),
+            None => merge3::shared_lines(&branch_content, &main_content),
+        };
+        let versions_of = super::green_fix::Sides {
+            ancestor: &shared,
+            base: &main_content,
+            branch: &branch_content,
+        };
+        let merged = match (&tool, how) {
+            (None, Overlap::Leave) => {
+                match merged_alone(path, ancestor.as_deref(), versions_of, &mut fixes) {
+                    Ok(m) => Ok(m),
+                    Err(why) => {
+                        info!(branch, path, %why, "Left for the run's machine to settle");
+                        left.push(path.to_string());
+                        continue;
+                    }
+                }
+            }
+            (None, Overlap::Settled(s)) => {
+                match settled_text(path, ancestor.as_deref(), versions_of, s, &mut fixes) {
+                    Ok(FromTheMachine::Whole(m)) => Ok(m),
+                    // As below: a coding step puts the fix in.
+                    Ok(FromTheMachine::Lacks { ours, text, why }) if run.is_some() => {
+                        let sides = super::green_fix::Sides {
+                            branch: &ours,
+                            ..versions_of
+                        };
+                        unfinished.push(Unfinished {
+                            path: path.to_string(),
+                            versions: versions.clone(),
+                            lost: fixes.lost_lines(path, sides, &text),
+                            sides: [shared.clone(), main_content.clone(), ours.clone()],
+                            why: merge3::Refused::own(why),
+                        });
+                        Ok(merge3::Merged { text, by_model: 0 })
+                    }
+                    Ok(FromTheMachine::Lacks { why, .. }) | Err(why) => {
+                        Err(merge3::Refused::own(why))
+                    }
+                }
+            }
+            (None, Overlap::Model) => {
+                let sides = |branch| super::green_fix::Sides {
+                    ancestor: &shared,
+                    base: &main_content,
+                    branch,
+                };
+                let ours = fixes.ours(path, sides(&branch_content));
+                let file = super::green_fix::FileInMerge {
+                    fixes: &fixes,
+                    path,
+                    sides: sides(&ours),
+                    lacking: Default::default(),
+                };
+                let merged = merge_file_keeping(
                     state,
                     provider,
                     usage,
                     path,
-                    ancestor.as_deref(),
+                    (ancestor.as_deref(), &main_content, &ours),
                     &format!("{} branch", msg.base_branch),
-                    &main_content,
-                    &branch_content,
+                    &file,
                 )
-                .await
+                .await;
+                let lacking = file.lacking.lock().unwrap().take();
+                match (merged, lacking) {
+                    // Only the fix is missing: a coding step puts it in once
+                    // the other files are merged.
+                    (Err(why), Some(text)) if run.is_some() => {
+                        unfinished.push(Unfinished {
+                            path: path.to_string(),
+                            versions: versions.clone(),
+                            lost: fixes.lost_lines(path, sides(&ours), &text),
+                            sides: [shared.clone(), main_content.clone(), ours.clone()],
+                            why,
+                        });
+                        Ok(merge3::Merged { text, by_model: 0 })
+                    }
+                    (merged, _) => merged,
+                }
             }
-            Some(by) => {
+            (Some(by), _) => {
                 merge3::merge_clean(path, ancestor.as_deref(), &main_content, &branch_content)
                     .map_err(|why| {
                         merge3::Refused::own(format!(
@@ -1472,6 +1602,60 @@ pub async fn resolve_conflicts(
                 sha,
             }),
         ));
+    }
+
+    if !left.is_empty() {
+        left.sort();
+        return Err(Box::new(ForTheMachine(
+            common::local_runs::api::run::MergeAsk {
+                base_sha,
+                files: left,
+            },
+        )));
+    }
+    if let Overlap::Settled(s) = how {
+        // What else the merge needed there (a caller of what the base
+        // renamed), laid over the merged tree.
+        for (path, change) in s.files {
+            if both.contains(&path.as_str()) {
+                continue;
+            }
+            let entry = match change {
+                Some((mode, bytes)) => Some(GitEntry {
+                    mode: mode.clone(),
+                    kind: "blob".into(),
+                    sha: github.put_blob(owner, repo, bytes).await?,
+                }),
+                None => None,
+            };
+            resolved.retain(|(p, _)| p != path);
+            resolved.push((path.clone(), entry));
+        }
+    }
+
+    if let Some(first) = unfinished.first() {
+        let coded = Box::pin(finish_by_coding(
+            &at,
+            (github, provider),
+            usage,
+            (&base_sha, &merge_message),
+            &resolved,
+            &unfinished,
+            &fixes,
+        ))
+        .await;
+        match coded {
+            Ok(finished) => {
+                resolved.retain(|(p, _)| !finished.iter().any(|(f, _)| f == p));
+                resolved.extend(finished);
+            }
+            Err(why) => {
+                let versions = first.versions.clone();
+                return Err(refuse_merge(&mut at, &first.path, versions, &why)
+                    .await
+                    .into());
+            }
+        }
     }
 
     if resolved.is_empty() && !conflicting.is_empty() {
@@ -1507,10 +1691,15 @@ pub async fn resolve_conflicts(
             branch,
             &branch_sha,
             &base_sha,
-            &merge_message,
+            &format!("{merge_message}{}", fixes.message()),
             &resolved,
         )
         .await?;
+    super::green_fix::look_again(github, owner, repo, branch).await;
+    let gave_way = fixes.note(&msg.base_branch);
+    if let (Some(run_id), false) = (run, gave_way.is_empty()) {
+        super::add_progress_note(state, &msg.team_id, run_id, &gave_way).await;
+    }
     if let Some(line) = git_mode::note(&modes) {
         info!(branch, changes = %line, "The merge of the base changed file modes, as the base did");
     }
@@ -1541,6 +1730,320 @@ pub async fn resolve_conflicts(
     }
 
     Ok(true)
+}
+
+/// Who settles the lines both sides changed.
+#[derive(Clone, Copy)]
+pub enum Overlap<'a> {
+    /// The team's model, here.
+    Model,
+    /// Nobody here: the merge stops with what to settle
+    /// ([`ForTheMachine`]), and nothing is pushed.
+    Leave,
+    /// The person's machine did (`local_run::land`).
+    Settled(&'a Settled<'a>),
+}
+
+/// What a person's machine settled: the base's commit it merged, the files
+/// it changed after, and the lockfiles it wrote.
+pub struct Settled<'a> {
+    pub base_sha: &'a str,
+    pub files: &'a [super::local_run::land::Change],
+    pub lockfiles: &'a std::collections::BTreeMap<String, String>,
+}
+
+/// A merge that needs lines settled where the run is: on its machine.
+#[derive(Debug, Clone)]
+pub struct ForTheMachine(pub common::local_runs::api::run::MergeAsk);
+
+impl std::fmt::Display for ForTheMachine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "both sides changed {}", self.0.files.join(", "))
+    }
+}
+
+impl std::error::Error for ForTheMachine {}
+
+/// The merge code makes alone of a file both sides changed, with every fix
+/// the pull request's checks needed still in it (`green_fix::InMerge`).
+/// `fixes` learns of a fix that gave way only when the merge stands.
+fn merged_alone(
+    path: &str,
+    ancestor: Option<&str>,
+    v: super::green_fix::Sides<'_>,
+    fixes: &mut super::green_fix::InMerge,
+) -> Result<merge3::Merged, String> {
+    let mut then = fixes.clone();
+    let ours = then.ours(path, v);
+    let merged = merge3::merge_clean(path, ancestor, v.base, &ours)?;
+    let sides = super::green_fix::Sides { branch: &ours, ..v };
+    then.keeps(path, sides, &merged.text)?;
+    *fixes = then;
+    Ok(merged)
+}
+
+/// A file both sides changed, as the machine settled it.
+#[derive(Debug)]
+enum FromTheMachine {
+    Whole(merge3::Merged),
+    /// Good but for a fix whose lines have no clear place in it any more.
+    /// `ours` is the branch's side it was held to (`InMerge::ours`).
+    Lacks {
+        ours: String,
+        text: String,
+        why: String,
+    },
+}
+
+/// The machine's text of a file both sides changed, held to the checks any
+/// merge passes (`merge3::check_merged`); `Err` with why it isn't taken. A
+/// fix the pull request's checks needed that it left out is put back, as in
+/// a merge a model settles (`InMerge::put_back`).
+fn settled_text(
+    path: &str,
+    ancestor: Option<&str>,
+    v: super::green_fix::Sides<'_>,
+    s: &Settled<'_>,
+    fixes: &mut super::green_fix::InMerge,
+) -> Result<FromTheMachine, String> {
+    // What code can merge alone is merged by code, whoever else did it.
+    if let Ok(m) = merged_alone(path, ancestor, v, fixes) {
+        return Ok(FromTheMachine::Whole(m));
+    }
+    let text = s
+        .files
+        .iter()
+        .rev()
+        .find(|(p, _)| p == path)
+        .and_then(|(_, c)| c.as_ref())
+        .and_then(|(_, b)| String::from_utf8(b.clone()).ok())
+        .ok_or_else(|| format!("the machine didn't settle `{path}`"))?;
+    let whole = |text| Ok(FromTheMachine::Whole(merge3::Merged { text, by_model: 0 }));
+    let checked =
+        |ours: &str, text: &str| merge3::check_merged(path, v.ancestor, ours, v.base, text);
+    if checked(v.branch, &text).is_ok() && fixes.keeps(path, v, &text).is_ok() {
+        return whole(text);
+    }
+    // A value the base changed itself may stand over the fix: then the
+    // merge says which gave way.
+    let mut then = fixes.clone();
+    let ours = then.ours(path, v);
+    checked(&ours, &text)?;
+    *fixes = then;
+    let sides = super::green_fix::Sides { branch: &ours, ..v };
+    let back = fixes
+        .put_back(path, sides, &text)
+        .and_then(|t| checked(&ours, &t).map(|()| t));
+    match back {
+        Ok(text) => whole(text),
+        Err(why) => Ok(FromTheMachine::Lacks { ours, text, why }),
+    }
+}
+
+/// The machine's version of a file a tool writes: a lockfile whose new
+/// lines are all in the public registry (`lock_check`), any other
+/// generated file as the machine's tool wrote it. `None`: its tool writes
+/// it again here.
+async fn settled_tool_file(
+    state: &WorkerState,
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    r: &Regenerate,
+    s: &Settled<'_>,
+) -> Option<String> {
+    use common::local_runs::lock_check;
+    let path = r.file.path.as_str();
+    if common::lockfile_sync::lock_manager(path).is_none() {
+        let (_, bytes) = s.files.iter().rev().find(|(p, _)| p == path)?.1.as_ref()?;
+        return String::from_utf8(bytes.clone()).ok();
+    }
+    let new = s.lockfiles.get(path)?;
+    let mut needs = Vec::new();
+    for (i, side) in [&r.file.theirs, &r.file.ours].into_iter().enumerate() {
+        let text = github.blob_bytes(owner, repo, &side.sha).await.ok()?;
+        let of = lock_check::needs(path, &String::from_utf8(text).ok()?, new).ok()?;
+        match i {
+            0 => needs = of,
+            // What either side had already is no news.
+            _ => needs.retain(|n| of.contains(n)),
+        }
+    }
+    match lock_check::verify(&state.http, &lock_check::Registries::default(), &needs).await {
+        Ok(()) => Some(new.clone()),
+        Err(why) => {
+            info!(path, %why, "The machine's lockfile wasn't taken; its manager writes it again");
+            None
+        }
+    }
+}
+
+/// A file whose merge lacks a fix a failing check needed, and where putting
+/// its lines back didn't fit.
+struct Unfinished {
+    path: String,
+    versions: merge3::Versions,
+    /// The lines that are missing.
+    lost: Vec<String>,
+    /// The ancestor's, the base's and the branch's version.
+    sides: [String; 3],
+    why: merge3::Refused,
+}
+
+/// The least time a coding step on a merge is started with.
+const CODING_SECS: u64 = 5 * 60;
+
+/// One coding step for the fixes a merge of the base lacks: the merge as far
+/// as it got goes on a branch of its own (`run_round::merge_branch`), where
+/// the coder is told which lines are missing. What it changed, for the one
+/// merge commit; else why nothing is pushed, with what is missing. The step
+/// runs once: that refusal is remembered with the file's versions.
+async fn finish_by_coding(
+    at: &MergeAt<'_>,
+    (github, provider): (&GitHubClient, &ModelProvider),
+    usage: &mut TokenUsage,
+    (base_sha, message): (&str, &str),
+    resolved: &[(String, Option<GitEntry>)],
+    unfinished: &[Unfinished],
+    fixes: &super::green_fix::InMerge,
+) -> Result<Vec<(String, Option<GitEntry>)>, merge3::Refused> {
+    let (msg, base) = (at.msg, &at.msg.base_branch);
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let budget = std::time::Duration::from_secs(common::run_round::BUDGET_SECS);
+    let left = common::model_stream::time_left().map_or(budget, |l| l.min(budget));
+    if left.as_secs() < CODING_SECS {
+        return Err(merge3::Refused::own(format!(
+            "this step has too little time left to put the fix back ({})",
+            unfinished[0].why
+        )));
+    }
+    let failed = |e: Box<dyn std::error::Error + Send + Sync>| {
+        merge3::Refused::own(format!("the fix couldn't be put back ({e})"))
+    };
+    if let Some(run_id) = at.run {
+        let names: Vec<String> = unfinished.iter().map(|u| format!("`{}`", u.path)).collect();
+        let note = format!(
+            "`{base}` changed the lines of a fix a failing check needed in {}. CoderHelm works \
+             the fix into `{base}`'s version before it pushes the merge.",
+            names.join(", ")
+        );
+        super::add_progress_note(at.state, &msg.team_id, run_id, &note).await;
+    }
+    let wip = common::run_round::merge_branch(at.branch);
+    github
+        .create_branch(owner, repo, &wip, at.branch)
+        .await
+        .map_err(failed)?;
+    let done = async {
+        github
+            .create_merge_commit(owner, repo, &wip, at.head, base_sha, message, resolved)
+            .await
+            .map_err(failed)?;
+        let (tasks, feedback) = coding_ask(base, unfinished);
+        let plan = super::plan::PlanResult {
+            proposal: String::new(),
+            design: String::new(),
+            tasks,
+            spec: String::new(),
+            repo_tasks: Vec::new(),
+            fix: None,
+        };
+        let deadline = std::time::Instant::now() + left - std::time::Duration::from_secs(60);
+        let cache = super::FileCache::new();
+        let step = super::implement::run(
+            at.state,
+            msg,
+            github,
+            &plan,
+            &wip,
+            &[],
+            "",
+            Some(&feedback),
+            "medium",
+            provider,
+            usage,
+            &cache,
+            at.run,
+            Some(deadline),
+            super::write_guard::RoundFor::CiFix,
+        );
+        let changed = Box::pin(step).await.map_err(failed)?.files_modified;
+        for u in unfinished {
+            let now = github
+                .read_file_live(owner, repo, &u.path, &wip)
+                .await
+                .map_err(failed)?;
+            let [ancestor, theirs, branch] = &u.sides;
+            let sides = super::green_fix::Sides {
+                ancestor,
+                base: theirs,
+                branch,
+            };
+            let gone = merge3::lost_symbols(ancestor, theirs, &now);
+            if gone.is_empty() && fixes.keeps(&u.path, sides, &now).is_ok() {
+                continue;
+            }
+            let missing = if gone.is_empty() {
+                format!("the fix's lines: {}", quoted(&u.lost))
+            } else {
+                format!("what `{base}` added: {}", gone.join(", "))
+            };
+            return Err(merge3::Refused {
+                why: format!(
+                    "missing in `{}`: {missing}. `{base}`'s version and a fix a failing check \
+                     needed couldn't be brought together, not by a coding step either",
+                    u.path
+                ),
+                contested: None,
+                again: merge3::Again::Settled,
+            });
+        }
+        let paths: Vec<&str> = changed.iter().map(String::as_str).collect();
+        let mut there = github
+            .entries_at(owner, repo, &wip, &paths)
+            .await
+            .map_err(failed)?;
+        let entry = |p: &String| (p.clone(), there.remove(p));
+        Ok(changed.iter().map(entry).collect())
+    }
+    .await;
+    if let Err(e) = github.delete_branch(owner, repo, &wip).await {
+        warn!(branch = %wip, error = %e, "Could not delete the merge's own branch");
+    }
+    done
+}
+
+/// Lines of code as a sentence names them.
+fn quoted(lines: &[String]) -> String {
+    let each: Vec<String> = lines
+        .iter()
+        .map(|l| format!("`{}`", common::truncate_str(l.trim(), 160)))
+        .collect();
+    each.join(", ")
+}
+
+/// The coding step's tasks and what it is told must stay.
+fn coding_ask(base: &str, unfinished: &[Unfinished]) -> (String, String) {
+    let mut tasks = String::new();
+    let mut feedback = format!(
+        "This branch holds the merge of `{base}` into the pull request's branch. One thing is \
+         missing: a fix that a failing check needed. `{base}` changed the code around it, so its \
+         lines no longer fit where they were. Work each fix into the code as it is now. Keep \
+         everything `{base}` brought, leave every test asking as much as it does, and change \
+         nothing else.\n"
+    );
+    for u in unfinished {
+        tasks.push_str(&format!(
+            "- [ ] `{}`: [modify] Work the fix into the merged code\n",
+            u.path
+        ));
+        feedback.push_str(&format!(
+            "\n- `{}` must have what these lines did: {}",
+            u.path,
+            quoted(&u.lost)
+        ));
+    }
+    (tasks, feedback)
 }
 
 /// The run a merge belongs to: the one riding on the message, else the one
@@ -1867,6 +2370,29 @@ pub async fn merge_file_or_why(
     main_content: &str,
     branch_content: &str,
 ) -> Result<merge3::Merged, merge3::Refused> {
+    let sides = (ancestor, main_content, branch_content);
+    merge_file_keeping(
+        state,
+        provider,
+        usage,
+        path,
+        sides,
+        their_label,
+        &merge3::Nothing,
+    )
+    .await
+}
+
+/// [`merge_file_or_why`], where the merged file must also pass `keeps`.
+async fn merge_file_keeping(
+    state: &WorkerState,
+    provider: &ModelProvider,
+    usage: &mut TokenUsage,
+    path: &str,
+    (ancestor, main_content, branch_content): (Option<&str>, &str, &str),
+    their_label: &str,
+    keeps: &dyn merge3::Keeps,
+) -> Result<merge3::Merged, merge3::Refused> {
     if let Some(manager) = common::lockfile_sync::lock_manager(path) {
         let merged =
             merge3::merge_clean(path, ancestor, main_content, branch_content).map_err(|why| {
@@ -1886,12 +2412,13 @@ pub async fn merge_file_or_why(
         provider,
         usage,
     };
-    let merged = merge3::merge_text(
+    let merged = merge3::merge_text_keeping(
         path,
         ancestor,
         main_content,
         branch_content,
         their_label,
+        keeps,
         &mut model,
     )
     .await;
@@ -2719,9 +3246,14 @@ async fn fill_placeholders_once(
 }
 
 /// Every PR of a multi-repo run names its siblings and the order they merge
-/// in (the plan's repository order). Best effort per PR.
-pub async fn link_siblings(github: &GitHubClient, prs: &[(String, String, u64)]) {
-    if prs.len() < 2 {
+/// in (the plan's repository order), and the plan's repositories nothing
+/// changes in, each with why (`unchanged`). Best effort per PR.
+pub async fn link_siblings(
+    github: &GitHubClient,
+    prs: &[(String, String, u64)],
+    unchanged: &[(String, String)],
+) {
+    if prs.len() < 2 && unchanged.is_empty() {
         return;
     }
     let siblings: Vec<super::completeness::Sibling> = prs
@@ -2739,7 +3271,7 @@ pub async fn link_siblings(github: &GitHubClient, prs: &[(String, String, u64)])
         let new = super::completeness::with_section(
             body,
             super::completeness::Section::MergeOrder,
-            super::completeness::merge_order_section(&siblings, i),
+            super::completeness::siblings_section(&siblings, i, unchanged),
         );
         if new == body {
             continue;
@@ -2926,6 +3458,91 @@ mod check_results_tests {
         assert!(proof::holds_blocked(&once));
         let twice = with_checks(&once, &plan, &proof_of(&gaps, manual), "a/b");
         assert_eq!(once, twice);
+    }
+}
+
+#[cfg(test)]
+mod settled_on_a_machine_tests {
+    use super::super::green_fix::{GreenFix, InMerge, Sides};
+    use super::{settled_text, FromTheMachine, Settled};
+
+    const PATH: &str = "src/hero.ts";
+
+    fn hero(name: &str, stop: u32) -> String {
+        format!(
+            "export function hero() {{\n  {name} = \"transparent {stop}%\";\n  return shade;\n}}\n"
+        )
+    }
+
+    /// The machine's text for a branch whose fix took the shade from 50% to
+    /// 80%, against `base`.
+    fn settle(base: &str, machine: &str) -> (FromTheMachine, InMerge) {
+        let (was, branch) = (hero("const shade", 50), hero("const shade", 80));
+        let patch = crate::clients::kept::patch(PATH, &was, &branch);
+        let mut fixes = InMerge::of(vec![GreenFix {
+            sha: "4f1c2d3e4f5a".into(),
+            files: vec![(PATH.into(), patch)],
+            ..Default::default()
+        }]);
+        let v = Sides {
+            ancestor: &was,
+            base,
+            branch: &branch,
+        };
+        let text = Some((
+            crate::clients::git_mode::FILE.to_string(),
+            machine.as_bytes().to_vec(),
+        ));
+        let files = [(PATH.to_string(), text)];
+        let s = Settled {
+            base_sha: "b45e",
+            files: &files,
+            lockfiles: &Default::default(),
+        };
+        let got = settled_text(PATH, Some(&was), v, &s, &mut fixes);
+        (got.unwrap(), fixes)
+    }
+
+    fn whole(got: FromTheMachine) -> String {
+        match got {
+            FromTheMachine::Whole(m) => m.text,
+            lacks => panic!("{lacks:?}"),
+        }
+    }
+
+    #[test]
+    fn a_machines_merge_keeps_the_fix_a_check_needed() {
+        // The base only wrote the line another way.
+        let base = hero("const shade: string", 50);
+        let both = hero("const shade: string", 80);
+        let (got, fixes) = settle(&base, &both);
+        assert_eq!(whole(got), both);
+        assert_eq!(fixes.message(), "");
+        // Taking the base's line whole takes the fix out: it goes back in.
+        let (got, fixes) = settle(&base, &base);
+        assert_eq!(whole(got), both);
+        assert_eq!(fixes.message(), "");
+    }
+
+    #[test]
+    fn a_fix_with_no_clear_place_is_left_to_a_coding_step() {
+        let old = "\"transparent 50%\"";
+        let base = hero("const shade", 50).replace(old, &format!("wide ? {old} : {old}"));
+        match settle(&base, &base).0 {
+            FromTheMachine::Lacks { text, why, .. } => {
+                assert_eq!(text, base);
+                assert!(why.contains("transparent 80%"), "{why}");
+            }
+            m => panic!("{m:?}"),
+        }
+    }
+
+    #[test]
+    fn a_value_the_base_changed_itself_is_the_bases() {
+        let base = hero("const shade", 70);
+        let (got, fixes) = settle(&base, &base);
+        assert_eq!(whole(got), base);
+        assert!(fixes.message().contains(PATH), "{}", fixes.message());
     }
 }
 

@@ -4,9 +4,9 @@
 //! fixes are rounds of the same run. Before each round the router chooses
 //! where it runs, and the round then claims a fresh lease (a new epoch and
 //! a new run token). Mechanical rounds never go to a machine: a flaky
-//! rerun is an API call, a merge conflict is resolved by CoderHelm's own
-//! three-way merge on the server, and a rebase follows the force-push rules
-//! there. Everything after a round (landing its commit, the pull request
+//! rerun is an API call, a merge code can make alone is made on the server,
+//! and a rebase follows the force-push rules there. Lines both sides changed
+//! are a code round (`RoundKind::Conflict`), as a fix is. Everything after a round (landing its commit, the pull request
 //! sections, the merge gate, Learning) stays on the server.
 //!
 //! For a code round, in order: the team's `fix_rounds` policy, the
@@ -29,7 +29,7 @@ pub enum Round {
     Code(RoundKind),
     /// Rerunning a flaky check: an API call.
     FlakyRerun,
-    /// A merge conflict: CoderHelm's server-side merge.
+    /// A merge code can make alone: on the server.
     Conflict,
     /// Bringing the branch up to date: git with force-push rules.
     Rebase,
@@ -64,7 +64,7 @@ pub fn cloud_reason(
     };
     let is_fix = matches!(
         kind,
-        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix
+        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix | RoundKind::Conflict
     );
     if is_fix {
         if policy.fix_rounds == FixRounds::CloudOnly {

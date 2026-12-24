@@ -1413,7 +1413,8 @@ impl Drop for CloneLock {
 
 /// A worktree of the person's clone at `base_sha`: the commit fetched
 /// into the clone's objects with the run's token (no branch, tag or
-/// FETCH_HEAD written), then a detached worktree outside the clone.
+/// FETCH_HEAD written), then a detached worktree outside the clone. LFS
+/// files wait for [`fetch_extras`] unless `lfs`.
 pub fn worktree_from_clone(
     clone: &Path,
     worktree: &Path,
@@ -1421,6 +1422,7 @@ pub fn worktree_from_clone(
     pass: &git::Askpass,
     base_sha: &str,
     env: &[(String, String)],
+    lfs: bool,
 ) -> Result<(), String> {
     let _lock = CloneLock::take(clone, Duration::from_secs(300))
         .ok_or("Another run was using your clone for 5 minutes.")?;
@@ -1433,6 +1435,7 @@ pub fn worktree_from_clone(
         let mut c = git::cmd(Some(clone));
         c.args([
             "fetch",
+            "--progress",
             "--no-tags",
             "--no-recurse-submodules",
             "--no-write-fetch-head",
@@ -1442,9 +1445,10 @@ pub fn worktree_from_clone(
         c.env("GIT_ASKPASS", &pass.script)
             .env("CODERHELM_GIT_USER", &pass.username)
             .env("CODERHELM_GIT_TOKEN", &pass.token);
-        match run_for(c, 600) {
-            Some(o) if o.status.success() => {}
-            _ => return Err("The base commit couldn't be fetched into your clone.".into()),
+        match git::run_moving(c) {
+            Ok(_) => {}
+            Err(e) if e.class == "stalled" => return Err(git::STALLED.into()),
+            Err(_) => return Err("The base commit couldn't be fetched into your clone.".into()),
         }
     }
     if let Some(parent) = worktree.parent() {
@@ -1452,6 +1456,9 @@ pub fn worktree_from_clone(
     }
     home::remove(worktree);
     let mut c = person_git(clone, env);
+    if !lfs {
+        c.env("GIT_LFS_SKIP_SMUDGE", "1");
+    }
     c.args(["worktree", "add", "--detach", "--force"])
         .arg(worktree)
         .arg(base_sha);
@@ -1473,6 +1480,9 @@ pub fn worktree_from_clone(
 /// Removes a worktree from the clone it belongs to (the person's or
 /// CoderHelm's), never the clone.
 pub fn remove_worktree_of(clone: &Path, worktree: &Path) {
+    if crate::handover::keeps(worktree) {
+        return;
+    }
     crate::copies::forget(worktree);
     if !clone.join(".git").is_dir() {
         home::remove(worktree);
@@ -1548,8 +1558,8 @@ pub fn bring(clone: &Path, worktree: &Path, files: &[String]) -> (Vec<String>, V
         }
         let src = clone.join(rel);
         let dst = worktree.join(rel);
-        if dst.exists() {
-            // Never over a file of the copy.
+        if dst.exists() || through_link(worktree, rel) {
+            // Never over a file of the copy, or to where a link leads.
             missing.push(rel.to_string());
             continue;
         }
@@ -1572,6 +1582,15 @@ pub fn bring(clone: &Path, worktree: &Path, files: &[String]) -> (Vec<String>, V
         }
     }
     (brought, missing)
+}
+
+/// `rel` is, or goes through, a link in `root`.
+fn through_link(root: &Path, rel: &str) -> bool {
+    let mut at = root.to_path_buf();
+    Path::new(rel).components().any(|c| {
+        at.push(c);
+        std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
+    })
 }
 
 fn copy_into(src: &Path, dst: &Path, from: &str, to: &str) -> std::io::Result<()> {
@@ -1641,6 +1660,11 @@ pub struct Ready {
     pub git_dirs: Vec<PathBuf>,
     /// The working folder, absolute.
     pub workdir: Option<PathBuf>,
+    /// Setup ran with the default branch's files (`crate::mainline`): what
+    /// this round's work changed that may need installing.
+    pub to_install: String,
+    /// `run_setup` is there for the round (`crate::again`).
+    pub again: bool,
 }
 
 impl Ready {
@@ -1666,6 +1690,9 @@ impl Ready {
                     "- Setup ran before you started: `{}` passed.\n",
                     r.command
                 ));
+                if !self.to_install.is_empty() {
+                    s.push_str(&format!("- It ran with the default branch's files, and this branch changes {}. If a package is missing, install it yourself, in your sandbox.\n", self.to_install));
+                }
             } else {
                 s.push_str(&format!(
                     "- Setup `{}` didn't pass ({}). Dependencies may be missing.\n",
@@ -1677,6 +1704,9 @@ impl Ready {
                     }
                 ));
             }
+        }
+        if self.again {
+            s.push_str("- If packages can't be installed in your sandbox (a private registry, for example), call the `run_setup` tool: it asks the person. Don't work around a refusal.\n");
         }
         if u.port > 0 {
             s.push_str(&format!(
@@ -1963,7 +1993,8 @@ pub fn brought_of(run_id: &str) -> Vec<String> {
 }
 
 /// Run copies no live round holds that are older than a day, removed
-/// with their worktree entries. Answers how many went.
+/// with their worktree entries. Answers how many went. A copy a person took
+/// over is theirs until they give it back, however old it is.
 pub fn sweep_copies(held: &[String]) -> u32 {
     let work = home::work_dir();
     let mut n = 0;
@@ -1972,8 +2003,14 @@ pub fn sweep_copies(held: &[String]) -> u32 {
         if name.starts_with('.') || held.contains(&name) {
             continue;
         }
-        if crate::run::journal_path(&name).exists() {
+        // A run's later copies are named `<run>.2` and on
+        // (`crate::handover::folder_for`).
+        let run = crate::handover::run_in(&name).to_string();
+        if held.contains(&run) || crate::run::journal_path(&run).exists() {
             // A round the daemon recovers on its next start.
+            continue;
+        }
+        if crate::handover::keeps(&e.path()) {
             continue;
         }
         let old = e
@@ -1989,8 +2026,9 @@ pub fn sweep_copies(held: &[String]) -> u32 {
         remove_worktree_of(&clone.unwrap_or_default(), &e.path());
         n += 1;
     }
-    let scratch = work.join(".scratch");
-    for e in std::fs::read_dir(&scratch).into_iter().flatten().flatten() {
+    let more = [work.join(".scratch"), home::root().join("fresh")];
+    let more = more.iter().filter_map(|d| std::fs::read_dir(d).ok());
+    for e in more.flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if !held.contains(&name) {
             home::remove(&e.path());
@@ -2215,6 +2253,7 @@ mod tests {
             &pass,
             &base,
             &[],
+            false,
         )
         .unwrap();
         // The copy is at the base, not the person's changed tree.
@@ -2314,6 +2353,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list.lines().count(), 1);
+    }
+
+    #[test]
+    fn a_file_is_not_brought_through_a_link() {
+        let h = home::testenv::home("proj-links");
+        home::ensure().unwrap();
+        let (clone, _) = persons_clone(&user_home(&h));
+        let (wt, out) = (h.dir.join("copy"), h.dir.join("out"));
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&out, wt.join("config")).unwrap();
+        std::os::unix::fs::symlink(out.join("new"), wt.join(".env.local")).unwrap();
+        let files = vec![".env.local".to_string(), "config/app.local.json".into()];
+        assert_eq!(bring(&clone, &wt, &files), (vec![], files));
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
     }
 
     #[test]

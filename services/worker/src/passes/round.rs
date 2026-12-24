@@ -295,6 +295,7 @@ pub(crate) async fn stop_landing(
         message,
         number,
         account,
+        "",
     )
     .await
     {
@@ -1028,6 +1029,10 @@ async fn round_changes(
 /// without saying why in its `account`
 /// (`round_agree::undoes`). A round that would is refused with what it
 /// takes back; its work stays on the WIP branch.
+///
+/// `broken` is what CI said a CI fix round is for (empty for any other
+/// round): in a file CI names there, the review fix is what failed, and
+/// changing it is the fix.
 pub(crate) async fn land_agreeing(
     pr: &Pr<'_>,
     wip: &str,
@@ -1035,6 +1040,7 @@ pub(crate) async fn land_agreeing(
     message: &str,
     number: u64,
     account: &str,
+    broken: &str,
 ) -> Landed {
     if number > 0 && !wip.is_empty() && !base_sha.is_empty() {
         // A CI fix round may revise an earlier CI fix (CI decides); every
@@ -1043,14 +1049,26 @@ pub(crate) async fn land_agreeing(
         let fixes =
             super::round_agree::review_fixes(pr.github, pr.owner, pr.repo, number, with_checks)
                 .await;
-        if !fixes.is_empty() {
+        let own = super::green_fix::own_round(message);
+        if !fixes.is_empty() || own {
             if let Ok(Some((_, counts))) = round_changes(pr, wip, base_sha).await {
                 let ours: Vec<(String, String)> =
                     counts.into_iter().map(|c| (c.path, c.patch)).collect();
+                // A fix the checks passed with stays whatever the account
+                // says, and the round takes no check out of a test.
+                let on = (pr.owner, pr.repo, number);
+                if let Some(why) =
+                    super::green_fix::refuses(pr.github, on, base_sha, message, &ours).await
+                {
+                    return Landed::Refused(why);
+                }
                 let unsaid: Vec<super::round_agree::Undo> =
                     super::round_agree::undoes(&fixes, &ours)
                         .into_iter()
-                        .filter(|u| !super::round_agree::says_why(account, &u.sha))
+                        .filter(|u| {
+                            !super::round_agree::says_why(account, &u.sha)
+                                && !super::round_agree::named_by(broken, &u.path)
+                        })
                         .collect();
                 if !unsaid.is_empty() {
                     return Landed::Refused(super::round_agree::undo_refusal(&unsaid));

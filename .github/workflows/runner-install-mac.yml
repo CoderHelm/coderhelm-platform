@@ -39,14 +39,15 @@ on:
     types: [checks_requested]
   workflow_dispatch:
 
-# A new push to a pull request, or to main, cancels the run on the old head:
-# macOS machines are scarce, and runs for commits main already moved past
-# held them while release work queued. Main's run diffs from the newest
-# commit of main this test passed on, so a covered change in a cancelled
-# run is still tested by the run that replaced it.
+# A new push to a pull request cancels the run on the old head. A push to
+# main never cancels one that started: when merges came faster than the test
+# finished, each cancelled the last, and main went hours without a pass. One
+# run on main holds a Mac at a time, and only the newest push waits behind it
+# (GitHub drops an older waiting run). Main's run diffs from the newest commit
+# of main this test passed on, so what a dropped run covered is still tested.
 concurrency:
   group: runner-install-mac-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -221,6 +222,10 @@ jobs:
   # Main only: a red (or cancelled, timed out) run opens one issue, or adds
   # the run to it when it is already open; a green run closes it. A run that
   # skipped the test (nothing it covers changed) says nothing either way.
+  # A run GitHub gave no Mac tested nothing, so it is no failure: it says so
+  # and is asked again once (runner-release-retry.yml). When that gets no Mac
+  # either, one issue of its own says main is untested, and stays quiet until
+  # a green run closes it.
   report:
     name: Report on main
     needs: [changes, install-e2e]
@@ -228,6 +233,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: write # read this run's jobs, dispatch runner-release-retry.yml
+      checks: read # the Mac job's annotations
       issues: write
     steps:
       - name: Open, update or close the issue
@@ -239,21 +246,47 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           title="Runner install (macOS) is failing on main"
-          open=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
-            --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          no_mac="Runner install (macOS) got no Mac on main"
+          open_issue() {
+            gh issue list --state open --search "\"$1\" in:title" --json number,title \
+              --jq "[.[] | select(.title == \"$1\")][0].number // empty"
+          }
           if [ "$RESULT" = success ]; then
-            if [ -n "$open" ]; then
+            for t in "$title" "$no_mac"; do
+              open=$(open_issue "$t")
+              [ -n "$open" ] || continue
               gh issue comment "$open" --body "Green again on $SHA: $RUN_URL"
               gh issue close "$open" --reason completed
               echo "Closed #$open: the macOS install test passed on $SHA."
-            else
-              echo "The macOS install test passed on $SHA; no issue open."
+            done
+            exit 0
+          fi
+          # No Mac took the job: GitHub ends it cancelled, tells the jobs after
+          # it "abandoned" (or "cancelled"), and says why on the job.
+          job=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.name | startswith("Runner install end to end"))][0].id // empty') || job=""
+          said=""
+          [ -z "$job" ] || said=$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message') || said=""
+          if [[ "$RESULT" =~ ^(cancelled|abandoned)$ ]] && grep -qi "not acquired by runner" <<<"$said"; then
+            if [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
+              echo "::warning title=No Mac was free::GitHub gave this run no Mac, so nothing was tested on $SHA. It is asked again once."
+              echo "No Mac was free: nothing was tested on $SHA. Asked again once." >> "$GITHUB_STEP_SUMMARY"
+              gh workflow run runner-release-retry.yml -R "$GH_REPO" --ref main -f run_id="$GITHUB_RUN_ID"
+              exit 0
+            fi
+            echo "::warning title=No Mac was free::GitHub gave this run no Mac twice, so nothing was tested on $SHA."
+            echo "No Mac was free, twice: nothing was tested on $SHA." >> "$GITHUB_STEP_SUMMARY"
+            if [ -z "$(open_issue "$no_mac")" ]; then
+              gh issue create --title "$no_mac" --body "GitHub gave the macOS install test no Mac, twice, so main at $SHA is untested on macOS: $RUN_URL
+
+          No test failed. The runner release runs the same test before it publishes. The next green run on main closes this issue."
             fi
             exit 0
           fi
+          open=$(open_issue "$title")
           body="The runner install end-to-end test on macOS ended **$RESULT** on main at $SHA: $RUN_URL
 
-          Merges and the deploy do not wait for this test (macOS machines are scarce), so main can carry a change it has not passed on. The runner release (runner-release.yml) runs the same test before it publishes, so a runner-v* tag on main publishes nothing until this is fixed. A run that never got a macOS machine ends cancelled: re-run it. The next green run on main closes this issue."
+          Merges and the deploy do not wait for this test (macOS machines are scarce), so main can carry a change it has not passed on. The runner release (runner-release.yml) runs the same test before it publishes, so a runner-v* tag on main publishes nothing until this is fixed. The next green run on main closes this issue."
           if [ -n "$open" ]; then
             gh issue comment "$open" --body "$body"
             echo "::error::The macOS install test ended $RESULT on $SHA; added to #$open."

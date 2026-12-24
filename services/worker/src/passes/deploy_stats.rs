@@ -387,6 +387,76 @@ impl<S: Source> RepoReads<S> {
         }
     }
 
+    /// The run's workflow jobs when its workflow can deploy at all (the
+    /// setting, its name, its file, its jobs read once per workflow); `None`
+    /// when it can't.
+    async fn may_deploy(&mut self, run: &Value) -> Result<Option<Option<Vec<JobDef>>>, GhError> {
+        let path = run["path"].as_str().unwrap_or("").to_string();
+        let file = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        let named = self.setting.contains_key(&file)
+            || ds::says_deploy(run["name"].as_str().unwrap_or(""))
+            || ds::says_deploy(&file);
+        let jobs = self.jobs_of(&path).await?;
+        let maybe = named
+            || jobs
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|j| !j.environment.is_empty() || ds::says_deploy(&j.name));
+        Ok(maybe.then_some(jobs))
+    }
+
+    /// Where a completed run deployed, whoever started it, and how that is
+    /// known. GitHub's own record of where the run deployed comes first; the
+    /// workflow is read only when it has none.
+    async fn targets(
+        &self,
+        run: &Value,
+        jobs: Option<&[JobDef]>,
+    ) -> Result<(Vec<ds::Target>, ds::Known), GhError> {
+        let run_id = run["id"].as_u64().unwrap_or(0);
+        let sha = run["head_sha"].as_str().unwrap_or("");
+        let recorded = if sha.is_empty() {
+            Some(Vec::new())
+        } else {
+            self.src.deployments(sha).await?
+        };
+        let from_deployments = recorded
+            .as_deref()
+            .map(|d| ds::deployment_targets(run_id, d))
+            .unwrap_or_default();
+        if !from_deployments.is_empty() {
+            return Ok((from_deployments, ds::Known::Deployments));
+        }
+        let known_by = if recorded.is_some() {
+            ds::Known::Workflow
+        } else {
+            ds::Known::WorkflowNoAccess
+        };
+        // When the workflow file alone says where the run deployed, the jobs
+        // that ran can't change it: no request for them, and a run that
+        // deployed nothing (cancelled, skipped) costs none at all.
+        if ds::jobs_settle(run, jobs, &self.setting) {
+            return Ok((ds::run_targets(run, jobs, None, &self.setting), known_by));
+        }
+        let ran: Option<Vec<Value>> = match self
+            .src
+            .get(&format!("actions/runs/{run_id}/jobs?per_page=100"))
+            .await
+        {
+            Ok(v) => v["jobs"].as_array().cloned(),
+            Err(e) => {
+                only_pause(e)?;
+                warn!(run_id, "Deploys: could not read a run's jobs");
+                None
+            }
+        };
+        Ok((
+            ds::run_targets(run, jobs, ran.as_deref(), &self.setting),
+            known_by,
+        ))
+    }
+
     /// Records a completed run when CoderHelm started it and it deployed.
     /// Returns how many deploys it wrote. Everything known without asking
     /// GitHub is checked first: who started it, then whether its workflow can
@@ -409,55 +479,14 @@ impl<S: Source> RepoReads<S> {
         if !started && !queue_push {
             return Ok(0);
         }
-        let path = run["path"].as_str().unwrap_or("").to_string();
-        let file = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-        let named = self.setting.contains_key(&file)
-            || ds::says_deploy(run["name"].as_str().unwrap_or(""))
-            || ds::says_deploy(&file);
-        let jobs = self.jobs_of(&path).await?;
-        let maybe = named
-            || jobs
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .any(|j| !j.environment.is_empty() || ds::says_deploy(&j.name));
-        if !maybe {
+        let Some(jobs) = self.may_deploy(run).await? else {
             return Ok(0);
-        }
-        // When the workflow file alone says where the run deployed, the jobs
-        // that ran can't change it: no request for them, and a run that
-        // deployed nothing (cancelled, skipped) costs none at all.
-        let run_id = run["id"].as_u64().unwrap_or(0);
+        };
         if queue_push && !self.merged_by_us(run).await? {
             return Ok(0);
         }
-        // GitHub's own record of where the run deployed comes first; the
-        // workflow is read only when it has none.
-        let sha = run["head_sha"].as_str().unwrap_or("");
-        let recorded = if sha.is_empty() {
-            Some(Vec::new())
-        } else {
-            self.src.deployments(sha).await?
-        };
-        let from_deployments = recorded
-            .as_deref()
-            .map(|d| ds::deployment_targets(run_id, d))
-            .unwrap_or_default();
-        let known_by = if !from_deployments.is_empty() {
-            ds::Known::Deployments
-        } else if recorded.is_some() {
-            ds::Known::Workflow
-        } else {
-            ds::Known::WorkflowNoAccess
-        };
-        let settled =
-            !from_deployments.is_empty() || ds::jobs_settle(run, jobs.as_deref(), &self.setting);
-        let known = if !from_deployments.is_empty() {
-            Some(from_deployments)
-        } else {
-            settled.then(|| ds::run_targets(run, jobs.as_deref(), None, &self.setting))
-        };
-        if known.as_ref().is_some_and(|t| t.is_empty()) {
+        let (targets, known_by) = self.targets(run, jobs.as_deref()).await?;
+        if targets.is_empty() {
             return Ok(0);
         }
         let is_tag = event == "push"
@@ -465,24 +494,6 @@ impl<S: Source> RepoReads<S> {
             && !ds::pushed_a_branch(run)
             && self.is_tag(&branch).await?;
         let cause = ds::cause_of(run, &self.default_branch, is_tag);
-        let targets = match known {
-            Some(t) => t,
-            None => {
-                let ran: Option<Vec<Value>> = match self
-                    .src
-                    .get(&format!("actions/runs/{run_id}/jobs?per_page=100"))
-                    .await
-                {
-                    Ok(v) => v["jobs"].as_array().cloned(),
-                    Err(e) => {
-                        only_pause(e)?;
-                        warn!(run_id, "Deploys: could not read a run's jobs");
-                        None
-                    }
-                };
-                ds::run_targets(run, jobs.as_deref(), ran.as_deref(), &self.setting)
-            }
-        };
         let mut written = 0;
         for t in &targets {
             let item = ds::stat_item_from(&self.team_id, &self.repo, run, cause, t, known_by);
@@ -847,7 +858,7 @@ fn repo_sk(full_name: &str) -> String {
 }
 
 /// Sends a message to the tickets queue, after `delay` seconds.
-async fn send(state: &WorkerState, body: String, delay: u64) -> bool {
+pub(crate) async fn send(state: &WorkerState, body: String, delay: u64) -> bool {
     if state.config.ticket_queue_url.is_empty() {
         return false;
     }
@@ -866,6 +877,195 @@ async fn send(state: &WorkerState, body: String, delay: u64) -> bool {
             false
         }
     }
+}
+
+/// What became of a merged change on GitHub since it merged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reached {
+    Production(common::after_deploy::Deployed),
+    /// Deployed only to this environment so far.
+    Elsewhere(String),
+    Nowhere,
+}
+
+/// Runs looked at for one merged change in one go, oldest first.
+const MAX_REACHED_RUNS: usize = 60;
+
+/// Where the merge commit `sha` has been deployed since `merged_at`, by
+/// whoever: GitHub's deployments of the repository first (they name every
+/// way of deploying that tells GitHub), then its workflow runs. A deploy
+/// counts when its commit is the merge or contains it.
+pub async fn reached(
+    state: &WorkerState,
+    team_id: &str,
+    github: &GitHubClient,
+    (owner, name): (&str, &str),
+    sha: &str,
+    merged_at: i64,
+) -> Result<Reached, GhError> {
+    let requests = AtomicUsize::new(0);
+    let mut reads = live_reads(state, team_id, github, &requests, owner, name, "").await?;
+    reached_by(&mut reads, sha, merged_at).await
+}
+
+pub async fn reached_by<S: Source>(
+    reads: &mut RepoReads<S>,
+    sha: &str,
+    merged_at: i64,
+) -> Result<Reached, GhError> {
+    let mut contains: HashMap<String, bool> = HashMap::from([(sha.to_string(), true)]);
+    let mut elsewhere: Option<String> = None;
+    let epoch = |v: &Value| {
+        v.as_str()
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map_or(0, |t| t.timestamp())
+    };
+    let deployments = match reads.src.get("deployments?per_page=50").await {
+        Ok(v) => v.as_array().cloned().unwrap_or_default(),
+        // Not granted, or none: the workflow runs still say.
+        Err(e) => {
+            only_pause(e)?;
+            Vec::new()
+        }
+    };
+    for d in deployments.iter().rev() {
+        if epoch(&d["created_at"]) < merged_at {
+            continue;
+        }
+        let env = d["environment"].as_str().unwrap_or("").to_string();
+        let production = ds::env_of(&env) == Some(ds::Env::Production)
+            || (d["production_environment"].as_bool() == Some(true) && ds::env_of(&env).is_none());
+        let head = d["sha"].as_str().unwrap_or("");
+        if !holds(reads, &mut contains, sha, head).await? {
+            continue;
+        }
+        let id = d["id"].as_u64().unwrap_or(0);
+        let statuses = match reads
+            .src
+            .get(&format!("deployments/{id}/statuses?per_page=10"))
+            .await
+        {
+            Ok(v) => v.as_array().cloned().unwrap_or_default(),
+            Err(e) => {
+                only_pause(e)?;
+                continue;
+            }
+        };
+        let Some(ok) = statuses.iter().find(|s| s["state"] == "success") else {
+            continue;
+        };
+        if production {
+            let url = ["log_url", "target_url", "environment_url"]
+                .iter()
+                .find_map(|k| ok[*k].as_str().filter(|u| u.starts_with("https://")))
+                .unwrap_or("")
+                .to_string();
+            return Ok(Reached::Production(common::after_deploy::Deployed {
+                at: epoch(&ok["created_at"]),
+                env,
+                url,
+            }));
+        }
+        elsewhere = Some(env);
+    }
+    let since = DateTime::from_timestamp(merged_at, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let runs = reads
+        .src
+        .get(&format!(
+            "actions/runs?status=completed&created={}&per_page=100",
+            urlencoding::encode(&format!(">={since}"))
+        ))
+        .await;
+    let runs = match runs {
+        Ok(v) => v["workflow_runs"].as_array().cloned().unwrap_or_default(),
+        Err(e) => {
+            only_pause(e)?;
+            Vec::new()
+        }
+    };
+    let mut unnamed: Option<common::after_deploy::Deployed> = None;
+    let on_the_branch = |r: &&Value| {
+        !matches!(
+            r["event"].as_str().unwrap_or(""),
+            "pull_request" | "pull_request_target" | "pull_request_review" | "issue_comment"
+        )
+    };
+    for run in runs
+        .iter()
+        .rev()
+        .filter(on_the_branch)
+        .take(MAX_REACHED_RUNS)
+    {
+        let Some(jobs) = reads.may_deploy(run).await? else {
+            continue;
+        };
+        let head = run["head_sha"].as_str().unwrap_or("");
+        if !holds(reads, &mut contains, sha, head).await? {
+            continue;
+        }
+        let (targets, _) = reads.targets(run, jobs.as_deref()).await?;
+        let deployed = |env: &str| common::after_deploy::Deployed {
+            at: epoch(&run["updated_at"]),
+            env: env.to_string(),
+            url: run["html_url"].as_str().unwrap_or("").to_string(),
+        };
+        for t in targets.iter().filter(|t| t.outcome == "succeeded") {
+            match t.env {
+                ds::Env::Production => {
+                    return Ok(Reached::Production(deployed(&t.name)));
+                }
+                // A deploy that names no environment is the repository's
+                // own, unless one that says production comes.
+                ds::Env::Other => {
+                    unnamed.get_or_insert_with(|| {
+                        deployed(run["name"].as_str().unwrap_or("its deploy workflow"))
+                    });
+                }
+                _ => elsewhere = Some(t.name.clone()),
+            }
+        }
+    }
+    let waited = Utc::now().timestamp() - merged_at > UNNAMED_WAIT_SECS;
+    Ok(match (unnamed.filter(|_| waited), elsewhere) {
+        (Some(d), _) => Reached::Production(d),
+        (None, Some(e)) => Reached::Elsewhere(e),
+        (None, None) => Reached::Nowhere,
+    })
+}
+
+/// How long a deploy that names no environment waits for one that says
+/// production.
+const UNNAMED_WAIT_SECS: i64 = 2 * 3_600;
+
+/// Whether commit `head` is `sha` or contains it, asked once per commit.
+async fn holds<S: Source>(
+    reads: &RepoReads<S>,
+    known: &mut HashMap<String, bool>,
+    sha: &str,
+    head: &str,
+) -> Result<bool, GhError> {
+    if head.is_empty() {
+        return Ok(false);
+    }
+    if let Some(k) = known.get(head) {
+        return Ok(*k);
+    }
+    let k = match reads
+        .src
+        .get(&format!("compare/{sha}...{head}?per_page=1"))
+        .await
+    {
+        Ok(v) => matches!(v["status"].as_str(), Some("ahead" | "identical")),
+        Err(e) => {
+            only_pause(e)?;
+            false
+        }
+    };
+    known.insert(head.to_string(), k);
+    Ok(k)
 }
 
 /// Records one completed workflow run from its webhook. GitHub's rate limit
@@ -1965,6 +2165,128 @@ mod tests {
         fn requests(&self) -> usize {
             self.asked.lock().unwrap().len() + self.extra_requests
         }
+    }
+
+    /// A GitHub that answers each request by the start of its address.
+    struct Says(Vec<(&'static str, Value)>);
+
+    #[async_trait::async_trait]
+    impl Source for Says {
+        async fn get(&self, rest: &str) -> Result<Value, GhError> {
+            self.0
+                .iter()
+                .find(|(k, _)| rest.starts_with(k))
+                .map(|(_, v)| v.clone())
+                .ok_or_else(|| "HTTP status client error (404 Not Found) for url (u)".into())
+        }
+        async fn workflow_jobs(&self, _: &str) -> Result<Option<Vec<JobDef>>, GhError> {
+            Ok(None)
+        }
+        async fn deployments(&self, _: &str) -> Result<Option<Vec<(Value, Vec<Value>)>>, GhError> {
+            Ok(None)
+        }
+        async fn save_deploy(&self, _: Item) -> bool {
+            true
+        }
+        async fn save_cursor(&self, _: &Cursor) {}
+        fn headroom_wait(&self) -> Option<u64> {
+            None
+        }
+        fn requests(&self) -> usize {
+            0
+        }
+    }
+
+    async fn went(says: Vec<(&'static str, Value)>) -> Reached {
+        let merged_at = t("2026-10-30T01:00:00Z").timestamp();
+        let mut r = RepoReads::new(
+            Says(says),
+            "TEAM#t".into(),
+            "acme/web".into(),
+            BOT.into(),
+            "main".into(),
+            HashMap::new(),
+        );
+        reached_by(&mut r, "aaa", merged_at).await.unwrap()
+    }
+
+    fn deployment(id: u64, env: &str, sha: &str, at: &str) -> Value {
+        json!({"id": id, "environment": env, "sha": sha, "created_at": at})
+    }
+
+    #[tokio::test]
+    async fn a_change_is_in_production_once_a_deploy_that_holds_it_succeeded() {
+        let done = json!([{"state": "success", "created_at": "2026-10-30T02:05:00Z",
+            "log_url": "https://github.com/acme/web/actions/runs/9"}]);
+        let on = |list: Value, compare: &str| {
+            vec![
+                ("deployments?", list),
+                ("deployments/", done.clone()),
+                ("compare/aaa...bbb", json!({ "status": compare })),
+            ]
+        };
+        // A later commit that contains the merge carries it.
+        let later = json!([deployment(1, "production", "bbb", "2026-10-30T02:00:00Z")]);
+        let Reached::Production(d) = went(on(later.clone(), "ahead")).await else {
+            panic!("not in production")
+        };
+        assert_eq!(d.env, "production");
+        assert_eq!(d.at, t("2026-10-30T02:05:00Z").timestamp());
+        assert_eq!(d.url, "https://github.com/acme/web/actions/runs/9");
+        // One that doesn't contain it says nothing about it.
+        assert_eq!(went(on(later, "diverged")).await, Reached::Nowhere);
+        // A deploy from before the merge can't hold it.
+        let before = json!([deployment(1, "production", "aaa", "2026-10-30T00:30:00Z")]);
+        assert_eq!(went(on(before, "ahead")).await, Reached::Nowhere);
+        // Staging is not production.
+        let staging = json!([deployment(1, "staging", "aaa", "2026-10-30T02:00:00Z")]);
+        assert_eq!(
+            went(on(staging, "ahead")).await,
+            Reached::Elsewhere("staging".into())
+        );
+        // A deploy that failed put nothing out.
+        let failed = vec![
+            (
+                "deployments?",
+                json!([deployment(1, "production", "aaa", "2026-10-30T02:00:00Z")]),
+            ),
+            ("deployments/", json!([{"state": "failure"}])),
+        ];
+        assert_eq!(went(failed).await, Reached::Nowhere);
+    }
+
+    #[tokio::test]
+    async fn without_deployments_the_deploy_workflow_says() {
+        let run = |event: &str, conclusion: &str| {
+            let mut r = bot_run(
+                7,
+                event,
+                "main",
+                "Deploy production",
+                ".github/workflows/deploy-production.yml",
+            );
+            r["head_sha"] = json!("aaa");
+            r["conclusion"] = json!(conclusion);
+            r["updated_at"] = json!("2026-10-30T02:05:00Z");
+            r["html_url"] = json!("https://github.com/acme/web/actions/runs/7");
+            // Whoever started it: a person's deploy counts the same.
+            r["triggering_actor"] = json!({"login": "mara", "type": "User"});
+            r["actor"] = r["triggering_actor"].clone();
+            vec![
+                ("actions/runs?", json!({ "workflow_runs": [r] })),
+                (
+                    "actions/runs/7/jobs",
+                    json!({"jobs": [{"name": "deploy", "conclusion": conclusion}]}),
+                ),
+            ]
+        };
+        let Reached::Production(d) = went(run("push", "success")).await else {
+            panic!("not in production")
+        };
+        assert_eq!(d.at, t("2026-10-30T02:05:00Z").timestamp());
+        assert_eq!(went(run("push", "failure")).await, Reached::Nowhere);
+        // A pull request's own run deploys no merged change.
+        assert_eq!(went(run("pull_request", "success")).await, Reached::Nowhere);
     }
 
     fn bot_run(id: u64, event: &str, branch: &str, name: &str, path: &str) -> Value {

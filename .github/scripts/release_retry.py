@@ -1,4 +1,4 @@
-"""Re-runs a Runner release run's failed jobs when no machine took them.
+"""Re-runs a runner workflow's failed jobs when no machine took them.
 
 GitHub ends a job that no hosted machine picked up (macOS machines are
 scarce) as cancelled, with the annotation "The job was not acquired by
@@ -8,10 +8,13 @@ about each of its runs that had a cancelled job. Once the run has finished
 it re-runs the run's failed jobs (GitHub keeps every job that passed and
 its artifacts, and redoes the rest and what needs them) when:
 
-- the run is this repository's runner-release.yml;
+- the run is this repository's runner-release.yml, or a push to main of its
+  runner-install-mac.yml (asked by that workflow's report job) that no newer
+  push has followed: the newer run tests its commits too, and a re-run would
+  take that run's place in the line for a Mac;
 - every job that went wrong is one no machine took (a build that failed, a
   test that failed, a run someone cancelled: a person looks at those);
-- the run has had fewer than MAX_ATTEMPTS attempts.
+- the run has had fewer attempts than its workflow gets (WORKFLOWS).
 
     RUN_ID=<id> GH_TOKEN=... GITHUB_REPOSITORY=owner/repo python3 .github/scripts/release_retry.py
 """
@@ -23,8 +26,10 @@ import sys
 import time
 import urllib.request
 
-WORKFLOW = ".github/workflows/runner-release.yml"
-MAX_ATTEMPTS = 3
+RELEASE = ".github/workflows/runner-release.yml"
+INSTALL_MAC = ".github/workflows/runner-install-mac.yml"
+# Each workflow's most attempts, the first one included.
+WORKFLOWS = {RELEASE: 3, INSTALL_MAC: 2}
 WENT_WRONG = {"failure", "cancelled", "timed_out", "startup_failure"}
 NOT_ACQUIRED = re.compile(r"not acquired by runner", re.IGNORECASE)
 
@@ -36,10 +41,17 @@ def not_acquired(job, annotations):
     return not any(s.get("conclusion") not in (None, "skipped") for s in job.get("steps") or [])
 
 
-def decide(run, jobs, annotations, repository, max_attempts=MAX_ATTEMPTS):
-    """('rerun' or 'leave', why). annotations: job id -> its annotations."""
-    if run.get("path") != WORKFLOW or (run.get("repository") or {}).get("full_name") != repository:
-        return "leave", f"run {run.get('id')} is not this repository's {WORKFLOW}"
+def decide(run, jobs, annotations, repository, newest=None):
+    """('rerun' or 'leave', why). annotations: job id -> its annotations.
+    newest: the id of the workflow's newest run for a push to main."""
+    path = run.get("path")
+    if path not in WORKFLOWS or (run.get("repository") or {}).get("full_name") != repository:
+        return "leave", f"run {run.get('id')} is not one of this repository's {' or '.join(WORKFLOWS)}"
+    if path == INSTALL_MAC:
+        if run.get("event") != "push" or run.get("head_branch") != "main":
+            return "leave", "only a push to main is tested again"
+        if newest != run.get("id"):
+            return "leave", "a newer push to main is tested instead, with this one's commits"
     if run.get("status") != "completed":
         return "leave", f"run {run.get('id')} has not finished"
     if run.get("conclusion") == "success":
@@ -53,7 +65,7 @@ def decide(run, jobs, annotations, repository, max_attempts=MAX_ATTEMPTS):
         names = ", ".join(f"{j['name']} ({j['conclusion']})" for j in others)
         return "leave", f"other jobs went wrong too, for a person to look at: {names}"
     attempt = int(run.get("run_attempt") or 1)
-    if attempt >= max_attempts:
+    if attempt >= WORKFLOWS[path]:
         return "leave", f"no machine took {', '.join(j['name'] for j in untaken)} in {attempt} attempts; re-run it by hand"
     return "rerun", f"no machine took {', '.join(j['name'] for j in untaken)}; re-running the failed jobs (attempt {attempt + 1})"
 
@@ -103,7 +115,12 @@ def main(env=os.environ, api=None, sleep=time.sleep, out=sys.stdout):
         for j in jobs
         if j.get("conclusion") in WENT_WRONG
     }
-    action, why = decide(run, jobs, annotations, repository)
+    newest = None
+    if run.get("path") == INSTALL_MAC:
+        name = INSTALL_MAC.rsplit("/", 1)[-1]
+        runs = api.call("GET", f"actions/workflows/{name}/runs?branch=main&event=push&per_page=1")
+        newest = next((r["id"] for r in runs.get("workflow_runs", [])), None)
+    action, why = decide(run, jobs, annotations, repository, newest)
     print(why, file=out)
     summary = env.get("GITHUB_STEP_SUMMARY")
     if summary:

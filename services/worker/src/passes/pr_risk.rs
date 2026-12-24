@@ -21,30 +21,14 @@
 
 use std::collections::HashMap;
 
-/// A risk level, lowest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Level {
-    Low,
-    Medium,
-    High,
-}
+pub use common::approval_risk::Level;
 
-impl Level {
-    pub fn word(self) -> &'static str {
-        match self {
-            Level::Low => "Low",
-            Level::Medium => "Medium",
-            Level::High => "High",
-        }
-    }
-
-    fn parse(word: &str) -> Option<Level> {
-        match word.to_ascii_lowercase().as_str() {
-            "low" => Some(Level::Low),
-            "medium" | "moderate" => Some(Level::Medium),
-            "high" | "critical" => Some(Level::High),
-            _ => None,
-        }
+fn level_of(word: &str) -> Option<Level> {
+    match word.to_ascii_lowercase().as_str() {
+        "low" => Some(Level::Low),
+        "medium" | "moderate" => Some(Level::Medium),
+        "high" | "critical" => Some(Level::High),
+        _ => None,
     }
 }
 
@@ -322,7 +306,7 @@ fn is_heading(line: &str) -> bool {
         .and_then(|r| r.find("**").map(|i| &r[..i]))
         .is_some_and(|bold| {
             let name = bold.trim().trim_end_matches(':');
-            !name.is_empty() && name.len() <= 40 && Level::parse(name).is_none()
+            !name.is_empty() && name.len() <= 40 && level_of(name).is_none()
         })
 }
 
@@ -347,7 +331,7 @@ fn is_numbered_heading(line: &str) -> bool {
 fn level_in(text: &str) -> Option<Level> {
     text.split(|c: char| !c.is_ascii_alphabetic())
         .filter(|w| !w.is_empty())
-        .find_map(Level::parse)
+        .find_map(level_of)
 }
 
 /// The level the description's Risk section states.
@@ -459,7 +443,7 @@ fn replace_level_words(line: &str, to: Level) -> String {
     let mut out = String::new();
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut String| {
-        match Level::parse(word) {
+        match level_of(word) {
             Some(l) if l < to => {
                 let w = to.word();
                 if word.chars().all(|c| c.is_ascii_uppercase()) {

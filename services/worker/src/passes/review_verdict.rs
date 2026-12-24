@@ -449,6 +449,56 @@ async fn dismiss_stale_change_requests(github: &GitHubClient, msg: &ReviewMessag
     }
 }
 
+/// Approves a pull request as low risk (`passes::approval_risk`, which
+/// decided it), pinned to the commit that was rated: GitHub records it for
+/// that commit whatever is pushed meanwhile. Gives the review's id.
+pub(crate) async fn approve_by_risk(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    head: &str,
+    body: &str,
+) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+    if head.is_empty() {
+        return Err("no commit to approve".into());
+    }
+    let r = github
+        .create_pr_review_inline(owner, repo, number, head, "APPROVE", body, &[])
+        .await?;
+    r["id"]
+        .as_u64()
+        .ok_or_else(|| "GitHub gave no review id".into())
+}
+
+/// Whether a review is CoderHelm's approval by risk. A person's words with
+/// the same marker are not.
+pub(crate) fn by_risk(r: &serde_json::Value) -> bool {
+    r["user"]["type"].as_str() == Some("Bot")
+        && super::is_own_login(r["user"]["login"].as_str().unwrap_or(""))
+        && common::approval_risk::is_risk_approval(r["body"].as_str().unwrap_or(""))
+}
+
+/// Takes every approval by risk that stands on a pull request back.
+pub(crate) async fn take_back_risk_approvals(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    why: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let reviews = github.list_pr_reviews(owner, repo, number).await?;
+    for r in reviews.as_array().into_iter().flatten() {
+        if r["state"].as_str() != Some("APPROVED") || !by_risk(r) {
+            continue;
+        }
+        if let Some(id) = r["id"].as_u64() {
+            github.dismiss_review(owner, repo, number, id, why).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Marks a review body that was brought up to date for a newer commit.
 pub const UPDATED_MARK: &str = "<!-- coderhelm:review-updated -->";
 
@@ -464,6 +514,8 @@ pub(crate) fn own_latest_review(reviews: &serde_json::Value) -> Option<(u64, Str
                     .as_str()
                     .is_some_and(|l| l.contains("coderhelm"))
                 && !r["body"].as_str().unwrap_or("").trim().is_empty()
+                // An approval by risk isn't a review of the code.
+                && !common::approval_risk::is_risk_approval(r["body"].as_str().unwrap_or(""))
         })
         .filter_map(|r| {
             Some((

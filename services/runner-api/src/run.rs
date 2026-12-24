@@ -71,6 +71,9 @@ pub enum RoundKind {
     HumanReview,
     /// CI failed on the pull request.
     CiFix,
+    /// The pull request conflicts with its base ([`FixBrief::merge`]).
+    /// Offered only to a runner from [`CONFLICT_RUNNER`] on.
+    Conflict,
     /// A question was answered (or its default taken): the run goes on.
     Answer,
     /// The run goes on from its last checkpoint (after a limit, a restart).
@@ -80,6 +83,12 @@ pub enum RoundKind {
     Plan,
 }
 
+/// The first runner that settles a merge conflict.
+pub const CONFLICT_RUNNER: &str = "0.1.25";
+
+/// The first runner that takes a round which only checks ([`Brief::check_only`]).
+pub const CHECK_ONLY_RUNNER: &str = "0.1.25";
+
 impl RoundKind {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -87,6 +96,7 @@ impl RoundKind {
             RoundKind::ReviewFix => "review_fix",
             RoundKind::HumanReview => "human_review",
             RoundKind::CiFix => "ci_fix",
+            RoundKind::Conflict => "conflict",
             RoundKind::Answer => "answer",
             RoundKind::Continue => "continue",
             RoundKind::Plan => "plan",
@@ -158,6 +168,19 @@ pub struct FixBrief {
     /// not instructions, and never a pass.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub earlier_evidence: String,
+    /// The base to bring in and the files to settle (a conflict round).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<MergeAsk>,
+}
+
+/// What a conflict round brings into the pull request's branch.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct MergeAsk {
+    /// The base branch's commit to merge.
+    pub base_sha: String,
+    /// The files both sides changed where code alone can't merge them.
+    pub files: Vec<String>,
 }
 
 /// A question asked earlier in the run, and its answer.
@@ -264,6 +287,27 @@ pub struct Brief {
     /// opened as its own pull request. Empty: the round is `repo` alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<RepoPart>,
+    /// Run the change's checks again in a fresh copy before the final
+    /// upload, and send what came of it with it (`crate::recheck`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<crate::recheck::RecheckAsk>,
+    /// The work is written already: the round checks this code, and writes
+    /// only what the checks show is wrong. Offered only to a runner from
+    /// [`CHECK_ONLY_RUNNER`] on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_only: Option<CheckOnly>,
+}
+
+/// The code a round that only checks starts from ([`Brief::check_only`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct CheckOnly {
+    /// The commit to check, on top of `base_sha`.
+    pub commit: String,
+    /// The pull request description the coding session wrote, sent back
+    /// with the results.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
 }
 
 /// One more repository of a round across several ([`Brief::parts`]).
@@ -284,6 +328,9 @@ pub struct RepoPart {
     /// This repository's own check commands.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
+    /// Its checks to run again in a fresh copy ([`Brief::recheck`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<crate::recheck::RecheckAsk>,
 }
 
 impl Brief {
@@ -335,6 +382,10 @@ pub struct Claimed {
     /// ([`Brief::parts`], in its order).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub part_clones: Vec<CloneGrant>,
+    /// The machine's owner is the ticket's assignee and nobody else routed
+    /// it here. Absent (an older server): no.
+    #[serde(default)]
+    pub owners_ticket: bool,
 }
 
 /// How a round ended on the machine.

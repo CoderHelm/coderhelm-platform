@@ -145,6 +145,31 @@ fn a_signature_header_names_the_route_and_its_check() {
             Signature::Sns,
             "x-amz-sns-message-type",
         ),
+        (
+            "/webhooks/slack/events",
+            Signature::Slack,
+            "x-slack-signature",
+        ),
+        (
+            "/webhooks/slack/actions",
+            Signature::Slack,
+            "x-slack-signature",
+        ),
+        (
+            "/webhooks/teams/messages",
+            Signature::BotFramework,
+            "authorization",
+        ),
+        (
+            "/webhooks/chat/turn",
+            Signature::Chat,
+            "x-coderhelm-chat-signature",
+        ),
+        (
+            "/webhooks/tasks/{hook}",
+            Signature::Task,
+            common::webhooks::sign::SIGNATURE_HEADER,
+        ),
     ] {
         let r = route_for(&format!("POST {path}")).unwrap();
         assert_eq!(r.signature, Some(sig));
@@ -511,4 +536,95 @@ fn an_empty_secret_signs_nothing() {
     let t = session(SECRET, 3600);
     assert!(signed_here(&t, SECRET));
     assert!(!signed_here(&t, ""));
+}
+
+/// A task's signed call: its three headers, as the caller's library sends
+/// them. The gateway checks the signature itself.
+#[tokio::test]
+async fn a_tasks_call_needs_its_three_headers() {
+    use common::webhooks::sign;
+    let a = authorizer(Records::default());
+    let secret = sign::new_secret();
+    let signed = sign::header(&[&secret], "msg_1", 1761436800, b"{}").unwrap();
+    let route = "POST /webhooks/tasks/{hook}";
+    let id = (sign::ID_HEADER, "msg_1");
+    let at = (sign::TIMESTAMP_HEADER, "1761436800");
+    let sig = (sign::SIGNATURE_HEADER, signed.as_str());
+    let two = format!("v2,other {signed}");
+    for good in [[id, at, sig], [id, at, (sign::SIGNATURE_HEADER, &two)]] {
+        assert_eq!(a.decide(&ask(route, &good, &[])).await, Ok(()));
+    }
+    let bad: [&[(&str, &str)]; 6] = [
+        &[at, sig],
+        &[id, sig],
+        &[id, at],
+        &[id, (sign::TIMESTAMP_HEADER, "today"), sig],
+        &[id, at, (sign::SIGNATURE_HEADER, "v1,c2hvcnQ=")],
+        &[id, at, (sign::SIGNATURE_HEADER, "garbage")],
+    ];
+    for headers in bad {
+        assert_eq!(
+            a.decide(&ask(route, headers, &[])).await,
+            Err(Refusal::BadSignatureHeader),
+            "{headers:?}"
+        );
+    }
+}
+
+/// Outside addresses the gateway answers that no install lets through yet.
+/// Nothing is added here: a new address goes in api-routes.json.
+const NOT_LET_THROUGH: [&str; 3] = [
+    "POST /webhooks/jira-link",
+    "POST /webhooks/slack/plugins",
+    "POST /webhooks/teams/plugins/:token",
+];
+
+/// API Gateway answers 404 for a path that isn't in the table, before the
+/// gateway runs: a webhook it serves and the table misses works in every
+/// test and on no install.
+#[test]
+fn every_webhook_the_gateway_serves_is_let_through() {
+    let main = include_str!("../main.rs");
+    let from = main.find("let webhook_routes = Router::new()").unwrap();
+    let part = &main[from..from + main[from..].find("let auth_routes").unwrap()];
+    let let_through = |method: &str, path: &str| {
+        let parts: Vec<&str> = path.split('/').collect();
+        routes().iter().any(|r| {
+            let rule: Vec<&str> = r.path.split('/').collect();
+            let greedy = rule.last().is_some_and(|l| l.ends_with("+}"));
+            let fits = if greedy {
+                parts.len() >= rule.len()
+            } else {
+                parts.len() == rule.len()
+            };
+            r.only.is_none()
+                && r.methods.iter().any(|m| m == method)
+                && fits
+                && rule
+                    .iter()
+                    .zip(&parts)
+                    .all(|(want, got)| want.starts_with('{') || want == got)
+        })
+    };
+    let (mut seen, mut missing) = (0, Vec::new());
+    for call in part.split(".route(").skip(1) {
+        let path = call.split('"').nth(1).unwrap();
+        for (word, method) in [
+            (" get(", "GET"),
+            (" post(", "POST"),
+            (" put(", "PUT"),
+            (" delete(", "DELETE"),
+        ] {
+            if call.contains(word) {
+                seen += 1;
+                let path = format!("/webhooks{path}");
+                if !let_through(method, &path) {
+                    missing.push(format!("{method} {path}"));
+                }
+            }
+        }
+    }
+    assert!(seen >= 14, "only {seen} webhook routes read");
+    missing.sort();
+    assert_eq!(missing, NOT_LET_THROUGH, "add new ones to api-routes.json");
 }

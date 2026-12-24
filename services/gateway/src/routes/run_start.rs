@@ -151,7 +151,7 @@ pub struct StartRunResult {
     #[schema(example = "01JB8X6F4M2C9QZ3T7V5W1K0HA")]
     pub run_id: String,
     /// The run's page in the dashboard.
-    #[schema(example = "https://app.coderhelm.com/runs/detail?id=01JB8X6F4M2C9QZ3T7V5W1K0HA")]
+    #[schema(example = "https://coderhelm.example.com/runs/detail?id=01JB8X6F4M2C9QZ3T7V5W1K0HA")]
     pub url: String,
     /// The ticket's key; a task gets one of its own (`ASK-12`).
     #[schema(example = "ASK-12")]

@@ -22,6 +22,7 @@
     "vite": "^8.0.3"
   },
   "overrides": {
+    "@forge/manifest": "^13.11.0",
     "glob": "^14.0.2",
     "linkify-it": "^5.0.2",
     "parse5": "^8.1.1",

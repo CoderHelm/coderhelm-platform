@@ -97,9 +97,10 @@ fn no_repo_switch_leaves_the_repo_the_ticket_names() {
     let asks = mv.find("repo_pick::switch_blocked(").unwrap();
     assert!(asks < mv.find("msg.repo_owner = ").unwrap());
     // Every place that moves the run's repo is one of those, routing (once),
-    // a continuation restoring its own plan state's repo, or a multi-repo
+    // a continuation restoring its own plan state's repo, the repository the
+    // planner chose where the ticket names none (`pick_here`), or a multi-repo
     // step's own message for its repo.
-    assert_eq!(src.matches("msg.repo_owner = ").count(), 5);
+    assert_eq!(src.matches("msg.repo_owner = ").count(), 6);
     // The repo the ticket names is read once, with routing.
     assert_eq!(src.matches("repo_pick::ticket_named_repo(").count(), 1);
 }
@@ -193,7 +194,9 @@ fn the_tickets_branch_in_the_named_repo_is_the_one_continued() {
     assert_eq!((own.number, own.branch.as_str()), (5, "coderhelm/infra-5"));
     let src = mod_src();
     let run = fn_src(src, "\nasync fn run_passes(");
-    let branch = run.find("let branch_name = if can_skip_implement").unwrap();
+    let branch = run
+        .find("let mut branch_name = if can_skip_implement")
+        .unwrap();
     let own_open = run[..branch]
         .rfind("history\n        .own_open_pr(&format!(\"{}/{}\", msg.repo_owner, msg.repo_name))")
         .unwrap();

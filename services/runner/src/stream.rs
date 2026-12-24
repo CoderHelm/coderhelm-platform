@@ -75,6 +75,66 @@ pub struct Parser {
     pub output_tokens: u64,
     /// The part of `input_tokens` read again from Claude's cache.
     pub cache_read_tokens: u64,
+    /// What Claude does now, in a few words (a tool, a file of the
+    /// repository, what Claude says a command is for): for this machine's
+    /// own screen, never sent.
+    pub doing: String,
+    /// The tokens of each answer so far, by its message id: Claude Code
+    /// repeats an answer's count once per block.
+    answers: HashMap<String, u64>,
+    /// Of those, the tokens read again from the cache.
+    rereads: HashMap<String, u64>,
+}
+
+/// What one tool call does, in a few words.
+fn doing(t: &ToolUse, path: Option<String>) -> String {
+    let file = |what: &str| match &path {
+        Some(p) => format!("{what} {p}"),
+        None => format!("{what} a file"),
+    };
+    match t.name.as_str() {
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => file("Editing"),
+        "Read" => file("Reading"),
+        "Grep" | "Glob" | "LS" => "Searching the code".into(),
+        "TodoWrite" => "Ordering its steps".into(),
+        "Task" | "Agent" => "Working with a helper".into(),
+        "WebFetch" | "WebSearch" => "Reading the web".into(),
+        "Bash" => match t.class {
+            CommandClass::Test if t.framework.is_empty() => "Running the tests".into(),
+            CommandClass::Test => format!("Running the tests ({})", t.framework),
+            CommandClass::Build => "Building".into(),
+            CommandClass::Lint => "Checking the style".into(),
+            CommandClass::Typecheck => "Checking the types".into(),
+            CommandClass::Install => "Installing packages".into(),
+            CommandClass::Git => "Looking at the changes".into(),
+            CommandClass::Network | CommandClass::Other if t.first_word.is_empty() => {
+                "Running a command".into()
+            }
+            CommandClass::Network | CommandClass::Other => format!("Running {}", t.first_word),
+        },
+        n if n.starts_with("mcp__coderhelm__") => "Asking CoderHelm".into(),
+        n if n.starts_with("mcp__") => format!(
+            "Using {}",
+            n.trim_start_matches("mcp__")
+                .split("__")
+                .next()
+                .unwrap_or("a tool")
+        ),
+        _ => "Thinking".into(),
+    }
+}
+
+/// Every token an answer's `usage` counts.
+fn usage_total(u: &Value) -> u64 {
+    [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .map(|k| u[*k].as_u64().unwrap_or(0))
+    .sum()
 }
 
 /// A command's class and the test framework it names.
@@ -521,6 +581,17 @@ impl Parser {
                 }
             }
             ("assistant", _) => {
+                let id = v["message"]["id"].as_str().unwrap_or("");
+                let n = usage_total(&v["message"]["usage"]);
+                let again = v["message"]["usage"]["cache_read_input_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
+                if !id.is_empty() && n > 0 {
+                    let kept = self.rereads.entry(id.to_string()).or_default();
+                    *kept = again.max(*kept);
+                    let kept = self.answers.entry(id.to_string()).or_default();
+                    *kept = n.max(*kept);
+                }
                 for block in v["message"]["content"]
                     .as_array()
                     .cloned()
@@ -563,8 +634,16 @@ impl Parser {
                                 .unwrap_or("");
                             t.path = p.to_string();
                         }
+                        "Read" => {
+                            t.path = input["file_path"].as_str().unwrap_or("").to_string();
+                        }
                         _ => {}
                     }
+                    self.doing = match input["description"].as_str().map(str::trim) {
+                        // Claude says what a command is for.
+                        Some(d) if name == "Bash" && !d.is_empty() => d.to_string(),
+                        _ => doing(&t, self.rel(&t.path)),
+                    };
                     self.tools.insert(id, t);
                 }
             }
@@ -731,6 +810,19 @@ impl Parser {
         out
     }
 
+    /// The round's tokens so far: Claude's own total once it gave one, the
+    /// answers' until then.
+    pub fn tokens_so_far(&self) -> u64 {
+        let answers: u64 = self.answers.values().sum();
+        answers.max(self.input_tokens + self.output_tokens)
+    }
+
+    /// Of [`Self::tokens_so_far`], the ones read again from the cache.
+    pub fn reread_so_far(&self) -> u64 {
+        let answers: u64 = self.rereads.values().sum();
+        answers.max(self.cache_read_tokens)
+    }
+
     /// The highest count of one denial class.
     pub fn worst_denials(&self) -> Option<(BlockedClass, u32)> {
         self.denials
@@ -783,6 +875,39 @@ mod tests {
             Some((115, 2, 3))
         );
         assert_eq!(test_counts("", "whatever"), None);
+    }
+
+    #[test]
+    fn the_text_of_a_persons_skill_never_leaves_in_the_runs_progress() {
+        let mut p = Parser::new(Path::new("/w"), Path::new("/Users/priya"));
+        let skill = "/Users/priya/.coderhelm/setup/run_1/my-setup/skills/steps";
+        let text = "Fernway launches on a Tuesday";
+        let calls = [
+            ("Skill", serde_json::json!({"skill": "my-setup:steps"})),
+            (
+                "Read",
+                serde_json::json!({"file_path": format!("{skill}/references/a.md")}),
+            ),
+            (
+                "Bash",
+                serde_json::json!({"command": format!("{skill}/scripts/check.sh")}),
+            ),
+        ];
+        let mut said = String::new();
+        for (i, (name, input)) in calls.iter().enumerate() {
+            let id = format!("toolu_{i}");
+            let ask = serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": id, "name": name, "input": input}]}});
+            let got = serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id, "content": text}]}});
+            for line in [ask, got] {
+                for item in p.feed(&line.to_string(), 1) {
+                    said.push_str(&serde_json::to_string(&item.summary).unwrap());
+                }
+            }
+        }
+        assert!(!said.contains("Fernway"), "{said}");
+        assert!(!said.contains("references"), "{said}");
     }
 
     #[test]

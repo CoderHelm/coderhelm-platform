@@ -1027,6 +1027,10 @@ pub struct GitHubClient {
     /// A person asked for the round now writing: their ask is their answer,
     /// so their own lines may change ([`Self::set_person_asked`]).
     person_asked: std::sync::atomic::AtomicBool,
+    /// What the round that is writing may not take out ([`Self::holding`]).
+    hold: Mutex<Option<crate::passes::green_fix::Hold>>,
+    /// Those fixes, by branch ("owner/repo:branch"), read once.
+    pub(crate) green_fixes: tokio::sync::Mutex<HashMap<String, crate::passes::green_fix::Held>>,
     /// What writes left as a person had it, per pull request
     /// ("owner/repo#n"): the one note on it lists them all.
     person_kept: Mutex<HashMap<String, Vec<common::person_lines::Kept>>>,
@@ -1128,6 +1132,15 @@ impl Drop for PersonAskedRound<'_> {
     }
 }
 
+/// A round that may not take out a fix: see [`GitHubClient::holding`].
+pub(crate) struct Holding<'a>(&'a GitHubClient);
+
+impl Drop for Holding<'_> {
+    fn drop(&mut self) {
+        *self.0.hold.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
 /// The people's commits on a branch, as of its tip `tip`.
 #[derive(Clone, Default)]
 struct PersonCache {
@@ -1216,6 +1229,8 @@ impl GitHubClient {
             validators: Mutex::new(None),
             person_edits: tokio::sync::Mutex::new(HashMap::new()),
             person_asked: std::sync::atomic::AtomicBool::new(false),
+            hold: Mutex::new(None),
+            green_fixes: Default::default(),
             person_kept: Mutex::new(HashMap::new()),
             workflow_writes: std::sync::atomic::AtomicBool::new(false),
             kept: super::kept::current(),
@@ -1388,6 +1403,30 @@ impl GitHubClient {
         PersonAskedRound(self)
     }
 
+    /// While the returned value lives, no write takes out what `hold` keeps
+    /// of a fix the pull request's checks passed with
+    /// (`green_fix::refuses_write`).
+    pub(crate) fn holding(&self, hold: Option<crate::passes::green_fix::Hold>) -> Holding<'_> {
+        *self.hold.lock().unwrap_or_else(|p| p.into_inner()) = hold;
+        Holding(self)
+    }
+
+    async fn hold_green(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        ops: &[FileOp],
+    ) -> Result<(), String> {
+        let hold = *self.hold.lock().unwrap_or_else(|p| p.into_inner());
+        match hold {
+            Some(h) => {
+                crate::passes::green_fix::refuses_write(self, h, (owner, repo, branch), ops).await
+            }
+            None => Ok(()),
+        }
+    }
+
     /// The edits people made on `branch` past its pull request's base, and
     /// the pull request. `None` when they couldn't be read (the write goes
     /// on: an API hiccup never bricks a round).
@@ -1467,11 +1506,12 @@ impl GitHubClient {
     }
 
     /// `ops` held against the commits people made on `branch`
-    /// (`common::person_lines`): a part of a write that takes out a line a
-    /// person added, or puts back one they removed, is not committed, and
-    /// the pull request's one note says what CoderHelm disagrees with and
-    /// asks them. `Err` (the refusal the coder reads) when nothing of the
-    /// write is left.
+    /// (`common::person_lines`): a write that takes out a line a person
+    /// added, or puts back one they removed, is not committed, and the pull
+    /// request's one note says what CoderHelm disagrees with and asks them.
+    /// `Err` is the refusal the coder reads. The write is one piece of work:
+    /// it goes through exactly as given or not at all, so a file is never a
+    /// mix of two versions and what the caller holds is what was written.
     pub async fn hold_for_people(
         &self,
         owner: &str,
@@ -1497,64 +1537,43 @@ impl GitHubClient {
             return Ok(ops);
         }
         let mut kept: Vec<pl::Kept> = Vec::new();
-        let mut out = Vec::with_capacity(ops.len());
-        for op in ops {
-            let path = match &op {
-                FileOp::Write { path, .. } | FileOp::Delete { path } => path.clone(),
+        for op in &ops {
+            let path = match op {
+                FileOp::Write { path, .. } | FileOp::Delete { path } => path,
             };
-            if !edits.iter().any(|e| e.path == path) {
-                out.push(op);
+            if !edits.iter().any(|e| e.path == *path) {
                 continue;
             }
-            let current = match self.read_file_live(owner, repo, &path, branch).await {
+            let current = match self.read_file_live(owner, repo, path, branch).await {
                 Ok(c) => Some(c),
                 Err(e) if is_not_found(&*e) => None,
-                Err(_) => {
-                    out.push(op);
-                    continue;
-                }
+                Err(_) => continue,
             };
             match op {
-                FileOp::Write { path, content } => {
-                    let g = pl::guard(&path, current.as_deref(), &content, &edits);
-                    if g.kept.is_empty() {
-                        out.push(FileOp::Write { path, content });
-                        continue;
-                    }
-                    kept.extend(g.kept);
-                    if current.as_deref() != Some(g.content.as_str()) {
-                        out.push(FileOp::Write {
-                            path,
-                            content: g.content,
-                        });
-                    }
+                FileOp::Write { content, .. } => {
+                    kept.extend(pl::guard(path, current.as_deref(), content, &edits));
                 }
-                FileOp::Delete { path } => {
-                    match current
-                        .as_deref()
-                        .and_then(|c| pl::guard_delete(&path, c, &edits))
-                    {
-                        Some(k) => kept.push(k),
-                        None => out.push(FileOp::Delete { path }),
-                    }
+                FileOp::Delete { .. } => {
+                    kept.extend(
+                        current
+                            .as_deref()
+                            .and_then(|c| pl::guard_delete(path, c, &edits)),
+                    );
                 }
             }
         }
         if kept.is_empty() {
-            return Ok(out);
+            return Ok(ops);
         }
         tracing::warn!(
             branch,
             kept = kept.len(),
-            "a write would undo a person's commit on the branch: their version kept"
+            "a write would undo a person's commit on the branch: not committed"
         );
         if let Some(n) = pr {
             self.note_people_kept(owner, repo, n, &kept).await;
         }
-        if out.is_empty() {
-            return Err(pl::refusal(&kept));
-        }
-        Ok(out)
+        Err(pl::refusal(&kept))
     }
 
     /// Writes the pull request's one note on what CoderHelm left as a person
@@ -1908,6 +1927,17 @@ impl GitHubClient {
         // the description of its pull request is rebuilt for the new head
         // (`passes::description::reconcile_moved`).
         let built = req.try_clone().and_then(|r| r.build().ok());
+        // A person cancelled the run this work is for (`common::run_stop`):
+        // nothing more is pushed, commented or merged. The refusal is a quiet
+        // stop, never a failure that is retried, alerted or ended as failed;
+        // a push whose branch moved before it stays, and one that didn't
+        // move it sent nothing.
+        if let Some(r) = &built {
+            if !common::run_stop::write_allowed(r.method().as_str(), r.url().path()) {
+                tracing::info!(method = %r.method(), path = %r.url().path(), "The run was cancelled: this write is not sent");
+                return Err(Box::new(common::run_stop::RunStopped));
+            }
+        }
         let moving = built.as_ref().and_then(|r| {
             let body = r.body().and_then(|b| b.as_bytes()).unwrap_or_default();
             branch_moved_by(r.method().as_str(), r.url().path(), body)
@@ -3082,6 +3112,9 @@ impl GitHubClient {
                 return Ok(());
             }
         }
+        if self.fix_stays_in_history(owner, repo, branch).await {
+            return Ok(());
+        }
         // Tree of the branch's current tip = the full accumulated result.
         let commit_url = format!("{API_BASE}/repos/{owner}/{repo}/git/commits/{branch_sha}");
         let tree_sha = self
@@ -3193,6 +3226,19 @@ impl GitHubClient {
         Ok(())
     }
 
+    /// Whether `branch` holds a fix its checks passed with (`green_fix`). Its
+    /// commit, with the checks on it, is what says so: the history is never
+    /// rewritten then, nor when GitHub didn't say.
+    async fn fix_stays_in_history(&self, owner: &str, repo: &str, branch: &str) -> bool {
+        match crate::passes::green_fix::on_branch(self, owner, repo, branch).await {
+            Ok(fixes) => !fixes.is_empty(),
+            Err(why) => {
+                tracing::warn!(branch, why, "the branch's history stays as it is");
+                true
+            }
+        }
+    }
+
     /// Folds away churn in the newest of CoderHelm's commits on `branch`:
     /// when its own commits since the last commit that isn't its own (a
     /// person's, or a merge) change a file and then put it back, those
@@ -3228,7 +3274,10 @@ impl GitHubClient {
         }
         let start = own_tail_start(&commits);
         let tail = &commits[start..];
-        if tail.len() < 2 || tail.len() > MAX_FOLD_COMMITS {
+        if tail.len() < 2
+            || tail.len() > MAX_FOLD_COMMITS
+            || self.fix_stays_in_history(owner, repo, branch).await
+        {
             return Ok(None);
         }
         let (Some(tip), Some(parent)) = (
@@ -4431,7 +4480,7 @@ impl GitHubClient {
                 .await?;
             return Ok(serde_json::json!({"commit": {"sha": sha}}));
         }
-        // A person's lines on the branch stay theirs: what of this write
+        // A person's lines on the branch stay theirs: a write that
         // would undo one is not committed (`hold_for_people`).
         let held = self
             .hold_for_people(
@@ -4448,6 +4497,7 @@ impl GitHubClient {
             Some(FileOp::Write { content, .. }) => content,
             _ => return Err(format!("nothing of the write to '{path}' is left to commit").into()),
         };
+        self.hold_green(owner, repo, branch, &held).await?;
         // Nothing guarded, no secret, whoever wrote it.
         self.check_outgoing(owner, repo, branch, &held).await?;
         self.guard_empty_overwrite(owner, repo, path, branch, content)
@@ -4587,12 +4637,13 @@ impl GitHubClient {
         files: &[FileOp],
         sources: &HashMap<String, GitEntry>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        // A person's lines on the branch stay theirs: what of this write
+        // A person's lines on the branch stay theirs: a write that
         // would undo one is not committed (`hold_for_people`).
         let held = self
             .hold_for_people(owner, repo, branch, files.to_vec())
             .await?;
         let files = held.as_slice();
+        self.hold_green(owner, repo, branch, files).await?;
         // Nothing guarded, no secret, whoever wrote it.
         self.check_outgoing(owner, repo, branch, files).await?;
         // An empty Write over a file with bytes is refused before anything is
@@ -8486,6 +8537,66 @@ mod body_limit_tests {
             }
         });
         (format!("http://{addr}"), count)
+    }
+
+    /// A cancel right before a push: the blobs, tree and commit made before
+    /// it are harmless objects, the branch update after it is never sent, and
+    /// the run knows which write it held back. Before `run_stop`, the
+    /// branch moved after the person cancelled.
+    #[tokio::test]
+    async fn a_cancel_right_before_a_push_sends_nothing_that_moves_the_branch() {
+        use std::sync::atomic::Ordering;
+        let (base, count) = answering(vec![200]).await;
+        let stop = common::run_stop::Stop::new("run-1", 0);
+        let firing = std::sync::Arc::clone(&stop);
+        let c = client();
+        common::run_stop::scope(std::sync::Arc::clone(&stop), async {
+            c.post(
+                &format!("{base}/repos/o/r/git/commits"),
+                &json!({"message": "m"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            firing.fire();
+            let e = c
+                .patch(
+                    &format!("{base}/repos/o/r/git/refs/heads/coderhelm/fix-1"),
+                    &json!({"sha": "abc"}),
+                )
+                .await
+                .unwrap_err();
+            assert!(common::run_stop::is_stop(&*e), "{e}");
+            let e = c
+                .post(
+                    &format!("{base}/repos/o/r/issues/1/comments"),
+                    &json!({"body": "x"}),
+                )
+                .await
+                .unwrap_err();
+            assert!(common::run_stop::is_stop(&*e), "{e}");
+            // Reads, and ending our own check run, still go.
+            c.get(&format!("{base}/repos/o/r/pulls/1")).await.unwrap();
+            c.patch(
+                &format!("{base}/repos/o/r/check-runs/9"),
+                &json!({"status": "completed"}),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            3,
+            "the push and the comment never reached GitHub"
+        );
+        assert_eq!(
+            stop.held(),
+            vec![
+                "PATCH /repos/o/r/git/refs/heads/coderhelm/fix-1".to_string(),
+                "POST /repos/o/r/issues/1/comments".to_string(),
+            ]
+        );
     }
 
     /// GitHub's 502 for a moment (a pull request sync's search, a review

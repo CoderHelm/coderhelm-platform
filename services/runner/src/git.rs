@@ -10,6 +10,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::{copies, home};
 
@@ -27,6 +29,8 @@ pub fn cmd(dir: Option<&Path>) -> Command {
     for kv in SAFE_CONFIG {
         args.extend(["-c".into(), kv.to_string()]);
     }
+    #[cfg(test)]
+    args.extend(stand_in::args());
     // In a run's copy, git's folders come from the runner's own record.
     let mut c = match dir.filter(|d| copies::in_work(d)) {
         Some(d) => {
@@ -73,6 +77,33 @@ pub fn cmd(dir: Option<&Path>) -> Command {
     c
 }
 
+/// Tests of a whole round keep GitHub's side of it on disk: for this
+/// thread, a repository's address there leads to a folder.
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use std::cell::RefCell;
+
+    thread_local!(static AT: RefCell<Option<(String, String)>> = const { RefCell::new(None) });
+
+    pub fn set(url: &str, dir: &std::path::Path) {
+        let dir = format!("file://{}", dir.display());
+        AT.with(|a| *a.borrow_mut() = Some((url.to_string(), dir)));
+    }
+
+    pub fn args() -> Vec<String> {
+        let at = AT.with(|a| a.borrow().clone());
+        let Some((url, dir)) = at else {
+            return Vec::new();
+        };
+        vec![
+            "-c".into(),
+            format!("url.{dir}.insteadOf={url}"),
+            "-c".into(),
+            "protocol.file.allow=always".into(),
+        ]
+    }
+}
+
 /// The argument list of [`cmd`] (for tests and logs).
 pub fn safe_args(dir: Option<&Path>, args: &[&str]) -> Vec<String> {
     let c = {
@@ -87,7 +118,8 @@ pub fn safe_args(dir: Option<&Path>, args: &[&str]) -> Vec<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitError {
-    /// `clone_403`, `clone_404`, `network`, `git_missing`, `failed`.
+    /// `clone_403`, `clone_404`, `network`, `stalled`, `git_missing`,
+    /// `failed`.
     pub class: &'static str,
 }
 
@@ -107,6 +139,82 @@ fn run(mut c: Command) -> Result<Output, GitError> {
         let class = classify(&String::from_utf8_lossy(&out.stderr));
         Err(GitError { class })
     }
+}
+
+/// How long GitHub may send nothing before a fetch is given up.
+const QUIET: Duration = Duration::from_secs(120);
+/// What a person reads when it was.
+pub const STALLED: &str = "GitHub sent nothing for 2 minutes, so getting the code stopped. Check this computer's connection, then start the run again.";
+
+/// [`run`] for what goes over the network (with `--progress`): as long as
+/// it takes while something comes in, and given up (`stalled`) once git
+/// says nothing for [`QUIET`].
+pub(crate) fn run_moving(c: Command) -> Result<Output, GitError> {
+    run_while_moving(c, QUIET)
+}
+
+fn run_while_moving(mut c: Command, quiet: Duration) -> Result<Output, GitError> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let failed = || GitError { class: "failed" };
+    let mut child = c
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| GitError {
+            class: if e.kind() == std::io::ErrorKind::NotFound {
+                "git_missing"
+            } else {
+                "failed"
+            },
+        })?;
+    let last = Arc::new(Mutex::new(Instant::now()));
+    let moved = last.clone();
+    let mut from = child.stderr.take().ok_or_else(failed)?;
+    let said = std::thread::spawn(move || {
+        let (mut all, mut b) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n) = from.read(&mut b) {
+            if n == 0 {
+                break;
+            }
+            *moved.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            all.extend(&b[..n]);
+            // Progress lines are many; the end says what went wrong.
+            if all.len() > 64 * 1024 {
+                all.drain(..32 * 1024);
+            }
+        }
+        all
+    });
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|_| failed())? {
+            break s;
+        }
+        if last.lock().unwrap_or_else(|e| e.into_inner()).elapsed() > quiet {
+            // SAFETY: signals our own child's process group.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+            return Err(GitError { class: "stalled" });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stderr = said.join().unwrap_or_default();
+    if status.success() {
+        return Ok(Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        });
+    }
+    Err(GitError {
+        class: classify(&String::from_utf8_lossy(&stderr)),
+    })
+}
+
+/// Whether `dir` holds `commit` already.
+fn has(dir: &Path, commit: &str) -> bool {
+    out(dir, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok()
 }
 
 /// What git's error output says, by GitHub's and git's own phrases. A
@@ -182,7 +290,7 @@ impl Askpass {
         })
     }
 
-    fn apply(&self, c: &mut Command) {
+    pub(crate) fn apply(&self, c: &mut Command) {
         c.env("GIT_ASKPASS", &self.script)
             .env("CODERHELM_GIT_USER", &self.username)
             .env("CODERHELM_GIT_TOKEN", &self.token);
@@ -207,12 +315,23 @@ pub fn ensure_clone(
         if let Some(parent) = dir.parent() {
             home::private_dir(parent).map_err(|_| GitError { class: "failed" })?;
         }
-        home::remove(&dir);
+        // No repository, so no copy's commits.
+        home::remove_now(&dir);
         let mut c = cmd(None);
-        c.args(["clone", "--no-checkout", "--no-recurse-submodules", url])
-            .arg(&dir);
+        c.args([
+            "clone",
+            "--progress",
+            "--no-checkout",
+            "--no-recurse-submodules",
+            url,
+        ])
+        .arg(&dir);
         pass.apply(&mut c);
-        run(c)?;
+        if let Err(e) = run_moving(c) {
+            // Half a clone would be taken for a whole one next time.
+            home::remove_now(&dir);
+            return Err(e);
+        }
     }
     // The clone's own config: hooks off for Claude's git calls in its
     // worktrees too, and the remote pinned to the run's repository.
@@ -229,17 +348,30 @@ pub fn ensure_clone(
     ] {
         out(&dir, &["config", "--local", k, v])?;
     }
+    if has(&dir, base_sha) {
+        return Ok(dir);
+    }
     let mut c = cmd(Some(&dir));
     c.args([
         "fetch",
+        "--progress",
         "--no-tags",
         "--no-recurse-submodules",
         "origin",
         base_sha,
     ]);
     pass.apply(&mut c);
-    run(c)?;
+    run_moving(c)?;
     Ok(dir)
+}
+
+/// Fetches one more commit into a clone (the base a conflict round brings
+/// in).
+pub fn fetch_commit(clone: &Path, url: &str, pass: &Askpass, sha: &str) -> Result<(), GitError> {
+    let mut c = cmd(Some(clone));
+    c.args(["fetch", "--no-tags", "--no-recurse-submodules", url, sha]);
+    pass.apply(&mut c);
+    run(c).map(|_| ())
 }
 
 /// A new worktree for the run at `base_sha`, on a local branch named for it.
@@ -249,6 +381,9 @@ pub fn add_worktree(
     branch: &str,
     base_sha: &str,
 ) -> Result<(), GitError> {
+    if crate::handover::keeps(worktree) {
+        return Err(GitError { class: "failed" });
+    }
     let _ = remove_worktree(clone, worktree);
     if let Some(parent) = worktree.parent() {
         home::private_dir(parent).map_err(|_| GitError { class: "failed" })?;
@@ -262,12 +397,39 @@ pub fn add_worktree(
 }
 
 pub fn remove_worktree(clone: &Path, worktree: &Path) -> Result<(), GitError> {
+    if crate::handover::keeps(worktree) {
+        return Err(GitError { class: "failed" });
+    }
     let wt = worktree.to_string_lossy().to_string();
     let r = out(clone, &["worktree", "remove", "--force", &wt]);
     home::remove(worktree);
     copies::forget(worktree);
     let _ = out(clone, &["worktree", "prune"]);
     r.map(|_| ())
+}
+
+/// [`cmd`] for a command that writes a commit. Git needs a name and an email
+/// for one, and a copy of the person's own clone has neither here: theirs
+/// are in the global configuration [`cmd`] leaves out. Whichever of the two
+/// the clone doesn't set itself is the runner's.
+fn committing(dir: &Path) -> Command {
+    let mut c = cmd(Some(dir));
+    for (key, ours) in [
+        ("user.name", "CoderHelm run"),
+        ("user.email", "run@coderhelm.invalid"),
+    ] {
+        let set = out(dir, &["config", "--get", key]).is_ok_and(|v| !v.trim().is_empty());
+        if !set {
+            c.arg("-c").arg(format!("{key}={ours}"));
+        }
+    }
+    c
+}
+
+/// Whether the worktree has anything not committed; so says one git can't
+/// read.
+pub fn uncommitted(worktree: &Path) -> bool {
+    !out(worktree, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty())
 }
 
 /// `git add -A` through `git`, without the repositories the run put in its
@@ -307,7 +469,16 @@ pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, GitError> {
     if staged.trim().is_empty() {
         return Ok(false);
     }
-    out(worktree, &["commit", "-q", "--no-verify", "-m", message])?;
+    let mut c = committing(worktree);
+    c.args([
+        "commit",
+        "-q",
+        "--no-verify",
+        "--no-gpg-sign",
+        "-m",
+        message,
+    ]);
+    run(c)?;
     Ok(true)
 }
 
@@ -370,11 +541,9 @@ pub fn snapshot(worktree: &Path, index_dir: &Path, message: &str) -> Result<Stri
         if tree == head_tree {
             return Ok(head);
         }
-        out(
-            worktree,
-            &["commit-tree", &tree, "-p", &head, "-m", message],
-        )
-        .map(|s| s.trim().to_string())
+        let mut c = committing(worktree);
+        c.args(["commit-tree", &tree, "-p", &head, "-m", message]);
+        run(c).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     })();
     home::remove(&index);
     made
@@ -470,6 +639,32 @@ pub fn message(worktree: &Path, commit: &str) -> Result<String, GitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fetch_is_given_up_only_when_nothing_comes() {
+        let sh = |script: &str| {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", script]);
+            c
+        };
+        let quiet = Duration::from_millis(1500);
+        // It says something now and then: as long as it takes.
+        let from = Instant::now();
+        let slow = "for i in 1 2 3 4 5 6; do echo $i% >&2; sleep 0.5; done";
+        assert!(run_while_moving(sh(slow), quiet).is_ok());
+        assert!(from.elapsed() > quiet);
+        // Nothing comes: given up, and nothing it started stays.
+        let from = Instant::now();
+        let e = run_while_moving(sh("sleep 60 & wait"), quiet).unwrap_err();
+        assert_eq!(e.class, "stalled");
+        assert!(from.elapsed() < Duration::from_secs(30));
+        // What git says of a refusal is still read.
+        let no = "echo 'fatal: unable to access: Connection refused' >&2; exit 128";
+        assert_eq!(
+            run_while_moving(sh(no), quiet).unwrap_err().class,
+            "network"
+        );
+    }
 
     #[test]
     fn only_githubs_own_words_are_an_access_verdict() {

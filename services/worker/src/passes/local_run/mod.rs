@@ -11,16 +11,19 @@
 
 pub(crate) mod assignee;
 pub(crate) mod brain;
+pub(crate) mod check_there;
 pub(crate) mod digest;
 pub(crate) mod evidence;
 pub(crate) mod fix_brief;
 pub(crate) mod fix_route;
 pub(crate) mod hand_off;
 pub(crate) mod land;
+pub(crate) mod machine_checks;
 pub(crate) mod merge_rule;
 pub(crate) mod move_run;
 pub(crate) mod multi;
 pub(crate) mod own_setup;
+pub(crate) mod pick_here;
 pub(crate) mod plan_here;
 pub(crate) mod team;
 pub(crate) mod tick;
@@ -434,11 +437,21 @@ pub(crate) async fn send_tick(
     msg: &common::local_runs::TickMessage,
     delay: i64,
 ) -> bool {
+    let tick = crate::models::WorkerMessage::LocalTick(msg.clone());
+    send_later(state, &msg.run_id, &tick, delay).await
+}
+
+/// Queues a message about a run for the worker itself, `delay` seconds on.
+pub(crate) async fn send_later(
+    state: &WorkerState,
+    run_id: &str,
+    msg: &crate::models::WorkerMessage,
+    delay: i64,
+) -> bool {
     if state.config.ticket_queue_url.is_empty() {
         return false;
     }
-    let Ok(body) = serde_json::to_string(&crate::models::WorkerMessage::LocalTick(msg.clone()))
-    else {
+    let Ok(body) = serde_json::to_string(msg) else {
         return false;
     };
     match state
@@ -452,7 +465,7 @@ pub(crate) async fn send_tick(
     {
         Ok(_) => true,
         Err(e) => {
-            warn!(run_id = %msg.run_id, error = %e, "Local runs: the check wasn't queued");
+            warn!(run_id, error = %e, "Local runs: the message wasn't queued");
             false
         }
     }

@@ -491,13 +491,26 @@ async fn record_synthetic_ci_failed(
         }
         None => Vec::new(),
     };
+    let payloads = synthetic_payloads(head, &failing);
+    record_synthetic(state, team_id, run_id, "ci_failed", &payloads).await;
+}
+
+/// Writes CI events of `kind` (`ci_failed`, `ci_passed`) the way a webhook
+/// does, for a result read from GitHub.
+async fn record_synthetic(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    kind: &str,
+    payloads: &[Value],
+) {
     let now = chrono::Utc::now();
-    for (i, payload) in synthetic_payloads(head, &failing).iter().enumerate() {
+    for (i, payload) in payloads.iter().enumerate() {
         let stamp = now.format("%Y%m%dT%H%M%S%.3fZ");
         let event_sk = if i == 0 {
-            format!("EVENT#{stamp}#ci_failed")
+            format!("EVENT#{stamp}#{kind}")
         } else {
-            format!("EVENT#{stamp}-{i}#ci_failed")
+            format!("EVENT#{stamp}-{i}#{kind}")
         };
         if let Err(e) = common::run_events::put(
             &state.dynamo,
@@ -506,7 +519,7 @@ async fn record_synthetic_ci_failed(
             run_id,
             &event_sk,
         )
-        .item("event_type", attr_s("ci_failed"))
+        .item("event_type", attr_s(kind))
         .item("payload", attr_s(&payload.to_string()))
         .item("processed", AttributeValue::Bool(false))
         .item("created_at", attr_s(&now.to_rfc3339()))
@@ -518,7 +531,7 @@ async fn record_synthetic_ci_failed(
         .send()
         .await
         {
-            warn!(run_id, error = %e, "Failed to write synthetic ci_failed event");
+            warn!(run_id, kind, error = %e, "Failed to write a synthetic CI event");
         }
     }
 }
@@ -2024,6 +2037,14 @@ pub async fn run(
         return resume_multi_repo(state, &msg, &run_record, created_at, &start).await;
     }
 
+    // A check's fix an earlier round took back comes back before the checks
+    // are read, a failure is fixed or a parked round goes on. The checks run
+    // on that first; the events stay for the next look.
+    if super::green_fix::before_resume(state, &msg, &run_record).await {
+        send_delayed_resume(state, &msg, 120).await;
+        return Ok(());
+    }
+
     // A fix round parked for a fresh invocation runs first, with its whole
     // budget: its own clock, never the run's.
     if let Some(pending) =
@@ -3042,7 +3063,11 @@ pub async fn run(
             None => None,
         };
         if !repro_head.is_empty() {
-            if let Some(ev) = evidence.as_ref().filter(|e| !e.tests.is_empty()) {
+            // The machine reproduces the failing check itself in its round.
+            let there = super::local_run::machine_checks::load(state, &msg.team_id, &msg.run_id)
+                .await
+                .is_some();
+            if let Some(ev) = evidence.as_ref().filter(|e| !there && !e.tests.is_empty()) {
                 if super::round::may_start(start, std::time::Instant::now()) {
                     super::ci_repro::compare(
                         state,
@@ -3635,7 +3660,12 @@ pub async fn run(
             ci_round.feedback = run_round::cut_feedback(&feedback);
             super::round_step::with_fact(&mut ci_round, &p.line);
         }
-        if !super::round::may_start(start, std::time::Instant::now()) {
+        // Work a person's machine wrote: the round is offered there first
+        // (`run_fix_round`), so it starts from a step of its own.
+        let theirs = super::local_run::land::written_by(state, &msg.team_id, &msg.run_id)
+            .await
+            .is_some();
+        if theirs || !super::round::may_start(start, std::time::Instant::now()) {
             mark_events_processed(state, &msg.run_id, &events).await;
             park_round(
                 state,
@@ -4059,6 +4089,7 @@ pub async fn run(
                             &message,
                             pr_number,
                             result.evidence.latest_notes(),
+                            &excerpt_line,
                         )
                         .await
                         {
@@ -4779,6 +4810,8 @@ pub async fn run(
                 // left it red".
                 if verdict == CiVerdict::Green {
                     super::push_checks::clear_ledger(state, &msg.team_id, &msg.run_id).await;
+                    let head = branch_head.as_deref().unwrap_or("");
+                    super::held_fix::passed(state, &msg.team_id, &msg.run_id, head).await;
                 }
                 // A person's pull request ends its round here: its review,
                 // its description and its proof are theirs.
@@ -4838,20 +4871,36 @@ pub async fn run(
 
         let pass_start = std::time::Instant::now();
         let usage_before = usage.clone();
-        let review_result = match review::run(
-            state,
-            &ticket_msg,
-            &github,
-            &plan_result,
-            &branch,
-            &rules,
-            &review_repo_instructions,
-            &provider,
-            &mut usage,
-            &file_cache,
-        )
-        .await
-        {
+        // The person's machine reviewed the change before it sent it, with
+        // the team's rules (`local_run::machine_checks`): the run's own
+        // review isn't made a second time here. The team's Reviewer, when
+        // it is on, reviews the pull request as it does any other.
+        let reviewed_there =
+            super::local_run::machine_checks::load(state, &msg.team_id, &msg.run_id)
+                .await
+                .filter(|k| k.recheck.reviewed && review_feedback.is_empty());
+        let review_result = match reviewed_there {
+            Some(k) => Ok(review::ReviewResult {
+                passed: true,
+                summary: format!("Reviewed on {}'s machine before it was sent.", k.person),
+            }),
+            None => {
+                review::run(
+                    state,
+                    &ticket_msg,
+                    &github,
+                    &plan_result,
+                    &branch,
+                    &rules,
+                    &review_repo_instructions,
+                    &provider,
+                    &mut usage,
+                    &file_cache,
+                )
+                .await
+            }
+        };
+        let review_result = match review_result {
             Ok(r) => r,
             Err(e) => {
                 warn!(run_id = msg.run_id, error = %e, "Review pass errored, treating as pass");
@@ -6205,6 +6254,15 @@ async fn run_fix_round(
             if let Some(line) = &checked {
                 message = format!("{message}\n\n{line}");
             }
+            // What CI said when the round started, not what a step's own
+            // edits broke since.
+            let broken = if round.kind == run_round::Kind::CiFix {
+                super::held_fix::load(state, &msg.team_id, &msg.run_id)
+                    .await
+                    .red
+            } else {
+                String::new()
+            };
             match super::round::land_agreeing(
                 &gh,
                 &round.wip_branch,
@@ -6212,6 +6270,7 @@ async fn run_fix_round(
                 &message,
                 pr.number,
                 r.evidence.latest_notes(),
+                &broken,
             )
             .await
             {
@@ -6329,6 +6388,26 @@ async fn run_fix_round(
                                 why: format!("{} ({})", super::round_agree::UNDO_MARK, t.sha),
                             },
                         ));
+                    }
+                    // It would take back a fix the checks passed with: that
+                    // is settled, no step of this round may do it another
+                    // way. Nothing landed, so it counts as no progress, and
+                    // the ticket's owner is asked when the ticket wants the
+                    // other version (`green_fix`).
+                    if why.contains(super::green_fix::GREEN_MARK) {
+                        info!(run_id = %msg.run_id, reason = %why, "The round would take back a fix the checks passed with: it stays");
+                        super::green_fix::after_refusal(
+                            state,
+                            &ctx.github,
+                            &ctx.ticket_msg,
+                            &msg.run_id,
+                            pr.branch,
+                            &why,
+                        )
+                        .await;
+                        super::round::start_clean(&gh, &mut round).await;
+                        super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                        return Ok(RoundEnd::Done { files: 0 });
                     }
                     round_fault(
                         state,
@@ -6468,7 +6547,7 @@ async fn round_fault(
     // A change refused for undoing an earlier review fix: the next step is
     // told why, so it keeps that fix or says why it must go
     // (`round_agree::undoes`).
-    if why.contains(super::round_agree::UNDO_MARK) {
+    if why.contains(super::round_agree::UNDO_MARK) || why.contains(super::green_fix::LOOSEN_MARK) {
         round
             .feedback
             .push_str(&format!("\n\nYour last change wasn't landed: {why}."));
@@ -6975,15 +7054,92 @@ async fn run_conflict_round(
     // The run's id rides along, so a refused merge is recorded on this run.
     let mut ticket = ctx.ticket_msg.clone();
     ticket.continuation_run_id = Some(msg.run_id.clone());
-    let merged = super::pr::resolve_conflicts(
+    // A machine's run: code merges what it can here, and the lines both
+    // sides changed go to the machine. The cloud settles them only when the
+    // machine doesn't.
+    let on_a_machine = super::local_run::land::written_by(state, &msg.team_id, &msg.run_id)
+        .await
+        .is_some();
+    let mut merged = super::pr::resolve_conflicts(
         state,
         &ticket,
         &ctx.github,
         pr.branch,
         &ctx.provider,
         &mut ctx.usage,
+        if on_a_machine {
+            super::pr::Overlap::Leave
+        } else {
+            super::pr::Overlap::Model
+        },
     )
     .await;
+    let ask = merged
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<super::pr::ForTheMachine>())
+        .map(|m| m.0.clone());
+    if let Some(ask) = ask {
+        use super::local_run::fix_route::Routed;
+        let files = ask.files.clone();
+        let routed = super::local_run::fix_route::route_round(
+            state,
+            &ctx.github,
+            &ctx.ticket_msg,
+            &msg.run_id,
+            pr.branch,
+            common::local_runs::api::run::RoundKind::Conflict,
+            super::local_run::fix_brief::FixSource {
+                merge: Some(ask),
+                ..Default::default()
+            },
+            files,
+            "",
+            &crate::models::WorkerMessage::Resume(msg.clone()),
+        )
+        .await;
+        if matches!(routed, Routed::Local | Routed::Busy) {
+            super::round::record(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                &round.clone().parked(false),
+            )
+            .await;
+            if let Err(e) = set_run_awaiting_ci(
+                state,
+                &ctx.ticket_msg,
+                &msg.run_id,
+                pr.url,
+                pr.number,
+                pr.branch,
+                &ctx.usage,
+                wall_clock_secs(created_at, start),
+            )
+            .await
+            {
+                warn!(run_id = msg.run_id, error = %e, "Could not park the conflict round");
+            }
+            return RoundEnd::Parked;
+        }
+        super::local_run::land::in_the_cloud(
+            state,
+            &msg.team_id,
+            &msg.run_id,
+            super::local_run::land::CONFLICT_HERE,
+        )
+        .await;
+        merged = super::pr::resolve_conflicts(
+            state,
+            &ticket,
+            &ctx.github,
+            pr.branch,
+            &ctx.provider,
+            &mut ctx.usage,
+            super::pr::Overlap::Model,
+        )
+        .await;
+    }
     let e = match merged {
         Ok(resolved) => {
             super::round::clear(state, &msg.team_id, &msg.run_id).await;
@@ -7453,19 +7609,55 @@ async fn start_planned_work(
         t.extend(review_settled(state, msg).await);
         t
     };
+    // Nor what a fix the checks passed with replaced: its owner is asked
+    // instead (`green_fix`). The check's own findings are settled there.
+    let listed: Vec<super::proof::Finding> = items
+        .into_iter()
+        .map(|detail| super::proof::Finding {
+            point: "planned_work".into(),
+            detail,
+            ..Default::default()
+        })
+        .collect();
+    let all = listed.len();
+    let kept = if listed.is_empty() {
+        None
+    } else {
+        super::green_fix::for_branch(state, &ctx.github, &ctx.ticket_msg, &msg.run_id, pr.branch)
+            .await
+            .unwrap_or_default()
+    };
+    let listed = match &kept {
+        Some(kept) => {
+            super::green_fix::settle(
+                state,
+                &ctx.github,
+                &ctx.ticket_msg,
+                &msg.run_id,
+                kept,
+                listed,
+            )
+            .await
+        }
+        None => listed,
+    };
+    let settled_green = listed.len() < all;
+    let items: Vec<String> = listed.into_iter().map(|f| f.detail).collect();
     let sorted = super::round_agree::sort(
         &items,
         &taken,
         &super::stop_judge::acceptance(&ctx.ticket_msg.body),
     );
-    if !sorted.skipped.is_empty() {
-        super::add_progress_note(
-            state,
-            &msg.team_id,
-            &msg.run_id,
-            &super::round_agree::skipped_note(&sorted.skipped),
-        )
-        .await;
+    if !sorted.skipped.is_empty() || settled_green {
+        if !sorted.skipped.is_empty() {
+            super::add_progress_note(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                &super::round_agree::skipped_note(&sorted.skipped),
+            )
+            .await;
+        }
         let left: Vec<super::proof::Finding> = sorted
             .build
             .iter()
@@ -7565,6 +7757,7 @@ async fn recheck_planned_work(
         &mut evidence,
         &ctx.provider,
         &mut ctx.usage,
+        &msg.run_id,
     )
     .await
     .map(|f| super::proof::drop_settled_generated(f, &settled))?;
@@ -7699,15 +7892,15 @@ async fn after_planned_round(
     };
     let before = finish_planned::listed(&body);
     let _ = super::update_pass(state, &msg.team_id, &msg.run_id, "review").await;
+    let (settled, refused) = finish_planned::split_undone(refused);
     let section = recheck_planned_work(state, msg, ctx, pr)
         .await
-        .map(|f| super::proof::unfinished_section(&f));
+        .map(|f| super::proof::unfinished_section(&finish_planned::unsettled(f, &settled)));
     let after = section.as_deref().map(finish_planned::listed);
     // The files a review fix settled, which this round was refused for
     // undoing: planned work in them is the review's decision, not work left.
     // A plan and a review that disagree end in the review's favour, never in
     // two stalled rounds and a stop.
-    let (settled, refused) = finish_planned::split_undone(refused);
     let after = after.map(|a| finish_planned::drop_settled(a, &settled));
     let refused = refused.as_slice();
     // Work that needs a change still open is not this round's to finish:
@@ -14296,6 +14489,26 @@ mod at_time_tests {
             assert_eq!(r.may_continue(), c.goes_on, "{}", c.error);
             assert_eq!(rs::hand_off_line(&r).is_none(), c.goes_on, "{}", c.error);
         }
+    }
+
+    /// A person's Retry of a red CI stop removes the fields this loop
+    /// counts by: the last failure's signature and the test ledger. With
+    /// the signature kept, the first cycle after Retry was already a
+    /// repeat, and one push with the same error ended it as stalled.
+    #[test]
+    fn after_a_retry_the_same_failure_is_not_yet_a_repeat() {
+        let removes = run_round::RETRY_RED_CI_REMOVES;
+        assert!(removes.contains(&crate::passes::push_checks::LEDGER_FIELD));
+        assert!(removes.contains(&"last_error_sig"));
+        assert!(include_str!("resume.rs")
+            .contains(".projection_expression(\"last_error_sig, stall_count, last_fix_noop\")"));
+        let sig = ci_failure_signature("Error: heading contrast 3.1 is below 4.5");
+        // As the record is after Retry: no signature, no count.
+        assert_eq!(stall_decision("", 0, &sig, false), (0, false));
+        // As it was with only the count reset: a repeat at once, and the
+        // next cycle with the same error stopped the loop.
+        assert_eq!(stall_decision(&sig, 0, &sig, false), (1, false));
+        assert_eq!(stall_decision(&sig, 1, &sig, false), (2, true));
     }
 
     /// Every ending of the CI fix loop and of the run guard is decided in

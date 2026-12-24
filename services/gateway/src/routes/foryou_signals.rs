@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use aws_sdk_dynamodb::types::AttributeValue;
 use axum::{extract::State, http::StatusCode, Extension, Json};
 use base64::Engine as _;
+use common::after_deploy::Notice;
 use common::foryou_signals::{
     self as sig, ActClaim, BlockedMerge, Changed, Deploy, HeldUpdate, RepoFacts,
 };
@@ -62,6 +63,7 @@ static TEAM: LazyLock<TtlCache<Arc<TeamData>>> = LazyLock::new(TtlCache::new);
 pub struct TeamData {
     pub mains: Vec<MainCi>,
     pub deploys: Vec<Deploy>,
+    pub worse: Vec<Notice>,
     pub alerts: Vec<Alert>,
 }
 
@@ -71,6 +73,7 @@ pub struct Gathered {
     pub mains: Vec<MainCi>,
     pub repos: Vec<RepoFacts>,
     pub deploys: Vec<Deploy>,
+    pub worse: Vec<Notice>,
     pub alerts: Vec<Alert>,
     pub claims: Vec<ActClaim>,
     pub changed: BTreeMap<String, Changed>,
@@ -93,6 +96,8 @@ struct KeptSignals {
     mains: Vec<MainCi>,
     repos: Vec<RepoFacts>,
     deploys: Vec<Deploy>,
+    #[serde(default)]
+    worse: Vec<Notice>,
     alerts: Vec<Alert>,
     claims: Vec<ActClaim>,
     changed: BTreeMap<String, Changed>,
@@ -107,6 +112,7 @@ impl KeptSignals {
             mains: g.mains.clone(),
             repos: g.repos.clone(),
             deploys: g.deploys.clone(),
+            worse: g.worse.clone(),
             alerts: g.alerts.clone(),
             claims: g.claims.clone(),
             changed: g.changed.clone(),
@@ -171,6 +177,7 @@ pub async fn kept(
         mains: d.mains,
         repos: d.repos,
         deploys: d.deploys,
+        worse: d.worse,
         alerts: d.alerts,
         claims: d.claims,
         changed: d.changed,
@@ -243,7 +250,7 @@ async fn team_data(state: &AppState, team: &str, fresh: bool) -> Arc<TeamData> {
     }
     let t = now();
     let tables = super::prs::tables(state);
-    let (mains, deploys, alerts) = tokio::join!(
+    let (mains, deploys, worse, alerts) = tokio::join!(
         async {
             match super::prs::items_under(state, team, common::pr_ci::MAIN_PREFIX).await {
                 Ok(items) => common::pr_ci::from_items(team, &items),
@@ -254,11 +261,20 @@ async fn team_data(state: &AppState, team: &str, fresh: bool) -> Arc<TeamData> {
             }
         },
         deploys_since(state, team, t - 4 * 86_400),
+        async {
+            common::after_deploy::notices(&state.dynamo, &state.config.settings_table_name, team, t)
+                .await
+                .unwrap_or_else(|e| {
+                    warn!(error = %e, "For you: changes that got worse not read");
+                    Vec::new()
+                })
+        },
         common::pr_overview_read::security_alerts(&tables, team, t),
     );
     let v = Arc::new(TeamData {
         mains,
         deploys,
+        worse,
         alerts: alerts.open,
     });
     TEAM.put(key, v.clone(), TEAM_KEEP, at);
@@ -481,7 +497,7 @@ async fn changes_since(
         .unwrap_or_default()
 }
 
-async fn claims_of(state: &AppState, team: &str, t: i64) -> Vec<ActClaim> {
+pub(crate) async fn claims_of(state: &AppState, team: &str, t: i64) -> Vec<ActClaim> {
     let Ok(r) = state
         .dynamo
         .query()
@@ -628,6 +644,7 @@ pub async fn gather(
         mains: data.mains.clone(),
         repos,
         deploys: data.deploys.clone(),
+        worse: data.worse.clone(),
         alerts: data.alerts.clone(),
         claims: claim_list,
         changed,
@@ -643,7 +660,7 @@ pub async fn gather(
 
 /// Writes the person's ask unless the same ask is live; `Err` carries who
 /// asked first.
-async fn claim(
+pub(crate) async fn claim(
     state: &AppState,
     team: &str,
     key: &str,
@@ -652,38 +669,23 @@ async fn claim(
     what: &str,
     t: i64,
 ) -> Result<(), String> {
-    let r = state
-        .dynamo
-        .put_item()
-        .table_name(&state.config.settings_table_name)
-        .item("pk", s(team))
-        .item("sk", s(&sig::claim_sk(key, op)))
-        .item("item_key", s(key))
-        .item("op", s(op))
-        .item("by", s(by))
-        .item("what", s(what))
-        .item("href", s(""))
-        .item("at", AttributeValue::N(t.to_string()))
-        .item(
-            "ttl",
-            AttributeValue::N((t + sig::CLAIM_SECS + 3_600).to_string()),
-        )
-        .condition_expression("attribute_not_exists(sk) OR #a < :old")
-        .expression_attribute_names("#a", "at")
-        .expression_attribute_values(":old", AttributeValue::N((t - sig::CLAIM_SECS).to_string()))
-        .send()
-        .await;
-    match r {
-        Ok(_) => {
+    match sig::take_claim(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team,
+        key,
+        op,
+        by,
+        what,
+        t,
+    )
+    .await
+    {
+        Ok(true) => {
             asks_moved(state, team).await;
             Ok(())
         }
-        Err(e)
-            if e.as_service_error()
-                .is_some_and(|x| x.is_conditional_check_failed_exception()) =>
-        {
-            Err("Someone already asked for this a moment ago.".into())
-        }
+        Ok(false) => Err("Someone already asked for this a moment ago.".into()),
         Err(e) => {
             warn!(error = %e, "For you: ask not recorded");
             Err("That couldn't be saved. Try again.".into())
@@ -691,7 +693,14 @@ async fn claim(
     }
 }
 
-async fn finish_claim(state: &AppState, team: &str, key: &str, op: &str, what: &str, href: &str) {
+pub(crate) async fn finish_claim(
+    state: &AppState,
+    team: &str,
+    key: &str,
+    op: &str,
+    what: &str,
+    href: &str,
+) {
     let _ = state
         .dynamo
         .update_item()
@@ -706,7 +715,7 @@ async fn finish_claim(state: &AppState, team: &str, key: &str, op: &str, what: &
     asks_moved(state, team).await;
 }
 
-async fn release_claim(state: &AppState, team: &str, key: &str, op: &str) {
+pub(crate) async fn release_claim(state: &AppState, team: &str, key: &str, op: &str) {
     let _ = state
         .dynamo
         .delete_item()
@@ -748,9 +757,9 @@ pub struct ActBody {
     pub run_where: Option<String>,
 }
 
-type Refusal = (StatusCode, Json<Value>);
+pub(crate) type Refusal = (StatusCode, Json<Value>);
 
-fn refuse(code: StatusCode, msg: &str) -> Refusal {
+pub(crate) fn refuse(code: StatusCode, msg: &str) -> Refusal {
     (code, Json(json!({ "error": msg })))
 }
 
@@ -786,6 +795,12 @@ pub enum Plan {
         cause: &'static str,
     },
     Merge {
+        repo: String,
+        number: u64,
+    },
+    /// A fix run or a revert for a change after which something got worse
+    /// (`after_deploy::ask`).
+    Worse {
         repo: String,
         number: u64,
     },
@@ -834,6 +849,10 @@ pub fn plan_of(
                 cause: "deploy_failed",
             })
         }
+        ("change_worse", "fix" | "revert") => {
+            let (repo, number) = common::after_deploy::of_key(item["key"].as_str()?)?;
+            Some(Plan::Worse { repo, number })
+        }
         ("checks_failing", "fix") => Some(Plan::FixChecks {
             repo: item["pr"]["repo"].as_str()?.to_string(),
             number: item["pr"]["number"].as_u64()?,
@@ -844,6 +863,29 @@ pub fn plan_of(
         }),
         _ => None,
     }
+}
+
+fn member(claims: &Claims) -> Result<(), Refusal> {
+    claims.require_role(1).map_err(|_| {
+        refuse(
+            StatusCode::FORBIDDEN,
+            "Your role can't ask CoderHelm to do this.",
+        )
+    })
+}
+
+/// Starting work is for members and above, and for the roles that hold the
+/// runs capability.
+pub(crate) async fn may_start(state: &AppState, claims: &Claims) -> Result<(), Refusal> {
+    member(claims)?;
+    let holder = super::roles::holder_for(state, claims).await;
+    if !holder.holds("runs") {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Your role can't start runs. Ask an admin for member access.",
+        ));
+    }
+    Ok(())
 }
 
 /// POST /api/foryou/act: one secondary action of one of your own items.
@@ -862,22 +904,10 @@ pub async fn act(
             "That action isn't one CoderHelm offers.",
         ));
     }
-    // Starting work and re-arming a merge are for members and above, and for
-    // the roles that hold the runs capability.
-    claims.require_role(1).map_err(|_| {
-        refuse(
-            StatusCode::FORBIDDEN,
-            "Your role can't ask CoderHelm to do this.",
-        )
-    })?;
-    if body.op != "merge" {
-        let holder = super::roles::holder_for(&state, &claims).await;
-        if !holder.holds("runs") {
-            return Err(refuse(
-                StatusCode::FORBIDDEN,
-                "Your role can't start runs. Ask an admin for member access.",
-            ));
-        }
+    if body.op == "merge" {
+        member(&claims)?;
+    } else {
+        may_start(&state, &claims).await?;
     }
     let login = claims
         .github_login
@@ -902,6 +932,7 @@ pub async fn act(
         mains: &g.mains,
         repos: &g.repos,
         deploys: &g.deploys,
+        worse: &g.worse,
         alerts: &g.alerts,
         sla: common::pr_overview::Sla::default(),
         risk: &[],
@@ -931,7 +962,9 @@ pub async fn act(
     let by = format!("@{login}");
     // "Run on", checked before anything is claimed.
     let chosen = match (&plan, body.op.as_str()) {
-        (Plan::FixMain { .. }, _) => Some(runner_api::team_work::WorkKind::Alert),
+        (Plan::FixMain { .. }, _) | (Plan::Worse { .. }, "fix") => {
+            Some(runner_api::team_work::WorkKind::Alert)
+        }
         (Plan::FixChecks { .. }, _) => Some(runner_api::team_work::WorkKind::CiAndReview),
         _ => None,
     };
@@ -950,6 +983,17 @@ pub async fn act(
     let key = body.key.as_str();
     let op = body.op.as_str();
     match plan {
+        Plan::Worse { repo, number } => {
+            super::after_deploy::ask(
+                &state,
+                &claims,
+                &repo,
+                number,
+                op,
+                chosen.as_ref().map(|c| c.route.clone()),
+            )
+            .await
+        }
         Plan::Merge { repo, number } => {
             let (owner, name) = repo
                 .split_once('/')

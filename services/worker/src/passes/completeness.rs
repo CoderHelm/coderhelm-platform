@@ -556,6 +556,21 @@ pub struct Sibling {
     pub number: u64,
 }
 
+/// [`merge_order_section`] with the plan's repositories that need no change
+/// (`owner/name`, why) after it.
+pub fn siblings_section(prs: &[Sibling], this: usize, unchanged: &[(String, String)]) -> String {
+    let order = merge_order_section(prs, this);
+    let rest = super::repo_part::unchanged_section(unchanged);
+    if rest.is_empty() {
+        return order;
+    }
+    let (start, end) = Section::MergeOrder.markers();
+    match order.strip_suffix(end) {
+        Some(o) if !order.is_empty() => format!("{o}\n{rest}{end}"),
+        _ => format!("{start}\n{rest}{end}"),
+    }
+}
+
 /// The merge order a multi-repo run's PR carries: every PR of the run in the
 /// order they merge, this one marked. Empty for a single PR.
 pub fn merge_order_section(prs: &[Sibling], this: usize) -> String {

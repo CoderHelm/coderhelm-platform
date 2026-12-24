@@ -17,7 +17,7 @@ export interface ApiRoute {
   path: string;
   methods: RouteMethod[];
   auth: RouteAuth;
-  /** signature: whose header (github, stripe, relay, sns, slack, bot_framework, chat). */
+  /** signature: whose header (github, stripe, relay, sns, slack, bot_framework, chat, task). */
   signature?: string;
   /** signature: the header API Gateway requires before it calls the authorizer. */
   header?: string;

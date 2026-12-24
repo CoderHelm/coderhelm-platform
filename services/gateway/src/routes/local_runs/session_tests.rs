@@ -127,6 +127,8 @@ async fn seed_claimed(f: &fake_aws::Fake, state: &Arc<AppState>, run: &str) -> T
         my_db: None,
         plan_prompt: None,
         parts: Vec::new(),
+        recheck: None,
+        check_only: None,
     };
     t.put_blob(&Tables::blob_key(TEAM, run, 1, "brief"), &brief)
         .await
@@ -298,6 +300,70 @@ async fn a_takeover_fences_the_machine_out_and_the_run_waits_on_the_person() {
         .iter()
         .any(|i| i.to_string().contains(session::TAKEN_OVER));
     assert!(audit);
+}
+
+/// The run's row as the stand-in holds it.
+async fn row(state: &Arc<AppState>, run: &str) -> std::collections::HashMap<String, String> {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(TEAM.into()))
+        .key("run_id", AttributeValue::S(run.into()))
+        .send()
+        .await
+        .unwrap()
+        .item()
+        .cloned()
+        .unwrap()
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v.as_s().ok()?.clone())))
+        .collect()
+}
+
+/// Work a machine finished is on its way to the branch: the run isn't taken
+/// over until it is there. The machine that still has the copy can.
+#[tokio::test]
+async fn finished_work_lands_before_a_takeover() {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    let (f, state) = setup().await;
+    let t = seed_claimed(&f, &state, "RUNT8").await;
+    let of = |v: &str| AttributeValue::S(v.into());
+    for (st, holder) in [
+        ("uploading", ""),
+        ("checking", ""),
+        ("checking", "cloud:land"),
+    ] {
+        t.set_run(
+            TEAM,
+            "RUNT8",
+            &[("local_state", of(st)), ("lease_holder", of(holder))],
+        )
+        .await
+        .unwrap();
+        let priya = claims(PRIYA, "member", Some("priya-raman"));
+        let (s, v) = take(&state, priya, "RUNT8").await;
+        assert_eq!(s, StatusCode::CONFLICT, "{st} {holder:?}: {v}");
+        let r = row(&state, "RUNT8").await;
+        assert_eq!(
+            (r["local_state"].as_str(), r["status"].as_str()),
+            (st, "running")
+        );
+    }
+    t.set_run(
+        TEAM,
+        "RUNT8",
+        &[
+            ("local_state", of("uploading")),
+            ("lease_holder", of(DEVICE)),
+        ],
+    )
+    .await
+    .unwrap();
+    let priya = claims(PRIYA, "member", Some("priya-raman"));
+    let (s, v) = take(&state, priya, "RUNT8").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
 }
 
 #[tokio::test]

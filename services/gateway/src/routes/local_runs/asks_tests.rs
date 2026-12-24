@@ -11,7 +11,7 @@ use runner_api::run::ClaimRequest;
 
 use super::asks;
 use super::runner;
-use super::tests::{bearer, beat, claims, enrol, poll, read, seed_run, setup, PRIYA, SAM};
+use super::tests::{bearer, beat, claims, enrol, poll, read, seed_run, setup, PRIYA, SAM, TEAM};
 
 #[tokio::test]
 async fn a_round_asks_its_person_and_always_writes_their_lists() {
@@ -73,6 +73,46 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
     assert_eq!(cmd["answer"], "pending");
     assert_eq!(cmd["can_always"], true);
     let cmd_id = cmd["ask_id"].as_str().unwrap().to_string();
+
+    // A setup command's ask is for one commit: never for good.
+    let (s, setup_ask) = read(
+        asks::ask(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN7".into()),
+            Json(post(
+                AskKind::Setup,
+                "pnpm install at commit 0123456789ab",
+                false,
+            )),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{setup_ask}");
+    assert_eq!(setup_ask["can_always"], false);
+    let setup_id = setup_ask["ask_id"].as_str().unwrap().to_string();
+    for (who, login, code) in [
+        (SAM, None, StatusCode::FORBIDDEN),
+        (PRIYA, Some("priya-raman"), StatusCode::OK),
+    ] {
+        let (s, a) = read(
+            asks::run_answer(
+                State(state.clone()),
+                Extension(claims(who, "member", login)),
+                Path(("RUN7".into(), setup_id.clone())),
+                Json(AskAnswerBody {
+                    answer: AskAnswer::Always,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(s, code, "{a}");
+        if code == StatusCode::OK {
+            assert_eq!(a["answer"], "once", "{a}");
+        }
+    }
 
     // A secret is never kept.
     let (s, _) = read(
@@ -191,6 +231,8 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
         v["person"]["allowed_commands"][0]["shape"], "pnpm test:e2e *",
         "{v}"
     );
+    let kept = v["person"]["allowed_commands"].as_array().unwrap().len();
+    assert_eq!(kept, 1, "the setup command isn't kept: {v}");
     assert_eq!(
         v["person"]["allowed_domains"][0]["host"], "npm.registry.larkspur.example",
         "{v}"
@@ -205,7 +247,8 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
         .await,
     )
     .await;
-    assert_eq!(mine["asks"].as_array().unwrap().len(), 2);
+    // The setup command's, the test command's and the host's.
+    assert_eq!(mine["asks"].as_array().unwrap().len(), 3);
     // A production-looking host can't be added for good.
     let (_, prod) = read(
         asks::ask(
@@ -301,4 +344,72 @@ async fn a_tool_of_the_persons_own_mcp_server_is_asked_and_always_allows_it_here
     assert_eq!(t["on"], true);
     assert!(t["note"].as_str().unwrap().contains("SHOP-420"), "{t}");
     assert!(!v.to_string().contains("web-dev"));
+}
+
+#[tokio::test]
+async fn only_the_machines_owner_answers_and_the_run_knows_whose_ticket_it_is() {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    for (assignee, theirs) in [(PRIYA, true), (SAM, false)] {
+        let (f, state) = setup().await;
+        let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+        seed_run(&f, &state, "RUN11", "SHOP-421").await;
+        let set = [("assignee_id", AttributeValue::S(assignee.into()))];
+        super::tables(&state)
+            .set_run(TEAM, "RUN11", &set)
+            .await
+            .unwrap();
+        let (_, v) = poll(&state, &tok, beat()).await;
+        let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+        let (s, claimed) = read(
+            runner::claim(
+                State(state.clone()),
+                bearer(&tok),
+                Path("RUN11".into()),
+                Json(ClaimRequest { offer_id: offer }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{claimed}");
+        assert_eq!(claimed["owners_ticket"], theirs, "{claimed}");
+        for (kind, subject) in [
+            (AskKind::Tool, "notes/create_page"),
+            (AskKind::Command, "pnpm test:e2e"),
+        ] {
+            let post = AskPost {
+                round: 1,
+                epoch: claimed["epoch"].as_u64().unwrap(),
+                kind,
+                subject: subject.into(),
+                learned: false,
+            };
+            let (s, a) = read(
+                asks::ask(
+                    State(state.clone()),
+                    bearer(&tok),
+                    Path("RUN11".into()),
+                    Json(post),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{a}");
+            let id = a["ask_id"].as_str().unwrap().to_string();
+            for (who, code) in [(SAM, StatusCode::FORBIDDEN), (PRIYA, StatusCode::OK)] {
+                let (s, a) = read(
+                    asks::run_answer(
+                        State(state.clone()),
+                        Extension(claims(who, "member", None)),
+                        Path(("RUN11".into(), id.clone())),
+                        Json(AskAnswerBody {
+                            answer: AskAnswer::Once,
+                        }),
+                    )
+                    .await,
+                )
+                .await;
+                assert_eq!(s, code, "{a}");
+            }
+        }
+    }
 }

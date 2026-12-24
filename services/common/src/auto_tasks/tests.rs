@@ -105,7 +105,7 @@ async fn a_fire_is_one_run_as_its_owner() {
     assert_eq!((e.did, e.ticket_id.as_str()), (Did::Started, "ASK-1"));
     // Delivered twice: one run, one line.
     assert_eq!(go(&w, &r, "mon").await, Fired::Nothing);
-    let sent = w.sent.lock().unwrap();
+    let sent = w.sent.lock().unwrap().clone();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].title, "Weekly dependency check");
     assert_eq!(sent[0].assignee_id.as_deref(), Some(DANA));
@@ -114,7 +114,6 @@ async fn a_fire_is_one_run_as_its_owner() {
         (o.source.as_str(), o.auto_task.as_str()),
         ("schedule", "01TASK")
     );
-    drop(sent);
     assert_eq!(history(w.kv(), TEAM, "01TASK").await.unwrap(), [e]);
 }
 

@@ -167,6 +167,298 @@
         },
         "type": "object"
       },
+      "AfterDeploy": {
+        "description": "A merged change and what became of it after its deploy.",
+        "properties": {
+          "also_changed": {
+            "description": "What else merged or was deployed close to it.",
+            "items": {
+              "$ref": "#/components/schemas/AlsoChanged"
+            },
+            "type": "array"
+          },
+          "answer_due_at": {
+            "description": "When the last look is due, while it is being watched.",
+            "examples": [
+              "2026-01-06T11:00:00Z"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "asked": {
+            "description": "What people already asked CoderHelm to do about it.",
+            "items": {
+              "$ref": "#/components/schemas/AfterDeployAsk"
+            },
+            "type": "array"
+          },
+          "can_ask": {
+            "description": "Whether a fix run or a revert can be asked for now.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "deployed": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AfterDeployed",
+                "description": "Where and when it went live. Null until it has."
+              }
+            ]
+          },
+          "evidence": {
+            "description": "The error lines or alerts that show it, with secrets removed.",
+            "examples": [
+              [
+                "/ecs/shop-api: ERROR checkout: discount must be a number (64 lines)"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "expected": {
+            "description": "What should change, written before the merge.",
+            "examples": [
+              "\"no such column: discount\" stops in the `/ecs/shop-api` logs."
+            ],
+            "type": "string"
+          },
+          "fixed": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AfterDeployAnswer",
+                "description": "Did the problem the change was for stop?"
+              }
+            ]
+          },
+          "hours": {
+            "description": "How many hours after the deploy are watched.",
+            "examples": [
+              24
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "missing": {
+            "description": "What couldn't be looked at, and what would let CoderHelm look.",
+            "examples": [
+              [
+                "No AWS account is connected, so CoderHelm can't read the service's logs."
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pr": {
+            "description": "The pull request's number.",
+            "examples": [
+              41
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "The repository, `owner/name`.",
+            "examples": [
+              "fernway/shop"
+            ],
+            "type": "string"
+          },
+          "stage": {
+            "description": "`written` while the pull request is open, `merged` until it is in\nproduction, `watching` while the hours after it pass, then `done`.",
+            "examples": [
+              "watching"
+            ],
+            "type": "string"
+          },
+          "verdict": {
+            "description": "`fixed`, `not_fixed`, `got_worse` or `could_not_tell`. Null until\nthere is an answer.",
+            "examples": [
+              "fixed"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worse": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AfterDeployAnswer",
+                "description": "Did anything get worse?"
+              }
+            ]
+          }
+        },
+        "required": [
+          "repo",
+          "pr",
+          "stage",
+          "expected",
+          "hours",
+          "evidence",
+          "missing",
+          "also_changed",
+          "asked",
+          "can_ask"
+        ],
+        "type": "object"
+      },
+      "AfterDeployAnswer": {
+        "description": "One of the two answers.",
+        "properties": {
+          "is": {
+            "description": "`yes`, `no` or `could_not_tell`.",
+            "examples": [
+              "yes"
+            ],
+            "type": "string"
+          },
+          "why": {
+            "description": "Why, in a sentence or two.",
+            "examples": [
+              "It hasn't happened since the deploy, in 48,210 lines logged."
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "is",
+          "why"
+        ],
+        "type": "object"
+      },
+      "AfterDeployAsk": {
+        "description": "What a person already asked for.",
+        "properties": {
+          "by": {
+            "description": "Who asked.",
+            "examples": [
+              "@dana"
+            ],
+            "type": "string"
+          },
+          "op": {
+            "description": "`fix` or `revert`.",
+            "examples": [
+              "fix"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "description": "Where to see it.",
+            "examples": [
+              "/runs"
+            ],
+            "type": "string"
+          },
+          "what": {
+            "description": "What came of it.",
+            "examples": [
+              "a fix run is working on it"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "by",
+          "what",
+          "url"
+        ],
+        "type": "object"
+      },
+      "AfterDeployResponse": {
+        "description": "The record of one pull request, or null when it isn't watched.",
+        "properties": {
+          "watch": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AfterDeploy",
+                "description": "The record, or null."
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "AfterDeployed": {
+        "description": "Where the change went live.",
+        "properties": {
+          "at": {
+            "description": "When the deploy finished.",
+            "examples": [
+              "2026-01-05T11:00:00Z"
+            ],
+            "type": "string"
+          },
+          "environment": {
+            "description": "The environment, as the repository names it.",
+            "examples": [
+              "production"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "description": "The deploy on GitHub, when it has a page.",
+            "examples": [
+              "https://github.com/fernway/shop/actions/runs/7"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "environment",
+          "url"
+        ],
+        "type": "object"
+      },
+      "AlsoChanged": {
+        "description": "Another change of the same hours. It may be part of what changed.",
+        "properties": {
+          "url": {
+            "description": "Its page on GitHub.",
+            "examples": [
+              "https://github.com/fernway/shop/pull/40"
+            ],
+            "type": "string"
+          },
+          "what": {
+            "description": "The change, by its title.",
+            "examples": [
+              "Move the cart total into its own module (#40)"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "what",
+          "url"
+        ],
+        "type": "object"
+      },
       "Answer": {
         "description": "An answer to a question.",
         "properties": {
@@ -408,6 +700,14 @@
           "complete"
         ],
         "type": "object"
+      },
+      "CancelState": {
+        "description": "What the run page says of a run a person ended.",
+        "enum": [
+          "cancelling",
+          "cancelled"
+        ],
+        "type": "string"
       },
       "CapacityList": {
         "description": "Who has room this week.",
@@ -783,6 +1083,179 @@
           "messages",
           "notes",
           "cursor"
+        ],
+        "type": "object"
+      },
+      "Cost": {
+        "description": "Finished work and what it took, over the pull requests it got merged.",
+        "properties": {
+          "cache_read_tokens": {
+            "description": "The part of `tokens` read again from the cache.",
+            "examples": [
+              41000000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "claude_plan_tokens": {
+            "description": "Tokens on people's own Claude plans, for runs on their machines.\nNever part of `tokens`, a limit or a bill.",
+            "examples": [
+              6000000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "claude_plan_tokens_per_pr": {
+            "description": "`claude_plan_tokens` over `merged_prs`; null when none merged.",
+            "examples": [
+              500000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "enough": {
+            "description": "Whether enough pull requests merged (5) for the averages to mean\nsomething. When false, read the counts.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "merged_prs": {
+            "description": "Pull requests that merged.",
+            "examples": [
+              12
+            ],
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runs": {
+            "description": "Every finished run counted here.",
+            "examples": [
+              19
+            ],
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tokens": {
+            "description": "All tokens CoderHelm used: new input, cache reads, cache writes and\noutput.",
+            "examples": [
+              48000000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tokens_per_pr": {
+            "description": "`tokens` over `merged_prs`; null when none merged.",
+            "examples": [
+              4000000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "touches": {
+            "$ref": "#/components/schemas/Touches",
+            "description": "Times a person had to step in."
+          },
+          "touches_per_pr": {
+            "description": "`touches.total` over `merged_prs`; null when none merged.",
+            "examples": [
+              0.8
+            ],
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "unmerged_runs": {
+            "description": "Of those, runs that failed or whose pull request was closed.",
+            "examples": [
+              5
+            ],
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unmerged_tokens": {
+            "description": "The part of `tokens` used by `unmerged_runs`.",
+            "examples": [
+              9000000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "merged_prs",
+          "runs",
+          "unmerged_runs",
+          "tokens",
+          "cache_read_tokens",
+          "unmerged_tokens",
+          "claude_plan_tokens",
+          "touches",
+          "enough"
+        ],
+        "type": "object"
+      },
+      "CostRow": {
+        "description": "One repository's or one kind of work's part.",
+        "properties": {
+          "cost": {
+            "$ref": "#/components/schemas/Cost",
+            "description": "What it took."
+          },
+          "name": {
+            "description": "The repository, or the kind of work: `ticket_runs`, `voyages`,\n`security`, `logs` or `other`. Empty for runs that never got as far\nas a repository.",
+            "examples": [
+              "your-team/web"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "cost"
+        ],
+        "type": "object"
+      },
+      "CostWeek": {
+        "description": "Seven days of the period (the last may be shorter).",
+        "properties": {
+          "cost": {
+            "$ref": "#/components/schemas/Cost",
+            "description": "What the work started in it took."
+          },
+          "end": {
+            "description": "Its last day.",
+            "examples": [
+              "2026-12-07"
+            ],
+            "type": "string"
+          },
+          "start": {
+            "description": "Its first day.",
+            "examples": [
+              "2026-12-01"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "cost"
         ],
         "type": "object"
       },
@@ -3187,6 +3660,120 @@
         ],
         "type": "string"
       },
+      "HeavyPr": {
+        "description": "A merged pull request that took a lot, and why.",
+        "properties": {
+          "attempts_before": {
+            "description": "Attempts on the same ticket that failed or were closed first.",
+            "examples": [
+              1
+            ],
+            "minimum": 0,
+            "type": "integer"
+          },
+          "claude_plan_tokens": {
+            "description": "Tokens on people's own Claude plans.",
+            "examples": [
+              0
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "description": "The kind of work ([`CostRow::name`]).",
+            "examples": [
+              "ticket_runs"
+            ],
+            "type": "string"
+          },
+          "pr_number": {
+            "description": "The pull request.",
+            "examples": [
+              140
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pr_url": {
+            "description": "Its page on GitHub.",
+            "examples": [
+              "https://github.com/your-team/web/pull/140"
+            ],
+            "type": "string"
+          },
+          "repo": {
+            "description": "The repository.",
+            "examples": [
+              "your-team/web"
+            ],
+            "type": "string"
+          },
+          "run_id": {
+            "description": "Its newest run.",
+            "examples": [
+              "01JB8X6F4M2C9QZ3T7V5W1K0HA"
+            ],
+            "type": "string"
+          },
+          "runs": {
+            "description": "Runs on it and on the attempts before it.",
+            "examples": [
+              4
+            ],
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "description": "What it was for.",
+            "examples": [
+              "Move the checkout form to the new layout"
+            ],
+            "type": "string"
+          },
+          "tokens": {
+            "description": "Everything CoderHelm used on it, those attempts included.",
+            "examples": [
+              15000000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "touches": {
+            "$ref": "#/components/schemas/Touches",
+            "description": "Times a person had to step in."
+          },
+          "why": {
+            "description": "Why it took this much, from its records.",
+            "examples": [
+              [
+                "CI went red and took 4 rounds of fixes."
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repo",
+          "pr_number",
+          "pr_url",
+          "title",
+          "run_id",
+          "kind",
+          "runs",
+          "attempts_before",
+          "tokens",
+          "claude_plan_tokens",
+          "touches",
+          "why"
+        ],
+        "type": "object"
+      },
       "Item": {
         "description": "One item: about one pull request, or work for a person.",
         "properties": {
@@ -4584,6 +5171,93 @@
         ],
         "type": "object"
       },
+      "MergedPrCost": {
+        "description": "What a merged pull request took, with failed and closed attempts counted.",
+        "properties": {
+          "by_kind": {
+            "description": "By kind of work, most tokens first.",
+            "items": {
+              "$ref": "#/components/schemas/CostRow"
+            },
+            "type": "array"
+          },
+          "by_repo": {
+            "description": "By repository, most tokens first.",
+            "items": {
+              "$ref": "#/components/schemas/CostRow"
+            },
+            "type": "array"
+          },
+          "end": {
+            "description": "When it ends.",
+            "examples": [
+              "2026-12-25T00:00:00+00:00"
+            ],
+            "type": "string"
+          },
+          "heaviest": {
+            "description": "The merged pull requests that took the most, at most 5.",
+            "items": {
+              "$ref": "#/components/schemas/HeavyPr"
+            },
+            "type": "array"
+          },
+          "not_compared": {
+            "description": "Why not: `too_few_merged` (fewer than 5 in either) or\n`run_records_were_partial` (older runs kept only part of their\ntokens).",
+            "examples": [
+              "too_few_merged"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "not_counted": {
+            "$ref": "#/components/schemas/NotCounted",
+            "description": "Work not in the number."
+          },
+          "previous": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Cost",
+                "description": "The period before's; null when the two can't be compared."
+              }
+            ]
+          },
+          "start": {
+            "description": "When the period starts.",
+            "examples": [
+              "2026-11-25T00:00:00+00:00"
+            ],
+            "type": "string"
+          },
+          "total": {
+            "$ref": "#/components/schemas/Cost",
+            "description": "The period's finished work."
+          },
+          "weeks": {
+            "description": "By week, oldest first; empty for a period under two weeks.",
+            "items": {
+              "$ref": "#/components/schemas/CostWeek"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "total",
+          "not_counted",
+          "by_repo",
+          "by_kind",
+          "weeks",
+          "heaviest"
+        ],
+        "type": "object"
+      },
       "Message": {
         "description": "One message and what became of it.",
         "properties": {
@@ -5013,6 +5687,71 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "NotCounted": {
+        "description": "Work that isn't in the number.",
+        "properties": {
+          "claude_plan_tokens": {
+            "description": "Tokens both used on people's own Claude plans.",
+            "examples": [
+              0
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "no_change_runs": {
+            "description": "Runs that ended with nothing to change (an answer, or work already\ndone).",
+            "examples": [
+              2
+            ],
+            "minimum": 0,
+            "type": "integer"
+          },
+          "no_change_tokens": {
+            "description": "Tokens those used.",
+            "examples": [
+              700000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "open_prs": {
+            "description": "Pull requests still open.",
+            "examples": [
+              3
+            ],
+            "minimum": 0,
+            "type": "integer"
+          },
+          "open_runs": {
+            "description": "Runs on open pull requests, and runs still working or waiting.",
+            "examples": [
+              6
+            ],
+            "minimum": 0,
+            "type": "integer"
+          },
+          "open_tokens": {
+            "description": "Tokens those runs used so far.",
+            "examples": [
+              12000000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "open_prs",
+          "open_runs",
+          "open_tokens",
+          "no_change_runs",
+          "no_change_tokens",
+          "claude_plan_tokens"
+        ],
         "type": "object"
       },
       "NotMade": {
@@ -8174,6 +8913,61 @@
         ],
         "type": "object"
       },
+      "RiskAnswer": {
+        "description": "A pull request's risk at its newest rated commit.",
+        "properties": {
+          "mode": {
+            "description": "`off`, `watch` or `approve`: what CoderHelm does with ratings on this\nrepository.",
+            "examples": [
+              "watch"
+            ],
+            "type": "string"
+          },
+          "rating": {
+            "additionalProperties": {},
+            "description": "The rating: the exact commit (`head_sha`), the risk (`low`, `medium`,\n`high`) with every reason, whether the policy would let it be approved\nwithout a person, and what stands in the way (`blocked_by`). `people`\nsays what people decided, and `beside` how that compares.",
+            "examples": [
+              {
+                "approved_by_coderhelm": false,
+                "base": "main",
+                "beside": "open",
+                "blocked_by": [],
+                "head_sha": "4f1c2ab90d5e6f7081920a3b4c5d6e7f80910a1b",
+                "number": 318,
+                "reasons": [
+                  {
+                    "about": "size",
+                    "level": "low",
+                    "text": "35 changed lines in 2 files"
+                  }
+                ],
+                "repo": "acme/web",
+                "risk": "low",
+                "would_approve": true
+              }
+            ],
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`rated`, or `none` when CoderHelm hasn't rated it (its repository is\noff, or it was closed before this existed).",
+            "examples": [
+              "rated"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "mode"
+        ],
+        "type": "object"
+      },
       "RotateBody": {
         "description": "How long the old secret keeps signing.",
         "properties": {
@@ -8380,6 +9174,17 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "cancel_state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CancelState",
+                "description": "For a run a person cancelled or closed: `cancelling` while its work\nis still stopping, `cancelled` once it has stopped (at most two\nminutes after the ask, even if the worker died)."
+              }
+            ]
           },
           "checks": {
             "oneOf": [
@@ -12947,7 +13752,7 @@
           "url": {
             "description": "The run's page in the dashboard.",
             "examples": [
-              "https://app.coderhelm.com/runs/detail?id=01JB8X6F4M2C9QZ3T7V5W1K0HA"
+              "https://coderhelm.example.com/runs/detail?id=01JB8X6F4M2C9QZ3T7V5W1K0HA"
             ],
             "type": "string"
           }
@@ -13559,6 +14364,84 @@
         },
         "required": [
           "path"
+        ],
+        "type": "object"
+      },
+      "Touches": {
+        "description": "Times a person had to step in.",
+        "properties": {
+          "answers": {
+            "description": "Answers to CoderHelm's questions.",
+            "examples": [
+              2
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "change_requests": {
+            "description": "People's reviews that asked for changes.",
+            "examples": [
+              2
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "commits": {
+            "description": "Commits people pushed to the pull requests.",
+            "examples": [
+              3
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "messages": {
+            "description": "Messages sent to a run while it worked or after it.",
+            "examples": [
+              1
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "prs_not_recorded": {
+            "description": "Pull requests whose commits and reviews by people were not recorded.\nWhen it isn't 0, `total` is the least it can be.",
+            "examples": [
+              0
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retries": {
+            "description": "Failed runs a person started again.",
+            "examples": [
+              1
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "All of the below.",
+            "examples": [
+              9
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "commits",
+          "change_requests",
+          "answers",
+          "messages",
+          "retries",
+          "prs_not_recorded"
         ],
         "type": "object"
       },
@@ -15272,6 +16155,452 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/after-deploy": {
+      "get": {
+        "description": "Did the problem the change was for stop, and did anything get worse? The\nanswer compares the hours after the deploy with the same hours of earlier\ndays, and says so when it can't tell.",
+        "operationId": "get_after_deploy",
+        "parameters": [
+          {
+            "description": "The repository, `owner/name`.",
+            "in": "query",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The pull request's number.",
+            "in": "query",
+            "name": "pr",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AfterDeployResponse"
+                }
+              }
+            },
+            "description": "The record, or null when the pull request isn't watched",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid API key"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "view"
+            ]
+          }
+        ],
+        "summary": "What became of a merged pull request after its deploy",
+        "tags": [
+          "Pull requests"
+        ]
+      }
+    },
+    "/api/analytics/merged-prs": {
+      "get": {
+        "description": "Tokens and the times a person had to step in, for each pull request CoderHelm got merged, with the attempts that failed or were closed counted in: in total, by repository, by kind of work and by week, against the period before, and the pull requests that took the most with why. Work still open is reported apart. Tokens on people's own Claude plans are their own numbers, never added to CoderHelm's. With fewer than 5 merged pull requests `enough` is false and nothing is compared.",
+        "operationId": "getMergedPullRequestCost",
+        "parameters": [
+          {
+            "description": "The last `7`, `30` (default) or `90` days, against as many before.",
+            "example": 30,
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "`mtd`: this month so far against the same days of last month,\ninstead of `days`.",
+            "example": "mtd",
+            "in": "query",
+            "name": "period",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only one repository, `owner/name`.",
+            "example": "your-team/web",
+            "in": "query",
+            "name": "repo",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergedPrCost"
+                }
+              }
+            },
+            "description": "What the period's merged pull requests took.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "An unknown period or repository."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "view"
+            ]
+          }
+        ],
+        "summary": "Get what a merged pull request took",
+        "tags": [
+          "Usage"
+        ]
+      }
+    },
+    "/api/analytics/merged-prs.csv": {
+      "get": {
+        "description": "One CSV row for each pull request, and for each run that opened none, from work started in the period: how it ended, its runs and the attempts before it, its tokens by part, tokens on people's own Claude plans, and the times a person had to step in. The rows with `counted` set to yes add up to the totals of `GET /api/analytics/merged-prs`.",
+        "operationId": "downloadMergedPullRequestCost",
+        "parameters": [
+          {
+            "description": "The last `7`, `30` (default) or `90` days, against as many before.",
+            "example": 30,
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "`mtd`: this month so far against the same days of last month,\ninstead of `days`.",
+            "example": "mtd",
+            "in": "query",
+            "name": "period",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only one repository, `owner/name`.",
+            "example": "your-team/web",
+            "in": "query",
+            "name": "repo",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The CSV file.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "An unknown period or repository."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "view"
+            ]
+          }
+        ],
+        "summary": "Download what each pull request took",
+        "tags": [
+          "Usage"
+        ]
+      }
+    },
     "/api/deliveries/analytics": {
       "get": {
         "description": "How the team's deliveries went over a period, against the period before: webhooks CoderHelm received (GitHub, Jira, alerts), events it relayed, and what it sent (webhook endpoints, Slack, Teams, email). Per hour for `24h`, per day otherwise: volume, success rate, latency percentiles, retries and how many of them went fine, failures by reason in plain words, the event types that failed most, and each webhook endpoint's success rate, latency, failure streak and whether it is turned off. Counts are kept 120 days; each delivery's own record 14.",
@@ -16543,6 +17872,155 @@
           }
         ],
         "summary": "Keep a pull request ready to merge",
+        "tags": [
+          "Pull requests"
+        ]
+      }
+    },
+    "/api/prs/risk": {
+      "get": {
+        "description": "How risky a pull request is at its exact commit, why, and whether the repository's policy would let it be approved without a person. Nothing written in the pull request counts, and the policy is the base branch's. A new commit is rated afresh.",
+        "operationId": "getPullRequestRisk",
+        "parameters": [
+          {
+            "description": "`owner/name`.",
+            "example": "acme/web",
+            "in": "query",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The pull request's number.",
+            "example": 318,
+            "in": "query",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RiskAnswer"
+                }
+              }
+            },
+            "description": "The rating, or `none`.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The repository or number isn't one."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "view"
+            ]
+          }
+        ],
+        "summary": "Read a pull request's risk",
         "tags": [
           "Pull requests"
         ]

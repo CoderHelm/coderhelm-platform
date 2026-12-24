@@ -130,6 +130,9 @@ pub struct Device {
     pub removed_reason: String,
     /// Paused from the dashboard.
     pub paused: bool,
+    /// Epoch seconds the person last opened its page.
+    #[serde(default)]
+    pub looked_at: i64,
     pub refresh_hash: String,
     /// Epoch seconds the refresh token lasts to (7 days from last use).
     pub refresh_until: i64,
@@ -177,6 +180,7 @@ impl Device {
             .and_then(|v| v.as_bool().ok())
             .copied()
             .unwrap_or(false);
+        d.looked_at = gn(i, "looked_at");
         d.refresh_hash = gs(i, "refresh_hash");
         d.refresh_until = gn(i, "refresh_until");
         d.refresh_used = gs(i, "refresh_used");
@@ -403,6 +407,29 @@ impl Tables {
             .await
             .map(|_| ())
             .map_err(err)
+    }
+
+    /// The machine's owner opened its page.
+    pub async fn device_looked_at(
+        &self,
+        team: &str,
+        device: &str,
+        at: i64,
+    ) -> Result<Write, String> {
+        let r = self
+            .dynamo
+            .update_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{RUNNER_PREFIX}{device}")))
+            .update_expression("SET looked_at = :at")
+            .condition_expression("#st = :active")
+            .expression_attribute_names("#st", "state")
+            .expression_attribute_values(":at", n(at))
+            .expression_attribute_values(":active", s("active"))
+            .send()
+            .await;
+        cond(r)
     }
 
     pub async fn set_device_paused(
@@ -797,6 +824,36 @@ impl Tables {
             q = q.expression_attribute_values(k, v);
         }
         q.send().await.map(|_| ()).map_err(err)
+    }
+
+    /// [`Self::set_run`], refused while a person has the run after taking it
+    /// over: for what CoderHelm writes by itself, from something it read
+    /// before they did.
+    pub async fn set_run_unless_taken(
+        &self,
+        team: &str,
+        run: &str,
+        sets: &[(&str, AttributeValue)],
+    ) -> Result<Write, String> {
+        let (expr, names, values) = set_parts(sets);
+        let mut q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression(expr)
+            .condition_expression(
+                "attribute_exists(run_id) AND (attribute_not_exists(local_state) OR local_state <> :taken)",
+            )
+            .expression_attribute_values(":taken", s(state_str(LocalState::TakenOver)));
+        for (k, v) in names {
+            q = q.expression_attribute_names(k, v);
+        }
+        for (k, v) in values {
+            q = q.expression_attribute_values(k, v);
+        }
+        cond(q.send().await)
     }
 
     /// A round's claim: the epoch goes up by one, only while nobody holds
@@ -1235,6 +1292,7 @@ pub fn state_str(s: LocalState) -> &'static str {
             "refused" => "refused",
             "moved_to_cloud" => "moved_to_cloud",
             "taken_over" => "taken_over",
+            "interrupted" => "interrupted",
             _ => "pushed",
         },
         _ => "",
@@ -1283,6 +1341,13 @@ pub struct Accepted {
     pub installation_id: u64,
     pub person_id: String,
     pub commits: Vec<AcceptedCommit>,
+    /// The machine's own re-check of this change, when it sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<runner_api::recheck::Recheck>,
+    /// The lockfiles the machine wrote, for the landing to check
+    /// (`super::lock_check`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub lockfiles: std::collections::BTreeMap<String, String>,
 }
 
 /// One part's accepted final upload in a round across several
@@ -1361,6 +1426,10 @@ pub struct Work {
     /// Its line on Your machine ("Team work: ..., routed by ...").
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub team_line: String,
+    /// The person interrupted this round and its session is gone: it goes
+    /// on when they say so, never by itself, here or in the cloud.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask: bool,
 }
 
 impl Work {
@@ -1476,6 +1545,21 @@ impl RunRecord {
     }
 }
 
+/// The repository a run works in: `repo`, which every step keeps current.
+/// `repo_owner` and `repo_name` say what the ticket came with: empty when
+/// CoderHelm chose the repository, and the first one after a run moved.
+fn run_repo(i: &Item) -> String {
+    let known =
+        |r: &str| matches!(r.split_once('/'), Some((o, n)) if !o.is_empty() && !n.is_empty());
+    let now = gs(i, "repo");
+    if known(&now) {
+        return now;
+    }
+    format!("{}/{}", gs(i, "repo_owner"), gs(i, "repo_name"))
+        .trim_matches('/')
+        .to_string()
+}
+
 impl RunRecord {
     pub fn from_item(i: &Item) -> Self {
         RunRecord {
@@ -1509,9 +1593,7 @@ impl RunRecord {
             trust: gs(i, "local_trust"),
             gate: serde_json::from_str(&gs(i, "local_gate")).unwrap_or_default(),
             rounds: serde_json::from_str(&gs(i, "local_rounds")).unwrap_or_default(),
-            repo: format!("{}/{}", gs(i, "repo_owner"), gs(i, "repo_name"))
-                .trim_matches('/')
-                .to_string(),
+            repo: run_repo(i),
             repos: gs(i, "local_repos")
                 .split(',')
                 .map(|r| r.trim().to_string())
@@ -1595,5 +1677,39 @@ mod settings_read {
         assert!(e.contains("saved settings don't read"), "{e}");
         i.insert("data".into(), AttributeValue::S("{}".into()));
         assert_eq!(settings_from(Some(&i)).unwrap(), Default::default());
+    }
+}
+
+#[cfg(test)]
+mod run_repo_read {
+    use super::*;
+
+    #[test]
+    fn a_run_works_in_the_repository_it_is_in_now() {
+        let row = |f: &[(&str, &str)]| -> Item {
+            f.iter()
+                .map(|(k, v)| (k.to_string(), AttributeValue::S(v.to_string())))
+                .collect()
+        };
+        // CoderHelm chose it: the ticket named none.
+        let chosen = row(&[
+            ("repo", "fernway/shop"),
+            ("repo_owner", ""),
+            ("repo_name", ""),
+        ]);
+        assert_eq!(RunRecord::from_item(&chosen).repo, "fernway/shop");
+        let moved = row(&[
+            ("repo", "fernway/api"),
+            ("repo_owner", "fernway"),
+            ("repo_name", "shop"),
+        ]);
+        assert_eq!(RunRecord::from_item(&moved).repo, "fernway/api");
+        let plain = row(&[
+            ("repo", "/"),
+            ("repo_owner", "fernway"),
+            ("repo_name", "shop"),
+        ]);
+        assert_eq!(RunRecord::from_item(&plain).repo, "fernway/shop");
+        assert_eq!(RunRecord::from_item(&row(&[])).repo, "");
     }
 }

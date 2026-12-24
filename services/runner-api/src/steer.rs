@@ -13,6 +13,8 @@
 //!   `coderhelm attach <run>` follows a run's progress and conversation
 //!   ([`Conversation`]) and sends what the person types. Each is the
 //!   person's own action, checked as their click on the run page would be.
+//! - `coderhelm watch` asks how the runs of this machine ended (the same
+//!   route with their ids) and can cancel one ([`CancelAnswer`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +76,23 @@ pub struct RetryPost {
     pub place: String,
 }
 
+/// `POST /api/runner/start`: a ticket the person starts from their
+/// terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct StartPost {
+    /// A ticket key, or a GitHub issue (`owner/name#42` or its address).
+    pub ticket: String,
+}
+
+/// The answer to [`StartPost`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct StartAnswer {
+    pub ticket: String,
+    pub said: String,
+}
+
 /// The answer to [`RetryPost`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -94,6 +113,10 @@ pub struct SayAnswer {
     pub followup_run_id: String,
     /// What happens next.
     pub said: String,
+    /// The message as the run keeps it, while the run works: the machine
+    /// it works on may read it before the server hands it over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Steer>,
 }
 
 /// One message as the conversation shows it.
@@ -173,9 +196,59 @@ pub struct RunRow {
     pub updated_at: String,
     #[serde(default)]
     pub pr_url: String,
+    /// The pull request's number, 0 while there is none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pr_number: u64,
+    /// The step it is in (`implement`, `review`, ...).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub step: String,
+    /// One line: why it failed or needed no change, or what it waits for a
+    /// person to do.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// RFC 3339.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    /// Whether the run is this machine's person's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mine: bool,
+    /// The machine that works on it, empty for CoderHelm's cloud.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine: String,
+    /// Whether it can still move to a machine of the person's (before its
+    /// coding starts).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_move: bool,
+    /// The person interrupted it on their machine: it waits for them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+    /// Whether it can be tried again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_retry: bool,
+    /// Nothing works on it yet: it waits for its turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
 }
 
-/// `GET /api/runner/team-runs`.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// The most runs `?ids=` answers for at once.
+pub const MAX_IDS: usize = 30;
+
+/// `POST /api/runner/runs/{run_id}/cancel`: what happened.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct CancelAnswer {
+    /// `cancelled`.
+    pub status: String,
+}
+
+/// `GET /api/runner/team-runs`: the team's newest runs; or, with `?mine=1`,
+/// the person's own newest ones, and with `?ids=a,b` the ones named (at
+/// most [`MAX_IDS`]; a run the team doesn't have is left out). Both
+/// together answer both. An older server answers the newest runs always.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RunRows {

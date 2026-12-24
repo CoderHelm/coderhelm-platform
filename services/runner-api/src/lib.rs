@@ -65,6 +65,7 @@ pub mod policy;
 pub mod poll;
 pub mod progress;
 pub mod project;
+pub mod recheck;
 pub mod repro;
 pub mod review;
 pub mod run;

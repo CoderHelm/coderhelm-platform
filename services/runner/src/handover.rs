@@ -26,6 +26,7 @@ use runner_api::upload::Verdict;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{Api, ApiError};
+use crate::git::GitError;
 use crate::{git, home, keystore, log, notify, upload};
 
 /// A copy kept for the person after a takeover.
@@ -44,6 +45,15 @@ pub struct Handed {
     /// Claude's conversation was kept and can be resumed.
     #[serde(default)]
     pub session_kept: bool,
+    /// Sent and taken, but the copy has changes that weren't in it: it
+    /// stays, and the run page no longer asks for it.
+    #[serde(default)]
+    pub given: bool,
+    /// Who took it over: the person's and the team's id.
+    #[serde(default)]
+    pub person_id: String,
+    #[serde(default)]
+    pub team_id: String,
     /// The command that opens the copy and resumes Claude there.
     pub resume: String,
     pub at: String,
@@ -60,19 +70,39 @@ fn safe(id: &str) -> String {
         .collect()
 }
 
-pub fn path(run_id: &str) -> PathBuf {
-    dir().join(format!("{}.json", safe(run_id)))
+/// The record of the copy in `folder`, a name in the work folder. The first
+/// copy of a run is in a folder with the run's id ([`folder_for`]).
+pub fn path(folder: &str) -> PathBuf {
+    let name: String = folder
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(200)
+        .collect();
+    dir().join(format!("{name}.json"))
+}
+
+/// The folder in the work folder a copy is, or is in.
+fn folder_of(copy: &Path) -> Option<String> {
+    let mut inside = copy.strip_prefix(home::work_dir()).ok()?.components();
+    Some(inside.next()?.as_os_str().to_string_lossy().to_string())
+}
+
+fn record_of(h: &Handed) -> PathBuf {
+    // A copy whose home folder has since moved keeps the name it had.
+    let folder = folder_of(Path::new(&h.worktree)).unwrap_or_else(|| h.run_id.clone());
+    path(&folder)
 }
 
 pub fn save(h: &Handed) {
     let _ = home::private_dir(&dir());
     if let Ok(b) = serde_json::to_vec_pretty(h) {
-        let _ = home::write_private(&path(&h.run_id), &b);
+        let _ = home::write_private(&record_of(h), &b);
     }
 }
 
+/// The run's newest copy here.
 pub fn load(run_id: &str) -> Option<Handed> {
-    serde_json::from_slice(&std::fs::read(path(run_id)).ok()?).ok()
+    all().into_iter().find(|h| h.run_id == run_id)
 }
 
 /// Every copy kept here.
@@ -84,8 +114,186 @@ pub fn all() -> Vec<Handed> {
         .flatten()
         .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
         .collect();
-    v.sort_by(|a, b| b.at.cmp(&a.at));
+    // A copy that is still there comes before one somebody moved away.
+    v.sort_by_key(|h| std::cmp::Reverse((Path::new(&h.worktree).is_dir(), h.at.clone())));
     v
+}
+
+/// The copies not given back yet.
+pub fn waiting() -> Vec<Handed> {
+    all().into_iter().filter(|h| !h.given).collect()
+}
+
+// ── A copy the person took over is theirs ──────────────────────────────
+
+/// The folder a new round of `run_id` works in: the run's id, or beside it
+/// when a person took over an earlier round's copy. That one never moves (an
+/// editor, a terminal or Claude is open in it), and its name is never used
+/// again while its record is there. `None`: the records can't be looked at.
+pub fn folder_for(run_id: &str) -> Option<String> {
+    std::iter::once(run_id.to_string())
+        .chain((2..100).map(|n| format!("{run_id}.{n}")))
+        .find(|f| !recorded(f))
+}
+
+/// The run a folder in the work folder belongs to ([`folder_for`]).
+pub fn run_in(folder: &str) -> &str {
+    match folder.rsplit_once('.') {
+        Some((run, n)) if !run.is_empty() && n.parse::<u32>().is_ok() => run,
+        _ => folder,
+    }
+}
+
+/// Whether `folder` has a record, readable or not. One that can't be looked
+/// at counts.
+fn recorded(folder: &str) -> bool {
+    !matches!(std::fs::symlink_metadata(path(folder)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The copies people took over on this machine: the folders with a record,
+/// whatever it says.
+pub fn copies() -> Vec<PathBuf> {
+    let work = home::work_dir();
+    match std::fs::read_dir(&work) {
+        Ok(rd) => rd
+            .flatten()
+            .filter(|e| recorded(&e.file_name().to_string_lossy()))
+            .map(|e| e.path())
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        // A folder that can't be listed is taken to hold one.
+        Err(_) => vec![work],
+    }
+}
+
+/// Everything a copy somebody took over needs: the copies, their records,
+/// and the clones CoderHelm made that hold the copies' commits. Nothing the
+/// runner does by itself removes any of it: some of a person's work may be
+/// nowhere else.
+pub fn spared() -> Vec<PathBuf> {
+    let mut v = copies();
+    if v.is_empty() {
+        return v;
+    }
+    let known = crate::copies::under(&v);
+    let repos = home::repos_dir();
+    let placed = |p: &PathBuf| known.iter().any(|(_, c)| c.worktree.starts_with(p));
+    if v.iter().all(placed) {
+        // Git may write the folder down by its real name. A clone outside
+        // it is the person's own.
+        let real = repos.canonicalize().unwrap_or_else(|_| repos.clone());
+        for clone in known.iter().filter_map(|(_, c)| c.common.parent()) {
+            let ours = clone
+                .strip_prefix(&real)
+                .or_else(|_| clone.strip_prefix(&repos));
+            v.extend(ours.ok().map(|c| repos.join(c)));
+        }
+    } else {
+        // Which clone is under one of them isn't known: none goes.
+        v.push(repos);
+    }
+    v.extend(known.into_iter().map(|(file, _)| file));
+    v.push(dir());
+    v
+}
+
+/// Whether removing `p` would take a copy somebody took over with it.
+pub fn keeps(p: &Path) -> bool {
+    copies()
+        .iter()
+        .any(|k| p.starts_with(k) || k.starts_with(p))
+}
+
+/// The copies somebody other than `person` on `team` took over, or that no
+/// longer say who did.
+pub fn of_others(person: &str, team: &str) -> Vec<PathBuf> {
+    let theirs = |h: &Handed| !person.is_empty() && h.person_id == person && h.team_id == team;
+    let mine: Vec<Handed> = all().into_iter().filter(theirs).collect();
+    copies()
+        .into_iter()
+        .filter(|p| !mine.iter().any(|h| Path::new(&h.worktree).starts_with(p)))
+        .collect()
+}
+
+/// Removes a copy its person gave back, with the same run's copies of other
+/// repositories beside it, then its record: while the record is there no new
+/// round takes the folder. Whatever else is in the folder stays, and the
+/// record with it.
+fn drop_copy(h: &Handed) {
+    let Some(folder) = folder_of(Path::new(&h.worktree)) else {
+        return;
+    };
+    let root = home::work_dir().join(folder);
+    for (file, c) in crate::copies::under(std::slice::from_ref(&root)) {
+        let wt = c.worktree.to_string_lossy();
+        let _ = git::out(&c.common, &["worktree", "remove", "--force", &wt]);
+        home::remove_now(&c.worktree);
+        let _ = git::out(&c.common, &["worktree", "prune"]);
+        home::remove_now(&file);
+        // The folders it was in, once nothing is left in them.
+        for d in c.worktree.ancestors().skip(1) {
+            if !d.starts_with(&root) {
+                break;
+            }
+            home::remove_now(&d.join(FINDER));
+            if std::fs::remove_dir(d).is_err() {
+                break;
+            }
+        }
+    }
+    if root.exists() {
+        save(&Handed {
+            given: true,
+            ..h.clone()
+        });
+    } else {
+        home::remove_now(&record_of(h));
+    }
+}
+
+/// What the Finder leaves in a folder somebody looked at.
+const FINDER: &str = ".DS_Store";
+
+/// Changes that weren't in what was just sent (`sent`, its commit): made
+/// while it was on its way, in the same run's copy of another repository, or
+/// beside the copies in the run's folder.
+fn left_behind(h: &Handed, sent: &str) -> bool {
+    let wt = Path::new(&h.worktree);
+    let at = git::out(wt, &["rev-parse", "HEAD"]);
+    if !at.is_ok_and(|x| x.trim() == sent) || git::uncommitted(wt) {
+        return true;
+    }
+    let Some(root) = folder_of(wt).map(|f| home::work_dir().join(f)) else {
+        return true;
+    };
+    let mut copies = vec![wt.to_path_buf()];
+    for (_, c) in crate::copies::under(std::slice::from_ref(&root)) {
+        if c.worktree == wt {
+            continue;
+        }
+        let new = git::commits_since(&c.worktree, &c.base);
+        if c.base.is_empty() || git::uncommitted(&c.worktree) || !new.is_ok_and(|n| n.is_empty()) {
+            return true;
+        }
+        copies.push(c.worktree);
+    }
+    loose(&root, &copies)
+}
+
+/// Whether `dir` holds anything that is in none of `copies`.
+fn loose(dir: &Path, copies: &[PathBuf]) -> bool {
+    if copies.iter().any(|c| c == dir) {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    rd.flatten().any(|e| {
+        let p = e.path();
+        let above = copies.iter().any(|c| c.starts_with(&p));
+        e.file_name() != FINDER && (!above || loose(&p, copies))
+    })
 }
 
 /// The copy a ticket key or run id names.
@@ -197,6 +405,7 @@ pub fn keep(
     crate::copies::put_back_link(worktree);
     let kept = sessions_kept && session_file(&home::claude_dir(), session_id).is_some();
     let copied = kept && copy_session(session_id, &person_claude_dir()).is_some();
+    let cfg = home::Config::load();
     let h = Handed {
         run_id: run_id.to_string(),
         ticket: ticket.to_string(),
@@ -204,9 +413,15 @@ pub fn keep(
         round,
         base_sha: base_sha.to_string(),
         worktree: worktree.to_string_lossy().into(),
-        branch: format!("coderhelm/{run_id}"),
+        branch: format!(
+            "coderhelm/{}",
+            folder_of(worktree).as_deref().unwrap_or(run_id)
+        ),
         session_id: session_id.to_string(),
         session_kept: kept,
+        given: false,
+        person_id: cfg.person_id,
+        team_id: cfg.team_id,
         resume: resume_command(worktree, session_id, copied, kept),
         at: chrono::Utc::now().to_rfc3339(),
     };
@@ -237,17 +452,26 @@ pub fn words(h: &Handed) -> String {
 /// The copy's commits from its start, after committing what's
 /// uncommitted with `message`.
 pub fn post_for(h: &Handed, kind: HandedKind, message: &str) -> Result<HandedPost, String> {
+    post_of(h, kind, message).map(|(p, _)| p)
+}
+
+/// [`post_for`], with the commit it carries: what is committed in the copy
+/// after that isn't in it.
+fn post_of(h: &Handed, kind: HandedKind, message: &str) -> Result<(HandedPost, String), String> {
     let wt = Path::new(&h.worktree);
-    git::commit_all(wt, message).map_err(|e| format!("git failed ({})", e.class))?;
-    let commits =
-        upload::commits(wt, &h.base_sha).map_err(|e| format!("git failed ({})", e.class))?;
-    Ok(HandedPost {
+    let failed = |e: GitError| format!("git failed ({})", e.class);
+    git::commit_all(wt, message).map_err(failed)?;
+    let tip = git::out(wt, &["rev-parse", "HEAD"]).map_err(failed)?;
+    let tip = tip.trim().to_string();
+    let commits = upload::commits_to(wt, &h.base_sha, &tip).map_err(failed)?;
+    let p = HandedPost {
         kind,
         round: h.round,
         base_sha: h.base_sha.clone(),
         diff_hash: runner_api::upload::diff_hash(&commits),
         commits,
-    })
+    };
+    Ok((p, tip))
 }
 
 /// Where the post would carry a value from the copy's own local files
@@ -281,7 +505,7 @@ pub fn send(
 /// Sends the copy's work as it is at the takeover, so the run page and the
 /// cloud have it. A refusal is said in the log; the copy stays either way.
 pub fn send_copy(api: &Api, dev: &str, h: &Handed) {
-    let Ok(p) = post_for(h, HandedKind::Copy, &format!("{}: work so far", h.ticket)) else {
+    let Ok((p, _)) = post_of(h, HandedKind::Copy, &format!("{}: work so far", h.ticket)) else {
         return;
     };
     let r = send(api, dev, &h.run_id, Path::new(&h.worktree), &p);
@@ -310,7 +534,7 @@ pub fn uncommitted(h: &Handed) -> usize {
 /// Gives the copy back: commits what's left, sends it, and on acceptance
 /// removes the copy and its record. Answers the sentence for the person.
 pub fn give_back(api: &Api, dev: &str, h: &Handed) -> Result<String, String> {
-    let p = post_for(
+    let (p, sent) = post_of(
         h,
         HandedKind::GiveBack,
         &format!("{}: my changes", h.ticket),
@@ -335,9 +559,24 @@ pub fn give_back(api: &Api, dev: &str, h: &Handed) -> Result<String, String> {
             ))
         }
         Ok(a) => {
-            let _ = git::remove_worktree(&home::clone_dir(&h.repo), Path::new(&h.worktree));
-            home::remove(&path(&h.run_id));
             log::event("handed_back", &[("run", &h.run_id)]);
+            if left_behind(h, &sent) {
+                save(&Handed {
+                    given: true,
+                    ..h.clone()
+                });
+                return Ok(format!(
+                    "{} The copy has changes that weren't in it, so it stays at {}. Delete it when you're done with it.",
+                    a.message, h.worktree
+                ));
+            }
+            drop_copy(h);
+            if Path::new(&h.worktree).exists() {
+                return Ok(format!(
+                    "{} The copy couldn't be removed and is still at {}; delete it when you're done with it.",
+                    a.message, h.worktree
+                ));
+            }
             Ok(a.message)
         }
         Err(e) => Err(format!(
@@ -351,7 +590,7 @@ pub fn give_back(api: &Api, dev: &str, h: &Handed) -> Result<String, String> {
 /// The daemon's part of a give-back pressed on the run page: no question
 /// (the page asked), and a notification with the result.
 pub fn give_back_from_dashboard(api: &Api, dev: &str, run_id: &str) {
-    let Some(h) = load(run_id) else {
+    let Some(h) = waiting().into_iter().find(|h| h.run_id == run_id) else {
         return;
     };
     let (title, body) = match give_back(api, dev, &h) {
@@ -537,6 +776,9 @@ pub fn cmd_takeover(args: &[String]) -> i32 {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         .collect();
+    // When a round of the run was writing, an earlier takeover's copy isn't
+    // the one to wait for.
+    let before: Vec<String> = all().into_iter().map(|h| h.worktree).collect();
     let a: runner_api::handed::TakeoverAnswer = match api.call(
         &dev,
         &format!("/api/runner/runs/{id}/takeover"),
@@ -566,7 +808,8 @@ pub fn cmd_takeover(args: &[String]) -> i32 {
     println!("Waiting for the round here to stop and keep its copy...");
     let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while std::time::Instant::now() < until {
-        if let Some(h) = load(&a.run_id) {
+        let new = |h: &Handed| !a.was_writing || !before.contains(&h.worktree);
+        if let Some(h) = load(&a.run_id).filter(new) {
             println!("{}", words(&h));
             return 0;
         }
@@ -657,7 +900,7 @@ pub fn cmd_from_here(ticket: &str, here: &Path, ask: bool) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -683,8 +926,7 @@ mod tests {
             branch: "coderhelm/run_79".into(),
             session_id: String::new(),
             session_kept: false,
-            resume: String::new(),
-            at: String::new(),
+            ..Default::default()
         };
         std::fs::write(wt.join("total.ts"), "export const total = 3;\n").unwrap();
         let clean = post_for(&h, HandedKind::GiveBack, "SHOP-414: my changes").unwrap();
@@ -860,5 +1102,257 @@ mod tests {
         assert_eq!(git::commits_since(&wt, &base).unwrap().len(), 1);
         // Used once.
         assert_eq!(apply_from_here("SHOP-5", &wt), None);
+    }
+
+    /// The copy `run` of `larkspur/shop` its person took over, with an edit
+    /// made since that is nowhere else.
+    fn mine(run: &str) -> (PathBuf, String) {
+        let clone = home::clone_dir("larkspur/shop");
+        let base = match git::out(&clone, &["rev-parse", "main"]) {
+            Ok(b) => b.trim().to_string(),
+            Err(_) => repo(&clone),
+        };
+        let wt = home::work_dir().join(run);
+        git::add_worktree(&clone, &wt, &format!("coderhelm/{run}"), &base).unwrap();
+        keep(run, "SHOP-6", "larkspur/shop", 1, &base, &wt, "", false);
+        std::fs::write(wt.join("total.ts"), "export const total = 6;\n").unwrap();
+        (wt, base)
+    }
+
+    /// The edit is there and git still reads the copy.
+    fn whole(wt: &Path, why: &str) {
+        let now = std::fs::read_to_string(wt.join("total.ts")).unwrap_or_default();
+        assert_eq!(now, "export const total = 6;\n", "{why}");
+        assert_eq!(
+            git::out(wt, &["status", "--porcelain"]).unwrap().trim(),
+            "M total.ts",
+            "{why}"
+        );
+    }
+
+    /// Git as the person runs it in their copy: their own, not the runner's
+    /// ([`git::cmd`]), which on Linux keeps nothing it writes outside the
+    /// copy.
+    fn persons_git(wt: &Path, args: &[&str]) {
+        let o = Command::new("git")
+            .args(["-c", "user.name=Priya Raman"])
+            .args(["-c", "user.email=priya@larkspur.example"])
+            .arg("-C")
+            .arg(wt)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "git {args:?}: {said}");
+    }
+
+    /// Puts everything changed in the copy in a stash.
+    pub(crate) fn stashed(wt: &Path) {
+        persons_git(wt, &["stash", "push", "-u"]);
+        assert!(!git::uncommitted(wt));
+    }
+
+    /// Takes it out again.
+    pub(crate) fn unstashed(wt: &Path) {
+        persons_git(wt, &["stash", "pop"]);
+        assert!(git::uncommitted(wt));
+    }
+
+    fn days_old(p: &Path) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(9 * 86400);
+        std::fs::File::open(p).unwrap().set_modified(old).unwrap();
+    }
+
+    /// Whatever cleans up on this machine, a copy a person took over stays
+    /// with their work in it, and so does the clone its commits are in.
+    #[test]
+    fn nothing_removes_a_copy_its_person_took_over() {
+        type Clean = (&'static str, fn(&Path));
+        let ways: [Clean; 6] = [
+            ("the clean up of old copies", |_| {
+                crate::project::sweep_copies(&[]);
+            }),
+            ("a round of the same run ending", |wt| {
+                crate::project::remove_worktree_of(&home::clone_dir("larkspur/shop"), wt);
+            }),
+            ("a round that starts over", |wt| {
+                let _ = git::remove_worktree(&home::clone_dir("larkspur/shop"), wt);
+            }),
+            ("another run's clone going", |_| {
+                home::remove(&home::clone_dir("larkspur/shop"));
+            }),
+            ("room made for another sign-in", |_| {
+                crate::wipe::wipe(crate::wipe::ANOTHER_OWNER, false);
+            }),
+            ("its record damaged, then all of these", |wt| {
+                let run = wt.file_name().unwrap().to_str().unwrap();
+                std::fs::write(path(run), "{").unwrap();
+                crate::project::sweep_copies(&[]);
+                crate::project::remove_worktree_of(&home::clone_dir("larkspur/shop"), wt);
+                home::remove(&home::clone_dir("larkspur/shop"));
+                crate::wipe::wipe(crate::wipe::ANOTHER_OWNER, false);
+            }),
+        ];
+        for (n, (why, clean)) in ways.into_iter().enumerate() {
+            let _h = home::testenv::home(&format!("handstays{n}"));
+            home::ensure().unwrap();
+            let (wt, base) = mine("run_mine");
+            // A round nobody took over, as old.
+            let clone = home::clone_dir("larkspur/shop");
+            let left = home::work_dir().join("run_left");
+            git::add_worktree(&clone, &left, "coderhelm/run_left", &base).unwrap();
+            days_old(&wt);
+            days_old(&left);
+            clean(&wt);
+            whole(&wt, why);
+            assert_eq!(copies(), std::slice::from_ref(&wt), "{why}");
+            crate::project::sweep_copies(&[]);
+            assert!(!left.exists(), "{why}: an old copy nobody has still goes");
+        }
+    }
+
+    /// A stash is no change git shows in the copy: it stays all the same,
+    /// and can be taken out again.
+    #[test]
+    fn clean_up_leaves_a_copy_whose_only_work_is_a_stash() {
+        let _h = home::testenv::home("handstash");
+        home::ensure().unwrap();
+        let (wt, _) = mine("run_stash");
+        stashed(&wt);
+        days_old(&wt);
+        crate::project::sweep_copies(&[]);
+        home::remove(&home::clone_dir("larkspur/shop"));
+        assert_eq!(copies(), std::slice::from_ref(&wt));
+        unstashed(&wt);
+        whole(&wt, "a stash");
+    }
+
+    /// CoderHelm works on the same run here again: its round gets a folder
+    /// of its own, and the person's copy stays where they have it open.
+    #[test]
+    fn a_new_round_works_beside_the_persons_copy() {
+        let _h = home::testenv::home("handbeside");
+        home::ensure().unwrap();
+        assert_eq!(folder_for("run_7").unwrap(), "run_7");
+        let (hers, base) = mine("run_7");
+        let clone = home::clone_dir("larkspur/shop");
+        let round = |f: &str| {
+            let wt = home::work_dir().join(f);
+            git::add_worktree(&clone, &wt, &format!("coderhelm/{f}"), &base).unwrap();
+            wt
+        };
+        assert_eq!(folder_for("run_7").unwrap(), "run_7.2");
+        let second = round("run_7.2");
+        assert_eq!(copies(), std::slice::from_ref(&hers));
+        // The round cleans up after itself, its written down copy too.
+        crate::project::remove_worktree_of(&clone, &second);
+        assert!(!second.exists() && !crate::copies::any_moved(&second));
+        assert!(crate::copies::under(std::slice::from_ref(&second)).is_empty());
+        whole(&hers, "the round ended");
+
+        // Taken over once more: two copies, each with its own record.
+        let second = round("run_7.2");
+        keep(
+            "run_7",
+            "SHOP-6",
+            "larkspur/shop",
+            2,
+            &base,
+            &second,
+            "",
+            false,
+        );
+        assert_eq!(folder_for("run_7").unwrap(), "run_7.3");
+        assert_eq!(copies().len(), 2);
+        drop_copy(&load("run_7").unwrap());
+        assert!(!second.exists());
+        whole(&hers, "the second was given back");
+
+        // Moved away by hand: the record left behind claims no new folder.
+        std::fs::remove_dir_all(&hers).unwrap();
+        assert!(copies().is_empty() && spared().is_empty());
+        assert_eq!(folder_for("run_7").unwrap(), "run_7.2");
+    }
+
+    /// Records nobody can look at: no folder is free, and nothing waits.
+    #[test]
+    fn no_round_starts_while_the_records_cant_be_read() {
+        let _h = home::testenv::home("handshut");
+        home::ensure().unwrap();
+        std::fs::write(dir(), "not a folder").unwrap();
+        assert_eq!(folder_for("run_7"), None);
+        assert_eq!(
+            (run_in("run_7.2"), run_in("run_7"), run_in("a.b")),
+            ("run_7", "run_7", "a.b")
+        );
+    }
+
+    /// A note beside the copies, and a folder that is no copy anybody wrote
+    /// down: neither is in what was sent, so neither goes.
+    #[test]
+    fn what_is_beside_the_copies_stays() {
+        let _h = home::testenv::home("handloose");
+        home::ensure().unwrap();
+        let clone = home::clone_dir("larkspur/shop");
+        let base = repo(&clone);
+        let root = home::work_dir().join("run_9");
+        let wt = root.join("shop");
+        git::add_worktree(&clone, &wt, "coderhelm/run_9", &base).unwrap();
+        keep("run_9", "SHOP-9", "larkspur/shop", 1, &base, &wt, "", false);
+        let h = load("run_9").unwrap();
+        let (_, sent) = post_of(&h, HandedKind::GiveBack, "mine").unwrap();
+        std::fs::write(root.join(FINDER), "").unwrap();
+        assert!(!left_behind(&h, &sent));
+        std::fs::create_dir_all(root.join("team/api")).unwrap();
+        assert!(left_behind(&h, &sent), "a folder that isn't a known copy");
+        std::fs::remove_dir_all(root.join("team")).unwrap();
+        std::fs::write(root.join("notes.md"), "mine\n").unwrap();
+        assert!(left_behind(&h, &sent));
+        drop_copy(&h);
+        assert!(!wt.exists() && root.join("notes.md").exists());
+        assert!(keeps(&root) && waiting().is_empty());
+    }
+
+    /// Several repositories: a record in the run's folder keeps every copy
+    /// in it, and the other rounds' records of copies still go.
+    #[test]
+    fn a_round_across_repositories_is_kept_whole() {
+        let _h = home::testenv::home("handparts");
+        home::ensure().unwrap();
+        let mut wts = Vec::new();
+        for name in ["shop", "api"] {
+            let clone = home::clone_dir(&format!("larkspur/{name}"));
+            let base = repo(&clone);
+            let wt = home::work_dir().join("run_9").join(name);
+            git::add_worktree(&clone, &wt, "coderhelm/run_9", &base).unwrap();
+            wts.push((wt, base));
+        }
+        let (shop, base) = &wts[0];
+        keep("run_9", "SHOP-9", "larkspur/shop", 1, base, shop, "", false);
+        std::fs::write(wts[1].0.join("total.ts"), "export const total = 6;\n").unwrap();
+        let h = load("run_9").unwrap();
+        days_old(&home::work_dir().join("run_9"));
+        crate::project::sweep_copies(&[]);
+        home::remove(&home::clone_dir("larkspur/api"));
+        whole(&wts[1].0, "the other repository's copy");
+        let (_, sent) = post_of(&h, HandedKind::GiveBack, "mine").unwrap();
+        assert!(left_behind(&h, &sent), "the other copy's change isn't sent");
+    }
+
+    /// Something was saved in the copy while it was being sent.
+    #[test]
+    fn a_change_made_while_it_was_sent_is_seen() {
+        let _h = home::testenv::home("handlate");
+        home::ensure().unwrap();
+        let (wt, _) = mine("run_8");
+        let h = load("run_8").unwrap();
+        let (_, sent) = post_of(&h, HandedKind::GiveBack, "SHOP-6: my changes").unwrap();
+        assert!(!left_behind(&h, &sent));
+        std::fs::write(wt.join("late.md"), "one more\n").unwrap();
+        assert!(left_behind(&h, &sent));
+        git::commit_all(&wt, "one more").unwrap();
+        assert!(left_behind(&h, &sent));
     }
 }

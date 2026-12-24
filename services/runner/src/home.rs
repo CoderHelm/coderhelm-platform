@@ -11,6 +11,7 @@
 //!   state/runs/<run>   the run's journal and encrypted progress buffer
 //!   logs/              structured logs, 7 days, 10 MB
 //!   reports/<id>/      problem reports, shown before sending
+//!   kept/              unsent work of runs that ended here, as patches
 //!   bin/               the previous runner binary, for one rollback
 //! ```
 
@@ -112,6 +113,12 @@ pub fn work_dir() -> PathBuf {
 pub fn run_dir() -> PathBuf {
     root().join("run")
 }
+/// One folder per run for the copies of the person's skills. Apart from
+/// [`run_dir`], which every run is denied: a run opens a skill's
+/// references from here.
+pub fn setup_dir() -> PathBuf {
+    root().join("setup")
+}
 pub fn state_dir() -> PathBuf {
     root().join("state")
 }
@@ -183,9 +190,11 @@ pub fn ensure() -> io::Result<()> {
         repos_dir(),
         work_dir(),
         run_dir(),
+        setup_dir(),
         state_dir(),
         runs_state_dir(),
         logs_dir(),
+        crate::kept::dir(),
     ] {
         private_dir(&d)?;
     }
@@ -195,8 +204,46 @@ pub fn ensure() -> io::Result<()> {
     Ok(())
 }
 
-/// Removes a path whether it is a file or a folder; missing is fine.
+/// Removes a run's own files: its settings and socket, and the copies of
+/// the person's skills.
+pub fn remove_run_files(run_id: &str) {
+    remove(&run_dir().join(run_id));
+    remove(&setup_dir().join(run_id));
+}
+
+/// Removes every run's copies of the person's skills. The folder itself
+/// stays: a sandbox can only hide one that is there.
+pub fn clear_setup_dir() {
+    remove(&setup_dir());
+    let _ = private_dir(&setup_dir());
+}
+
+/// Removes a path whether it is a file or a folder; missing is fine. What a
+/// person took over is never removed here, whoever asks and whatever folder
+/// around it goes ([`crate::handover::spared`]).
 pub fn remove(p: &Path) {
+    remove_but(p, &crate::handover::spared());
+}
+
+fn remove_but(p: &Path, spared: &[PathBuf]) {
+    if spared.iter().any(|k| p.starts_with(k)) {
+        return;
+    }
+    if spared.iter().any(|k| k.starts_with(p)) {
+        // A link to where one is stays as it is.
+        if !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        for e in fs::read_dir(p).into_iter().flatten().flatten() {
+            remove_but(&e.path(), spared);
+        }
+        return;
+    }
+    remove_now(p);
+}
+
+/// [`remove`] for a copy its person gave back.
+pub fn remove_now(p: &Path) {
     if let Ok(m) = fs::symlink_metadata(p) {
         if m.is_dir() {
             let _ = fs::remove_dir_all(p);
@@ -224,6 +271,13 @@ pub struct Config {
     pub team_name: String,
     #[serde(default)]
     pub person_name: String,
+    /// Who the machine is connected as. Empty until a server that says it
+    /// has answered.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub person_id: String,
+    /// The server it was connected to (`server` is what setup was told).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub connected_to: String,
     #[serde(default)]
     pub machine_name: String,
     /// Repositories picked on this machine (`owner/name`); empty follows the
@@ -317,6 +371,19 @@ impl Config {
         }
     }
 
+    /// Remembers who this machine is connected as, once the server says it.
+    pub fn remember_person(device_id: &str, person_id: &str) {
+        if person_id.is_empty() {
+            return;
+        }
+        if let Ok(mut c) = Config::try_load() {
+            if c.device_id == device_id && c.person_id != person_id {
+                c.person_id = person_id.to_string();
+                let _ = c.save();
+            }
+        }
+    }
+
     pub fn enrolled(&self) -> bool {
         !self.device_id.is_empty()
     }
@@ -389,6 +456,11 @@ impl PersonClaude {
             &Config::load().claude_config_dir,
             &user_home(),
         )
+    }
+
+    /// What the background service goes by, whatever this terminal has.
+    pub fn recorded() -> PersonClaude {
+        PersonClaude::resolve(None, &Config::load().claude_config_dir, &user_home())
     }
 
     /// What `coderhelm setup` records from the person's terminal: the

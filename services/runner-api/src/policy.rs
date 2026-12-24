@@ -198,6 +198,12 @@ pub struct LocalRunsPolicy {
     /// off. Advisory: it never approves or blocks.
     #[serde(default = "yes")]
     pub local_review: bool,
+    /// "Check again in the cloud": a change a machine checked in a fresh
+    /// copy is checked once more in CoderHelm's sandbox before its pull
+    /// request opens. Off: the repository's own CI on the pull request
+    /// decides.
+    #[serde(default)]
+    pub cloud_recheck: bool,
     /// "People's own setup": which parts of their own Claude setup people
     /// may let runs use. Off until an admin turns it on.
     #[serde(default)]
@@ -231,7 +237,10 @@ pub struct LocalRunsPolicy {
 }
 
 /// The defaults [`LocalRunsPolicy::defaults`] names now.
-pub const DEFAULTS: u32 = 2;
+///
+/// - 2: capabilities are on, work waits for the machine.
+/// - 3: people's own setup and every MCP server they set up are on.
+pub const DEFAULTS: u32 = 3;
 
 /// A switch that lets runs do more. On unless an admin turns it off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -396,7 +405,7 @@ impl LocalRunsPolicy {
     /// "wait 10 minutes, then the cloud" was the old default too: it reads
     /// as waiting for the machine. Idempotent.
     pub fn upgraded(mut self) -> Self {
-        if self.defaults < DEFAULTS {
+        if self.defaults < 2 {
             for c in Capability::ALL {
                 if !c.was_off_by_default()
                     || self.capability(c)
@@ -420,8 +429,8 @@ impl LocalRunsPolicy {
             {
                 self.fallback = Fallback::Wait;
             }
-            self.defaults = DEFAULTS;
         }
+        self.defaults = DEFAULTS;
         let on: Vec<Capability> = Capability::ALL
             .into_iter()
             .filter(|c| self.capability(*c))

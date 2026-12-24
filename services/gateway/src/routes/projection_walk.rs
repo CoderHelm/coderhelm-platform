@@ -58,6 +58,11 @@ fn lists() -> Vec<(&'static str, Vec<&'static str>)> {
             super::security::TRIAGE_ATTRS.to_vec(),
         ),
         ("security::DEPS_ATTRS", super::security::DEPS_ATTRS.to_vec()),
+        ("analytics::run_attrs", super::analytics::run_attrs(true)),
+        (
+            "local_runs::steer::ROW_FIELDS",
+            super::local_runs::steer::ROW_FIELDS.to_vec(),
+        ),
     ]
 }
 
@@ -66,9 +71,11 @@ fn lists() -> Vec<(&'static str, Vec<&'static str>)> {
 /// [`lists`] through `Projection::of`, or (`admin.rs`) is handed a literal.
 const BUILT: &[&str] = &[
     "routes/admin.rs",
+    "routes/analytics.rs",
     "routes/api.rs",
     "routes/chat_work_needs.rs",
     "routes/chat_work_runs.rs",
+    "routes/local_runs/steer.rs",
     "routes/run_places.rs",
     "routes/search.rs",
     "routes/security.rs",

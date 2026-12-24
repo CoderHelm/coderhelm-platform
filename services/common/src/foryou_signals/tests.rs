@@ -144,6 +144,7 @@ fn run<'a>(
         mains: &w.mains,
         repos: &w.repos,
         deploys,
+        worse: &[],
         alerts,
         sla: Sla::default(),
         risk,
@@ -956,4 +957,70 @@ fn a_pull_request_one_signal_carries_is_not_carried_again_by_the_security_signal
     let s = go(&w, "dana-ortiz");
     assert_eq!(keys(&s.returned), ["pr:acme/api#95"]);
     assert!(s.fix.is_empty(), "{:?}", s.fix);
+}
+
+#[test]
+fn a_change_that_made_something_worse_goes_to_who_merged_it_with_a_fix_and_a_revert() {
+    let w = world();
+    let mut n = Notice {
+        repo: "acme/api".into(),
+        pr: 412,
+        title: "Totals with tax".into(),
+        url: "https://github.com/acme/api/pull/412".into(),
+        merge_sha: "b2b2b2b2".into(),
+        base_branch: "main".into(),
+        merged_by: "mara".into(),
+        author: "lena".into(),
+        run_id: String::new(),
+        why: "1 new error in `/ecs/api` that the same hours of earlier days didn't have.".into(),
+        at: NOW - 600,
+    };
+    let of = |n: &Notice, login: &str| {
+        let worse = std::slice::from_ref(n);
+        let mut out = Signals::default();
+        worse_changes(
+            &Ctx {
+                login,
+                is_admin: false,
+                now: NOW,
+                rows: &w.rows,
+                records: &w.recs,
+                mains: &w.mains,
+                repos: &w.repos,
+                deploys: &[],
+                worse,
+                alerts: &[],
+                sla: Sla::default(),
+                risk: &[],
+                blocked: &[],
+                held_update: None,
+                claims: &[],
+                changed: &w.changed,
+            },
+            &mut out,
+        );
+        out.fix
+    };
+    let got = of(&n, "mara");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0]["kind"], "change_worse");
+    assert_eq!(
+        got[0]["title"],
+        "Something got worse after #412 was deployed"
+    );
+    assert!(!got[0]["why"].as_str().unwrap().contains('`'));
+    let ops: Vec<&str> = got[0]["more"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["op"].as_str())
+        .collect();
+    assert_eq!(ops, ["fix", "revert"]);
+    // Its author isn't asked when somebody else merged it, and is when a bot did.
+    assert!(of(&n, "lena").is_empty());
+    n.merged_by = "merge-queue[bot]".into();
+    assert_eq!(of(&n, "lena").len(), 1);
+    // It leaves the page after a few days.
+    n.at = NOW - after_deploy::WORSE_KEEP_SECS - 1;
+    assert!(of(&n, "lena").is_empty());
 }

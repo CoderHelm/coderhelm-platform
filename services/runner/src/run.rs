@@ -59,6 +59,8 @@ pub struct Shared {
     pub token: Arc<Mutex<String>>,
     pub signal: Mutex<Option<Signal>>,
     pub alive: AtomicBool,
+    /// The person interrupted the session: it waits for them.
+    pub interrupted: AtomicBool,
     pub done: AtomicBool,
     pub acked_seq: AtomicU64,
     pub started: Instant,
@@ -126,13 +128,39 @@ pub struct Journal {
     /// When the journal was written (epoch seconds).
     #[serde(default)]
     pub written: i64,
+    /// The person interrupted the session and it waits for them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     /// What the round still has to send, when it couldn't (no network).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<crate::checkpoint::Pending>,
+    /// The round's other repositories, each with a copy of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<PartCopy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartCopy {
+    pub repo: String,
+    pub worktree: String,
+    pub base_sha: String,
 }
 
 pub fn journal_path(run_id: &str) -> PathBuf {
     home::runs_state_dir().join(run_id).join("journal.json")
+}
+
+/// Whether a round on this machine still has its Claude working: one this
+/// service holds, or one an earlier service left.
+pub fn any_working() -> bool {
+    let Ok(rd) = std::fs::read_dir(home::runs_state_dir()) else {
+        return false;
+    };
+    rd.flatten()
+        .filter_map(|e| std::fs::read(e.path().join("journal.json")).ok())
+        .filter_map(|b| serde_json::from_slice::<Journal>(&b).ok())
+        // SAFETY: signal 0 only asks whether the group is there.
+        .any(|j| j.pgid > 1 && unsafe { libc::kill(-j.pgid, 0) } == 0)
 }
 
 pub fn write_journal(j: &Journal) {
@@ -246,19 +274,49 @@ pub fn natural_end(p: &stream::Parser, asked: bool, stderr: &str) -> End {
     }
 }
 
-/// Kills Claude's whole process group.
-fn kill_group(child: &mut Child) {
+/// How long an interrupt waits for Claude Code to end its turn.
+const UNANSWERED: Duration = Duration::from_secs(20);
+
+/// How long Claude has to end by itself before it is killed.
+const GRACE: Duration = Duration::from_secs(10);
+/// The same once a person stopped the run: they are waiting for it.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// How long `s` gives Claude to end by itself.
+fn grace(s: Signal) -> Duration {
+    match s {
+        Signal::Stop | Signal::EpochMoved | Signal::Wipe => STOP_GRACE,
+        // The session goes on elsewhere or later: it gets time to be saved.
+        Signal::HandedOver | Signal::Paused => GRACE,
+    }
+}
+
+/// Ends Claude's whole process group: asked first, then killed after
+/// `grace`. What Claude started and left behind goes with it.
+fn kill_group(child: &mut Child, grace: Duration) {
     let pid = child.id() as i32;
     // SAFETY: signalling our own child's process group.
     unsafe {
         libc::kill(-pid, libc::SIGTERM);
     }
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + grace;
     while Instant::now() < until {
-        if let Ok(Some(_)) = child.try_wait() {
-            return;
+        // Not reaped by this look, so the group's number stays ours.
+        // SAFETY: `info` is valid for the call, and zero is a valid value.
+        let ended = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let r = libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            );
+            r != 0 || info.si_pid() != 0
+        };
+        if ended {
+            break;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(50));
     }
     // SAFETY: as above.
     unsafe {
@@ -482,6 +540,7 @@ fn finish(ctx: &Ctx, c: &Claimed, shared: &Shared, e: &End) -> bool {
 }
 
 /// Commits, posts the diff summary, uploads. Returns the gate's verdict.
+#[allow(clippy::too_many_arguments)]
 fn upload_work(
     ctx: &Ctx,
     c: &Claimed,
@@ -490,12 +549,22 @@ fn upload_work(
     ob: &mut Outbox,
     kind: UploadKind,
     parts_sent: bool,
+    recheck: Option<runner_api::recheck::Recheck>,
 ) -> Result<Option<Verdict>, ApiError> {
     let msg = match kind {
         UploadKind::Final => format!("{}: finish the round", c.brief.ticket_key),
         UploadKind::Checkpoint => format!("{}: checkpoint", c.brief.ticket_key),
     };
-    let _ = git::commit_all(worktree, &msg);
+    // Half a merge is of no use to whoever goes on.
+    if kind == UploadKind::Checkpoint && crate::conflict::started(worktree).is_some() {
+        return Ok(None);
+    }
+    if let Err(e) = git::commit_all(worktree, &msg) {
+        log::event(
+            "work_not_committed",
+            &[("run", &c.run_id), ("error", e.class)],
+        );
+    }
     let commits = upload::commits_without(
         worktree,
         &c.brief.base_sha,
@@ -508,13 +577,14 @@ fn upload_work(
         return Ok(None);
     }
     crate::runs::update(&c.run_id, |e| e.state = "uploading".into());
-    let req = upload::request(
+    let mut req = upload::request(
         c.round,
         shared.epoch.load(Ordering::SeqCst),
         kind,
         &c.brief.base_sha,
         commits,
     );
+    req.recheck = recheck;
     ob.push(
         Summary::Diff {
             hash: req.diff_hash.clone(),
@@ -564,6 +634,7 @@ fn upload_parts(
     c: &Claimed,
     shared: &Shared,
     copies: &[crate::parts::Copy],
+    rechecked: &[(String, runner_api::recheck::Recheck)],
     ob: &mut Outbox,
 ) -> Result<Option<usize>, ApiError> {
     let msg = format!("{}: finish the round", c.brief.ticket_key);
@@ -577,6 +648,10 @@ fn upload_parts(
             commits,
         );
         req.repo = repo.clone();
+        req.recheck = rechecked
+            .iter()
+            .find(|(r, _)| *r == repo)
+            .map(|(_, x)| x.clone());
         ob.push(
             Summary::Diff {
                 hash: req.diff_hash.clone(),
@@ -630,7 +705,14 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // A plan round reads the plan folder's mirror and writes nothing
     // (`crate::plan_space`); everything else is the coding round's.
     let plan_round = b.kind == runner_api::run::RoundKind::Plan;
-    let run_root = home::work_dir().join(&c.run_id);
+    // A copy of this run its person took over stays theirs: this round's
+    // own goes beside it.
+    let Some(folder) = crate::handover::folder_for(&c.run_id) else {
+        let e = End::new(Outcome::NotReady, "R-WORKTREE", None);
+        finish(ctx, c, shared, &e);
+        return e;
+    };
+    let run_root = home::work_dir().join(&folder);
     let mut worktree = run_root.clone();
     // A round across several repositories: one copy each under the run's
     // folder, the brief's own in its folder (`crate::parts`).
@@ -641,8 +723,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let part_copies: std::cell::RefCell<Vec<crate::parts::Copy>> =
         std::cell::RefCell::new(Vec::new());
     let run_dir = home::run_dir().join(&c.run_id);
-    let siblings: std::cell::RefCell<Vec<(PathBuf, PathBuf, crate::plan_space::Made)>> =
-        std::cell::RefCell::new(Vec::new());
+    let siblings: std::cell::RefCell<Option<crate::plan_space::Copying>> =
+        std::cell::RefCell::new(None);
     let key = match keystore::buffer_key() {
         Ok(k) => k,
         Err(_) => {
@@ -660,14 +742,16 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // The clone and the worktree.
     let cleanup = |worktree: &Path| {
         // A plan's other repositories' worktrees first, then the ticket's.
-        crate::plan_space::remove_siblings(&siblings.borrow());
+        if let Some(c) = siblings.take() {
+            crate::plan_space::remove_siblings(&c.finish());
+        }
         // The worktree goes from the clone it belongs to (the person's or
         // CoderHelm's); the person's clone itself is never removed.
         let owner =
             crate::project::owner_clone(worktree).unwrap_or_else(|| home::clone_dir(&b.repo));
         crate::project::remove_worktree_of(&owner, worktree);
         crate::project::remember_brought(&c.run_id, &[]);
-        home::remove(&home::run_dir().join(&c.run_id));
+        home::remove_run_files(&c.run_id);
         home::remove(&home::runs_state_dir().join(&c.run_id));
         if !ctx.team.keep_clones {
             home::remove(&home::clone_dir(&b.repo));
@@ -677,11 +761,28 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             home::remove(&run_root);
         }
     };
+    // What the round did, before its copies go for good.
+    let keep_unsent = |worktree: &Path| {
+        let mut copies = vec![(b.repo.as_str(), worktree, b.base_sha.as_str())];
+        let parts = part_copies.borrow();
+        copies.extend(
+            parts
+                .iter()
+                .map(|p| (p.repo.as_str(), p.worktree.as_path(), p.base_sha.as_str())),
+        );
+        crate::kept::keep(&c.run_id, &b.ticket_key, &copies);
+    };
     if !git::url_ok(&c.clone.url, &b.repo)
         || b.repo.split('/').count() != 2
         || b.repo.contains("..")
     {
         let e = End::new(Outcome::Failed, "R-CLONE-URL", None);
+        finish(ctx, c, shared, &e);
+        return e;
+    }
+    let mut starts = std::iter::once(&b.base_sha).chain(b.parts.iter().map(|p| &p.base_sha));
+    if !starts.all(|s| runner_api::upload::looks_like_sha(s)) {
+        let e = End::new(Outcome::Failed, "R-WORKTREE", None);
         finish(ctx, c, shared, &e);
         return e;
     }
@@ -761,6 +862,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // The person's shell, in their clone's folder (where direnv and
         // mise trust it), before anything runs.
         if p.shell == runner_api::project::ShellChoice::Login && theirs_ok {
+            crate::runs::preparing(&c.run_id, "Reading your shell's setup");
             let dir = Some(t.join(&p.workdir))
                 .filter(|d| !p.workdir.is_empty() && d.is_dir())
                 .unwrap_or_else(|| t.clone());
@@ -779,10 +881,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
     }
     let mut from_clone = false;
+    let mut stalled = false;
     if let (Some(p), Some(t), true) = (&choice, &theirs, theirs_ok) {
         // A plan always reads a worktree of the person's clone: it is
         // theirs to read, at the run's base.
         if p.copy == runner_api::project::CopyFrom::YourClone || plan_round {
+            crate::runs::preparing(
+                &c.run_id,
+                "Getting the newest code and making this run's copy",
+            );
             match crate::project::worktree_from_clone(
                 t,
                 &worktree,
@@ -790,6 +897,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 &pass,
                 &b.base_sha,
                 &ready.full_env,
+                plan_round,
             ) {
                 Ok(()) => {
                     from_clone = true;
@@ -798,6 +906,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     ready.used.clone = p.clone.clone();
                     ready.git_dirs = crate::project::worktree_git_dirs(&worktree);
                 }
+                // The same silence would meet a second try.
+                Err(why) if why == git::STALLED => stalled = true,
                 Err(why) => ready
                     .used
                     .notes
@@ -805,10 +915,17 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             }
         }
     }
+    if !from_clone && !stalled {
+        crate::runs::preparing(&c.run_id, "Getting the code from GitHub");
+    }
     let mut clone = Err(git::GitError { class: "failed" });
     for i in 0..3 {
         if from_clone {
             clone = Ok(ready.clone.clone());
+            break;
+        }
+        if stalled {
+            clone = Err(git::GitError { class: "stalled" });
             break;
         }
         clone = git::ensure_clone(&b.repo, &c.clone.url, &pass, &b.base_sha);
@@ -817,6 +934,35 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             _ => break,
         }
     }
+    // A conflict round's base: the commit it brings in.
+    let merge = b
+        .fix
+        .as_ref()
+        .and_then(|f| f.merge.clone())
+        .filter(|_| b.kind == runner_api::run::RoundKind::Conflict);
+    if let (Some(m), Ok(dir)) = (&merge, &clone) {
+        if let Err(e) = git::fetch_commit(dir, &c.clone.url, &pass, &m.base_sha) {
+            clone = Err(e);
+        }
+    }
+    // The code a round that only checks starts from.
+    if let (Some(k), Ok(dir)) = (&b.check_only, &clone) {
+        if let Err(e) = git::fetch_commit(dir, &c.clone.url, &pass, &k.commit) {
+            clone = Err(e);
+        }
+    }
+    // Where the default branch is, asked of GitHub here: what runs outside
+    // Claude's sandbox takes its files from there (`crate::mainline`).
+    let begin = match &clone {
+        Ok(_) if !plan_round && choice.is_some() => {
+            crate::mainline::Start::find(&b.repo, &c.clone.url, &pass, &b.base_sha)
+        }
+        _ => crate::mainline::Start {
+            base: b.base_sha.clone(),
+            main: None,
+            origin: None,
+        },
+    };
     home::remove(&pass.script);
     let clone = match clone {
         Ok(d) => d,
@@ -826,19 +972,56 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 e.code = "R-CLONE-403";
                 e.readiness = Some(Readiness::RepoNoAccess);
             }
+            if err.class == "stalled" {
+                crate::runlog::write(&c.run_id, "guard", git::STALLED);
+            }
             log::event("clone_failed", &[("run", &c.run_id), ("class", err.class)]);
             finish(ctx, c, shared, &e);
             return e;
         }
     };
-    let branch = format!("coderhelm/{}", c.run_id);
+    let branch = format!("coderhelm/{folder}");
+    if !from_clone {
+        crate::runs::preparing(&c.run_id, "Making this run's copy");
+    }
     if !from_clone && git::add_worktree(&clone, &worktree, &branch, &b.base_sha).is_err() {
         let e = End::new(Outcome::Failed, "R-WORKTREE", None);
         finish(ctx, c, shared, &e);
         return e;
     }
+    if let Some(m) = &merge {
+        if crate::conflict::start(&worktree, m).is_err() {
+            cleanup(&worktree);
+            let e = End::new(Outcome::Failed, "R-WORKTREE", None);
+            finish(ctx, c, shared, &e);
+            return e;
+        }
+        crate::runlog::write(
+            &c.run_id,
+            "start",
+            &format!(
+                "Brought {} in: {} to settle",
+                b.base_branch,
+                m.files.join(", ")
+            ),
+        );
+    }
+    if let Some(k) = &b.check_only {
+        if git::out(&worktree, &["reset", "--hard", &k.commit]).is_err() {
+            cleanup(&worktree);
+            let e = End::new(Outcome::Failed, "R-WORKTREE", None);
+            finish(ctx, c, shared, &e);
+            return e;
+        }
+        crate::runlog::write(
+            &c.run_id,
+            "start",
+            "Checking the code that lands: some of this machine's changes were left out",
+        );
+    }
     // The other repositories' copies, beside it.
     if multi {
+        crate::runs::preparing(&c.run_id, "Getting the other repositories' code");
         match crate::parts::make(c, &run_root) {
             Ok(v) => {
                 crate::runlog::write(
@@ -865,30 +1048,41 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             }
         }
     }
-    // A plan's other repositories, each in its own worktree beside it.
-    if let Some(l) = &plan_layout {
-        *siblings.borrow_mut() = crate::plan_space::make_siblings(l);
-        let missed: Vec<String> = siblings
-            .borrow()
-            .iter()
-            .filter(|(_, _, m)| *m == crate::plan_space::Made::Not)
-            .map(|(c, _, _)| crate::project::label(c))
-            .collect();
-        if !missed.is_empty() {
-            crate::runlog::write(
-                &c.run_id,
-                "plan",
-                &format!(
+    // A plan's other repositories, each in its own worktree beside it:
+    // copied while Claude starts on the ticket's own.
+    let others = plan_layout.as_ref().map_or(0, |l| l.siblings.len());
+    if let Some(l) = plan_layout.as_ref().filter(|_| others > 0) {
+        let run_id = c.run_id.clone();
+        let copying = crate::plan_space::Copying::start(l.clone(), move |made| {
+            let missed: Vec<String> = made
+                .iter()
+                .filter(|(_, _, m)| *m == crate::plan_space::Made::Not)
+                .map(|(c, _, _)| crate::project::label(c))
+                .collect();
+            let here = match made.len() - missed.len() {
+                0 => String::new(),
+                1 => "The code of 1 other repository is here to read too.".into(),
+                n => format!("The code of {n} other repositories is here to read too."),
+            };
+            let missed = if missed.is_empty() {
+                String::new()
+            } else {
+                format!(
                     "Not read in this plan (no commit to read): {}",
                     missed.join(", ")
-                ),
-            );
-        }
+                )
+            };
+            for t in [here, missed].iter().filter(|t| !t.is_empty()) {
+                crate::runlog::write(&run_id, "plan", t);
+            }
+        });
+        siblings.replace(Some(copying));
     }
     // "Continue from my current work": the person's snapshot, when they
     // asked for this ticket to start from it here.
-    if plan_round {
-        // A plan reads the main line, never anyone's current work.
+    if plan_round || b.check_only.is_some() {
+        // A plan reads the main line, never anyone's current work; checks
+        // read the code that lands.
     } else if let Some(n) = crate::handover::apply_from_here(&b.ticket_key, &worktree) {
         crate::runlog::write(
             &c.run_id,
@@ -929,9 +1123,17 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         } else {
             ready.full_env.clone()
         };
-        let (fetched, notes) = crate::project::fetch_extras(&worktree, from_clone, &env_for_git);
-        ready.used.fetched = fetched;
-        ready.used.notes.extend(notes);
+        if begin.sources_kept(&worktree) {
+            if crate::mainline::has_sources(&worktree) {
+                crate::runs::preparing(&c.run_id, "Getting submodules and large files");
+            }
+            let (fetched, notes) =
+                crate::project::fetch_extras(&worktree, from_clone, &env_for_git);
+            ready.used.fetched = fetched;
+            ready.used.notes.extend(notes);
+        } else if crate::mainline::has_sources(&worktree) {
+            ready.used.notes.push("Submodules and LFS files weren't fetched: where they come from isn't the same as on the default branch.".into());
+        }
         // The local files, from the person's clone.
         if let (Some(t), true) = (&theirs, theirs_ok) {
             if !p.files.is_empty() {
@@ -985,6 +1187,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // The Claude account's connectors, when the team allows the
         // person's own servers at all (listing them starts Claude Code).
         let account = if ctx.team.own_mcp.on {
+            crate::runs::preparing(&c.run_id, "Checking your Claude connectors");
             crate::own_mcp::connectors_for_run()
         } else {
             Some(Vec::new())
@@ -994,12 +1197,16 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             run_dir: &run_dir,
             repo: &b.repo,
             clones,
+            tree: &worktree,
             choices: &ctx.person.mcp,
             always: &ctx.person.allowed_tools,
+            owners_ticket: c.owners_ticket,
+            owner_answers: ctx.person.owner_answers,
             policy: &ctx.team.own_mcp,
             safe: &ctx.cfg.safe_env,
             env: &env,
             connectors: account.as_deref(),
+            apart: (!begin.on_main()).then_some(worktree.as_path()),
             runs_claude: Some(&runs_claude),
         })
     };
@@ -1040,6 +1247,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         finish(ctx, c, shared, &e);
         return e;
     }
+    let mut again: Option<crate::again::Again> = None;
     if let (Some(p), false) = (&choice, plan_round) {
         let env_for_git = if ready.full_env.is_empty() {
             profile::claude_env(&ctx.cfg)
@@ -1050,22 +1258,78 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // this repo here; as the person, outside Claude's sandbox.
         if !p.setup.is_empty() {
             let allowed: Vec<String> = limits.commands.clone();
-            ready.used.setup = Some(
-                if crate::project::Ready::may_run_setup(&p.setup, &allowed) {
-                    crate::runs::update(&c.run_id, |e| e.state = "setting up".into());
-                    let mut env = env_for_git.clone();
-                    env.retain(|(k, _)| !ready.env.iter().any(|(n, _)| n == k));
-                    env.extend(ready.env.iter().cloned());
-                    crate::project::run_setup(&c.run_id, &worktree, &p.setup, &env)
-                } else {
-                    runner_api::project::SetupRun {
-                        command: p.setup.clone(),
-                        ok: false,
-                        seconds: 0,
-                        note: "it isn't one of the commands allowed for this repo here yet".into(),
+            let not_run = |note: &str| runner_api::project::SetupRun {
+                command: p.setup.clone(),
+                ok: false,
+                seconds: 0,
+                note: note.into(),
+            };
+            let run = if !crate::project::Ready::may_run_setup(&p.setup, &allowed) {
+                not_run("it isn't one of the commands allowed for this repo here yet")
+            } else {
+                crate::runs::update(&c.run_id, |e| e.state = "setting up".into());
+                crate::runs::preparing(&c.run_id, &format!("Running your setup: {}", p.setup));
+                let mut env = env_for_git.clone();
+                env.retain(|(k, _)| !ready.env.iter().any(|(n, _)| n == k));
+                env.extend(ready.env.iter().cloned());
+                let extras = || {
+                    if !begin.on_main() && begin.sources_kept(&worktree) {
+                        crate::project::fetch_extras(&worktree, from_clone, &env_for_git);
                     }
-                },
-            );
+                };
+                let fresh = crate::mainline::fresh_dir(&c.run_id);
+                let done = begin.prepare(&clone, &worktree, &fresh, || {
+                    extras();
+                    crate::project::run_setup(&c.run_id, &worktree, &p.setup, &env)
+                });
+                let changed = begin.changed(&worktree, &p.setup);
+                if !begin.on_main() {
+                    // For what this work adds, when Claude's sandbox can't.
+                    ready.again = true;
+                    again = Some(crate::again::Again {
+                        run_id: c.run_id.clone(),
+                        clone: clone.clone(),
+                        copy: worktree.clone(),
+                        origin: begin.origin.clone(),
+                        base: b.base_sha.clone(),
+                        command: p.setup.clone(),
+                        env,
+                        files: theirs
+                            .clone()
+                            .filter(|_| theirs_ok)
+                            .map(|t| (t, ready.brought.clone())),
+                        changed: changed.clone(),
+                        sources: begin.sources_kept(&worktree),
+                        scratch: home::work_dir().join(".scratch").join(&c.run_id),
+                        done: Mutex::new(None),
+                    });
+                }
+                match done {
+                    Ok(Some(r)) => {
+                        extras();
+                        if !begin.on_main() {
+                            let files = crate::again::listed(&(changed.0.clone(), 0), 120);
+                            ready.used.notes.push(if files.is_empty() {
+                                "Setup ran with the default branch's files. This work changes nothing about what is installed.".into()
+                            } else {
+                                format!("Setup ran with the default branch's files. This work changes {files}, so Claude installs what's missing in its sandbox.")
+                            });
+                            ready.to_install = files;
+                        }
+                        r
+                    }
+                    Ok(None) => not_run(
+                        "not run: the runner couldn't check which files are the default branch's",
+                    ),
+                    Err(_) => {
+                        cleanup(&worktree);
+                        let e = End::new(Outcome::Failed, "R-WORKTREE", None);
+                        finish(ctx, c, shared, &e);
+                        return e;
+                    }
+                }
+            };
+            ready.used.setup = Some(run);
         }
     }
     // The run page says where the round works from the start.
@@ -1105,27 +1369,53 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let own_pick = if plan_round {
         Default::default()
     } else {
-        ctx.person
+        // A repository with nothing saved uses the person's own skills,
+        // helper agents and CLAUDE.md, but what they turned off.
+        let saved = ctx
+            .person
             .setup
-            .get(&b.repo)
-            .cloned()
-            .map(|mut p| {
-                p.mcp.clear();
-                p
-            })
-            .unwrap_or_default()
+            .iter()
+            .find(|(r, _)| r.eq_ignore_ascii_case(&b.repo))
+            .map(|(_, p)| p.clone());
+        let mut p = match (saved, &ctx.person.setup_off) {
+            (Some(p), Some(off)) if p.adds => p.joined(&setup::default_pick(off)),
+            (Some(p), _) => p,
+            (None, Some(off)) => setup::default_pick(off),
+            (None, None) => Default::default(),
+        };
+        p.mcp.clear();
+        p
     };
     let own = if own_pick.is_empty() {
         setup::Mirrored::default()
     } else {
         let (run_allow, _) = profile::command_rules(&prof.limits.commands);
+        let models: Vec<String> = std::iter::once(&prof.limits.model)
+            .chain(&prof.limits.fallback_models)
+            .filter(|m| !m.is_empty())
+            .cloned()
+            .collect();
         setup::mirror(
             &run_dir,
             &b.repo,
             &own_pick,
             &ctx.team.own_setup,
             &run_allow,
+            &models,
         )
+    };
+    // Where package managers keep what the session downloads.
+    let caches = match &again {
+        None => None,
+        Some(a) => match profile::caches(&a.scratch) {
+            Ok(dir) => Some(dir),
+            Err(_) => {
+                cleanup(&worktree);
+                let e = End::new(Outcome::NotReady, "R-DISK", None);
+                finish(ctx, c, shared, &e);
+                return e;
+            }
+        },
     };
     let run_settings = if plan_round {
         profile::with_asks(prof.plan_settings(), &[])
@@ -1139,6 +1429,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
         mine.apply(&mut s);
         crate::project::apply_settings(&mut s, &worktree, &ready);
+        if let Some(dir) = &caches {
+            profile::with_caches(&mut s, dir);
+        }
         // Permission asks: what the rules don't settle is put to the
         // person, with their own hosts for this repository allowed.
         let removed: Vec<String> = ctx
@@ -1230,6 +1523,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             my_db: my_db.clone(),
             local: local.clone(),
             asker: Some(asker.clone()),
+            again: again.map(Arc::new),
+            plan: plan_round,
         },
     );
     if bridge.is_err() {
@@ -1241,6 +1536,26 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
 
     // Claude.
     let Some(bin) = claude::bin() else {
+        cleanup(&worktree);
+        let mut e = End::new(Outcome::NotReady, "R-CLAUDE-MISSING", None);
+        e.readiness = Some(Readiness::ClaudeMissing);
+        finish(ctx, c, shared, &e);
+        return e;
+    };
+    crate::runs::preparing(&c.run_id, "Starting Claude");
+    // Which program that is, asked away from the copy.
+    let path = ready
+        .env
+        .iter()
+        .chain(&claude_env)
+        .find(|(k, _)| k == "PATH");
+    let path = path.map(|(_, v)| v.clone()).unwrap_or_default();
+    let Some(program) = claude::program(&bin, &path) else {
+        crate::runlog::write(
+            &c.run_id,
+            "start",
+            "Your version manager didn't say which claude it starts. Nothing ran.",
+        );
         cleanup(&worktree);
         let mut e = End::new(Outcome::NotReady, "R-CLAUDE-MISSING", None);
         e.readiness = Some(Readiness::ClaudeMissing);
@@ -1268,7 +1583,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             .as_ref()
             .map(|l| l.label.clone())
             .unwrap_or_default();
-        prompt::build_plan(b, &label, &ticket)
+        let mut text = prompt::build_plan(b, &label, &ticket);
+        if others > 0 {
+            text.push_str("\nThe other repositories are copied in while you start. One that isn't in the folder yet may come in the next minutes: begin with the ticket's repository and look again when you need it.\n");
+        }
+        text
     } else {
         let mut text = prompt::build(b) + &own.prompt_tail(&b.team_rules);
         if choice.is_some() {
@@ -1295,15 +1614,29 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // Stream-json input: the prompt is the first turn and stdin stays
         // open for what people tell the run while it works (`steer_io`).
         let (args, line) = crate::steer_io::args(args);
-        let mut cmd = Command::new(&bin);
-        cmd.args(args);
-        if !plan_round {
-            cmd.args(own.args()).args(mine.args());
-        }
+        let mut cmd = if b.check_only.is_some() {
+            // The work is written: no coding session, only what follows
+            // one. A shell that ends at once stands in for it.
+            let mut sh = Command::new("/bin/sh");
+            sh.args(["-c", ":"]);
+            sh
+        } else {
+            let mut claude = Command::new(&program[0]);
+            claude.args(&program[1..]).args(args);
+            if !plan_round {
+                let (args, out) = mine.args_now(&cwd);
+                for (name, why) in out {
+                    crate::runlog::write(&c.run_id, "mcp", &format!("{name} was left out: {why}"));
+                }
+                claude.args(own.args()).args(args);
+            }
+            claude
+        };
         cmd.current_dir(&cwd)
             .env_clear()
             .envs(claude_env.clone())
             .envs(ready.env.iter().cloned())
+            .envs(caches.iter().flat_map(|d| profile::cache_env(d)))
             .envs(crate::project::git_env(true))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1379,12 +1712,24 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         base_sha: b.base_sha.clone(),
         ticket_key: b.ticket_key.clone(),
         written: 0,
+        interrupted: false,
         pending: None,
+        parts: part_copies
+            .borrow()
+            .iter()
+            .map(|p| PartCopy {
+                repo: p.repo.clone(),
+                worktree: p.worktree.to_string_lossy().into(),
+                base_sha: p.base_sha.clone(),
+            })
+            .collect(),
     };
     write_journal(&journal);
 
     let mut parser = stream::Parser::new(&cwd, &home::user_home());
-    let mut own_usage = setup::Usage::default();
+    let mut own_usage = setup::Usage::of(own.plugin_dir.as_deref());
+    // What `coderhelm watch` shows of the round, as it goes.
+    let mut live = crate::runs::Live::default();
     let started = Instant::now();
     let mut last_progress = Instant::now();
     let wall = Duration::from_secs(u64::from(b.limits.wall_minutes.max(1)) * 60);
@@ -1400,10 +1745,18 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // The turns sent to the session: the prompt, then people's messages.
     let mut turns = crate::steer_io::Turns::default();
     turns.prompt();
+    // Time the session waited for the person after an interrupt: none of it
+    // counts against the round's limits.
+    let mut waited = Duration::ZERO;
+    let mut waits_since: Option<Instant> = None;
+    let mut interrupt_sent: Option<Instant> = None;
+    // How the last turn ended, while something sent wasn't echoed yet.
+    let mut turn_end = None;
+    crate::orders::clear(&c.run_id);
 
     loop {
         let minutes = (started.elapsed().as_secs() / 60) as u32;
-        match line_rx.recv_timeout(Duration::from_millis(500)) {
+        match line_rx.recv_timeout(Duration::from_millis(200)) {
             Ok(line) => {
                 match turns.on_line(&line) {
                     crate::steer_io::Heard::Close => {
@@ -1425,6 +1778,24 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                             },
                         );
                     }
+                    crate::steer_io::Heard::Interrupted => {
+                        waits_since = Some(Instant::now());
+                        asks_waiting = 0;
+                        shared.interrupted.store(true, Ordering::SeqCst);
+                        journal.interrupted = true;
+                        write_journal(&journal);
+                        // The work so far is sent before anything else.
+                        shared.checkpoint_now.store(true, Ordering::SeqCst);
+                        crate::runs::update(&c.run_id, |e| {
+                            e.state = "interrupted".into();
+                            e.action.clear();
+                        });
+                        crate::runlog::write(
+                            &c.run_id,
+                            "interrupt",
+                            "Interrupted. Its work is kept; it waits for you",
+                        );
+                    }
                     crate::steer_io::Heard::Nothing => {}
                 }
                 own_usage.feed(&line);
@@ -1433,7 +1804,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 for host in crate::asks::refused_hosts(&line) {
                     asker.learned_domain(&host, &refused_seen);
                 }
-                for mut item in parser.feed(&line, minutes) {
+                let items = parser.feed(&line, minutes);
+                // A turn's end the session goes on from isn't the round's.
+                if !turns.closed && !turns.waiting {
+                    turn_end = parser.result.take().or(turn_end);
+                }
+                for mut item in items {
                     if item.progress {
                         last_progress = Instant::now();
                     }
@@ -1451,6 +1827,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     crate::runs::seen(&c.run_id, &item.summary);
                     ob.push(item.summary, item.urgent);
                 }
+                live.tell(
+                    &c.run_id,
+                    &parser.doing,
+                    parser.tokens_so_far(),
+                    parser.reread_so_far(),
+                );
                 if journal.session_id.is_empty() && !parser.session_id.is_empty() {
                     journal.session_id = parser.session_id.clone();
                     write_journal(&journal);
@@ -1491,22 +1873,81 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 mcp::Seen::Waiting(w) => match w {
                     crate::asks::Waiting::Asked(line) => {
                         asks_waiting += 1;
-                        crate::runs::update(&c.run_id, |e| e.state = "asking".into());
+                        crate::runs::update(&c.run_id, |e| {
+                            e.state = "asking".into();
+                            e.action = crate::runlog::clean(&line);
+                        });
                         log::event("ask", &[("run", &c.run_id), ("line", &line)]);
                     }
                     crate::asks::Waiting::Settled(_) => {
                         asks_waiting = asks_waiting.saturating_sub(1);
-                        if asks_waiting == 0 {
-                            crate::runs::update(&c.run_id, |e| e.state = "running".into());
+                        if asks_waiting == 0 && !turns.waiting {
+                            crate::runs::update(&c.run_id, |e| {
+                                e.state = "running".into();
+                                e.action.clear();
+                            });
                         }
                         last_progress = Instant::now();
                     }
                 },
+                mcp::Seen::Setup(r) => {
+                    last_progress = Instant::now();
+                    ready.used.setup = Some(r);
+                    ob.push(
+                        Summary::Project {
+                            used: Box::new(ready.used.clone()),
+                        },
+                        true,
+                    );
+                }
                 mcp::Seen::Asked(n) => {
                     asked = true;
                     asked_at.get_or_insert_with(Instant::now);
                     ob.push(Summary::Waiting { questions: n }, true);
                 }
+            }
+        }
+        // What the person at this machine told it, before the server does.
+        let mut at_once: Vec<String> = Vec::new();
+        for o in crate::orders::take(&c.run_id) {
+            let mut slot = input.lock().unwrap_or_else(|e| e.into_inner());
+            let open = !turns.closed && !asked;
+            match (o, slot.as_mut()) {
+                (crate::orders::Order::Interrupt, Some(stdin))
+                    if open && !turns.waiting && !turns.interrupting =>
+                {
+                    let id = format!("i-{:08x}", rand::random::<u32>());
+                    let line = crate::steer_io::interrupt_line(&id) + "\n";
+                    if stdin
+                        .write_all(line.as_bytes())
+                        .and_then(|_| stdin.flush())
+                        .is_ok()
+                    {
+                        turns.interrupting = true;
+                        interrupt_sent = Some(Instant::now());
+                        crate::runs::update(&c.run_id, |e| {
+                            e.action = "interrupting".into();
+                        });
+                    }
+                }
+                (crate::orders::Order::GoOn, Some(stdin)) if open && turns.waiting => {
+                    let line = runner_api::steer::prompt_line(crate::steer_io::GO_ON) + "\n";
+                    if stdin
+                        .write_all(line.as_bytes())
+                        .and_then(|_| stdin.flush())
+                        .is_ok()
+                    {
+                        turns.sent(Vec::new());
+                        crate::runlog::write(&c.run_id, "interrupt", "It goes on");
+                    }
+                }
+                (crate::orders::Order::Say { message, now }, _) => {
+                    if now {
+                        at_once.push(message.id.clone());
+                    }
+                    shared.hear(std::slice::from_ref(&*message));
+                }
+                _ => {}
             }
         }
         // What people told the run: one more user turn for the session,
@@ -1517,7 +1958,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             if let (Some(stdin), false) = (slot.as_mut(), turns.closed) {
                 let mut ids = Vec::new();
                 for m in &new {
-                    let line = runner_api::steer::input_line(m) + "\n";
+                    let mut line = runner_api::steer::input_line(m);
+                    let cuts = at_once.contains(&m.id) && !turns.waiting;
+                    if cuts {
+                        line = crate::steer_io::at_once(&line);
+                    }
+                    line.push('\n');
                     if stdin
                         .write_all(line.as_bytes())
                         .and_then(|_| stdin.flush())
@@ -1525,6 +1971,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     {
                         ids.push(m.id.clone());
                         turns.sent(vec![m.id.clone()]);
+                        turns.cutting |= cuts;
                         crate::runlog::write(
                             &c.run_id,
                             "said",
@@ -1555,9 +2002,21 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 }
             }
         }
+        // A turn was sent: the session works again.
+        if let (Some(since), false) = (waits_since, turns.waiting) {
+            waits_since = None;
+            waited += since.elapsed();
+            // The interrupted turn's end isn't the round's.
+            parser.result = None;
+            last_progress = Instant::now();
+            shared.interrupted.store(false, Ordering::SeqCst);
+            journal.interrupted = false;
+            write_journal(&journal);
+            crate::runs::update(&c.run_id, |e| e.state = "running".into());
+        }
         // Signals from the daemon.
         if let Some(sig) = shared.current() {
-            kill_group(&mut child);
+            kill_group(&mut child, grace(sig));
             stopped = Some(match sig {
                 Signal::EpochMoved => End::new(Outcome::Stopped, "R-EPOCH-MOVED", None),
                 Signal::Wipe => End::new(Outcome::Stopped, "R-WIPE", None),
@@ -1572,7 +2031,20 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             break;
         }
         // Local limits.
-        let lim = if started.elapsed() > wall {
+        if !turns.interrupting {
+            interrupt_sent = None;
+        }
+        let lim = if waits_since.is_some() {
+            None
+        } else if interrupt_sent.is_some_and(|t| t.elapsed() > UNANSWERED) {
+            // Claude Code didn't end the turn: its process ends instead. The
+            // work is sent and the run still waits for the person.
+            Some(End::new(
+                Outcome::Stopped,
+                "R-INTERRUPTED",
+                Some(UploadKind::Checkpoint),
+            ))
+        } else if started.elapsed().saturating_sub(waited) > wall {
             Some(End::new(
                 Outcome::Stopped,
                 "R-WALL-TIME",
@@ -1608,7 +2080,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 .and_then(disk_low_midrun)
         });
         if let Some(e) = lim {
-            kill_group(&mut child);
+            kill_group(&mut child, GRACE);
             stopped = Some(e);
             break;
         }
@@ -1648,11 +2120,16 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
         if asked_at.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
             // Claude should stop after `ask`; make sure it does.
-            kill_group(&mut child);
+            kill_group(&mut child, GRACE);
             break;
         }
         if eof {
             if let Ok(Some(_)) = child.try_wait() {
+                // Claude did nothing after its last turn: that turn's end
+                // is the round's, echoed or not.
+                if parser.result.is_none() && turns.over && !turns.waiting {
+                    parser.result = turn_end.take();
+                }
                 // The person's plan can't use this model: the next one.
                 let stderr_now = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let refused = parser.model_refused
@@ -1693,6 +2170,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                             journal.session_id.clear();
                             write_journal(&journal);
                             parser = stream::Parser::new(&cwd, &home::user_home());
+                            turn_end = None;
                             eof = false;
                             last_progress = Instant::now();
                             continue;
@@ -1704,7 +2182,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             }
             if asked {
                 // Claude should stop after `ask`; make sure it does.
-                kill_group(&mut child);
+                kill_group(&mut child, GRACE);
                 break;
             }
         }
@@ -1732,6 +2210,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
     }
     home::remove(&mcp::socket_path(&c.run_id));
+    // Only Claude reads the copied skills; a round kept to send later
+    // leaves none behind.
+    home::remove(&home::setup_dir().join(&c.run_id));
     if stopped.as_ref().is_some_and(|e| e.code == "R-HANDED-OVER") {
         // The copy and Claude's conversation are the person's now.
         let h = crate::handover::keep(
@@ -1745,7 +2226,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             ctx.team.keep_sessions,
         );
         ob.buffer.delete();
-        home::remove(&home::run_dir().join(&c.run_id));
+        home::remove_run_files(&c.run_id);
         home::remove(&home::runs_state_dir().join(&c.run_id));
         home::remove(&scratch);
         crate::handover::send_copy(&ctx.api, &ctx.device_id, &h);
@@ -1760,7 +2241,20 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     clean_session(&parser.session_id);
 
     let stderr = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut end = stopped.unwrap_or_else(|| natural_end(&parser, asked, &stderr));
+    crate::orders::clear(&c.run_id);
+    shared.interrupted.store(false, Ordering::SeqCst);
+    let mut end = stopped.unwrap_or_else(|| match b.check_only {
+        // No session ran: the check is what the round does.
+        Some(_) => End::new(Outcome::Done, "", Some(UploadKind::Final)),
+        // The session ended while it waited (the machine slept, Claude Code
+        // was closed): the work so far is sent, nothing failed.
+        None if turns.waiting => End::new(
+            Outcome::Stopped,
+            "R-INTERRUPTED",
+            Some(UploadKind::Checkpoint),
+        ),
+        None => natural_end(&parser, asked, &stderr),
+    });
     // Nothing of a copy whose git folders moved goes anywhere.
     if !matches!(end.code, "R-EPOCH-MOVED" | "R-WIPE") && crate::copies::any_moved(&run_root) {
         crate::runlog::write(
@@ -1782,6 +2276,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     if matches!(end.code, "R-EPOCH-MOVED" | "R-WIPE") {
         ob.buffer.delete();
+        if end.code == "R-EPOCH-MOVED" && !plan_round {
+            keep_unsent(&worktree);
+        }
         cleanup(&worktree);
         return end;
     }
@@ -1846,8 +2343,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     // The local self-review before the final upload: advisory, it never
     // changes what uploads.
+    let mut parts_reviewed: Vec<String> = Vec::new();
     let review_end = if review::should_review(end.upload, ctx.person.local_review)
         && end.outcome == Outcome::Done
+        // The change was reviewed; this round only brings the base in.
+        && merge.is_none()
     {
         shared.alive.store(true, Ordering::SeqCst);
         let token = shared
@@ -1858,7 +2358,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         let rules = review::fetch_rules(&ctx.api, &token);
         let stop = || shared.current().is_some();
         let rc = review::ReviewCtx {
-            claude: &bin,
+            claude: &program,
             runner_bin: &ctx.runner_bin,
             run_id: &c.run_id,
             worktree: &worktree,
@@ -1872,11 +2372,40 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         };
         let mut fix_parser = stream::Parser::new(&worktree, &home::user_home());
         let minutes = (started.elapsed().as_secs() / 60) as u32;
-        let r = review::run(&rc, rules, &mut |l: &str| {
+        let r = review::run(&rc, rules.clone(), &mut |l: &str| {
             for item in fix_parser.feed(l, minutes) {
                 ob.push(item.summary, item.urgent);
             }
         });
+        // Each other repository the round changed, in its own copy.
+        for p in &b.parts {
+            let copies = part_copies.borrow();
+            let Some(copy) = copies.iter().find(|k| k.repo == p.repo) else {
+                continue;
+            };
+            let _ = git::commit_all(
+                &copy.worktree,
+                &format!("{}: finish the round", b.ticket_key),
+            );
+            if !crate::parts::changed(&copy.worktree, &p.base_sha) {
+                continue;
+            }
+            let part = crate::parts::brief_of(b, p);
+            let rc = review::ReviewCtx {
+                worktree: &copy.worktree,
+                brief: &part,
+                env: profile::claude_env(&ctx.cfg),
+                ..rc
+            };
+            let end = review::run(&rc, rules.clone(), &mut |l: &str| {
+                for item in fix_parser.feed(l, minutes) {
+                    ob.push(item.summary, item.urgent);
+                }
+            });
+            if matches!(end, review::ReviewEnd::Reviewed(_)) {
+                parts_reviewed.push(p.repo.clone());
+            }
+        }
         shared.alive.store(false, Ordering::SeqCst);
         log::event(
             "local_review",
@@ -1896,6 +2425,100 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         review::ReviewEnd::Skipped("R-REVIEW-OFF")
     };
     end.upload = review::upload_after_review(end.upload, &review_end);
+    // The same commands CI runs, in a fresh copy of the finished change,
+    // with a fix session for what fails (`recheck`). Advisory as well: CI
+    // on the pull request decides.
+    // A round across several repositories checks each in its own copy.
+    let mut rechecked = None;
+    let mut parts_rechecked: Vec<(String, runner_api::recheck::Recheck)> = Vec::new();
+    if end.upload == Some(UploadKind::Final) && end.outcome == Outcome::Done {
+        let mut fix_parser = stream::Parser::new(&worktree, &home::user_home());
+        let minutes = (started.elapsed().as_secs() / 60) as u32;
+        let copies = part_copies.borrow();
+        let mut asked: Vec<(runner_api::run::Brief, &Path)> = vec![(b.clone(), worktree.as_path())];
+        for p in &b.parts {
+            if let Some(copy) = copies.iter().find(|k| k.repo == p.repo) {
+                asked.push((crate::parts::brief_of(b, p), copy.worktree.as_path()));
+            }
+        }
+        shared.alive.store(true, Ordering::SeqCst);
+        crate::runs::update(&c.run_id, |e| e.state = "checking".into());
+        for (one, dir) in &asked {
+            let Some(ask) = &one.recheck else { continue };
+            let _ = git::commit_all(dir, &format!("{}: finish the round", b.ticket_key));
+            // A repository the round left alone has nothing to check.
+            if multi && !crate::parts::changed(dir, &one.base_sha) {
+                continue;
+            }
+            let stop = || shared.current().is_some();
+            let rc = review::ReviewCtx {
+                claude: &program,
+                runner_bin: &ctx.runner_bin,
+                run_id: &c.run_id,
+                worktree: dir,
+                run_dir: &run_dir,
+                prof: &prof,
+                settings_file: &settings_file,
+                env: profile::claude_env(&ctx.cfg),
+                brief: one,
+                stop: &stop,
+                low_priority: ctx.person.low_priority,
+            };
+            let _ = home::private_dir(&scratch);
+            let mut env = ready.env.clone();
+            env.extend(crate::project::git_env(false));
+            let r = crate::recheck::run(
+                one,
+                ask,
+                dir,
+                &stop,
+                &mut |copy, cmd| {
+                    let r = crate::recheck::sandboxed(copy, &scratch, &one.base_sha, &env, cmd);
+                    crate::runlog::write(
+                        &c.run_id,
+                        "check",
+                        &match &r {
+                            Ok(x) => format!("{cmd}: exit {} in a fresh copy", x.exit),
+                            Err(why) => format!("{cmd}: not run, {why}"),
+                        },
+                    );
+                    r
+                },
+                &mut |text| {
+                    let args = rc.prof.args(
+                        rc.settings_file,
+                        &run_dir.join("mcp.json"),
+                        crate::recheck::FIX_LINE,
+                    );
+                    let _ = review::session(&rc, args, text, rv_minutes(), &mut |l: &str| {
+                        for item in fix_parser.feed(l, minutes) {
+                            ob.push(item.summary, item.urgent);
+                        }
+                    });
+                },
+            );
+            let Some(mut r) = r else { continue };
+            r.reviewed = if one.repo == b.repo {
+                matches!(review_end, review::ReviewEnd::Reviewed(_))
+            } else {
+                parts_reviewed.contains(&one.repo)
+            };
+            r.description = match &b.check_only {
+                Some(k) => k.description.clone(),
+                None => runner_api::recheck::description_of(&parser.result_text),
+            };
+            let r = r.clean();
+            if one.repo == b.repo {
+                rechecked = Some(r);
+            } else {
+                parts_rechecked.push((one.repo.clone(), r));
+            }
+        }
+        shared.alive.store(false, Ordering::SeqCst);
+    }
+    if own_usage.listed {
+        crate::own_mcp::keep_states(&mine.servers, &own_usage.failed);
+    }
     let own_items = own_evidence::items(
         c.round,
         match &review_end {
@@ -1932,12 +2555,19 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // Each other repository's work first, then the round's own,
         // which lands them all.
         let parts_sent = if multi && kind == UploadKind::Final {
-            upload_parts(ctx, c, shared, &part_copies.borrow(), &mut ob)
+            upload_parts(
+                ctx,
+                c,
+                shared,
+                &part_copies.borrow(),
+                &parts_rechecked,
+                &mut ob,
+            )
         } else {
             Ok(Some(0))
         };
         let own = match parts_sent {
-            Ok(Some(n)) => upload_work(ctx, c, shared, &worktree, &mut ob, kind, n > 0),
+            Ok(Some(n)) => upload_work(ctx, c, shared, &worktree, &mut ob, kind, n > 0, rechecked),
             // A part the gate refused: nothing of the round lands.
             Ok(None) => Ok(Some(Verdict::Refused)),
             Err(e) => Err(e),
@@ -1947,11 +2577,16 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 end = End::new(Outcome::Failed, "R-UPLOAD-REFUSED", None);
             }
             Ok(None) if kind == UploadKind::Final => {
+                // Changes that couldn't be committed are still changes.
+                if git::uncommitted(&worktree) {
+                    keep_unsent(&worktree);
+                }
                 end = End::new(Outcome::Failed, "R-NO-CHANGES", None);
             }
             Ok(_) => {}
             Err(ApiError::EpochMoved) | Err(ApiError::Wipe(_)) => {
                 ob.buffer.delete();
+                keep_unsent(&worktree);
                 cleanup(&worktree);
                 return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
             }
@@ -2022,6 +2657,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         cleanup(&worktree);
     }
     end
+}
+
+/// How long a session that fixes what the re-check found may take.
+fn rv_minutes() -> u64 {
+    runner_api::review::FIX_MINUTES
 }
 
 /// The hosts the person lets runs reach for `repo` on this machine.
@@ -2111,8 +2751,90 @@ fn services_for(
 }
 
 #[cfg(test)]
+#[path = "run_rounds.rs"]
+mod rounds;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Starts `script` in its own group and waits until it said its line.
+    fn group(script: &str) -> (Child, i32) {
+        use std::io::BufRead;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        (child, line.trim().parse().unwrap())
+    }
+
+    /// Whether `pid` is gone within a few seconds.
+    fn gone(pid: i32) -> bool {
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            // SAFETY: signal 0 only asks whether the process is there.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn a_stop_ends_a_process_that_will_not_end_and_all_it_started() {
+        // Neither the process nor what it started listens to the first ask.
+        let (mut child, started) =
+            group("trap '' TERM; sleep 60 >/dev/null & echo $!; while :; do sleep 1; done");
+        let from = Instant::now();
+        kill_group(&mut child, Duration::from_millis(300));
+        assert!(from.elapsed() < Duration::from_secs(5));
+        assert!(gone(started));
+
+        // The process ends when asked; what it started doesn't.
+        let (mut child, started) =
+            group("(trap '' TERM; exec sleep 60) >/dev/null & p=$!; sleep 0.3; echo $p; wait");
+        let from = Instant::now();
+        kill_group(&mut child, Duration::from_secs(30));
+        assert!(from.elapsed() < Duration::from_secs(10));
+        assert!(gone(started));
+    }
+
+    #[test]
+    fn a_stop_leaves_a_claude_that_is_not_the_runs_alone() {
+        // Two programs named `claude`: the run's, and one a person has open.
+        let dir = std::env::temp_dir().join(format!("ch-two-claudes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("claude");
+        // A script of its own: some systems' `sleep` refuses another name.
+        std::fs::write(&bin, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+        let run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&bin, run).unwrap();
+        let open = || Command::new(&bin).process_group(0).spawn().unwrap();
+        let (mut theirs, mut ours) = (open(), open());
+        kill_group(&mut ours, Duration::from_millis(300));
+        let ended = ours.try_wait().unwrap().is_some();
+        std::thread::sleep(Duration::from_millis(300));
+        let survived = theirs.try_wait().unwrap().is_none();
+        let _ = theirs.kill();
+        let _ = theirs.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ended);
+        assert!(survived);
+    }
+
+    #[test]
+    fn a_person_who_stops_a_run_does_not_wait_long() {
+        assert_eq!(grace(Signal::Stop), STOP_GRACE);
+        assert_eq!(grace(Signal::EpochMoved), STOP_GRACE);
+        assert_eq!(grace(Signal::HandedOver), GRACE);
+    }
 
     fn feed(lines: &[&str]) -> stream::Parser {
         let mut p = stream::Parser::new(Path::new("/w"), Path::new("/h"));

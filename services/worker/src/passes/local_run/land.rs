@@ -12,6 +12,8 @@
 //! branch move. A first round goes on at the pull request gate, as a cloud
 //! run does; a fix round lands on the pull request through `round::land`.
 
+use std::collections::{BTreeMap, HashMap};
+
 use base64::Engine;
 use common::local_runs::api::machines::{Executor, LocalState, Moment, RouteReason};
 use common::local_runs::api::run::{Brief, RoundKind};
@@ -20,7 +22,7 @@ use common::local_runs::store::{state_str, Tables, Write};
 use common::local_runs::LandMessage;
 use tracing::{info, warn};
 
-use super::{n, now, s, tables};
+use super::{check_there, machine_checks, n, now, s, tables};
 use crate::clients::git_mode;
 use crate::clients::github::{GitEntry, GitHubClient};
 use crate::models::TicketMessage;
@@ -90,7 +92,9 @@ pub(crate) fn clean_message(message: &str) -> String {
 /// The landing may go on: the run's lease is still the machine's round
 /// that uploaded (its epoch and round).
 pub(crate) fn current(rec: &common::local_runs::store::RunRecord, m: &LandMessage) -> bool {
-    rec.lease.epoch == m.epoch && rec.round == m.round
+    // The cloud's checks of an earlier round's work: the machine may have
+    // taken the round after it, so only the epoch says.
+    rec.lease.epoch == m.epoch && (rec.round == m.round || !m.cloud.is_empty())
 }
 
 /// Someone's commit identity: `(name, email)`.
@@ -238,6 +242,66 @@ pub(crate) async fn rebuild(
     Ok(head)
 }
 
+/// [`rebuild`] for the branch the work goes to, without the files that would
+/// take back a fix its pull request's checks needed: those stay as they are
+/// there. Answers the new head and, when any was left out, the sentence
+/// that says so.
+pub(crate) async fn rebuild_kept(
+    github: &GitHubClient,
+    kind: RoundKind,
+    (owner, repo, branch): (&str, &str, &str),
+    base_sha: &str,
+    commits: &[AcceptedCommit],
+    (author, committer): (&Identity, &Identity),
+) -> Result<(String, String), String> {
+    use crate::passes::green_fix::{left_out, left_out_note, Hold};
+    let sha = rebuild(github, owner, repo, base_sha, commits, author, committer).await?;
+    let hold = match kind {
+        // What a person asked for is theirs to decide.
+        RoundKind::HumanReview => return Ok((sha, String::new())),
+        RoundKind::CiFix => Hold::Tests,
+        _ => Hold::Fixes,
+    };
+    if branch.is_empty() {
+        return Ok((sha, String::new()));
+    }
+    let kept = left_out(github, hold, (owner, repo, branch), &sha).await?;
+    if kept.is_empty() {
+        return Ok((sha, String::new()));
+    }
+    let commits = with_files(commits, &kept);
+    let sha = rebuild(github, owner, repo, base_sha, &commits, author, committer).await?;
+    Ok((sha, left_out_note(&kept)))
+}
+
+/// `commits` with each of `files` as given wherever they write it, and in
+/// the last one when none does.
+fn with_files(commits: &[AcceptedCommit], files: &[(String, String)]) -> Vec<AcceptedCommit> {
+    let mut out = commits.to_vec();
+    for (path, text) in files {
+        let text = base64::engine::general_purpose::STANDARD.encode(text);
+        let mut there = false;
+        for f in out.iter_mut().flat_map(|c| c.files.iter_mut()) {
+            if f.path == *path {
+                if f.mode.is_empty() {
+                    f.mode = git_mode::FILE.to_string();
+                }
+                f.content_b64 = Some(text.clone());
+                there = true;
+            }
+        }
+        if let (false, Some(last)) = (there, out.last_mut()) {
+            last.files
+                .push(common::local_runs::api::upload::FileChange {
+                    path: path.clone(),
+                    mode: git_mode::FILE.to_string(),
+                    content_b64: Some(text),
+                });
+        }
+    }
+    out
+}
+
 /// Every path the commits touch.
 pub(crate) fn touched(commits: &[AcceptedCommit]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -247,11 +311,6 @@ pub(crate) fn touched(commits: &[AcceptedCommit]) -> Vec<String> {
         }
     }
     out
-}
-
-/// The folder of a path ("" at the root).
-fn dir_of(path: &str) -> &str {
-    path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
 }
 
 /// The sandbox, as every check build of the run uses it.
@@ -289,9 +348,43 @@ async fn allowed(
     )
 }
 
-/// The lockfiles in `folders` written again by their own managers in the
-/// sandbox, committed by CoderHelm on `sha`. Answers the new head (`sha`
-/// when nothing changed) and what happened, in a line.
+/// The lockfiles the machine wrote for `tools`, once every line they add is
+/// what the public registry publishes (`lock_check`): code and lookups, no
+/// model and no sandbox. `Err` says why they are written again here.
+async fn from_the_machine(
+    state: &WorkerState,
+    github: &GitHubClient,
+    ticket: &TicketMessage,
+    sha: &str,
+    tools: &[common::upgrade_notes::LockTool],
+    wrote: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, String> {
+    use common::local_runs::lock_check;
+    let mut out = Vec::new();
+    for t in tools {
+        let new = wrote
+            .get(&t.lockfile)
+            .ok_or_else(|| format!("the machine didn't write {}", t.lockfile))?;
+        let base = github
+            .read_file(&ticket.repo_owner, &ticket.repo_name, &t.lockfile, sha)
+            .await
+            .map_err(|_| format!("{} couldn't be read", t.lockfile))?;
+        let needs = lock_check::needs(&t.lockfile, &base, new)
+            .map_err(|why| format!("{} can't be checked by code: {why}", t.lockfile))?;
+        lock_check::verify(&state.http, &lock_check::Registries::default(), &needs)
+            .await
+            .map_err(|why| format!("{} wasn't taken: {why}", t.lockfile))?;
+        if *new != base {
+            out.push((t.lockfile.clone(), new.clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// The lockfiles of the manifests that changed in `folders`: the machine's
+/// own when code can check them (`from_the_machine`), else written again by
+/// their managers in the sandbox; committed by CoderHelm on `sha`. Answers
+/// the new head (`sha` when nothing changed) and what happened, in a line.
 #[allow(clippy::too_many_arguments)]
 async fn regenerate(
     state: &WorkerState,
@@ -301,6 +394,7 @@ async fn regenerate(
     sha: &str,
     changed: &[String],
     folders: &[String],
+    wrote: &BTreeMap<String, String>,
 ) -> (String, String) {
     let (owner, repo) = (&ticket.repo_owner, &ticket.repo_name);
     if folders.is_empty() {
@@ -321,10 +415,42 @@ async fn regenerate(
     };
     let tools: Vec<_> = crate::passes::generators::lockfiles_to_repair(&tree, changed)
         .into_iter()
-        .filter(|t| folders.iter().any(|f| f == dir_of(&t.lockfile)))
+        .filter(|t| {
+            folders
+                .iter()
+                .any(|f| common::local_runs::lock_check::covers(&t.lockfile, f))
+        })
         .collect();
     if tools.is_empty() {
         return (sha.to_string(), String::new());
+    }
+    match from_the_machine(state, github, ticket, sha, &tools, wrote).await {
+        Ok(files) if files.is_empty() => return (sha.to_string(), String::new()),
+        Ok(files) => {
+            let names: Vec<String> = files.iter().map(|(p, _)| format!("`{p}`")).collect();
+            return commit_lockfiles(
+                github,
+                owner,
+                repo,
+                sha,
+                files,
+                &Default::default(),
+                format!(
+                    "{} from the machine, each new package checked against the public registry",
+                    names.join(", ")
+                ),
+            )
+            .await;
+        }
+        Err(why) => {
+            in_the_cloud(
+                state,
+                &ticket.team_id,
+                run_id,
+                &format!("In CoderHelm's cloud: writing the lockfiles again, because {why}."),
+            )
+            .await;
+        }
     }
     let cmd = common::lockfile_sync::repair_command(&tools);
     let full = format!("{owner}/{repo}");
@@ -382,6 +508,20 @@ async fn regenerate(
     // The modes the build left (`git_mode::archive_sources`): a file it
     // left executable is written executable.
     let modes = git_mode::archive_sources(&o.executable);
+    commit_lockfiles(github, owner, repo, sha, files, &modes, rep.note()).await
+}
+
+/// Commits lockfiles on `sha` as CoderHelm; answers the new head with
+/// `said`, or `sha` with why it wasn't written.
+async fn commit_lockfiles(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    sha: &str,
+    files: Vec<(String, String)>,
+    modes: &HashMap<String, GitEntry>,
+    said: String,
+) -> (String, String) {
     let mut entries = Vec::new();
     for (path, content) in files {
         let mode = modes
@@ -415,7 +555,7 @@ async fn regenerate(
     }
     .await;
     match written {
-        Ok(head) => (head, rep.note()),
+        Ok(head) => (head, said),
         Err(e) => (
             sha.to_string(),
             format!("the lockfile commit wasn't written ({e})"),
@@ -506,6 +646,46 @@ async fn check(
     }
 }
 
+/// The step of a machine's run the cloud still does, as the run's log says
+/// it.
+pub(crate) const CONFLICT_HERE: &str =
+    "In CoderHelm's cloud: settling the conflict with the base branch, because no machine can take it now.";
+
+pub(crate) async fn in_the_cloud(state: &WorkerState, team: &str, run_id: &str, line: &str) {
+    crate::passes::add_progress_note(state, team, run_id, line).await;
+}
+
+/// Why the cloud runs the checks on landed work, or `None` when the
+/// machine's own are enough.
+pub(crate) fn cloud_checks(sent: bool, cloud_recheck: Option<bool>) -> Option<&'static str> {
+    match (sent, cloud_recheck) {
+        (false, _) => Some(
+            "this runner doesn't check in a fresh copy yet, and an update does it on the machine",
+        ),
+        (true, Some(true)) => Some("your team has \"Check again in the cloud\" on"),
+        (true, None) => Some("the team's settings couldn't be read"),
+        (true, Some(false)) => None,
+    }
+}
+
+async fn again_here(state: &WorkerState, team: &str, sent: bool) -> Option<&'static str> {
+    let on = match sent {
+        true => super::team_policy(state, team)
+            .await
+            .map(|p| p.local_runs.cloud_recheck),
+        false => None,
+    };
+    cloud_checks(sent, on)
+}
+
+/// Why the machine's results don't stand for work that landed without some
+/// of its changes (`rebuild_kept`), and `why` it didn't check again.
+fn other_code(why: &str) -> String {
+    format!(
+        "some of the machine's changes were left out, so this isn't the code it checked, and {why}"
+    )
+}
+
 /// The trust a verdict gives the landed work; `Err` with why when red.
 pub(crate) fn trust_of(v: &common::push_gate::Verdict) -> Result<&'static str, String> {
     use common::push_gate::Verdict;
@@ -517,7 +697,7 @@ pub(crate) fn trust_of(v: &common::push_gate::Verdict) -> Result<&'static str, S
 }
 
 /// `LocalLand`.
-pub(crate) async fn run(state: &WorkerState, m: LandMessage) -> Result<(), BoxError> {
+pub(crate) async fn run(state: &WorkerState, mut m: LandMessage) -> Result<(), BoxError> {
     let t = tables(state);
     let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
     let Some(rec) = t.run_local(team, run_id).await? else {
@@ -550,7 +730,34 @@ pub(crate) async fn run(state: &WorkerState, m: LandMessage) -> Result<(), BoxEr
         }
     }
     let epoch = m.epoch + 1;
-    let landed = land(state, &t, &m, &rec).await;
+    // A round that only checked: what the gate flagged in the work it
+    // checked still holds.
+    let first = check_there::first_landing(&t, team, run_id, m.round).await;
+    for f in first.iter().flat_map(|l| &l.flags) {
+        if !m.flags.contains(f) {
+            m.flags.push(f.clone());
+        }
+    }
+    let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
+    let mut landed = land(state, &t, &m, &rec).await;
+    if let Ok(Some(ask)) = &landed {
+        let _ = t.delete_work(team, &rec.person, run_id).await;
+        match check_there::offer(state, &t, &m, &rec, ask).await {
+            Ok(()) => {
+                let _ = t.release(team, run_id, LAND_HOLDER, epoch, &[]).await;
+                return Ok(());
+            }
+            Err(e) => {
+                warn!(run_id, error = %e, "Local runs: the machine wasn't asked to check again");
+                check_there::settled(&t, team, run_id, m.round + 1).await;
+                let here = LandMessage {
+                    cloud: "it couldn't be asked to check again".into(),
+                    ..m.clone()
+                };
+                landed = land(state, &t, &here, &rec).await;
+            }
+        }
+    }
     // The landing's lease ends here, whatever happened.
     let _ = t.release(team, run_id, LAND_HOLDER, epoch, &[]).await;
     let _ = t.delete_work(team, &rec.person, run_id).await;
@@ -558,7 +765,13 @@ pub(crate) async fn run(state: &WorkerState, m: LandMessage) -> Result<(), BoxEr
     // local hand-off skips the cloud's end-of-run extraction, so it happens
     // here once the work has passed CoderHelm's own checks.
     if landed.is_ok() {
+        if let Some(l) = &first {
+            super::brain::learn_from_round(state, &t, team, run_id, l.round).await;
+        }
         super::brain::learn_from_round(state, &t, team, run_id, m.round).await;
+    }
+    if first.is_some() {
+        check_there::settled(&t, team, run_id, m.round).await;
     }
     if let Err(why) = landed {
         warn!(run_id, why = %why, "Local runs: the round didn't land; the cloud goes on");
@@ -598,7 +811,7 @@ async fn land(
     t: &Tables,
     m: &LandMessage,
     rec: &common::local_runs::store::RunRecord,
-) -> Result<(), String> {
+) -> Result<Option<check_there::Ask>, String> {
     let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
     let accepted: Accepted = t
         .blob(&m.upload_key)
@@ -630,23 +843,31 @@ async fn land(
         return land_parts(
             state, t, m, rec, &ticket, &brief, accepted, &github, &person, &author, &committer,
         )
-        .await;
+        .await
+        .map(|()| None);
+    }
+    if brief.kind == RoundKind::Conflict {
+        return land_merge(state, t, m, &ticket, &brief, &accepted, &github, &person)
+            .await
+            .map(|()| None);
     }
     let base = if accepted.base_sha.is_empty() {
         brief.base_sha.clone()
     } else {
         accepted.base_sha.clone()
     };
-    let sha = rebuild(
-        &github,
-        &owner,
-        &repo,
-        &base,
-        &accepted.commits,
-        &author,
-        &committer,
-    )
-    .await?;
+    let to = match brief.kind {
+        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix => "local_pr_branch",
+        _ => "local_branch",
+    };
+    let to = rec_text(state, team, run_id, to).await;
+    let on = (owner.as_str(), repo.as_str(), to.as_str());
+    let who = (&author, &committer);
+    let (sha, left) = rebuild_kept(&github, brief.kind, on, &base, &accepted.commits, who).await?;
+    // Said once, at the first landing.
+    if !left.is_empty() && m.cloud.is_empty() {
+        crate::passes::add_progress_note(state, team, run_id, &left).await;
+    }
     let hidden = format!("local/{run_id}");
     github
         .set_hidden_ref(&owner, &repo, &hidden, &sha)
@@ -661,14 +882,66 @@ async fn land(
         &sha,
         &changed,
         &m.regenerate,
+        &accepted.lockfiles,
     )
     .await;
     let _ = github.set_hidden_ref(&owner, &repo, &hidden, &sha).await;
-    let (verdict, _output) = check(state, &github, &ticket, run_id, &sha, changed).await;
-    let trust = trust_of(&verdict)?;
-    let gate_json = serde_json::to_string(&m.flags).unwrap_or_default();
     let label = super::person_label(&person);
+    // Checked on the machine in a fresh copy: no sandbox here, the
+    // repository's CI decides (`machine_checks`). The team's "Check again
+    // in the cloud", or a runner that sent no re-check, runs it here.
+    let mut again = again_here(state, team, accepted.recheck.is_some())
+        .await
+        .map(str::to_string);
+    // The machine checked other code: it checks this first, when it can.
+    if again.is_none() && !(left.is_empty() && m.cloud.is_empty()) {
+        let there = match m.cloud.is_empty() {
+            true => check_there::machine(state, t, team, rec, &brief).await,
+            false => Err(m.cloud.as_str()),
+        };
+        match there {
+            Ok(device) => {
+                return Ok(Some(check_there::Ask {
+                    commit: sha,
+                    description: accepted.recheck.map(|r| r.description).unwrap_or_default(),
+                    files: changed,
+                    device,
+                }))
+            }
+            Err(why) => again = Some(other_code(why)),
+        }
+    }
+    let kept = accepted
+        .recheck
+        .clone()
+        .filter(|_| again.is_none())
+        .map(|recheck| machine_checks::Kept {
+            person: label.clone(),
+            recheck,
+        });
+    let trust = match &kept {
+        Some(k) => {
+            machine_checks::keep(state, team, run_id, k).await?;
+            machine_checks::TRUST
+        }
+        None => {
+            if let Some(why) = again {
+                crate::passes::add_progress_note(
+                    state,
+                    team,
+                    run_id,
+                    &format!("In CoderHelm's cloud: running the checks, because {why}."),
+                )
+                .await;
+            }
+            let (verdict, _output) = check(state, &github, &ticket, run_id, &sha, changed).await;
+            trust_of(&verdict)?
+        }
+    };
+    let gate_json = serde_json::to_string(&m.flags).unwrap_or_default();
     let mut sets = vec![
+        // The round's work is on its branch: nothing kept waits for it.
+        ("local_checkpoint", s("")),
         ("local_state", s(state_str(LocalState::Pushed))),
         ("local_trust", s(trust)),
         ("local_gate", s(&gate_json)),
@@ -750,14 +1023,14 @@ async fn land(
                         .unwrap_or_default();
                     super::fix_route::landed(state, team, run_id, m.round, &label, &head, &message)
                         .await;
-                    Ok(())
+                    Ok(None)
                 }
                 crate::passes::round::Landed::Nothing => {
                     sets.push(("local_fix_pending", s("")));
                     t.set_run(team, run_id, &sets).await?;
                     crate::passes::round::clear(state, team, run_id).await;
                     super::fix_route::landed(state, team, run_id, m.round, &label, "", "").await;
-                    Ok(())
+                    Ok(None)
                 }
                 crate::passes::round::Landed::Refused(why) => Err(why),
             }
@@ -796,7 +1069,10 @@ async fn land(
                 state,
                 team,
                 run_id,
-                &format!("{label}'s machine finished the work; CoderHelm checked it again and opens the pull request."),
+                &match &kept {
+                    Some(k) => machine_checks::note(k),
+                    None => format!("{label}'s machine finished the work; CoderHelm checked it again and opens the pull request."),
+                },
             )
             .await;
             let usage = crate::models::TokenUsage::default();
@@ -813,9 +1089,113 @@ async fn land(
                 true,
             )
             .await
+            .map(|_| None)
             .map_err(|e| e.to_string())
         }
     }
+}
+
+/// The landing of a conflict round: CoderHelm makes the merge commit
+/// itself, from both sides and the files the machine settled, each held to
+/// the checks any merge passes (`pr::Overlap::Settled`). No sandbox and no
+/// model; the repository's CI runs on the new head.
+#[allow(clippy::too_many_arguments)]
+async fn land_merge(
+    state: &WorkerState,
+    t: &Tables,
+    m: &LandMessage,
+    ticket: &TicketMessage,
+    brief: &Brief,
+    accepted: &Accepted,
+    github: &GitHubClient,
+    person: &super::Member,
+) -> Result<(), String> {
+    use crate::passes::pr::{resolve_conflicts, Overlap, Settled};
+    let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
+    let ask = brief
+        .fix
+        .as_ref()
+        .and_then(|f| f.merge.as_ref())
+        .ok_or("the round's merge isn't in its brief")?;
+    let branch = rec_text(state, team, run_id, "local_pr_branch").await;
+    let (owner, repo) = (&ticket.repo_owner, &ticket.repo_name);
+    let head = github
+        .get_ref(owner, repo, &branch)
+        .await
+        .map_err(|e| format!("the pull request's branch wasn't read ({e})"))?;
+    if head != brief.base_sha {
+        return Err("the pull request got a new commit while the machine worked".into());
+    }
+    let mut files: Vec<Change> = Vec::new();
+    for c in &accepted.commits {
+        files.extend(decode(&c.files)?);
+    }
+    let mut msg = ticket.clone();
+    msg.continuation_run_id = Some(run_id.to_string());
+    // Never asked here; the merge's own bookkeeping names the run by it.
+    let provider = crate::agent::provider::ModelProvider::load_for_team(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut usage = crate::models::TokenUsage::default();
+    resolve_conflicts(
+        state,
+        &msg,
+        github,
+        &branch,
+        &provider,
+        &mut usage,
+        Overlap::Settled(&Settled {
+            base_sha: &ask.base_sha,
+            files: &files,
+            lockfiles: &accepted.lockfiles,
+        }),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let label = super::person_label(person);
+    t.set_run(
+        team,
+        run_id,
+        &[
+            ("local_state", s(state_str(LocalState::Pushed))),
+            ("local_landed_at", n(now())),
+            ("local_fix_pending", s("")),
+        ],
+    )
+    .await?;
+    crate::passes::round::clear(state, team, run_id).await;
+    let head = github
+        .get_ref(owner, repo, &branch)
+        .await
+        .unwrap_or_default();
+    super::fix_route::note_round(
+        state,
+        team,
+        run_id,
+        m.round,
+        &label,
+        &format!(
+            "merged `{}` and settled {}",
+            ticket.base_branch,
+            ask.files.join(", ")
+        ),
+    )
+    .await;
+    super::fix_route::landed(
+        state,
+        team,
+        run_id,
+        m.round,
+        &label,
+        &head,
+        "Merged the base branch",
+    )
+    .await;
+    Ok(())
 }
 
 /// The landing of a round across several repositories: each repository's
@@ -880,27 +1260,66 @@ async fn land_parts(
             .split_once('/')
             .ok_or_else(|| format!("`{}` isn't owner/name", l.repo))?;
         let repo_msg = super::multi::for_repo(ticket, owner, name, &l.base_branch);
-        let sha = rebuild(
-            github,
-            owner,
-            name,
-            &accepted.base_sha,
-            &accepted.commits,
-            author,
-            committer,
-        )
-        .await?;
+        let on = (owner, name, l.branch.as_str());
+        let who = (author, committer);
+        let (from, commits) = (&accepted.base_sha, &accepted.commits);
+        let (sha, left) = rebuild_kept(github, brief.kind, on, from, commits, who).await?;
+        if !left.is_empty() {
+            crate::passes::add_progress_note(state, team, run_id, &left).await;
+        }
         let hidden = format!("local/{run_id}");
         github
             .set_hidden_ref(owner, name, &hidden, &sha)
             .await
             .map_err(|e| format!("the hidden ref in {} wasn't written ({e})", l.repo))?;
         let changed = touched(&accepted.commits);
-        let (sha, lock_note) =
-            regenerate(state, github, &repo_msg, run_id, &sha, &changed, &regen).await;
+        let (sha, lock_note) = regenerate(
+            state,
+            github,
+            &repo_msg,
+            run_id,
+            &sha,
+            &changed,
+            &regen,
+            &accepted.lockfiles,
+        )
+        .await;
         let _ = github.set_hidden_ref(owner, name, &hidden, &sha).await;
-        let (verdict, _output) = check(state, github, &repo_msg, run_id, &sha, changed).await;
-        let trust = trust_of(&verdict).map_err(|why| format!("{}: {why}", l.repo))?;
+        // Checked on the machine in a fresh copy: no sandbox here
+        // (`land`'s rule, for each repository).
+        let again = again_here(state, team, accepted.recheck.is_some())
+            .await
+            .map(str::to_string)
+            .or_else(|| (!left.is_empty()).then(|| other_code(check_there::SEVERAL)));
+        let kept = accepted
+            .recheck
+            .clone()
+            .filter(|_| again.is_none())
+            .map(|recheck| machine_checks::Kept {
+                person: label.clone(),
+                recheck,
+            });
+        machine_checks::keep_in(state, team, run_id, &l.repo, kept.as_ref()).await?;
+        let trust = match &kept {
+            Some(_) => machine_checks::TRUST,
+            None => {
+                if let Some(why) = again {
+                    in_the_cloud(
+                        state,
+                        team,
+                        run_id,
+                        &format!(
+                            "In CoderHelm's cloud: running the checks in {}, because {why}.",
+                            l.repo
+                        ),
+                    )
+                    .await;
+                }
+                let (verdict, _output) =
+                    check(state, github, &repo_msg, run_id, &sha, changed).await;
+                trust_of(&verdict).map_err(|why| format!("{}: {why}", l.repo))?
+            }
+        };
         point_branch(github, owner, name, &l.branch, &sha).await?;
         crate::passes::save_repo_checkpoint(
             state,
@@ -929,11 +1348,7 @@ async fn land_parts(
     if landed.is_empty() {
         return Err("the machine changed nothing in any of the run's repositories".into());
     }
-    let trust = if trusts.contains(&MACHINE_ONLY) {
-        MACHINE_ONLY
-    } else {
-        VERIFIED
-    };
+    let trust = trust_of_all(&trusts);
     let gate_json = serde_json::to_string(&flags).unwrap_or_default();
     t.set_route(
         team,
@@ -960,6 +1375,8 @@ async fn land_parts(
             ),
             ("local_written_by", s(&label)),
             ("local_landed_at", n(now())),
+            // On the branches now: nothing kept waits for them.
+            ("local_checkpoint", s("")),
         ],
     )
     .await?;
@@ -976,8 +1393,13 @@ async fn land_parts(
     )
     .await;
     let note = format!(
-        "{label}'s machine finished the work in {}; CoderHelm checked each again and opens one pull request per repository.",
-        super::multi::names(&landed)
+        "{label}'s machine finished the work in {}; {} and opens one pull request per repository.",
+        super::multi::names(&landed),
+        if trust == machine_checks::TRUST {
+            "it checked each in a fresh copy. CoderHelm scanned the change"
+        } else {
+            "CoderHelm checked the change"
+        }
     );
     crate::passes::add_progress_note(state, team, run_id, &note).await;
     match crate::passes::send_next_step(
@@ -992,6 +1414,18 @@ async fn land_parts(
     {
         crate::passes::Handoff::Continued => Ok(()),
         crate::passes::Handoff::Stopped(why) => Err(format!("the run couldn't go on ({why})")),
+    }
+}
+
+/// The trust of a run across several repositories: the least any of its
+/// repositories has.
+fn trust_of_all(trusts: &[&'static str]) -> &'static str {
+    if trusts.contains(&MACHINE_ONLY) {
+        MACHINE_ONLY
+    } else if trusts.contains(&machine_checks::TRUST) {
+        machine_checks::TRUST
+    } else {
+        VERIFIED
     }
 }
 
@@ -1086,6 +1520,11 @@ pub(crate) fn lead_line(person: &str) -> String {
 /// The description with the lead line first, and an open item when a step
 /// could only run on the machine.
 pub(crate) fn with_lead(body: &str, person: &str, trust: &str) -> String {
+    if trust == machine_checks::TRUST {
+        return format!(
+            "Written and checked on {person}'s machine with their Claude account.\n\n{body}"
+        );
+    }
     let mut out = format!("{}\n\n{body}", lead_line(person));
     if trust == MACHINE_ONLY {
         let item = "- The repository's checks could not run on CoderHelm for this work; they ran only on the machine it was written on.";
@@ -1115,6 +1554,25 @@ mod tests {
     }
 
     #[test]
+    fn a_run_across_repositories_has_its_least_trust() {
+        let there = machine_checks::TRUST;
+        assert_eq!(trust_of_all(&[there, there]), there);
+        assert_eq!(trust_of_all(&[VERIFIED, there]), there);
+        assert_eq!(trust_of_all(&[MACHINE_ONLY, there]), MACHINE_ONLY);
+        assert_eq!(trust_of_all(&[VERIFIED]), VERIFIED);
+    }
+
+    #[test]
+    fn the_cloud_checks_again_only_for_an_older_runner_or_the_teams_switch() {
+        assert_eq!(cloud_checks(true, Some(false)), None);
+        assert!(cloud_checks(true, Some(true))
+            .unwrap()
+            .contains("Check again in the cloud"));
+        assert!(cloud_checks(false, None).unwrap().contains("an update"));
+        assert!(cloud_checks(true, None).is_some(), "unread is never a no");
+    }
+
+    #[test]
     fn a_landing_for_a_moved_epoch_or_round_is_refused() {
         let rec = RunRecord {
             round: 1,
@@ -1133,11 +1591,19 @@ mod tests {
             upload_key: String::new(),
             regenerate: vec![],
             flags: vec![],
+            cloud: String::new(),
         };
         assert!(current(&rec, &m(4, 1)));
         assert!(!current(&rec, &m(3, 1)));
         assert!(!current(&rec, &m(5, 1)));
         assert!(!current(&rec, &m(4, 2)));
+        // The cloud's checks of round 1 after the machine had round 2.
+        let here = |epoch| LandMessage {
+            cloud: "it was asleep".into(),
+            ..m(epoch, 2)
+        };
+        assert!(current(&rec, &here(4)));
+        assert!(!current(&rec, &here(3)));
     }
 
     #[test]
