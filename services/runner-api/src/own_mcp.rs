@@ -191,6 +191,15 @@ pub struct OwnServer {
     /// What keeps it from working just now, when the machine knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<McpState>,
+    /// A repository's server the person said yes to that runs leave out,
+    /// and why.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub left_out: String,
+    /// A repository's server as this listing has it, in a word only the
+    /// machine can read. A choice made from the listing carries it back
+    /// ([`McpChoice::look`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub look: String,
 }
 
 impl OwnServer {
@@ -260,18 +269,117 @@ impl OwnMcpInventory {
             s.tools.retain(|t| server_name_ok(&t.name));
             s.why = s.why.chars().take(160).collect();
             s.label = s.label.chars().take(64).collect();
+            s.left_out = s.left_out.chars().take(300).collect();
+            s.look = s.look.chars().take(LOOK_MAX).collect();
         }
         self
     }
 }
 
+/// The longest [`OwnServer::look`] kept.
+pub const LOOK_MAX: usize = 32;
+
+/// The runner version that knows a choice for one repository's server.
+pub const REPO_CHOICES_RUNNER: &str = "0.1.26";
+
 /// The person's choice for one server on one machine. No choice: the
-/// default.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// default. One without `repo` turns on only the person's own server or
+/// connector of that name, and turns off every server of that name.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct McpChoice {
     pub server: String,
     pub on: bool,
+    /// `owner/name`: the choice is for the server in that repository's
+    /// `.mcp.json` alone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    /// What the person was looking at when they turned it on
+    /// ([`OwnServer::look`]). Empty when they did on the machine itself.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub look: String,
+}
+
+impl McpChoice {
+    /// "orders-db", "orders-db (larkspur/checkout)".
+    pub fn shown(&self) -> String {
+        if self.repo.is_empty() {
+            self.server.clone()
+        } else {
+            format!("{} ({})", self.server, self.repo)
+        }
+    }
+
+    /// It names the same server as `other` does.
+    pub fn same_as(&self, other: &McpChoice) -> bool {
+        self.server == other.server && self.repo.eq_ignore_ascii_case(&other.repo)
+    }
+
+    /// Why it can't be saved.
+    pub fn invalid(&self) -> Option<&'static str> {
+        if !server_name_ok(&self.server) {
+            return Some(
+                "MCP server names are letters, digits, - and _, as Claude Code names them.",
+            );
+        }
+        if !self.repo.is_empty() && !crate::choices::repo_ok(&self.repo) {
+            return Some("Repositories are written as owner/name.");
+        }
+        if self.look.len() > LOOK_MAX || !self.look.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Some("That isn't a listing this machine sent. Open the page again.");
+        }
+        None
+    }
+
+    /// Puts this choice in `list`, in place of the one it changes. Turning
+    /// a name off without a repository covers the repositories' too.
+    pub fn put_in(&self, list: &mut Vec<McpChoice>) {
+        if self.repo.is_empty() && !self.on {
+            list.retain(|x| x.server != self.server);
+        }
+        match list.iter_mut().find(|x| x.same_as(self)) {
+            Some(x) => *x = self.clone(),
+            None => list.push(self.clone()),
+        }
+    }
+}
+
+/// The person's choice that covers one server; `repo` is the repository
+/// whose `.mcp.json` it is in, for one with that scope.
+pub fn choice_for<'a>(
+    choices: &'a [McpChoice],
+    name: &str,
+    scope: McpScope,
+    repo: &str,
+) -> Option<&'a McpChoice> {
+    let mut named = choices.iter().filter(|c| c.server == name);
+    if scope != McpScope::Project {
+        return named.find(|c| c.repo.is_empty());
+    }
+    named
+        .clone()
+        .find(|c| !c.repo.is_empty() && c.repo.eq_ignore_ascii_case(repo))
+        .or_else(|| named.find(|c| c.repo.is_empty() && !c.on))
+}
+
+/// The choices as a runner of `version` reads them. One from before
+/// [`REPO_CHOICES_RUNNER`] takes a name for every server with it, so it
+/// gets no server turned on for one repository, and one turned off for a
+/// repository is off for all.
+pub fn choices_for(choices: &[McpChoice], version: &str) -> Vec<McpChoice> {
+    if crate::at_least(version, REPO_CHOICES_RUNNER) {
+        return choices.to_vec();
+    }
+    let (one, mut out): (Vec<McpChoice>, Vec<McpChoice>) =
+        choices.iter().cloned().partition(|c| !c.repo.is_empty());
+    for c in one.into_iter().filter(|c| !c.on) {
+        McpChoice {
+            server: c.server,
+            ..Default::default()
+        }
+        .put_in(&mut out);
+    }
+    out
 }
 
 /// The team's bounds: "People's own MCP servers". On unless an admin turns
@@ -347,7 +455,7 @@ pub fn decide(s: &OwnServer, choices: &[McpChoice], policy: &OwnMcpPolicy) -> (b
     if reserved(&s.name) {
         return (false, RESERVED_WHY.into());
     }
-    match choices.iter().find(|c| c.server == s.name) {
+    match choice_for(choices, &s.name, s.scope, &s.repo) {
         Some(c) if c.on => (true, "you turned it on".into()),
         Some(_) => (false, "you turned it off".into()),
         None => (s.default_on, s.why.clone()),
@@ -732,7 +840,8 @@ pub fn with_older_server(s: &mut OwnServer) {
 }
 
 /// The servers in `were_on` (on before the defaults changed) that are off
-/// now by their default, each once, with why.
+/// now by their default, each once, with why; and the repositories' servers
+/// turned on by name alone, which takes a yes for that repository.
 pub fn went_off<'a>(
     servers: &'a [OwnServer],
     were_on: &[String],
@@ -741,11 +850,19 @@ pub fn went_off<'a>(
 ) -> Vec<(&'a OwnServer, String)> {
     let mut out: Vec<(&OwnServer, String)> = Vec::new();
     for s in servers {
-        if !were_on.contains(&s.name)
+        let project = s.scope == McpScope::Project;
+        let by_name = |c: &McpChoice| c.on && c.repo.is_empty() && c.server == s.name;
+        let was = were_on.contains(&s.name) || (project && choices.iter().any(by_name));
+        let same = |o: &OwnServer| {
+            o.name == s.name
+                && (o.scope == McpScope::Project) == project
+                && (!project || o.repo.eq_ignore_ascii_case(&s.repo))
+        };
+        if !was
             || reserved(&s.name)
             || policy.refuses(&s.name).is_some()
-            || choices.iter().any(|c| c.server == s.name)
-            || out.iter().any(|(o, _)| o.name == s.name)
+            || choice_for(choices, &s.name, s.scope, &s.repo).is_some()
+            || out.iter().any(|(o, _)| same(o))
         {
             continue;
         }
@@ -815,7 +932,7 @@ impl Ticket<'_> {
         if !self.owners && (!known || writes_to(&s.name, &s.tools).is_some()) {
             return (false, false);
         }
-        let chosen = self.choices.iter().any(|c| c.on && c.server == s.name);
+        let chosen = choice_for(self.choices, &s.name, s.scope, &s.repo).is_some_and(|c| c.on);
         (chosen || asks_for_all(&s.name, &s.tools).is_none(), true)
     }
 }
@@ -894,6 +1011,98 @@ mod tests {
             tools,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_choice_covers_the_server_it_was_made_for() {
+        let c = |repo: &str, on: bool| McpChoice {
+            server: "docs".into(),
+            on,
+            repo: repo.into(),
+            ..Default::default()
+        };
+        let on = |choices: &[McpChoice], scope: McpScope, repo: &str| {
+            choice_for(choices, "docs", scope, repo).map(|c| c.on)
+        };
+        use McpScope::{Project, User};
+        // On by name: the person's own, never a repository's.
+        let list = [c("", true)];
+        assert_eq!(on(&list, User, ""), Some(true));
+        assert_eq!(on(&list, Project, "fernway/shop"), None);
+        // On for a repository: that one's, however it is written.
+        let list = [c("Fernway/Shop", true)];
+        assert_eq!(on(&list, Project, "fernway/shop"), Some(true));
+        assert_eq!(on(&list, Project, "fernway/mail"), None);
+        assert_eq!(on(&list, User, ""), None);
+        // Off by name covers all, but one turned on since.
+        let mut list = vec![c("fernway/mail", true)];
+        c("", false).put_in(&mut list);
+        assert_eq!(list, [c("", false)]);
+        c("fernway/shop", true).put_in(&mut list);
+        assert_eq!(on(&list, Project, "fernway/shop"), Some(true));
+        assert_eq!(on(&list, Project, "fernway/mail"), Some(false));
+        assert_eq!(on(&list, User, ""), Some(false));
+
+        // An older runner gets no repository, and never more than was
+        // turned on.
+        let list = [
+            c("", true),
+            c("fernway/shop", false),
+            McpChoice {
+                server: "tokens".into(),
+                ..c("fernway/shop", true)
+            },
+        ];
+        assert_eq!(choices_for(&list, "0.1.25"), [c("", false)]);
+        assert_eq!(choices_for(&list, ""), [c("", false)]);
+        assert_eq!(choices_for(&list, REPO_CHOICES_RUNNER), list);
+
+        for bad in ["fernway", "../shop/x"] {
+            assert!(c(bad, true).invalid().is_some());
+        }
+        let look = McpChoice {
+            look: "a b".into(),
+            ..c("fernway/shop", true)
+        };
+        assert!(look.invalid().is_some() && c("fernway/shop", true).invalid().is_none());
+    }
+
+    #[test]
+    fn a_repositorys_server_on_by_name_alone_is_named_as_gone_off() {
+        let srv = |scope: McpScope, repo: &str| OwnServer {
+            name: "docs".into(),
+            scope,
+            repo: repo.into(),
+            transport: McpTransport::Stdio,
+            tools: vec![],
+            listed: false,
+            default_on: scope == McpScope::User,
+            why: PROJECT_NOT_USED_WHY.into(),
+            label: String::new(),
+            state: None,
+            left_out: String::new(),
+            look: String::new(),
+        };
+        let servers = [
+            srv(McpScope::User, ""),
+            srv(McpScope::Project, "fernway/shop"),
+            srv(McpScope::Project, "fernway/mail"),
+        ];
+        let c = |repo: &str| McpChoice {
+            server: "docs".into(),
+            on: true,
+            repo: repo.into(),
+            ..Default::default()
+        };
+        let off = |choices: &[McpChoice]| -> Vec<String> {
+            went_off(&servers, &[], choices, &OwnMcpPolicy::default())
+                .into_iter()
+                .map(|(s, _)| s.repo.clone())
+                .collect()
+        };
+        assert_eq!(off(&[c("")]), ["fernway/shop", "fernway/mail"]);
+        assert_eq!(off(&[c(""), c("fernway/shop")]), ["fernway/mail"]);
+        assert!(off(&[]).is_empty());
     }
 
     #[test]
@@ -1032,6 +1241,7 @@ mod tests {
             let on = [McpChoice {
                 server: name.into(),
                 on: true,
+                ..Default::default()
             }];
             assert!(!decide(&s, &on, &OwnMcpPolicy::default()).0);
             assert!(rules(&[s], &[], true, &on).is_empty());
@@ -1052,6 +1262,8 @@ mod tests {
             why,
             label: String::new(),
             state: None,
+            left_out: String::new(),
+            look: String::new(),
         }
     }
 
@@ -1095,6 +1307,7 @@ mod tests {
             let on = [McpChoice {
                 server: name.into(),
                 on: true,
+                ..Default::default()
             }];
             let two = format!("mcp__{name}__get_one");
             assert_eq!(rules(&s, &[], true, &on), [one, two]);
@@ -1128,6 +1341,7 @@ mod tests {
             let choice = [McpChoice {
                 server: name.into(),
                 on: true,
+                ..Default::default()
             }];
             assert!(on(&s, &choice), "{name}");
         }
@@ -1157,6 +1371,7 @@ mod tests {
             let choice = [McpChoice {
                 server: "design-tokens".into(),
                 on,
+                ..Default::default()
             }];
             assert!(went_off(&servers, &were_on, &choice, &policy).is_empty());
         }
@@ -1168,6 +1383,7 @@ mod tests {
         let on = [McpChoice {
             server: "gmail".into(),
             on: true,
+            ..Default::default()
         }];
         let s = [server("gmail", read()), server("pg-reader", read())];
         let saved = [("gmail", "search"), ("pg-reader", "search")];
@@ -1304,12 +1520,15 @@ mod tests {
             why: "it looks like a database that can change live data".into(),
             label: String::new(),
             state: None,
+            left_out: String::new(),
+            look: String::new(),
         };
         let p = OwnMcpPolicy::default();
         assert!(!decide(&s, &[], &p).0);
         let on = [McpChoice {
             server: "orders-db".into(),
             on: true,
+            ..Default::default()
         }];
         assert_eq!(decide(&s, &on, &p), (true, "you turned it on".into()));
         let only = OwnMcpPolicy {
@@ -1349,6 +1568,8 @@ mod tests {
             why: String::new(),
             label: String::new(),
             state: None,
+            left_out: String::new(),
+            look: String::new(),
         };
         let always = [
             AllowedTool {

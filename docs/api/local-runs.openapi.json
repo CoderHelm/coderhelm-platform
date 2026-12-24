@@ -7412,7 +7412,7 @@
       },
       "McpChoice": {
         "type": "object",
-        "description": "The person's choice for one server on one machine. No choice: the\ndefault.",
+        "description": "The person's choice for one server on one machine. No choice: the\ndefault. One without `repo` turns on only the person's own server or\nconnector of that name, and turns off every server of that name.",
         "required": [
           "server",
           "on"
@@ -7423,6 +7423,14 @@
           },
           "on": {
             "type": "boolean"
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`: the choice is for the server in that repository's\n`.mcp.json` alone."
+          },
+          "look": {
+            "type": "string",
+            "description": "What the person was looking at when they turned it on\n([`OwnServer::look`]). Empty when they did on the machine itself."
           }
         }
       },
@@ -8039,6 +8047,14 @@
                 "description": "What keeps it from working just now, when the machine knows."
               }
             ]
+          },
+          "left_out": {
+            "type": "string",
+            "description": "A repository's server the person said yes to that runs leave out,\nand why."
+          },
+          "look": {
+            "type": "string",
+            "description": "A repository's server as this listing has it, in a word only the\nmachine can read. A choice made from the listing carries it back\n([`McpChoice::look`])."
           }
         }
       },
