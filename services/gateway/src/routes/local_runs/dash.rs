@@ -858,15 +858,16 @@ pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
     {
         return Some(why);
     }
-    if set.mcp.len() > 10
-        || set.mcp.values().any(|v| v.len() > 100)
-        || set
-            .mcp
-            .values()
-            .flatten()
-            .any(|c| !runner_api::own_mcp::server_name_ok(&c.server))
+    if set.mcp.len() > 10 || set.mcp.values().any(|v| v.len() > 100) {
+        return Some("Too many machines, or more than 100 MCP servers on one.");
+    }
+    if let Some(why) = set
+        .mcp
+        .values()
+        .flatten()
+        .find_map(runner_api::own_mcp::McpChoice::invalid)
     {
-        return Some("MCP server names are letters, digits, - and _, at most 100 a machine.");
+        return Some(why);
     }
     if set.allowed_tools.len() > 10
         || set.allowed_tools.values().any(|v| v.len() > 200)

@@ -1482,6 +1482,7 @@ async fn finish_open_pr(state: &WorkerState, team_id: &str, run_id: &str, reason
             extra: Vec::new(),
             add: Vec::new(),
             alert: false,
+            task: false,
         };
         match common::run_fail::fail_run(
             &state.dynamo,

@@ -484,11 +484,7 @@ async fn post_reply(
     answers: &[Answer],
 ) -> Option<Option<String>> {
     let run_id = s(item, "run_id");
-    let source = match s(item, "ticket_source").as_str() {
-        "jira" => TicketSource::Jira,
-        "alert" => TicketSource::Alert,
-        _ => TicketSource::Github,
-    };
+    let source = TicketSource::parse(s(item, "ticket_source").as_str());
     match source {
         TicketSource::Jira => {
             let ticket = s(item, "ticket_id");
@@ -559,8 +555,8 @@ async fn post_reply(
                 }
             }
         }
-        // An alert has no thread to reply in.
-        TicketSource::Alert => None,
+        // Neither has a thread to reply in.
+        TicketSource::Alert | TicketSource::Task => None,
     }
 }
 

@@ -132,6 +132,28 @@ pub fn alert_wake(status: &str, handback: &str, cleared: bool) -> Option<AlertWa
 /// presses Retry on the run page; the run also goes on by itself when the
 /// alert fires again, and closes by itself when it clears.
 pub fn for_alert(action: &str) -> String {
+    format!(
+        "{}. Once that is done, press Retry on the run page; the run also goes on by itself \
+         when the alert fires again, and closes by itself when it clears",
+        without_a_thread(action)
+    )
+}
+
+/// What the wait of a run with no ticket asks, for its source: an alert's
+/// ([`for_alert`]), or a task's (`start_work`), whose page is where it is
+/// answered and retried.
+pub fn without_ticket(source: &crate::messages::TicketSource, action: &str) -> String {
+    match source {
+        crate::messages::TicketSource::Task => format!(
+            "{}. Once that is done, answer or press Retry on the run page",
+            without_a_thread(action)
+        ),
+        _ => for_alert(action),
+    }
+}
+
+/// `action` with no ticket to comment on.
+fn without_a_thread(action: &str) -> String {
     let what = match action.find(", then say so in a comment on the ticket") {
         Some(i) => &action[..i],
         None => match action.find("; the run continues by itself") {
@@ -143,11 +165,7 @@ pub fn for_alert(action: &str) -> String {
     let what = what
         .replace("Say in a comment on the ticket ", "Decide ")
         .replace(" in a comment on the ticket", "");
-    let what = what.trim().trim_end_matches('.');
-    format!(
-        "{what}. Once that is done, press Retry on the run page; the run also goes on by itself \
-         when the alert fires again, and closes by itself when it clears"
-    )
+    what.trim().trim_end_matches('.').to_string()
 }
 
 /// The AWS access a waiting run's question asked for, from its stored

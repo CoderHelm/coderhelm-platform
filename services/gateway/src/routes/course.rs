@@ -2482,24 +2482,29 @@ pub async fn accept_value(
             )
         }
         Accept::Start { tickets } => {
-            let mut done = Vec::new();
+            let (mut done, mut had) = (Vec::new(), Vec::new());
             for ticket in &tickets {
-                let body = serde_json::from_value(json!({"ticket": ticket}))
-                    .map_err(|_| refuse(StatusCode::BAD_REQUEST, "No ticket to start."))?;
-                let _started = super::run_start::start_run(
-                    State(state.clone()),
-                    Extension(claims.clone()),
-                    Json(body),
-                )
-                .await
-                .map_err(|(c, Json(v))| {
-                    refuse(c, v["error"].as_str().unwrap_or("The run didn't start."))
-                })?;
-                done.push(ticket.clone());
+                let body = super::run_start::StartRunBody {
+                    ticket: ticket.clone(),
+                    ..Default::default()
+                };
+                let key = format!("navigator:{}", ulid::Ulid::new());
+                let r = super::run_start::start(state, claims, &body, &key)
+                    .await
+                    .map_err(|(c, Json(v))| {
+                        refuse(c, v["error"].as_str().unwrap_or("The run didn't start."))
+                    })?;
+                if r.created {
+                    done.push(ticket.clone());
+                } else {
+                    had.push(r.message);
+                }
             }
-            Ok(
-                json!({"done": true, "tickets": done, "message": format!("Started {}.", done.join(", "))}),
-            )
+            let mut said = had;
+            if !done.is_empty() {
+                said.insert(0, format!("Started {}.", done.join(", ")));
+            }
+            Ok(json!({"done": true, "tickets": done, "message": said.join(" ")}))
         }
         Accept::Retry { run_id, ticket } => {
             match super::api::retry_run(

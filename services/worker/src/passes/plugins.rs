@@ -39,7 +39,7 @@ fn usage(state: &WorkerState) -> limits::Dynamo {
     }
 }
 
-fn scheduler(state: &WorkerState) -> schedule::EventBridge {
+pub(super) fn scheduler(state: &WorkerState) -> schedule::EventBridge {
     schedule::EventBridge {
         client: state.scheduler.clone(),
         group: state.config.plugin_schedule_group.clone(),

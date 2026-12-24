@@ -57,7 +57,7 @@ fn kv(state: &AppState) -> common::plugins::kv::Dynamo {
     }
 }
 
-fn scheduler(state: &AppState) -> EventBridge {
+pub(super) fn scheduler(state: &AppState) -> EventBridge {
     EventBridge {
         client: state.scheduler.clone(),
         group: state.config.plugin_schedule_group.clone(),

@@ -1038,6 +1038,7 @@ mod tests {
                 locked: false,
                 scope: "yours".into(),
                 label: "aws-readonly".into(),
+                repo: String::new(),
                 kind: McpScope::User,
             },
             McpRow {
@@ -1048,6 +1049,7 @@ mod tests {
                 locked: true,
                 scope: "yours".into(),
                 label: "orders-db".into(),
+                repo: String::new(),
                 kind: McpScope::User,
             },
         ];
@@ -1122,6 +1124,7 @@ mod tests {
             vec![runner_api::own_mcp::McpChoice {
                 server: "claude_ai_Google_Drive".into(),
                 on: false,
+                ..Default::default()
             }]
         );
     }
@@ -1334,6 +1337,7 @@ mod tests {
                 locked: false,
                 scope: "yours".into(),
                 label: "aws-readonly".into(),
+                repo: String::new(),
                 kind: McpScope::User,
             },
             McpRow {
@@ -1344,6 +1348,7 @@ mod tests {
                 locked: false,
                 scope: "yours".into(),
                 label: "orders-db".into(),
+                repo: String::new(),
                 kind: McpScope::User,
             },
         ];

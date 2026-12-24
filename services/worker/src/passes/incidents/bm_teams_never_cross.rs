@@ -131,6 +131,12 @@ const INBOUND: &[(&str, &str, &str, &str)] = &[
         "a per-source token and its signature; each team syncs only its own sources",
     ),
     (
+        "routes::auto_tasks::call",
+        "gateway/src/routes/auto_tasks.rs",
+        "at::hook_task(&kv, &hook)",
+        "a random address of one team's task, and a signature with that task's own secret; the task starts in its own team",
+    ),
+    (
         "routes::plugin_pkgs::slack_command",
         "gateway/src/routes/plugin_pkgs.rs",
         "flag::chat_team(",

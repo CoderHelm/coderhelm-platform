@@ -84,6 +84,11 @@ pub fn canonical(
     body: &str,
     linked: Option<&str>,
 ) -> String {
+    // A task's key is CoderHelm's own; a ticket its words or its background
+    // mention is not the ticket the run is for.
+    if matches!(source, TicketSource::Task) {
+        return format!("task:{}", ticket_id.trim());
+    }
     if let Some(k) = linked
         .map(str::trim)
         .filter(|k| is_key(k))
@@ -172,6 +177,7 @@ pub fn held_note(ticket_id: &str, source: &TicketSource) -> String {
         TicketSource::Github => "a GitHub issue",
         TicketSource::Jira => "the tracker",
         TicketSource::Alert => "an alert",
+        TicketSource::Task => "a task",
     };
     format!(
         "The same ticket arrived again from {from} (`{ticket_id}`): this run is its one run, so no \

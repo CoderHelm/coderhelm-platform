@@ -263,6 +263,60 @@ async fn a_run_cancelled_while_it_waits_leaves_the_queue() {
         .is_none());
 }
 
+/// `coderhelm start` goes through the one start: a ticket that has a run
+/// answers with it, and one that ended starts once more on this machine.
+#[tokio::test]
+async fn a_ticket_starts_from_the_terminal_and_one_at_work_is_shown() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let set = |status: &str| {
+        put_run(
+            &f,
+            "RUNS8",
+            status,
+            &[
+                ("repo", json!("larkspur/checkout")),
+                ("ticket_source", json!("jira")),
+                ("installation_id", json!(7)),
+                ("assignee_id", json!(PRIYA)),
+                ("updated_at", json!(chrono::Utc::now().to_rfc3339())),
+            ],
+        )
+    };
+    f.store.put(
+        "main",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("META")),
+            ("github_install_id", json!(7)),
+        ],
+    );
+    let start = |ticket: &'static str| {
+        let (state, tok) = (state.clone(), tok.clone());
+        async move {
+            let ask = runner_api::steer::StartPost {
+                ticket: ticket.into(),
+            };
+            read(steer::start(State(state), bearer(&tok), Json(ask)).await).await
+        }
+    };
+    set("running");
+    let (s, v) = start("SHOP-1").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["said"], "CoderHelm is already working on SHOP-1.");
+    for bad in ["", "Show the order total"] {
+        let (s, v) = start(bad).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    set("failed");
+    let (s, v) = start("SHOP-1").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["said"],
+        "Starting SHOP-1 on this machine. It shows here within a minute."
+    );
+}
+
 /// `coderhelm retry` is the page's Retry: the same checks, and the old run
 /// becomes the one tried again, once.
 #[tokio::test]

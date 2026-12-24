@@ -1,25 +1,32 @@
-//! POST /api/runs/start — a person starts CoderHelm on a ticket from outside
-//! its tracker (a connected app's `start_run`, or a script).
+//! POST /api/runs/start: a person, a script or a connected app starts
+//! CoderHelm on a task in plain words, or on a ticket.
 //!
+//! - A task: the words are the source of truth (`common::start_work`); no
+//!   issue is opened anywhere.
 //! - A GitHub issue (its URL or `owner/name#N`): read from GitHub with the
 //!   team's app, and queued exactly as labeling it `coderhelm` would queue
 //!   it, with the person as the one who asked.
-//! - A Jira key: Jira sends CoderHelm its tickets (CoderHelm can't read Jira
-//!   itself), so a key CoderHelm has seen starts again from its latest run,
-//!   as Retry does; one it hasn't seen is refused with how to start it.
+//! - A Jira key or link: Jira sends CoderHelm its tickets (CoderHelm can't
+//!   read Jira itself), so a key CoderHelm has seen starts again from its
+//!   latest run, as Retry does; one it hasn't seen is refused with how to
+//!   start it.
 //!
-//! Like any person's start: the team's token limit applies, and a run
-//! already working on the ticket blocks a second one (`trigger_gate`, as an
-//! explicit ask).
+//! Every start is a member's: the person asking, or the one who made the API
+//! key. Their role, their GitHub access, the team's limits and one hour's
+//! starts are checked here. A run already working on the ticket, or its open
+//! pull request, comes back in place of a second run, and an
+//! `Idempotency-Key` sent twice is one run.
 
 use crate::models::{TicketMessage, TicketSource, WorkerMessage};
 use aws_sdk_dynamodb::types::AttributeValue;
 use axum::{
     extract::{Extension, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     Json,
 };
-use serde::Deserialize;
+use common::plugins::kv::{self, Expect, Kv, KvError};
+use common::start_work::{self as sw, Ask, Origin, Outcome, Place, World};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tracing::{error, info};
@@ -33,6 +40,11 @@ type ApiError = (StatusCode, Json<Value>);
 fn fail(code: StatusCode, msg: &str) -> ApiError {
     (code, Json(json!({ "error": msg })))
 }
+
+/// The header that makes a start happen once.
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+/// A ticket start's record, before the hash of the caller's key.
+const TICKET_START: &str = "STARTTICKET#";
 
 fn internal(context: &str, e: impl std::fmt::Display) -> ApiError {
     error!("{context}: {e}");
@@ -67,34 +79,101 @@ pub fn parse_ticket(raw: &str) -> Option<TicketRef> {
     if let Some((repo, number)) = crate::mcp_server::parse_github_ref(raw, "issues") {
         return Some(TicketRef::Github { repo, number });
     }
-    jira_key(raw).map(TicketRef::Jira)
+    jira_key(raw)
+        .or_else(|| jira_link(raw))
+        .map(TicketRef::Jira)
 }
 
-#[derive(Deserialize)]
-pub struct StartBody {
-    pub(crate) ticket: String,
-    /// Where this run goes: `cloud`, or `machine:<device id>` (an admin's
-    /// pick, or the machine's owner's, with its owner's consent). Absent:
-    /// the team's "Where work runs".
-    #[serde(default, rename = "where")]
-    pub(crate) run_where: Option<String>,
+/// The key in a Jira ticket's own address
+/// (`https://<site>.atlassian.net/browse/WEB-42`).
+fn jira_link(raw: &str) -> Option<String> {
+    let u = url::Url::parse(raw.trim()).ok()?;
+    if u.scheme() != "https" || !u.host_str()?.ends_with(".atlassian.net") {
+        return None;
+    }
+    let mut parts = u.path_segments()?;
+    (parts.next()? == "browse").then_some(())?;
+    jira_key(parts.next()?)
 }
 
-/// What the gate's answer means for a person asking.
+/// What to start: a task in words, or a ticket.
+#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
+#[serde(default)]
+pub struct StartRunBody {
+    /// What to do, in plain words. Give this or `ticket`. A task that is
+    /// only a ticket's address starts that ticket.
+    #[schema(
+        example = "Show the delivery date on the order page. It is in the order's `eta` field."
+    )]
+    pub task: String,
+    /// A GitHub issue (its address, or `owner/name#42`) or a Jira ticket
+    /// CoderHelm has seen (its address, or `WEB-42`).
+    #[schema(example = "https://github.com/fernway/storefront/issues/42")]
+    pub ticket: String,
+    /// The repository for a task, `owner/name`. Leave it out to let
+    /// CoderHelm choose: when the task doesn't make it plain, nothing starts
+    /// and the answer is a `409` listing the ones to pick from.
+    #[schema(example = "fernway/storefront")]
+    pub repo: String,
+    /// A short title for a task. Default: its first line.
+    #[schema(example = "Delivery date on the order page")]
+    pub title: String,
+    /// For a task: write the plan and wait for the member's yes before any
+    /// code.
+    #[schema(example = false)]
+    pub plan_first: bool,
+    /// Where it runs. Leave it out for the usual place: the member's own
+    /// machine when it is ready for the repository, as the team set it up.
+    /// `cloud` always runs in the cloud; `machine:<id>` on one machine the
+    /// member may use.
+    #[serde(rename = "where")]
+    #[schema(example = "cloud")]
+    pub run_where: String,
+    /// For a ticket: start again although its earlier run's pull request is
+    /// still open.
+    #[schema(example = false)]
+    pub again: bool,
+}
+
+/// What came of a start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+pub struct StartRunResult {
+    /// `queued`: a run was started (now, or by the first call with this
+    /// `Idempotency-Key`). `already_running`: the ticket already has a run
+    /// that is working; it is the one given here. `pr_open`: the ticket's
+    /// last run has a pull request still open; it is the one given here.
+    #[schema(example = "queued")]
+    pub status: String,
+    /// Whether this call started it.
+    #[schema(example = true)]
+    pub created: bool,
+    /// The run's id, for `GET /api/runs/{run_id}`.
+    #[schema(example = "01JB8X6F4M2C9QZ3T7V5W1K0HA")]
+    pub run_id: String,
+    /// The run's page in the dashboard.
+    #[schema(example = "https://coderhelm.example.com/runs/detail?id=01JB8X6F4M2C9QZ3T7V5W1K0HA")]
+    pub url: String,
+    /// The ticket's key; a task gets one of its own (`ASK-12`).
+    #[schema(example = "ASK-12")]
+    pub ticket_id: String,
+    /// `owner/name`; empty while a ticket's repository isn't picked yet.
+    #[schema(example = "fernway/storefront")]
+    pub repo: String,
+    /// The run's title.
+    #[schema(example = "Delivery date on the order page")]
+    pub title: String,
+    /// Why this repository, when CoderHelm chose it.
+    #[schema(example = "The task names it.")]
+    pub repo_why: String,
+    /// A sentence to show a person.
+    #[schema(example = "CoderHelm started ASK-12 in fernway/storefront.")]
+    pub message: String,
+}
+
+/// The gate's refusals that no run stands behind.
 fn gate_refusal(gate: &TicketGate) -> Option<ApiError> {
     match gate {
-        TicketGate::Enqueue => None,
-        TicketGate::SkipInFlight => Some(fail(
-            StatusCode::CONFLICT,
-            "A run is already working on this ticket. Follow it in the runs list.",
-        )),
-        TicketGate::OpenPr(pr) => Some(fail(
-            StatusCode::CONFLICT,
-            &format!(
-                "This ticket's pull request #{} is still open. Comment there to change it.",
-                pr.pr_number
-            ),
-        )),
+        TicketGate::Enqueue | TicketGate::SkipInFlight | TicketGate::OpenPr(_) => None,
         TicketGate::SkipUnchanged => Some(fail(
             StatusCode::CONFLICT,
             "CoderHelm already finished this ticket and it hasn't changed since.",
@@ -102,12 +181,155 @@ fn gate_refusal(gate: &TicketGate) -> Option<ApiError> {
     }
 }
 
+/// What a ticket turned out to be: a message to queue, or the run it has.
+enum Ticket {
+    Start(Box<TicketMessage>),
+    Has(StartRunResult),
+}
+
+/// The ticket's run that a start shows in place of a second one.
+async fn run_it_has(
+    state: &AppState,
+    team: &str,
+    ticket: &str,
+    repo: Option<&str>,
+    again: bool,
+) -> Option<Ticket> {
+    let runs = common::log_findings::runs_for_ticket(
+        &state.dynamo,
+        &state.config.runs_table_name,
+        team,
+        ticket,
+    )
+    .await
+    .ok()?;
+    let r = shown_run(&runs, repo, again, chrono::Utc::now())?;
+    let open = !trigger_gate::in_flight(&r.0.status, r.1);
+    let (status, message) = if open {
+        (
+            "pr_open",
+            format!(
+                "{ticket} already has a pull request open, #{}. Comment there to change it.",
+                r.0.pr_number
+            ),
+        )
+    } else {
+        (
+            "already_running",
+            format!("CoderHelm is already working on {ticket}."),
+        )
+    };
+    Some(Ticket::Has(StartRunResult {
+        status: status.into(),
+        created: false,
+        run_id: r.0.run_id.clone(),
+        url: sw::run_url(&r.0.run_id),
+        ticket_id: ticket.to_string(),
+        repo: r.0.repo.clone(),
+        message,
+        ..Default::default()
+    }))
+}
+
+/// The newest run still working on the ticket, else its newest run when that
+/// one's pull request is open and nobody asked for another. With the hours
+/// since it last changed.
+fn shown_run<'a>(
+    runs: &'a [common::log_findings::RunRef],
+    repo: Option<&str>,
+    again: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(&'a common::log_findings::RunRef, i64)> {
+    let idle = |r: &common::log_findings::RunRef| {
+        chrono::DateTime::parse_from_rfc3339(&r.updated_at)
+            .map(|t| now.signed_duration_since(t).num_hours())
+            .unwrap_or(i64::MAX)
+    };
+    let mut own: Vec<_> = runs
+        .iter()
+        .filter(|r| repo.is_none_or(|x| r.repo.eq_ignore_ascii_case(x)))
+        .collect();
+    own.sort_by(|a, b| b.run_id.cmp(&a.run_id));
+    if let Some(r) = own
+        .iter()
+        .find(|r| trigger_gate::in_flight(&r.status, idle(r)))
+    {
+        return Some((r, idle(r)));
+    }
+    let last = own.first()?;
+    let open = last.status == "completed" && last.pr_number > 0 && last.pr_outcome.is_empty();
+    (open && !again).then(|| (*last, idle(last)))
+}
+
+/// Where the words came from, for the run's page.
+fn origin_of(claims: &Claims) -> Origin {
+    let (source, label) = match &claims.api_key {
+        Some(k) => ("api", k.name.clone()),
+        None if claims.aud == crate::mcp_oauth::ACCESS_AUDIENCE => ("mcp", String::new()),
+        None => ("dashboard", String::new()),
+    };
+    Origin {
+        source: source.into(),
+        label,
+        ..Default::default()
+    }
+}
+
+/// The caller's key, apart for each door; a call without one is its own.
+fn key_of(claims: &Claims, headers: &HeaderMap) -> Result<String, ApiError> {
+    let Some(v) = headers.get(IDEMPOTENCY_KEY) else {
+        return Ok(format!("once:{}", ulid::Ulid::new()));
+    };
+    let v = v.to_str().unwrap_or("").trim();
+    if v.is_empty() || v.len() > 128 || !v.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Idempotency-Key is 1 to 128 plain characters.",
+        ));
+    }
+    Ok(format!("{}:{v}", origin_of(claims).source))
+}
+
 /// POST /api/runs/start
+#[utoipa::path(
+    post,
+    path = "/api/runs/start",
+    tag = "Runs",
+    operation_id = "startRun",
+    summary = "Start a run",
+    description = "Starts CoderHelm on a task in plain words, or on a ticket, and answers with the \
+        run's id and link. No issue is opened for a task: your words are kept with the run.\n\n\
+        The run is the work of the member who made the key, with that member's permissions as they \
+        are now: they must still be on the team, and able to write to the repository on GitHub.\n\n\
+        Send an `Idempotency-Key` header (any text of up to 128 characters that names this start, \
+        such as your job's id). The same key again answers with the same run and starts nothing, \
+        so a call that timed out is safe to repeat.\n\n\
+        A ticket that already has a run working on it, or a pull request still open, answers with \
+        that run and `created: false`.\n\n\
+        A key made for chosen repositories works in those only (`repo_not_allowed`). The key \
+        of a member with no GitHub account linked needs its repositories chosen \
+        (`key_needs_repositories`).\n\n\
+        When no repository is given and the task doesn't make it plain, nothing starts: the answer \
+        is a `409` with code `choose_repo` and `candidates`, the repositories to pick from.",
+    params(("Idempotency-Key" = Option<String>, Header, description = "Names this start: the same key is the same run.", example = "nightly-2026-12-22")),
+    request_body(content = StartRunBody,
+        example = json!({ "task": "Show the delivery date on the order page. It is in the order's `eta` field.", "repo": "fernway/storefront" })),
+    responses(
+        (status = 200, description = "The run: started now, or the one that was already there.", body = StartRunResult),
+        (status = 400, description = "Neither a task nor a ticket, or one that can't be read.", body = crate::openapi::ErrorBody),
+        (status = 403, description = "The member can't start runs, or can't write to the repository.", body = crate::openapi::ErrorBody),
+        (status = 404, description = "No such repository or ticket for this team.", body = crate::openapi::ErrorBody),
+        (status = 409, description = "A repository has to be picked (`choose_repo`), it is off for runs (`repo_off`), or GitHub isn't connected.", body = crate::openapi::ErrorBody),
+        (status = 429, description = "The team's token or plan limit is reached, or the member started too many runs this hour.", body = crate::openapi::ErrorBody),
+    ),
+    security(("api_key" = ["start_runs"])),
+)]
 pub async fn start_run(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
-    Json(body): Json<StartBody>,
-) -> Result<Json<Value>, ApiError> {
+    headers: HeaderMap,
+    Json(body): Json<StartRunBody>,
+) -> Result<Json<StartRunResult>, ApiError> {
     // member+
     if claims.require_role(1).is_err() {
         return Err(fail(
@@ -115,23 +337,221 @@ pub async fn start_run(
             "Your role doesn't allow starting runs.",
         ));
     }
-    let Some(ticket) = parse_ticket(&body.ticket) else {
+    let key = key_of(&claims, &headers)?;
+    start(&state, &claims, &body, &key).await.map(Json)
+}
+
+/// A start by the person `claims` names, once per `key`.
+pub async fn start(
+    state: &AppState,
+    claims: &Claims,
+    body: &StartRunBody,
+    key: &str,
+) -> Result<StartRunResult, ApiError> {
+    let (task, ticket) = (body.task.trim(), body.ticket.trim());
+    if !task.is_empty() && !ticket.is_empty() {
         return Err(fail(
             StatusCode::BAD_REQUEST,
-            "Give a GitHub issue (https://github.com/owner/name/issues/42 or owner/name#42) or a Jira key such as WEB-42.",
+            "Give a task or a ticket, not both.",
         ));
-    };
-    if let Some(reason) = super::github_webhook::check_run_budget(&state, &claims.team_id).await {
-        return Err(fail(StatusCode::TOO_MANY_REQUESTS, &reason));
     }
-    let (mut message, ticket_id) = match ticket {
-        TicketRef::Github { repo, number } => github_ticket(&state, &claims, &repo, number).await?,
-        TicketRef::Jira(key) => jira_ticket(&state, &claims, &key).await?,
+    let kit = super::start_work::kit(state, &claims.team_id).await;
+    let w = kit.world();
+    // A task that is only a ticket's address means that ticket.
+    let named = if ticket.is_empty() {
+        parse_ticket(task)
+    } else {
+        Some(parse_ticket(ticket).ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "Give a GitHub issue (https://github.com/owner/name/issues/42 or owner/name#42) or a Jira ticket such as WEB-42.",
+            )
+        })?)
     };
-    match body.run_where.as_deref().map(str::trim) {
-        None | Some("") => {}
-        Some("cloud") => message.route_override = Some("cloud".into()),
-        Some(w) if w.starts_with("machine:") => {
+    match named {
+        Some(t) => start_ticket(state, claims, &w, t, body, key).await,
+        None => start_task(state, claims, &w, body, key).await,
+    }
+}
+
+async fn start_task(
+    state: &AppState,
+    claims: &Claims,
+    w: &dyn World,
+    body: &StartRunBody,
+    key: &str,
+) -> Result<StartRunResult, ApiError> {
+    let member = super::start_work::member_of(claims).to_string();
+    let place = match body.run_where.trim() {
+        "" => Place::Usual,
+        "cloud" => Place::Cloud,
+        w if w.starts_with("machine:") => {
+            let kind = common::local_runs::team_route::kind_of_fields(
+                &TicketSource::Task,
+                false,
+                &member,
+                "",
+                "",
+            );
+            super::local_runs::where_for(state, claims, w, kind)
+                .await
+                .map(Place::Checked)
+                .map_err(|why| fail(StatusCode::BAD_REQUEST, &why))?
+        }
+        _ => return Err(bad_where()),
+    };
+    let ask = Ask {
+        team: claims.team_id.clone(),
+        member,
+        text: body.task.clone(),
+        title: body.title.clone(),
+        repo: Some(body.repo.trim().to_string()).filter(|r| !r.is_empty()),
+        plan_first: body.plan_first,
+        place,
+        origin: origin_of(claims),
+        reach: super::start_work::reach_of(claims),
+        key: key.to_string(),
+        ..Default::default()
+    };
+    match sw::start(w, ask, chrono::Utc::now())
+        .await
+        .map_err(super::start_work::refused)?
+    {
+        Outcome::Started(s) => {
+            info!(team_id = %claims.team_id, run_id = %s.run_id, "Run started from a task in words");
+            Ok(StartRunResult {
+                status: "queued".into(),
+                message: format!("CoderHelm started {} in {}.", s.ticket_id, s.repo),
+                created: s.created,
+                run_id: s.run_id,
+                url: s.url,
+                ticket_id: s.ticket_id,
+                repo: s.repo,
+                title: s.title,
+                repo_why: s.repo_why,
+            })
+        }
+        Outcome::ChooseRepo(c) => {
+            let names: Vec<&str> = c.candidates.iter().map(|r| r.repo.as_str()).collect();
+            Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!("Say which repository this is for: {}.", names.join(", ")),
+                    "code": "choose_repo",
+                    "why": c.why,
+                    "likely": c.repo,
+                    "candidates": c.candidates,
+                })),
+            ))
+        }
+    }
+}
+
+fn bad_where() -> ApiError {
+    fail(
+        StatusCode::BAD_REQUEST,
+        "Where is cloud, or machine:<machine id>.",
+    )
+}
+
+/// A ticket start as kept under its caller's key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct TicketStart {
+    run_id: String,
+    ticket_id: String,
+    repo: String,
+    title: String,
+    member: String,
+    sent: bool,
+}
+
+impl TicketStart {
+    fn result(&self, created: bool) -> StartRunResult {
+        StartRunResult {
+            status: "queued".into(),
+            created,
+            run_id: self.run_id.clone(),
+            url: sw::run_url(&self.run_id),
+            ticket_id: self.ticket_id.clone(),
+            repo: self.repo.clone(),
+            title: self.title.clone(),
+            repo_why: String::new(),
+            message: format!("CoderHelm started {}.", self.ticket_id),
+        }
+    }
+}
+
+async fn read_start(
+    kv: &dyn Kv,
+    team: &str,
+    sk: &str,
+) -> Result<Option<(TicketStart, u64)>, ApiError> {
+    kv::get_as::<TicketStart>(kv, team, sk)
+        .await
+        .map_err(|e| internal("A ticket start wasn't read", e))
+}
+
+async fn start_ticket(
+    state: &AppState,
+    claims: &Claims,
+    w: &dyn World,
+    ticket: TicketRef,
+    body: &StartRunBody,
+    key: &str,
+) -> Result<StartRunResult, ApiError> {
+    let team = claims.team_id.as_str();
+    let refused = super::start_work::refused;
+    let me = super::start_work::member_of(claims);
+    let member = sw::member_who_may(w, team, me).await.map_err(refused)?;
+    let sk = format!(
+        "{TICKET_START}{}",
+        sw::task_sk(team, key).trim_start_matches(sw::TASK_PREFIX)
+    );
+    let mut before = read_start(w.kv(), team, &sk).await?;
+    if let Some((r, _)) = &before {
+        if r.member != member.id {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "That idempotency key was already used by someone else on the team.",
+            ));
+        }
+        if r.sent {
+            return Ok(r.result(false));
+        }
+    }
+    let reach = super::start_work::reach_of(claims);
+    let held = reach.only(&member).map_err(refused)?.is_some();
+    sw::limits(w, team).await.map_err(refused)?;
+    let found = match ticket {
+        TicketRef::Github { repo, number } => {
+            reach.allows(&member, &repo).map_err(refused)?;
+            sw::may_start(w, team, me, &repo).await.map_err(refused)?;
+            github_ticket(state, claims, &repo, number, body.again).await?
+        }
+        TicketRef::Jira(k) => jira_ticket(state, claims, &k, body.again).await?,
+    };
+    let mut message = match found {
+        Ticket::Start(m) => *m,
+        Ticket::Has(r) => return Ok(r),
+    };
+    // A Jira ticket's repository is known only now, from its last run: the
+    // member must be able to write to it, as for a GitHub issue. One the worker
+    // still has to pick has none yet.
+    if matches!(message.source, TicketSource::Jira) && !message.repo_owner.is_empty() {
+        let repo = format!("{}/{}", message.repo_owner, message.repo_name);
+        reach.allows(&member, &repo).map_err(refused)?;
+        sw::may_start(w, team, me, &repo).await.map_err(refused)?;
+    } else if held && message.repo_owner.is_empty() {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "This API key is for chosen repositories, and this ticket's repository isn't known yet. Start it once from the dashboard.",
+        ));
+    }
+    match body.run_where.trim() {
+        "" => {}
+        "cloud" => message.route_override = Some("cloud".into()),
+        w if w.starts_with("machine:") => {
             let kind = common::local_runs::team_route::kind_of_fields(
                 &message.source,
                 message.voyage_item.is_some(),
@@ -139,31 +559,75 @@ pub async fn start_run(
                 &message.ticket_id,
                 &message.title,
             );
-            let route = super::local_runs::where_for(&state, &claims, w, kind)
+            let route = super::local_runs::where_for(state, claims, w, kind)
                 .await
                 .map_err(|why| fail(StatusCode::BAD_REQUEST, &why))?;
             message.route_override = Some(route);
         }
-        Some(_) => {
-            return Err(fail(
-                StatusCode::BAD_REQUEST,
-                "Where is cloud, or machine:<machine id>.",
-            ))
+        _ => return Err(bad_where()),
+    }
+    sw::count_start(w.kv(), team, &member.id, chrono::Utc::now())
+        .await
+        .map_err(refused)?;
+    // The record first, so the same key at the same moment is one run.
+    if before.is_none() {
+        let rec = TicketStart {
+            run_id: ulid::Ulid::new().to_string(),
+            ticket_id: message.ticket_id.clone(),
+            repo: match message.repo_owner.as_str() {
+                "" => String::new(),
+                o => format!("{o}/{}", message.repo_name),
+            },
+            title: message.title.clone(),
+            member: member.id.clone(),
+            sent: false,
+        };
+        match kv::put_as(w.kv(), team, &sk, &rec, Expect::Absent).await {
+            Ok(rev) => before = Some((rec, rev)),
+            Err(KvError::Conflict) => {
+                let (r, _) = read_start(w.kv(), team, &sk)
+                    .await?
+                    .ok_or_else(|| internal("A ticket start wasn't kept", "it went away"))?;
+                if r.member != member.id {
+                    return Err(fail(
+                        StatusCode::BAD_REQUEST,
+                        "That idempotency key was already used by someone else on the team.",
+                    ));
+                }
+                return Ok(r.result(false));
+            }
+            Err(e) => return Err(internal("A ticket start wasn't kept", e)),
         }
     }
-    super::github_webhook::send_to_queue(
-        &state,
-        &state.config.ticket_queue_url,
-        &WorkerMessage::Ticket(message),
+    let Some((rec, rev)) = before else {
+        return Err(internal("A ticket start wasn't kept", "no record"));
+    };
+    message.new_run_id = Some(rec.run_id.clone());
+    w.send(&WorkerMessage::Ticket(message.clone()))
+        .await
+        .map_err(|e| internal("A run wasn't queued", e))?;
+    // The run's page opens at once; the worker writes the record anyway.
+    if let Err(e) = w.write_queued(&message, &rec.run_id).await {
+        tracing::warn!(run_id = %rec.run_id, error = %e, "Queued run record not written");
+    }
+    let sent = TicketStart {
+        sent: true,
+        ..rec.clone()
+    };
+    if let Err(e) = kv::put_as(w.kv(), team, &sk, &sent, Expect::Rev(rev)).await {
+        tracing::warn!(run_id = %rec.run_id, error = %e, "Ticket start not marked sent");
+    }
+    let mut e = common::agent_policy::audit::Event::new(
+        &member.email,
+        common::agent_policy::audit::ActorKind::Person,
+        "run.started",
+        "ok",
     )
-    .await
-    .map_err(|s| fail(s, "CoderHelm couldn't queue the run. Try again."))?;
-    info!(team_id = %claims.team_id, ticket_id = %ticket_id, "Run started by a person from outside the tracker");
-    Ok(Json(json!({
-        "status": "queued",
-        "ticket_id": ticket_id,
-        "message": format!("CoderHelm queued a run for {ticket_id}. It shows in the runs list within a minute."),
-    })))
+    .run(&rec.run_id);
+    e.detail = format!("{}, from {}", rec.ticket_id, origin_of(claims).source);
+    w.audit(team, e).await;
+    info!(team_id = %team, ticket_id = %rec.ticket_id, run_id = %rec.run_id, "Run started by a person from outside the tracker");
+    Ok(rec.result(true))
 }
 
 async fn github_ticket(
@@ -171,7 +635,8 @@ async fn github_ticket(
     claims: &Claims,
     repo: &str,
     number: u64,
-) -> Result<(TicketMessage, String), ApiError> {
+    again: bool,
+) -> Result<Ticket, ApiError> {
     let installation_id = super::api::get_team_installation_id(state, &claims.team_id)
         .await
         .map_err(|_| {
@@ -218,6 +683,9 @@ async fn github_ticket(
     let ticket_id = format!("GH-{number}");
     let title = issue["title"].as_str().unwrap_or("");
     let body = issue["body"].as_str().unwrap_or("");
+    if let Some(has) = run_it_has(state, &claims.team_id, &ticket_id, Some(repo), again).await {
+        return Ok(has);
+    }
     let hash = common::ticket_context_hash(title, body, &[]);
     let gate = trigger_gate::gate_ticket_trigger(
         state,
@@ -268,17 +736,18 @@ async fn github_ticket(
     };
     // The issue's assignees were read just now: settled by the tracker,
     // and the person's own issue goes to their Mac.
-    message.started_by = Some(claims.sub.clone());
+    message.started_by = Some(super::start_work::member_of(claims).to_string());
     let now = common::local_runs::assignee::Now::Github(message.assignee_id.clone());
     super::local_runs::settle(state, &mut message, now).await;
-    Ok((message, ticket_id))
+    Ok(Ticket::Start(Box::new(message)))
 }
 
 async fn jira_ticket(
     state: &AppState,
     claims: &Claims,
     key: &str,
-) -> Result<(TicketMessage, String), ApiError> {
+    again: bool,
+) -> Result<Ticket, ApiError> {
     // A follow-up another one of its family already covers is not started:
     // the duplicates of the family close themselves first.
     if let Some(root) = super::followup_dedupe::root_of(state, &claims.team_id, key).await {
@@ -292,6 +761,9 @@ async fn jira_ticket(
                 ),
             ));
         }
+    }
+    if let Some(has) = run_it_has(state, &claims.team_id, key, None, again).await {
+        return Ok(has);
     }
     let runs = common::log_findings::runs_for_ticket(
         &state.dynamo,
@@ -309,7 +781,7 @@ async fn jira_ticket(
             super::jira_webhook::followup_record(state, &claims.team_id, key).await
         {
             if let Some(message) = followup_message(state, claims, key, &record).await? {
-                return Ok((message, key.to_string()));
+                return Ok(Ticket::Start(Box::new(message)));
             }
         }
         return Err(fail(
@@ -347,7 +819,7 @@ async fn jira_ticket(
         .map_err(|s| fail(s, "CoderHelm couldn't start that ticket again."))?;
     // A person asked: a stale lock from an earlier run never holds it back.
     super::api::delete_ticket_lock(state, &claims.team_id, key).await;
-    Ok((message, key.to_string()))
+    Ok(Ticket::Start(Box::new(message)))
 }
 
 /// What CoderHelm's record of a follow-up keeps of the ticket: the text the
@@ -504,10 +976,63 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_ticket_says_why() {
-        assert!(gate_refusal(&TicketGate::Enqueue).is_none());
-        let (code, body) = gate_refusal(&TicketGate::SkipInFlight).unwrap();
-        assert_eq!(code, StatusCode::CONFLICT);
-        assert!(body["error"].as_str().unwrap().contains("already working"));
+    fn a_jira_address_is_its_ticket() {
+        assert_eq!(
+            parse_ticket("https://fernway.atlassian.net/browse/WEB-42?focusedId=1"),
+            Some(TicketRef::Jira("WEB-42".into()))
+        );
+        for bad in [
+            "http://fernway.atlassian.net/browse/WEB-42",
+            "https://fernway.atlassian.net/jira/WEB-42",
+            "https://atlassian.net.example.com/browse/WEB-42",
+        ] {
+            assert_eq!(parse_ticket(bad), None, "{bad}");
+        }
+        // Words around a ticket are a task that mentions it.
+        assert_eq!(parse_ticket("Finish what WEB-42 started"), None);
+    }
+
+    fn run(
+        id: &str,
+        status: &str,
+        pr: u64,
+        outcome: &str,
+        repo: &str,
+    ) -> common::log_findings::RunRef {
+        common::log_findings::RunRef {
+            run_id: id.into(),
+            status: status.into(),
+            pr_number: pr,
+            pr_url: String::new(),
+            pr_outcome: outcome.into(),
+            updated_at: "2026-12-22T09:00:00Z".into(),
+            repo: repo.into(),
+        }
+    }
+
+    #[test]
+    fn a_ticket_with_a_run_shows_it() {
+        let now = "2026-12-22T09:30:00Z".parse().unwrap();
+        let web = "fernway/storefront";
+        let id = |runs: &[_], repo, again| {
+            shown_run(runs, repo, again, now).map(|(r, _)| r.run_id.clone())
+        };
+        let working = [
+            run("01B", "failed", 0, "", web),
+            run("01A", "running", 0, "", web),
+        ];
+        assert_eq!(id(&working, Some(web), false).as_deref(), Some("01A"));
+        // Asking again never doubles a run that is still working.
+        assert_eq!(id(&working, Some(web), true).as_deref(), Some("01A"));
+        // Another repository's issue with the same number is another issue.
+        assert_eq!(id(&working, Some("fernway/api"), false), None);
+        let open = [run("01B", "completed", 7, "", web)];
+        assert_eq!(id(&open, None, false).as_deref(), Some("01B"));
+        assert_eq!(id(&open, None, true), None);
+        let merged = [run("01B", "completed", 7, "merged", web)];
+        assert_eq!(id(&merged, None, false), None);
+        // A run that died long ago holds nothing.
+        let later = "2026-12-23T09:30:00Z".parse().unwrap();
+        assert!(shown_run(&working, None, false, later).is_none());
     }
 }

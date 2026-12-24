@@ -146,6 +146,29 @@ pub fn key_scopes() -> Vec<&'static Capability> {
         .collect()
 }
 
+/// Whether a scope lets a key start or change work, so its repositories
+/// matter.
+pub fn works(scope: &str) -> bool {
+    CAPABILITIES.iter().any(|c| {
+        c.key == scope
+            && crate::openapi::PUBLIC_ROUTES.iter().any(|r| {
+                crate::key_reach::works(r.method, r.path)
+                    && r.key_handler().is_some_and(|h| c.handlers.contains(&h))
+            })
+    })
+}
+
+/// What a scope lets a key do, in words. A capability's own label says what a
+/// person's role covers, which is more than the public routes a key reaches.
+pub fn scope_words(c: &Capability) -> &'static str {
+    match c.key {
+        BASE_SCOPE => "Read runs, plans, voyages, reviews, repositories and usage",
+        "runs" => "Retry or cancel runs, answer their questions, send them messages, and keep pull requests ready to merge",
+        "plans" => "Create plans and voyages, change them and run them",
+        _ => c.label,
+    }
+}
+
 fn is_key_scope(key: &str) -> bool {
     key_scopes().iter().any(|c| c.key == key)
 }
@@ -246,6 +269,11 @@ pub struct StoredKey {
     pub rate_limit_per_minute: u32,
     /// The start and end of the token, to tell keys apart.
     pub hint: String,
+    /// The repositories it may work in (`key_reach`). Empty holds it to
+    /// none; it still starts runs only where its maker can write on GitHub
+    /// (`start_work::Reach`).
+    #[serde(default)]
+    pub repos: Vec<String>,
 }
 
 impl StoredKey {
@@ -780,6 +808,43 @@ pub(crate) mod tests {
             .with_timezone(&chrono::Utc)
     }
 
+    #[test]
+    fn the_scopes_that_work_are_those_a_repository_matters_for() {
+        for s in ["start_runs", "runs", "plans"] {
+            assert!(works(s), "{s}");
+        }
+        for c in key_scopes() {
+            if !["start_runs", "runs", "plans"].contains(&c.key) {
+                assert!(!works(c.key), "{}", c.key);
+            }
+        }
+    }
+
+    /// A route made public under this scope needs its words changed too.
+    #[test]
+    fn the_runs_scope_says_what_a_key_can_do() {
+        let runs = CAPABILITIES.iter().find(|c| c.key == "runs").unwrap();
+        let reached: BTreeSet<&str> = crate::openapi::PUBLIC_ROUTES
+            .iter()
+            .filter(|r| r.key_handler().is_some_and(|h| runs.handlers.contains(&h)))
+            .map(|r| r.path)
+            .collect();
+        assert_eq!(
+            reached,
+            BTreeSet::from([
+                "/api/prs/care",
+                "/api/runs/:run_id/answer",
+                "/api/runs/:run_id/cancel",
+                "/api/runs/:run_id/messages",
+                "/api/runs/:run_id/retry",
+            ])
+        );
+        assert_eq!(
+            scope_words(runs),
+            "Retry or cancel runs, answer their questions, send them messages, and keep pull requests ready to merge"
+        );
+    }
+
     /// A key made by `maker` in `team`, kept in `mem`; returns the token.
     pub fn make_key(mem: &Mem, team: &str, maker: &str, scopes: &[&str], limit: u32) -> String {
         let t = generate();
@@ -798,6 +863,7 @@ pub(crate) mod tests {
             last_used_at: None,
             rate_limit_per_minute: limit,
             hint: token_hint(&t.token),
+            repos: Vec::new(),
         };
         mem.keys.lock().unwrap().insert(t.id.clone(), key);
         mem.members.lock().unwrap().insert(
@@ -1036,6 +1102,7 @@ pub(crate) mod tests {
             last_used_at: None,
             rate_limit_per_minute: 600,
             hint: String::new(),
+            repos: Vec::new(),
         };
         // A stored scope that is not a key scope is never held.
         let h = key_holder(&key, &Holder::builtin("owner"));

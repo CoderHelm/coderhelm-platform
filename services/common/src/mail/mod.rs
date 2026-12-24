@@ -107,6 +107,7 @@ pub const ESSENTIAL: &[EssentialEmail] = &[
     EssentialEmail { id: "token_spend", label: "Token spend alerts", why: "Tells a team's admins within the hour when a feature spends far more than usual, or reaches its daily limit and pauses." },
     EssentialEmail { id: "support_update", label: "Support ticket updates", why: "Replies and status changes on tickets someone filed." },
     EssentialEmail { id: "webhook_disabled", label: "Webhook endpoint turned off", why: "Tells a team's admins when CoderHelm stopped sending to an endpoint that failed for days." },
+    EssentialEmail { id: "auto_task_off", label: "Automatic task turned off", why: "Tells the person whose task it is when CoderHelm turned it off, after failures in a row or because they lost access, and why." },
     EssentialEmail { id: "two_factor_lockout", label: "Two-factor lockout alerts", why: "Tells admins and owners when someone's two-factor sign-in was paused after too many wrong codes." },
     EssentialEmail { id: "two_factor_required", label: "Two-factor sign-in required", why: "Tells people without a second factor that an admin now requires one, before their next sign-in is held." },
     EssentialEmail { id: "two_factor_changed", label: "Authenticator app changed", why: "Tells a person their authenticator app was replaced, so a change they didn't make doesn't go unnoticed." },
@@ -419,6 +420,7 @@ pub const OWN_FROM_TEMPLATE: &[&str] = &[
     "token_limit_reached",
     "token_spend",
     "webhook_disabled",
+    "auto_task_off",
 ];
 
 /// The email as the install (or the hosted deployment) writes it itself,
