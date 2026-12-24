@@ -8,24 +8,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
-use flate2::read::GzDecoder;
-use flate2::write::GzEncoder;
-use flate2::Compression;
+use memory_store::{Place, Store, Trouble};
 use mentedb::MenteDb;
 use mentedb_core::memory::MemoryType;
 use serde::{Deserialize, Serialize};
-use tar::{Archive, Builder};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::models::Claims;
 use crate::AppState;
-
-const MEMORY_PREFIX: &str = "teams";
-const MEMORY_SUFFIX: &str = "memory.tar.gz";
-
-fn memory_s3_key(team_id: &str, repo_owner: &str, repo_name: &str) -> String {
-    format!("{team_id}/{MEMORY_PREFIX}/{repo_owner}/{repo_name}/{MEMORY_SUFFIX}")
-}
 
 fn local_dir(team_id: &str, repo_owner: &str, repo_name: &str) -> PathBuf {
     PathBuf::from(format!(
@@ -234,16 +224,6 @@ fn parse_repo(repo: &str) -> Result<(&str, &str), (StatusCode, String)> {
         .ok_or((StatusCode::BAD_REQUEST, "repo must be owner/name".into()))
 }
 
-/// Open a downloaded store with the worker's recall setting: freshness stays
-/// out of the score (see the worker's `memory::open_db`).
-fn open_store(dir: &std::path::Path) -> mentedb_core::error::MenteResult<MenteDb> {
-    let config = mentedb::CognitiveConfig {
-        decay_on_recall: false,
-        ..Default::default()
-    };
-    MenteDb::open_with_config(dir, config)
-}
-
 /// The memories a run would be given for `text`, in its order: the same
 /// floor and the same rule on age as the worker's `memory::select`. Each with
 /// the engine's score, which only orders them.
@@ -274,7 +254,17 @@ fn recall_as_a_run(
         .collect()
 }
 
-/// Open MenteDB from S3 snapshot (read-only, no lock needed for browsing).
+fn place(
+    s3: &aws_sdk_s3::Client,
+    bucket: &str,
+    team_id: &str,
+    repo_owner: &str,
+    repo_name: &str,
+) -> Place {
+    Place::new(s3, bucket, team_id, repo_owner, repo_name)
+}
+
+/// The repository's memories, for reading only (no lock needed).
 async fn open_db(
     s3: &aws_sdk_s3::Client,
     bucket: &str,
@@ -282,74 +272,27 @@ async fn open_db(
     repo_owner: &str,
     repo_name: &str,
 ) -> Result<(MenteDb, PathBuf), (StatusCode, String)> {
-    let key = memory_s3_key(team_id, repo_owner, repo_name);
     let dir = local_dir(team_id, repo_owner, repo_name);
-
-    // Clean up and recreate
-    if dir.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    std::fs::create_dir_all(&dir).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to create temp dir: {e}"),
-        )
-    })?;
-
-    // Download from S3
-    match s3.get_object().bucket(bucket).key(&key).send().await {
-        Ok(response) => {
-            let body = response
-                .body
-                .collect()
-                .await
-                .map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("S3 read error: {e}"),
-                    )
-                })?
-                .into_bytes();
-            let decoder = GzDecoder::new(body.as_ref());
-            let mut archive = Archive::new(decoder);
-            archive.unpack(&dir).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Unpack error: {e}"),
-                )
-            })?;
+    let read = async {
+        match place(s3, bucket, team_id, repo_owner, repo_name)
+            .read(&dir)
+            .await?
+        {
+            Some(db) => Ok(db),
+            // No memories yet: an empty store.
+            None => memory_store::open_files(&dir).map_err(|e| Trouble::Failed(e.to_string())),
         }
+    };
+    match read.await {
+        Ok(db) => Ok((db, dir)),
         Err(e) => {
-            let is_not_found = e
-                .as_service_error()
-                .map(|se| se.is_no_such_key())
-                .unwrap_or(false)
-                || format!("{e}").contains("NoSuchKey")
-                || format!("{e}").contains("404");
-            if is_not_found {
-                // No memories yet — return empty DB
-                let db = open_store(&dir).map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("MenteDB open error: {e}"),
-                    )
-                })?;
-                return Ok((db, dir));
-            }
-            return Err((
+            cleanup(&dir);
+            Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("S3 download error: {e}"),
-            ));
+                format!("Couldn't read the repository's memories: {e}"),
+            ))
         }
     }
-
-    let db = open_store(&dir).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("MenteDB open error: {e}"),
-        )
-    })?;
-    Ok((db, dir))
 }
 
 fn cleanup(dir: &PathBuf) {
@@ -358,50 +301,37 @@ fn cleanup(dir: &PathBuf) {
     }
 }
 
-/// Upload modified DB back to S3 (used after delete).
-async fn upload_and_close(
-    db: MenteDb,
-    dir: &PathBuf,
-    s3: &aws_sdk_s3::Client,
-    bucket: &str,
-    team_id: &str,
-    repo_owner: &str,
-    repo_name: &str,
-) -> Result<(), (StatusCode, String)> {
-    db.flush()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Flush: {e}")))?;
-    db.close()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Close: {e}")))?;
-
-    let key = memory_s3_key(team_id, repo_owner, repo_name);
-    let mut buf = Vec::new();
-    {
-        let encoder = GzEncoder::new(&mut buf, Compression::fast());
-        let mut tar = Builder::new(encoder);
-        tar.append_dir_all(".", dir)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Tar: {e}")))?;
-        tar.into_inner()
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Tar finish: {e}"),
-                )
-            })?
-            .finish()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Gz finish: {e}")))?;
+/// What a person is told when their change could not be made, by why.
+fn not_changed(e: &Trouble) -> (StatusCode, String) {
+    match e {
+        Trouble::Behind => (
+            StatusCode::CONFLICT,
+            "This repo's memory is being updated. Try again in a minute.".into(),
+        ),
+        Trouble::Changed => (
+            StatusCode::CONFLICT,
+            "This repo's memory changed at the same moment. Try again.".into(),
+        ),
+        Trouble::Failed(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Couldn't change the repository's memory: {e}"),
+        ),
     }
+}
 
-    s3.put_object()
-        .bucket(bucket)
-        .key(&key)
-        .body(buf.into())
-        .content_type("application/gzip")
-        .send()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("S3 upload: {e}")))?;
-
-    cleanup(dir);
-    Ok(())
+/// Asks the worker to bring the store up to date (`memory_store::Trouble`'s
+/// `Behind`): that takes more time and memory than a request here has.
+async fn ask_for_move(state: &AppState, team_id: &str, owner: &str, name: &str) {
+    let msg = common::messages::WorkerMessage::MemoryMove(common::messages::MemoryMoveMessage {
+        team_id: team_id.to_string(),
+        repo_owner: owner.to_string(),
+        repo_name: name.to_string(),
+    });
+    if let Err(e) =
+        super::github_webhook::send_to_queue(state, &state.config.ticket_queue_url, &msg).await
+    {
+        warn!(team_id, status = ?e, "Could not ask for the memory move");
+    }
 }
 
 /// GET /api/memories?repo=owner/name&page=1&page_size=50&search=...&memory_type=...
@@ -498,90 +428,37 @@ pub async fn delete_memory(
     }
     let (owner, name) = parse_repo(&q.repo)?;
 
-    // Take the same fencing lock worker runs hold. An unlocked delete raced a
-    // concurrent run's close_and_upload: the run's snapshot (still containing
-    // the memory) overwrote the delete, silently resurrecting it.
-    let lock_token = match common::memlock::acquire_lock(
-        &state.dynamo,
-        &state.config.table_name,
+    let id = memory_id
+        .parse()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid memory ID".to_string()))?;
+    let name_of = memory_id.clone();
+    // Under the lock worker runs hold: a run saving at the same time would
+    // bring the memory back.
+    with_locked_memory(
+        &state,
         &claims.team_id,
         owner,
         name,
+        move |mut store| async move {
+            // An older release's file first, while there is one: if the rest
+            // fails, the deletion is found there and finished.
+            store
+                .change_old(&name_of, None)
+                .await
+                .map_err(|e| not_changed(&e))?;
+            // A real error is told, never a false "deleted": the memory would
+            // still reach the agents.
+            store.db.forget(id).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Delete failed: {e}"),
+                )
+            })?;
+            Ok((store, ()))
+        },
     )
-    .await
-    {
-        Ok(Some(token)) => token,
-        Ok(None) => {
-            return Err((
-                StatusCode::CONFLICT,
-                "A run is currently using this repo's memory — try again in a few minutes".into(),
-            ))
-        }
-        Err(e) => {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Memory lock error: {e}"),
-            ))
-        }
-    };
-
-    // From here on, release the lock AND clean /tmp on EVERY path.
-    let result: Result<_, (StatusCode, String)> = async {
-        let (db, dir) = open_db(
-            &state.s3,
-            &state.config.bucket_name,
-            &claims.team_id,
-            owner,
-            name,
-        )
-        .await?;
-
-        let id = memory_id
-            .parse()
-            .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid memory ID".to_string()))?;
-
-        // Propagate a real forget error instead of reporting a false "deleted"
-        // — otherwise the memory survives, the snapshot re-uploads unchanged,
-        // and the worker keeps injecting a memory the admin believes gone (the
-        // silent-resurrection this whole lock change exists to prevent).
-        db.forget(id).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Delete failed: {e}"),
-            )
-        })?;
-        info!(memory_id = %memory_id, "Deleted memory via dashboard");
-
-        upload_and_close(
-            db,
-            &dir,
-            &state.s3,
-            &state.config.bucket_name,
-            &claims.team_id,
-            owner,
-            name,
-        )
-        .await?;
-        Ok(())
-    }
-    .await;
-
-    common::memlock::release_lock(
-        &state.dynamo,
-        &state.config.table_name,
-        &claims.team_id,
-        owner,
-        name,
-        Some(&lock_token),
-    )
-    .await;
-
-    // Belt-and-suspenders /tmp cleanup: upload_and_close cleans on success;
-    // this covers the error paths (bad ID, flush/upload failure) so unpacked
-    // snapshots can't accumulate and exhaust a warm container's 512MB /tmp.
-    cleanup(&local_dir(&claims.team_id, owner, name));
-
-    result?;
+    .await?;
+    info!(memory_id = %memory_id, "Deleted memory via dashboard");
     Ok(Json(serde_json::json!({"deleted": memory_id})))
 }
 
@@ -695,8 +572,8 @@ async fn with_locked_memory<T, F, Fut>(
     f: F,
 ) -> Result<T, (StatusCode, String)>
 where
-    F: FnOnce(MenteDb) -> Fut,
-    Fut: std::future::Future<Output = Result<(MenteDb, T), (StatusCode, String)>>,
+    F: FnOnce(Store) -> Fut,
+    Fut: std::future::Future<Output = Result<(Store, T), (StatusCode, String)>>,
 {
     let token = match common::memlock::acquire_lock(
         &state.dynamo,
@@ -721,19 +598,18 @@ where
             ))
         }
     };
+    let mut behind = false;
     let result = async {
-        let (db, dir) = open_db(&state.s3, &state.config.bucket_name, team_id, owner, name).await?;
-        let (db, out) = f(db).await?;
-        upload_and_close(
-            db,
-            &dir,
-            &state.s3,
-            &state.config.bucket_name,
-            team_id,
-            owner,
-            name,
-        )
-        .await?;
+        let place = place(&state.s3, &state.config.bucket_name, team_id, owner, name);
+        let store = match place.open(&local_dir(team_id, owner, name)).await {
+            Ok(s) => s,
+            Err(e) => {
+                behind = matches!(e, Trouble::Behind);
+                return Err(not_changed(&e));
+            }
+        };
+        let (store, out) = f(store).await?;
+        store.save().await.map_err(|e| not_changed(&e))?;
         Ok(out)
     }
     .await;
@@ -747,6 +623,10 @@ where
     )
     .await;
     cleanup(&local_dir(team_id, owner, name));
+    // Asked once the lock is free: the worker takes it.
+    if behind {
+        ask_for_move(state, team_id, owner, name).await;
+    }
     result
 }
 
@@ -780,31 +660,37 @@ pub async fn create_memory(
     tags.push(format!("repo:{owner}/{name}"));
     let memory_type = type_for_topic(&body.topic);
     let node_content = content.clone();
-    let id = with_locked_memory(&state, &claims.team_id, owner, name, move |db| async move {
-        let mut node = mentedb_core::memory::MemoryNode::new(
-            mentedb_core::types::AgentId::nil(),
-            memory_type,
-            node_content,
-            embedding,
-        );
-        node.tags = tags;
-        node.confidence = 1.0;
-        let new_id = node.id;
-        let outcome = db.store_with_outcome(node).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Save failed: {e}"),
-            )
-        })?;
-        // A near-verbatim copy of an existing memory is not stored again;
-        // hand back the memory that already says it, since `new_id` does not
-        // exist.
-        let id = match outcome {
-            mentedb::StoreOutcome::Stored => new_id,
-            mentedb::StoreOutcome::Duplicate { of } => of,
-        };
-        Ok((db, id.to_string()))
-    })
+    let id = with_locked_memory(
+        &state,
+        &claims.team_id,
+        owner,
+        name,
+        move |store| async move {
+            let mut node = mentedb_core::memory::MemoryNode::new(
+                mentedb_core::types::AgentId::nil(),
+                memory_type,
+                node_content,
+                embedding,
+            );
+            node.tags = tags;
+            node.confidence = 1.0;
+            let new_id = node.id;
+            let outcome = store.db.store_with_outcome(node).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Save failed: {e}"),
+                )
+            })?;
+            // A near-verbatim copy of an existing memory is not stored again;
+            // hand back the memory that already says it, since `new_id` does not
+            // exist.
+            let id = match outcome {
+                mentedb::StoreOutcome::Stored => new_id,
+                mentedb::StoreOutcome::Duplicate { of } => of,
+            };
+            Ok((store, id.to_string()))
+        },
+    )
     .await?;
     info!(memory_id = %id, "Memory added via dashboard");
     Ok(Json(serde_json::json!({ "id": id })))
@@ -832,7 +718,7 @@ pub(crate) async fn store_proposed(
     tags.push("proposal:local".into());
     let memory_type = type_for_topic(topic);
     let node_content = content.clone();
-    let id = with_locked_memory(state, team_id, owner, name, move |db| async move {
+    let id = with_locked_memory(state, team_id, owner, name, move |store| async move {
         let mut node = mentedb_core::memory::MemoryNode::new(
             mentedb_core::types::AgentId::nil(),
             memory_type,
@@ -842,7 +728,7 @@ pub(crate) async fn store_proposed(
         node.tags = tags;
         node.confidence = 0.9;
         let new_id = node.id;
-        let outcome = db.store_with_outcome(node).map_err(|e| {
+        let outcome = store.db.store_with_outcome(node).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Save failed: {e}"),
@@ -852,7 +738,7 @@ pub(crate) async fn store_proposed(
             mentedb::StoreOutcome::Stored => new_id,
             mentedb::StoreOutcome::Duplicate { of } => of,
         };
-        Ok((db, id.to_string()))
+        Ok((store, id.to_string()))
     })
     .await?;
     Ok(id)
@@ -896,36 +782,48 @@ pub async fn update_memory(
     let editor = claims.email.clone();
     let topic = body.topic.clone();
     let pinned = body.pinned;
-    with_locked_memory(&state, &claims.team_id, owner, name, move |db| async move {
-        let mut node = db.get_memory(id).map_err(|_| {
-            (
-                StatusCode::NOT_FOUND,
-                "That memory no longer exists.".to_string(),
-            )
-        })?;
-        if let (Some(c), Some(e)) = (content, embedding) {
-            node.content = c;
-            node.embedding = e;
-        }
-        if let Some(t) = topic.as_deref() {
-            node.memory_type = type_for_topic(t);
-        }
-        node.tags = common::memory_meta::retag(&node.tags, topic.as_deref(), pinned, &editor);
-        // MenteDB has no in-place update: forget, then store the same id again.
-        db.forget(id).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Edit failed: {e}"),
-            )
-        })?;
-        db.store(node).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Edit failed: {e}"),
-            )
-        })?;
-        Ok((db, ()))
-    })
+    let name_of = memory_id.clone();
+    with_locked_memory(
+        &state,
+        &claims.team_id,
+        owner,
+        name,
+        move |mut store| async move {
+            let mut node = store.db.get_memory(id).map_err(|_| {
+                (
+                    StatusCode::NOT_FOUND,
+                    "That memory no longer exists.".to_string(),
+                )
+            })?;
+            if let (Some(c), Some(e)) = (content, embedding) {
+                node.content = c;
+                node.embedding = e;
+            }
+            if let Some(t) = topic.as_deref() {
+                node.memory_type = type_for_topic(t);
+            }
+            node.tags = common::memory_meta::retag(&node.tags, topic.as_deref(), pinned, &editor);
+            // An older release's file first, as for a delete.
+            store
+                .change_old(&name_of, Some(&node))
+                .await
+                .map_err(|e| not_changed(&e))?;
+            // Forget, then store the same id again.
+            store.db.forget(id).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Edit failed: {e}"),
+                )
+            })?;
+            store.db.store(node).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Edit failed: {e}"),
+                )
+            })?;
+            Ok((store, ()))
+        },
+    )
     .await?;
     info!(memory_id = %memory_id, "Memory edited via dashboard");
     Ok(Json(serde_json::json!({ "updated": memory_id })))
@@ -1749,5 +1647,213 @@ mod tests {
         assert_eq!(db.memory_ids().len(), 1);
         let _ = db.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Changing the memory of a repository an older release still knows, with
+/// real stores of both engines and the AWS stand-in. All of it is invented.
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+    use crate::fake_aws::{self, Fake};
+
+    fn claims() -> Claims {
+        Claims {
+            sub: "u1".into(),
+            team_id: "t1".into(),
+            email: "dana@example.com".into(),
+            role: "owner".into(),
+            github_login: None,
+            aud: "coderhelm-dashboard".into(),
+            exp: 0,
+            iat: 0,
+            support_view: None,
+            custom: None,
+            api_key: None,
+            held: false,
+            via_okta: false,
+            okta_sub: None,
+            entra: None,
+        }
+    }
+
+    struct Repo {
+        fake: Fake,
+        state: Arc<AppState>,
+        name: String,
+    }
+
+    impl Repo {
+        async fn new() -> Self {
+            let fake = fake_aws::start().await;
+            Repo {
+                state: crate::fake_aws_state::state(&fake.url),
+                fake,
+                // Its own: the handlers work in /tmp by its name.
+                name: format!("r{}", uuid::Uuid::new_v4().simple()),
+            }
+        }
+
+        fn place(&self) -> Place {
+            place(&self.state.s3, "bucket", "t1", "acme", &self.name)
+        }
+
+        fn scratch(&self) -> PathBuf {
+            std::env::temp_dir().join(format!("coderhelm-gw-{}", uuid::Uuid::new_v4()))
+        }
+
+        /// Learnings an older release stored: its engine, its file.
+        fn older_release(&self, texts: &[&str]) -> Vec<String> {
+            let dir = self.scratch();
+            let config = mentedb_v1::CognitiveConfig {
+                calibration_enabled: false,
+                ..Default::default()
+            };
+            let db = mentedb_v1::MenteDb::open_with_config(&dir, config).unwrap();
+            let mut ids = Vec::new();
+            for (i, t) in texts.iter().enumerate() {
+                let n = mentedb_core_v1::MemoryNode::new(
+                    mentedb_core_v1::types::AgentId::nil(),
+                    mentedb_core_v1::memory::MemoryType::Semantic,
+                    t.to_string(),
+                    vector(i),
+                );
+                ids.push(n.id.to_string());
+                db.store(n).unwrap();
+            }
+            db.flush().unwrap();
+            db.close().unwrap();
+            let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            tar.append_dir_all(".", &dir).unwrap();
+            let body = tar.into_inner().unwrap().finish().unwrap();
+            let key = self.place().old_key();
+            self.fake.store.put_object("bucket", &key, body);
+            let _ = std::fs::remove_dir_all(dir);
+            ids
+        }
+
+        async fn worker_moves_it(&self) -> memory_store::Settled {
+            let dir = self.scratch();
+            let now = std::time::Instant::now();
+            let done = self.place().settle(&dir, now).await.unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+            done
+        }
+
+        async fn delete(&self, id: &str) -> Result<(), (StatusCode, String)> {
+            let q = DeleteQuery {
+                repo: format!("acme/{}", self.name),
+            };
+            let (state, path) = (State(self.state.clone()), Path(id.to_string()));
+            delete_memory(state, Extension(claims()), path, Query(q))
+                .await
+                .map(|_| ())
+        }
+
+        async fn pin(&self, id: &str) -> Result<(), (StatusCode, String)> {
+            let body = UpdateBody {
+                repo: format!("acme/{}", self.name),
+                content: None,
+                topic: None,
+                pinned: Some(true),
+            };
+            let (state, path) = (State(self.state.clone()), Path(id.to_string()));
+            update_memory(state, Extension(claims()), path, Json(body))
+                .await
+                .map(|_| ())
+        }
+
+        /// What the Memory page lists: id and whether it is pinned.
+        async fn listed(&self) -> HashMap<String, bool> {
+            let (db, dir) = open_db(&self.state.s3, "bucket", "t1", "acme", &self.name)
+                .await
+                .unwrap();
+            let all = db.memory_ids().into_iter().map(|id| {
+                let n = db.get_memory(id).unwrap();
+                (id.to_string(), common::memory_meta::parse(&n.tags).pinned)
+            });
+            let all = all.collect();
+            let _ = db.close();
+            cleanup(&dir);
+            all
+        }
+    }
+
+    fn vector(i: usize) -> Vec<f32> {
+        let mut v = vec![0.0; 64];
+        v[i] = 1.0;
+        v
+    }
+
+    #[tokio::test]
+    async fn a_change_before_the_move_asks_for_it_and_one_after_reaches_both_files() {
+        let r = Repo::new().await;
+        let ids = r.older_release(&["Goes.", "Pinned.", "Stays."]);
+        assert_eq!(r.listed().await.len(), 3, "readable before the move");
+
+        let (code, text) = r.delete(&ids[0]).await.unwrap_err();
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert!(text.contains("Try again in a minute"), "{text}");
+        let sent: serde_json::Value = serde_json::from_str(&r.fake.store.sent()[0]).unwrap();
+        assert_eq!(sent["type"], "memory_move");
+        assert_eq!(sent["repo_name"], r.name.as_str());
+        assert_eq!(r.listed().await.len(), 3);
+
+        r.worker_moves_it().await;
+        r.delete(&ids[0]).await.unwrap();
+        r.pin(&ids[1]).await.unwrap();
+        let want = HashMap::from([(ids[1].clone(), true), (ids[2].clone(), false)]);
+        assert_eq!(r.listed().await, want);
+        // The older release's file has the same, so nothing is taken over.
+        assert_eq!(r.worker_moves_it().await.what, "nothing");
+    }
+
+    #[tokio::test]
+    async fn a_deletion_that_fails_halfway_is_told_and_never_comes_back() {
+        let r = Repo::new().await;
+        let ids = r.older_release(&["Goes.", "Stays."]);
+        r.worker_moves_it().await;
+        r.fake.store.fail_puts(Some("memory-v2.tar.gz"));
+        let (code, _) = r.delete(&ids[0]).await.unwrap_err();
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+        r.fake.store.fail_puts(None);
+        // Trying again asks for the rest to be finished, and it is.
+        let (code, _) = r.delete(&ids[0]).await.unwrap_err();
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(r.worker_moves_it().await.removed, 1);
+        assert_eq!(
+            r.listed().await.into_keys().collect::<Vec<_>>(),
+            [ids[1].clone()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_memory_is_kept_whole_with_no_embedder_in_the_engine() {
+        let r = Repo::new().await;
+        let long = "Deploy the invented billing service in this order. ".repeat(60);
+        let text = long.clone();
+        let id = with_locked_memory(&r.state, "t1", "acme", &r.name, |store| async move {
+            assert_eq!(store.db.embed_text("anything").unwrap(), None);
+            let n = mentedb_core::memory::MemoryNode::new(
+                mentedb_core::types::AgentId::nil(),
+                MemoryType::Procedural,
+                text,
+                vector(9),
+            );
+            let id = n.id;
+            store.db.store(n).unwrap();
+            Ok((store, id))
+        })
+        .await
+        .unwrap();
+        let (db, dir) = open_db(&r.state.s3, "bucket", "t1", "acme", &r.name)
+            .await
+            .unwrap();
+        assert_eq!(db.embed_text("anything").unwrap(), None);
+        let got = recall_as_a_run(&db, &vector(9), "how to deploy", 5);
+        assert_eq!((got[0].0.id, &got[0].0.content), (id, &long));
+        let _ = db.close();
+        cleanup(&dir);
     }
 }

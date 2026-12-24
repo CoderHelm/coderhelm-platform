@@ -14,6 +14,14 @@ pub struct WeeklySummaryTestMessage {
     pub to: String,
 }
 
+/// Move one repository's team memory (`memory_store::Place::settle`).
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct MemoryMoveMessage {
+    pub team_id: String,
+    pub repo_owner: String,
+    pub repo_name: String,
+}
+
 /// Every message on the worker queues. The gateway, the schedules and the
 /// worker all read and write this one enum, so a tag one side sends is always
 /// one the other reads.
@@ -270,6 +278,10 @@ pub enum WorkerMessage {
     /// CoderHelm's PR closed: score what happened to it (`crate::rewards`).
     #[serde(rename = "reward_outcome")]
     RewardOutcome(crate::rewards::RewardOutcomeMessage),
+    /// A repository's team memory is still in the file an older release
+    /// wrote, or that release changed it since: move it over.
+    #[serde(rename = "memory_move")]
+    MemoryMove(MemoryMoveMessage),
     /// A person commented on a ticket CoderHelm worked on: read what the
     /// comment is before anything runs.
     #[serde(rename = "jira_comment")]
@@ -603,7 +615,9 @@ impl WorkerMessage {
             | WorkerMessage::MarkReady(_)
             | WorkerMessage::Restack(_) => f::RUN,
             WorkerMessage::Feedback(_) | WorkerMessage::JiraComment(_) => f::FEEDBACK,
-            WorkerMessage::Lesson(_) | WorkerMessage::RewardOutcome(_) => f::MEMORY,
+            WorkerMessage::Lesson(_)
+            | WorkerMessage::RewardOutcome(_)
+            | WorkerMessage::MemoryMove(_) => f::MEMORY,
             WorkerMessage::Onboard(_) | WorkerMessage::SetupAnalyze(_) => f::ONBOARD,
             WorkerMessage::PlanExecute(_)
             | WorkerMessage::PlanTaskContinue(_)
@@ -776,6 +790,7 @@ impl WorkerMessage {
             | WorkerMessage::AwsPermissionsSweep
             | WorkerMessage::ReviewLesson(_)
             | WorkerMessage::RewardOutcome(_)
+            | WorkerMessage::MemoryMove(_)
             | WorkerMessage::JiraComment(_)
             | WorkerMessage::AgentResumeSweep
             | WorkerMessage::SelfHealSweep

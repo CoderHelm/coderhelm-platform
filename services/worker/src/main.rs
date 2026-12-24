@@ -584,7 +584,9 @@ fn github_caller(message: &models::WorkerMessage) -> &'static str {
         M::KnowledgeSyncSweep | M::KnowledgeSync(_) | M::BedrockSync(_) => who::SWEEP_KNOWLEDGE,
         M::LogAutofix => who::SWEEP_LOG_AUTOFIX,
         M::GraphIndex(_) | M::AppMap(_) => who::SWEEP_GRAPH,
-        M::Lesson(_) | M::RewardOutcome(_) | M::ReviewLesson(_) => who::SWEEP_LEARNING,
+        M::Lesson(_) | M::RewardOutcome(_) | M::ReviewLesson(_) | M::MemoryMove(_) => {
+            who::SWEEP_LEARNING
+        }
         M::WeeklySummary | M::WeeklySummaryTest(_) => who::SWEEP_WEEKLY,
         M::DeployStatsBackfill(_) | M::DeployRun(_) => who::SWEEP_DEPLOYS,
         _ => who::OTHER,
@@ -700,6 +702,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // GitHub holding the lesson's requests is a wait: the job goes
             // on after the reset (`learning_wait`).
             passes::learning_wait::on_lesson(&state, msg).await;
+        }
+        models::WorkerMessage::MemoryMove(msg) => {
+            memory::moving::run(&state, &msg).await;
         }
         models::WorkerMessage::RewardOutcome(msg) => {
             info!(team_id = %msg.team_id, run_id = %msg.run_id, pr = msg.pr_number, "Scoring a closed pull request");
@@ -1024,6 +1029,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // Lessons kept from before placeholders were refused when
             // learned: removed once per install.
             passes::lesson_cleanup::run_once(&state).await;
+            // Team memory still in an older release's file: one small job
+            // for each repository, a few a tick.
+            memory::moving::sweep(&state).await;
             if let Err(e) = as_sweep(who::SWEEP_SKILLS, passes::skills::sweep(&state)).await {
                 error!("Skill repository sweep failed: {e:?}");
             }

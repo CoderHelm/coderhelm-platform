@@ -87,6 +87,7 @@ pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     "lesson",
     "review_lesson",
     "reward_outcome",
+    "memory_move",
     "jira_comment",
     "dlq_cleanup",
     "log_autofix",

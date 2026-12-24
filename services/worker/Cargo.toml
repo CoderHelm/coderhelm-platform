@@ -67,9 +67,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Agent memory
-mentedb = "=0.41.0"
-mentedb-core = "=0.41.0"
-mentedb-embedding = "=0.41.0"
+memory-store = { path = "../memory-store" }
+mentedb = "=0.50.2"
+mentedb-core = "=0.50.2"
 uuid = { version = "1", features = ["v4"] }
 flate2 = "1"
 # e2e: GitHub Actions artifacts are zip files
@@ -97,6 +97,9 @@ serde_yaml = "0.9"
 toml = "0.8"
 
 [dev-dependencies]
+# The engine older releases wrote team memory with: the tests act as one.
+mentedb-v1 = { package = "mentedb", version = "=0.41.0" }
+mentedb-core-v1 = { package = "mentedb-core", version = "=0.41.0" }
 # the AWS stand-in the gateway's tests use too (fake_aws), for the replays
 axum = { version = "0.7", features = ["json"] }
 # GitHub's address answered by a local stand-in, over TLS as the client asks

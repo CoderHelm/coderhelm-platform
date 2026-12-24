@@ -1,5 +1,8 @@
 pub mod embedder;
 pub mod lock;
+pub mod moving;
+#[cfg(test)]
+mod moving_tests;
 pub mod recall;
 pub mod s3_sync;
 
@@ -8,6 +11,7 @@ use mentedb::MenteDb;
 use mentedb_core::memory::{MemoryNode, MemoryType};
 use mentedb_core::types::AgentId;
 use std::path::PathBuf;
+use std::time::Instant;
 use tracing::{info, warn};
 
 use self::embedder::embed_async;
@@ -21,7 +25,7 @@ const MAX_PINNED: usize = 10;
 const MIN_RELEVANCE: f32 = 0.02;
 
 pub struct AgentMemory {
-    db: MenteDb,
+    store: memory_store::Store,
     bedrock: aws_sdk_bedrockruntime::Client,
     /// Meters this team's Titan embeddings (billed to CoderHelm).
     embed_meter: common::usage::UsageMeter,
@@ -37,41 +41,6 @@ pub struct AgentMemory {
     /// The memories the last recall chose, for the coding agent's own block
     /// (see [`recall::block`]).
     pub last_picked: Vec<Picked>,
-}
-
-/// Open a repo's memory directory with the engine settings the worker uses.
-///
-/// Engine calibration stays off. On open it embeds a built-in probe set
-/// through the synchronous `EmbeddingProvider::embed`, which for Bedrock means
-/// `block_on` inside the worker's async runtime: a panic, which aborts the
-/// whole Lambda under the release profile's `panic = "abort"`. It also
-/// costs about forty Titan calls on every run whose snapshot lacks the cached
-/// result. Its only
-/// effect would be to lower the write-time duplicate threshold from 0.97 to
-/// the measured paraphrase band of the embedder, and that is the change we do
-/// not want: the engine's write-time duplicate check has no value-update
-/// guard, so a correction that swaps one word in a long learning (token
-/// overlap >= 0.85) would be skipped as a duplicate and the stale fact kept.
-/// With 0.97 only near-verbatim restatements are skipped, as before.
-/// Supersession of value updates does not depend on calibration: the engine
-/// default floor (0.3) was set from Titan and Cohere measurements.
-///
-/// Freshness stays out of the recall score (`decay_on_recall`): the engine
-/// adds up to 0.3 for a learning stored lately, where the best and the next
-/// match differ by less than 0.001, so new learnings on anything went ahead
-/// of the old one that answers the task. Age only orders learnings about the
-/// same subject that answer the task about as well
-/// (`memory_meta::newer_first`).
-fn open_db(
-    dir: &std::path::Path,
-    embedder: Box<dyn mentedb_embedding::EmbeddingProvider>,
-) -> mentedb_core::error::MenteResult<MenteDb> {
-    let config = mentedb::CognitiveConfig {
-        calibration_enabled: false,
-        decay_on_recall: false,
-        ..Default::default()
-    };
-    MenteDb::open_with_embedder_and_config(dir, embedder, config)
 }
 
 /// Pinned memories (id, content), at most [`MAX_PINNED`], found through the
@@ -151,16 +120,14 @@ pub fn select(
     k: usize,
     now_micros: u64,
 ) -> Vec<Picked> {
-    // Hybrid (vector + BM25 via RRF): tickets name exact code identifiers
+    // Hybrid (vector and BM25): tickets name exact code identifiers
     // (function names, crate names, file paths) that pure vector recall
-    // ranks poorly — the keyword arm catches them. Same fused-score scale
-    // as recall_similar, so the floor below still applies.
+    // ranks poorly, and the keyword arm catches them.
     //
-    // The engine's score only orders the hits: it is built from their ranks
-    // (1/60·0.7 for the best of each arm) plus 0.06 for a learning at full
-    // salience, so it says nothing about how close one is to the task, and
-    // `MIN_RELEVANCE` drops only learnings whose salience is nearly gone.
-    // What agents are told is the similarity itself.
+    // The engine's score only orders the hits: it is measured against the
+    // best hit of this search, so the best scores near 1 whatever the task,
+    // and `MIN_RELEVANCE` drops only learnings far behind it. What agents are
+    // told is the similarity itself.
     let recall = |k: usize, tags: Option<&[&str]>| -> Vec<(MemoryNode, f32)> {
         let hits =
             match db.recall_hybrid_at(embedding, Some(query), k, now_micros, tags, None, None) {
@@ -333,49 +300,24 @@ impl AgentMemory {
 
         let lock_token = lock_token?;
 
-        // Download snapshot from S3
-        let local_dir = match s3_sync::download_memory(
-            &state.s3,
-            &state.config.bucket_name,
-            team_id,
-            repo_owner,
-            repo_name,
-        )
-        .await
-        {
-            Ok(dir) => dir,
-            Err(e) => {
-                warn!(error = %e, "Failed to download memory, running stateless");
-                lock::release_lock(
-                    &state.dynamo,
-                    &state.config.table_name,
-                    team_id,
-                    repo_owner,
-                    repo_name,
-                    Some(&lock_token),
-                )
-                .await;
-                return None;
-            }
-        };
-
-        let embed_meter = common::usage::UsageMeter::dynamo(
-            state.dynamo.clone(),
-            &state.config.analytics_table_name,
-            team_id,
-        );
-        let bedrock_embedder =
-            embedder::BedrockEmbedder::new(state.bedrock.clone(), embed_meter.clone());
-        match open_db(&local_dir, Box::new(bedrock_embedder)) {
-            Ok(db) => {
+        let taken = Instant::now();
+        let local_dir = s3_sync::local_dir(team_id, repo_owner, repo_name);
+        let place = s3_sync::place(state, team_id, repo_owner, repo_name);
+        let repo = (team_id, repo_owner, repo_name);
+        match moving::open(state, &place, repo, &local_dir, taken).await {
+            Ok(store) => {
                 info!(
-                    memories = db.memory_count(),
+                    memories = store.db.memory_count(),
                     "Opened agent memory for {repo_owner}/{repo_name}"
                 );
                 Some(Self {
-                    db,
+                    store,
                     bedrock: state.bedrock.clone(),
-                    embed_meter,
+                    embed_meter: common::usage::UsageMeter::dynamo(
+                        state.dynamo.clone(),
+                        &state.config.analytics_table_name,
+                        team_id,
+                    ),
                     local_dir,
                     team_id: team_id.to_string(),
                     repo_owner: repo_owner.to_string(),
@@ -387,7 +329,7 @@ impl AgentMemory {
                 })
             }
             Err(e) => {
-                warn!(error = %e, "Failed to open MenteDB, running stateless");
+                warn!(error = %e, "Failed to open team memory, running stateless");
                 lock::release_lock(
                     &state.dynamo,
                     &state.config.table_name,
@@ -397,6 +339,7 @@ impl AgentMemory {
                     Some(&lock_token),
                 )
                 .await;
+                s3_sync::cleanup_local(&local_dir);
                 None
             }
         }
@@ -416,7 +359,7 @@ impl AgentMemory {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros() as u64;
-        let picked = select(&self.db, &embedding, query, k, now_micros);
+        let picked = select(&self.store.db, &embedding, query, k, now_micros);
         let (context, recalled) = planner_context(&picked);
         self.last_recalled = recalled;
         self.last_picked = picked;
@@ -452,7 +395,7 @@ impl AgentMemory {
         node.tags = tags;
         node.confidence = 0.9;
 
-        match self.db.store_with_outcome(node) {
+        match self.store.db.store_with_outcome(node) {
             Ok(mentedb::StoreOutcome::Stored) => self.dirty = true,
             Ok(mentedb::StoreOutcome::Duplicate { of }) => {
                 info!(existing = %of, "Learning already remembered, not stored again");
@@ -652,39 +595,20 @@ impl AgentMemory {
         self,
         state: &WorkerState,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let memory_count = self.db.memory_count();
+        let memory_count = self.store.db.memory_count();
 
-        // Flush/close/upload can each fail — capture the outcome instead of
-        // early-returning, so the fenced lock release and /tmp cleanup below
-        // run UNCONDITIONALLY. An early `?` here used to leave the lock to its
-        // 15-minute TTL (repo stateless for following runs) and the local dir
-        // behind on every flush or S3 hiccup.
-        let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
-            if self.dirty {
-                self.db
-                    .flush()
-                    .map_err(|e| format!("MenteDB flush error: {e}"))?;
-            }
-            self.db
-                .close()
-                .map_err(|e| format!("MenteDB close error: {e}"))?;
-
-            // Only upload if we have stored something
-            if self.dirty {
-                s3_sync::upload_memory(
-                    &state.s3,
-                    &state.config.bucket_name,
-                    &self.team_id,
-                    &self.repo_owner,
-                    &self.repo_name,
-                    &self.local_dir,
-                )
-                .await?;
-                info!(memories = memory_count, "Persisted agent memory to S3");
-            }
-            Ok(())
+        // Saving can fail: the outcome is kept instead of returned early, so
+        // the lock is released and /tmp cleaned below either way. A save that
+        // comes after the lock ran out and somebody else saved is refused.
+        // Only a store that something was added to is saved.
+        let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = if self.dirty {
+            self.store.save().await.map_err(Into::into)
+        } else {
+            self.store.db.close().map_err(Into::into)
+        };
+        if self.dirty && result.is_ok() {
+            info!(memories = memory_count, "Persisted agent memory to S3");
         }
-        .await;
 
         // Release lock (fenced by our token) — always, success or not.
         if let Some(ref token) = self.lock_token {
@@ -709,7 +633,7 @@ impl AgentMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mentedb_core::error::MenteResult;
+    use memory_store::open_files;
     use std::path::PathBuf;
 
     /// A snapshot written by the engine this worker ran before 0.40.0
@@ -727,26 +651,6 @@ mod tests {
             v[(i * 37 + k * 251) % 1024] = 0.5;
         }
         v
-    }
-
-    /// The worker always embeds before it calls the engine, so the engine must
-    /// never call the embedder itself: for Bedrock that would be `block_on`
-    /// inside the async runtime.
-    struct MustNotEmbed;
-
-    impl mentedb_embedding::EmbeddingProvider for MustNotEmbed {
-        fn embed(&self, _text: &str) -> MenteResult<Vec<f32>> {
-            panic!("the engine called the embedder")
-        }
-        fn embed_batch(&self, _texts: &[&str]) -> MenteResult<Vec<Vec<f32>>> {
-            panic!("the engine called the embedder")
-        }
-        fn dimensions(&self) -> usize {
-            1024
-        }
-        fn model_name(&self) -> &str {
-            "amazon.titan-embed-text-v2:0"
-        }
     }
 
     fn unpack_old_snapshot() -> PathBuf {
@@ -816,7 +720,7 @@ mod tests {
     #[test]
     fn a_snapshot_from_the_previous_engine_opens_and_recalls() {
         let dir = unpack_old_snapshot();
-        let db = open_db(&dir, Box::new(MustNotEmbed)).unwrap();
+        let db = open_files(&dir).unwrap();
         assert!(db.calibration().is_none(), "calibration stays off");
 
         assert_eq!(db.memory_count(), 23, "24 stored, one deleted");
@@ -857,7 +761,7 @@ mod tests {
         db.close().unwrap();
         drop(db);
 
-        let db = open_db(&dir, Box::new(MustNotEmbed)).unwrap();
+        let db = open_files(&dir).unwrap();
         assert_eq!(db.memory_count(), 24);
         check_old_learnings(&db);
         let hits = recall(
@@ -892,7 +796,7 @@ mod tests {
     fn a_lesson_from_a_closed_pr_is_recalled_first_for_a_similar_ticket() {
         let dir = std::env::temp_dir().join(format!("mentedb-lesson-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let db = open_db(&dir, Box::new(MustNotEmbed)).unwrap();
+        let db = open_files(&dir).unwrap();
 
         // Ordinary learnings, enough to fill a recall on their own.
         for i in 0..12 {
@@ -960,7 +864,7 @@ mod tests {
         use super::recall::{block, Agent};
         let dir = std::env::temp_dir().join(format!("mentedb-agents-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let db = open_db(&dir, Box::new(MustNotEmbed)).unwrap();
+        let db = open_files(&dir).unwrap();
         let store = |text: &str, tags: Vec<String>| {
             let mut n = MemoryNode::new(
                 AgentId::nil(),
@@ -1061,7 +965,7 @@ mod tests {
     fn empty_store() -> (MenteDb, PathBuf) {
         let dir = std::env::temp_dir().join(format!("mentedb-age-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        (open_db(&dir, Box::new(MustNotEmbed)).unwrap(), dir)
+        (open_files(&dir).unwrap(), dir)
     }
 
     /// Learnings on other subjects, `days(i)` old. Kept under 32: from there
@@ -1169,7 +1073,7 @@ mod tests {
     #[test]
     fn a_verbatim_repeat_is_not_stored_twice_but_a_one_word_change_is() {
         let dir = unpack_old_snapshot();
-        let db = open_db(&dir, Box::new(MustNotEmbed)).unwrap();
+        let db = open_files(&dir).unwrap();
         let existing = find(&db, 3).unwrap();
 
         let repeat = MemoryNode::new(

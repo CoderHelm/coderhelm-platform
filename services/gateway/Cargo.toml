@@ -86,12 +86,16 @@ tower = { version = "0.5", features = ["util"] }
 tokio-stream = "0.1"
 
 # MenteDB (agent memory browsing)
-mentedb = "=0.41.0"
-mentedb-core = "=0.41.0"
+memory-store = { path = "../memory-store" }
+mentedb = "=0.50.2"
+mentedb-core = "=0.50.2"
 flate2 = "1"
 tar = "0.4"
 
 [dev-dependencies]
+# The engine older releases wrote team memory with: the tests act as one.
+mentedb-v1 = { package = "mentedb", version = "=0.41.0" }
+mentedb-core-v1 = { package = "mentedb-core", version = "=0.41.0" }
 # setsid for the runner the local runs end-to-end tests start (e2e.rs)
 libc = "0.2"
 # the operating system's RNG in the RNG traits rsa 0.10 takes (test keys)

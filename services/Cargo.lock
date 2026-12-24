@@ -2589,6 +2589,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fearless_simd"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "fearless_simd_macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2797,8 +2817,11 @@ dependencies = [
  "lambda_runtime 1.5.0",
  "libc",
  "md5",
- "mentedb",
- "mentedb-core",
+ "memory-store",
+ "mentedb 0.41.0",
+ "mentedb 0.50.2",
+ "mentedb-core 0.41.0",
+ "mentedb-core 0.50.2",
  "rand 0.9.5",
  "regex",
  "reqwest",
@@ -3571,6 +3594,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3628,6 +3660,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3665,24 +3706,70 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memory-store"
+version = "0.1.0"
+dependencies = [
+ "aws-sdk-s3",
+ "chrono",
+ "flate2",
+ "hex",
+ "mentedb 0.41.0",
+ "mentedb 0.50.2",
+ "mentedb-core 0.41.0",
+ "mentedb-core 0.50.2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "mentedb"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe320eca4387170651c88949af7ac779304c0edb5d4653fdf12c27a8b18dbd94"
 dependencies = [
  "crc32fast",
- "mentedb-cognitive",
- "mentedb-consolidation",
- "mentedb-context",
- "mentedb-core",
- "mentedb-embedding",
- "mentedb-graph",
- "mentedb-index",
- "mentedb-query",
- "mentedb-storage",
- "parking_lot",
+ "mentedb-cognitive 0.41.0",
+ "mentedb-consolidation 0.41.0",
+ "mentedb-context 0.41.0",
+ "mentedb-core 0.41.0",
+ "mentedb-embedding 0.41.0",
+ "mentedb-graph 0.41.0",
+ "mentedb-index 0.41.0",
+ "mentedb-query 0.41.0",
+ "mentedb-storage 0.41.0",
+ "parking_lot 0.12.5",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "mentedb"
+version = "0.50.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "344a673da76aa55637f5f8fc25a15f9a3a860365a4a92e130a095564d432ca35"
+dependencies = [
+ "crc32fast",
+ "memchr",
+ "mentedb-cognitive 0.50.2",
+ "mentedb-consolidation 0.50.2",
+ "mentedb-context 0.50.2",
+ "mentedb-core 0.50.2",
+ "mentedb-embedding 0.50.2",
+ "mentedb-graph 0.50.2",
+ "mentedb-index 0.50.2",
+ "mentedb-query 0.50.2",
+ "mentedb-storage 0.50.2",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "tracing",
  "uuid",
@@ -3696,8 +3783,24 @@ checksum = "59d13c36d62a1deb505f6b4d5ae9cdffbbb833b06ad5d620882bca1b2f8c6013"
 dependencies = [
  "ahash",
  "crossbeam",
- "mentedb-core",
- "parking_lot",
+ "mentedb-core 0.41.0",
+ "parking_lot 0.12.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "mentedb-cognitive"
+version = "0.50.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e5b0aafff99c3dc907bf57d6734105462ac97da9ae09c07cc472c1648da21ad"
+dependencies = [
+ "ahash",
+ "mentedb-core 0.50.2",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3712,9 +3815,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28be87f9dc3c74fa4669a8a8c8952d16f82aedae5f4b648117d7509f7b0a3233"
 dependencies = [
  "ahash",
- "mentedb-core",
+ "mentedb-core 0.41.0",
  "serde",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "mentedb-consolidation"
+version = "0.50.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8de31c0c2c936532d044005f5b178c12d7a43b4f567fb7b7c341bf7d84ba6d08"
+dependencies = [
+ "ahash",
+ "mentedb-core 0.50.2",
+ "serde",
  "uuid",
 ]
 
@@ -3725,10 +3840,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0390fa678d221e4b431fe39ec6880a24c222b755049fbedccfc48bd8d5aad1ca"
 dependencies = [
  "ahash",
- "mentedb-core",
+ "mentedb-core 0.41.0",
  "serde",
  "thiserror 2.0.21",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "mentedb-context"
+version = "0.50.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a84f65ca6592e6745ae8312abf1744d5f93e211ee32716225ecf082633064109"
+dependencies = [
+ "ahash",
+ "mentedb-core 0.50.2",
+ "serde",
+ "thiserror 2.0.21",
  "uuid",
 ]
 
@@ -3741,7 +3869,21 @@ dependencies = [
  "ahash",
  "bytemuck",
  "bytes",
- "parking_lot",
+ "parking_lot 0.12.5",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "mentedb-core"
+version = "0.50.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44474c79581c697426f1032e0a8cc329d244d672d3a1d32e2922e6cd271a7262"
+dependencies = [
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "smallvec",
@@ -3755,7 +3897,21 @@ version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f5e45c36159e62cf3fa2e44cd747e9e5d4f04f4dd9276719bc4ceb49c7c8c0"
 dependencies = [
- "mentedb-core",
+ "mentedb-core 0.41.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "mentedb-embedding"
+version = "0.50.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "473a17efcc622926c0918ad55bc34ec5599cb0389b2f9333f8410095a2c56fca"
+dependencies = [
+ "mentedb-core 0.50.2",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3772,8 +3928,24 @@ dependencies = [
  "ahash",
  "bincode",
  "bytemuck",
- "mentedb-core",
- "parking_lot",
+ "mentedb-core 0.41.0",
+ "parking_lot 0.12.5",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "tracing",
+]
+
+[[package]]
+name = "mentedb-graph"
+version = "0.50.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14d4ba6397ee7120d4c8115145907130e18e481603fdea44cea31dd07353513e"
+dependencies = [
+ "ahash",
+ "bytemuck",
+ "mentedb-core 0.50.2",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "smallvec",
@@ -3789,13 +3961,32 @@ dependencies = [
  "ahash",
  "bincode",
  "bytemuck",
- "mentedb-core",
- "parking_lot",
+ "mentedb-core 0.41.0",
+ "parking_lot 0.12.5",
  "rand 0.9.5",
- "roaring",
+ "roaring 0.11.5",
  "serde",
  "serde_json",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "mentedb-index"
+version = "0.50.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61bb5d924fc050dd3c69bbf477404a23d02f87fa213e3b77d1881b13487ef4d6"
+dependencies = [
+ "ahash",
+ "bincode",
+ "bytemuck",
+ "mentedb-core 0.50.2",
+ "parking_lot 0.13.0",
+ "rand 0.9.5",
+ "roaring 0.12.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
  "uuid",
 ]
 
@@ -3805,10 +3996,22 @@ version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f168e117e6bf0ff36de75cd8bffd626ccf1c54626dd27688aaa32a7c4efcc75f"
 dependencies = [
- "mentedb-core",
+ "mentedb-core 0.41.0",
  "serde",
  "thiserror 2.0.21",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "mentedb-query"
+version = "0.50.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c012d94aef0d23dc4a34e472e5b2418a445ab3738de9438db266e29c5652a02e"
+dependencies = [
+ "mentedb-core 0.50.2",
+ "serde",
+ "thiserror 2.0.21",
  "uuid",
 ]
 
@@ -3825,9 +4028,30 @@ dependencies = [
  "crossbeam",
  "fs2",
  "libc",
- "lz4_flex",
- "mentedb-core",
- "parking_lot",
+ "lz4_flex 0.11.6",
+ "mentedb-core 0.41.0",
+ "parking_lot 0.12.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "mentedb-storage"
+version = "0.50.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b3d70b9ae1aedc634e2f0f62b4acbb4aa6187d46b2ffea024f4bceeddda93d2"
+dependencies = [
+ "ahash",
+ "bytes",
+ "crc32fast",
+ "fs2",
+ "libc",
+ "lz4_flex 0.14.2",
+ "mentedb-core 0.50.2",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4074,8 +4298,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -4086,7 +4320,19 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link",
 ]
@@ -4579,6 +4825,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
 name = "ref-cast"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4707,6 +4962,18 @@ checksum = "18bd8a37d17a58532776dcdf6041ce64929adca78e8489d5cacbafe99229d3e1"
 dependencies = [
  "bytemuck",
  "byteorder",
+]
+
+[[package]]
+name = "roaring"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eccfaa25083dbde9444486adda410c9cd23565d7f54a2df916c0bdf4bee44931"
+dependencies = [
+ "bytemuck",
+ "byteorder",
+ "fearless_simd",
+ "fearless_simd_macros",
 ]
 
 [[package]]
@@ -5477,7 +5744,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -5509,7 +5776,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "log",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "phf 0.13.1",
  "pin-project-lite",
@@ -6397,9 +6664,11 @@ dependencies = [
  "jsonwebtoken",
  "lambda_runtime 1.5.0",
  "md5",
- "mentedb",
- "mentedb-core",
- "mentedb-embedding",
+ "memory-store",
+ "mentedb 0.41.0",
+ "mentedb 0.50.2",
+ "mentedb-core 0.41.0",
+ "mentedb-core 0.50.2",
  "pulldown-cmark",
  "regex",
  "reqwest",

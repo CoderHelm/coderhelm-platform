@@ -1,12 +1,12 @@
 //! A small in-process stand-in for the AWS services sign-in calls (DynamoDB,
 //! Cognito and KMS) and the App map's (SQS messages it records, and S3
-//! objects kept in memory: put, get, head and delete by key, with their content type,
-//! encoding and time; SES emails, kept as a mail sink), so tests run the real handlers end to end against
+//! objects kept in memory: put, get, head, delete and list by key, with their content type,
+//! encoding, time and a new ETag for each put, and puts that name one; SES emails, kept as a mail sink), so tests run the real handlers end to end against
 //! records they set up. It speaks the services' JSON protocols on a local
 //! port; the SDK clients are pointed at it with an endpoint override.
 //!
 //! What it understands is what the sign-in code sends: items by key,
-//! queries on a key (and `begins_with` on the sort key), the update and
+//! queries on a key (and `begins_with` on the sort key), scans of a whole table, the update and
 //! condition expressions those paths write (`SET`, `REMOVE`, `ADD`,
 //! `if_not_exists`, `list_append`, `attribute_exists`, `attribute_not_exists`,
 //! `size`, `=`, `<>`, `<`, `>`, `<=`, `>=`, `AND`, `OR`, brackets) and transactions that write nothing when any
@@ -58,6 +58,10 @@ pub struct Store {
     emails: Mutex<Vec<Value>>,
     /// S3 objects by path (`/bucket/key`).
     objects: Mutex<HashMap<String, S3Object>>,
+    /// Puts so far: each object's ETag is the number of its put.
+    puts: std::sync::atomic::AtomicUsize,
+    /// Keys whose puts fail (a server error).
+    failing_puts: Mutex<Vec<String>>,
     /// Every DynamoDB call as IAM authorizes it: `(action, resource)`, the
     /// resource being the table's name, or `table/index/name` for a query of
     /// an index (a transaction is one action per item it writes).
@@ -103,6 +107,7 @@ pub struct S3Object {
     pub body: Vec<u8>,
     pub content_type: String,
     pub content_encoding: String,
+    pub etag: String,
     /// When it was written (unix seconds).
     pub at: i64,
 }
@@ -137,10 +142,63 @@ impl Store {
             format!("/{bucket}/{key}"),
             S3Object {
                 body,
+                etag: self.next_etag(),
                 at: chrono::Utc::now().timestamp(),
                 ..Default::default()
             },
         );
+    }
+
+    fn next_etag(&self) -> String {
+        let n = self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        format!("\"{n}\"")
+    }
+
+    /// Makes an object as old as if it was written at `at` (unix seconds).
+    #[allow(dead_code)]
+    pub fn date_object(&self, bucket: &str, key: &str, at: i64) {
+        if let Some(o) = self
+            .objects
+            .lock()
+            .unwrap()
+            .get_mut(&format!("/{bucket}/{key}"))
+        {
+            o.at = at;
+        }
+    }
+
+    /// Makes every put of an object whose key ends with `key` fail (a server
+    /// error), or none again.
+    #[allow(dead_code)]
+    pub fn fail_puts(&self, key: Option<&str>) {
+        *self.failing_puts.lock().unwrap() = key.map(str::to_string).into_iter().collect();
+    }
+
+    /// `GET /bucket?list-type=2&prefix=...`: every object, one page.
+    fn list_objects(&self, bucket: &str, prefix: &str) -> Response {
+        let at = format!("{bucket}/");
+        let mut found: Vec<(String, i64)> = self
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, o)| Some((k.strip_prefix(&at)?.to_string(), o.at)))
+            .filter(|(k, _)| k.starts_with(prefix))
+            .collect();
+        found.sort();
+        let rows: String = found
+            .iter()
+            .map(|(k, at)| {
+                let at = chrono::DateTime::from_timestamp(*at, 0).unwrap_or_default();
+                format!(
+                    "<Contents><Key>{k}</Key><LastModified>{}</LastModified></Contents>",
+                    at.format("%Y-%m-%dT%H:%M:%SZ")
+                )
+            })
+            .collect();
+        let body =
+            format!("<ListBucketResult><IsTruncated>false</IsTruncated>{rows}</ListBucketResult>");
+        (StatusCode::OK, [("content-type", "application/xml")], body).into_response()
     }
 
     /// An object in the S3 stand-in.
@@ -465,20 +523,54 @@ async fn handle(
                 .unwrap_or("")
                 .to_string()
         };
-        store.objects.lock().unwrap().insert(
+        let failing = store.failing_puts.lock().unwrap().clone();
+        if failing.iter().any(|k| s3_path.ends_with(k)) {
+            return StatusCode::NOT_IMPLEMENTED.into_response();
+        }
+        let mut objects = store.objects.lock().unwrap();
+        // A put that names what it replaces is refused when that isn't there.
+        let there = objects.get(&s3_path).map(|o| o.etag.clone());
+        let refused = match (h("if-none-match").as_str(), h("if-match").as_str()) {
+            ("*", _) => there.is_some(),
+            (_, "") => false,
+            (_, named) => there.as_deref() != Some(named),
+        };
+        if refused {
+            return (
+                StatusCode::PRECONDITION_FAILED,
+                [("content-type", "application/xml")],
+                "<Error><Code>PreconditionFailed</Code></Error>",
+            )
+                .into_response();
+        }
+        let etag = store.next_etag();
+        objects.insert(
             s3_path.clone(),
             S3Object {
                 body: body.to_vec(),
                 content_type: h("content-type"),
                 content_encoding: h("content-encoding"),
+                etag: etag.clone(),
                 at: chrono::Utc::now().timestamp(),
             },
         );
-        return (StatusCode::OK, [("etag", "\"stand-in\"")], "").into_response();
+        return (StatusCode::OK, [("etag", etag)], "").into_response();
     }
     if target.is_empty() && method == Method::DELETE {
         store.objects.lock().unwrap().remove(&s3_path);
         return StatusCode::NO_CONTENT.into_response();
+    }
+    let asked: HashMap<String, String> = uri
+        .query()
+        .map(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .into_owned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if target.is_empty() && method == Method::GET && asked.contains_key("list-type") {
+        let prefix = asked.get("prefix").map_or("", String::as_str);
+        return store.list_objects(s3_path.trim_end_matches('/'), prefix);
     }
     if target.is_empty() && matches!(method, Method::GET | Method::HEAD) {
         let Some(o) = store.objects.lock().unwrap().get(&s3_path).cloned() else {
@@ -504,6 +596,9 @@ async fn handle(
         let hs = r.headers_mut();
         hs.insert("last-modified", modified.parse().unwrap());
         hs.insert("content-length", o.body.len().to_string().parse().unwrap());
+        if !o.etag.is_empty() {
+            hs.insert("etag", o.etag.parse().unwrap());
+        }
         if !o.content_type.is_empty() {
             hs.insert("content-type", o.content_type.parse().unwrap());
         }
@@ -1339,6 +1434,24 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                 out["LastEvaluatedKey"] = k;
             }
             ok(out)
+        }
+        // A whole table on one page, filtered.
+        "Scan" if req["Limit"].is_null() && req["ExclusiveStartKey"].is_null() => {
+            let c = Ctx {
+                names: &req["ExpressionAttributeNames"],
+                values: &req["ExpressionAttributeValues"],
+            };
+            let filter = req["FilterExpression"].as_str().unwrap_or("");
+            let all = tables.entry(table).or_default();
+            store
+                .rows_read
+                .fetch_add(all.len(), std::sync::atomic::Ordering::SeqCst);
+            let rows: Vec<Obj> = all
+                .iter()
+                .filter(|r| holds(filter, Some(r), &c))
+                .map(|r| project(r, req))
+                .collect();
+            ok(json!({ "Items": rows, "Count": rows.len(), "ScannedCount": all.len() }))
         }
         other => {
             drop(tables);

@@ -172,7 +172,7 @@ pub async fn budget_wait(
 
 /// Sends a worker message to the ticket queue after `delay` seconds (at
 /// most one SQS delay).
-async fn send(state: &WorkerState, msg: WorkerMessage, delay: u64) -> bool {
+pub(crate) async fn send(state: &WorkerState, msg: WorkerMessage, delay: u64) -> bool {
     if state.config.ticket_queue_url.is_empty() {
         return false;
     }
@@ -190,7 +190,7 @@ async fn send(state: &WorkerState, msg: WorkerMessage, delay: u64) -> bool {
     match req.send().await {
         Ok(_) => true,
         Err(e) => {
-            warn!(error = %e, "Could not send the learning job again");
+            warn!(error = %e, "Could not send a job to the queue");
             false
         }
     }
