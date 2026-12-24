@@ -140,6 +140,64 @@ pub struct PlanPrompt {
     /// first.
     #[serde(default)]
     pub repos: Vec<String>,
+    /// The team's own agents that review the plan once it is written, each
+    /// in a session of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewers: Vec<PlanReviewer>,
+}
+
+/// The longest one review of a plan may take, in minutes.
+pub const PLAN_REVIEW_MINUTES: u64 = 5;
+
+/// How many reviews of a plan run at the same time.
+pub const PLAN_REVIEWS_AT_ONCE: usize = 3;
+
+/// The most reviews a plan comes back with, and the most of each kept.
+pub const PLAN_REVIEWS_MAX: usize = 4;
+pub const PLAN_REVIEW_MAX_BYTES: usize = 12_000;
+
+/// One of the team's agents that reviews plans: what it is told and asked,
+/// the same as when CoderHelm's cloud runs it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PlanReviewer {
+    pub name: String,
+    /// Where its file is: the repository and the path.
+    pub repo: String,
+    pub path: String,
+    pub instructions: String,
+    pub question: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+/// How a review of a plan went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PlanReviewOutcome {
+    Answered,
+    /// Claude was signed out on the machine.
+    SignedOut,
+    /// The person's Claude plan reached its limit.
+    PlanLimit,
+    /// It didn't start, stopped or gave no answer: never an approval.
+    #[default]
+    #[serde(other)]
+    Failed,
+}
+
+/// One reviewer's answer: its gaps, or `none`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PlanReview {
+    pub name: String,
+    pub repo: String,
+    pub path: String,
+    #[serde(default)]
+    pub outcome: PlanReviewOutcome,
+    #[serde(default)]
+    pub answer: String,
 }
 
 /// `POST /api/runner/runs/{run_id}/plan`: the plan a plan round wrote.
@@ -156,6 +214,9 @@ pub struct PlanSubmit {
     /// The model that wrote it (from Claude's own start line).
     #[serde(default)]
     pub model: String,
+    /// What the reviewers it was given said; one per reviewer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<PlanReview>,
 }
 
 /// The answer to [`PlanSubmit`].
