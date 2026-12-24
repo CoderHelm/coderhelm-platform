@@ -96,6 +96,18 @@ pub struct HandedAnswer {
     pub message: String,
 }
 
+/// Why a taken-over run has no branch to give it back by.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct NoPush {
+    /// `planning`, `several_repositories`, `no_ticket`, `no_branch`,
+    /// `other_machine`, `updating` or `unknown`. With the last two, asking
+    /// again later can answer a branch. A newer server may send others.
+    pub code: String,
+    /// The same in a sentence, for the person.
+    pub message: String,
+}
+
 /// `POST /api/runner/runs/{run_id}/takeover` (and the person's own route):
 /// what the person now holds.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -112,9 +124,14 @@ pub struct TakeoverAnswer {
     pub base_sha: String,
     /// The branch the person's work goes on before a give-back
     /// ([`HandedPost::pushed`]). Empty: this run can't be given back that
-    /// way, and with changes it stays with the person.
+    /// way ([`Self::no_push`] says why), and with changes it stays with the
+    /// person.
     #[serde(default)]
     pub push_to: String,
+    /// Why `push_to` is empty; absent when it names a branch, and from an
+    /// older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_push: Option<NoPush>,
     /// A round was writing: its machine stops at its next heartbeat.
     pub was_writing: bool,
     /// The machine that was writing keeps the run's copy for the person.
