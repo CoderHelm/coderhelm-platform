@@ -1087,6 +1087,109 @@
         }
       }
     },
+    "/api/runner/tickets": {
+      "get": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`GET /api/runner/tickets`: the person's tickets and the ones nobody has.",
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Only tickets whose key or title has this, finished ones too",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/tickets/start": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/tickets/start`: one run of the ticket, with the person\nwho asks from its first moment.",
+        "operationId": "start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartWithMe"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartedWithMe"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Somebody has the ticket, or its repository has to be picked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/runs/{run_id}/conversation": {
       "get": {
         "tags": [
@@ -11863,6 +11966,55 @@
           "ticket": {
             "type": "string",
             "description": "A ticket key, or a GitHub issue (`owner/name#42` or its address)."
+          }
+        }
+      },
+      "StartedWithMe": {
+        "type": "object",
+        "description": "The most tickets one answer lists.\npub const MAX_TICKETS: usize = 50;\n\nWhere a ticket stands.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]\n#[cfg_attr(feature = \"openapi\", derive(utoipa::ToSchema))]\n#[serde(rename_all = \"snake_case\")]\npub enum TicketState {\n    #[default]\n    Ready,\nThe person works on it.\n    WithYou,\nAnother person works on it (`who`), or it is assigned to them.\n    WithSomeone,\nCoderHelm works on it (`doing`).\n    CoderHelm,\nCoderHelm started it and waits for an answer.\n    NeedsAnswer,\nIts pull request is open (`pr_number`).\n    PullRequest,\nFinished in the tracker.\n    Done,\nA state from a newer server.\n    #[serde(other)]\n    Other,\n}\n\nOne ticket of the list.\n#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]\n#[cfg_attr(feature = \"openapi\", derive(utoipa::ToSchema))]\n#[serde(default)]\npub struct TicketRow {\n`FERN-140`, or `owner/name#42` for a GitHub issue.\n    pub key: String,\n    pub title: String,\nThe ticket's own page, `https` only; empty when not known.\n    pub url: String,\n`owner/name`: where its work goes; empty when nobody knows yet.\n    pub repo: String,\nIt has work in more than one repository (`repo` is empty then).\n    #[serde(skip_serializing_if = \"Vec::is_empty\")]\n    pub repos: Vec<String>,\n    pub state: TicketState,\nWhat CoderHelm does with it, in a word or two.\n    #[serde(skip_serializing_if = \"String::is_empty\")]\n    pub doing: String,\nWho has it.\n    #[serde(skip_serializing_if = \"String::is_empty\")]\n    pub who: String,\nThe unfinished tickets it waits for. The person can start it anyway.\n    #[serde(skip_serializing_if = \"Vec::is_empty\")]\n    pub waits_for: Vec<String>,\n    #[serde(skip_serializing_if = \"String::is_empty\")]\n    pub run_id: String,\n    #[serde(skip_serializing_if = \"is_zero\")]\n    pub pr_number: u64,\n    #[serde(skip_serializing_if = \"String::is_empty\")]\n    pub pr_url: String,\nAssigned to the person; false: nobody has it.\n    pub mine: bool,\n}\n\nfn is_zero(n: &u64) -> bool {\n    *n == 0\n}\n\nThe answer of `GET /api/runner/tickets`.\n#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]\n#[cfg_attr(feature = \"openapi\", derive(utoipa::ToSchema))]\n#[serde(default)]\npub struct TicketList {\n    pub tickets: Vec<TicketRow>,\nHow many there are, listed or not.\n    pub total: u32,\nWhen the tracker was read (RFC 3339); empty when it wasn't.\n    pub as_of: String,\nWhat is missing from the list and what to do about it, in one\nsentence. Empty when nothing is.\n    pub note: String,\nThe tracker couldn't be read now, so a list kept from before is\nnewer knowledge than this one.\n    pub failed: bool,\nThe repositories the person may start work in, for a ticket whose\nrepository nobody knows.\n    pub repos: Vec<String>,\n}\n\n`POST /api/runner/tickets/start`.\n#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]\n#[cfg_attr(feature = \"openapi\", derive(utoipa::ToSchema))]\npub struct StartWithMe {\nA ticket key, or a GitHub issue (`owner/name#42` or its address).\n    pub ticket: String,\n`owner/name`, as the person picked it. Empty: the ticket's own.\n    #[serde(default, skip_serializing_if = \"String::is_empty\")]\n    pub repo: String,\n}\n\nThe answer to [`StartWithMe`].\n#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]\n#[cfg_attr(feature = \"openapi\", derive(utoipa::ToSchema))]",
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "ticket": {
+            "type": "string"
+          },
+          "already": {
+            "type": "boolean",
+            "description": "The person had it already: nothing was started. The machine opens\nthe copy it has, or makes one from `brief`."
+          },
+          "branch": {
+            "type": "string",
+            "description": "The run's own branch, named when it was started."
+          },
+          "push_to": {
+            "type": "string",
+            "description": "Where the person's work goes before it is given back\n(`TakeoverAnswer::push_to`). Empty: it can't be given back that way."
+          },
+          "brief": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Brief",
+                "description": "What the work starts from."
+              }
+            ]
+          },
+          "clone": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CloneGrant",
+                "description": "A read-only credential for the run's one repository."
+              }
+            ]
+          },
+          "message": {
+            "type": "string"
           }
         }
       },
