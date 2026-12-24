@@ -1688,8 +1688,9 @@ fn a_branch_whose_commits_clash_is_left_alone() {
         // The work is on a branch of its own, and the cloud goes on.
         let aside = format!("{BRANCH}-machine-1");
         assert!(r.says(&aside), "{}", r.story());
-        let work = r.git.lock().unwrap().read(&aside, HERO);
-        assert_eq!(work, Some(hero(60)), "{}", r.story());
+        let work = r.git.lock().unwrap().read(&aside, FOOTER);
+        let machines = "export const Footer = () => null;\n";
+        assert_eq!(work.as_deref(), Some(machines), "{}", r.story());
         assert_eq!(r.next_steps(), steps + 1, "{}", r.story());
         assert_eq!(r.on_run("local_landing"), json!(""));
     });
