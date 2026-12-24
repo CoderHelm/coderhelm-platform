@@ -1212,6 +1212,25 @@ fn in_dir(cmd: &str) -> (Option<&str>, &str) {
         .unwrap_or((None, cmd))
 }
 
+/// The folders the Node commands of `steps` run in (empty for the root):
+/// each needs its own packages installed before the command can start.
+pub fn node_dirs(steps: &[Step]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for cmd in steps.iter().flat_map(|s| s.cmd.split(CMD_JOIN)) {
+        let (dir, inner) = in_dir(cmd);
+        let word = inner.split_whitespace().next().unwrap_or("");
+        if !matches!(word, "npm" | "pnpm" | "yarn" | "npx" | "bun" | "bunx") {
+            continue;
+        }
+        let dir = dir.unwrap_or("").trim_start_matches("./").trim_matches('/');
+        let dir = if dir == "." { "" } else { dir }.to_string();
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
 /// CI's command where CI runs it, fit for the sandbox ([`runnable`]).
 pub fn placed(c: &CiCommand) -> Option<String> {
     let cmd = runnable(&c.cmd)?;

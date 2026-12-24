@@ -4089,6 +4089,7 @@ pub async fn run(
                             &message,
                             pr_number,
                             result.evidence.latest_notes(),
+                            &excerpt_line,
                         )
                         .await
                         {
@@ -6252,6 +6253,15 @@ async fn run_fix_round(
             if let Some(line) = &checked {
                 message = format!("{message}\n\n{line}");
             }
+            // What CI said when the round started, not what a step's own
+            // edits broke since.
+            let broken = if round.kind == run_round::Kind::CiFix {
+                super::held_fix::load(state, &msg.team_id, &msg.run_id)
+                    .await
+                    .red
+            } else {
+                String::new()
+            };
             match super::round::land_agreeing(
                 &gh,
                 &round.wip_branch,
@@ -6259,6 +6269,7 @@ async fn run_fix_round(
                 &message,
                 pr.number,
                 r.evidence.latest_notes(),
+                &broken,
             )
             .await
             {

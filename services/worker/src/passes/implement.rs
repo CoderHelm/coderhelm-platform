@@ -4031,7 +4031,7 @@ impl<'a> WriteToolExecutor<'a> {
             .await
             .unwrap_or_default();
         let (changed, narrowed) = checks_scope(scope, &this_step, &branch);
-        let plan = super::check_plan::read(
+        let mut plan = super::check_plan::read(
             self.github,
             &self.owner,
             &self.repo,
@@ -4053,6 +4053,13 @@ impl<'a> WriteToolExecutor<'a> {
         .await;
         // CI's own command on the files CI gives it: the branch's.
         let ci_steps = super::checks::with_changed_files(&self.ci_steps, &changed);
+        super::check_plan::install_for(
+            self.github,
+            (&self.owner, &self.repo, &self.branch),
+            &mut plan,
+            &ci_steps,
+        )
+        .await;
         // What a browser suite covers is CI's, whatever else runs here.
         let browser = package.browser.clone();
         let steps = super::push_checks::merge_steps(check_steps(&plan, &ci_steps), package.steps);
