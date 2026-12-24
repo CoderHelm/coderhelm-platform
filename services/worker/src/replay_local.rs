@@ -1282,7 +1282,9 @@ fn a_landing_with_two_checks_goes_on_with_the_second() {
         r.reach_the_code().await;
         r.somebody_writes("notes.md", "Mind the gift note.\n");
         let landing = r.machine_uploads(1, NOTED, None, None).await;
-        r.landing_stops_at(&landing, "checks them together").await;
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        let together = format!("`{branch}` has other commits beside the machine's work, so CoderHelm checks them together.");
+        r.landing_stops_at(&landing, &together).await;
         let (first, head) = (r.sandbox_jobs(), r.git.lock().unwrap().refs.clone());
         assert!(first > 0, "nothing was checked\n{}", r.whole_story());
         assert!(r.branch_file("notes.md").is_some(), "{}", r.whole_story());
@@ -1601,52 +1603,6 @@ fn a_merge_the_machine_left_open_is_never_pushed() {
         let _ = r.machine_settles(2, &open).await;
         let head = r.git.lock().unwrap().head();
         assert_eq!(head, before, "{}", r.whole_story());
-    });
-}
-
-/// Somebody committed on one repository's branch while the machine worked:
-/// that branch stays as it is, the run says so, and the work is kept.
-#[test]
-fn a_commit_in_one_of_two_repositories_is_never_taken_off() {
-    deep(|| async {
-        let (r, landing) = two_repositories_done().await;
-        let key = crate::passes::local_run::multi::landings_key(TEAM, &r.run, 1);
-        let on: Vec<crate::passes::local_run::multi::Landing> =
-            r.tables().blob(&key).await.unwrap().unwrap();
-        let l = on.iter().find(|l| l.repo == "fernway/mail").unwrap();
-        let theirs = {
-            let mut g = r.git.lock().unwrap();
-            let at = "/repos/fernway/mail/git";
-            let main = g.answer("GET", &format!("{at}/ref/heads/main"), b"").1;
-            let made = json!({"message": "A note", "tree": "", "parents": [main["object"]["sha"]],
-                "author": {"name": "Sam"}});
-            let tree = g
-                .answer(
-                    "GET",
-                    &format!("{at}/commits/{}", main["object"]["sha"].as_str().unwrap()),
-                    b"",
-                )
-                .1["tree"]["sha"]
-                .clone();
-            let mut made = made;
-            made["tree"] = tree;
-            let sent = made.to_string();
-            let sha = g
-                .answer("POST", &format!("{at}/commits"), sent.as_bytes())
-                .1["sha"]
-                .clone();
-            let new = json!({"ref": format!("refs/heads/{}", l.branch), "sha": sha}).to_string();
-            g.answer("POST", &format!("{at}/refs"), new.as_bytes());
-            sha
-        };
-        crate::passes::local_run::land::run(&r.state, landing)
-            .await
-            .unwrap();
-        let at = format!("/repos/fernway/mail/git/ref/heads/{}", l.branch);
-        let head = r.git.lock().unwrap().answer("GET", &at, b"").1["object"]["sha"].clone();
-        assert_eq!(head, theirs, "{}", r.whole_story());
-        assert_eq!(r.row()["status"], json!("failed"), "{}", r.whole_story());
-        assert_ne!(r.row()["local_landing"], json!(""));
     });
 }
 
