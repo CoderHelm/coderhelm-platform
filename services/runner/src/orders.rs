@@ -25,6 +25,8 @@ pub enum Order {
         #[serde(default)]
         now: bool,
     },
+    /// Its person took it over: stop now and keep the copy for them.
+    HandOver,
 }
 
 fn dir(run: &str) -> PathBuf {

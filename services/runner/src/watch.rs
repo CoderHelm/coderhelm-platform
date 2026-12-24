@@ -66,7 +66,11 @@ pub enum Effect {
     Start(String),
     Answer(Ask, AskAnswer),
     Move(Row, &'static str),
+    /// Opens the run in the person's own Claude, taking it over when it
+    /// isn't theirs yet.
     Takeover(Row),
+    /// Asks how a run that is with the person goes back.
+    GiveBack(Row),
     /// The run looked into changed.
     Look,
 }
@@ -117,7 +121,6 @@ enum Mode {
     /// A ticket to start.
     Begin(Typed),
     Cancel(Row),
-    Takeover(Row),
     Move(Row),
     /// A word to find in the log.
     Find(Typed),
@@ -604,7 +607,6 @@ impl App {
     fn questions(&self) -> Vec<String> {
         match &self.mode {
             Mode::Cancel(r) => vec![format!("cancel {}", r.run_id)],
-            Mode::Takeover(r) => vec![format!("takeover {}", r.run_id)],
             Mode::Move(r) => vec![format!("move {}", r.run_id)],
             Mode::Say(..) | Mode::Begin(_) | Mode::Find(_) => Vec::new(),
             Mode::Keys => self
@@ -729,15 +731,6 @@ impl App {
                     }
                 }
             }
-            Mode::Takeover(r) => {
-                return match k {
-                    Key::Char('y' | 'Y') => Effect::Takeover(r),
-                    _ => {
-                        self.say_note(Tone::Dim, "It goes on as it was.");
-                        Effect::None
-                    }
-                }
-            }
             Mode::Move(r) => {
                 return match k {
                     Key::Char('c' | 'C') if r.place != "cloud" => Effect::Move(r, "cloud"),
@@ -789,6 +782,8 @@ impl App {
                 self.pick(i.min(self.rows.len().saturating_sub(1)));
                 return Effect::None;
             }
+            // On a run that is with the person, g gives it back.
+            (Key::Char('g'), _) if self.row().is_some_and(|r| r.group == Group::WithYou) => {}
             (Key::Home | Key::Char('g'), false) => {
                 self.pick(0);
                 return Effect::None;
@@ -853,6 +848,7 @@ impl App {
             Key::Char('r') => "r",
             Key::Char('d') => "d",
             Key::Char('t') => "t",
+            Key::Char('g') => "g",
             Key::Char('x') => "x",
             Key::Char('o') => "o",
             Key::Char('p') => "p",
@@ -872,7 +868,11 @@ impl App {
             let why = match key {
                 "y" if r.group == Group::Working => format!("{} is already running.", r.ticket),
                 "t" => format!(
-                    "{} isn't working here, so there is nothing to take over.",
+                    "{} isn't working on this machine, so it can't be taken over here.",
+                    r.ticket
+                ),
+                "g" => format!(
+                    "{} isn't with you, so there is nothing to give back.",
                     r.ticket
                 ),
                 "i" if r.action == view::INTERRUPTING => {
@@ -936,7 +936,8 @@ impl App {
             ("r", _) => return Effect::Retry(r),
             ("d", _) => return Effect::Diff(r),
             ("x", _) => self.mode = Mode::Cancel(r),
-            ("t", _) => self.mode = Mode::Takeover(r),
+            ("t", _) => return Effect::Takeover(r),
+            ("g", _) => return Effect::GiveBack(r),
             ("m", _) => self.mode = Mode::Move(r),
             ("o", _) => return Effect::Open(r.link),
             ("p", _) => return Effect::Open(r.pr_url),
@@ -986,7 +987,10 @@ impl App {
                 ask: "Start which ticket".into(),
                 text: t.string(),
                 at: t.at,
-                hints: vec![("enter", "start it on this machine"), ("esc", "don't start")],
+                hints: vec![
+                    ("enter", "start it on this machine"),
+                    ("esc", "don't start"),
+                ],
             },
             Mode::Find(t) => Foot::Input {
                 ask: "Find".into(),
@@ -997,13 +1001,6 @@ impl App {
             Mode::Cancel(r) => Foot::Confirm {
                 ask: runs::cancel_words(r),
                 hints: vec![("y", "cancel the run"), ("n", "keep going")],
-            },
-            Mode::Takeover(r) => Foot::Confirm {
-                ask: format!(
-                    "Take over {}? CoderHelm stops working on it and its copy is yours to edit here.",
-                    r.ticket
-                ),
-                hints: vec![("y", "take over"), ("n", "keep going")],
             },
             Mode::Move(r) => Foot::Confirm {
                 ask: format!("Where should {} run instead?", r.ticket),
@@ -1531,13 +1528,24 @@ pub fn run(run: Option<String>) -> i32 {
                     ask(Want::Look(app.inside.clone()));
                     app.read_here(&known);
                 }
-                Effect::Takeover(r) => {
+                e @ (Effect::Takeover(_) | Effect::GiveBack(_)) => {
+                    use crate::take_session::{give_back, open, From, Outcome};
                     s.leave();
-                    crate::handover::cmd_takeover(std::slice::from_ref(&r.run_id));
-                    println!("\nPress Enter to go back to coderhelm watch.");
-                    let _ = std::io::stdin().read_line(&mut String::new());
+                    let (r, done) = match e {
+                        Effect::GiveBack(r) => (r.clone(), give_back(&r.run_id)),
+                        Effect::Takeover(r) => (r.clone(), open(&r.run_id, From::Screen)),
+                        _ => continue,
+                    };
                     if !s.enter() {
                         break;
+                    }
+                    match done {
+                        Outcome::GivenBack => app
+                            .say_note(Tone::Good, format!("{} is back with CoderHelm.", r.ticket)),
+                        Outcome::Kept => {
+                            app.say_note(Tone::Text, format!("{} stays yours.", r.ticket))
+                        }
+                        Outcome::NotOpened(why) => app.say_note(Tone::Bad, why),
                     }
                     ask(Want::Again);
                     app.read_here(&known);
@@ -1870,7 +1878,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_and_taking_over_ask_first() {
+    fn cancelling_asks_first_and_taking_over_is_one_key() {
         let _h = home::testenv::home("watch-stop");
         let mut a = app();
         a.on_key(Key::Char('x'));
@@ -1884,9 +1892,10 @@ mod tests {
         a.on_key(Key::Char('x'));
         drawn(&mut a);
         assert!(matches!(a.on_key(Key::Char('y')), Effect::Cancel(r) if r.run_id == "r1"));
-        a.on_key(Key::Char('t'));
-        drawn(&mut a);
-        assert!(matches!(a.on_key(Key::Char('y')), Effect::Takeover(r) if r.run_id == "r1"));
+        assert!(matches!(a.on_key(Key::Char('t')), Effect::Takeover(r) if r.run_id == "r1"));
+        // Nothing to give back while CoderHelm has it.
+        assert_eq!(a.on_key(Key::Char('g')), Effect::None);
+        assert!(text(&mut a).contains("isn't with you"));
     }
 
     #[test]

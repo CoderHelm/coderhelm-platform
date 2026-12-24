@@ -5,13 +5,12 @@
 //!   `/coderhelm:takeover`): the round that was working stops, its work so
 //!   far is committed in the run's copy, and the copy stays on this
 //!   machine for the person ([`keep`]), with Claude's conversation when
-//!   the team keeps sessions. The copy opens in their editor and the exact
-//!   command to resume Claude is printed and shown. The work is also sent
-//!   to CoderHelm ([`HandedKind::Copy`]) so the run page and the cloud have
-//!   it.
-//! - **Give it back** (`coderhelm giveback`, or the run page): what the
-//!   person changed in the copy, committed or not, goes back
-//!   ([`give_back`]); the run goes on from it and the copy is cleaned up.
+//!   the team keeps sessions. Claude opens in it in the terminal that
+//!   asked (`crate::take_session`). The work is also sent to CoderHelm
+//!   ([`HandedKind::Copy`]) so the run page and the cloud have it.
+//! - **Give it back** (leaving Claude, `coderhelm giveback`, or the run
+//!   page): what the person changed in the copy, committed or not, goes on
+//!   the run's branch and the run goes on from there (`crate::give`).
 //! - **Continue from my current work** (`coderhelm start <ticket>
 //!   --from-here`): a snapshot of the person's branch and uncommitted
 //!   changes ([`crate::git::snapshot_commit`], which never touches their
@@ -19,15 +18,13 @@
 //!   on this machine ([`apply_from_here`]).
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
-use runner_api::handed::{HandedAnswer, HandedKind, HandedPost};
-use runner_api::upload::Verdict;
+use runner_api::handed::{HandedAnswer, HandedKind, HandedPost, TakeoverAnswer};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{Api, ApiError};
 use crate::git::GitError;
-use crate::{git, home, keystore, log, notify, upload};
+use crate::{git, home, log, notify, upload};
 
 /// A copy kept for the person after a takeover.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,8 +42,8 @@ pub struct Handed {
     /// Claude's conversation was kept and can be resumed.
     #[serde(default)]
     pub session_kept: bool,
-    /// Sent and taken, but the copy has changes that weren't in it: it
-    /// stays, and the run page no longer asks for it.
+    /// CoderHelm took the work back. The copy stays for a few days all the
+    /// same (`crate::give::sweep`).
     #[serde(default)]
     pub given: bool,
     /// Who took it over: the person's and the team's id.
@@ -54,6 +51,25 @@ pub struct Handed {
     pub person_id: String,
     #[serde(default)]
     pub team_id: String,
+    /// The branch the work goes on when it is given back, as the server
+    /// named it. Empty: it didn't, and changes stay with the person.
+    #[serde(default)]
+    pub push_to: String,
+    /// The copy's commit when the person got it: what comes after is theirs.
+    #[serde(default)]
+    pub tip: String,
+    /// The person's local files the setup put in the copy: they never leave.
+    #[serde(default)]
+    pub brought: Vec<String>,
+    /// Claude was opened in the copy.
+    #[serde(default)]
+    pub opened: bool,
+    /// The branch's commit that holds the work, once it was read back there.
+    #[serde(default)]
+    pub sent: String,
+    /// When it was given back.
+    #[serde(default)]
+    pub given_at: String,
     /// The command that opens the copy and resumes Claude there.
     pub resume: String,
     pub at: String,
@@ -103,6 +119,11 @@ pub fn save(h: &Handed) {
 /// The run's newest copy here.
 pub fn load(run_id: &str) -> Option<Handed> {
     all().into_iter().find(|h| h.run_id == run_id)
+}
+
+/// The run's copy that is with the person now.
+pub fn mine(run_id: &str) -> Option<Handed> {
+    waiting().into_iter().find(|h| h.run_id == run_id)
 }
 
 /// Every copy kept here.
@@ -220,7 +241,7 @@ pub fn of_others(person: &str, team: &str) -> Vec<PathBuf> {
 /// repositories beside it, then its record: while the record is there no new
 /// round takes the folder. Whatever else is in the folder stays, and the
 /// record with it.
-fn drop_copy(h: &Handed) {
+pub(crate) fn drop_copy(h: &Handed) {
     let Some(folder) = folder_of(Path::new(&h.worktree)) else {
         return;
     };
@@ -255,16 +276,16 @@ fn drop_copy(h: &Handed) {
 /// What the Finder leaves in a folder somebody looked at.
 const FINDER: &str = ".DS_Store";
 
-/// Changes that weren't in what was just sent (`sent`, its commit): made
-/// while it was on its way, in the same run's copy of another repository, or
-/// beside the copies in the run's folder.
-fn left_behind(h: &Handed, sent: &str) -> bool {
+/// The folder in the work folder a copy is, or is in, as a path.
+pub fn folder_root(copy: &Path) -> Option<PathBuf> {
+    folder_of(copy).map(|f| home::work_dir().join(f))
+}
+
+/// Changes beside `h`'s own copy: in the same run's copy of another
+/// repository, or loose in the run's folder. So says what can't be read.
+pub fn others_changed(h: &Handed) -> bool {
     let wt = Path::new(&h.worktree);
-    let at = git::out(wt, &["rev-parse", "HEAD"]);
-    if !at.is_ok_and(|x| x.trim() == sent) || git::uncommitted(wt) {
-        return true;
-    }
-    let Some(root) = folder_of(wt).map(|f| home::work_dir().join(f)) else {
+    let Some(root) = folder_root(wt) else {
         return true;
     };
     let mut copies = vec![wt.to_path_buf()];
@@ -368,23 +389,6 @@ pub fn resume_command(worktree: &Path, session_id: &str, copied: bool, kept: boo
     }
 }
 
-/// Opens the copy for the person: VS Code or Cursor when either is on
-/// PATH, else Finder (or the desktop's file manager).
-pub fn open_copy(worktree: &Path) {
-    let editor = ["cursor", "code"].iter().find_map(|e| keystore::which(e));
-    let mut c = match editor {
-        Some(e) => Command::new(e),
-        None if cfg!(target_os = "macos") => Command::new("/usr/bin/open"),
-        None => Command::new("xdg-open"),
-    };
-    let _ = c
-        .arg(worktree)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-}
-
 /// What a takeover keeps: the work so far committed in the copy, the copy
 /// and the conversation left in place, the record saved, and the copy's
 /// resume command. Nothing is deleted.
@@ -419,11 +423,15 @@ pub fn keep(
         ),
         session_id: session_id.to_string(),
         session_kept: kept,
-        given: false,
         person_id: cfg.person_id,
         team_id: cfg.team_id,
+        tip: git::out(worktree, &["rev-parse", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+        brought: crate::project::brought_of(run_id),
         resume: resume_command(worktree, session_id, copied, kept),
         at: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
     };
     save(&h);
     log::event(
@@ -470,6 +478,8 @@ fn post_of(h: &Handed, kind: HandedKind, message: &str) -> Result<(HandedPost, S
         base_sha: h.base_sha.clone(),
         diff_hash: runner_api::upload::diff_hash(&commits),
         commits,
+        pushed: None,
+        note: String::new(),
     };
     Ok((p, tip))
 }
@@ -481,6 +491,21 @@ fn post_of(h: &Handed, kind: HandedKind, message: &str) -> Result<(HandedPost, S
 pub fn local_value_in(copy: &Path, run_id: &str, p: &HandedPost) -> Option<String> {
     let _held = crate::secrets::Held::new(run_id, crate::secrets::collect(copy, &[]));
     crate::secrets::upload_hit(&p.commits).map(|h| h.said())
+}
+
+/// The run's address for the runner on the server.
+pub fn path_of(run_id: &str, what: &str) -> String {
+    let id: String = run_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    format!("/api/runner/runs/{id}/{what}")
+}
+
+/// Takes the run over. For the person who has it already it changes
+/// nothing (an older server refuses it then).
+pub fn take(api: &Api, dev: &str, run_id: &str) -> Result<TakeoverAnswer, ApiError> {
+    api.call(dev, &path_of(run_id, "takeover"), &serde_json::json!({}))
 }
 
 /// Sends the copy's work, unless it holds a value from the copy's local
@@ -495,11 +520,7 @@ pub fn send(
     if let Some(where_) = local_value_in(copy, run_id, p) {
         return Err(ApiError::SecretInChange(where_));
     }
-    let id: String = run_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .collect();
-    api.call(dev, &format!("/api/runner/runs/{id}/handed"), p)
+    api.call(dev, &path_of(run_id, "handed"), p)
 }
 
 /// Sends the copy's work as it is at the takeover, so the run page and the
@@ -524,78 +545,27 @@ pub fn send_copy(api: &Api, dev: &str, h: &Handed) {
     );
 }
 
-/// How many files in the copy are changed and not committed yet.
-pub fn uncommitted(h: &Handed) -> usize {
-    git::out(Path::new(&h.worktree), &["status", "--porcelain"])
-        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
-        .unwrap_or(0)
-}
-
-/// Gives the copy back: commits what's left, sends it, and on acceptance
-/// removes the copy and its record. Answers the sentence for the person.
-pub fn give_back(api: &Api, dev: &str, h: &Handed) -> Result<String, String> {
-    let (p, sent) = post_of(
-        h,
-        HandedKind::GiveBack,
-        &format!("{}: my changes", h.ticket),
-    )?;
-    match send(api, dev, &h.run_id, Path::new(&h.worktree), &p) {
-        // Never echo where the value sits into a terminal or log: the
-        // person finds it in the copy, which stays.
-        Err(ApiError::SecretInChange(_)) => Err(format!(
-            "Not sent: the change holds a value from this copy's local files (its .env or config). Take it out and give it back again; the copy is still at {}.",
-            h.worktree
-        )),
-        Ok(a) if a.verdict == Verdict::Refused => {
-            let why: Vec<String> = a.notes.iter().map(|n| n.message.clone()).collect();
-            Err(format!(
-                "CoderHelm didn't take it back: {}. The copy is still at {}.",
-                if why.is_empty() {
-                    a.message.clone()
-                } else {
-                    why.join("; ")
-                },
-                h.worktree
-            ))
-        }
-        Ok(a) => {
-            log::event("handed_back", &[("run", &h.run_id)]);
-            if left_behind(h, &sent) {
-                save(&Handed {
-                    given: true,
-                    ..h.clone()
-                });
-                return Ok(format!(
-                    "{} The copy has changes that weren't in it, so it stays at {}. Delete it when you're done with it.",
-                    a.message, h.worktree
-                ));
-            }
-            drop_copy(h);
-            if Path::new(&h.worktree).exists() {
-                return Ok(format!(
-                    "{} The copy couldn't be removed and is still at {}; delete it when you're done with it.",
-                    a.message, h.worktree
-                ));
-            }
-            Ok(a.message)
-        }
-        Err(e) => Err(format!(
-            "CoderHelm couldn't be reached ({}); the copy is still at {}. Try again.",
-            e.code(),
-            h.worktree
-        )),
-    }
+/// Forgets what was written down for Claude about the run.
+pub fn forget_brief(h: &Handed) {
+    home::remove(&crate::take_session::brief_of(&h.run_id));
 }
 
 /// The daemon's part of a give-back pressed on the run page: no question
 /// (the page asked), and a notification with the result.
 pub fn give_back_from_dashboard(api: &Api, dev: &str, run_id: &str) {
-    let Some(h) = waiting().into_iter().find(|h| h.run_id == run_id) else {
+    let Some(mut h) = mine(run_id) else {
         return;
     };
-    let (title, body) = match give_back(api, dev, &h) {
-        Ok(m) => (format!("{} is back with CoderHelm", h.ticket), m),
-        Err(e) => (format!("{} wasn't given back", h.ticket), e),
+    let no = format!("{} is still yours", h.ticket);
+    let (title, body) = match crate::take_session::guard(run_id) {
+        None => (
+            no,
+            "It is open in Claude. Leave Claude, then choose Give it back.".to_string(),
+        ),
+        Some(_seat) => match crate::give::give(api, dev, &mut h, "", false, &|_| {}) {
+            Ok(m) => (format!("{} is back with CoderHelm", h.ticket), m),
+            Err(e) => (no, e.why),
+        },
     };
     let _ = notify::show(&title, &body, "");
 }
@@ -735,7 +705,7 @@ pub fn apply_from_here(ticket: &str, worktree: &Path) -> Option<usize> {
 
 // ── The commands ───────────────────────────────────────────────────────
 
-fn api() -> Result<(Api, String), i32> {
+pub(crate) fn api() -> Result<(Api, String), i32> {
     let cfg = home::Config::load();
     if !cfg.enrolled() {
         eprintln!(
@@ -753,37 +723,53 @@ fn api() -> Result<(Api, String), i32> {
     }
 }
 
-/// The run a ticket key or run id names on this machine, else the key as
-/// given (a run id from the run page).
+/// The run a ticket key or run id names: a copy here, a run this machine
+/// knows, else one of the person's runs, else the key as given.
 fn run_of(key: &str) -> String {
-    crate::runs::find(&crate::runs::list(), key)
-        .map(|e| e.run_id)
-        .unwrap_or_else(|| key.trim().to_string())
+    let k = key.trim();
+    if let Some(h) = waiting()
+        .into_iter()
+        .find(|h| h.run_id == k || h.ticket.eq_ignore_ascii_case(k))
+    {
+        return h.run_id;
+    }
+    if let Some(e) = crate::runs::find(&crate::runs::list(), k) {
+        return e.run_id;
+    }
+    let rows = crate::steer_cli::remote_of(&home::Config::load())
+        .and_then(|r| r.matching(k).ok())
+        .unwrap_or_default();
+    crate::steer_cli::resolve(&rows, k)
 }
 
-/// `coderhelm takeover <ticket|run>`.
+/// `coderhelm takeover <ticket|run> [--no-open]`.
 pub fn cmd_takeover(args: &[String]) -> i32 {
-    let Some(key) = args.first().filter(|a| !a.starts_with('-')) else {
+    let Some(key) = args.iter().find(|a| !a.starts_with('-')) else {
         eprintln!("Which run? coderhelm takeover SHOP-412");
         return 1;
     };
+    let run = run_of(key);
+    // Without a person at the terminal (a script, Claude Code's own shell)
+    // the words are all there is to give.
+    if args.iter().any(|a| a == "--no-open") || !crate::take_session::person_here() {
+        return take_words(&run);
+    }
+    crate::take_session::open(&run, crate::take_session::From::Command).code()
+}
+
+/// Takes `run_id` over and says where its copy is, opening nothing.
+fn take_words(run_id: &str) -> i32 {
+    if let Some(h) = mine(run_id) {
+        println!("{}", words(&h));
+        return 0;
+    }
     let (api, dev) = match api() {
         Ok(x) => x,
         Err(c) => return c,
     };
-    let run_id = run_of(key);
-    let id: String = run_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .collect();
-    // When a round of the run was writing, an earlier takeover's copy isn't
-    // the one to wait for.
+    // An earlier takeover's copy isn't the one to wait for.
     let before: Vec<String> = all().into_iter().map(|h| h.worktree).collect();
-    let a: runner_api::handed::TakeoverAnswer = match api.call(
-        &dev,
-        &format!("/api/runner/runs/{id}/takeover"),
-        &serde_json::json!({}),
-    ) {
+    let a = match take(&api, &dev, run_id) {
         Ok(a) => a,
         Err(ApiError::Refused { body, .. }) => {
             eprintln!("{}", body.message);
@@ -798,8 +784,8 @@ pub fn cmd_takeover(args: &[String]) -> i32 {
     if a.copy_on.is_empty() {
         if !a.branch.is_empty() {
             println!(
-                "Nothing was running here, so there is no copy. Its branch is {}.",
-                a.branch
+                "Nothing was running here, so there is no copy yet. Its branch is {}. coderhelm takeover {} in a terminal opens it in Claude.",
+                a.branch, a.ticket
             );
         }
         return 0;
@@ -808,61 +794,101 @@ pub fn cmd_takeover(args: &[String]) -> i32 {
     println!("Waiting for the round here to stop and keep its copy...");
     let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while std::time::Instant::now() < until {
-        let new = |h: &Handed| !a.was_writing || !before.contains(&h.worktree);
-        if let Some(h) = load(&a.run_id).filter(new) {
+        if let Some(mut h) = mine(&a.run_id).filter(|h| !before.contains(&h.worktree)) {
+            h.push_to = a.push_to;
+            save(&h);
             println!("{}", words(&h));
             return 0;
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
     println!(
-        "The copy is kept on {} when its round stops. coderhelm giveback {} lists it later.",
-        a.copy_on, a.ticket
+        "The copy is kept on {} when its round stops. coderhelm giveback lists it later.",
+        a.copy_on
     );
     0
 }
 
-/// `coderhelm giveback <ticket|run> [--yes]`.
+/// `coderhelm giveback <ticket|run> [--yes] [--note "..."]`.
 pub fn cmd_giveback(args: &[String]) -> i32 {
-    let Some(key) = args.first().filter(|a| !a.starts_with('-')) else {
-        let all = all();
-        if all.is_empty() {
-            println!("No run is taken over on this machine.");
+    let said = args.iter().position(|a| a == "--note");
+    let note = said.and_then(|i| args.get(i + 1)).cloned();
+    if said.is_some() && note.is_none() {
+        eprintln!("What should the note say? coderhelm giveback SHOP-412 --note \"Keep the icon\"");
+        return 1;
+    }
+    let note = note.unwrap_or_default();
+    let key = args
+        .iter()
+        .enumerate()
+        .find(|(i, a)| !a.starts_with('-') && said.is_none_or(|n| *i != n + 1))
+        .map(|(_, a)| a);
+    let Some(key) = key else {
+        let mine = waiting();
+        if mine.is_empty() {
+            println!("No run is with you on this machine.");
         }
-        for h in all {
+        for h in mine {
             println!("{}  {}  {}", h.ticket, h.repo, h.worktree);
         }
         return 0;
     };
-    let Some(h) = find(key) else {
-        eprintln!("No copy of {key} on this machine. coderhelm giveback lists them.");
+    let k = key.trim();
+    let Some(mut h) = waiting()
+        .into_iter()
+        .find(|h| h.run_id == k || h.ticket.eq_ignore_ascii_case(k))
+    else {
+        eprintln!("{key} isn't with you on this machine. coderhelm giveback lists what is.");
         return 1;
     };
-    let commits = git::commits_since(Path::new(&h.worktree), &h.base_sha)
-        .map(|c| c.len())
-        .unwrap_or(0);
-    let loose = uncommitted(&h);
-    println!(
-        "{}: {commits} commit(s) and {loose} uncommitted file(s) in {} go back to CoderHelm, which goes on from them. The copy is then removed.",
-        h.ticket, h.worktree
-    );
-    if crate::cli::interactive(args)
-        && !crate::cli::ask("Give it back? [y/N] ").eq_ignore_ascii_case("y")
+    if note.chars().count() > crate::give::NOTE_MAX {
+        eprintln!("A note has at most {} characters.", crate::give::NOTE_MAX);
+        return 1;
+    }
+    // The same screen as after Claude, for somebody who can answer it.
+    let plain = args.iter().any(|a| matches!(a.as_str(), "--yes" | "-y"));
+    if !plain && said.is_none() && crate::take_session::person_here() {
+        return crate::take_session::give_back(&h.run_id).code();
+    }
+    let Some(_seat) = crate::take_session::guard(&h.run_id) else {
+        eprintln!(
+            "{} is open in Claude. Leave Claude there, then choose Give it back.",
+            h.ticket
+        );
+        return 1;
+    };
+    let l = crate::give::look(&h);
+    if let Some(s) = &l.stuck {
+        eprintln!("{} The copy is at {}.", s.why, h.worktree);
+        return 1;
+    }
+    println!("{}", crate::take_session::changed_words(&l));
+    for n in &l.notes {
+        println!("{n}");
+    }
+    let asks = crate::cli::interactive(args);
+    if asks
+        && !crate::cli::ask(&format!(
+            "Give {} back? CoderHelm goes on from your work. [y/N] ",
+            h.ticket
+        ))
+        .eq_ignore_ascii_case("y")
     {
-        println!("Nothing was sent.");
+        println!("It stays yours.");
         return 1;
     }
     let (api, dev) = match api() {
         Ok(x) => x,
         Err(c) => return c,
     };
-    match give_back(&api, &dev, &h) {
+    let say = |s: crate::give::Step| println!("{}...", s.words());
+    match crate::give::give(&api, &dev, &mut h, &note, asks, &say) {
         Ok(m) => {
             println!("{m}");
             0
         }
         Err(e) => {
-            eprintln!("{e}");
+            eprintln!("{} The copy is at {}.", e.why, h.worktree);
             1
         }
     }
