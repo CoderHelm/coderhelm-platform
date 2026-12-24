@@ -639,6 +639,7 @@ impl Sim {
                                     head_sha: head.clone(),
                                     gave_up: false,
                                     updated_at: ts(sim.now),
+                                    ..Default::default()
                                 });
                             }
                             FailurePlan::WaitForLimit { .. } | FailurePlan::LimitOutlasted => {
@@ -649,6 +650,7 @@ impl Sim {
                                     head_sha: head.clone(),
                                     gave_up: true,
                                     updated_at: ts(sim.now),
+                                    ..Default::default()
                                 });
                                 break;
                             }
