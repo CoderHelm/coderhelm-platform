@@ -86,6 +86,13 @@ pub struct Stopped {
     pub go: tokio::sync::Notify,
 }
 
+/// Whether a value to write is the string `text`, or has it in a list or map.
+fn writes(value: &Value, text: &str) -> bool {
+    let list = value["L"].as_array().into_iter().flatten();
+    let map = value["M"].as_object().into_iter().flat_map(|m| m.values());
+    value["S"] == text || list.chain(map).any(|v| writes(v, text))
+}
+
 /// One call being held; counted out when the call is answered.
 struct Waiting<'a>(&'a Store);
 
@@ -518,7 +525,7 @@ async fn handle(
         let held = store.stopped.lock().unwrap().take_if(|(v, _)| {
             req["ExpressionAttributeValues"]
                 .as_object()
-                .is_some_and(|o| o.values().any(|x| x["S"] == v.as_str()))
+                .is_some_and(|o| o.values().any(|x| writes(x, v)))
         });
         if let Some((_, held)) = held {
             held.came.notify_one();

@@ -369,6 +369,7 @@ API Gateway authorizes nothing on these routes (Security Hub APIGateway.8 still 
 | `POST /integrations/jira/forge-register` | The Jira app registers its links; its secret is in the body and the gateway checks it against the team's Jira setup. |
 | `POST /webhooks/jira/{proxy+}` | Jira's webhooks: the secret token in the address is the credential, and a signature is sent only when the team set a webhook secret, so no header can be required. |
 | `POST /webhooks/jira` | The Jira app's events: what identifies the team is in the body, checked against the team's Jira setup. |
+| `POST /webhooks/jira-link` | A person linking their Jira account from the Jira app: the site's secret and the person's one-time code are in the body, and the gateway checks both. |
 | `POST /webhooks/knowledge/{proxy+}` | Knowledge sources: the secret token in the address is the credential; Notion's first verification request carries no signature, so no header can be required. |
 | `GET /webhooks/relay/proof` | CoderHelm's hosted side asks the install to prove it holds its relay key; the answer is the proof, so the question needs no credential. |
 | `GET, POST, PUT, DELETE /hybrid/{proxy+}` | What self-hosted installs call, each request signed with the install's registration secret (checked over the full path and body by the gateway), and the fallback page for unclaimed names. Hosted deployment only. |

@@ -20,6 +20,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     Extension, Json,
 };
+use common::auto_tasks;
 use common::plugins::source::{self, Track};
 use common::plugins::{
     audit, brain, chat, code, drafts, flag, install, kv, limits, run, schedule, signed, Refusal,
@@ -1721,6 +1722,56 @@ async fn start_chat_brief(state: &AppState, team: &str, text: &str, who: &str) -
     }
 }
 
+/// Records a call that failed its signature check, at most once a minute for
+/// a team: anyone can send one, and the log is the team's to read.
+async fn chat_refused(state: &AppState, team: &str, from: &str) {
+    let kv = kv(state);
+    let now = chrono::Utc::now();
+    let minute = now.timestamp().div_euclid(60).to_string();
+    let hook = format!("plugins|{team}|{from}|refused");
+    if !matches!(
+        auto_tasks::take_call(&kv, &hook, &minute, now).await,
+        Ok(auto_tasks::Call::New)
+    ) {
+        return;
+    }
+    audit::record(
+        &kv,
+        team,
+        audit::Event::new(
+            from,
+            audit::ActorKind::System,
+            audit::action::CHAT_REFUSED,
+            "refused",
+        )
+        .detail("signature"),
+    )
+    .await;
+}
+
+/// Takes one verified call, so the same call again starts nothing. `signed`
+/// is everything its signature covers. The words to answer when it isn't
+/// taken.
+async fn take_chat_call(
+    state: &AppState,
+    team: &str,
+    from: &str,
+    signed: &str,
+) -> Result<(), &'static str> {
+    let hook = format!("plugins|{team}|{from}");
+    match auto_tasks::take_call(&kv(state), &hook, signed, chrono::Utc::now()).await {
+        Ok(auto_tasks::Call::New) => Ok(()),
+        Ok(auto_tasks::Call::Repeat) => {
+            Err("This message was already received. Nothing more started.")
+        }
+        Ok(auto_tasks::Call::TooMany) => Err("Too many messages this minute. Try again shortly."),
+        Err(e) => {
+            tracing::error!(team, error = %e, "A chat message wasn't counted");
+            Err("Couldn't start that right now. Try again in a minute.")
+        }
+    }
+}
+
 /// POST /webhooks/slack/plugins — a Slack slash command, verified with the
 /// team's Slack app signing secret.
 pub async fn slack_command(
@@ -1757,22 +1808,15 @@ pub async fn slack_command(
         chrono::Utc::now().timestamp(),
     ) {
         warn!(team, "Slack plugin command failed verification");
-        audit::record(
-            &kv(&state),
-            &team,
-            audit::Event::new(
-                "slack",
-                audit::ActorKind::System,
-                audit::action::CHAT_REFUSED,
-                "refused",
-            )
-            .detail("signature"),
-        )
-        .await;
+        chat_refused(&state, &team, "slack").await;
         return refuse();
     }
     if !flag::enabled(&kv(&state), &team).await {
         return Json(json!({ "response_type": "ephemeral", "text": "Plugins are not turned on for this team." })).into_response();
+    }
+    let signed = format!("{}:{text}", h("x-slack-request-timestamp"));
+    if let Err(words) = take_chat_call(&state, &team, "slack", &signed).await {
+        return Json(json!({ "response_type": "ephemeral", "text": words })).into_response();
     }
     let who = format!(
         "slack:{}",
@@ -1823,24 +1867,25 @@ pub async fn teams_message(
         .unwrap_or("");
     if !chat::verify_teams(&secret, &body, auth) {
         warn!(team, "Teams plugin message failed verification");
-        audit::record(
-            &kv(&state),
-            &team,
-            audit::Event::new(
-                "teams",
-                audit::ActorKind::System,
-                audit::action::CHAT_REFUSED,
-                "refused",
-            )
-            .detail("signature"),
-        )
-        .await;
+        chat_refused(&state, &team, "teams").await;
         return refuse();
     }
     let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
+    if !chat::teams_fresh(&msg, chrono::Utc::now().timestamp()) {
+        warn!(team, "Teams plugin message is too old or has no time");
+        return refuse();
+    }
+    let say = |text: &str| Json(json!({ "type": "message", "text": text })).into_response();
+    if !flag::enabled(&kv(&state), &team).await {
+        return say("Plugins are not turned on for this team.");
+    }
+    let signed = String::from_utf8_lossy(&body);
+    if let Err(words) = take_chat_call(&state, &team, "teams", &signed).await {
+        return say(words);
+    }
     let who = format!("teams:{}", msg["from"]["name"].as_str().unwrap_or(""));
     let reply = start_chat_brief(&state, &team, msg["text"].as_str().unwrap_or(""), &who).await;
-    Json(json!({ "type": "message", "text": reply })).into_response()
+    say(&reply)
 }
 
 /// The plugin sources a push to `owner/name` on the team's installation
@@ -1920,5 +1965,138 @@ mod tests {
         let start = users.find("pub async fn remove_user(").unwrap();
         let f = &users[start..start + users[start..].find("\n}\n").unwrap()];
         assert!(f.find(".delete_item()").unwrap() < f.find("plugin_pkgs::member_removed").unwrap());
+    }
+
+    const TEAM: &str = "TEAM#fernway";
+
+    /// Seals the way the settings page does.
+    async fn sealed(s: &AppState, purpose: &str, secret: &str) -> String {
+        use base64::Engine;
+        use common::mcp_credentials::Cipher;
+        let ctx = std::collections::HashMap::from([
+            ("team".to_string(), TEAM.to_string()),
+            ("purpose".to_string(), purpose.to_string()),
+        ]);
+        let blob = cipher(s).encrypt(ctx, secret.as_bytes()).await.unwrap();
+        base64::engine::general_purpose::STANDARD.encode(blob)
+    }
+
+    async fn said(r: Response) -> (StatusCode, String) {
+        let code = r.status();
+        let b = axum::body::to_bytes(r.into_body(), 10_000).await.unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap_or_default();
+        (code, v["text"].as_str().unwrap_or("").to_string())
+    }
+
+    fn mac(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+        use hmac::Mac;
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(key).unwrap();
+        parts.iter().for_each(|p| m.update(p));
+        m.finalize().into_bytes().to_vec()
+    }
+
+    /// How many refused calls the team's log holds.
+    async fn refusals(s: &AppState) -> usize {
+        let f = audit::Filter {
+            action: Some(audit::action::CHAT_REFUSED.into()),
+            ..Default::default()
+        };
+        audit::for_filter(&kv(s), TEAM, &f).await.len()
+    }
+
+    #[tokio::test]
+    async fn a_slack_command_is_taken_once_and_only_when_slack_signed_it() {
+        let f = crate::fake_aws::start().await;
+        let s = crate::fake_aws::state(&f.url);
+        let kv = kv(&s);
+        flag::set(&kv, TEAM, true).await.unwrap();
+        let mut set = flag::TeamSettings::default();
+        flag::link_slack(&kv, TEAM, &mut set, "T0FERN")
+            .await
+            .unwrap();
+        set.slack_signing_secret_sealed = sealed(&s, "plugin-slack", "sek").await;
+        flag::save_settings(&kv, TEAM, &set).await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let send = |key: &str, at: i64, signed: &str, body: &str| {
+            let at = at.to_string();
+            let sig = mac(
+                key.as_bytes(),
+                &[b"v0:", at.as_bytes(), b":", signed.as_bytes()],
+            );
+            let mut h = HeaderMap::new();
+            h.insert("x-slack-request-timestamp", at.parse().unwrap());
+            h.insert(
+                "x-slack-signature",
+                format!("v0={}", hex::encode(sig)).parse().unwrap(),
+            );
+            slack_command(State(s.clone()), h, body.to_string().into())
+        };
+        let body = "team_id=T0FERN&user_name=dana&text=brief+marketing+Gift+notes";
+        let changed = "team_id=T0FERN&user_name=dana&text=brief+marketing+Other";
+        for r in [
+            send("other", now, body, body).await,
+            send("sek", now, body, changed).await,
+            send("sek", now - 400, body, body).await,
+        ] {
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+        let noted = refusals(&s).await;
+        assert!((1..=2).contains(&noted), "one a minute, not one a call");
+        // Taken: the plugin isn't there, and the answer says so.
+        let (code, text) = said(send("sek", now, body, body).await).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(text.starts_with("Couldn't start marketing"), "{text}");
+        let (_, text) = said(send("sek", now, body, body).await).await;
+        assert!(text.contains("already received"), "{text}");
+        // Written again by the person: a new call.
+        let (_, text) = said(send("sek", now + 1, body, body).await).await;
+        assert!(text.starts_with("Couldn't start marketing"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_teams_message_is_taken_once_and_never_an_old_one() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let f = crate::fake_aws::start().await;
+        let s = crate::fake_aws::state(&f.url);
+        let kv = kv(&s);
+        flag::set(&kv, TEAM, true).await.unwrap();
+        let mut set = flag::TeamSettings::default();
+        flag::link_teams(&kv, TEAM, &mut set).await.unwrap();
+        set.teams_secret_sealed = sealed(&s, "plugin-teams", &b64.encode("key")).await;
+        flag::save_settings(&kv, TEAM, &set).await.unwrap();
+        let send = |key: &str, token: &str, body: &Value| {
+            let body = body.to_string();
+            let sig = b64.encode(mac(key.as_bytes(), &[body.as_bytes()]));
+            let mut h = HeaderMap::new();
+            h.insert("authorization", format!("HMAC {sig}").parse().unwrap());
+            teams_message(State(s.clone()), Path(token.to_string()), h, body.into())
+        };
+        let msg = |ago: i64| {
+            let at = chrono::Utc::now() - chrono::Duration::seconds(ago);
+            json!({
+                "text": "<at>CoderHelm</at> brief marketing Gift notes",
+                "from": { "name": "Dana" }, "timestamp": at.to_rfc3339(),
+            })
+        };
+        let token = set.teams_token.clone();
+        let fresh = msg(5);
+        let undated = json!({ "text": "brief marketing Gift notes" });
+        for r in [
+            send("other", &token, &fresh).await,
+            send("key", "sometoken", &fresh).await,
+            send("key", &token, &msg(400)).await,
+            send("key", &token, &undated).await,
+        ] {
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+        let (code, text) = said(send("key", &token, &fresh).await).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(text.starts_with("Couldn't start marketing"), "{text}");
+        let (_, text) = said(send("key", &token, &fresh).await).await;
+        assert!(text.contains("already received"), "{text}");
+        flag::set(&kv, TEAM, false).await.unwrap();
+        let (_, text) = said(send("key", &token, &msg(3)).await).await;
+        assert_eq!(text, "Plugins are not turned on for this team.");
     }
 }

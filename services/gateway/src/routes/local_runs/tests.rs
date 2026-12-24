@@ -582,6 +582,30 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
     .await;
     assert!(other.get("machine_name").is_none(), "{other}");
 
+    // Older dashboards call any check word they don't know verified: `trust`
+    // has only the words they know, and the new field has the exact one.
+    use common::local_runs::trust::{FRESH_COPY, MACHINE_ONLY, NOT_TOGETHER, VERIFIED};
+    for (stored, known) in [
+        (VERIFIED, VERIFIED),
+        (MACHINE_ONLY, MACHINE_ONLY),
+        (FRESH_COPY, MACHINE_ONLY),
+        (NOT_TOGETHER, MACHINE_ONLY),
+        ("a_later_word", MACHINE_ONLY),
+        ("", ""),
+    ] {
+        let word = aws_sdk_dynamodb::types::AttributeValue::S(stored.into());
+        let t = tables(&state);
+        t.set_run(TEAM, "RUN1", &[("local_trust", word)])
+            .await
+            .unwrap();
+        let who = Extension(claims(SAM, "member", None));
+        let shown = dash::run_local(State(state.clone()), who, Path("RUN1".into()));
+        let (_, view) = read(shown.await).await;
+        let word = |field: &str| view[field].as_str().unwrap_or("").to_string();
+        assert_eq!(word("trust"), known, "{stored}: {view}");
+        assert_eq!(word("trust_detail"), stored, "{view}");
+    }
+
     // Finish: the server checks the work; the lease is given back.
     let (s, v) = read(
         runner::finish(

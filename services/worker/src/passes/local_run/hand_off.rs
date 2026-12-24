@@ -278,6 +278,9 @@ pub(crate) async fn at_plan(
         Ok(()) => HandOff::Local,
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the round couldn't be offered; the cloud goes on");
+            if others_work_there(state, &msg.team_id, run_id, &e).await {
+                return HandOff::Cloud;
+            }
             super::record_route(
                 state,
                 &msg.team_id,
@@ -373,6 +376,31 @@ pub(crate) async fn record_cloud_only(state: &WorkerState, team: &str, run_id: &
     }
 }
 
+/// The round wasn't offered, for `why`: when that is somebody else's commits
+/// on the branch, or too many to tell, the run says so in place of blaming the machine.
+pub(super) async fn others_work_there(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    why: &str,
+) -> bool {
+    use crate::clients::github::{NOT_OWN, TOO_MANY};
+    if !(why.contains(NOT_OWN) || why.contains(TOO_MANY)) {
+        return false;
+    }
+    let reason = RouteReason::RoundCloudOnly;
+    super::record_route(state, team, run_id, Executor::Cloud, reason, None).await;
+    record_why(&tables(state), team, run_id, WhereWhy::Other).await;
+    let note = format!("{why}, so CoderHelm's cloud goes on from them and no machine was asked.");
+    crate::passes::add_progress_note(state, team, run_id, &note).await;
+    true
+}
+
+/// Where the run's branch was when its round was offered: CoderHelm's own
+/// commits there are what the round's work takes the place of ("" when there
+/// was no branch).
+pub(crate) const OFFERED_HEAD: &str = "local_branch_head";
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn offer(
     state: &WorkerState,
@@ -392,6 +420,15 @@ pub(crate) async fn offer(
         .get_ref(owner, repo, &msg.base_branch)
         .await
         .map_err(|e| format!("the base branch's head wasn't read ({e})"))?;
+    // The machine starts from the base, so somebody else's commits on the
+    // branch would be left out of its work: the cloud goes on from those.
+    let head = match branch {
+        "" => String::new(),
+        b => github
+            .own_head(owner, repo, b, &base_sha)
+            .await
+            .map_err(|e| e.to_string())?,
+    };
     let tasks = plan_tasks(&plan.tasks);
     let probe =
         crate::passes::dep_fix::probe_steps(github, msg, &base_sha, plan_scope(&tasks)).await;
@@ -459,6 +496,8 @@ pub(crate) async fn offer(
             run_id,
             &[
                 ("local_branch", s(branch)),
+                (OFFERED_HEAD, s(&head)),
+                (super::land::LEFT_ALONE, s("")),
                 ("assignee_id", s(&person.user_id)),
             ],
         )

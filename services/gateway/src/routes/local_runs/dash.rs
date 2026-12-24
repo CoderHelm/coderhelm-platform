@@ -1691,7 +1691,8 @@ pub(crate) async fn run_view(
         end_code: rec.end_code.clone(),
         progress,
         gate: rec.gate.clone(),
-        trust: rec.trust.clone(),
+        trust: common::local_runs::trust::known(&rec.trust).to_string(),
+        trust_detail: rec.trust.clone(),
         rounds: rec.rounds.clone(),
         repro: if sees_repo {
             super::evidence::repro_of(&tables(state), team, run_id, rec.round).await
