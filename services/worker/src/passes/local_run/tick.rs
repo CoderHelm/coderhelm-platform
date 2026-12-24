@@ -244,6 +244,11 @@ async fn given_back(
                 true => Went::On,
                 false => stopped(NOT_SENT),
             }
+        } else if let Err(e) = t.set_run(team, run_id, &[("local_trust", s(""))]).await {
+            // It moved before, so no move sets aside what the machine
+            // checked: that isn't what the person pushed.
+            warn!(run_id, error = %e, "Local runs: the machine's checks still count for the run");
+            stopped("the machine's checks couldn't be set aside")
         } else {
             continue_run(state, t, team, run_id, rec, None, why).await
         };
@@ -464,14 +469,6 @@ async fn continue_run(
     } else {
         rec.person_name.clone()
     };
-    // A run given back after it moved: what the machine checked isn't what
-    // the person pushed. Any other move set it aside with its own write.
-    if reason == RouteReason::HandedBack {
-        if let Err(e) = t.set_run(team, run_id, &[("local_trust", s(""))]).await {
-            warn!(run_id, error = %e, "Local runs: the machine's checks still count for the run");
-            return stopped("the machine's checks couldn't be set aside");
-        }
-    }
     let why = match (landing.is_some(), resumed) {
         _ if reason == RouteReason::HandedBack => {
             format!("{who} gave the run back; CoderHelm's cloud goes on from its branch")

@@ -2085,6 +2085,31 @@ fn a_run_never_moves_with_the_machines_checks() {
     });
 }
 
+/// A run handed back as it is, with nothing on its branch to go on from,
+/// moves with one write: no later one can stop it halfway.
+#[test]
+fn a_run_handed_back_as_it_is_moves_in_one_write() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let checked = [("local_trust", text("machine"))];
+        r.tables().set_run(TEAM, &r.run, &checked).await.unwrap();
+        r.taken = r.aws.store.sent().len();
+        r.aws.store.fail_updates_of_only("runs", "local_trust");
+        let moves = common::local_runs::TickMessage {
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::HandedBack.as_str().into(),
+            },
+            ..r.given()
+        };
+        tick::run(&r.state, moves).await.unwrap();
+        assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+        assert_eq!(r.row()["local_trust"], json!(""), "{}", r.whole_story());
+        assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
+    });
+}
+
 /// A CI fix round given back: it waits for CI again, or its resume would
 /// leave it, and the resume that takes it is the only one.
 #[test]

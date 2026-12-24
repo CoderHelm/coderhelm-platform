@@ -215,19 +215,28 @@ impl Store {
     }
 
     /// Makes every query of `index` of `table` fail (a server error).
+    #[allow(dead_code)]
     pub fn fail_index(&self, table: &str, index: &str) {
         self.fail_reads(table, &format!("index {index}"));
     }
 
     /// What was made to fail works again.
+    #[allow(dead_code)]
     pub fn works_again(&self) {
         self.failing.lock().unwrap().clear();
     }
 
     /// Makes every update that writes `field` in `table` fail (a server
     /// error).
+    #[allow(dead_code)]
     pub fn fail_updates_of(&self, table: &str, field: &str) {
         self.fail_reads(table, &format!("update {field}"));
+    }
+
+    /// The same for the updates that write `field` and no other named one.
+    #[allow(dead_code)]
+    pub fn fail_updates_of_only(&self, table: &str, field: &str) {
+        self.fail_reads(table, &format!("update only {field}"));
     }
 
     fn update_fails(&self, req: &Value) -> bool {
@@ -235,7 +244,10 @@ impl Store {
         let names = req["ExpressionAttributeNames"].as_object();
         names.is_some_and(|o| {
             let mut fields = o.values().filter_map(Value::as_str);
-            fields.any(|f| self.read_fails(table, Some(&format!("update {f}"))))
+            fields.any(|f| {
+                self.read_fails(table, Some(&format!("update {f}")))
+                    || (o.len() == 1 && self.read_fails(table, Some(&format!("update only {f}"))))
+            })
         })
     }
 
