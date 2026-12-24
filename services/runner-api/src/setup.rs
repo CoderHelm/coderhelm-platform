@@ -299,8 +299,9 @@ impl RepoSetup {
 
 /// What a person keeps out of every run on one machine. Runs use their own
 /// skills, helper agents, CLAUDE.md and tool versions (mise) unless
-/// something is off here or for the repository. Scripts, plugins' items,
-/// auto memory and hosts stay off until picked.
+/// something is off here or for the repository, and those of the plugins they
+/// turned on in Claude Code. Scripts, auto memory and hosts stay off until
+/// picked.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SetupOff {
@@ -329,13 +330,12 @@ pub const OFF_MAX: usize = 200;
 
 impl SetupOff {
     /// What runs of a repository with nothing saved use, of the skills and
-    /// helper agents on the machine: the person's own, never a plugin's.
+    /// helper agents on the machine: the person's own first, then those of
+    /// the plugins they turned on.
     pub fn pick(&self, skills: &[String], agents: &[String]) -> RepoSetup {
         let own = |ids: &[String]| -> Vec<String> {
-            ids.iter()
-                .filter(|i| i.starts_with("user:"))
-                .cloned()
-                .collect()
+            let of = |from: &'static str| ids.iter().filter(move |i| i.starts_with(from));
+            of("user:").chain(of("plugin:")).cloned().collect()
         };
         self.cut(&RepoSetup {
             skills: own(skills),
@@ -471,6 +471,10 @@ pub struct SetupInventory {
     /// An older one uses only what is saved.
     #[serde(default)]
     pub by_default: bool,
+    /// And those of the plugins they turned on in Claude Code. An older
+    /// runner uses a plugin's only where it is saved.
+    #[serde(default)]
+    pub plugins_by_default: bool,
 }
 
 /// Why an MCP server isn't offered to a person, or `None` when it is.
@@ -1240,13 +1244,16 @@ mod tests {
     }
 
     #[test]
-    fn nothing_saved_means_the_persons_own_items_and_never_a_plugins() {
+    fn nothing_saved_means_the_persons_own_items_then_their_plugins() {
         let ids = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
-        let skills = ids(&["user:release-notes", "user:steps", "plugin:tools:lint"]);
+        let skills = ids(&["plugin:tools:lint", "user:release-notes", "user:steps"]);
         let agents = ids(&["user:steps", "plugin:tools:review"]);
         let p = SetupOff::default().pick(&skills, &agents);
-        assert_eq!(p.skills, ids(&["user:release-notes", "user:steps"]));
-        assert_eq!(p.agents, ids(&["user:steps"]));
+        assert_eq!(
+            p.skills,
+            ids(&["user:release-notes", "user:steps", "plugin:tools:lint"])
+        );
+        assert_eq!(p.agents, agents);
         assert!(p.claude_md);
         // What a person picks by hand stays picked by hand.
         assert!(p.skill_scripts.is_empty() && p.mcp.is_empty());
@@ -1255,13 +1262,13 @@ mod tests {
 
         // One skill off; the helper agent of the same id stays.
         let off = SetupOff {
-            skill_ids: ids(&["user:steps"]),
+            skill_ids: ids(&["user:steps", "plugin:tools:lint"]),
             claude_md: true,
             ..Default::default()
         };
         let q = off.pick(&skills, &agents);
         assert_eq!(q.skills, ids(&["user:release-notes"]));
-        assert_eq!(q.agents, ids(&["user:steps"]));
+        assert_eq!(q.agents, agents);
         assert!(!q.claude_md);
         // Off everywhere wins over what a repository has saved.
         let saved = RepoSetup {
