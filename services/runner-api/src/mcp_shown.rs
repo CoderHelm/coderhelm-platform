@@ -361,9 +361,19 @@ static HEADER_IN: LazyLock<Regex> = LazyLock::new(|| {
         .expect("header pattern")
 });
 static ENV_IN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"((?:^|\s)(?:-e|--env)[\s=]*["']?[A-Za-z_][A-Za-z0-9_]*=)([^\s"'`]+)"#)
-        .expect("env pattern")
+    Regex::new(&format!(
+        r#"((?:^|\s)(?:-e|--env)[\s=]*["']?[A-Za-z_][A-Za-z0-9_]*=)({WORD})"#
+    ))
+    .expect("env pattern")
 });
+/// `NAME=value` with a name in capitals, as `env` and a shell take it.
+static CAPITALS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r#"((?:^|[\s"'`;&|(])[A-Z_][A-Z0-9_]*=)({WORD})"#))
+        .expect("capitals pattern")
+});
+/// One word of a shell, with what is quoted in it. A quote that doesn't end
+/// takes the rest.
+const WORD: &str = r#"(?:\\?"[^"]*"|\\?'[^']*'|[^\s"'`])+|["'].*"#;
 /// A long hex word or a UUID. The digest of an image is not a secret, and
 /// says which one runs.
 static HEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -414,6 +424,14 @@ fn header_hidden(c: &regex::Captures) -> String {
     format!("{}{}", &c[1], header_value(&c[2]))
 }
 
+fn word_hidden(c: &regex::Captures) -> String {
+    let bare = c[2].trim_matches(['\\', '"', '\'']);
+    if bare.is_empty() {
+        return c[0].to_string();
+    }
+    format!("{}{}", &c[1], value(bare))
+}
+
 /// A piece of an address's path that reads as a key: long, with letters and
 /// digits.
 fn keyish(piece: &str) -> bool {
@@ -449,9 +467,8 @@ pub fn text(text: &str) -> String {
     let t = ADDRESS.replace_all(&t, |c: &regex::Captures| address(&c[0]));
     let t = AUTHORIZATION.replace_all(&t, header_hidden);
     let t = HEADER_IN.replace_all(&t, header_hidden);
-    let t = ENV_IN.replace_all(&t, |c: &regex::Captures| {
-        format!("{}{}", &c[1], value(&c[2]))
-    });
+    let t = ENV_IN.replace_all(&t, word_hidden);
+    let t = CAPITALS.replace_all(&t, word_hidden);
     let t = HEX.replace_all(&t, |c: &regex::Captures| match c.get(1) {
         Some(_) => c[0].to_string(),
         None => HIDDEN.to_string(),
@@ -659,6 +676,18 @@ mod tests {
                 "Authorization: Bearer ${API_KEY}",
             ),
             ("docker run -e MODE=blue x", "docker run -e MODE=[hidden] x"),
+            (
+                r#"docker run -e BRAVE="ab c" --env=mode='d' -e RED=${RED} x"#,
+                "docker run -e BRAVE=[hidden] --env=mode=[hidden] -e RED=${RED} x",
+            ),
+            (r#"run -e BRAVE=\"abc\" x"#, "run -e BRAVE=[hidden] x"),
+            ("BRAVE=abc", "BRAVE=[hidden]"),
+            (
+                "env BRAVE=a\"b c\"d RED='e' node x.js",
+                "env BRAVE=[hidden] RED=[hidden] node x.js",
+            ),
+            ("env BRAVE=\"abc d", "env BRAVE=[hidden]"),
+            ("BRAVE= node x.js", "BRAVE= node x.js"),
             ("0b54d19e-7c1f-4e0e-9a51-0c6f4f0e2d11", "[hidden]"),
             ("id=0123456789abcdef01234567", "id=[hidden]"),
             (
