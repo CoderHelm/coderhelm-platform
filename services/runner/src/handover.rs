@@ -1091,7 +1091,7 @@ pub(crate) mod tests {
         // The person's clone, with origin/main, a branch and loose edits.
         let mine = home::root().join("mine");
         // The person's own clone, made by their own git.
-        let ok = Command::new("git")
+        let ok = std::process::Command::new("git")
             .args(["clone", "-q"])
             .arg(&origin)
             .arg(&mine)
@@ -1160,7 +1160,7 @@ pub(crate) mod tests {
     /// ([`git::cmd`]), which on Linux keeps nothing it writes outside the
     /// copy.
     fn persons_git(wt: &Path, args: &[&str]) {
-        let o = Command::new("git")
+        let o = std::process::Command::new("git")
             .args(["-c", "user.name=Priya Raman"])
             .args(["-c", "user.email=priya@larkspur.example"])
             .arg("-C")

@@ -23,6 +23,8 @@ struct Heard {
     posts: Mutex<Vec<(String, Value)>>,
     answers: Mutex<Vec<(u16, Value)>>,
     push_to: Mutex<String>,
+    /// Why there is no branch, from a server that says so.
+    no_push: Mutex<Option<Value>>,
 }
 
 fn serve(heard: Arc<Heard>) -> String {
@@ -51,9 +53,10 @@ fn serve(heard: Arc<Heard>) -> String {
             let body = serde_json::from_slice(&body).unwrap_or_default();
             let (status, a) = if path.ends_with("/takeover") {
                 let to = heard.push_to.lock().unwrap().clone();
+                let why = heard.no_push.lock().unwrap().clone();
                 (
                     200,
-                    json!({"run_id": "run_1", "ticket": "SHOP-412", "repo": REPO, "push_to": to,
+                    json!({"run_id": "run_1", "ticket": "SHOP-412", "repo": REPO, "push_to": to, "no_push": why,
                         "was_writing": false, "message": "You already have this run."}),
                 )
             } else {
@@ -287,7 +290,21 @@ fn without_a_branch_nothing_is_pushed_or_told() {
     let mut w = world("give-nowhere");
     w.heard.push_to.lock().unwrap().clear();
     put(&w.wt, "total.txt", MINE);
-    assert_eq!(w.give().unwrap_err().why, NOT_YET);
+    let s = w.give().unwrap_err();
+    assert_eq!((s.why.as_str(), s.closed), (NOT_YET, true));
+    // The server's own words, whatever their code; only two pass by
+    // themselves.
+    for (code, closed) in [
+        ("planning", true),
+        ("something_new", true),
+        ("updating", false),
+        ("unknown", false),
+    ] {
+        let why = json!({"code": code, "message": format!("Because of {code}.")});
+        *w.heard.no_push.lock().unwrap() = Some(why);
+        let s = w.give().unwrap_err();
+        assert_eq!((s.why, s.closed), (format!("Because of {code}."), closed));
+    }
     assert!(w.told().is_empty() && w.branch().is_empty());
     // Not committed either: the copy is as it was.
     let git = git_in(&w.wt, &["status", "--porcelain"]);
