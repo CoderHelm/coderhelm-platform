@@ -637,7 +637,7 @@ mod tests {
         let app = "11111111-2222-3333-4444-555555555555";
         let z = package(app, "https://api.example.test", "https://app.example.test").unwrap();
         let mut z = zip::ZipArchive::new(Cursor::new(z)).unwrap();
-        let mut names: Vec<String> = z.file_names().map(str::to_string).collect();
+        let mut names: Vec<String> = z.file_names().map(|n| n.unwrap().into_owned()).collect();
         names.sort();
         assert_eq!(names, ["color.png", "manifest.json", "outline.png"]);
         let m: Value = serde_json::from_reader(z.by_name("manifest.json").unwrap()).unwrap();
