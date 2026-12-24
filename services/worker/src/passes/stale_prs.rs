@@ -689,7 +689,9 @@ pub(crate) async fn held_by_coderhelm(
     if let Some(why) = super::pr_holder::person_on(state, team_id, &repo, pr).await {
         return Some(why);
     }
-    let runs = super::covering::runs_for_pr(state, team_id, &repo, pr).await;
+    let Ok(runs) = super::covering::read_runs_for_pr(state, team_id, &repo, pr).await else {
+        return Some("its CoderHelm runs couldn't be read".to_string());
+    };
     let run_id = runs.first()?;
     let item = match state
         .dynamo

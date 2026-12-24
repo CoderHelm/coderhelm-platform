@@ -81,6 +81,12 @@ fn gn(i: &Item, k: &str) -> i64 {
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+/// The condition of a write that never moves a run its person took over
+/// (`:taken` is [`TAKEN`]).
+pub const NOT_TAKEN: &str = "(attribute_not_exists(local_state) OR local_state <> :taken)";
+/// The state of a run its person took over, as stored.
+pub const TAKEN: &str = "taken_over";
+
 fn failed_condition<E: std::fmt::Debug>(e: &aws_sdk_dynamodb::error::SdkError<E>) -> bool {
     format!("{e:?}").contains("ConditionalCheckFailed")
 }
@@ -741,9 +747,10 @@ impl Tables {
         }
     }
 
-    /// Record where a run goes and why. Refused while a person has the run,
-    /// or gave it back with their work on its branch and it hasn't gone on
-    /// from there yet.
+    /// Record where a run goes and why; an earlier round's give-back is over
+    /// with it. Refused while a person has the run, or gave it back with
+    /// their work on its branch and it hasn't gone on from there yet (a fix
+    /// round the cloud has goes on from its pull request's branch).
     pub async fn set_route(
         &self,
         team: &str,
@@ -763,15 +770,26 @@ impl Tables {
             .expression_attribute_values(":taken", s(state_str(LocalState::TakenOver)))
             .expression_attribute_values(":none", s(""))
             .expression_attribute_values(":cloud", s(executor_str(Executor::Cloud)))
+            .expression_attribute_values(":running", s(crate::run_status::RUNNING))
+            .expression_attribute_values(":awaiting", s(crate::run_status::AWAITING_CI))
+            .expression_attribute_values(":f1", s(RoundKind::ReviewFix.as_str()))
+            .expression_attribute_values(":f2", s(RoundKind::HumanReview.as_str()))
+            .expression_attribute_values(":f3", s(RoundKind::CiFix.as_str()))
+            .expression_attribute_values(":f4", s(RoundKind::Conflict.as_str()))
             .expression_attribute_names("#given", super::given::BRANCH)
-            .condition_expression(
-                "attribute_exists(run_id) AND (attribute_not_exists(local_state) OR local_state <> :taken) AND (attribute_not_exists(#given) OR #given = :none OR executor = :cloud)",
-            );
+            .expression_attribute_names("#s", "status")
+            .condition_expression(format!(
+                "attribute_exists(run_id) AND {NOT_TAKEN} AND (attribute_not_exists(#given) OR #given = :none OR (#s <> :running AND #s <> :awaiting) OR (executor = :cloud AND local_round_kind IN (:f1, :f2, :f3, :f4)))"
+            ));
         q = match state {
             Some(st) => q
-                .update_expression("SET executor = :x, route_reason = :r, local_state = :st")
+                .update_expression(
+                    "SET executor = :x, route_reason = :r, local_state = :st REMOVE #given",
+                )
                 .expression_attribute_values(":st", s(state_str(st))),
-            None => q.update_expression("SET executor = :x, route_reason = :r REMOVE local_state"),
+            None => q.update_expression(
+                "SET executor = :x, route_reason = :r REMOVE local_state, #given",
+            ),
         };
         match q.send().await {
             Ok(_) => Ok(()),
