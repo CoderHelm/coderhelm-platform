@@ -109,6 +109,8 @@ fn post(kind: HandedKind, path: &str, body: &str) -> HandedPost {
         base_sha: BASE.into(),
         diff_hash: diff_hash(&commits),
         commits,
+        pushed: None,
+        note: String::new(),
     }
 }
 
@@ -578,6 +580,8 @@ fn nothing() -> HandedPost {
         base_sha: BASE.into(),
         diff_hash: diff_hash(&[]),
         commits: Vec::new(),
+        pushed: None,
+        note: String::new(),
     }
 }
 
