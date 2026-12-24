@@ -144,6 +144,10 @@ pub struct FailureNote {
     /// Every retry failed and the PR was told.
     pub gave_up: bool,
     pub updated_at: String,
+    /// The team's token limit refused it: it waits for room, no retry runs.
+    pub waits_for_room: bool,
+    /// The trigger of a person's own ask the limit held, asked again as is.
+    pub asked: String,
 }
 
 fn failure_sk(repo: &str, pr: u64) -> String {
@@ -184,6 +188,53 @@ pub async fn note_failure(
     }
 }
 
+/// Records that the team's token limit holds the review of `head_sha`: the
+/// sweep sends it once the limit has room. The record outlives the wait.
+/// Best-effort: a write failure is logged.
+pub async fn note_waiting(
+    state: &WorkerState,
+    msg: &ReviewMessage,
+    head_sha: &str,
+    reason: &str,
+    pause: &common::token_room::Pause,
+) {
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    let pr = msg.pr_number;
+    let now = chrono::Utc::now();
+    let until = pause.resumes().unwrap_or(now).max(now);
+    // An earlier ask of a person stays theirs when a push is held after it.
+    let asked = if super::review_pr::person_asked(msg) {
+        msg.trigger.clone()
+    } else {
+        failure_note(state, &msg.team_id, &repo, pr)
+            .await
+            .filter(|n| n.waits_for_room)
+            .map(|n| n.asked)
+            .unwrap_or_default()
+    };
+    if let Err(e) = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", attr_s(&msg.team_id))
+        .item("sk", attr_s(&failure_sk(&repo, pr)))
+        .item("repo", attr_s(&repo))
+        .item("pr_number", attr_n(pr))
+        .item("head_sha", attr_s(head_sha))
+        .item("attempt", attr_n(msg.attempt))
+        .item("reason", attr_s(common::truncate_str(reason, 2000)))
+        .item("gave_up", AttributeValue::Bool(false))
+        .item("waits_for_room", AttributeValue::Bool(true))
+        .item("asked", attr_s(&asked))
+        .item("updated_at", attr_s(&now.to_rfc3339()))
+        .item("ttl", attr_n(until.timestamp() + 14 * 86_400))
+        .send()
+        .await
+    {
+        warn!(repo = %repo, pr, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Could not note the waiting review");
+    }
+}
+
 async fn failure_note(
     state: &WorkerState,
     team_id: &str,
@@ -202,14 +253,18 @@ async fn failure_note(
         .ok()?
         .item()?
         .clone();
-    Some(FailureNote {
-        head_sha: s_of(&item, "head_sha"),
-        gave_up: item
-            .get("gave_up")
+    let flag = |k: &str| {
+        item.get(k)
             .and_then(|v| v.as_bool().ok())
             .copied()
-            .unwrap_or(false),
+            .unwrap_or(false)
+    };
+    Some(FailureNote {
+        head_sha: s_of(&item, "head_sha"),
+        gave_up: flag("gave_up"),
         updated_at: s_of(&item, "updated_at"),
+        waits_for_room: flag("waits_for_room"),
+        asked: s_of(&item, "asked"),
     })
 }
 
@@ -217,6 +272,32 @@ fn age_secs(rfc3339: &str, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(rfc3339)
         .ok()
         .map(|t| (now - t.with_timezone(&chrono::Utc)).num_seconds())
+}
+
+/// Why the sweep sends a review the team's token limit held.
+pub const ROOM_AGAIN: &str = "the team's token limit held its review and has room again";
+
+/// Whether the limits that hold a team's reviews have room now: the month's
+/// tokens and the reviewer's own daily limit.
+async fn has_room(team_id: &str) -> bool {
+    use common::usage as u;
+    u::month_refusal(team_id).await.is_none()
+        && u::feature_refusal(team_id, u::feature::REVIEW)
+            .await
+            .is_none()
+}
+
+/// Whether the team's token limit still holds a review of this pull request:
+/// noted as waiting, with no review stored since. The newest commit is
+/// reviewed, whichever commit was held.
+pub fn waits_for_room(records: &[ReviewRecord], note: Option<&FailureNote>) -> bool {
+    note.is_some_and(|n| {
+        n.waits_for_room
+            && !records
+                .iter()
+                .find(|r| r.is_review())
+                .is_some_and(|r| r.created_at > n.updated_at)
+    })
 }
 
 /// Why a PR is stuck on a review that didn't finish, or None. `records` is
@@ -266,7 +347,8 @@ pub fn may_send(why: &str, sent_for_team: usize) -> bool {
 }
 
 /// Why the sweep sends a PR's head for review again, or None: a review that
-/// didn't finish ([`stuck`]), or a request for changes another reviewer
+/// didn't finish ([`stuck`]), one the team's token limit held once it has
+/// `room` ([`waits_for_room`]), or a request for changes another reviewer
 /// build left standing. That one needs no wait: the build that wrote it has
 /// been replaced by the deploy the sweep runs on.
 pub fn again(
@@ -274,7 +356,12 @@ pub fn again(
     note: Option<&FailureNote>,
     current_head: &str,
     now: chrono::DateTime<chrono::Utc>,
+    room: bool,
 ) -> Option<&'static str> {
+    // Held by the team's token limit: nothing is sent before it has room.
+    if waits_for_room(records, note) {
+        return room.then_some(ROOM_AGAIN);
+    }
     // A verdict another reviewer build wrote is not a reason: a deploy never
     // starts a paid review of a commit that was reviewed. A person's ask
     // (the re-request button, a reply) reviews it again.
@@ -282,13 +369,17 @@ pub fn again(
 }
 
 /// The sweep's once-per-head claim. A verdict another build left is claimed
-/// per build, so a later build's fix reviews it again.
-pub fn sweep_claim(repo: &str, pr: u64, head: &str, why: &str) -> String {
+/// per build, so a later build's fix reviews it again; one the token limit
+/// held is claimed per wait (`waited`, when it was noted), so a second wait
+/// on the same commit is sent again too.
+pub fn sweep_claim(repo: &str, pr: u64, head: &str, why: &str, waited: &str) -> String {
     if why == OLDER_BUILD {
         format!(
             "REVIEWSWEEP#{repo}#{pr:0>6}#{head}#build{}",
             super::review_build::REVIEWER_BUILD
         )
+    } else if why == ROOM_AGAIN {
+        format!("REVIEWSWEEP#{repo}#{pr:0>6}#{head}#room{waited}")
     } else {
         format!("REVIEWSWEEP#{repo}#{pr:0>6}#{head}")
     }
@@ -356,6 +447,8 @@ pub async fn run(
     let mut installs: HashMap<String, Option<u64>> = HashMap::new();
     // Per team: reviews sent this sweep for another reviewer build.
     let mut stale_sent: HashMap<String, usize> = HashMap::new();
+    // Per team: whether its token limits have room, asked once a sweep.
+    let mut rooms: HashMap<String, bool> = HashMap::new();
     let mut held = super::review_reminder::BrokerHeld::default();
     // Asked before each repository: a sweep never spends the runs' share
     // of GitHub's budget, and says so once per installation.
@@ -377,8 +470,16 @@ pub async fn run(
         if held.skip(iid) || !budget.allows(state, iid, 1).await {
             continue;
         }
+        let room = match rooms.get(&r.team_id) {
+            Some(v) => *v,
+            None => {
+                let v = has_room(&r.team_id).await;
+                rooms.insert(r.team_id.clone(), v);
+                v
+            }
+        };
         let sent = stale_sent.entry(r.team_id.clone()).or_default();
-        if let Err(e) = sweep_repo(state, &r, iid, now, &mut report, sent).await {
+        if let Err(e) = sweep_repo(state, &r, iid, now, room, &mut report, sent).await {
             warn!(repo = %r.repo, error = %e, "Stuck-review sweep failed for repo");
         }
     }
@@ -391,6 +492,7 @@ async fn sweep_repo(
     r: &ReviewedRepo,
     installation_id: u64,
     now: chrono::DateTime<chrono::Utc>,
+    room: bool,
     report: &mut SweepReport,
     stale_sent: &mut usize,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -468,7 +570,7 @@ async fn sweep_repo(
             }
         }
         let note = failure_note(state, &r.team_id, &r.repo, number).await;
-        let Some(why) = again(&records, note.as_ref(), head, now) else {
+        let Some(why) = again(&records, note.as_ref(), head, now, room) else {
             continue;
         };
         // A few per team per sweep: the rest wait for the next one.
@@ -477,7 +579,8 @@ async fn sweep_repo(
         }
         // Once per head: a review that keeps failing isn't re-run every tick,
         // and a verdict an older build left is reviewed once per build.
-        let claim = sweep_claim(&r.repo, number, head, why);
+        let waited = note.as_ref().map_or("", |n| n.updated_at.as_str());
+        let claim = sweep_claim(&r.repo, number, head, why, waited);
         if !super::review_pr::claim_once_ttl(state, &r.team_id, &claim, SWEEP_CLAIM_TTL_SECS).await
         {
             continue;
@@ -487,6 +590,14 @@ async fn sweep_repo(
             msg.full_review = true;
             msg.dedup_key = format!("sweep#{head}#build{}", super::review_build::REVIEWER_BUILD);
             *stale_sent += 1;
+        }
+        if let (ROOM_AGAIN, Some(n)) = (why, &note) {
+            // A person's own ask is asked again as theirs, so a commit that
+            // already has a verdict still gets the review they wanted.
+            if !n.asked.is_empty() {
+                msg.trigger = n.asked.clone();
+            }
+            msg.dedup_key = format!("sweep#{head}#room{}", n.updated_at);
         }
         if super::review_pr::enqueue_review(state, &msg, 0).await {
             super::review_pr::note_queued(state, &msg, 0).await;
@@ -614,6 +725,7 @@ mod tests {
             head_sha: "a1b2c3d".into(),
             gave_up: true,
             updated_at: "2026-10-19T17:00:00Z".into(),
+            ..Default::default()
         };
         let older = vec![rec(
             "REQUEST_CHANGES",

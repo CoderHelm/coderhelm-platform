@@ -292,6 +292,9 @@ pub async fn admit(store: &dyn GateStore, job: &Job<'_>, now: i64) -> Admission 
 }
 
 /// The folded review queued for a job: the newest commit, read when it runs.
+/// It keeps the job's attempt count: a retry that folds is still that retry,
+/// so a review that keeps failing reaches its last try. A push's own job
+/// starts at none.
 pub fn collapsed_message(
     msg: &crate::models::ReviewMessage,
     hop: u32,
@@ -302,7 +305,6 @@ pub fn collapsed_message(
     next.check_head = String::new();
     next.dedup_key = collapsed_key(hop, msg.pr_number, now);
     next.wait_secs = 0;
-    next.attempt = 0;
     next.review_checkpoint = None;
     next.ack = None;
     next

@@ -63,13 +63,13 @@ fn the_sweep_never_sends_a_reviewed_commit_back_after_a_deploy() {
     // build is never "stuck".
     let records = vec![standing("REQUEST_CHANGES", "0123456789abcdef")];
     for _tick in 0..200 {
-        assert_eq!(again(&records, None, HEAD, now), None);
+        assert_eq!(again(&records, None, HEAD, now, true), None);
     }
     // A review that really didn't finish still is.
     let mut failed = standing("REQUEST_CHANGES", "");
     failed.body = format!("{} (x)", crate::passes::review_sweep::LEGACY_FAILED_PREFIX);
     failed.created_at = "2026-12-06T10:00:00Z".into();
-    assert!(again(&[failed], None, HEAD, now).is_some());
+    assert!(again(&[failed], None, HEAD, now, true).is_some());
 }
 
 #[test]
