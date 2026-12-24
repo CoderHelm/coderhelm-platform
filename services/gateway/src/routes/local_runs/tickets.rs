@@ -424,7 +424,17 @@ const LINK_JIRA: &str =
     "CoderHelm doesn't know which Jira account is yours. Link it on For you in the dashboard, and your Jira tickets show here.";
 
 /// Said only to a person who sees no ticket at all.
-const NO_JIRA: &str = "Jira isn't connected to CoderHelm, so only GitHub issues show here. An admin connects it in Settings, Integrations.";
+/// An admin is given the page to connect it on.
+pub fn no_jira(admin: bool) -> String {
+    use common::local_runs::links::absolute;
+    let why = "Jira isn't connected to CoderHelm, so only GitHub issues show here.";
+    if admin {
+        let app = common::public_urls::app_url_from_env();
+        let page = absolute(app, "/settings/integrations/jira");
+        return format!("{why} Connect it: {page}");
+    }
+    format!("{why} An admin connects it in Settings, Integrations.")
+}
 
 /// What the tracker gave.
 #[derive(Default)]
@@ -582,7 +592,7 @@ pub async fn list(
     let mut rows = also;
     let total = rows.len() as u32;
     if jira.none && note.is_empty() && rows.is_empty() && word.is_empty() {
-        note = NO_JIRA.into();
+        note = no_jira(c.member.require_role(3).is_ok());
     }
     rows.truncate(MAX_TICKETS);
     let now = chrono::Utc::now();

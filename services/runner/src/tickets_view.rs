@@ -197,6 +197,12 @@ fn row_line(t: &TicketRow, on: bool, c: (usize, usize, usize, usize), p: &Paint)
     l.to(at).tone(tone, cut(&words, state, p))
 }
 
+/// An empty list, when nothing else says why.
+const NOTHING: [&str; 2] = [
+    "Nothing is assigned to you.",
+    "Tickets assigned to you, and unassigned ones you can take, show up here.",
+];
+
 /// The list without a screen: a line for each ticket, and what is missing.
 pub fn lines(l: &TicketList) -> Vec<String> {
     let p = Paint::PLAIN;
@@ -206,8 +212,8 @@ pub fn lines(l: &TicketList) -> Vec<String> {
         .iter()
         .map(|t| row_line(t, false, c, &p).plain().trim_start().to_string())
         .collect();
-    if v.is_empty() && !l.failed {
-        v.push("No open tickets.".into());
+    if v.is_empty() && !l.failed && l.note.is_empty() {
+        v.extend(NOTHING.map(String::from));
     }
     let note = from_when(l, chrono::Utc::now().timestamp());
     if !note.is_empty() {
@@ -342,11 +348,15 @@ impl View {
         if self.reading {
             body.push(Line::new().dim("   Reading your tickets..."));
         } else if self.list.tickets.is_empty() && !self.list.failed {
-            body.push(Line::new().text(if self.word.is_empty() {
-                "   You have no open tickets, and there is none to take."
-            } else {
-                "   No ticket has that in it."
-            }));
+            if !self.word.is_empty() {
+                body.push(Line::new().text("   No ticket has that in it."));
+            } else if self.list.note.is_empty() {
+                let [what, how] = NOTHING;
+                body.push(Line::new().text("   ").text(what));
+                for l in wrap(how, inner.saturating_sub(4)) {
+                    body.push(Line::new().text("   ").dim(l));
+                }
+            }
         }
         let c = columns(&self.list.tickets, inner);
         let on = self.index();

@@ -1135,8 +1135,9 @@ pub fn list_page(g: &Page) -> Vec<Line> {
     let picked = g.rows.iter().position(|r| r.run_id == g.picked);
     let (body, at) = list_body(g);
     let mut keys = keys_for(picked.map(|i| &g.rows[i]), g.asks);
-    // Last, so what the picked run needs never makes room for it.
-    keys.push(("tab", "tickets"));
+    // After what the picked run needs, before what only opens a page.
+    let page = keys.iter().position(|(k, _)| *k == "o");
+    keys.insert(page.unwrap_or(keys.len()), ("tab", "tickets"));
     let (head, foot) = (header(g), footer(g, &keys, &LIST_LAST));
     // The first run shows with its heading above it, when both fit.
     let first = at.first().copied().unwrap_or((0, 0));
@@ -2771,7 +2772,7 @@ mod tests {
         assert!(!last(2).contains("cancel"));
         assert!(last(3).contains("e earlier runs"));
         assert!(last(4).contains("e hide earlier runs"));
-        assert_eq!(last(8), " ? help   q quit");
+        assert_eq!(last(8), " tab tickets   ? help   q quit");
         assert_eq!(
             last(9),
             " up down pick   enter open   e open all   s say   i interrupt   t take over   esc back   ? help"

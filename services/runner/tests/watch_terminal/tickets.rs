@@ -206,7 +206,7 @@ fn a_ticket_is_worked_on_with_claude_here() {
     t.press("\x1b");
     t.shows("stays yours.");
     t.press("\t");
-    t.shows("tab tickets");
+    t.shows("With you");
     t.press("q");
     t.ends();
 }
@@ -242,7 +242,11 @@ fn a_copy_that_cant_be_made_leaves_the_ticket_with_the_person() {
 #[test]
 fn an_empty_list_says_why_it_is_empty() {
     let none = "Jira isn't connected to CoderHelm, so only GitHub issues show here. An admin connects it in Settings, Integrations.";
-    for (name, note) in [("empty", ""), ("notracker", none)] {
+    let nothing = "Nothing is assigned to you.";
+    for (name, note, says) in [
+        ("empty", "", nothing),
+        ("notracker", none, "Jira isn't connected"),
+    ] {
         let m = Machine::new(name, "http://127.0.0.1:9");
         let (url, _) = serve(vec![
             (
@@ -258,11 +262,11 @@ fn an_empty_list_says_why_it_is_empty() {
         m.runs(json!([]));
         m.status(json!([]), json!({}));
         let mut t = m.open(&["tickets"], (80, 24), &[]);
-        let s = t.shows("You have no open tickets").text();
+        let s = t.shows(says).text();
         println!("{s}");
-        assert_eq!(s.contains("Jira isn't connected"), !note.is_empty(), "{s}");
+        assert_eq!(s.contains(nothing), note.is_empty(), "{s}");
         t.resize((120, 24));
-        println!("{}", t.shows("You have no open tickets").text());
+        println!("{}", t.shows(says).text());
         t.press("q");
         t.ends();
     }

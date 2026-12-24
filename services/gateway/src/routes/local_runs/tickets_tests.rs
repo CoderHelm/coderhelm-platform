@@ -19,7 +19,7 @@ use runner_api::tickets::{StartWithMe, TicketState};
 use serde_json::{json, Value};
 
 use super::tests::{bearer, enrol, read, setup, PRIYA, REPO, SAM, TEAM};
-use super::tickets::{board_rows, issue_rows, standing};
+use super::tickets::{board_rows, issue_rows, no_jira, standing};
 use super::{handed, tables, tickets};
 use crate::{fake_aws, AppState};
 
@@ -466,6 +466,15 @@ fn the_list_has_their_tickets_then_nobodys_and_a_search_finds_the_rest() {
     assert_eq!(of("FERN-9").state, TicketState::Done);
     assert_eq!(of("FERN-160").state, TicketState::WithSomeone);
     assert_eq!(of("FERN-160").who, "Sam Okoro");
+
+    // Without a tracker: an admin gets the page, anybody else who to ask.
+    assert!(no_jira(true).contains("/settings/integrations/jira"));
+    let link = no_jira(true).split(' ').next_back().unwrap().to_string();
+    assert!(
+        common::local_runs::links::page_of(&link).is_some(),
+        "{link}"
+    );
+    assert!(no_jira(false).ends_with("An admin connects it in Settings, Integrations."));
 
     let on = ["fernway/shop".to_string()];
     let items = [
