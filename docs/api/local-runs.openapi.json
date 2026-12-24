@@ -4653,6 +4653,17 @@
           "planning": {
             "type": "boolean",
             "description": "It has no plan yet, so code written now can't go back. The page asks\nbefore it takes such a run over."
+          },
+          "no_push": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoPush",
+                "description": "Why it can't go back by its branch, when the server can say."
+              }
+            ]
           }
         }
       },
@@ -7981,18 +7992,6 @@
           }
         }
       },
-<<<<<<< HEAD
-      "NoWindow": {
-        "type": "string",
-        "description": "Why no window came.",
-        "enum": [
-          "locked",
-          "turned_off",
-          "no_windows",
-          "late",
-          "failed"
-        ]
-=======
       "NoPush": {
         "type": "object",
         "description": "Why a taken-over run has no branch to give it back by.",
@@ -8010,7 +8009,17 @@
             "description": "The same in a sentence, for the person."
           }
         }
->>>>>>> origin/give-back-by-branch
+      },
+      "NoWindow": {
+        "type": "string",
+        "description": "Why no window came.",
+        "enum": [
+          "locked",
+          "turned_off",
+          "no_windows",
+          "late",
+          "failed"
+        ]
       },
       "Note": {
         "type": "object",
