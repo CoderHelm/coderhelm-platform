@@ -248,8 +248,6 @@ fn make_copy(a: &StartedWithMe, b: &Brief, c: &CloneGrant) -> Result<Handed, Str
     {
         return Err("CoderHelm's answer doesn't name a repository this machine can use.".into());
     }
-    let folder = handover::folder_for(&a.run_id).ok_or("the work folder can't be read.")?;
-    let worktree = home::work_dir().join(&folder);
     let choice = project::LocalState::load()
         .chosen
         .get(&b.repo)
@@ -259,42 +257,40 @@ fn make_copy(a: &StartedWithMe, b: &Brief, c: &CloneGrant) -> Result<Handed, Str
         .as_ref()
         .map(|p| project::unlabel(&p.clone))
         .filter(|t| project::clone_ok(t, &b.repo));
-    let mut made = false;
+    let full = "there is no free folder for it.";
+    let mut worktree = None;
     if let (Some(p), Some(t)) = (&choice, &theirs) {
         if p.copy == CopyFrom::YourClone {
             let pass = git::Askpass::new(&c.username, &c.token).map_err(disk)?;
-            made =
-                project::worktree_from_clone(t, &worktree, &c.url, &pass, &b.base_sha, &[], false)
-                    .is_ok();
-        }
-    }
-    if !made {
-        // A round of the background service writes the same helper for git
-        // and takes it away again: a second try writes it anew.
-        let mut clone = Err(git::GitError { class: "failed" });
-        for _ in 0..2 {
-            let pass = git::Askpass::new(&c.username, &c.token).map_err(disk)?;
-            clone = git::ensure_clone(&b.repo, &c.url, &pass, &b.base_sha);
-            if clone.is_ok() {
-                break;
+            let to = home::work_dir().join(free_folder(&a.run_id, t).ok_or(full)?);
+            if project::worktree_from_clone(t, &to, &c.url, &pass, &b.base_sha, &[], false).is_ok()
+            {
+                worktree = Some(to);
             }
         }
-        let clone = clone.map_err(|e| git_words(e.class))?;
-        git::add_worktree(
-            &clone,
-            &worktree,
-            &format!("coderhelm/{folder}"),
-            &b.base_sha,
-        )
-        .map_err(|_| "git couldn't make the folder for it.")?;
     }
-    if let (Some(p), Some(t)) = (&choice, &theirs) {
-        if !p.files.is_empty() {
-            let (brought, _) = project::bring(t, &worktree, &p.files);
-            project::remember_brought(&a.run_id, &brought);
+    let worktree = match worktree {
+        Some(w) => w,
+        None => {
+            // A round of the background service writes the same helper for
+            // git and takes it away again: a second try writes it anew.
+            let mut clone = Err(git::GitError { class: "failed" });
+            for _ in 0..2 {
+                let pass = git::Askpass::new(&c.username, &c.token).map_err(disk)?;
+                clone = git::ensure_clone(&b.repo, &c.url, &pass, &b.base_sha);
+                if clone.is_ok() {
+                    break;
+                }
+            }
+            let clone = clone.map_err(|e| git_words(e.class))?;
+            let folder = free_folder(&a.run_id, &clone).ok_or(full)?;
+            let to = home::work_dir().join(&folder);
+            git::add_worktree(&clone, &to, &format!("coderhelm/{folder}"), &b.base_sha)
+                .map_err(|_| "git couldn't make the folder for it.")?;
+            to
         }
-    }
-    let h = handover::keep(
+    };
+    let mut h = handover::keep(
         &a.run_id,
         &a.ticket,
         &b.repo,
@@ -304,6 +300,16 @@ fn make_copy(a: &StartedWithMe, b: &Brief, c: &CloneGrant) -> Result<Handed, Str
         "",
         false,
     );
+    // After the record, which commits what is loose: the person's own local
+    // files are never part of the work, and never sent.
+    if let (Some(p), Some(t)) = (&choice, &theirs) {
+        if !p.files.is_empty() {
+            let (brought, _) = project::bring(t, &worktree, &p.files);
+            project::remember_brought(&a.run_id, &brought);
+            h.brought = project::brought_of(&a.run_id);
+            handover::save(&h);
+        }
+    }
     take_session::remember(b);
     let at = runs::now();
     runs::upsert(runs::Entry {
@@ -320,6 +326,33 @@ fn make_copy(a: &StartedWithMe, b: &Brief, c: &CloneGrant) -> Result<Handed, Str
         ..Default::default()
     });
     Ok(h)
+}
+
+/// A folder name nothing has used: no copy, no record of one and no branch
+/// of it in `clone`. What an earlier try left behind stays as it is.
+fn free_folder(run_id: &str, clone: &Path) -> Option<String> {
+    let nothing = |p: PathBuf| {
+        matches!(std::fs::symlink_metadata(p),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let branches = git::out(
+        clone,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/coderhelm/",
+        ],
+    )
+    .ok()?;
+    std::iter::once(run_id.to_string())
+        .chain((2..100).map(|n| format!("{run_id}.{n}")))
+        .find(|f| {
+            nothing(home::work_dir().join(f))
+                && nothing(handover::path(f))
+                && !branches
+                    .lines()
+                    .any(|b| b.strip_prefix("coderhelm/") == Some(f.as_str()))
+        })
 }
 
 fn disk(_: std::io::Error) -> String {

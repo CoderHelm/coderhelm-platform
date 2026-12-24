@@ -1012,7 +1012,7 @@ async fn already(state: &AppState, c: &Caller, key: &str, run_id: &str) -> Respo
                 name => name,
             };
             return no(&format!(
-                "You have {key} already, and its copy is on {on}. Open it there."
+                "You have {key} already, and its copy is on {on}. Open coderhelm there to go on, or give it back from there first."
             ));
         }
         out.push_to = push_to;

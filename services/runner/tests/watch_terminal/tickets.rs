@@ -132,6 +132,10 @@ fn a_ticket_is_worked_on_with_claude_here() {
     let (m, seen) = with_tickets("own", SHOP);
     let claude = m.home.join("claude");
     let env = [("CODERHELM_CLAUDE_BIN", claude.to_str().unwrap())];
+    // Something of an earlier try with this run's name: it stays.
+    let old = m.home.join(".coderhelm/work").join(RUN);
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("mine.txt"), "mine").unwrap();
     let mut t = m.open(&["watch"], (80, 24), &env);
     t.shows("tab tickets");
     t.press("\t");
@@ -187,7 +191,11 @@ fn a_ticket_is_worked_on_with_claude_here() {
     let copies = std::fs::read_dir(m.home.join(".coderhelm/work"))
         .unwrap()
         .count();
-    assert_eq!(copies, 1);
+    assert_eq!(copies, 2, "the old folder, and one copy");
+    assert_eq!(
+        std::fs::read_to_string(old.join("mine.txt")).unwrap(),
+        "mine"
+    );
     std::thread::sleep(Duration::from_millis(400));
     t.press("\x1b");
     t.shows("stays yours.");
