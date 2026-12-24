@@ -580,6 +580,14 @@ fn store_down(e: impl std::fmt::Display) -> Refusal {
     )
 }
 
+fn admins_only(c: StatusCode) -> Refusal {
+    refuse(c, "Only admins can manage Slack and Teams.")
+}
+
+fn members_only(c: StatusCode) -> Refusal {
+    refuse(c, "Ask an admin for member access.")
+}
+
 fn refused(r: common::plugins::Refusal) -> Refusal {
     let status = match r.code {
         c if c == common::plugins::code::CONFLICT => StatusCode::CONFLICT,
@@ -610,6 +618,7 @@ pub async fn status(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
 ) -> Result<Json<Value>, Refusal> {
+    claims.require_role(1).map_err(members_only)?;
     let kv = kv(&state);
     let team = &claims.team_id;
     let api = api_url(&state);
@@ -694,6 +703,7 @@ pub async fn save_app(
     Path(p): Path<String>,
     Json(k): Json<AppKeys>,
 ) -> Result<Json<Value>, Refusal> {
+    claims.require_role(3).map_err(admins_only)?;
     let k = AppKeys {
         app_id: k.app_id.trim().into(),
         client_id: k.client_id.trim().into(),
@@ -785,6 +795,7 @@ pub async fn package(
     Extension(claims): Extension<Claims>,
     Path(p): Path<String>,
 ) -> Result<Response, Refusal> {
+    claims.require_role(3).map_err(admins_only)?;
     if platform(&p)? != Platform::Teams {
         return Err(refuse(StatusCode::NOT_FOUND, "Only Teams has a package."));
     }
@@ -892,6 +903,7 @@ pub async fn channels(
     Extension(claims): Extension<Claims>,
     Path(p): Path<String>,
 ) -> Result<Json<Value>, Refusal> {
+    claims.require_role(3).map_err(admins_only)?;
     let p = platform(&p)?;
     let (conn, rev) = connected(&state, &claims.team_id, p).await?;
     let place = open(&state, &claims.team_id, p, &conn, rev)
@@ -927,6 +939,7 @@ pub async fn set_channel(
     Path((p, id)): Path<(String, String)>,
     Json(b): Json<ChannelBody>,
 ) -> Result<Json<Value>, Refusal> {
+    claims.require_role(3).map_err(admins_only)?;
     let p = platform(&p)?;
     let team = &claims.team_id;
     let (conn, rev) = connected(&state, team, p).await?;
@@ -1002,6 +1015,7 @@ pub async fn disconnect(
     Extension(claims): Extension<Claims>,
     Path(p): Path<String>,
 ) -> Result<Json<Value>, Refusal> {
+    claims.require_role(3).map_err(admins_only)?;
     let p = platform(&p)?;
     let team = &claims.team_id;
     let kv = kv(&state);
@@ -1037,6 +1051,7 @@ pub async fn unlink_me(
     Extension(claims): Extension<Claims>,
     Path(p): Path<String>,
 ) -> Result<Json<Value>, Refusal> {
+    claims.require_role(1).map_err(members_only)?;
     let p = platform(&p)?;
     let had = store::unlink(&kv(&state), &claims.team_id, p, &claims.sub)
         .await
