@@ -1825,7 +1825,7 @@ async fn send_again(state: &WorkerState, m: &LandMessage) {
 /// A fix round is on the pull request of a run that was put back to work to
 /// land it: the run waits for CI, as after any push.
 async fn wait_for_ci(state: &WorkerState, team: &str, run_id: &str) {
-    use common::run_ending::{working, Working};
+    use common::run_ending::{self, Working};
     use common::run_status::{not_ended, EndedValues, AWAITING_CI, RUNNING};
     let done = state
         .dynamo
@@ -1839,7 +1839,10 @@ async fn wait_for_ci(state: &WorkerState, team: &str, run_id: &str) {
         .ended_values()
         .expression_attribute_values(":s", s(AWAITING_CI))
         .expression_attribute_values(":running", s(RUNNING))
-        .expression_attribute_values(":sri", working(Working::AwaitingCi, run_id).sri_attr())
+        .expression_attribute_values(
+            ":sri",
+            run_ending::working(Working::AwaitingCi, run_id).sri_attr(),
+        )
         .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
         .send()
         .await;
