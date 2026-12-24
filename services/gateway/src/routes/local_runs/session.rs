@@ -1079,6 +1079,7 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'
             "no_push": no_push,
             "was_writing": false,
             "copy_on": copy_on,
+            "taken_at": gs("local_taken_over_at"),
             "message": "You already have this run.",
         }));
     }
@@ -1215,6 +1216,7 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'
         "no_push": no_push,
         "was_writing": was_writing,
         "copy_on": if !had_writer { String::new() } else if rec.machine_name.is_empty() { "your machine".to_string() } else { rec.machine_name.clone() },
+        "taken_at": rfc(at),
         "message": if was_writing {
             format!("{who} took over. The round on {} stops at its next checkpoint; nothing it already pushed is lost.", if rec.machine_name.is_empty() { "the machine" } else { &rec.machine_name })
         } else {

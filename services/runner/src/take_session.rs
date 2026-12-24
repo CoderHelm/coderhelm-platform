@@ -354,6 +354,7 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
         match wait_copy(run_id, entry, &before) {
             Waited::Copy(mut h) => {
                 h.push_to = a.push_to;
+                h.taken_at = a.taken_at;
                 handover::save(&h);
                 return Ok(Got::Copy(h, news));
             }
@@ -748,6 +749,7 @@ fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
     let mine = |h: Handed| {
         let h = Handed {
             push_to: a.push_to.clone(),
+            taken_at: a.taken_at.clone(),
             round: if a.round == 0 { h.round } else { a.round },
             ..h
         };

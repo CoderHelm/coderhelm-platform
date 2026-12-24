@@ -74,8 +74,9 @@ pub struct Handed {
     /// somewhere else, or ended), in its own word. The copy stays.
     #[serde(default)]
     pub over: String,
-    /// Which takeover the copy is of, as the server names it
-    /// (`TakeoverStatus::taken_at`); empty until it did.
+    /// Which takeover the copy is of, as the server named it when the copy
+    /// was kept (`TakeoverStatus::taken_at`). Never written down later: by
+    /// then it may be another one. Empty: not known.
     #[serde(default)]
     pub taken_at: String,
     /// What is nowhere but in this copy, once that kept it past its time.
@@ -281,15 +282,24 @@ pub fn set_aside(run_id: &str, ticket: &str, repo: &str, left: &Left) {
         over: EARLIER.into(),
         ..h
     });
+    say_aside(run_id, &left.worktree);
+}
+
+fn say_aside(run_id: &str, copy: &Path) {
     crate::runlog::write(
         run_id,
         "kept",
         &format!(
             "Its copy stays at {}: the run went on without it. Remove the folder when you don't need it.",
-            left.worktree.display()
+            copy.display()
         ),
     );
     log::event("set_aside", &[("run", run_id)]);
+}
+
+/// Whether the run went on without this copy.
+pub fn aside(h: &Handed) -> bool {
+    !h.given && h.over == EARLIER
 }
 
 /// A new round of the run begins here, so the run isn't with the person: the
@@ -299,6 +309,7 @@ pub fn went_on(run_id: &str) {
         if h.run_id == run_id && !h.given && (h.over.is_empty() || h.over == ENDED) {
             h.over = EARLIER.into();
             save(&h);
+            say_aside(run_id, Path::new(&h.worktree));
         }
     }
 }
@@ -710,18 +721,18 @@ pub fn whose(api: &Api, dev: &str, run_id: &str) -> Result<Option<TakeoverStatus
 }
 
 /// Writes down in `h` what the server says about whose it is, when it isn't
-/// the person's any more. Answers whether it is theirs.
+/// the person's any more, or is by a later takeover than this copy's: then
+/// the run went on without it. Answers whether it is theirs.
 pub fn note_whose(h: &mut Handed, s: &TakeoverStatus) -> bool {
-    // Once, while it is with them: a later takeover isn't this copy's.
-    let first = h.over.is_empty() && h.taken_at.is_empty();
-    if first {
-        h.taken_at.clone_from(&s.taken_at);
-    }
     if s.whose == "yours" {
-        if first && !h.taken_at.is_empty() {
+        let known = !h.taken_at.is_empty() && !s.taken_at.is_empty();
+        let same = !known || h.taken_at == s.taken_at;
+        if !same && !h.given && h.over != EARLIER {
+            h.over = EARLIER.into();
             save(h);
+            say_aside(&h.run_id, Path::new(&h.worktree));
         }
-        return true;
+        return same;
     }
     if matches!(
         s.whose.as_str(),
@@ -793,10 +804,24 @@ fn opened_again(api: &Api, dev: &str, run_id: &str) -> Result<Option<Handed>, Ap
     if !note_whose(&mut h, &said) || said.taken_at.is_empty() || h.taken_at.is_empty() {
         return Ok(None);
     }
-    let same = said.taken_at == h.taken_at;
-    h.over = if same { "" } else { EARLIER }.into();
+    h.over.clear();
     save(&h);
-    Ok(same.then_some(h))
+    Ok(Some(h))
+}
+
+/// Writes down which takeover a copy that was kept just now is of. The
+/// terminal that has the run was told it with its own takeover.
+pub fn note_takeover(api: &Api, dev: &str, h: &Handed) {
+    let Ok(Some(s)) = whose(api, dev, &h.run_id) else {
+        return;
+    };
+    let Some(_seat) = crate::take_session::guard(&h.run_id) else {
+        return;
+    };
+    if let Some(mut h) = again(h).filter(|h| s.whose == "yours" && h.taken_at.is_empty()) {
+        h.taken_at = s.taken_at;
+        save(&h);
+    }
 }
 
 /// The runs a give-back on the run page can ask this machine about: those
@@ -1169,6 +1194,7 @@ fn take_words(run_id: &str) -> i32 {
     while std::time::Instant::now() < until {
         if let Some(mut h) = mine(&a.run_id).filter(|h| !before.contains(&h.worktree)) {
             h.push_to = a.push_to;
+            h.taken_at = a.taken_at;
             save(&h);
             println!("{}", words(&h));
             return 0;

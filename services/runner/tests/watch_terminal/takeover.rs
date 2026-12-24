@@ -764,10 +764,7 @@ fn a_run_opened_again_is_back_with_the_same_copy() {
     answer(&mut t, "\x1b");
     t.ends();
     let ended = || {
-        let r = with(
-            f.record(),
-            json!({"over": "ended", "taken_at": "2026-12-24T15:00:00Z"}),
-        );
+        let r = with(f.record(), json!({"over": "ended"}));
         std::fs::write(f.m.state().join("handed/r1.json"), r.to_string()).unwrap();
     };
     ended();

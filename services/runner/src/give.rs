@@ -604,6 +604,10 @@ fn look_at(h: &Handed) -> Result<Look, Stuck> {
         paths: files.clone(),
         ..Default::default()
     };
+    if handover::aside(h) {
+        l.stuck = Some(aside());
+        return Ok(l);
+    }
     if handover::others_changed(h) {
         l.stuck = Some(Stuck::new(SEVERAL));
         return Ok(l);
@@ -1617,6 +1621,9 @@ fn whose(api: &Api, dev: &str, h: &mut Handed) -> Result<Whose, Stuck> {
                 }
                 return Ok(Whose::Theirs(s.no_push));
             }
+            if s.whose == "yours" {
+                return Err(aside());
+            }
             if s.whose == "given_back" {
                 return Ok(Whose::Back(crate::style::clean(&s.message)));
             }
@@ -1647,6 +1654,14 @@ enum Whose {
 }
 
 const STAYS: &str = "What you have in your copy stays there.";
+
+/// For a copy of an earlier takeover.
+fn aside() -> Stuck {
+    Stuck {
+        closed: true,
+        ..Stuck::new(format!("The run went on without this copy. {STAYS}"))
+    }
+}
 
 /// Somebody else's words as one clean sentence.
 fn sentence(m: &str) -> String {
@@ -1726,6 +1741,10 @@ pub fn give(
     say: &dyn Fn(Step),
 ) -> Result<String, Stuck> {
     say(Step::Looking);
+    // Put aside since it was read, by a round that began here meanwhile.
+    if let Some(now) = handover::again(h) {
+        h.over = now.over;
+    }
     if let Some(s) = look(h).stuck {
         return Err(s);
     }

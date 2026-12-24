@@ -2269,6 +2269,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         home::remove(&home::runs_state_dir().join(&c.run_id));
         home::remove(&scratch);
         crate::orders::clear(&c.run_id);
+        crate::handover::note_takeover(&ctx.api, &ctx.device_id, &h);
         crate::handover::send_copy(&ctx.api, &ctx.device_id, &h);
         // Taken over in a terminal here, Claude opens there by itself.
         if crate::take_session::guard(&c.run_id).is_some() {

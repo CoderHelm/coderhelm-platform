@@ -131,7 +131,9 @@ fn world(name: &str) -> World {
     let wt = home::work_dir().join("run_1");
     git::add_worktree(&clone, &wt, "coderhelm/run_1", &base).unwrap();
     put(&wt, "saved.txt", "CoderHelm\n");
-    let h = handover::keep("run_1", "SHOP-412", REPO, 1, &base, &wt, "", false);
+    let mut h = handover::keep("run_1", "SHOP-412", REPO, 1, &base, &wt, "", false);
+    h.taken_at = "the first".into();
+    handover::save(&h);
     World {
         _h,
         heard,
@@ -781,7 +783,68 @@ fn a_kept_round_of_a_run_its_person_has_becomes_theirs() {
         let mine = handover::mine("run_1").unwrap();
         assert_eq!(Path::new(&mine.worktree), theirs);
         assert_eq!(handover::waiting().len(), 1);
+        assert_eq!(mine.taken_at, "the first");
     }
+}
+
+/// Never noted as ended: the run was started over on another machine and
+/// taken over again there. The copy is put aside when that is heard, by the
+/// list or by a give back, and nothing of it is sent.
+#[test]
+fn a_copy_of_an_earlier_takeover_is_never_sent() {
+    for by_the_list in [true, false] {
+        let mut w = world("give-earlier");
+        put(&w.wt, "total.txt", MINE);
+        *w.heard.taken_at.lock().unwrap() = "the second".into();
+        if by_the_list {
+            handover::refresh_from(&w.api, "dev_maple").unwrap();
+        } else {
+            let s = w.give().unwrap_err();
+            assert!(s.closed && s.why.contains("went on without"), "{}", s.why);
+        }
+        assert!(handover::waiting().is_empty());
+        assert_eq!((w.branch().as_str(), w.told().len()), ("", 0));
+        let text = std::fs::read_to_string(w.wt.join("total.txt")).unwrap();
+        assert_eq!(text, MINE);
+    }
+}
+
+/// A new round began here while Claude was open in the copy: nothing offers
+/// to give that copy back any more, also when its record was read before.
+#[test]
+fn a_copy_put_aside_while_it_is_open_cant_be_given_back() {
+    let mut w = world("give-open-aside");
+    put(&w.wt, "total.txt", MINE);
+    handover::went_on("run_1");
+    let s = w.give().unwrap_err();
+    assert!(s.closed && s.why.contains("went on without"), "{}", s.why);
+    let l = look(&w.h);
+    assert_eq!(l.files, 1);
+    assert!(l.stuck.is_some_and(|s| s.closed));
+    assert_eq!((w.branch().as_str(), w.told().len()), ("", 0));
+    let text = std::fs::read_to_string(w.wt.join("total.txt")).unwrap();
+    assert_eq!(text, MINE);
+}
+
+/// A copy that wasn't told its takeover when it was kept takes none later:
+/// that may be another one's. It stays aside once its run had ended.
+#[test]
+fn a_takeover_heard_later_is_not_taken_for_the_copys_own() {
+    let mut w = world("give-late");
+    w.h.taken_at.clear();
+    handover::save(&w.h);
+    let says = |s: &str| *w.heard.whose.lock().unwrap() = s.into();
+    for word in ["", "ended", ""] {
+        says(word);
+        handover::refresh_all(&w.api, "dev_maple", &["run_1".into()]);
+        assert_eq!(handover::load("run_1").unwrap().taken_at, "");
+    }
+    assert!(handover::waiting().is_empty());
+    // Just kept, it is told.
+    w.h.over.clear();
+    handover::save(&w.h);
+    handover::note_takeover(&w.api, "dev_maple", &w.h);
+    assert_eq!(handover::mine("run_1").unwrap().taken_at, "the first");
 }
 
 /// Closed on its page, noted as ended here, and opened again: the same copy
@@ -819,7 +882,6 @@ fn an_ended_copy_stays_aside_once_the_run_started_over() {
         put(&w.wt, "total.txt", MINE);
         *w.heard.whose.lock().unwrap() = "ended".into();
         handover::refresh_from(&w.api, "dev_maple").unwrap();
-        assert_eq!(handover::load("run_1").unwrap().taken_at, "the first");
         w.heard.whose.lock().unwrap().clear();
         *w.heard.taken_at.lock().unwrap() = at.into();
         handover::refresh_all(&w.api, "dev_maple", &["run_1".into()]);

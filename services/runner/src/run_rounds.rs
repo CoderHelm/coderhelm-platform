@@ -97,6 +97,7 @@ fn reply(mut s: TcpStream, heard: &Heard, at: &str) -> Option<()> {
             "finish" => json!({"next": ""}),
             "asks" => ask(&body["kind"], &body["subject"], "pending"),
             "ask_1" => ask(&json!("setup"), &json!("x"), &heard.answer.lock().unwrap()),
+            "takeover" => json!({"whose": "yours", "taken_at": "the first", "message": "Yours"}),
             "mcp" => json!({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}}),
             _ => json!({}),
         };
@@ -107,8 +108,12 @@ fn reply(mut s: TcpStream, heard: &Heard, at: &str) -> Option<()> {
             }
             matches!(shared.current(), Some(Signal::HandedOver))
         });
+        let status = if taken && !path.ends_with("/takeover") {
+            503
+        } else {
+            200
+        };
         heard.posts.lock().unwrap().push((path, body));
-        let status = if taken { 503 } else { 200 };
         (status, a.to_string().into_bytes())
     };
     write!(
@@ -427,6 +432,9 @@ fn a_round_after_a_takeover_leaves_the_persons_copy_alone() {
         assert!(crate::handover::keeps(&hers));
         // The run went on without it: no give back sends it any more.
         assert!(crate::handover::mine(run).is_none());
+        let (log, _) = crate::runlog::read_from(run, 0);
+        let said = log.iter().any(|l| l.text.contains("went on without it"));
+        assert_eq!(said, !damaged, "{log:?}");
         let beside = home::work_dir().join(format!("{run}.2"));
         assert!(!beside.exists(), "the round's own copy stayed");
     }
@@ -455,6 +463,7 @@ fn a_takeover_while_the_round_finishes_keeps_its_copy() {
         assert_eq!(text, "changed\n", "{at}");
         assert!(!git::uncommitted(&wt), "{at}: the work isn't committed");
         assert!(!journal_path(run).exists(), "{at}: it would be sent again");
+        assert_eq!(h.taken_at, "the first", "{at}");
     }
 }
 

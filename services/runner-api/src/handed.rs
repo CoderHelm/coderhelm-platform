@@ -180,6 +180,9 @@ pub struct TakeoverAnswer {
     /// The machine that was writing keeps the run's copy for the person.
     #[serde(default)]
     pub copy_on: String,
+    /// Which takeover this is ([`TakeoverStatus::taken_at`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub taken_at: String,
     pub message: String,
 }
 

@@ -384,7 +384,7 @@ async fn taking_over_again_answers_the_same_and_changes_nothing() {
     let before = run_item(&o.state, o.run).await;
     let again = o.take().await;
     for k in [
-        "run_id", "ticket", "repo", "branch", "base_sha", "push_to", "copy_on",
+        "run_id", "ticket", "repo", "branch", "base_sha", "push_to", "copy_on", "taken_at",
     ] {
         assert_eq!(again[k], first[k], "{k}");
     }
@@ -640,9 +640,10 @@ async fn the_page_names_the_machine_that_keeps_the_copy() {
 #[tokio::test]
 async fn a_run_opened_again_is_the_same_takeover() {
     use crate::routes::run_close::{close_run, reopen_run};
-    let o = Own::taken("BYB30").await;
-    let at = o.whose().await["taken_at"].clone();
+    let o = Own::coding("BYB30").await;
+    let at = o.take().await["taken_at"].clone();
     assert!(at.as_str().is_some_and(|a| !a.is_empty()), "{at}");
+    assert_eq!(o.whose().await["taken_at"], at);
     let priya = || Extension(claims(PRIYA, "member", Some("priya-raman")));
     let run = || Path(o.run.to_string());
     let asks = || async {

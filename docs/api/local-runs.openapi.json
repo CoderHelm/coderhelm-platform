@@ -12649,6 +12649,10 @@
             "type": "string",
             "description": "The machine that was writing keeps the run's copy for the person."
           },
+          "taken_at": {
+            "type": "string",
+            "description": "Which takeover this is ([`TakeoverStatus::taken_at`])."
+          },
           "message": {
             "type": "string"
           }
