@@ -848,7 +848,9 @@ pub(crate) mod tests {
         println!("{t}");
         assert!(t.contains("Your tracker didn't answer. This list is from 20 minutes ago."));
         v.take(TicketList::default());
-        assert!(text(&v, 80, 16).contains("no open tickets"));
+        let t = text(&v, 80, 16);
+        println!("{t}");
+        assert!(NOTHING.iter().all(|l| t.contains(l)), "{t}");
         drop(h);
     }
 
