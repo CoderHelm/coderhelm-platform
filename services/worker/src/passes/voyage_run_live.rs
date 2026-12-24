@@ -771,7 +771,10 @@ impl Ports for Live<'_> {
             return false;
         };
         match pr["head"]["ref"].as_str() {
-            Some(branch) if branch.starts_with("coderhelm/") => {
+            Some(branch)
+                if branch.starts_with("coderhelm/")
+                    && !super::pr_holder::keeps_branch(self.state, team, &repo, n).await =>
+            {
                 gh.delete_branch(o, r, branch).await.is_ok()
             }
             _ => false,

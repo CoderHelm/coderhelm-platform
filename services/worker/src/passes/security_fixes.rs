@@ -3861,6 +3861,13 @@ async fn close_withdrawn(cx: &Ctx<'_>, findings: &mut [(Finding, FindingState)])
         let Some((o, n)) = repo.split_once('/') else {
             continue;
         };
+        // Its person has it: looked at again on a later sweep.
+        if crate::passes::pr_holder::person_on(cx.state, cx.team_id, &repo, number)
+            .await
+            .is_some()
+        {
+            continue;
+        }
         if !claim(
             cx.state,
             cx.team_id,

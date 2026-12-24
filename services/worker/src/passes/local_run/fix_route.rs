@@ -738,8 +738,24 @@ async fn join(
 /// Whether the run is its person's: they took it over, or gave it back with
 /// their work on its branch and it hasn't gone on from there yet.
 fn with_person(rec: &RunRecord) -> bool {
+    use common::run_status::{ended_by_person, MERGED};
+    let over = ended_by_person(&rec.status) || rec.status == MERGED;
+    !over && has_persons_work(rec)
+}
+
+/// The same, also for a run that ended meanwhile: its branch may hold a
+/// person's work that nothing else has.
+pub(crate) fn has_persons_work(rec: &RunRecord) -> bool {
     rec.state == Some(LocalState::TakenOver)
         || (rec.executor == Executor::Local && !rec.given_branch.is_empty())
+}
+
+/// Who has the run now, as a sentence starts; `None` when nobody does.
+pub(crate) fn person_with(rec: &RunRecord) -> Option<String> {
+    with_person(rec).then(|| match first_name(&rec.person_name) {
+        n if rec.person_name.is_empty() => format!("{}{}", n[..1].to_uppercase(), &n[1..]),
+        n => n,
+    })
 }
 
 /// Whether a person has the run now: no step of it goes on in the cloud.
@@ -758,11 +774,17 @@ pub(crate) async fn hold(
 ) -> bool {
     let t = tables(state);
     let who = match t.run_local(team, run_id).await {
-        Ok(Some(r)) if with_person(&r) => match first_name(&r.person_name) {
-            n if r.person_name.is_empty() => format!("{}{}", n[..1].to_uppercase(), &n[1..]),
-            n => n,
+        Ok(rec) => match rec.as_ref().and_then(person_with) {
+            Some(who) => who,
+            None => return false,
         },
-        _ => return false,
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: whose the run is couldn't be read; this comes again");
+            if let Ok(m) = serde_json::to_value(again) {
+                resend(state, &m, 60).await;
+            }
+            return true;
+        }
     };
     let ids = match again {
         WorkerMessage::Feedback(m) => {

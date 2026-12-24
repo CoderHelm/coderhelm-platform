@@ -1816,7 +1816,8 @@ fn a_branch_that_got_the_work_is_the_runs_before_its_checks_end() {
     deep(|| async {
         let (r, landing) = two_repositories_done().await;
         let (branch, _) = somebody_writes_in_mail(&r, "notes.md", "A note.\n").await;
-        let held = r.aws.store.stop_update("checks them together");
+        let said = format!("`{branch}` has other commits beside the machine's work, so CoderHelm checks them together.");
+        let held = r.aws.store.stop_update(&said);
         tokio::select! {
             _ = crate::passes::local_run::land::run(&r.state, landing) => {
                 panic!("never checked the two together\n{}", r.whole_story())
@@ -2366,5 +2367,46 @@ fn a_retry_leaves_a_branch_that_was_merged() {
         assert!(notes.contains(&said), "{}", r.whole_story());
         let on = crate::passes::load_checkpoint(&r.state, TEAM, &r.run).await;
         assert_ne!(on.map(|(_, b, _)| b), Some(branch), "{}", r.whole_story());
+    });
+}
+
+/// No cleanup takes a pull request or its branch from the person who has its
+/// run: the stale sweep is told who, and the branch is kept even when the
+/// run ends meanwhile.
+#[test]
+fn cleanups_leave_what_a_person_has() {
+    use crate::passes::{pr_holder, stale_prs};
+    use common::local_runs::given;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.given_back_by_branch(NOTED).await;
+        let on = [
+            ("team_repo", text(&format!("{TEAM}#fernway/shop"))),
+            ("pr_urls", text("https://github.com/fernway/shop/pull/1")),
+            ("status", text("needs_input")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &on).await.unwrap();
+        let held = || stale_prs::held_by_coderhelm(&r.state, TEAM, "fernway", "shop", 1);
+        let keeps = || pr_holder::keeps_branch(&r.state, TEAM, "fernway/shop", 1);
+        for (state, given_on) in [("taken_over", ""), ("running", branch.as_str())] {
+            let sets = [
+                ("local_state", text(state)),
+                (given::BRANCH, text(given_on)),
+            ];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            let why = held().await.expect(state);
+            assert!(why.contains("has its run"), "{why}");
+            assert!(keeps().await, "{state}");
+            let ended = [("status", text("merged"))];
+            r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
+            assert!(keeps().await, "{state}, merged");
+            let open = [("status", text("needs_input"))];
+            r.tables().set_run(TEAM, &r.run, &open).await.unwrap();
+        }
+        // It went on: it is cleaned up like any other.
+        let sets = [("local_state", text("")), (given::BRANCH, text(""))];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        assert_eq!(held().await, None);
+        assert!(!keeps().await);
     });
 }
