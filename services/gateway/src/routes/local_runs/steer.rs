@@ -395,11 +395,26 @@ pub async fn cancel(
             ErrorCode::AccessDenied,
             "Your role can't cancel runs. A member of your team can.",
         ),
-        Err(_) if from == CancelFrom::WithThem => fail(
-            StatusCode::CONFLICT,
-            ErrorCode::NotYours,
-            "Someone else has this run, so only they can let it go here.",
-        ),
+        Err(StatusCode::SERVICE_UNAVAILABLE) => {
+            unavailable("Run not cancelled", "the write failed")
+        }
+        Err(_) if from == CancelFrom::WithThem => {
+            // Theirs a moment ago, or another person's.
+            let (team, me) = (&c.member.team_id, &c.member.sub);
+            match super::handed::try_field(&state, team, &run_id, "local_taken_over_by").await {
+                Ok(by) if !by.is_empty() && by != *me => fail(
+                    StatusCode::CONFLICT,
+                    ErrorCode::NotYours,
+                    "Someone else has this run, so only they can let it go here.",
+                ),
+                Ok(_) => fail(
+                    StatusCode::CONFLICT,
+                    ErrorCode::Invalid,
+                    "This run isn't with you any more, so there is nothing to let go.",
+                ),
+                Err(e) => unavailable("Run not read after a cancel", e),
+            }
+        }
         Err(_) => fail(
             StatusCode::CONFLICT,
             ErrorCode::Invalid,

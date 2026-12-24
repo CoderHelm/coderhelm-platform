@@ -50,10 +50,11 @@ fn ticket_list() -> Value {
 /// A machine with CoderHelm's clone of the shop, so nothing is fetched, and
 /// a ticket that starts from its commit.
 fn with_tickets(name: &str, clone_from: &str) -> (Machine, Seen) {
-    with_list(name, clone_from, ticket_list())
+    with_list(name, clone_from, ticket_list(), None)
 }
 
-fn with_list(name: &str, clone_from: &str, list: Value) -> (Machine, Seen) {
+/// `answer`: what a start is answered instead of the ticket.
+fn with_list(name: &str, clone_from: &str, list: Value, answer: Option<Value>) -> (Machine, Seen) {
     use std::os::unix::fs::PermissionsExt;
     let m = Machine::new(name, "http://127.0.0.1:9");
     let repo = m.home.join(".coderhelm/repos/fernway/shop");
@@ -99,7 +100,7 @@ fn with_list(name: &str, clone_from: &str, list: Value) -> (Machine, Seen) {
     });
     let handed = format!("/api/runner/runs/{RUN}/handed");
     let (url, seen) = serve(vec![
-        ("/api/runner/tickets/start", started),
+        ("/api/runner/tickets/start", answer.unwrap_or(started)),
         ("/api/runner/tickets", list),
         ("/api/runner/team-runs", json!({"runs": []})),
         ("/api/runner/asks", json!({"asks": []})),
@@ -253,7 +254,7 @@ fn a_ticket_that_is_let_go_keeps_its_copy() {
     let mut list = ticket_list();
     list["tickets"][0]["state"] = json!("with_you");
     list["tickets"][0]["run_id"] = json!(RUN);
-    let (m, seen) = with_list("letgo", SHOP, list);
+    let (m, seen) = with_list("letgo", SHOP, list, None);
     let claude = m.home.join("claude");
     let env = [("CODERHELM_CLAUDE_BIN", claude.to_str().unwrap())];
     let mut t = m.open(&["tickets"], (100, 24), &env);
@@ -272,7 +273,7 @@ fn a_ticket_that_is_let_go_keeps_its_copy() {
     assert!(s.contains("The file you changed isn't sent"), "{s}");
     assert_eq!(asked(&seen, "/cancel"), 0, "only after a yes");
     t.press("y");
-    let s = t.shows("isn't yours any more").text();
+    let s = t.shows("isn't with you any more").text();
     println!("{s}");
     assert!(s.contains("Your copy stays at"), "{s}");
     assert_eq!(asked(&seen, "/cancel"), 1);
@@ -284,6 +285,63 @@ fn a_ticket_that_is_let_go_keeps_its_copy() {
     let kept = std::fs::read_dir(kept).unwrap().flatten().next().unwrap();
     let kept = std::fs::read_to_string(kept.path()).unwrap();
     assert!(kept.contains("ended"), "{kept}");
+    t.press("q");
+    t.ends();
+}
+
+/// The server's refusal is said on the screen, without what a name in it
+/// could do to a terminal, and nothing is made or opened.
+#[test]
+fn a_refused_start_says_why() {
+    for (name, message, says) in [
+        (
+            "updating",
+            "CoderHelm is being updated, so you can't start a ticket yourself for a few minutes. Nothing was started. Try again soon.",
+            "CoderHelm is being updated",
+        ),
+        (
+            "taken",
+            "Sam\u{1b}[2J Okoro is working on FERN-140 already.",
+            "Okoro is working on FERN-140 already.",
+        ),
+    ] {
+        let no = json!({"refused": {"code": "invalid", "message": message}});
+        let (m, _) = with_list(name, SHOP, ticket_list(), Some(no));
+        let claude = m.home.join("claude");
+        let env = [("CODERHELM_CLAUDE_BIN", claude.to_str().unwrap())];
+        let mut t = m.open(&["tickets"], (80, 24), &env);
+        t.shows("FERN-152");
+        t.press("\r");
+        let s = t.shows(says).text();
+        println!("{s}");
+        assert!(s.contains("FERN-152"), "the list still stands: {s}");
+        t.resize((120, 24));
+        println!("{}", t.shows(says).text());
+        assert!(!m.home.join("claude.log").exists());
+        assert!(!m.home.join(".coderhelm/work").join(RUN).exists());
+        t.press("q");
+        t.ends();
+    }
+}
+
+/// CoderHelm can't be reached: the last list stands with its time.
+#[test]
+fn the_last_list_stands_when_offline() {
+    let m = Machine::new("offline", "http://127.0.0.1:9");
+    let state = m.home.join(".coderhelm/state");
+    std::fs::create_dir_all(&state).unwrap();
+    let mut list = ticket_list();
+    list["as_of"] = json!(ago(1500));
+    std::fs::write(state.join("tickets.json"), list.to_string()).unwrap();
+    m.runs(json!([]));
+    m.status(json!([]), json!({}));
+    let mut t = m.open(&["tickets"], (80, 24), &[]);
+    let s = t.shows("couldn't be reached").text();
+    println!("{s}");
+    assert!(s.contains("FERN-152") && s.contains("minutes ago"), "{s}");
+    assert_eq!(s.matches("again").count(), 1, "{s}");
+    t.resize((120, 24));
+    println!("{}", t.shows("couldn't be reached").text());
     t.press("q");
     t.ends();
 }

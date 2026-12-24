@@ -2018,6 +2018,95 @@ fn a_start_that_stopped_halfway_is_finished_once() {
     });
 }
 
+impl Replay {
+    /// The run as if its person had started it from their tickets, given
+    /// back by its branch: nothing was planned, here or on a machine.
+    async fn persons_own_given_back(&mut self) -> String {
+        let branch = self.given_back_by_branch(NOTED).await;
+        let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+        let started = common::local_runs::route::FIELD_PERSON_STARTED;
+        let sets = [(started, text("USER#ana")), ("plan_on", text(""))];
+        self.tables().set_run(TEAM, &self.run, &sets).await.unwrap();
+        branch
+    }
+
+    /// When the run its person started counted, if it did.
+    fn counted(&self) -> Option<String> {
+        self.row()[common::local_runs::route::FIELD_PERSON_COUNTED]
+            .as_str()
+            .map(str::to_string)
+    }
+}
+
+/// A run its person started counts for the team's plan when CoderHelm goes
+/// on with it, once; one CoderHelm started counted then already.
+#[test]
+fn a_persons_own_run_counts_once_when_it_is_given_back() {
+    use crate::passes::{local_run::tick, plan_wake};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.persons_own_given_back().await;
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(r.counted(), None, "nothing of CoderHelm's ran yet");
+        let next = r.next();
+        assert!(plan_wake::uncounted(&r.state, TEAM, &r.run).await);
+        r.step(next).await;
+        let at = r.counted();
+        assert!(at.is_some(), "{}", r.whole_story());
+        // No step after it asks for a place in the plan again.
+        assert!(!plan_wake::uncounted(&r.state, TEAM, &r.run).await);
+        r.go_on().await;
+        assert_eq!(r.counted(), at, "{}", r.whole_story());
+    });
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.given_back_by_branch(NOTED).await;
+        tick::run(&r.state, r.given()).await.unwrap();
+        let next = r.next();
+        r.step(next).await;
+        assert_eq!(r.counted(), None, "it counted when it started");
+    });
+}
+
+/// Given back while the team's tokens are used up: the run is the cloud's
+/// again, so it waits at the limit before any model is asked, and the
+/// person's work stays on its branch.
+#[test]
+fn a_run_given_back_at_the_token_limit_spends_nothing() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.persons_own_given_back().await;
+        r.aws.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!(common::token_limits::SETTINGS_SK)),
+                (common::token_limits::MAX_NEW_TOKENS, json!(1000)),
+            ],
+        );
+        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        r.aws.store.put(
+            "analytics",
+            &[
+                ("team_id", json!(TEAM)),
+                ("period", json!(month)),
+                ("total_tokens_in", json!(5000)),
+            ],
+        );
+        let (asked, jobs) = (r.steps().len(), r.sandbox_jobs());
+        tick::run(&r.state, r.given()).await.unwrap();
+        r.go_on().await;
+        assert_eq!(r.steps().len(), asked, "{}", r.whole_story());
+        assert_eq!(r.sandbox_jobs(), jobs, "{}", r.whole_story());
+        let row = r.row();
+        assert_eq!(row["status"], json!("needs_input"), "{}", r.whole_story());
+        assert_eq!(row["executor"], json!("cloud"), "{}", r.whole_story());
+        let text = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(text.as_deref(), Some(NOTED), "{}", r.whole_story());
+    });
+}
+
 /// Taken over again before the message came: the run stays with its person.
 #[test]
 fn a_run_taken_over_again_is_not_started() {

@@ -146,10 +146,11 @@ pub fn standing(runs: &[Item], me: &str, now: chrono::DateTime<chrono::Utc>) -> 
         }
         return Standing {
             person: by.into(),
-            who: Some(st(r, "runner_person_name"))
-                .filter(|_| st(r, "runner_person") == by)
-                .unwrap_or("")
-                .into(),
+            who: if st(r, "runner_person") == by {
+                st(r, "runner_person_name").into()
+            } else {
+                String::new()
+            },
             ..of(r, TicketState::WithSomeone)
         };
     }
@@ -168,8 +169,10 @@ pub fn standing(runs: &[Item], me: &str, now: chrono::DateTime<chrono::Utc>) -> 
     if st(r, "status") == run_status::NEEDS_INPUT {
         return of(r, TicketState::NeedsAnswer);
     }
-    let open =
-        st(r, "status") == "completed" && num(r, "pr_number") > 0 && st(r, "pr_outcome").is_empty();
+    // Letting a run go, or cancelling it, leaves its pull request open.
+    let open = [run_status::COMPLETED, run_status::CANCELLED].contains(&st(r, "status"))
+        && num(r, "pr_number") > 0
+        && st(r, "pr_outcome").is_empty();
     if open {
         return of(r, TicketState::PullRequest);
     }

@@ -238,8 +238,8 @@ pub fn begin(
 }
 
 /// Lets the person's run of `ticket` go: it ends, and anyone can start the
-/// ticket. Nothing here is removed, and nothing in it is sent. Says where
-/// its copy is.
+/// ticket, or go on in its pull request when it has one. Nothing here is
+/// removed, and nothing in it is sent. Says where its copy is.
 pub fn let_go(r: &Remote, ticket: &str, run_id: &str) -> Result<String, String> {
     // Never under somebody who works in it.
     let Some(_seat) = take_session::guard_soon(run_id) else {
@@ -249,7 +249,7 @@ pub fn let_go(r: &Remote, ticket: &str, run_id: &str) -> Result<String, String> 
     };
     r.cancel(run_id)?;
     log::event("own_ticket_let_go", &[("run", run_id)]);
-    let free = format!("{ticket} isn't yours any more, and anyone can start it.");
+    let free = format!("{ticket} isn't with you any more.");
     Ok(match handover::mine(run_id) {
         Some(mut h) => {
             h.over = "ended".into();

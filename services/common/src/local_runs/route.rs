@@ -324,6 +324,9 @@ pub const FIELD_ASSIGNEE: &str = "route_assignee";
 /// themselves: nothing of CoderHelm's ran before them, and the run's
 /// `local_branch` is its branch from the first moment.
 pub const FIELD_PERSON_STARTED: &str = "local_started_by_person";
+/// The run record's field for when a run its person started counted as one
+/// of the team's runs: at CoderHelm's first own step of it.
+pub const FIELD_PERSON_COUNTED: &str = "local_started_counted_at";
 /// The run record's field for [`crate::messages::TicketMessage::assignee_link`].
 pub const FIELD_ASSIGNEE_LINK: &str = "route_assignee_link";
 /// The run record's field for the give's one-off route.

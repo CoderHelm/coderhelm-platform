@@ -4063,7 +4063,11 @@ pub(crate) async fn cancel_from(
         .await
         .map_err(|e| {
             error!("Failed to cancel run {run_id}: {e}");
-            StatusCode::BAD_REQUEST
+            // Not where `from` says, or the write itself failed.
+            match common::run_fail::is_condition_failed(&e) {
+                true => StatusCode::BAD_REQUEST,
+                false => StatusCode::SERVICE_UNAVAILABLE,
+            }
         })?;
 
     info!(run_id, "Run cancelled by user");

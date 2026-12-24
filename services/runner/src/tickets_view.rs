@@ -379,6 +379,8 @@ impl View {
         let mut say: Vec<(Tone, String)> = Vec::new();
         let mut note = from_when(&self.list, self.now);
         if self.list.failed {
+            // One "try again", with its key.
+            note = note.replace(" Try again.", "");
             note = format!("{note} Press r to try again.").trim().to_string();
         }
         if !note.is_empty() {

@@ -228,22 +228,22 @@ async fn given_back_untouched_the_run_goes_to_coderhelm() {
 async fn work_on_the_runs_branch_is_given_back() {
     let (f, state) = opened().await;
     let (tok, _, device) = enrol(&state, "Priya's MacBook").await;
-    let (s, v) = start(&state, &tok, "larkspur/checkout#8").await;
+    let (s, v) = start(&state, &tok, "larkspur/checkout#13").await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let branch = v["branch"].as_str().unwrap().to_string();
     assert_eq!(v["push_to"], branch.as_str(), "{v}");
-    let (_, again) = start(&state, &tok, "larkspur/checkout#8").await;
+    let (_, again) = start(&state, &tok, "larkspur/checkout#13").await;
     assert_eq!(again["push_to"], branch.as_str(), "{again}");
     // Until a machine has the copy, any of theirs can make it.
     let (other, _, _) = enrol(&state, "Priya's studio").await;
-    let (s, v2) = start(&state, &other, "larkspur/checkout#8").await;
+    let (s, v2) = start(&state, &other, "larkspur/checkout#13").await;
     assert_eq!((s, &v2["already"]), (StatusCode::OK, &json!(true)), "{v2}");
     // Then the other makes no second one: that one couldn't go back.
     let mut row = runs(&f)[0].as_object().unwrap().clone();
     row.insert("local_handed_device".into(), json!(device));
     let row: Vec<(&str, Value)> = row.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     f.store.put("runs", &row);
-    let (s, v2) = start(&state, &other, "larkspur/checkout#8").await;
+    let (s, v2) = start(&state, &other, "larkspur/checkout#13").await;
     assert_eq!(s, StatusCode::CONFLICT, "{v2}");
     assert!(v2["message"].as_str().unwrap().contains("Priya's MacBook"));
     let base = v["brief"]["base_sha"].as_str().unwrap();
@@ -419,6 +419,13 @@ async fn a_ticket_that_is_let_go_is_free_for_a_teammate() {
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     let (s, v) = let_go(lena.clone()).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("Someone else"));
+    // A write that fails is no answer about whose it is.
+    f.store.fail_updates_of("runs", "status");
+    let (s, v) = let_go(tok.clone()).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("Try again"));
+    f.store.works_again();
     assert_eq!(runs(&f)[0]["status"], "needs_input");
 
     let (s, v) = let_go(tok.clone()).await;
@@ -473,6 +480,39 @@ async fn during_an_update_nobody_is_given_a_ticket() {
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert!(v["message"].as_str().unwrap().contains("being updated"));
     assert!(runs(&f).is_empty());
+}
+
+/// The team's tokens are used up: a ticket CoderHelm would work on doesn't
+/// start, one the person works on themselves does.
+#[tokio::test]
+async fn a_used_up_token_limit_doesnt_stop_a_persons_own_work() {
+    let (f, state) = opened().await;
+    f.store.put(
+        "settings",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!(common::token_limits::SETTINGS_SK)),
+            (common::token_limits::MAX_NEW_TOKENS, json!(1000)),
+        ],
+    );
+    f.store.put(
+        "analytics",
+        &[
+            ("team_id", json!(TEAM)),
+            (
+                "period",
+                json!(chrono::Utc::now().format("%Y-%m").to_string()),
+            ),
+            ("total_tokens_in", json!(5000)),
+        ],
+    );
+    let kit = crate::routes::start_work::kit(&state, TEAM).await;
+    let limits = common::start_work::limits(&kit.world(), TEAM).await;
+    assert!(limits.is_err(), "the limit is reached for CoderHelm's work");
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let (s, v) = start(&state, &tok, "larkspur/checkout#8").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(runs(&f)[0]["status"], "needs_input");
 }
 
 /// The team's Jira app: one sprint, and a lookup by key.
@@ -692,6 +732,13 @@ fn a_tickets_runs_say_where_it_stands() {
     // Cancelled: nobody has it.
     let mut over = mine;
     over[1].1 = "cancelled";
+    assert_eq!(state(&over), TicketState::Ready);
+    // Its pull request stays open, and nobody starts beside it until that
+    // one is merged or closed.
+    let mut over = over.to_vec();
+    over.push(("pr_number", "31"));
+    assert_eq!(state(&over), TicketState::PullRequest);
+    over.push(("pr_outcome", "closed"));
     assert_eq!(state(&over), TicketState::Ready);
     assert_eq!(
         state(&[("run_id", "R1"), ("status", "running"), ("updated_at", at)]),
