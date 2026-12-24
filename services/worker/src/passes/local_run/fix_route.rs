@@ -988,10 +988,65 @@ pub(crate) async fn send_round(
         );
     }
     // The first runs now; a joined one after it, so they don't race.
+    let mut sent = false;
     for (i, m) in messages.iter().enumerate() {
-        resend(state, m, 5 + 60 * i as i32).await;
+        let delay = 5 + 60 * i as i32;
+        match serde_json::from_value::<WorkerMessage>(m.clone()) {
+            Ok(WorkerMessage::Resume(m)) => {
+                // A resume only takes a run that waits for CI, and a
+                // give-back left this one running.
+                if let Err(e) = wait_for_ci(state, team, run_id).await {
+                    warn!(run_id, error = %e, "Local runs: the round's run wasn't set to wait");
+                    continue;
+                }
+                sent |= crate::passes::resume::resume_round(state, &m, delay as u64).await;
+            }
+            Ok(WorkerMessage::Feedback(m)) => {
+                sent |= crate::passes::feedback::feedback_again(state, &m, delay).await;
+            }
+            _ => {}
+        }
     }
-    !messages.is_empty()
+    sent
+}
+
+/// The run waits for CI again, when it was left running with nobody on it.
+async fn wait_for_ci(state: &WorkerState, team: &str, run_id: &str) -> Result<(), String> {
+    use common::run_status::EndedValues;
+    let waits = common::run_ending::Working::AwaitingCi;
+    let r = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", s(team))
+        .key("run_id", s(run_id))
+        .update_expression("SET #s = :waits, status_run_id = :sri, updated_at = :t")
+        .condition_expression(format!(
+            "#s = :running AND {}",
+            common::run_status::not_ended("#s")
+        ))
+        .ended_values()
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_values(":waits", s(common::run_status::AWAITING_CI))
+        .expression_attribute_values(":running", s(common::run_status::RUNNING))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(waits, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await;
+    match r {
+        Ok(_) => Ok(()),
+        // It waits already, or it has ended and the resume leaves it.
+        Err(e)
+            if e.as_service_error()
+                .is_some_and(|s| s.is_conditional_check_failed_exception()) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string()),
+    }
 }
 
 /// The run's line for a round a machine landed.

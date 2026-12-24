@@ -19,7 +19,7 @@ use common::local_runs::store::{RunRecord, Tables};
 use common::local_runs::{Tick, TickMessage};
 use common::messages::WorkerMessage;
 use common::steer::{self, Message, Route, Source};
-use runner_api::handed::{HandedAnswer, HandedPost, Pushed};
+use runner_api::handed::{HandedAnswer, HandedPost, NoPush, Pushed};
 use runner_api::machines::LocalState;
 use runner_api::run::{Brief, RoundKind};
 use runner_api::upload::{GateNote, Verdict};
@@ -37,11 +37,16 @@ const BY: &str = "local_given_by";
 /// How long the worker has to say what it can.
 const WORKER_ANSWERS: std::time::Duration = std::time::Duration::from_secs(8);
 
-type Item = HashMap<String, AttributeValue>;
-
-fn s(v: &str) -> AttributeValue {
-    AttributeValue::S(v.to_string())
+/// What a give-back by branch leaves on the run
+/// (`common::local_runs::given`).
+#[derive(Default)]
+pub(super) struct Given<'a> {
+    pub branch: &'a str,
+    pub head: &'a str,
+    pub by: &'a str,
 }
+
+type Item = HashMap<String, AttributeValue>;
 
 fn text<'a>(item: &'a Item, k: &str) -> &'a str {
     item.get(k)
@@ -49,37 +54,120 @@ fn text<'a>(item: &'a Item, k: &str) -> &'a str {
         .map_or("", |v| v.as_str())
 }
 
-/// The branch the person's work goes on before they give the run back;
-/// empty when the run can't be given back that way.
+/// A branch, or why there is none.
+type Branch = Result<String, NoPush>;
+
+fn none(code: &str, message: &str) -> NoPush {
+    NoPush {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+const UPDATING: &str =
+    "CoderHelm is being updated and can't take a run back from its branch now. Try again in a few minutes.";
+
+/// The answer while the worker that runs now doesn't take runs back this way.
+pub(super) fn updating() -> NoPush {
+    none("updating", UPDATING)
+}
+
+fn unread(rec: &RunRecord, e: String) -> NoPush {
+    tracing::warn!(run_id = %rec.run_id, error = %e, "A taken-over run's branch wasn't read");
+    none(
+        "unknown",
+        "CoderHelm couldn't read this run's branch just now. Try again in a minute.",
+    )
+}
+
+/// The run's branch, or why it has none to give it back by, for a page that
+/// is read often: nothing is asked of the worker or of GitHub, only the
+/// round's brief and the run's ticket are read. A takeover and a give-back
+/// ask the live worker too ([`push_to`]).
+#[allow(dead_code)] // the run page reads it
+pub(super) async fn branch_or_why(
+    state: &AppState,
+    team: &str,
+    rec: &RunRecord,
+    item: &Item,
+) -> Branch {
+    match branch_of(&tables(state), team, rec, item).await {
+        Ok(b) => b,
+        Err(e) => Err(unread(rec, e)),
+    }
+}
+
+/// The branch the person's work goes on before they give the run back, or
+/// why it can't be given back that way. `device` asks, when a machine does.
 pub(super) async fn push_to(
     state: &AppState,
     team: &str,
     rec: &RunRecord,
     item: &Item,
-) -> Result<String, String> {
-    let branch = branch_of(&tables(state), team, rec, item).await?;
-    if branch.is_empty() || !worker_takes_it(state).await {
-        return Ok(String::new());
+    device: Option<&str>,
+) -> Result<Branch, String> {
+    let branch = match branch_of(&tables(state), team, rec, item).await? {
+        Ok(b) => b,
+        Err(why) => return Ok(Err(why)),
+    };
+    // Another machine's copy may hold work that isn't on the branch. One
+    // that was removed or replaced sends nothing any more.
+    let keeps = text(item, "local_handed_device");
+    if device.is_some_and(|d| !keeps.is_empty() && keeps != d) {
+        let other = tables(state).device(team, keeps).await?;
+        if let Some(d) = other.filter(|d| d.state == "active") {
+            let on = match d.machine_name.as_str() {
+                "" => "Another machine of yours",
+                name => name,
+            };
+            let why = format!("{on} keeps this run's copy. Give the run back from there.");
+            return Ok(Err(none("other_machine", &why)));
+        }
     }
-    Ok(branch)
+    if !worker_takes_it(state).await {
+        return Ok(Err(updating()));
+    }
+    Ok(Ok(branch))
+}
+
+/// The branch and the reason as the takeover's answer carries them.
+pub(super) async fn named(
+    state: &AppState,
+    team: &str,
+    rec: &RunRecord,
+    item: &Item,
+    device: Option<&str>,
+) -> (String, Option<NoPush>) {
+    match push_to(state, team, rec, item, device).await {
+        Ok(Ok(branch)) => (branch, None),
+        Ok(Err(why)) => (String::new(), Some(why)),
+        Err(e) => (String::new(), Some(unread(rec, e))),
+    }
 }
 
 /// The one branch the run's work is on, or goes on first.
-async fn branch_of(t: &Tables, team: &str, rec: &RunRecord, item: &Item) -> Result<String, String> {
+async fn branch_of(t: &Tables, team: &str, rec: &RunRecord, item: &Item) -> Result<Branch, String> {
     let run = &rec.run_id;
     // One branch says nothing of the others.
+    let several_repositories = || {
+        let why =
+            "This run changes several repositories, and CoderHelm can only take back a run in one.";
+        Ok(Err(none("several_repositories", why)))
+    };
     if text(item, "run_repos").contains(',') {
-        return Ok(String::new());
+        return several_repositories();
     }
     if rec.round > 0 {
         let key = Tables::blob_key(team, run, rec.round, "brief");
         if t.blob::<Brief>(&key).await?.is_some_and(|b| several(&b)) {
-            return Ok(String::new());
+            return several_repositories();
         }
     }
     let branch = match rec.kind {
-        // Its code has no branch yet.
-        RoundKind::Plan => "",
+        RoundKind::Plan => {
+            let why = "This run was still planning, so it has no branch yet.";
+            return Ok(Err(none("planning", why)));
+        }
         RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix | RoundKind::Conflict => {
             text(item, "local_pr_branch")
         }
@@ -88,14 +176,18 @@ async fn branch_of(t: &Tables, team: &str, rec: &RunRecord, item: &Item) -> Resu
             let key = Tables::blob_key(team, run, 0, "ticket");
             match t.blob::<serde_json::Value>(&key).await? {
                 Some(_) => text(item, "local_branch"),
-                None => "",
+                None => {
+                    let why = "CoderHelm no longer has the ticket this run started from, so it can't go on with it.";
+                    return Ok(Err(none("no_ticket", why)));
+                }
             }
         }
     };
     if !plain_ref(branch) || branch == text(item, "base_branch") {
-        return Ok(String::new());
+        let why = "This run has no branch of its own to give it back by.";
+        return Ok(Err(none("no_branch", why)));
     }
-    Ok(branch.to_string())
+    Ok(Ok(branch.to_string()))
 }
 
 /// Whether the worker that runs now goes on from a given-back branch. It
@@ -132,6 +224,54 @@ async fn worker_takes_it(state: &AppState) -> bool {
     v["takes"]
         .as_array()
         .is_some_and(|t| t.iter().any(|w| w == given::TAKES))
+}
+
+async fn token(state: &AppState, team: &str) -> Result<String, String> {
+    let installation = super::session::team_installation(state, team)
+        .await
+        .ok_or("the team's GitHub installation wasn't read")?;
+    super::installation_token(state, installation)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A give-back that says nothing changed in the copy: what is on the run's
+/// branch by now, whoever pushed it, is still what the run goes on from.
+/// `None` when the run has no branch on GitHub.
+pub(super) async fn as_it_is(
+    state: &AppState,
+    team: &str,
+    rec: &RunRecord,
+    item: &Item,
+    person: &str,
+) -> Result<Option<String>, Response> {
+    let failed = |e: String| unavailable("Branch not read for a give-back", e);
+    let branch = match branch_of(&tables(state), team, rec, item).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return Ok(None),
+        Err(e) => return Err(failed(e)),
+    };
+    let token = token(state, team).await.map_err(failed)?;
+    let Some(at) = read_branch(state, &token, &rec.repo, &branch)
+        .await
+        .map_err(failed)?
+    else {
+        return Ok(None);
+    };
+    if !worker_takes_it(state).await {
+        return Err(conflict(UPDATING));
+    }
+    let kept = Given {
+        branch: &branch,
+        head: &at,
+        by: person,
+    };
+    resume(state, team, &rec.run_id, &kept).await?;
+    // Kept on the run: the sweep sends it when this one is lost.
+    if let Err(e) = go_on(state, team, rec).await {
+        tracing::warn!(run = %rec.run_id, error = %e, "A given-back run waits for the sweep to go on");
+    }
+    Ok(Some(branch))
 }
 
 /// Where the branch is on GitHub, `None` when there is no such branch.
@@ -250,28 +390,22 @@ pub(super) async fn give_back(
             return fail(StatusCode::BAD_REQUEST, ErrorCode::Invalid, &why);
         }
     }
-    let branch = match push_to(state, team, rec, item).await {
-        Ok(b) => b,
+    let device = Some(c.device.device_id.as_str());
+    let branch = match push_to(state, team, rec, item, device).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(why)) => {
+            return refuse(format!(
+                "{} Nothing was removed: your work is still in the copy.",
+                why.message
+            ))
+            .await
+        }
         Err(e) => return unavailable("Run's branch not read for a give-back", e),
     };
-    if branch.is_empty() {
-        return refuse("CoderHelm can't take this run back from a branch now. Nothing was removed: your work is still in the copy.".into()).await;
-    }
     if pushed.branch != branch || !pushed.repo.eq_ignore_ascii_case(&rec.repo) {
         return refuse(format!("This run's branch is `{branch}` in {}, and your work went somewhere else. Nothing was removed: your work is still in the copy.", rec.repo)).await;
     }
-    // Another machine's copy may hold work that isn't on the branch.
-    let device = text(item, "local_handed_device");
-    if !device.is_empty() && device != c.device.device_id {
-        return refuse(
-            "Another machine of yours keeps this run's copy. Give the run back from there.".into(),
-        )
-        .await;
-    }
-    let Some(installation) = super::session::team_installation(state, team).await else {
-        return unavailable("GitHub installation not read for a give-back", "missing");
-    };
-    let token = match super::installation_token(state, installation).await {
+    let token = match token(state, team).await {
         Ok(t) => t,
         Err(e) => return unavailable("GitHub not asked for a give-back", e),
     };
@@ -287,16 +421,12 @@ pub(super) async fn give_back(
         }
         Err(e) => return unavailable("Branch not compared for a give-back", e),
     }
-    let zero = AttributeValue::N("0".into());
-    let sets = [
-        (HEAD, s(&pushed.head)),
-        (BY, s(person)),
-        (given::BRANCH, s(&branch)),
-        (given::SENT_AT, AttributeValue::N(super::now().to_string())),
-        (given::SENDS, zero.clone()),
-        (given::START_AT, zero),
-    ];
-    if let Err(r) = resume(state, team, run, &sets).await {
+    let kept = Given {
+        branch: &branch,
+        head: &pushed.head,
+        by: person,
+    };
+    if let Err(r) = resume(state, team, run, &kept).await {
         return r;
     }
     // Before the run goes on, so whatever writes next reads it.

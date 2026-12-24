@@ -559,7 +559,7 @@ def given_back_again(runs_table, run, now):
     sweep sends it again and never ends it. False when there is no such
     branch, or once it was sent often enough."""
     branch = run.get("local_given_branch") or ""
-    if not branch or run.get("status") != "running" or run.get("local_state") == "taken_over":
+    if not branch or run.get("status") not in SWEPT_STATUSES or run.get("local_state") == "taken_over":
         return False
     if step_queued(run, now):
         # Its next step waits in the queue.
@@ -573,10 +573,10 @@ def given_back_again(runs_table, run, now):
         runs_table.update_item(
             Key={"team_id": run["team_id"], "run_id": run["run_id"]},
             UpdateExpression="SET local_given_sent_at = :now ADD local_given_sends :one",
-            ConditionExpression="local_given_branch = :branch AND #s = :running",
+            ConditionExpression="local_given_branch = :branch AND #s = :status",
             ExpressionAttributeNames={"#s": "status"},
             ExpressionAttributeValues={
-                ":now": ts, ":one": 1, ":branch": branch, ":running": "running",
+                ":now": ts, ":one": 1, ":branch": branch, ":status": run["status"],
             },
         )
         _queue().send_message(
@@ -597,6 +597,18 @@ def given_back_again(runs_table, run, now):
     except Exception as e:
         logger.error(f"Given-back run {run['run_id']} not sent again: {e}")
     return True
+
+
+def given_back_ending(run):
+    """Why a given-back run that never went on ends, with where the work is.
+    Empty for any other run."""
+    branch = run.get("local_given_branch") or ""
+    if not branch or run.get("local_state") == "taken_over":
+        return ""
+    return (
+        f"CoderHelm couldn't go on after you gave this run back. Your work is on `{branch}`; "
+        "nothing was removed."
+    )
 
 
 def local_wait(run, now):
@@ -1000,7 +1012,8 @@ def handler(event, context):
                     ":run_ending": run_ending(
                         "done", "pr", "completed", f"pull request {run.get('pr_url') or run.get('pr_number')}"
                     ),
-                    ":err": "CI did not conclude within 26h — finalized for human review (auto-cleanup)",
+                    ":err": given_back_ending(run)
+                    or "CI did not conclude within 26h — finalized for human review (auto-cleanup)",
                 }
             )
         else:
@@ -1013,9 +1026,9 @@ def handler(event, context):
                     ":new": "failed",
                     ":sri": f"failed#{run_id}",
                     ":run_ending": run_ending(
-                        "stopped", "error:transient", "failed", failure_message(pass_name)
+                        "stopped", "error:transient", "failed", given_back_ending(run) or failure_message(pass_name)
                     ),
-                    ":err": failure_message(pass_name),
+                    ":err": given_back_ending(run) or failure_message(pass_name),
                     ":pass": pass_name or BEFORE_FIRST_PASS,
                 }
             )

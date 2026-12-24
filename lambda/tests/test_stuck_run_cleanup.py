@@ -341,7 +341,7 @@ class GivenBack(unittest.TestCase):
     def test_one_nobody_started_is_sent_again(self):
         # Also when the worker stopped after it took the run, and with an
         # open pull request.
-        for more in ({}, {"executor": "cloud", "local_state": "moved_to_cloud"}, {"pr_number": 7}):
+        for more in ({}, {"executor": "cloud", "local_state": "moved_to_cloud"}, {"pr_number": 7, "status": "awaiting_ci"}):
             self.assertEqual(self.sweep_one(**more), ([self.TICK], []), more)
 
     def test_one_just_sent_or_queued_is_left_alone(self):
@@ -358,6 +358,7 @@ class GivenBack(unittest.TestCase):
     def test_it_ends_after_enough_tries_and_nothing_else_is_sent(self):
         sent, ended = self.sweep_one(local_given_sends=sweep.GIVEN_MAX_SENDS)
         self.assertEqual((sent, len(ended)), ([], 1))
+        self.assertIn("on `fern-12`", ended[0]["ExpressionAttributeValues"][":err"])
         sent, _ = self.sweep_one(local_given_branch="")
         self.assertEqual(sent, [])
 
