@@ -8722,6 +8722,81 @@
               "type": "string"
             },
             "description": "The repositories (`owner/name`) the plan may read, the ticket's own\nfirst."
+          },
+          "reviewers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlanReviewer"
+            },
+            "description": "The team's own agents that review the plan once it is written, each\nin a session of its own."
+          }
+        }
+      },
+      "PlanReview": {
+        "type": "object",
+        "description": "One reviewer's answer: its gaps, or `none`.",
+        "required": [
+          "name",
+          "repo",
+          "path"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/PlanReviewOutcome"
+          },
+          "answer": {
+            "type": "string"
+          }
+        }
+      },
+      "PlanReviewOutcome": {
+        "type": "string",
+        "description": "How a review of a plan went.",
+        "enum": [
+          "answered",
+          "signed_out",
+          "plan_limit",
+          "failed"
+        ]
+      },
+      "PlanReviewer": {
+        "type": "object",
+        "description": "One of the team's agents that reviews plans: what it is told and asked,\nthe same as when CoderHelm's cloud runs it.",
+        "required": [
+          "name",
+          "repo",
+          "path",
+          "instructions",
+          "question"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string",
+            "description": "Where its file is: the repository and the path."
+          },
+          "path": {
+            "type": "string"
+          },
+          "instructions": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
           }
         }
       },
@@ -8755,6 +8830,13 @@
           "model": {
             "type": "string",
             "description": "The model that wrote it (from Claude's own start line)."
+          },
+          "reviews": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlanReview"
+            },
+            "description": "What the reviewers it was given said; one per reviewer."
           }
         }
       },
