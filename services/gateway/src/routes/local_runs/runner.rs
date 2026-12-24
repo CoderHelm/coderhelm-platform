@@ -1302,6 +1302,16 @@ fn own_mcp_safe_runner(runner_version: &str) -> bool {
     runner_api::at_least(runner_version, runner_api::own_mcp::MIN_SAFE_VERSION)
 }
 
+/// The version of the `coderhelm` that asks, as it names itself; empty when
+/// it doesn't, which reads as old.
+fn asking_version(headers: &HeaderMap) -> &str {
+    headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("coderhelm-runner/"))
+        .unwrap_or_default()
+}
+
 /// Whether a runner of this version may start local services. An unreadable
 /// version is treated as old.
 pub fn services_runner(runner_version: &str) -> bool {
@@ -1400,6 +1410,7 @@ pub async fn poll(
         Err(e) => return unavailable("Person settings not read for a poll", e),
     };
     let mut person = person_state(&settings, &c.device, &team);
+    person.mcp = runner_api::own_mcp::choices_for(&person.mcp, &req.runner_version);
     person.team_repos = match team_repos(&state, &c.device.team_id, &team).await {
         Ok(r) => r,
         Err(e) => return unavailable("Team repositories not read for a poll", e),
@@ -2893,11 +2904,13 @@ pub async fn settings(
             "{app}/machine/settings?id={}",
             urlencoding::encode(&c.device.device_id)
         ),
-        mcp: set
-            .mcp
-            .get(&c.device.device_id)
-            .cloned()
-            .unwrap_or_default(),
+        mcp: runner_api::own_mcp::choices_for(
+            set.mcp
+                .get(&c.device.device_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            asking_version(&headers),
+        ),
         own_mcp: team.policy.local_runs.own_mcp.clone(),
         own_setup: Some(team.policy.local_runs.own_setup.clone()),
         setup_off: set
@@ -3108,6 +3121,7 @@ mod services_tests {
             vec![runner_api::own_mcp::McpChoice {
                 server: "aws-readonly".into(),
                 on: true,
+                ..Default::default()
             }],
         );
         let mut team = super::super::Team {

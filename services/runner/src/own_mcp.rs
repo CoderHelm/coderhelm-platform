@@ -860,7 +860,8 @@ fn bound_path() -> PathBuf {
     home::state_dir().join("mcp-bound.json")
 }
 
-fn bound_key(repo: &str, name: &str) -> String {
+/// One repository's server, as the record names it.
+pub fn bound_key(repo: &str, name: &str) -> String {
     format!("{}\n{name}", repo.to_lowercase())
 }
 
@@ -892,6 +893,10 @@ impl Print {
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Known {
     listed: BTreeSet<Print>,
+    /// A word for `listed`, new each time it changes: a yes given from a
+    /// listing holds for what that listing had.
+    #[serde(default)]
+    look: String,
     approved: BTreeSet<Print>,
     /// The person turned it off or took their yes back: an approval in
     /// Claude Code is not recorded by itself any more.
@@ -901,10 +906,12 @@ struct Known {
 }
 
 impl Known {
-    /// Whether the person's yes is for this fingerprint. `chosen`: they
-    /// turned it on in CoderHelm.
-    fn covers(&self, print: &Print, chosen: bool) -> bool {
-        self.approved.contains(print) || (chosen && self.listed.contains(print))
+    /// Whether the person's yes is for this fingerprint: given on this
+    /// machine, or in CoderHelm (`choice`) from the listing that had it.
+    fn covers(&self, print: &Print, choice: Option<&McpChoice>) -> bool {
+        self.approved.contains(print)
+            || (self.listed.contains(print)
+                && choice.is_some_and(|c| c.on && !c.look.is_empty() && c.look == self.look))
     }
 
     /// Why one it doesn't cover is left out: what differs from the nearest
@@ -960,14 +967,15 @@ fn change_record(f: impl FnOnce(&mut Record)) -> std::io::Result<()> {
     home::write_private(&bound_path(), &bytes)
 }
 
-fn chosen_on(name: &str, choices: &[McpChoice]) -> bool {
-    choices.iter().any(|c| c.server == name && c.on)
+/// The person's choice in CoderHelm that covers `e`.
+fn choice_of<'a>(e: &Entry, choices: &'a [McpChoice]) -> Option<&'a McpChoice> {
+    om::choice_for(choices, &e.name, e.scope, &e.repo)
 }
 
 /// The person's yes stands: approved in Claude Code or turned on in
 /// CoderHelm, and not turned off in CoderHelm.
 fn said_yes(e: &Entry, choices: &[McpChoice]) -> bool {
-    may_start(e, choices) && !choices.iter().any(|c| c.server == e.name && !c.on)
+    may_start(e, choices) && choice_of(e, choices).is_none_or(|c| c.on)
 }
 
 /// Every file that says what the person approved reads, or isn't there.
@@ -1063,8 +1071,7 @@ pub fn record_unapproved(
             let s = seen.entry(key.clone()).or_default();
             let words = words_of(&e.config, &person_env);
             if !said_yes(&e, choices) {
-                if choices.iter().any(|c| c.server == e.name && !c.on)
-                    || person_says_no(pc, dir, &e.name)
+                if choice_of(&e, choices).is_some_and(|c| !c.on) || person_says_no(pc, dir, &e.name)
                 {
                     s.no = true;
                 } else if !theirs || repository_says_no(dir, &e.name) {
@@ -1089,8 +1096,9 @@ pub fn record_unapproved(
             }
             let auto = auto(&key, r);
             let mut k = r.known.get(&key).cloned().unwrap_or_default();
-            if !s.listed.is_empty() {
+            if !s.listed.is_empty() && (k.listed != s.listed || k.look.is_empty()) {
                 k.listed = s.listed;
+                k.look = new_look();
             }
             if !s.yes && (s.no || (!s.unsure && !k.approved.is_empty())) {
                 k.refused = true;
@@ -1105,12 +1113,16 @@ pub fn record_unapproved(
     })
 }
 
-/// The person said yes to `names` on this machine: recorded as they are in
-/// the person's clones now.
+fn new_look() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
+
+/// The person said yes on this machine to the servers `choices` turned on
+/// for a repository: recorded as they are in the person's clones now.
 pub fn record_yes(
     pc: &PersonClaude,
     clones: &[(String, PathBuf)],
-    names: &[&str],
+    choices: &[McpChoice],
 ) -> std::io::Result<()> {
     let mut now: BTreeMap<String, BTreeSet<Print>> = BTreeMap::new();
     for (repo, dir) in clones {
@@ -1119,7 +1131,8 @@ pub fn record_yes(
         }
         let roots = roots_of(clones, repo);
         for e in entries(pc, &[(repo.clone(), dir.clone())]) {
-            if e.scope == McpScope::Project && names.contains(&e.name.as_str()) {
+            let yes = choice_of(&e, choices).is_some_and(|c| c.on);
+            if e.scope == McpScope::Project && yes {
                 let words = words_of(&e.config, &person_env);
                 now.entry(bound_key(repo, &e.name))
                     .or_default()
@@ -1134,30 +1147,49 @@ pub fn record_yes(
         for (key, approved) in now {
             let k = r.known.entry(key).or_default();
             k.listed.clear();
+            k.look.clear();
             k.approved = approved;
             k.yes_at = now_ms();
         }
     })
 }
 
-/// Records what these choices turned on, and says so when it couldn't.
-pub fn keep_yes(clones: &[(String, PathBuf)], choices: &[McpChoice]) -> Result<(), String> {
-    let on: Vec<&str> = choices
+/// Every server here, by name and place, without asking any for its tools.
+fn servers_here(pc: &PersonClaude, clones: &[(String, PathBuf)]) -> Vec<OwnServer> {
+    entries(pc, clones)
         .iter()
-        .filter(|c| c.on)
-        .map(|c| c.server.as_str())
-        .collect();
-    if on.is_empty() {
+        .map(|e| server_of(e, None, &[], &e.repo))
+        .collect()
+}
+
+/// `Err` when the server gave back these choices without their repository:
+/// one from before it knew them.
+fn kept_by_server(sent: &[McpChoice], saved: &[McpChoice]) -> Result<(), String> {
+    let lost = |c: &&McpChoice| !c.repo.is_empty() && !saved.iter().any(|s| s.same_as(c));
+    match sent.iter().find(lost) {
+        Some(c) => Err(format!("Your CoderHelm doesn't know choices for one repository yet, so the one for {} can't be kept. Try again once CoderHelm is updated.", c.shown())),
+        None => Ok(()),
+    }
+}
+
+/// Records what these choices turned on, as the server `saved` them, and
+/// says so when it couldn't.
+pub fn keep_yes(
+    clones: &[(String, PathBuf)],
+    choices: &[McpChoice],
+    saved: &[McpChoice],
+) -> Result<(), String> {
+    kept_by_server(choices, saved)?;
+    if !choices.iter().any(|c| c.on && !c.repo.is_empty()) {
         return Ok(());
     }
-    record_yes(&PersonClaude::current(), clones, &on).map_err(|e| {
+    record_yes(&PersonClaude::current(), clones, choices).map_err(|e| {
         format!("Your approval couldn't be kept on this machine ({e}), so runs leave out a server that came with a repo until you turn it on again.")
     })
 }
 
-/// The repositories' servers that are on and that no clone here has as the
-/// person approved them, each with why. What can be recorded by itself is,
-/// first, unless this terminal has another Claude folder than the
+/// [`left_out`], for a list in a terminal. What can be recorded by itself
+/// is, first, unless this terminal has another Claude folder than the
 /// background service.
 pub fn waiting(
     pc: &PersonClaude,
@@ -1170,9 +1202,20 @@ pub fn waiting(
     if real(&pc.dir) == real(&service.dir) && real(&pc.json) == real(&service.json) {
         let _ = record_unapproved(pc, clones, choices, asked);
     }
+    left_out(pc, clones, choices)
+}
+
+/// The repositories' servers that are on and that no clone here has as the
+/// person approved them, by repository and server ([`left_out_of`]), each
+/// with why.
+pub fn left_out(
+    pc: &PersonClaude,
+    clones: &[(String, PathBuf)],
+    choices: &[McpChoice],
+) -> BTreeMap<String, String> {
     let known = load_record().unwrap_or_default().known;
-    // By repository and server: why, or `None` once a clone has it.
-    let mut found: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+    // Why, or `None` once a clone has it.
+    let mut found: BTreeMap<String, Option<String>> = BTreeMap::new();
     for (repo, dir) in clones {
         let roots = roots_of(clones, repo);
         for e in entries(pc, &[(repo.clone(), dir.clone())]) {
@@ -1180,12 +1223,10 @@ pub fn waiting(
                 continue;
             }
             let print = fingerprint(&e.config, &words_of(&e.config, &person_env), dir, &roots);
-            let k = known.get(&bound_key(repo, &e.name)).cloned();
-            let k = k.unwrap_or_default();
-            let why = (!k.covers(&print, chosen_on(&e.name, choices))).then(|| k.why(&print));
-            let at = found
-                .entry((repo.to_lowercase(), e.name.clone()))
-                .or_insert_with(|| why.clone());
+            let key = bound_key(repo, &e.name);
+            let k = known.get(&key).cloned().unwrap_or_default();
+            let why = (!k.covers(&print, choice_of(&e, choices))).then(|| k.why(&print));
+            let at = found.entry(key).or_insert_with(|| why.clone());
             if why.is_none() {
                 *at = None;
             }
@@ -1193,8 +1234,28 @@ pub fn waiting(
     }
     found
         .into_iter()
-        .filter_map(|((_, name), why)| Some((name, why?)))
+        .filter_map(|(key, why)| Some((key, why?)))
         .collect()
+}
+
+/// Why runs leave `s` out, from [`left_out`].
+pub fn left_out_of<'a>(s: &OwnServer, out: &'a BTreeMap<String, String>) -> Option<&'a String> {
+    (s.scope == McpScope::Project)
+        .then(|| out.get(&bound_key(&s.repo, &s.name)))
+        .flatten()
+}
+
+/// Says in a listing which of the repositories' servers runs leave out, and
+/// which look each one has.
+pub fn mark(inv: &mut OwnMcpInventory, out: &BTreeMap<String, String>) {
+    let known = load_record().unwrap_or_default().known;
+    for s in &mut inv.servers {
+        if s.scope == McpScope::Project {
+            s.left_out = left_out_of(s, out).cloned().unwrap_or_default();
+            let k = known.get(&bound_key(&s.repo, &s.name));
+            s.look = k.map(|k| k.look.clone()).unwrap_or_default();
+        }
+    }
 }
 
 /// Whether a server and the files it names are, in this clone, what its
@@ -1445,7 +1506,7 @@ fn fingerprint(config: &Value, words: &[Word], tree: &Path, roots: &[PathBuf]) -
 pub fn may_start(e: &Entry, choices: &[McpChoice]) -> bool {
     e.scope != McpScope::Project
         || e.approved == Some(true)
-        || choices.iter().any(|c| c.server == e.name && c.on)
+        || choice_of(e, choices).is_some_and(|c| c.on)
 }
 
 /// One server as reported, with its default.
@@ -1475,6 +1536,8 @@ pub fn server_of(e: &Entry, tools: Option<Vec<McpTool>>, safe: &[String], repo: 
         why,
         label: String::new(),
         state: state_of(e),
+        left_out: String::new(),
+        look: String::new(),
     }
 }
 
@@ -1677,6 +1740,8 @@ pub fn connector_server(c: &Connector) -> OwnServer {
             (_, false) => Some(McpState::NotConnected),
             _ => None,
         },
+        left_out: String::new(),
+        look: String::new(),
     }
 }
 
@@ -1777,10 +1842,14 @@ pub fn went_off_lines(
         .into_iter()
         .map(|(s, why)| {
             format!(
-                "MCP server {} was on and is off now ({}): {why}. Turn it on: coderhelm settings mcp on {}",
+                "MCP server {} was on and is off now ({}): {why}. Turn it on: coderhelm settings mcp on {}{}",
                 s.shown(),
                 s.where_word(),
-                s.name
+                s.name,
+                match s.scope {
+                    McpScope::Project => format!(" --repo {}", s.repo),
+                    _ => String::new(),
+                }
             )
         })
         .collect()
@@ -2109,7 +2178,7 @@ pub fn for_run_at(
             let other = copy.get(&e.name).is_some_and(|c| *c != e.config);
             let why = if other {
                 Some(om::config_changed(&[".mcp.json".into()]))
-            } else if k.covers(&print, chosen_on(&e.name, input.choices)) {
+            } else if k.covers(&print, choice_of(&e, input.choices)) {
                 None
             } else {
                 Some(k.why(&print))
@@ -2152,8 +2221,11 @@ pub fn for_run_at(
         };
         let (on, why) = om::decide(&s, input.choices, input.policy);
         if !on {
-            // Off by its default is not news; off by the person's choice is.
-            if input.choices.iter().any(|c| c.server == s.name) {
+            // Off by its default is not news; off by the person's choice
+            // is, and so is one they turned on by its name alone.
+            if input.choices.iter().any(|c| {
+                c.server == s.name && (c.repo.is_empty() || c.repo.eq_ignore_ascii_case(input.repo))
+            }) {
                 r.dropped.push(Dropped {
                     item: s.name.clone(),
                     why: why.clone(),
@@ -2205,7 +2277,7 @@ pub fn for_run_at(
         // On by default only: one whose settings, filled in, look like
         // production is left out. The person's own yes stands, and the
         // round's production check speaks to it.
-        let chosen = input.choices.iter().any(|c| c.on && c.server == s.name);
+        let chosen = choice_of(&e, input.choices).is_some_and(|c| c.on);
         let risky = crate::prodguard::risks(&set, input.repo, input.safe);
         if let (false, Some(risk)) = (chosen, risky.first()) {
             r.dropped.push(Dropped {
@@ -2297,6 +2369,54 @@ pub fn state_word(s: &OwnServer) -> &'static str {
     }
 }
 
+/// The repository of a server that came with one, else nothing: two with one
+/// name are two servers when their repositories differ.
+pub fn repo_word(s: &OwnServer) -> &str {
+    if s.scope == McpScope::Project {
+        &s.repo
+    } else {
+        ""
+    }
+}
+
+/// What `coderhelm settings mcp on <name>` turns on, from the servers here:
+/// the repository named, else the person's own server, else the only
+/// repository with one. `Err`: what to type instead.
+fn to_turn_on(servers: &[OwnServer], name: &str, repo: Option<&str>) -> Result<McpChoice, String> {
+    let mut choice = McpChoice {
+        server: name.into(),
+        on: true,
+        ..Default::default()
+    };
+    let named = servers.iter().filter(|s| s.name == name);
+    let mut repos: Vec<&str> = named.clone().map(repo_word).collect();
+    repos.sort_unstable();
+    repos.dedup();
+    if let Some(r) = repo {
+        let Some(r) = repos.iter().find(|x| x.eq_ignore_ascii_case(r)) else {
+            return Err(format!("No server named {name} was found in {r}'s .mcp.json on this machine. Run coderhelm add in your clone, then this command again."));
+        };
+        choice.repo = r.to_string();
+        return Ok(choice);
+    }
+    match repos[..] {
+        [] | ["", ..] => {}
+        [one] => choice.repo = one.into(),
+        _ => {
+            let lines: Vec<String> = repos
+                .iter()
+                .map(|r| format!("  coderhelm settings mcp on {name} --repo {r}"))
+                .collect();
+            return Err(format!(
+                "{} repositories have a server named {name}. Turn on the one you mean:\n{}",
+                repos.len(),
+                lines.join("\n")
+            ));
+        }
+    }
+    Ok(choice)
+}
+
 /// The person's servers on this machine as one table: name, on or off,
 /// where it is, and why.
 pub fn table(inv: &OwnMcpInventory, choices: &[McpChoice], policy: &OwnMcpPolicy) -> String {
@@ -2311,7 +2431,7 @@ pub fn table(inv: &OwnMcpInventory, choices: &[McpChoice], policy: &OwnMcpPolicy
         .unwrap_or(4)
         .max(4);
     let mut out = String::new();
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: Vec<(&str, &str)> = Vec::new();
     for (i, group) in [
         McpScope::Account.group("machine"),
         McpScope::User.group("machine"),
@@ -2334,10 +2454,11 @@ pub fn table(inv: &OwnMcpInventory, choices: &[McpChoice], policy: &OwnMcpPolicy
             continue;
         }
         for s in rows {
-            if seen.contains(&s.name.as_str()) {
+            let one = (s.name.as_str(), repo_word(s));
+            if seen.contains(&one) {
                 continue;
             }
-            seen.push(&s.name);
+            seen.push(one);
             let (on, why) = om::decide(s, choices, policy);
             let place = if s.scope == McpScope::Account {
                 s.label.clone()
@@ -2357,16 +2478,33 @@ pub fn table(inv: &OwnMcpInventory, choices: &[McpChoice], policy: &OwnMcpPolicy
     out
 }
 
-/// `coderhelm settings mcp [list | on <name> | off <name> | reset <name>]`.
+/// `coderhelm settings mcp [list | on <name> [--repo owner/name] | off
+/// <name> [--repo owner/name] | reset <name>]`.
 pub fn settings_cmd(args: &[String]) -> i32 {
     use crate::repos_cli::{connected, print_json, said};
     let json_out = args.iter().any(|a| a == "--json");
-    let w: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let mut repo: Option<String> = None;
+    let mut w: Vec<&String> = Vec::new();
+    let mut left = args.iter();
+    while let Some(a) = left.next() {
+        if a == "--repo" {
+            repo = Some(left.next().cloned().unwrap_or_default());
+        } else if let Some(r) = a.strip_prefix("--repo=") {
+            repo = Some(r.into());
+        } else if !a.starts_with("--") {
+            w.push(a);
+        }
+    }
+    if let Some(r) = repo.as_deref().filter(|r| !runner_api::choices::repo_ok(r)) {
+        eprintln!("--repo takes a repository written as owner/name, not \"{r}\".");
+        return 2;
+    }
     let (cfg, api) = match connected() {
         Ok(x) => x,
         Err(c) => return c,
     };
     let mut patch = runner_api::choices::ChoicesPatch::default();
+    let clones = known_clones(&BTreeMap::new());
     let verb = w.first().map(|s| s.as_str()).unwrap_or("list");
     match verb {
         "list" | "show" => {}
@@ -2379,10 +2517,20 @@ pub fn settings_cmd(args: &[String]) -> i32 {
                 eprintln!("{name} isn't an MCP server name: letters, digits, - and _.");
                 return 2;
             }
-            if matches!(verb, "on" | "off") {
+            if verb == "on" {
+                let servers = servers_here(&PersonClaude::current(), &clones);
+                match to_turn_on(&servers, name, repo.as_deref()) {
+                    Ok(c) => patch.mcp.push(c),
+                    Err(why) => {
+                        eprintln!("{why}");
+                        return 1;
+                    }
+                }
+            } else if verb == "off" {
                 patch.mcp.push(McpChoice {
                     server: name.to_string(),
-                    on: verb == "on",
+                    repo: repo.unwrap_or_default(),
+                    ..Default::default()
                 });
             } else {
                 patch.mcp_reset.push(name.to_string());
@@ -2401,8 +2549,7 @@ pub fn settings_cmd(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let clones = known_clones(&BTreeMap::new());
-    if let Err(why) = keep_yes(&clones, &patch.mcp) {
+    if let Err(why) = keep_yes(&clones, &patch.mcp, &rs.mcp) {
         eprintln!("{why}");
         return 1;
     }
@@ -2414,7 +2561,7 @@ pub fn settings_cmd(args: &[String]) -> i32 {
             .iter()
             .map(|s| {
                 let (on, why) = om::decide(s, &rs.mcp, &rs.own_mcp);
-                json!({"server": s.name, "label": s.shown(), "group": s.scope.group("machine"), "scope": s.scope, "repo": s.repo, "transport": s.transport, "on": on, "why": why, "default_on": s.default_on, "left_out": waits.get(&s.name).filter(|_| on && s.scope == McpScope::Project), "state": s.state, "tools": s.tools})
+                json!({"server": s.name, "label": s.shown(), "group": s.scope.group("machine"), "scope": s.scope, "repo": s.repo, "transport": s.transport, "on": on, "why": why, "default_on": s.default_on, "left_out": left_out_of(s, &waits).filter(|_| on), "state": s.state, "tools": s.tools})
             })
             .collect();
         print_json(&json!({ "servers": rows }));
@@ -2423,7 +2570,7 @@ pub fn settings_cmd(args: &[String]) -> i32 {
     if let Some(c) = patch.mcp.first() {
         println!(
             "{}: {}. Saved; Your machine in CoderHelm shows the same.",
-            c.server,
+            c.shown(),
             if c.on { "on" } else { "off" }
         );
         if c.on {
@@ -2446,14 +2593,14 @@ pub fn settings_cmd(args: &[String]) -> i32 {
     }
     for s in inv.servers.iter().filter(|s| s.scope == McpScope::Project) {
         let on = om::decide(s, &rs.mcp, &rs.own_mcp).0;
-        if let Some(why) = waits.get(&s.name).filter(|_| on) {
-            println!("\nRuns leave {} out: {why}.", s.name);
+        if let Some(why) = left_out_of(s, &waits).filter(|_| on) {
+            println!("\nRuns leave {} out ({}): {why}.", s.name, s.repo);
         }
     }
     println!(
         "\nTools marked read only run; every other tool asks you first (Allow once, Always, Deny).\nA server that looks like a database, cloud administration, payments, email or chat asks for each tool until you turn it on yourself. A connector's tools always ask: CoderHelm can't see which only read."
     );
-    println!("Change one: coderhelm settings mcp off <server>, coderhelm settings mcp on <server>");
+    println!("Change one: coderhelm settings mcp off <server>, coderhelm settings mcp on <server>. For one that came with a repo, add --repo owner/name when more than one repo has it.");
     0
 }
 
@@ -2859,10 +3006,7 @@ mod tests {
                 repo: "acme/app",
                 clones: vec![("acme/app".into(), clone.to_path_buf())],
                 tree,
-                choices: &[McpChoice {
-                    server: "srv".into(),
-                    on,
-                }],
+                choices: &choice(on),
                 always: &[],
                 owners_ticket: true,
                 owner_answers: true,
@@ -2882,10 +3026,30 @@ mod tests {
         om::config_changed(&[file.to_string()])
     }
 
-    fn choice(on: bool) -> [McpChoice; 1] {
-        [McpChoice {
+    /// The person's choice for `srv` of `repo` on Your machine, made from
+    /// what this machine listed last.
+    fn choice_in(repo: &str, on: bool) -> McpChoice {
+        let known = load_record().unwrap_or_default().known;
+        let k = known.get(&bound_key(repo, "srv"));
+        McpChoice {
             server: "srv".into(),
             on,
+            repo: repo.into(),
+            look: k.filter(|_| on).map(|k| k.look.clone()).unwrap_or_default(),
+        }
+    }
+
+    fn choice(on: bool) -> [McpChoice; 1] {
+        [choice_in("acme/app", on)]
+    }
+
+    /// A yes given on this machine.
+    fn yes(server: &str) -> [McpChoice; 1] {
+        [McpChoice {
+            server: server.into(),
+            on: true,
+            repo: "acme/app".into(),
+            ..Default::default()
         }]
     }
 
@@ -2946,6 +3110,152 @@ mod tests {
         // A record that doesn't read approves nothing.
         std::fs::write(bound_path(), b"not json").unwrap();
         assert_eq!(run(), again);
+    }
+
+    #[test]
+    fn a_yes_is_for_one_repository() {
+        let t = tmp("tworepos");
+        let _h = crate::home::testenv::home("own_mcp_tworepos");
+        crate::home::ensure().unwrap();
+        let config = json!({"mcpServers": {"srv": {"command": "one"}}});
+        let (home, app, run_dir) = run_fixture(&t.0, config.clone());
+        let site = t.0.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        write(&site.join(".mcp.json"), &config);
+        let pc = PersonClaude::in_home(&home);
+        let clones = vec![
+            ("Acme/App".to_string(), app.clone()),
+            ("acme/site".to_string(), site.clone()),
+        ];
+        let run = |repo: &str, tree: &Path, choices: &[McpChoice]| {
+            let r = for_run_at(
+                &pc,
+                &RunInput {
+                    run_dir: &run_dir,
+                    repo,
+                    clones: clones.clone(),
+                    tree,
+                    choices,
+                    always: &[],
+                    owners_ticket: true,
+                    owner_answers: true,
+                    policy: &OwnMcpPolicy::default(),
+                    safe: &[],
+                    env: &|k: &str| (k == "PATH").then(|| "/usr/bin:/bin".to_string()),
+                    connectors: Some(&[]),
+                    runs_claude: None,
+                    apart: None,
+                },
+                &|_| None,
+            );
+            let why = r.dropped.iter().find(|d| d.item == "srv");
+            (
+                r.servers.iter().any(|s| s.name == "srv"),
+                why.map(|d| d.why.clone()).unwrap_or_default(),
+            )
+        };
+        let list = |choices: &[McpChoice]| {
+            record_unapproved(&pc, &clones, choices, now_ms() + 1).unwrap();
+        };
+        list(&[]);
+        // On for one of the two.
+        let on = [choice_in("acme/app", true)];
+        assert!(run("acme/app", &app, &on).0);
+        assert!(!run("acme/site", &site, &on).0);
+        // By name alone it is on for neither, and a run says so.
+        let by_name = [McpChoice {
+            repo: String::new(),
+            ..on[0].clone()
+        }];
+        for (repo, tree) in [("acme/app", &app), ("acme/site", &site)] {
+            assert_eq!(
+                run(repo, tree, &by_name),
+                (false, om::PROJECT_NOT_USED_WHY.into())
+            );
+        }
+        // Off by name, then on for one.
+        let mut both = Vec::new();
+        McpChoice {
+            server: "srv".into(),
+            ..Default::default()
+        }
+        .put_in(&mut both);
+        assert!(!run("acme/app", &app, &both).0);
+        on[0].put_in(&mut both);
+        assert!(run("acme/app", &app, &both).0);
+        assert_eq!(
+            run("acme/site", &site, &both),
+            (false, "you turned it off".into())
+        );
+        // A yes from a listing holds for what it had, not for one made
+        // since.
+        write(
+            &app.join(".mcp.json"),
+            &json!({"mcpServers": {"srv": {"command": "two"}}}),
+        );
+        list(&[]);
+        assert!(!run("acme/app", &app, &on).0);
+        let mut inv = inventory_at(&pc, &clones, &[], &OwnMcpPolicy::default(), &[], &|_| None);
+        mark(&mut inv, &left_out(&pc, &clones, &on));
+        let row = |repo: &str| {
+            let mut all = inv.servers.iter();
+            all.find(|s| s.name == "srv" && s.repo.eq_ignore_ascii_case(repo))
+                .unwrap()
+        };
+        assert_eq!(row("acme/app").left_out, om::APPROVE_AGAIN_WHY);
+        assert_eq!(row("acme/site").left_out, "");
+        let again = [McpChoice {
+            look: row("acme/app").look.clone(),
+            ..on[0].clone()
+        }];
+        assert!(run("acme/app", &app, &again).0);
+        // On this machine too, a yes is for one repository.
+        record_yes(&pc, &clones, &yes("srv")).unwrap();
+        let k = load_record().unwrap().known;
+        assert!(!k[&bound_key("acme/app", "srv")].approved.is_empty());
+        assert!(k[&bound_key("acme/site", "srv")].approved.is_empty());
+    }
+
+    #[test]
+    fn a_command_turns_on_the_server_it_can_only_mean() {
+        let srv = |name: &str, scope: McpScope, repo: &str| {
+            let e = Entry {
+                name: name.into(),
+                scope,
+                repo: repo.into(),
+                config: json!({"command": "node"}),
+                approved: None,
+            };
+            server_of(&e, None, &[], repo)
+        };
+        let all = [
+            srv("docs", McpScope::User, ""),
+            srv("docs", McpScope::Project, "larkspur/checkout"),
+            srv("tokens", McpScope::Project, "larkspur/checkout"),
+            srv("orders", McpScope::Project, "larkspur/checkout"),
+            srv("orders", McpScope::Project, "larkspur/mail"),
+        ];
+        let repo = |name: &str, r: Option<&str>| to_turn_on(&all, name, r).map(|c| c.repo);
+        assert_eq!(repo("docs", None).unwrap(), "");
+        assert_eq!(repo("tokens", None).unwrap(), "larkspur/checkout");
+        assert_eq!(
+            repo("docs", Some("Larkspur/Checkout")).unwrap(),
+            "larkspur/checkout"
+        );
+        assert_eq!(repo("nowhere", None).unwrap(), "");
+        let which = repo("orders", None).unwrap_err();
+        for r in ["larkspur/checkout", "larkspur/mail"] {
+            assert!(which.contains(&format!("--repo {r}")), "{which}");
+        }
+        assert!(repo("tokens", Some("larkspur/mail")).is_err());
+        // A server that gave the choice back without its repository.
+        let sent = [to_turn_on(&all, "tokens", None).unwrap()];
+        assert!(kept_by_server(&sent, &sent).is_ok());
+        let plain = [McpChoice {
+            repo: String::new(),
+            ..sent[0].clone()
+        }];
+        assert!(kept_by_server(&sent, &plain).is_err());
     }
 
     #[test]
@@ -3057,18 +3367,18 @@ mod tests {
         let clones = [("acme/app".to_string(), clone.clone())];
         let run = || on_run(&home, &clone, &run_dir, &clone);
         assert!(!run().0);
-        record_yes(&pc, &clones, &["other"]).unwrap();
+        record_yes(&pc, &clones, &yes("other")).unwrap();
         assert!(!run().0, "a yes to another server is not one to this");
-        record_yes(&pc, &clones, &["srv"]).unwrap();
+        record_yes(&pc, &clones, &yes("srv")).unwrap();
         assert!(run().0);
         // Changed: out, until a new yes.
         write(&clone.join(".mcp.json"), &config("two"));
         assert_eq!(run().2, changed(".mcp.json"));
-        record_yes(&pc, &clones, &["srv"]).unwrap();
+        record_yes(&pc, &clones, &yes("srv")).unwrap();
         assert!(run().0);
         // It also mends a record that didn't read, for what it names only.
         std::fs::write(bound_path(), b"not json").unwrap();
-        record_yes(&pc, &clones, &["srv"]).unwrap();
+        record_yes(&pc, &clones, &yes("srv")).unwrap();
         assert!(run().0 && load_record().unwrap().ask_all);
     }
 
@@ -3140,7 +3450,7 @@ mod tests {
             (false, om::APPROVE_AGAIN_WHY.into())
         );
         let clones = [("acme/app".to_string(), clone.clone())];
-        record_yes(&PersonClaude::in_home(&home), &clones, &["srv"]).unwrap();
+        record_yes(&PersonClaude::in_home(&home), &clones, &yes("srv")).unwrap();
         assert!(plain_run(&home, &clone, &run_dir).0);
     }
 
@@ -3214,7 +3524,7 @@ mod tests {
         let pc = PersonClaude::in_home(&home);
         let clones = [("acme/app".to_string(), clone.clone())];
         let asked = now_ms();
-        record_yes(&pc, &clones, &["srv"]).unwrap();
+        record_yes(&pc, &clones, &yes("srv")).unwrap();
         write(&clone.join(".mcp.json"), &config("two"));
         record_unapproved(&pc, &clones, &choice(false), asked).unwrap();
         assert_eq!(
@@ -3222,7 +3532,7 @@ mod tests {
             changed(".mcp.json")
         );
         let waits = waiting(&pc, &clones, &choice(true), asked);
-        assert_eq!(waits["srv"], changed(".mcp.json"));
+        assert_eq!(waits[&bound_key("acme/app", "srv")], changed(".mcp.json"));
         write(&clone.join(".mcp.json"), &config("one"));
         assert!(on_run(&home, &clone, &run_dir, &clone).0);
         assert!(waiting(&pc, &clones, &choice(true), asked).is_empty());
@@ -3377,7 +3687,7 @@ mod tests {
         let config = |cmd: &str| json!({"mcpServers": {"srv": {"command": cmd}}});
         let (home, clone, run_dir) = run_fixture(&t.0, config("one"));
         let clones = [("acme/app".to_string(), clone.clone())];
-        record_yes(&PersonClaude::in_home(&home), &clones, &["srv"]).unwrap();
+        record_yes(&PersonClaude::in_home(&home), &clones, &yes("srv")).unwrap();
         let tree = t.0.join("tree");
         std::fs::create_dir_all(&tree).unwrap();
         write(&tree.join(".mcp.json"), &config("two"));
@@ -3456,7 +3766,7 @@ mod tests {
         approve(&home, &copy, true);
         see(&home, &copy, &[]);
         let clones = [("acme/app".to_string(), copy)];
-        record_yes(&PersonClaude::in_home(&home), &clones, &["srv"]).unwrap();
+        record_yes(&PersonClaude::in_home(&home), &clones, &yes("srv")).unwrap();
         assert!(load_record().unwrap().known.is_empty());
     }
 
@@ -3481,7 +3791,7 @@ mod tests {
         let pc = PersonClaude::in_home(&home);
         let clones = [("acme/app".to_string(), clone.clone())];
         assert!(record_unapproved(&pc, &clones, &[], now_ms()).is_err());
-        assert!(record_yes(&pc, &clones, &["srv"]).is_err());
+        assert!(record_yes(&pc, &clones, &yes("srv")).is_err());
         assert!(!run().0);
         std::fs::remove_dir_all(bound_path()).unwrap();
         // The record doesn't read: asked again from then on.
@@ -3741,6 +4051,7 @@ mod tests {
         let choices = [McpChoice {
             server: "design-tokens".into(),
             on: false,
+            ..Default::default()
         }];
         let r = for_run_at(
             &PersonClaude::in_home(&home),
@@ -3984,6 +4295,7 @@ mod tests {
         let on = [McpChoice {
             server: "orders-db".into(),
             on: true,
+            ..Default::default()
         }];
         let r = run(&on, &[], true);
         assert!(r.allow.contains(&"mcp__orders-db__read".to_string()));
@@ -4067,6 +4379,7 @@ mod tests {
                 choices: &[McpChoice {
                     server: "aws-billing".into(),
                     on: true,
+                    ..Default::default()
                 }],
                 always: &[],
                 owners_ticket: true,
@@ -4352,6 +4665,8 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 why: om::ACCOUNT_WHY.into(),
                 label: "Google Drive".into(),
                 state: None,
+                left_out: String::new(),
+                look: String::new(),
             }
         );
         assert!(!connector_server(&c("Gmail", false)).default_on);
@@ -4490,6 +4805,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
         let choices = [McpChoice {
             server: "claude_ai_Google_Drive".into(),
             on: false,
+            ..Default::default()
         }];
         let always = [AllowedTool {
             server: "claude_ai_Notion".into(),
@@ -4559,6 +4875,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
             .map(|c| McpChoice {
                 server: om::connector_name(&c.label),
                 on: false,
+                ..Default::default()
             })
             .collect();
         let policy = OwnMcpPolicy::default();
@@ -4613,6 +4930,9 @@ tracker: tracker-mcp --stdio - ✔ Connected
         std::fs::create_dir_all(&run_dir).unwrap();
         let env = |k: &str| (k == "PATH").then(|| "/usr/bin".to_string());
         let run = || {
+            // As Your machine sends it: from what was listed last.
+            let known = load_record().unwrap_or_default().known;
+            let k = known.get(&bound_key("larkspur/checkout", "unapproved"));
             for_run_at(
                 &pc,
                 &RunInput {
@@ -4623,6 +4943,8 @@ tracker: tracker-mcp --stdio - ✔ Connected
                     choices: &[McpChoice {
                         server: "unapproved".into(),
                         on: true,
+                        repo: "larkspur/checkout".into(),
+                        look: k.map(|k| k.look.clone()).unwrap_or_default(),
                     }],
                     always: &[],
                     owners_ticket: true,
@@ -4706,6 +5028,8 @@ tracker: tracker-mcp --stdio - ✔ Connected
                     why: "all 4 tools are marked read only".into(),
                     label: String::new(),
                     state: None,
+                    left_out: String::new(),
+                    look: String::new(),
                 },
                 OwnServer {
                     name: "orders-db".into(),
@@ -4718,6 +5042,8 @@ tracker: tracker-mcp --stdio - ✔ Connected
                     why: "it looks like a database that can change live data".into(),
                     label: String::new(),
                     state: None,
+                    left_out: String::new(),
+                    look: String::new(),
                 },
             ],
         };
@@ -4739,6 +5065,8 @@ tracker: tracker-mcp --stdio - ✔ Connected
             &[McpChoice {
                 server: "orders-db".into(),
                 on: true,
+                repo: "larkspur/checkout".into(),
+                ..Default::default()
             }],
             &OwnMcpPolicy::default(),
         );
