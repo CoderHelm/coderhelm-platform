@@ -12,14 +12,21 @@
 //! Now every write CoderHelm commits to a branch is held against the
 //! commits people made on it ([`PersonEdit`], read from each commit's
 //! patch). A change that takes out a line a person added, or puts back a
-//! line a person removed, is not committed ([`guard`]): that part of the
-//! file keeps the person's version, the rest of the write goes through,
-//! and the pull request gets one short note that says what CoderHelm
-//! disagrees with and asks the person ([`note`]). The person's work wins
-//! until they answer; a round a person asked for is their answer.
+//! line a person removed, is not committed ([`guard`]), the coder reads
+//! every line in its way, and the pull request gets one short note that
+//! says what CoderHelm disagrees with and asks the person ([`note`]). The
+//! person's work wins until they answer; a round a person asked for is
+//! their answer.
 //!
-//! Lines that carry no meaning on their own (`}`, `});`, blank lines) are
-//! never counted: they appear everywhere and would block every edit.
+//! A write is committed whole or not at all. Committing the part that
+//! undid nothing left a person's old line in the middle of a rewritten
+//! block: a file nobody wrote, which didn't parse, which the coder was told
+//! had been written as it asked, and which the next rounds then repaired
+//! and broke again.
+//!
+//! Lines that carry no meaning on their own (`}`, `return null;`, blank
+//! lines) and imports are never counted: they appear everywhere and would
+//! block every edit.
 
 use std::collections::HashSet;
 
@@ -99,11 +106,79 @@ pub fn patch_lines(patch: &str) -> (Vec<String>, Vec<String>) {
     (added, removed)
 }
 
-/// Whether a line means something on its own: at least three letters or
-/// digits once trimmed. Braces, blank lines and lone punctuation are in
-/// every file and never mark whose a change is.
+/// Words every file is full of: a line with nothing else in it
+/// (`return null;`, `import {`, `<div`) says nothing about whose it is.
+const COMMON_WORDS: &[&str] = &[
+    "async",
+    "await",
+    "break",
+    "case",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "def",
+    "div",
+    "elif",
+    "else",
+    "end",
+    "export",
+    "false",
+    "finally",
+    "for",
+    "from",
+    "function",
+    "import",
+    "let",
+    "mut",
+    "new",
+    "nil",
+    "none",
+    "null",
+    "pass",
+    "pub",
+    "return",
+    "self",
+    "span",
+    "static",
+    "super",
+    "switch",
+    "then",
+    "this",
+    "true",
+    "try",
+    "undefined",
+    "use",
+    "var",
+    "void",
+    "while",
+];
+
+/// Whether a line means something on its own: it holds a word or number of
+/// at least three letters or digits that isn't one of [`COMMON_WORDS`].
+/// Braces, blank lines and lone keywords are in every file and never mark
+/// whose a change is.
 pub fn significant(line: &str) -> bool {
-    line.trim().chars().filter(|c| c.is_alphanumeric()).count() >= 3
+    line.split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.chars().count() >= 3 && !COMMON_WORDS.contains(&w.to_ascii_lowercase().as_str()))
+}
+
+/// A line that only brings a name in. What a file imports follows the code
+/// under it, so changing one is never undoing a person's work: what they
+/// wrote with it is held by its own lines.
+fn is_import(line: &str) -> bool {
+    let l = line.trim();
+    [
+        "import ", "from ", "use ", "#include", "require ", "require(",
+    ]
+    .iter()
+    .any(|p| l.starts_with(p))
+        || (l.contains("= require(") && l.starts_with("const "))
+}
+
+/// Whether a person's line is held at all.
+fn counts(line: &str) -> bool {
+    significant(line) && !is_import(line)
 }
 
 fn key(line: &str) -> String {
@@ -155,80 +230,6 @@ impl Kept {
     }
 }
 
-/// A write held against the people's edits of its file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Guarded {
-    /// What may be committed: the proposed content with every part that
-    /// would undo a person's change put back as it is now.
-    pub content: String,
-    /// What was kept as the person had it.
-    pub kept: Vec<Kept>,
-}
-
-/// One step of a line diff from `a` to `b`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Op {
-    Same(usize),
-    Del(usize),
-    Ins(usize),
-}
-
-/// Cells of the longest-common-subsequence table above which the middle of
-/// a file is treated as one replaced block (a whole-file rewrite).
-const MAX_CELLS: usize = 4_000_000;
-
-/// The line diff from `a` to `b`: a shared start and end, and the longest
-/// common subsequence of what lies between.
-fn diff(a: &[&str], b: &[&str]) -> Vec<Op> {
-    let mut pre = 0;
-    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
-        pre += 1;
-    }
-    let mut suf = 0;
-    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf]
-    {
-        suf += 1;
-    }
-    let (am, bm) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
-    let mut ops: Vec<Op> = (0..pre).map(Op::Same).collect();
-    let (n, m) = (am.len(), bm.len());
-    if n.saturating_mul(m) > MAX_CELLS {
-        ops.extend((0..n).map(|i| Op::Del(pre + i)));
-        ops.extend((0..m).map(|j| Op::Ins(pre + j)));
-    } else {
-        // lcs[i][j]: the longest common subsequence of am[i..] and bm[j..].
-        let w = m + 1;
-        let mut lcs = vec![0u32; (n + 1) * w];
-        for i in (0..n).rev() {
-            for j in (0..m).rev() {
-                lcs[i * w + j] = if am[i] == bm[j] {
-                    lcs[(i + 1) * w + j + 1] + 1
-                } else {
-                    lcs[(i + 1) * w + j].max(lcs[i * w + j + 1])
-                };
-            }
-        }
-        let (mut i, mut j) = (0, 0);
-        while i < n && j < m {
-            if am[i] == bm[j] {
-                ops.push(Op::Same(pre + i));
-                i += 1;
-                j += 1;
-            } else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] {
-                ops.push(Op::Del(pre + i));
-                i += 1;
-            } else {
-                ops.push(Op::Ins(pre + j));
-                j += 1;
-            }
-        }
-        ops.extend((i..n).map(|i| Op::Del(pre + i)));
-        ops.extend((j..m).map(|j| Op::Ins(pre + j)));
-    }
-    ops.extend((0..suf).map(|k| Op::Same(a.len() - suf + k)));
-    ops
-}
-
 /// The person's lines of `path`: what they added that is still meant to be
 /// there, and what they removed.
 struct Theirs<'a> {
@@ -244,13 +245,13 @@ fn theirs<'a>(path: &str, edits: &'a [PersonEdit]) -> Theirs<'a> {
     for e in edits.iter().filter(|e| e.path == path) {
         let added: HashSet<String> = e.added.iter().map(|l| key(l)).collect();
         let removed: HashSet<String> = e.removed.iter().map(|l| key(l)).collect();
-        for l in e.added.iter().filter(|l| significant(l)) {
+        for l in e.added.iter().filter(|l| counts(l)) {
             // A line moved within the commit is neither added nor removed.
             if !removed.contains(&key(l)) {
                 t.added.push((key(l), e));
             }
         }
-        for l in e.removed.iter().filter(|l| significant(l)) {
+        for l in e.removed.iter().filter(|l| counts(l)) {
             if !added.contains(&key(l)) {
                 t.removed.push((key(l), e));
             }
@@ -259,112 +260,85 @@ fn theirs<'a>(path: &str, edits: &'a [PersonEdit]) -> Theirs<'a> {
     t
 }
 
-/// Holds a write of `proposed` over `current` (what the branch has now;
-/// `None` when the file doesn't exist) against the people's `edits`.
-/// A line a person added that the change would take out stays, and a line
-/// a person removed that the change would put back stays out; every other
-/// line is the proposed content. A write over a file no person touched is unchanged.
-pub fn guard(path: &str, current: Option<&str>, proposed: &str, edits: &[PersonEdit]) -> Guarded {
-    let t = theirs(path, edits);
-    if t.added.is_empty() && t.removed.is_empty() {
-        return Guarded {
-            content: proposed.to_string(),
-            kept: Vec::new(),
-        };
-    }
-    let cur = current.unwrap_or("");
-    let a: Vec<&str> = cur.split_inclusive('\n').collect();
-    let b: Vec<&str> = proposed.split_inclusive('\n').collect();
-    // Compared without line endings and indentation, so a re-indent or a
-    // missing final newline is not a different line.
-    let ak: Vec<String> = a.iter().map(|l| key(l)).collect();
-    let bk: Vec<String> = b.iter().map(|l| key(l)).collect();
-    let ar: Vec<&str> = ak.iter().map(String::as_str).collect();
-    let br: Vec<&str> = bk.iter().map(String::as_str).collect();
-    let ops = diff(&ar, &br);
+/// The most lines a formatter is read to have broken one line into.
+const MAX_WRAP: usize = 16;
 
-    let mut out = String::with_capacity(proposed.len());
-    let mut kept: Vec<Kept> = Vec::new();
-    let mut k = 0;
-    while k < ops.len() {
-        if let Op::Same(i) = ops[k] {
-            // Same once trimmed: the proposed line keeps its new indentation
-            // only when nothing around it was kept back; taking the
-            // current one is always safe and changes no meaning.
-            out.push_str(a[i]);
-            k += 1;
-            continue;
+/// `text` with no whitespace and no trailing comma before a closing
+/// bracket: what stays the same when a formatter breaks a line up.
+fn squash(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        if matches!(c, ')' | ']' | '}') && out.ends_with(',') {
+            out.pop();
         }
-        // One block of changes: every delete and insert up to the next
-        // shared line, decided line by line in their order.
-        let start = k;
-        while k < ops.len() && !matches!(ops[k], Op::Same(_)) {
-            k += 1;
-        }
-        let block = &ops[start..k];
-        let inserted: HashSet<&str> = block
-            .iter()
-            .filter_map(|o| match o {
-                Op::Ins(j) => Some(br[*j]),
-                _ => None,
-            })
-            .collect();
-        let deleted: HashSet<&str> = block
-            .iter()
-            .filter_map(|o| match o {
-                Op::Del(i) => Some(ar[*i]),
-                _ => None,
-            })
-            .collect();
-        for op in block {
-            match *op {
-                Op::Del(i) => {
-                    let line = ar[i];
-                    let theirs = (!inserted.contains(line))
-                        .then(|| t.added.iter().find(|(l, _)| l == line))
-                        .flatten();
-                    // Their line stays where it is.
-                    if let Some((_, e)) = theirs {
-                        out.push_str(a[i]);
-                        kept.push(Kept {
-                            path: path.to_string(),
-                            sha: e.sha.clone(),
-                            author: e.author.clone(),
-                            undo: Undo::RemovesTheirLine,
-                            line: line.to_string(),
-                        });
-                    }
-                }
-                Op::Ins(j) => {
-                    let line = br[j];
-                    let theirs = (!deleted.contains(line))
-                        .then(|| t.removed.iter().find(|(l, _)| l == line))
-                        .flatten();
-                    match theirs {
-                        // What they removed stays out.
-                        Some((_, e)) => kept.push(Kept {
-                            path: path.to_string(),
-                            sha: e.sha.clone(),
-                            author: e.author.clone(),
-                            undo: Undo::RestoresWhatTheyRemoved,
-                            line: line.to_string(),
-                        }),
-                        None => out.push_str(b[j]),
-                    }
-                }
-                Op::Same(_) => {}
+        out.push(c);
+    }
+    out
+}
+
+/// Whether `line` is in `lines` broken over several of them.
+fn wrapped_in(line: &str, lines: &[String]) -> bool {
+    let want = squash(line);
+    (0..lines.len()).any(|i| {
+        let mut run = String::new();
+        for l in lines.iter().skip(i).take(MAX_WRAP) {
+            run.push_str(l);
+            let got = squash(&run);
+            if got == want {
+                return true;
+            }
+            if got.len() > want.len() + 1 {
+                return false;
             }
         }
+        false
+    })
+}
+
+/// What a write of `proposed` over `current` (what the branch has now;
+/// `None` when the file doesn't exist) would undo of the people's `edits`.
+/// Empty: the write may go through exactly as proposed. Otherwise none of
+/// it may: the write is one piece of work, and a file made of half of it
+/// and half of what was there is neither (a person's old line inside a
+/// rewritten block doesn't even parse).
+///
+/// A line a person added is undone when the file had it and no longer
+/// does, and a line they removed when the file didn't have it and now
+/// does. A line that moved, was broken up by a formatter, or still stands
+/// elsewhere in the file isn't undone.
+pub fn guard(path: &str, current: Option<&str>, proposed: &str, edits: &[PersonEdit]) -> Vec<Kept> {
+    let t = theirs(path, edits);
+    if t.added.is_empty() && t.removed.is_empty() {
+        return Vec::new();
     }
-    if kept.is_empty() {
-        // Nothing kept back: the write is exactly what was proposed
-        // (indentation and line endings included).
-        return Guarded {
-            content: proposed.to_string(),
-            kept,
-        };
+    let keys = |text: &str| -> Vec<String> { text.lines().map(key).collect() };
+    let after = keys(proposed);
+    let had: HashSet<String> = keys(current.unwrap_or("")).into_iter().collect();
+    let has: HashSet<&str> = after.iter().map(String::as_str).collect();
+    let mut seen: HashSet<(String, Undo)> = HashSet::new();
+    let mut kept = Vec::new();
+    let mut keep = |line: &str, e: &PersonEdit, undo: Undo| {
+        if seen.insert((line.to_string(), undo)) {
+            kept.push(Kept {
+                path: path.to_string(),
+                sha: e.sha.clone(),
+                author: e.author.clone(),
+                undo,
+                line: line.to_string(),
+            });
+        }
+    };
+    for (l, e) in &t.added {
+        if had.contains(l) && !has.contains(l.as_str()) && !wrapped_in(l, &after) {
+            keep(l, e, Undo::RemovesTheirLine);
+        }
     }
-    Guarded { content: out, kept }
+    for (l, e) in &t.removed {
+        if !had.contains(l) && has.contains(l.as_str()) {
+            keep(l, e, Undo::RestoresWhatTheyRemoved);
+        }
+    }
+    kept
 }
 
 /// Holds deleting `path` (content `current`) against the people's edits:
@@ -415,14 +389,28 @@ pub fn note(kept: &[Kept]) -> String {
     out
 }
 
-/// What the coder reads when every part of its write was kept back: what
-/// it would have undone, and what to do instead.
+/// The most lines a refusal names: the coder has to see every one it must
+/// leave alone, or it finds them out one refused write at a time.
+const MAX_REFUSED: usize = 20;
+
+/// What the coder reads when its write would undo a person's change:
+/// nothing of it was written, every line in the way, and what to do.
 pub fn refusal(kept: &[Kept]) -> String {
+    let mut lines: Vec<String> = kept
+        .iter()
+        .take(MAX_REFUSED)
+        .map(|k| format!("- {}", k.sentence()))
+        .collect();
+    if kept.len() > MAX_REFUSED {
+        lines.push(format!("- and {} more", kept.len() - MAX_REFUSED));
+    }
     format!(
-        "Not committed: this change would undo a person's commit on this branch. {}. \
-         Their version stays. Make your change around their lines; if you think their change \
-         is wrong, say why in your Evidence, and the pull request asks them.",
-        listed(kept).join("; ")
+        "Not committed: this change would undo a person's commit on this branch. Nothing of it \
+         was written, so every file in it is as it was before.\n{}\n\
+         Their version stays, and the same change is refused every time. Write yours again with \
+         those lines left as they are; if you think their change is wrong, say why in your \
+         Evidence, and the pull request asks them.",
+        lines.join("\n")
     )
 }
 
@@ -479,13 +467,11 @@ mod tests {
 
     #[test]
     fn a_file_no_person_touched_is_written_as_proposed() {
-        let g = guard("a.ts", Some("one\ntwo\n"), "one\nthree\n", &[]);
-        assert_eq!(g.content, "one\nthree\n");
-        assert!(g.kept.is_empty());
+        assert!(guard("a.ts", Some("one\ntwo\n"), "one\nthree\n", &[]).is_empty());
     }
 
     #[test]
-    fn putting_back_a_removed_assertion_is_kept_out_and_the_rest_goes_through() {
+    fn putting_back_a_removed_assertion_refuses_the_write() {
         // The person took a failing assertion out and fixed a selector.
         let person = edit(
             "e2e/tests/signup.spec.ts",
@@ -501,10 +487,9 @@ mod tests {
             proposed,
             &[person],
         );
-        assert!(!g.content.contains("name: 'Price'"), "{}", g.content);
-        assert!(g.content.contains("const timeout = 5000;"));
-        assert_eq!(g.kept.len(), 1);
-        assert_eq!(g.kept[0].undo, Undo::RestoresWhatTheyRemoved);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].undo, Undo::RestoresWhatTheyRemoved);
+        assert!(g[0].line.contains("name: 'Price'"));
     }
 
     #[test]
@@ -516,16 +501,15 @@ mod tests {
         let current = "export const a = 1;\nexport const fixedByPerson = true;\n";
         let proposed = "export const a = 2;\n";
         let g = guard("src/a.ts", Some(current), proposed, &[person]);
-        assert!(g.content.contains("fixedByPerson"));
-        assert_eq!(g.kept[0].undo, Undo::RemovesTheirLine);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].undo, Undo::RemovesTheirLine);
     }
 
     #[test]
     fn braces_and_blank_lines_never_count() {
         let person = edit("src/a.ts", "@@ -1 +1,3 @@\n+}\n+\n+});\n");
         let g = guard("src/a.ts", Some("x\n}\n\n});\n"), "x\n", &[person]);
-        assert!(g.kept.is_empty());
-        assert_eq!(g.content, "x\n");
+        assert!(g.is_empty());
     }
 
     #[test]
@@ -537,7 +521,77 @@ mod tests {
             "    callThePersonsFix();\n",
             &[person],
         );
-        assert!(g.kept.is_empty());
+        assert!(g.is_empty());
+    }
+
+    #[test]
+    fn a_line_that_moved_was_wrapped_or_stands_elsewhere_is_not_undone() {
+        let person = edit(
+            "src/a.ts",
+            "@@ -1,2 +1,2 @@\n-  retries: 3,\n+  sendTheReceipt(order, customer);\n",
+        );
+        let current = "start();\n  sendTheReceipt(order, customer);\nstop();\n  retries: 3,\n";
+        for proposed in [
+            "start();\nstop();\n  sendTheReceipt(order, customer);\n",
+            "start();\n  sendTheReceipt(\n    order,\n    customer,\n  );\nstop();\n",
+            // The file still has the line they took out of another place.
+            "  sendTheReceipt(order, customer);\n  retries: 3,\n  retries: 3,\n",
+        ] {
+            let g = guard(
+                "src/a.ts",
+                Some(current),
+                proposed,
+                std::slice::from_ref(&person),
+            );
+            assert!(g.is_empty(), "{proposed}: {g:?}");
+        }
+        // A changed value, or the line commented out, is a change to it.
+        for proposed in [
+            "start();\n  sendTheReceipt(order, customers);\n",
+            "start();\n  // sendTheReceipt(order, customer);\n",
+        ] {
+            let g = guard(
+                "src/a.ts",
+                Some(current),
+                proposed,
+                std::slice::from_ref(&person),
+            );
+            assert_eq!(g.len(), 1, "{proposed}");
+        }
+    }
+
+    #[test]
+    fn imports_and_lone_keywords_belong_to_nobody() {
+        let person = edit(
+            "src/a.test.tsx",
+            "@@ -1,4 +1,4 @@\n-import { render, screen } from \"@testing-library/react\";\n+import { describe, expect, it } from \"vitest\";\n+    return null;\n+<div\n",
+        );
+        let current = "import { describe, expect, it } from \"vitest\";\n    return null;\n<div\n";
+        let proposed = "import { render, screen } from \"@testing-library/react\";\nimport { describe, expect, it, vi } from \"vitest\";\n";
+        assert!(guard("src/a.test.tsx", Some(current), proposed, &[person]).is_empty());
+    }
+
+    #[test]
+    fn a_refusal_names_every_line_in_the_way_and_says_nothing_was_written() {
+        let person = edit(
+            "src/a.ts",
+            "@@ -1 +1,3 @@\n+const firstOfTheirs = 1;\n+const secondOfTheirs = 2;\n+const thirdOfTheirs = 3;\n",
+        );
+        let g = guard(
+            "src/a.ts",
+            Some("const firstOfTheirs = 1;\nconst secondOfTheirs = 2;\nconst thirdOfTheirs = 3;\n"),
+            "const mine = 1;\n",
+            &[person],
+        );
+        let why = refusal(&g);
+        for l in [
+            "firstOfTheirs",
+            "secondOfTheirs",
+            "thirdOfTheirs",
+            "Nothing of it was written",
+        ] {
+            assert!(why.contains(l), "{l}: {why}");
+        }
     }
 
     #[test]

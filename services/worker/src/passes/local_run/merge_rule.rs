@@ -27,6 +27,14 @@ pub(crate) struct Facts {
     pub person_writes: bool,
     /// Logins whose latest review approves.
     pub approved_by: Vec<String>,
+    /// Checks that ran only on the machine: no CI job covers them.
+    pub only_there: Vec<String>,
+    /// Checks that failed there and no CI job runs: nothing else says they
+    /// pass.
+    pub failed_there: Vec<String>,
+    /// The repository's CI runs some of what the machine checked, and none
+    /// of its checks has passed on this commit.
+    pub ci_silent: bool,
 }
 
 /// `None`: CoderHelm may merge as for any pull request. `Some(line)`: the
@@ -45,6 +53,19 @@ pub(crate) fn holds(f: &Facts) -> Option<String> {
             )
         });
     }
+    if !f.failed_there.is_empty() {
+        return Some(format!(
+            "{} failed on {}'s machine and no CI job here runs it; a person merges this one.",
+            f.failed_there.join(", "),
+            f.person_name
+        ));
+    }
+    if f.ci_silent {
+        return Some(format!(
+            "Waiting for this repository's CI to pass on this commit: {}'s machine checked it, and CI decides.",
+            f.person_name
+        ));
+    }
     if !f.person_writes {
         return Some(format!(
             "{} can't write to this repository now; a person with write access merges this one.",
@@ -55,6 +76,13 @@ pub(crate) fn holds(f: &Facts) -> Option<String> {
         .approved_by
         .iter()
         .any(|l| !l.eq_ignore_ascii_case(&f.person_login) && !l.is_empty());
+    if !other && !f.only_there.is_empty() {
+        return Some(format!(
+            "No CI job here checks {}, which ran only on {}'s machine. Needs a review from someone else before merge.",
+            f.only_there.join(", "),
+            f.person_name
+        ));
+    }
     if !other {
         return Some(format!(
             "Needs a review from someone other than {} before merge.",
@@ -66,6 +94,7 @@ pub(crate) fn holds(f: &Facts) -> Option<String> {
 
 /// The rule for the run behind pull request `number`, read now. `None`
 /// for a pull request no local run wrote.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn check(
     state: &WorkerState,
     github: &GitHubClient,
@@ -74,6 +103,7 @@ pub(crate) async fn check(
     repo: &str,
     number: u64,
     approved_by: &[String],
+    ci_passed: bool,
 ) -> Option<String> {
     let run_id =
         crate::passes::review_pr::lookup_run_by_pr(state, team, owner, repo, number).await?;
@@ -123,7 +153,25 @@ pub(crate) async fn check(
                 .copied()
         })
         .unwrap_or(false);
+    // The repository's CI decides the rest: `await_merge` comes here only
+    // with no check red or running, and `ci_passed` says one of them passed.
+    let there =
+        super::machine_checks::load_in(state, team, &run_id, &format!("{owner}/{repo}")).await;
+    let outside = |failed: bool| -> Vec<String> {
+        there
+            .iter()
+            .flat_map(|k| k.recheck.outside_ci())
+            .filter(|s| s.failed() == failed)
+            .map(|s| s.label.clone())
+            .collect()
+    };
     holds(&Facts {
+        ci_silent: !ci_passed
+            && there
+                .iter()
+                .any(|k| k.recheck.steps.iter().any(|s| s.in_ci)),
+        only_there: outside(false),
+        failed_there: outside(true),
         local,
         hold,
         hold_line: rec
@@ -201,5 +249,40 @@ mod tests {
             holds(&f).as_deref(),
             Some("A test was skipped in src/cart/total.test.ts. A person merges this one.")
         );
+    }
+
+    /// The repository's CI decides. What it doesn't check needs a person: an
+    /// approval when it passed on the machine, the merge itself when it
+    /// failed there.
+    #[test]
+    fn a_check_no_ci_covers_needs_a_person() {
+        let alone = Facts {
+            only_there: vec!["lint".into()],
+            ..facts()
+        };
+        assert_eq!(holds(&alone), None, "someone else approved it");
+        let nobody = Facts {
+            approved_by: vec![],
+            ..alone
+        };
+        assert!(holds(&nobody)
+            .unwrap()
+            .starts_with("No CI job here checks lint"));
+        let red = Facts {
+            failed_there: vec!["lint".into()],
+            ..facts()
+        };
+        assert!(holds(&red).unwrap().ends_with("a person merges this one."));
+    }
+
+    /// A machine's result is never a CI pass: with no check reported on the
+    /// commit, nothing merges, whoever approved it.
+    #[test]
+    fn nothing_merges_before_ci_passes_on_the_commit() {
+        let f = Facts {
+            ci_silent: true,
+            ..facts()
+        };
+        assert!(holds(&f).unwrap().contains("CI to pass on this commit"));
     }
 }

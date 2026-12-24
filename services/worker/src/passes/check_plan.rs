@@ -77,6 +77,41 @@ impl Repo {
         rv::plan(&self.tree, changed, &self.workflows, &|p| self.read(p))
     }
 
+    /// Adds to `plan` the install of each package folder in `dirs` it doesn't
+    /// install yet. CI's lint runs in every package it covers, not only the
+    /// changed one: without its packages, the linter isn't there to start.
+    pub fn add_installs(&self, plan: &mut Plan, dirs: &[String]) {
+        for dir in dirs {
+            let manifest = rv::join(dir, "package.json");
+            let Some(pkg) =
+                test_package::package_of(&self.tree, &manifest, &|p: &str| self.read(p))
+            else {
+                continue;
+            };
+            let at = test_package::install_dir(&pkg);
+            let shown = rv::shown_dir(&at);
+            if plan
+                .steps
+                .iter()
+                .any(|s| s.kind == Kind::Install && s.dir == shown)
+            {
+                continue;
+            }
+            let Some(cmd) = rv::in_dir(&at, &test_package::install_cmd(&pkg)) else {
+                continue;
+            };
+            let mut deps = vec![manifest];
+            deps.extend(pkg.lockfile.clone());
+            plan.steps.push(rv::Step {
+                kind: Kind::Install,
+                dir: shown,
+                cmd,
+                needs: None,
+                deps,
+            });
+        }
+    }
+
     /// [`Self::plan`] with each changed Node package's whole unit suite
     /// added, through its own `test` script: a dependency bump reaches
     /// every caller, not only a changed test.
@@ -275,6 +310,24 @@ pub async fn read(
         }
     }
     Some(plan)
+}
+
+/// [`Repo::add_installs`] for the folders CI's own `steps` run in, read at
+/// `git_ref`. The plan is left as it is when the repository can't be read.
+pub async fn install_for(
+    github: &GitHubClient,
+    (owner, repo, git_ref): (&str, &str, &str),
+    plan: &mut Plan,
+    steps: &[checks::Step],
+) {
+    let dirs = checks::node_dirs(steps);
+    if dirs.is_empty() {
+        return;
+    }
+    let manifests: Vec<String> = dirs.iter().map(|d| rv::join(d, "package.json")).collect();
+    if let Some(r) = Repo::load(github, owner, repo, git_ref, &manifests).await {
+        r.add_installs(plan, &dirs);
+    }
 }
 
 /// The plan's steps as sandbox check steps, in order.
@@ -721,6 +774,54 @@ mod tests {
         );
         assert_eq!(r.ci_test_line("e2e"), None);
         assert_eq!(r.ci_test_line(""), None);
+    }
+
+    #[test]
+    fn every_folder_the_ci_lint_runs_in_is_installed_once() {
+        let r = repo(
+            &[
+                ("package.json", "{}"),
+                ("pnpm-lock.yaml", ""),
+                ("pnpm-workspace.yaml", "packages:\n  - apps/*\n"),
+                (
+                    "apps/web/package.json",
+                    "{\"scripts\":{\"lint\":\"eslint .\"}}",
+                ),
+                ("apps/web/src/a.ts", ""),
+                ("e2e/package.json", "{\"scripts\":{\"lint\":\"eslint .\"}}"),
+                ("e2e/pnpm-lock.yaml", ""),
+            ],
+            None,
+        );
+        let lint = checks::Step {
+            kinds: vec![CheckKind::Lint],
+            cmd: "(cd 'e2e' && pnpm lint) &&\n(cd './apps/web' && pnpm lint) &&\npnpm --filter web lint".into(),
+            scope: None,
+        };
+        let dirs = checks::node_dirs(std::slice::from_ref(&lint));
+        assert_eq!(dirs, vec!["e2e", "apps/web", ""]);
+        // A change in the app only: its workspace's install was planned, the
+        // other package's was not, so its linter wasn't there.
+        let mut plan = r.plan(&["apps/web/src/a.ts".to_string()]);
+        let installs = |p: &Plan| -> Vec<String> {
+            p.steps
+                .iter()
+                .filter(|s| s.kind == Kind::Install)
+                .map(|s| s.dir.clone())
+                .collect()
+        };
+        let before = installs(&plan);
+        assert!(!before.contains(&"e2e".to_string()), "{before:?}");
+        r.add_installs(&mut plan, &dirs);
+        let after = installs(&plan);
+        assert_eq!(after.len(), before.len() + 1, "{after:?}");
+        assert!(after.contains(&"e2e".to_string()));
+        // A command that runs no Node package needs none.
+        let ruff = checks::Step {
+            cmd: "(cd 'api' && ruff check .)".into(),
+            ..lint
+        };
+        assert!(checks::node_dirs(&[ruff]).is_empty());
     }
 
     #[test]

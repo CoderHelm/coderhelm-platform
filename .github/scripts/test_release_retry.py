@@ -67,19 +67,33 @@ class Decide(unittest.TestCase):
         self.assertEqual(decide(run(path=".github/workflows/ci.yml"), jobs, {1: UNTAKEN}, REPO)[0], "leave")
         self.assertEqual(decide(run(repository={"full_name": "someone/fork"}), jobs, {1: UNTAKEN}, REPO)[0], "leave")
 
+    def test_the_install_test_on_main_is_asked_again_once(self):
+        jobs = [job(1, "Runner install end to end (macos-latest)", "cancelled")]
+        install = {"path": ".github/workflows/runner-install-mac.yml", "event": "push", "head_branch": "main", "conclusion": "cancelled"}
+        self.assertEqual(decide(run(**install), jobs, {1: UNTAKEN}, REPO, newest=1)[0], "rerun")
+        self.assertEqual(decide(run(run_attempt=2, **install), jobs, {1: UNTAKEN}, REPO, newest=1)[0], "leave")
+        # A newer push has the next Mac, and tests these commits too.
+        for newest in (2, None):
+            self.assertEqual(decide(run(**install), jobs, {1: UNTAKEN}, REPO, newest=newest)[0], "leave")
+        by_hand = dict(install, event="workflow_dispatch")
+        self.assertEqual(decide(run(**by_hand), jobs, {1: UNTAKEN}, REPO, newest=1)[0], "leave")
+
     def test_a_passed_or_unfinished_run(self):
         self.assertEqual(decide(run(conclusion="success"), [], {}, REPO)[0], "leave")
         self.assertEqual(decide(run(status="in_progress", conclusion=None), [job(1, "B", "cancelled")], {1: UNTAKEN}, REPO)[0], "leave")
 
 
 class FakeApi:
-    def __init__(self, runs, jobs, annotations):
+    def __init__(self, runs, jobs, annotations, newest=None):
         self.runs, self.jobs, self.annotations, self.calls = list(runs), jobs, annotations, []
+        self.newest = newest
 
     def call(self, method, path):
         self.calls.append((method, path))
         if path.startswith("actions/runs/") and path.count("/") == 2:
             return self.runs.pop(0) if len(self.runs) > 1 else self.runs[0]
+        if path.startswith("actions/workflows/"):
+            return {"workflow_runs": [{"id": self.newest}]}
         if "/attempts/" in path:
             return {"jobs": self.jobs}
         if path.startswith("check-runs/"):
@@ -100,6 +114,14 @@ class Main(unittest.TestCase):
         self.assertEqual(slept, [30])
         self.assertIn(("GET", "actions/runs/7/attempts/1/jobs?per_page=100"), api.calls)
         self.assertEqual(api.calls[-1], ("POST", "actions/runs/7/rerun-failed-jobs"))
+
+    def test_looks_for_a_newer_push_before_testing_main_again(self):
+        path = ".github/workflows/runner-install-mac.yml"
+        mine = run(id=7, path=path, event="push", head_branch="main", conclusion="cancelled")
+        for newest, again in ((7, True), (8, False)):
+            api = FakeApi([mine], [job(5, "Runner install end to end (macos-latest)", "cancelled")], {5: UNTAKEN}, newest)
+            self.assertEqual(main(self.env(), api=api, sleep=lambda s: None, out=io.StringIO()), 0)
+            self.assertEqual(("POST", "actions/runs/7/rerun-failed-jobs") in api.calls, again)
 
     def test_leaves_a_real_failure_alone(self):
         api = FakeApi([run()], [job(5, "Build (linux-x86_64)", "failure", [{"conclusion": "failure"}])], {})

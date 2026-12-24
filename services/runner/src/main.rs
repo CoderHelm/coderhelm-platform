@@ -66,7 +66,7 @@ fn main() {
         "allow" => asks::allow_cmd(rest),
         "watch" => runs::cmd_watch(rest),
         "diagnose" | "doctor" | "report" => cli::diagnose(rest),
-        "uninstall" => cli::uninstall(),
+        "uninstall" => cli::uninstall(rest),
         "fix" => cli::fix(),
         "notify" => cli::notify_cmd(rest),
         "notifications" => cli::notifications_cmd(rest),

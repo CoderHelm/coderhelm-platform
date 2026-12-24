@@ -10,8 +10,9 @@
 //! Guarantee: every write CoderHelm commits (`write_file`, `batch_write`,
 //! so every edit, restore, revert and fix round) is held against every
 //! commit a person made on the branch since its base, not only the ones
-//! since CoderHelm's last commit. A part that puts back a line a person
-//! removed, or takes out one they added, is not committed; the rest is.
+//! since CoderHelm's last commit. A write that puts back a line a person
+//! removed, or takes out one they added, is not committed, whole: a file is
+//! never half of one version and half of another (see below).
 //! The pull request gets one note, edited in place, that names what was
 //! kept and asks. A round a person asked for is their answer. Red checks
 //! never roll the branch back to an older head, so no revert writes over
@@ -72,39 +73,68 @@ fn persons_edit() -> PersonEdit {
 }
 
 #[test]
-fn a_round_that_writes_back_what_a_person_removed_commits_only_its_own_change() {
+fn a_round_that_writes_back_what_a_person_removed_commits_none_of_it() {
     let g = guard(SPEC, Some(PERSONS_SPEC), ROUNDS_SPEC, &[persons_edit()]);
-    // The person's fix stands.
-    assert!(!g.content.contains("Paperback"), "{}", g.content);
-    assert!(!g.content.contains("'My Wishlist'"));
-    assert!(g.content.contains("name: 'Move to cart'"));
-    assert!(!g.content.contains("{ name: 'Add' }).click()"));
-    // The round's own new test goes through.
-    assert!(g.content.contains("wishlist page has a title"));
-    assert!(g
-        .kept
-        .iter()
-        .all(|k| k.undo == Undo::RestoresWhatTheyRemoved || k.undo == Undo::RemovesTheirLine));
-    assert!(g.kept.iter().any(|k| k.line.contains("Paperback")));
-}
-
-#[test]
-fn a_write_that_only_reverts_the_person_is_refused_with_why() {
-    // The second commit: the spec restored from an older commit, nothing
-    // else.
-    let older = ROUNDS_SPEC
-        .split("\ntest('wishlist page has a title'")
-        .next()
-        .unwrap();
-    let g = guard(SPEC, Some(PERSONS_SPEC), older, &[persons_edit()]);
-    assert_eq!(g.content, PERSONS_SPEC, "nothing of it is left to commit");
-    let why = refusal(&g.kept);
+    for (line, undo) in [
+        ("Paperback", Undo::RestoresWhatTheyRemoved),
+        ("'My Wishlist'", Undo::RestoresWhatTheyRemoved),
+        ("{ name: 'Add' }", Undo::RestoresWhatTheyRemoved),
+        ("'Move to cart'", Undo::RemovesTheirLine),
+    ] {
+        assert!(
+            g.iter().any(|k| k.undo == undo && k.line.contains(line)),
+            "{line}: {g:?}"
+        );
+    }
+    let why = refusal(&g);
     assert!(why.starts_with("Not committed"), "{why}");
     assert!(why.contains("a-person") && why.contains("abc4567"), "{why}");
-    let n = note(&g.kept);
+    let n = note(&g);
     assert!(n.starts_with(NOTE_MARKER));
     assert!(n.lines().count() <= 6, "{n}");
     assert!(n.contains("Reply here"), "{n}");
+    // Its own new test alone, around the person's lines, goes through.
+    let own = ROUNDS_SPEC.split("\ntest('wishlist page").nth(1).unwrap();
+    let around = format!("{PERSONS_SPEC}\ntest('wishlist page{own}");
+    assert!(guard(SPEC, Some(PERSONS_SPEC), &around, &[persons_edit()]).is_empty());
+}
+
+/// A person trimmed a unit test and wrote its image mock on one line. A
+/// review fix rewrote the mock over four lines. The hold committed the part
+/// that undid nothing, so the person's line landed beside the new block:
+/// two `Image` keys in one object, a type error in CI. The coder was told
+/// its edit was applied, its next edits didn't match the file, and every
+/// repair of the block was mixed again, for the rest of the run.
+#[test]
+fn a_rewritten_block_is_never_mixed_with_a_persons_old_line() {
+    let path = "src/test/card.test.tsx";
+    let theirs = "  Image: ({ id, alt }: Props) => <img src={id} alt={alt} />,";
+    let person = PersonEdit::from_patch(
+        "abc4567b7e",
+        "a-person",
+        path,
+        &format!("@@ -1,3 +1,3 @@\n vi.mock(\"@/image\", () => ({{\n-  Image: () => null,\n+{theirs}\n }}));\n"),
+    );
+    let current = format!("vi.mock(\"@/image\", () => ({{\n{theirs}\n}}));\n");
+    let rewritten = "const image = vi.hoisted(() => vi.fn());\n\nvi.mock(\"@/image\", () => ({\n  Image: (props: Props) => {\n    image(props);\n    return null;\n  },\n}));\n";
+    let held = guard(
+        path,
+        Some(&current),
+        rewritten,
+        std::slice::from_ref(&person),
+    );
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0].undo, Undo::RemovesTheirLine);
+    // A file already mixed that way can be repaired: their line stays.
+    let mixed = format!("vi.mock(\"@/image\", () => ({{\n{theirs}\n    return null;\n}}));\n");
+    assert!(guard(path, Some(&mixed), &current, &[person]).is_empty());
+    // Whole or not at all: nothing the hold hands on differs from what the
+    // coder wrote.
+    let gh = include_str!("../../clients/github.rs");
+    let hold = &gh[gh.find("pub async fn hold_for_people(").unwrap()..];
+    let hold = &hold[..hold.find("\n    }\n").unwrap()];
+    assert!(hold.contains("return Ok(ops);") && hold.contains("Err(pl::refusal(&kept))"));
+    assert!(!hold.contains("content: "), "a write is never changed");
 }
 
 #[test]

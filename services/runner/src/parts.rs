@@ -68,7 +68,9 @@ pub fn make(c: &Claimed, run_root: &Path) -> Result<Vec<Copy>, &'static str> {
             return Err("R-CLONE-FAILED");
         };
         let wt = run_root.join(part_folder(&repos, &p.repo));
-        let branch = format!("coderhelm/{}", c.run_id);
+        // The run's folder's name, so a copy taken over keeps its branch.
+        let folder = run_root.file_name().unwrap_or_default().to_string_lossy();
+        let branch = format!("coderhelm/{folder}");
         if git::add_worktree(&clone, &wt, &branch, &p.base_sha).is_err() {
             remove(&out, true);
             return Err("R-WORKTREE");
@@ -103,6 +105,26 @@ pub fn commands(b: &Brief) -> Vec<String> {
         }
     }
     out
+}
+
+/// The round's brief as one of its other repositories sees it, for the
+/// checks made there.
+pub fn brief_of(b: &Brief, p: &runner_api::run::RepoPart) -> Brief {
+    Brief {
+        repo: p.repo.clone(),
+        base_branch: p.base_branch.clone(),
+        base_sha: p.base_sha.clone(),
+        plan: p.plan.clone(),
+        scope: p.scope.clone(),
+        recheck: p.recheck.clone(),
+        parts: Vec::new(),
+        ..b.clone()
+    }
+}
+
+/// Whether the copy's last commit differs from its base.
+pub fn changed(worktree: &Path, base: &str) -> bool {
+    git::out(worktree, &["diff", "--name-only", base, "HEAD"]).is_ok_and(|o| !o.trim().is_empty())
 }
 
 /// The work to upload for each part: its commits since its base, with
@@ -157,6 +179,8 @@ mod tests {
             brain: Default::default(),
             my_db: None,
             plan_prompt: None,
+            recheck: None,
+            check_only: None,
             parts: vec![RepoPart {
                 repo: "larkspur/payments".into(),
                 base_branch: "main".into(),

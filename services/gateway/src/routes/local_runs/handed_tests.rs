@@ -533,6 +533,7 @@ async fn the_commands_name_every_copy_and_a_fix_rounds_pull_request() {
         plan: Vec::new(),
         scope: Vec::new(),
         commands: Vec::new(),
+        recheck: None,
     }];
     t.put_blob(&key, &two).await.unwrap();
     let why = refused(&state, &tok, "RUNH4", nothing()).await;

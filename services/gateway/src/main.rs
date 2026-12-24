@@ -664,6 +664,11 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/stats", get(routes::api::get_stats))
         .route("/stats/history", get(routes::api::get_stats_history))
         .route("/analytics", get(routes::analytics::get_analytics))
+        .route("/analytics/merged-prs", get(routes::analytics::merged_prs))
+        .route(
+            "/analytics/merged-prs.csv",
+            get(routes::analytics::merged_prs_csv),
+        )
         .route(
             "/analytics/decisions",
             get(routes::decisions::get_decisions),

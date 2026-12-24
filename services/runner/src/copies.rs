@@ -80,7 +80,12 @@ pub fn any_moved(root: &Path) -> bool {
 
 fn file(worktree: &Path) -> PathBuf {
     let id = hex::encode(&Sha256::digest(worktree.to_string_lossy().as_bytes())[..16]);
-    home::state_dir().join("copies").join(format!("{id}.json"))
+    dir().join(format!("{id}.json"))
+}
+
+/// Where the copies are written down.
+pub fn dir() -> PathBuf {
+    home::state_dir().join("copies")
 }
 
 /// What the copy's own files say, when they agree with each other: its
@@ -174,6 +179,17 @@ pub fn forget(worktree: &Path) {
     home::remove(&file(worktree));
 }
 
+/// The copies written down in any of `roots`, each with the file that says
+/// it.
+pub fn under(roots: &[PathBuf]) -> Vec<(PathBuf, Copy)> {
+    let inside = |c: &Copy| roots.iter().any(|r| c.worktree.starts_with(r));
+    all()
+        .into_iter()
+        .filter(inside)
+        .map(|c| (file(&c.worktree), c))
+        .collect()
+}
+
 /// Whether `dir` is where runs' copies are.
 pub fn in_work(dir: &Path) -> bool {
     dir.starts_with(home::work_dir())
@@ -210,7 +226,7 @@ pub fn of(dir: &Path) -> Option<Copy> {
 }
 
 fn all() -> Vec<Copy> {
-    std::fs::read_dir(home::state_dir().join("copies"))
+    std::fs::read_dir(dir())
         .into_iter()
         .flatten()
         .flatten()
@@ -386,7 +402,7 @@ pub fn say_left_out(worktree: &Path, nested: &[String]) {
         .strip_prefix(home::work_dir())
         .ok()
         .and_then(|r| r.components().next())
-        .map(|c| c.as_os_str().to_string_lossy().to_string());
+        .map(|c| crate::handover::run_in(&c.as_os_str().to_string_lossy()).to_string());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     for n in nested {
         let key = (worktree.to_path_buf(), n.clone());

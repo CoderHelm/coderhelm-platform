@@ -767,6 +767,8 @@ pub(crate) struct ProbeChecks {
     /// The files the plan was made for: an install fails because of the
     /// change only when the change touches its dependency files.
     pub changed: Vec<String>,
+    /// The kinds of check the repository's CI runs on pull requests.
+    pub ci_kinds: std::collections::BTreeSet<&'static str>,
 }
 
 impl ProbeChecks {
@@ -809,6 +811,7 @@ pub(crate) fn probe_checks(
         plan,
         steps,
         changed,
+        ci_kinds: ci.iter().map(|c| c.kind.name()).collect(),
     }
 }
 
