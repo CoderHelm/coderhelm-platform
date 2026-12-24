@@ -1113,6 +1113,7 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Respo
         "branch": gs("branch"),
         "pull_request": pr_url,
         "base_sha": rec.base_sha,
+        "push_to": "",
         "was_writing": was_writing,
         "copy_on": if copy_device.is_empty() { String::new() } else if rec.machine_name.is_empty() { "your machine".to_string() } else { rec.machine_name.clone() },
         "message": if was_writing {
