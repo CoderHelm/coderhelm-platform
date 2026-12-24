@@ -79,7 +79,7 @@ async fn a_ticket_started_by_a_person_is_theirs_and_nothing_runs() {
         ("executor", "local"),
         ("local_state", "taken_over"),
         ("local_taken_over_by", PRIYA),
-        ("local_handed_device", device.as_str()),
+        ("runner_device", device.as_str()),
         ("assignee_id", PRIYA),
         ("repo", REPO),
         ("ticket_id", "GH-7"),
@@ -212,15 +212,22 @@ async fn work_on_the_runs_branch_is_given_back() {
     f.store
         .set_worker_takes(&[common::local_runs::given::TAKES]);
     ready(&f);
-    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let (tok, _, device) = enrol(&state, "Priya's MacBook").await;
     let (s, v) = start(&state, &tok, "larkspur/checkout#8").await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let branch = v["branch"].as_str().unwrap().to_string();
     assert_eq!(v["push_to"], branch.as_str(), "{v}");
     let (_, again) = start(&state, &tok, "larkspur/checkout#8").await;
     assert_eq!(again["push_to"], branch.as_str(), "{again}");
-    // Their other machine makes no second copy: that one couldn't go back.
+    // Until a machine has the copy, any of theirs can make it.
     let (other, _, _) = enrol(&state, "Priya's studio").await;
+    let (s, v2) = start(&state, &other, "larkspur/checkout#8").await;
+    assert_eq!((s, &v2["already"]), (StatusCode::OK, &json!(true)), "{v2}");
+    // Then the other makes no second one: that one couldn't go back.
+    let mut row = runs(&f)[0].as_object().unwrap().clone();
+    row.insert("local_handed_device".into(), json!(device));
+    let row: Vec<(&str, Value)> = row.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    f.store.put("runs", &row);
     let (s, v2) = start(&state, &other, "larkspur/checkout#8").await;
     assert_eq!(s, StatusCode::CONFLICT, "{v2}");
     assert!(v2["message"].as_str().unwrap().contains("Priya's MacBook"));

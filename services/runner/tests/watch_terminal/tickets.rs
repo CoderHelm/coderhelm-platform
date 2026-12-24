@@ -125,6 +125,12 @@ fn asked(seen: &Seen, part: &str) -> usize {
         .count()
 }
 
+fn took(seen: &Seen) -> Vec<String> {
+    let seen = seen.lock().unwrap();
+    let took = seen.iter().filter(|(p, _)| p.ends_with("/takeover"));
+    took.map(|(_, b)| b.clone()).collect()
+}
+
 /// Tab, Enter, Claude: the run is written down as the person's before
 /// Claude opens, and the terminal comes back to the tickets after it.
 #[test]
@@ -171,8 +177,8 @@ fn a_ticket_is_worked_on_with_claude_here() {
     );
     // Known here, with its branch, by the time Claude opened.
     assert!(log.contains("coderhelm/fern-140"), "{log}");
-    // Nothing was taken over from CoderHelm: it was the person's.
-    assert_eq!(asked(&seen, "/takeover"), 0);
+    // This machine said that it has the copy, and nothing else was taken.
+    assert_eq!(took(&seen), [r#"{"keeps_copy":true}"#]);
     let start = seen
         .lock()
         .unwrap()

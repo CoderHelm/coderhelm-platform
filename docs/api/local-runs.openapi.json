@@ -12712,6 +12712,12 @@
           "base_sha": {
             "type": "string"
           },
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The run's round, for [`HandedPost::round`] of a copy made now.",
+            "minimum": 0
+          },
           "push_to": {
             "type": "string",
             "description": "The branch the person's work goes on before a give-back\n([`HandedPost::pushed`]). Empty: this run can't be given back that\nway ([`Self::no_push`] says why), and with changes it stays with the\nperson."

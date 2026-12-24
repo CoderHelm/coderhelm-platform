@@ -909,7 +909,7 @@ fn run_item(
         ),
         ("local_taken_over_by", s(me)),
         ("local_taken_over_at", s(&rfc(at))),
-        ("local_handed_device", s(&c.device.device_id)),
+        // `local_handed_device` comes once the machine has the copy.
         (FIELD_STARTED, s(me)),
         ("local_round", n(i64::from(ROUND))),
         ("local_round_kind", s(RoundKind::Initial.as_str())),

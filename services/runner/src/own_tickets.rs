@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use runner_api::handed::{TakeoverAnswer, TakeoverPost};
 use runner_api::project::CopyFrom;
 use runner_api::run::{Brief, CloneGrant};
 use runner_api::tickets::{StartWithMe, StartedWithMe, TicketList, TicketRow};
@@ -202,6 +203,7 @@ pub fn begin(
             h.push_to.clone_from(&a.push_to);
             handover::save(&h);
         }
+        holds(r, &a.run_id);
         begun(Some(PathBuf::from(&h.worktree)))
     };
     if let Some(h) = copy_here(&a.run_id) {
@@ -229,10 +231,28 @@ pub fn begin(
         Err(why) => {
             log::event("own_ticket_no_copy", &[("run", &a.run_id)]);
             Err(format!(
-                "{} is yours, but its copy couldn't be made here: {why} Nothing is lost: choose it again to try once more.",
+                "{} is yours, but its copy couldn't be made here: {why} Nothing is lost: choose it again to try once more, or press x on it in coderhelm tickets to let it go.",
                 a.ticket
             ))
         }
+    }
+}
+
+/// Tells CoderHelm that this machine has the run's copy, so it is asked for
+/// it and no other machine of the person's makes a second one. Said again
+/// each time the ticket is opened here, so one that didn't arrive costs
+/// nothing.
+fn holds(r: &Remote, run_id: &str) {
+    let said: Result<TakeoverAnswer, ApiError> = r.api.call(
+        &r.dev,
+        &handover::path_of(run_id, "takeover"),
+        &TakeoverPost { keeps_copy: true },
+    );
+    if let Err(e) = said {
+        log::event(
+            "own_ticket_holder",
+            &[("run", run_id), ("error", &e.code())],
+        );
     }
 }
 
