@@ -1352,6 +1352,36 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         make("feature/h", &work);
         let own = git.own_head("fernway", "shop", "feature/h", BASE).await;
         assert_eq!(own.unwrap(), work);
+        // Nor is it started over, with no pull request to keep it: only what
+        // is CoderHelm's own is.
+        r.git.lock().unwrap().pull = None;
+        let again = git.start_branch("fernway", "shop", "feature/g", "main");
+        assert!(again.await.unwrap_err().to_string().contains("Sam"));
+        assert_eq!(head("feature/g"), squash);
+        let again = git.start_branch("fernway", "shop", "feature/h", "main");
+        again.await.unwrap();
+        assert_ne!(head("feature/h"), work);
+    });
+}
+
+/// GitHub didn't answer for a moment as the work was to land, and the move
+/// to the cloud put it there: the run never says the branch stayed as it was.
+#[test]
+fn a_moment_without_github_is_not_told_as_a_branch_left_alone() {
+    use crate::passes::local_run::land;
+    deep(|| async {
+        let (r, landing) = Shop::finished().await;
+        let theirs = r.somebody_writes(BANNER, THEIRS);
+        r.git.lock().unwrap().refuses_once = Some("/merges");
+        land::run(&r.state, landing).await.unwrap();
+        assert_ne!(r.at(), theirs, "{}", r.story());
+        assert!(r.footer().is_some(), "{}", r.story());
+        assert!(!r.says("stays as it is"), "{}", r.story());
+        assert!(
+            r.says("couldn't see the machine's work land"),
+            "{}",
+            r.story()
+        );
     });
 }
 

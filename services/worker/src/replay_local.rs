@@ -1672,31 +1672,58 @@ async fn two_repositories_done() -> (Replay, LandMessage) {
     (r, landing)
 }
 
+/// Somebody commits on the run's branch in the other repository before the
+/// work gets there. The branch, and their commit.
+async fn somebody_writes_in_mail(r: &Replay, path: &str, text: &str) -> (String, String) {
+    let key = crate::passes::local_run::multi::landings_key(TEAM, &r.run, 1);
+    let on: Vec<crate::passes::local_run::multi::Landing> =
+        r.tables().blob(&key).await.unwrap().unwrap();
+    let branch = &on.iter().find(|l| l.repo == "fernway/mail").unwrap().branch;
+    let mut g = r.git.lock().unwrap();
+    let theirs = g.mail.as_mut().unwrap().somebody_writes(branch, path, text);
+    (branch.clone(), theirs)
+}
+
+/// What the machine found in one repository, as the run's later steps read it.
+async fn checked_there(r: &Replay, repo: &str) -> bool {
+    use crate::passes::local_run::machine_checks::load_in;
+    load_in(&r.state, TEAM, &r.run, repo).await.is_some()
+}
+
+/// The work clashes with a commit in one of two repositories: the cloud goes
+/// on with the run, so what the machine found stands for neither.
+#[test]
+fn a_clash_in_one_of_two_repositories_ends_the_machines_checks() {
+    deep(|| async {
+        let (r, landing) = two_repositories_done().await;
+        let path = "src/cart/summary.ts";
+        let (branch, theirs) =
+            somebody_writes_in_mail(&r, path, "export const summary = 1;\n").await;
+        crate::passes::local_run::land::run(&r.state, landing)
+            .await
+            .unwrap();
+        {
+            let g = r.git.lock().unwrap();
+            let mail = g.mail.as_ref().unwrap();
+            assert_eq!(mail.refs[&format!("heads/{branch}")], theirs);
+        }
+        for repo in ["fernway/mail", "fernway/shop"] {
+            assert!(
+                !checked_there(&r, repo).await,
+                "{repo}\n{}",
+                r.whole_story()
+            );
+        }
+    });
+}
+
 /// Somebody committed on one repository's branch while the machine worked:
 /// their commit stays, with the work on top.
 #[test]
 fn a_commit_in_one_of_two_repositories_stays() {
     deep(|| async {
         let (r, landing) = two_repositories_done().await;
-        let key = crate::passes::local_run::multi::landings_key(TEAM, &r.run, 1);
-        let on: Vec<crate::passes::local_run::multi::Landing> =
-            r.tables().blob(&key).await.unwrap().unwrap();
-        let branch = &on.iter().find(|l| l.repo == "fernway/mail").unwrap().branch;
-        let git = "/repos/fernway/mail/git";
-        let theirs = {
-            let mut g = r.git.lock().unwrap();
-            let main = g.answer("GET", &format!("{git}/ref/heads/main"), b"").1;
-            let main = main["object"]["sha"].as_str().unwrap().to_string();
-            let at = g.answer("GET", &format!("{git}/commits/{main}"), b"").1;
-            let made = json!({"message": "A note", "tree": at["tree"]["sha"],
-                "parents": [main], "author": {"name": "Sam"}});
-            let made = made.to_string();
-            let made = g.answer("POST", &format!("{git}/commits"), made.as_bytes());
-            let sha = made.1["sha"].as_str().unwrap().to_string();
-            let new = json!({"ref": format!("refs/heads/{branch}"), "sha": sha}).to_string();
-            g.answer("POST", &format!("{git}/refs"), new.as_bytes());
-            sha
-        };
+        let (branch, theirs) = somebody_writes_in_mail(&r, "notes.md", "A note.\n").await;
         crate::passes::local_run::land::run(&r.state, landing)
             .await
             .unwrap();
@@ -1705,16 +1732,13 @@ fn a_commit_in_one_of_two_repositories_stays() {
             let at = format!("/repos/fernway/mail/compare/{theirs}...{branch}");
             assert_eq!(g.answer("GET", &at, b"").1["status"], json!("ahead"));
             let mail = g.mail.as_ref().unwrap();
-            let text = mail.read(branch, "src/cart/summary.ts");
+            let text = mail.read(&branch, "src/cart/summary.ts");
             assert_eq!(text.as_deref(), Some(NOTED));
         }
         // Nobody checked the two together there, so the machine's check
         // stands only for the other repository.
-        let checked = |repo: &'static str| {
-            crate::passes::local_run::machine_checks::load_in(&r.state, TEAM, &r.run, repo)
-        };
-        assert!(checked("fernway/mail").await.is_none());
-        assert!(checked("fernway/shop").await.is_some());
+        assert!(!checked_there(&r, "fernway/mail").await);
+        assert!(checked_there(&r, "fernway/shop").await);
         assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
     });
 }

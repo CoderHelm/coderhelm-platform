@@ -67,6 +67,8 @@ pub(crate) struct Git {
     pub unknown: Vec<String>,
     /// GitHub answers every request for a path that ends so with an error.
     pub refuses: Option<&'static str>,
+    /// The same, for the next such request only.
+    pub refuses_once: Option<&'static str>,
     /// What the public npm registry publishes: `zod/3.0.0` and its hash.
     pub published: BTreeMap<&'static str, &'static str>,
 }
@@ -94,6 +96,7 @@ impl Git {
             approved_by: vec![],
             unknown: vec![],
             refuses: None,
+            refuses_once: None,
             published: BTreeMap::new(),
         };
         let mut files = Files::new();
@@ -432,7 +435,8 @@ impl Git {
                 return mail.answer(method, path, body);
             }
         }
-        if self.refuses.is_some_and(|r| path.ends_with(r)) {
+        let once = self.refuses_once.take_if(|r| path.ends_with(*r));
+        if once.is_some() || self.refuses.is_some_and(|r| path.ends_with(r)) {
             return (400, json!({"message": "Bad request"}));
         }
         let (p, query) = path.split_once('?').unwrap_or((path, ""));

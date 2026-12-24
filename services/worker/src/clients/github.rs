@@ -948,6 +948,10 @@ fn note_mode_changes(branch: &str, changes: &[git_mode::ModeChange]) {
 /// What [`GitHubClient::own_head`] says of a branch with somebody else's
 /// commits.
 pub(crate) const NOT_OWN: &str = "has commits CoderHelm didn't make";
+/// The same of a branch with more commits than GitHub lists.
+pub(crate) const TOO_MANY: &str = "has too many commits to tell whether all are CoderHelm's";
+/// How many commits GitHub lists at most.
+const LISTED: usize = 250;
 
 /// A commit's own branch while it is merged ([`GitHubClient::merge_commit`]).
 const HELD_PREFIX: &str = "coderhelm-rebase/";
@@ -966,8 +970,40 @@ fn written_by_app(c: &serde_json::Value, app: &str) -> bool {
     match login("/committer/login") {
         // GitHub's own name on what the app writes without one.
         "web-flow" => login("/author/login") == app,
+        // No account linked: the app's own address.
+        "" => {
+            login("/commit/committer/email").ends_with(&format!("+{app}@users.noreply.github.com"))
+        }
         by => by == app,
     }
+}
+
+/// Why these commits aren't all the app's own; `None` when they are.
+fn not_all_by(ahead: &[serde_json::Value], app: &str) -> Option<&'static str> {
+    if !ahead.iter().all(|c| written_by_app(c, app)) {
+        return Some(NOT_OWN);
+    }
+    (ahead.len() >= LISTED).then_some(TOO_MANY)
+}
+
+/// Who to name for a commit that isn't all CoderHelm's own.
+fn whose(c: &serde_json::Value, app: &str) -> String {
+    let text = |p: &str| c.pointer(p).and_then(|v| v.as_str());
+    let author = text("/author/login").or_else(|| text("/commit/author/name"));
+    if !is_bot_commit(c) {
+        return author.unwrap_or("someone").to_string();
+    }
+    let with = |l: &str| {
+        let (key, who) = l.trim().split_once(':')?;
+        let name = who.split('<').next()?.trim();
+        let person = key.eq_ignore_ascii_case("co-authored-by") && !who.contains(app);
+        (person && !name.is_empty()).then(|| name.to_string())
+    };
+    text("/commit/message")
+        .and_then(|m| m.lines().find_map(with))
+        .or_else(|| text("/committer/login").map(str::to_string))
+        .or_else(|| text("/commit/committer/name").map(str::to_string))
+        .unwrap_or_else(|| "someone".to_string())
 }
 
 pub fn is_bot_commit(c: &serde_json::Value) -> bool {
@@ -976,26 +1012,22 @@ pub fn is_bot_commit(c: &serde_json::Value) -> bool {
 
 /// Whether a run's existing branch may be restarted from its base: never
 /// with an open pull request, never when any commit ahead of the base
-/// (`ahead`, from a compare) was made by someone other than CoderHelm, and
-/// never when the list may be cut short (`complete` false).
+/// (`ahead`, from a compare) holds work of someone other than CoderHelm's
+/// `app`, as its author, its committer or a co-author, and never when the
+/// list may be cut short (`complete` false).
 pub fn reset_decision(
     has_open_pr: bool,
     ahead: &[serde_json::Value],
     complete: bool,
+    app: &str,
 ) -> ResetDecision {
     if has_open_pr {
         return ResetDecision::KeepOpenPr;
     }
     let mut who: Vec<String> = ahead
         .iter()
-        .filter(|c| !is_bot_commit(c))
-        .map(|c| {
-            c["author"]["login"]
-                .as_str()
-                .or_else(|| c["commit"]["author"]["name"].as_str())
-                .unwrap_or("someone")
-                .to_string()
-        })
+        .filter(|c| !(is_bot_commit(c) && written_by_app(c, app)))
+        .map(|c| whose(c, app))
         .collect();
     who.sort();
     who.dedup();
@@ -3426,7 +3458,11 @@ impl GitHubClient {
                     )
                 })?;
             let complete = ahead.len() < 250;
-            if let ResetDecision::NotOurs(who) = reset_decision(false, &ahead, complete) {
+            let app = match ahead.is_empty() {
+                true => String::new(),
+                false => self.app_bot_login().await?,
+            };
+            if let ResetDecision::NotOurs(who) = reset_decision(false, &ahead, complete, &app) {
                 return Err(format!(
                     "branch {branch} already exists with commits CoderHelm didn't make ({}) and no \
                      open pull request, so it wasn't restarted. Open a pull request from it to \
@@ -3479,7 +3515,11 @@ impl GitHubClient {
         }
         let ahead = self.compare_commits(owner, repo, base, branch, 250).await?;
         let complete = ahead.len() < 250;
-        Ok(match reset_decision(false, &ahead, complete) {
+        let app = match ahead.is_empty() {
+            true => String::new(),
+            false => self.app_bot_login().await?,
+        };
+        Ok(match reset_decision(false, &ahead, complete, &app) {
             ResetDecision::NotOurs(who) => Some(who),
             _ => None,
         })
@@ -4426,16 +4466,30 @@ impl GitHubClient {
         base: &str,
         head: &str,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        const MOST: usize = 250;
+        let not = self.not_own(owner, repo, base, head).await?;
+        Ok(not.is_none())
+    }
+
+    /// Why the commits on `head` that `base` doesn't have aren't all
+    /// CoderHelm's own ([`NOT_OWN`], [`TOO_MANY`]); `None` when they are.
+    async fn not_own(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<&'static str>, Box<dyn std::error::Error + Send + Sync>> {
         if head == base {
-            return Ok(true);
+            return Ok(None);
         }
-        let ahead = self.compare_commits(owner, repo, base, head, MOST).await?;
+        let ahead = self
+            .compare_commits(owner, repo, base, head, LISTED)
+            .await?;
         if ahead.is_empty() {
-            return Ok(true);
+            return Ok(None);
         }
         let app = self.app_bot_login().await?;
-        Ok(ahead.len() < MOST && ahead.iter().all(|c| written_by_app(c, &app)))
+        Ok(not_all_by(&ahead, &app))
     }
 
     /// The commit `branch` is at, for a round whose work will take the place
@@ -4453,9 +4507,9 @@ impl GitHubClient {
             Err(e) if is_not_found(&*e) => return Ok(String::new()),
             Err(e) => return Err(e),
         };
-        match self.only_own(owner, repo, base, &head).await? {
-            true => Ok(head),
-            false => Err(format!("`{branch}` {NOT_OWN}").into()),
+        match self.not_own(owner, repo, base, &head).await? {
+            None => Ok(head),
+            Some(why) => Err(format!("`{branch}` {why}").into()),
         }
     }
 
@@ -8012,10 +8066,16 @@ pub fn commits_all_by(compare: &serde_json::Value, login: &str) -> bool {
 mod rebase_tests {
     #[test]
     fn a_leftover_branch_restarts_only_when_it_is_coderhelms_and_has_no_pr() {
-        let bot = serde_json::json!({"author": {"login": "acme-coderhelm[bot]", "type": "Bot"}});
-        let bot_email = serde_json::json!({
+        const APP: &str = "acme-coderhelm[bot]";
+        let reset_decision =
+            |pr: bool, ahead: &[Value], complete: bool| reset_decision(pr, ahead, complete, APP);
+        let by_app = json!({"login": APP, "type": "Bot"});
+        let bot = json!({"author": by_app, "committer": by_app});
+        let its_email =
+            json!({"name": "x", "email": format!("123+{APP}@users.noreply.github.com")});
+        let bot_email = json!({
             "author": null,
-            "commit": {"author": {"name": "x", "email": "123+acme-coderhelm[bot]@users.noreply.github.com"}}
+            "commit": {"author": its_email, "committer": its_email}
         });
         let person = serde_json::json!({"author": {"login": "pat", "type": "User"}});
         let unlinked = serde_json::json!({
@@ -8040,13 +8100,38 @@ mod rebase_tests {
         );
         // A list GitHub may have cut short: not restarted.
         assert!(matches!(
-            reset_decision(false, &[bot], false),
+            reset_decision(false, std::slice::from_ref(&bot), false),
             ResetDecision::NotOurs(_)
         ));
+        // CoderHelm's by name, with a person's work in it: a squash made on
+        // GitHub, and a commit somebody amended.
+        let squash = json!({
+            "author": by_app,
+            "committer": {"login": "web-flow"},
+            "commit": {"message": "Restyle\n\nCo-authored-by: Sam Doe <sam@example.com>"}
+        });
+        let amended = json!({"author": by_app, "committer": {"login": "pat"}});
+        for (theirs, who) in [(squash, "Sam Doe"), (amended, "pat")] {
+            assert_eq!(
+                reset_decision(false, &[bot.clone(), theirs], true),
+                ResetDecision::NotOurs(vec![who.to_string()])
+            );
+        }
+        // One a machine's round wrote for its person is theirs too.
+        let for_ana = json!({"author": {"login": "ana"}, "committer": by_app});
+        assert_eq!(
+            reset_decision(false, &[for_ana], true),
+            ResetDecision::NotOurs(vec!["ana".to_string()])
+        );
+        // More than GitHub lists: that is what is said, not that somebody
+        // else's are there.
+        let many = vec![bot; LISTED];
+        assert_eq!(not_all_by(&many, APP), Some(TOO_MANY));
+        assert_eq!(not_all_by(&many[1..], APP), None);
     }
 
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn commit(sha: &str, parents: &[&str], by: &str) -> serde_json::Value {
         json!({

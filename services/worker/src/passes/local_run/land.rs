@@ -36,6 +36,9 @@ pub(crate) const LAND_HOLDER: &str = "cloud:land";
 /// Trust words on the run, for the run page and the pull request.
 pub(crate) const VERIFIED: &str = "verified_on_coderhelm";
 pub(crate) const MACHINE_ONLY: &str = "checked_on_machine_only";
+/// The work was merged with somebody's commits, and the checks couldn't run
+/// on the two together.
+pub(crate) const NOT_TOGETHER: &str = "not_checked_together";
 
 pub(crate) use common::local_runs::store::{Accepted, AcceptedCommit};
 
@@ -1332,7 +1335,8 @@ async fn land_parts(
                 person: label.clone(),
                 recheck,
             });
-        machine_checks::keep_in(state, team, run_id, &l.repo, kept.as_ref()).await?;
+        // Kept only once the branch holds what it is about.
+        machine_checks::keep_in(state, team, run_id, &l.repo, None).await?;
         let mut trust = match &kept {
             Some(_) => machine_checks::TRUST,
             None => {
@@ -1361,12 +1365,14 @@ async fn land_parts(
         let put = put_on_branch(github, on, &sha, Earlier::UpTo(&l.head), &changed)
             .await
             .map_err(|e| format!("in {}, {e}", l.repo))?;
-        if let Some(at) = put.unchecked(&sha) {
-            machine_checks::keep_in(state, team, run_id, &l.repo, None).await?;
-            let on = (l.branch.as_str(), at);
-            trust = trust_together(state, github, &repo_msg, run_id, on, changed.clone())
-                .await
-                .map_err(|why| format!("{}: {why}", l.repo))?;
+        match put.unchecked(&sha) {
+            Some(at) => {
+                let on = (l.branch.as_str(), at);
+                trust = trust_together(state, github, &repo_msg, run_id, on, changed.clone())
+                    .await
+                    .map_err(|why| format!("{}: {why}", l.repo))?;
+            }
+            None => machine_checks::keep_in(state, team, run_id, &l.repo, kept.as_ref()).await?,
         }
         crate::passes::save_repo_checkpoint(
             state,
@@ -1467,7 +1473,9 @@ async fn land_parts(
 /// The trust of a run across several repositories: the least any of its
 /// repositories has.
 fn trust_of_all(trusts: &[&'static str]) -> &'static str {
-    if trusts.contains(&MACHINE_ONLY) {
+    if trusts.contains(&NOT_TOGETHER) {
+        NOT_TOGETHER
+    } else if trusts.contains(&MACHINE_ONLY) {
         MACHINE_ONLY
     } else if trusts.contains(&machine_checks::TRUST) {
         machine_checks::TRUST
@@ -1477,17 +1485,20 @@ fn trust_of_all(trusts: &[&'static str]) -> &'static str {
 }
 
 /// How the errors of [`put_on_branch`] start.
-const NOT_PUT: &str = "the machine's work isn't on its branch: ";
+const NOT_PUT: &str = "the machine's work wasn't put on its branch: ";
+/// How the one of a clash ends.
+const CLASH: &str = "has commits CoderHelm didn't expect, which change the same lines";
 
 /// The run's line when the landing or the move failed because
-/// [`put_on_branch`] left the branch as it was; `None` for any other `why`.
+/// [`put_on_branch`] did; `None` for any other `why`.
 pub(super) fn left_alone(why: &str) -> Option<String> {
-    let why = why.contains(NOT_PUT).then_some(why)?;
-    let first: String = why.chars().take(1).flat_map(char::to_uppercase).collect();
-    let rest: String = why.chars().skip(1).collect();
-    Some(format!(
-        "{first}{rest}. The branch stays as it is, and CoderHelm's cloud goes on from there."
-    ))
+    let (place, what) = why.split_once(NOT_PUT)?;
+    // Only a clash says for sure how the branch is: an answer of GitHub's that
+    // was lost may have moved it, and the move to the cloud tries once more.
+    Some(match what.ends_with(CLASH) {
+        true => format!("The machine's work isn't on its branch: {place}{what}. The branch stays as it is, and CoderHelm's cloud goes on from there."),
+        false => format!("CoderHelm couldn't see the machine's work land on its branch: {place}{what}. Its cloud goes on with the run."),
+    })
 }
 
 /// What [`say_left_alone`] said about the round.
@@ -1644,11 +1655,7 @@ async fn put(
         .await
     {
         Ok(true) => {}
-        Ok(false) => {
-            return Err(format!(
-                "`{branch}` has commits CoderHelm didn't expect, which change the same lines"
-            ))
-        }
+        Ok(false) => return Err(format!("`{branch}` {CLASH}")),
         Err(e) => return Err(failed("couldn't be merged with it", e)),
     }
     let at = github.get_ref(owner, repo, branch).await;
@@ -1694,8 +1701,13 @@ async fn trust_together(
     let line = format!("`{branch}` has other commits beside the machine's work, so CoderHelm checks them together.");
     in_the_cloud(state, &ticket.team_id, run_id, &line).await;
     let (verdict, _output) = check(state, github, ticket, run_id, at, changed).await;
-    trust_of(&verdict)
-        .map_err(|why| format!("together with the other commits on `{branch}`: {why}"))
+    match trust_of(&verdict) {
+        Ok(MACHINE_ONLY) => Ok(NOT_TOGETHER),
+        Ok(trust) => Ok(trust),
+        Err(why) => Err(format!(
+            "together with the other commits on `{branch}`: {why}"
+        )),
+    }
 }
 
 /// A text field of the run record ("" when absent).
@@ -1764,9 +1776,16 @@ pub(crate) fn with_lead(body: &str, person: &str, trust: &str) -> String {
             "Written and checked on {person}'s machine with their Claude account.\n\n{body}"
         );
     }
-    let mut out = format!("{}\n\n{body}", lead_line(person));
-    if trust == MACHINE_ONLY {
-        let item = "- The repository's checks could not run on CoderHelm for this work; they ran only on the machine it was written on.";
+    let (lead, item) = match trust {
+        MACHINE_ONLY => (lead_line(person), Some("- The repository's checks could not run on CoderHelm for this work; they ran only on the machine it was written on.")),
+        NOT_TOGETHER => (
+            format!("Written on {person}'s machine with their Claude account."),
+            Some("- This work was merged with commits somebody else made, and CoderHelm could not run the repository's checks on the two together."),
+        ),
+        _ => (lead_line(person), None),
+    };
+    let mut out = format!("{lead}\n\n{body}");
+    if let Some(item) = item {
         let start = crate::passes::proof::UNVERIFIED_START;
         let end = crate::passes::proof::UNVERIFIED_END;
         out = match (out.find(start), out.find(end)) {
@@ -1798,6 +1817,10 @@ mod tests {
         assert_eq!(trust_of_all(&[there, there]), there);
         assert_eq!(trust_of_all(&[VERIFIED, there]), there);
         assert_eq!(trust_of_all(&[MACHINE_ONLY, there]), MACHINE_ONLY);
+        assert_eq!(
+            trust_of_all(&[MACHINE_ONLY, NOT_TOGETHER, there]),
+            NOT_TOGETHER
+        );
         assert_eq!(trust_of_all(&[VERIFIED]), VERIFIED);
     }
 
@@ -1909,6 +1932,10 @@ mod tests {
         );
         let b = with_lead(&with_open, "Priya Raman", MACHINE_ONLY);
         assert_eq!(b.matches("## Open items").count(), 1);
+        // Merged with somebody's commits: nobody checked that code.
+        let b = with_lead("## Summary\nx", "Priya Raman", NOT_TOGETHER);
+        assert!(b.contains("could not run the repository's checks on the two together"));
+        assert!(!b.contains("ran only on the machine") && !b.contains("checked again"));
     }
 
     #[test]

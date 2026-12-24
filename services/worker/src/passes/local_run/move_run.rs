@@ -174,7 +174,7 @@ pub(crate) async fn run(state: &WorkerState, team: &str, run_id: &str) -> Result
             let words = if why == Some(WhereWhy::ChoseCloud) {
                 "someone chose CoderHelm's cloud for it"
             } else if (route, why) == (Some(RouteReason::RoundCloudOnly), Some(WhereWhy::Other)) {
-                "its branch has commits CoderHelm didn't make"
+                "its branch may hold commits CoderHelm didn't make"
             } else {
                 mv::why_words(why)
             };

@@ -377,14 +377,15 @@ pub(crate) async fn record_cloud_only(state: &WorkerState, team: &str, run_id: &
 }
 
 /// The round wasn't offered, for `why`: when that is somebody else's commits
-/// on the branch, the run says so in place of blaming the machine.
+/// on the branch, or too many to tell, the run says so in place of blaming the machine.
 pub(super) async fn others_work_there(
     state: &WorkerState,
     team: &str,
     run_id: &str,
     why: &str,
 ) -> bool {
-    if !why.contains(crate::clients::github::NOT_OWN) {
+    use crate::clients::github::{NOT_OWN, TOO_MANY};
+    if !(why.contains(NOT_OWN) || why.contains(TOO_MANY)) {
         return false;
     }
     let reason = RouteReason::RoundCloudOnly;
