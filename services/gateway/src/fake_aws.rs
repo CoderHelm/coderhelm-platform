@@ -1099,6 +1099,8 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
             let key = req["Key"].as_object().cloned().unwrap_or_default();
             let pk = key
                 .get("pk")
+                // The runs table's key.
+                .or_else(|| key.get("team_id"))
                 .and_then(|v| v["S"].as_str())
                 .map(str::to_string);
             if store.read_fails(&table, pk.as_deref()) {
