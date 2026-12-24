@@ -335,7 +335,7 @@ test("APIGateway.8: every route has the authorization the route table gives it",
           break;
         case "signature":
           assert.equal(g.type, "CUSTOM", `${name}: ${key}`);
-          assert.deepEqual(g.authorizer.IdentitySource ?? [], r.header ? [`$request.header.${r.header}`] : [], `${name}: ${key}: API Gateway answers 401 without the header, where the table names one`);
+          assert.deepEqual(g.authorizer.IdentitySource, [`$request.header.${r.header}`], `${name}: ${key}: API Gateway answers 401 without the header`);
           assert.equal(g.authorizer.AuthorizerResultTtlInSeconds, 0, `${name}: ${key}: a signature is never cached`);
           lambdaFns.add(authorizerFunction(g.authorizer));
           break;
@@ -367,7 +367,7 @@ test("APIGateway.8: the /api and /mcp routes are authorized, and what stays publ
   for (const m of ["GET", "POST", "PUT", "DELETE"]) assert.equal(got.get(`${m} /api/{proxy+}`)!.type, "CUSTOM", m);
   for (const m of ["GET", "POST", "DELETE"]) assert.equal(got.get(`${m} /mcp`)!.type, "CUSTOM", m);
   assert.equal(got.get("GET /api/me")!.type, "CUSTOM");
-  for (const k of ["POST /webhooks/github", "POST /webhooks/stripe", "POST /webhooks/relay", "POST /webhooks/alerts/sns", "POST /webhooks/tasks/{hook}", "POST /webhooks/slack/plugins", "POST /webhooks/teams/plugins/{token}"]) assert.equal(got.get(k)!.type, "CUSTOM", k);
+  for (const k of ["POST /webhooks/github", "POST /webhooks/stripe", "POST /webhooks/relay", "POST /webhooks/alerts/sns", "POST /webhooks/tasks/{hook}"]) assert.equal(got.get(k)!.type, "CUSTOM", k);
   for (const k of ["GET /webhooks/ci/{proxy+}", "POST /webhooks/ci/{proxy+}"]) assert.equal(got.get(k)!.type, "JWT", k);
 
   // Every route left public is in the security doc's table with its reason,

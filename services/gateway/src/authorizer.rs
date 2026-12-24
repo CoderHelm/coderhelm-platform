@@ -86,11 +86,6 @@ pub enum Signature {
     /// `webhook-id`, `webhook-timestamp` in seconds, and `webhook-signature`
     /// with a `v1,<base64 of 32 bytes>` entry.
     Task,
-    /// `X-Slack-Signature: v0=<64 hex>` and its timestamp.
-    Slack,
-    /// `Authorization: HMAC <base64 of 32 bytes>`, from a Microsoft Teams
-    /// outgoing webhook.
-    Teams,
 }
 
 /// One route of the HTTP API.
@@ -102,8 +97,7 @@ pub struct Route {
     #[serde(default)]
     pub signature: Option<Signature>,
     /// The signature route's identity source: API Gateway itself answers 401
-    /// when it is missing, without calling the authorizer. A route without one
-    /// is refused here instead.
+    /// when it is missing, without calling the authorizer.
     // Read by infra/lib/api-routes.ts and the tests, not at run time.
     #[serde(default)]
     #[cfg_attr(not(test), allow(dead_code))]
@@ -330,16 +324,6 @@ pub fn signature_well_formed(sig: Signature, ask: &Ask) -> bool {
                 .is_some_and(|a| a.starts_with("arn:") && a.split(':').count() == 6);
             kind_ok && topic_ok
         }
-        Signature::Slack => {
-            ask.header("x-slack-signature")
-                .and_then(|h| h.strip_prefix("v0="))
-                .is_some_and(hex64)
-                && ask.header("x-slack-request-timestamp").is_some_and(digits)
-        }
-        Signature::Teams => ask
-            .header("authorization")
-            .and_then(|h| h.strip_prefix("HMAC "))
-            .is_some_and(|h| sha256_base64(h.trim())),
         Signature::Task => {
             use common::webhooks::sign;
             ask.header(sign::ID_HEADER).is_some_and(|v| !v.is_empty())

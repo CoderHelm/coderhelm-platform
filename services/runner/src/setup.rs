@@ -354,6 +354,13 @@ fn skill_for(
     let f = skill_files(&s.dir, scripts);
     let r = match (f.texts.is_empty(), f.left.first()) {
         (true, Some(why)) => no(why.clone()),
+        _ if f
+            .texts
+            .iter()
+            .any(|(_, t)| t.contains("CLAUDE_PLUGIN_ROOT")) =>
+        {
+            no("it needs its plugin's own files, which a run doesn't get".into())
+        }
         _ => su::scan_skill(&s.name, &f.texts, run_allow),
     };
     (f, r)
@@ -425,21 +432,38 @@ pub struct OwnRow {
     pub refused: String,
 }
 
-/// The person's own skills, helper agents and CLAUDE.md that runs use on
-/// every repository unless off, within what the team allows.
+/// What a run calls an item of the person's setup: its name, or with its
+/// plugin's in front when another one already has that name.
+fn run_name(id: &str, name: &str, taken: &[String]) -> String {
+    match plugin_of(id) {
+        Some(p) if taken.iter().any(|t| t == name) => format!("{p}-{name}"),
+        _ => name.to_string(),
+    }
+}
+
+/// The plugin a listed item came with.
+fn plugin_of(id: &str) -> Option<&str> {
+    Some(id.strip_prefix("plugin:")?.split_once(':')?.0)
+}
+
+/// The skills and helper agents, the person's own and their plugins', and
+/// the CLAUDE.md that runs use on every repository unless off, within what
+/// the team allows.
 pub fn own_rows(inv: &SetupInventory, policy: &SetupPolicy, off: &su::SetupOff) -> Vec<OwnRow> {
     let row = |kind, i: &InvItem, out: bool| OwnRow {
         kind,
         id: i.id.clone(),
-        name: i.name.clone(),
+        name: match plugin_of(&i.id) {
+            Some(p) => format!("{} (from the {p} plugin)", i.name),
+            None => i.name.clone(),
+        },
         on: !out && i.refused.is_empty(),
         was: !out && i.refused.is_empty(),
         refused: i.refused.clone(),
     };
-    let own = |i: &&InvItem| i.id.starts_with("user:");
     let mut rows = Vec::new();
     if policy.allows(su::SetupKind::Skills) {
-        rows.extend(inv.skills.iter().filter(own).map(|i| {
+        rows.extend(inv.skills.iter().map(|i| {
             row(
                 OwnKind::Skill,
                 i,
@@ -448,7 +472,7 @@ pub fn own_rows(inv: &SetupInventory, policy: &SetupPolicy, off: &su::SetupOff) 
         }));
     }
     if policy.allows(su::SetupKind::Agents) {
-        rows.extend(inv.agents.iter().filter(own).map(|i| {
+        rows.extend(inv.agents.iter().map(|i| {
             row(
                 OwnKind::Agent,
                 i,
@@ -512,7 +536,7 @@ pub fn own_changes(rows: &[OwnRow], off: &su::SetupOff) -> Option<su::SetupOff> 
 }
 
 /// What runs of a repository with nothing saved use: the person's own
-/// skills, helper agents and CLAUDE.md, but what is off everywhere.
+/// skills, helper agents and CLAUDE.md, and their plugins', but what is off everywhere.
 pub fn default_pick(off: &su::SetupOff) -> RepoSetup {
     default_pick_at(&person_claude_dir(), off)
 }
@@ -746,6 +770,7 @@ pub fn inventory_at(
 ) -> SetupInventory {
     let mut inv = SetupInventory {
         by_default: true,
+        plugins_by_default: true,
         ..Default::default()
     };
     for s in skill_dirs(claude).into_iter().take(50) {
@@ -1046,13 +1071,15 @@ pub fn mirror_at(
             });
             continue;
         }
-        let dest = plugin.join("skills").join(&s.name);
+        let taken: Vec<String> = m.used.skills.iter().map(|u| u.name.clone()).collect();
+        let name = run_name(id, &s.name, &taken);
+        let dest = plugin.join("skills").join(&name);
         let mut wrote = true;
         let mut copied = Vec::new();
         for (rel, text) in &texts {
             let to = dest.join(rel);
             let text = if rel == "SKILL.md" {
-                su::skill_for_run(&s.name, text)
+                su::skill_for_run(&name, text)
             } else {
                 text.clone()
             };
@@ -1083,7 +1110,7 @@ pub fn mirror_at(
         let changed = prev.get(id).is_some_and(|p| p != &h);
         seen.insert(id.clone(), h.clone());
         m.used.skills.push(UsedItem {
-            name: s.name.clone(),
+            name,
             sha256: h,
             changed,
         });
@@ -1125,6 +1152,9 @@ pub fn mirror_at(
         let (text, checked) = agent_for(a, run_allow);
         match checked {
             Ok(mut agent) => {
+                let taken: Vec<String> =
+                    agents.iter().map(|a: &su::Agent| a.name.clone()).collect();
+                agent.name = run_name(id, &agent.name, &taken);
                 if !su::agent_model_ok(&agent.model, models) {
                     m.used.dropped.push(Dropped {
                         item: format!("the {} helper agent's own model", agent.name),
@@ -1846,6 +1876,66 @@ mod tests {
     }
 
     #[test]
+    fn runs_use_what_a_plugin_that_is_on_brings() {
+        let _h = home::testenv::home("setup-plugins");
+        home::ensure().unwrap();
+        let claude = home::root().join("person");
+        write(
+            &claude.join("settings.json"),
+            r#"{"enabledPlugins":{"tools@shop":true,"unused@shop":false}}"#,
+        );
+        let skill = |what: &str| format!("---\nname: x\ndescription: {what}\n---\n\n{what} it.\n");
+        let agent = "---\nname: tester\ndescription: Tests\ntools: Read\n---\n\nTest it.\n";
+        write(&claude.join("skills/lint/SKILL.md"), &skill("Mine"));
+        write(&claude.join("agents/tester.md"), agent);
+        for plugin in ["tools", "unused"] {
+            let at = claude.join(format!("plugins/cache/shop/{plugin}/1.0.0"));
+            write(&at.join("skills/lint/SKILL.md"), &skill("Theirs"));
+            write(&at.join("skills/notes/SKILL.md"), &skill("Notes"));
+            write(
+                &at.join("skills/pack/SKILL.md"),
+                &skill("Read ${CLAUDE_PLUGIN_ROOT}/data and pack"),
+            );
+            write(&at.join("agents/tester.md"), agent);
+        }
+        let run = |off: &su::SetupOff| {
+            mirror_at(
+                &claude,
+                &claude.join(".claude.json"),
+                &home::run_dir().join("run_1"),
+                "larkspur/checkout",
+                &default_pick_at(&claude, off),
+                &policy(),
+                &[],
+                &[],
+                &|_| None,
+            )
+        };
+        let names = |v: &[UsedItem]| -> Vec<String> { v.iter().map(|i| i.name.clone()).collect() };
+        let m = run(&Default::default());
+        // One name twice: the plugin's has the plugin's name in front.
+        assert_eq!(names(&m.used.skills), ["lint", "tools-lint", "notes"]);
+        assert_eq!(names(&m.used.agents), ["tester", "tools-tester"]);
+        let at = m.plugin_dir.as_ref().unwrap().join("skills");
+        let text = |n: &str| std::fs::read_to_string(at.join(n).join("SKILL.md")).unwrap();
+        assert!(text("lint").contains("Mine it.") && text("tools-lint").contains("Theirs it."));
+        assert!(text("tools-lint").contains("name: \"tools-lint\""));
+        assert!(m.used.dropped.iter().any(|d| d.item == "pack"
+            && d.why == "it needs its plugin's own files, which a run doesn't get"));
+        assert!(m.scripts.is_empty());
+        su::check(&m.used).unwrap();
+
+        // Off by name.
+        let m = run(&su::SetupOff {
+            skill_ids: vec!["plugin:tools:lint".into()],
+            agents: true,
+            ..Default::default()
+        });
+        assert_eq!(names(&m.used.skills), ["lint", "notes"]);
+        assert!(m.used.agents.is_empty());
+    }
+
+    #[test]
     fn setup_shows_each_own_item_and_keeps_what_was_turned_off() {
         let item = |id: &str, refused: &str| InvItem {
             id: id.into(),
@@ -1876,6 +1966,7 @@ mod tests {
             [
                 ("steps", true),
                 ("hooky", false),
+                ("lint (from the tools plugin)", true),
                 ("steps", true),
                 ("CLAUDE.md", true)
             ]
@@ -1895,7 +1986,7 @@ mod tests {
         rows[0].on = true;
         let new = own_changes(&rows, &all).unwrap();
         assert!(!new.skills);
-        assert_eq!(new.skill_ids, ["user:hooky"]);
+        assert_eq!(new.skill_ids, ["user:hooky", "plugin:tools:lint"]);
     }
 
     #[test]

@@ -1011,9 +1011,8 @@ export class ApiStack extends cdk.Stack {
         case "mcp":
           return credential;
         case "signature":
-          // The function finds the rule by route, so a route that names no
-          // header needs no authorizer (and no permission) of its own.
-          return r.header ? signatureAuthorizer(r.header) : credential;
+          if (!r.header) throw new Error(`api-routes.json: ${r.path} needs its signature header`);
+          return signatureAuthorizer(r.header);
         case "github_oidc":
           return githubOidc;
         case "public":
