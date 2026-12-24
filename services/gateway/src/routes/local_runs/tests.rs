@@ -204,7 +204,7 @@ pub(super) async fn post_events(
     .await
 }
 
-async fn upload(
+pub(super) async fn upload(
     state: &Arc<AppState>,
     tok: &str,
     run: &str,

@@ -9,12 +9,15 @@
 //!   ([`HandedKind::GiveBack`]). Only while the run is taken over by the
 //!   machine's own person; the gate checks it like any upload (secrets and
 //!   refused paths refuse it; the person's own files are never held as out
-//!   of the plan). A give-back keeps it as the run's checkpoint, ends the
-//!   takeover and moves the run on from it.
+//!   of the plan). A give-back that changed nothing ends the takeover and
+//!   the run goes on from its branch. One with changes, or of a run across
+//!   several repositories, is refused with how to push the work
+//!   ([`push_yourself`]): the run stays the person's and the machine keeps
+//!   its copy.
 //! - `POST /api/runs/{run_id}/local/giveback`: "Give it back" on the run
 //!   page. When a machine keeps the copy, it is told in its next poll
-//!   (`give_back`) and sends it; with no copy anywhere the run goes on from
-//!   its branch as it is.
+//!   (`give_back`) and sends it; with no copy anywhere, and no work kept
+//!   from it, the run goes on from its branch as it is.
 
 use std::collections::BTreeSet;
 
@@ -25,10 +28,11 @@ use axum::response::Response;
 use axum::{Extension, Json};
 use common::local_runs::gate;
 use common::local_runs::store::{Accepted, RunRecord, Tables};
+use common::run_status::EndedValues;
 use runner_api::handed::{HandedAnswer, HandedKind, HandedPost};
 use runner_api::machines::LocalState;
-use runner_api::run::Brief;
-use runner_api::upload::{UploadKind, UploadRequest, Verdict};
+use runner_api::run::{part_folder, Brief, RoundKind};
+use runner_api::upload::{GateNote, UploadKind, UploadRequest, Verdict};
 use runner_api::{ErrorBody, ErrorCode};
 use serde_json::json;
 
@@ -95,12 +99,129 @@ pub async fn runner_takeover(
 }
 
 /// The words a give-back answers.
-fn back_words(changed: bool) -> String {
-    if changed {
-        "CoderHelm has your changes and goes on from them.".into()
+const NOTHING_CHANGED: &str =
+    "Nothing changed in the copy; CoderHelm goes on from the run's branch.";
+
+/// Whether `kept` (the run's `local_checkpoint`) is work of `round`: what an
+/// earlier round kept went on with the run long ago.
+fn kept_in(kept: &str, team: &str, run: &str, round: u32) -> bool {
+    Tables::blob_key(team, run, round, "")
+        .strip_suffix(".json")
+        .is_some_and(|dir| kept.starts_with(dir))
+}
+
+/// Whether the brief's round has a copy of more than one repository.
+fn several(brief: &Brief) -> bool {
+    brief.kind != RoundKind::Plan && !brief.parts.is_empty()
+}
+
+/// A branch of the person's own to push to: the same one each time, and
+/// never one of CoderHelm's.
+fn own_branch(ticket: &str, run: &str) -> String {
+    let plain = |v: &str| -> String {
+        let v: String = v
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        v.trim_matches('-').to_ascii_lowercase()
+    };
+    let run = plain(run);
+    let tail = &run[run.len().saturating_sub(6)..];
+    let ticket = plain(ticket);
+    if ticket.is_empty() {
+        format!("my-changes-{tail}")
     } else {
-        "Nothing changed in the copy; CoderHelm goes on from the run's branch.".into()
+        format!("{ticket}-my-changes-{tail}")
     }
+}
+
+/// Whether a branch name can stand in a command as it is.
+fn plain_ref(b: &str) -> bool {
+    !b.is_empty()
+        && !b.starts_with(['-', '/', '.'])
+        && !b.contains("..")
+        && b.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+}
+
+/// Why changes aren't taken back, and the commands that push them from the
+/// copies. The copies have no place `git push` goes to by itself, so each
+/// line names the repository in full; none of them forces, so newer commits
+/// on a branch are never written over. `pr_branch`: a fix round's pull
+/// request's branch.
+fn push_yourself(brief: &Brief, ticket: &str, run: &str, pr_branch: &str) -> String {
+    let on_pull = matches!(
+        brief.kind,
+        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix
+    );
+    let mine = own_branch(ticket, run);
+    let push = |repo: &str, branch: &str| {
+        format!("  git push https://github.com/{repo}.git HEAD:refs/heads/{branch}")
+    };
+    // Its branch as it is written, or a new one beside it.
+    let fixes = on_pull && plain_ref(pr_branch);
+    let mut lines = vec![push(&brief.repo, if fixes { pr_branch } else { &mine })];
+    let repos = brief.repos();
+    if several(brief) {
+        for p in brief.parts.iter().filter(|p| p.repo != brief.repo) {
+            let folder = part_folder(&repos, &p.repo);
+            lines.push(format!(
+                "  cd ../{folder} && git add -A && git commit -m \"My changes\""
+            ));
+            lines.push(push(&p.repo, &mine));
+        }
+    }
+    let then = if fixes {
+        format!(
+            "If GitHub refuses the first one because the branch has newer commits, nothing is lost; use this instead:\n\n{}\n\nThen close this run and keep its pull request open",
+            push(&brief.repo, &mine)
+        )
+    } else if on_pull {
+        "Then merge that branch into the run's pull request, close this run and keep the pull request open".to_string()
+    } else {
+        "Then open a pull request from there and close this run".to_string()
+    };
+    format!(
+        "CoderHelm can't take changes back from a machine yet. Nothing was removed: your work is still in the copy. `coderhelm giveback {ticket}` shows this again. Push your work now, so it isn't only on this machine. In the copy's folder, run:\n\n{}\n\nIf you use GitHub over SSH, write git@github.com: in place of https://github.com/ there. {then}",
+        lines.join("\n")
+    )
+}
+
+/// When the machine was told of the run page's request.
+pub const ASKED: &str = "local_give_back_asked";
+
+/// The run page's line: its activity shows one, cut at 240 characters, so
+/// the commands are for the terminal.
+fn page_line(ticket: &str) -> String {
+    format!("CoderHelm can't take changes back from a machine yet. Your work is still in the copy. On that machine, run `coderhelm giveback {ticket}` and answer y to see how to push it.")
+}
+
+/// A give-back that wasn't taken. When the run page asked for it, the page
+/// says so too.
+async fn not_taken(
+    state: &AppState,
+    team: &str,
+    rec: &RunRecord,
+    page: &str,
+    notes: Vec<GateNote>,
+) -> Response {
+    let run = &rec.run_id;
+    if !field(state, team, run, ASKED).await.is_empty() {
+        crate::routes::ticket_comments::note(state, team, run, page).await;
+        if let Err(e) = tables(state).set_run(team, run, &[(ASKED, s(""))]).await {
+            tracing::warn!(run, error = %e, "A refused give-back's request wasn't cleared");
+        }
+    }
+    ok(HandedAnswer {
+        verdict: Verdict::Refused,
+        notes,
+        message: "CoderHelm didn't take the copy; nothing changed on the run.".into(),
+    })
+}
+
+/// Whether nothing goes on with the run, whoever gives it back.
+fn over(status: &str) -> bool {
+    common::run_status::ended_by_person(status) || status == common::run_status::MERGED
 }
 
 /// `POST /api/runner/runs/{run_id}/handed`.
@@ -147,10 +268,13 @@ pub async fn handed(
             "This machine wasn't working the run when it was taken over.",
         );
     }
-    let brief: Option<Brief> = t
+    let brief: Option<Brief> = match t
         .blob(&Tables::blob_key(&team_id, &run_id, req.round, "brief"))
         .await
-        .unwrap_or(None);
+    {
+        Ok(b) => b,
+        Err(e) => return unavailable("Round not read for a hand-off", e),
+    };
     let Some(brief) = brief else {
         return fail(
             StatusCode::CONFLICT,
@@ -158,6 +282,14 @@ pub async fn handed(
             "That round isn't this run's.",
         );
     };
+    let push = |message: String| GateNote {
+        code: "push_yourself".into(),
+        path: String::new(),
+        line: 0,
+        message,
+    };
+    let pr = field(&state, &team_id, &run_id, "local_pr_branch").await;
+    let yours = push_yourself(&brief, &rec.ticket_key, &run_id, &pr);
     if brief.base_sha != req.base_sha
         || req.diff_hash != runner_api::upload::diff_hash(&req.commits)
     {
@@ -231,6 +363,19 @@ pub async fn handed(
             },
         );
         if outcome.verdict == Verdict::Refused {
+            if req.kind == HandedKind::GiveBack {
+                // What CoderHelm never writes is the person's to push; a
+                // secret is nobody's.
+                let mut notes = outcome.notes;
+                let secret = notes.iter().any(|n| n.code == "secret");
+                let page = if secret {
+                    "CoderHelm didn't take the changes: they hold what looks like a secret. Your work is still in the copy. Take it out before you push.".to_string()
+                } else {
+                    notes.push(push(yours));
+                    page_line(&rec.ticket_key)
+                };
+                return not_taken(&state, &team_id, &rec, &page, notes).await;
+            }
             return ok(HandedAnswer {
                 verdict: Verdict::Refused,
                 notes: outcome.notes,
@@ -258,9 +403,12 @@ pub async fn handed(
     match req.kind {
         HandedKind::Copy => {
             if !key.is_empty() {
-                let _ = t
+                if let Err(e) = t
                     .set_run(&team_id, &run_id, &[("local_checkpoint", s(&key))])
-                    .await;
+                    .await
+                {
+                    return unavailable("Hand-off copy not named on the run", e);
+                }
             }
             t.audit(
                 &team_id,
@@ -277,26 +425,43 @@ pub async fn handed(
             })
         }
         HandedKind::GiveBack => {
-            if let Err(r) = resume(&state, &team_id, &run_id, &rec, &key, &c.member.email).await {
+            if over(&rec.status) {
+                let why = "This run has ended, so there is nothing to give back. Nothing was removed: your work is still in the copy";
+                return not_taken(&state, &team_id, &rec, why, vec![push(why.into())]).await;
+            }
+            // Nothing changed only when the server has nothing from the
+            // copy either, and it is the copy the run was taken over with.
+            let kept = match try_field(&state, &team_id, &run_id, "local_checkpoint").await {
+                Ok(k) => kept_in(&k, &team_id, &run_id, rec.round),
+                Err(e) => return unavailable("Kept work not read for a give-back", e),
+            };
+            let device = match try_field(&state, &team_id, &run_id, "local_handed_device").await {
+                Ok(d) => d,
+                Err(e) => return unavailable("Run's machine not read for a give-back", e),
+            };
+            let another = device != c.device.device_id || req.round != rec.round;
+            if !req.commits.is_empty() || kept || another || several(&brief) {
+                let page = page_line(&rec.ticket_key);
+                return not_taken(&state, &team_id, &rec, &page, vec![push(yours)]).await;
+            }
+            if let Err(r) = resume(&state, &team_id, &run_id, &rec, &c.member.email).await {
                 return r;
             }
             ok(HandedAnswer {
                 verdict: Verdict::Accepted,
                 notes: Vec::new(),
-                message: back_words(!key.is_empty()),
+                message: NOTHING_CHANGED.into(),
             })
         }
     }
 }
 
-/// Ends the takeover and moves the run on: from `checkpoint` (the person's
-/// changes) when there is one, else from its branch as it is.
+/// Ends the takeover and moves the run on from its branch as it is.
 async fn resume(
     state: &AppState,
     team: &str,
     run_id: &str,
     rec: &RunRecord,
-    checkpoint: &str,
     actor: &str,
 ) -> Result<(), Response> {
     let t = tables(state);
@@ -308,13 +473,17 @@ async fn resume(
         .key("team_id", s(team))
         .key("run_id", s(run_id))
         .update_expression(
-            "SET local_state = :running, local_checkpoint = :cp, local_give_back_at = :e, local_handed_device = :e, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
+            "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
         )
-        .condition_expression("local_state = :taken")
+        .condition_expression(format!(
+            "local_state = :taken AND #s <> :merged AND {}",
+            common::run_status::not_ended("#s")
+        ))
+        .ended_values()
+        .expression_attribute_values(":merged", s(common::run_status::MERGED))
         .expression_attribute_names("#s", "status")
         .expression_attribute_values(":running", s("running"))
         .expression_attribute_values(":taken", s("taken_over"))
-        .expression_attribute_values(":cp", s(checkpoint))
         .expression_attribute_values(":e", s(""))
         .expression_attribute_values(":st", s(common::run_status::RUNNING))
         .expression_attribute_values(
@@ -333,7 +502,7 @@ async fn resume(
             fail(
                 StatusCode::CONFLICT,
                 ErrorCode::EpochMoved,
-                "This run was already given back.",
+                "This run was already given back, or it has ended.",
             )
         } else {
             unavailable(
@@ -353,18 +522,8 @@ async fn resume(
     {
         return Err(unavailable("Given-back run not moved on", e));
     }
-    t.audit(
-        team,
-        actor,
-        GIVEN_BACK,
-        run_id,
-        if checkpoint.is_empty() {
-            "from_branch"
-        } else {
-            "with_changes"
-        },
-    )
-    .await;
+    t.audit(team, actor, GIVEN_BACK, run_id, "from_branch")
+        .await;
     Ok(())
 }
 
@@ -405,10 +564,18 @@ pub async fn give_back(
             "Only the person who took this run over can give it back.",
         );
     }
+    if over(&rec.status) {
+        return fail(
+            StatusCode::CONFLICT,
+            ErrorCode::Invalid,
+            "This run has ended, so there is nothing to give back. A copy on a machine stays there.",
+        );
+    }
     let device = match try_field(&state, &team, &run_id, "local_handed_device").await {
         Ok(d) => d,
         Err(e) => return unavailable("Run's machine not read for a give-back", e),
     };
+    let had_copy = !device.is_empty();
     let machine = if device.is_empty() {
         None
     } else {
@@ -429,18 +596,30 @@ pub async fn give_back(
             }
             ok(json!({
                 "waiting_for": d.machine_name,
-                "message": format!("{} sends your changes when it's next online; the run goes on from them.", d.machine_name),
+                "message": format!("{} answers when it's next online. If no code changed in this round, the run goes on. If something did, your work stays there and you get the commands to push it.", d.machine_name),
             }))
         }
         None => {
-            // No machine keeps a copy: the run goes on from its branch and
-            // the last work CoderHelm kept for it.
+            // No machine keeps a copy: the run goes on from its branch,
+            // unless there is work of it that isn't there.
             let kept = match try_field(&state, &team, &run_id, "local_checkpoint").await {
-                Ok(k) => k,
+                Ok(k) => kept_in(&k, &team, &run_id, rec.round),
                 Err(e) => return unavailable("Kept work not read for a give-back", e),
             };
-            match resume(&state, &team, &run_id, &rec, &kept, &claims.email).await {
-                Ok(()) => ok(json!({ "waiting_for": "", "message": back_words(!kept.is_empty()) })),
+            let brief: Option<Brief> = match t
+                .blob(&Tables::blob_key(&team, &run_id, rec.round, "brief"))
+                .await
+            {
+                Ok(b) => b,
+                Err(e) => return unavailable("Round not read for a give-back", e),
+            };
+            if had_copy || kept || brief.as_ref().is_some_and(several) {
+                let why = "No machine can send this run's work now, and CoderHelm can't go on from what it kept. Nothing was removed. Close this run and start the ticket again.";
+                crate::routes::ticket_comments::note(&state, &team, &run_id, why).await;
+                return fail(StatusCode::CONFLICT, ErrorCode::Invalid, why);
+            }
+            match resume(&state, &team, &run_id, &rec, &claims.email).await {
+                Ok(()) => ok(json!({ "waiting_for": "", "message": NOTHING_CHANGED })),
                 Err(r) => r,
             }
         }
@@ -448,7 +627,8 @@ pub async fn give_back(
 }
 
 /// The runs among `handed` (the copies a machine keeps) the person gave
-/// back on the run page: the poll's `give_back`.
+/// back on the run page: the poll's `give_back`. Each request is told once,
+/// so a machine that can't answer it isn't asked at every poll.
 pub async fn asked_back(
     state: &AppState,
     team: &str,
@@ -457,14 +637,14 @@ pub async fn asked_back(
 ) -> Vec<String> {
     let mut out = Vec::new();
     for run in handed.iter().take(10) {
-        if field(state, team, run, "local_give_back_at")
-            .await
-            .is_empty()
-        {
+        let at = field(state, team, run, "local_give_back_at").await;
+        if at.is_empty() || field(state, team, run, "local_handed_device").await != device {
             continue;
         }
-        if field(state, team, run, "local_handed_device").await == device {
-            out.push(run.clone());
+        let told = [("local_give_back_at", s("")), (ASKED, s(&at))];
+        match tables(state).set_run(team, run, &told).await {
+            Ok(()) => out.push(run.clone()),
+            Err(e) => tracing::warn!(run, error = %e, "A give-back's request wasn't kept as told"),
         }
     }
     out

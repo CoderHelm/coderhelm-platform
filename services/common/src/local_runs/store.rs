@@ -826,6 +826,36 @@ impl Tables {
         q.send().await.map(|_| ()).map_err(err)
     }
 
+    /// [`Self::set_run`], refused while a person has the run after taking it
+    /// over: for what CoderHelm writes by itself, from something it read
+    /// before they did.
+    pub async fn set_run_unless_taken(
+        &self,
+        team: &str,
+        run: &str,
+        sets: &[(&str, AttributeValue)],
+    ) -> Result<Write, String> {
+        let (expr, names, values) = set_parts(sets);
+        let mut q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression(expr)
+            .condition_expression(
+                "attribute_exists(run_id) AND (attribute_not_exists(local_state) OR local_state <> :taken)",
+            )
+            .expression_attribute_values(":taken", s(state_str(LocalState::TakenOver)));
+        for (k, v) in names {
+            q = q.expression_attribute_names(k, v);
+        }
+        for (k, v) in values {
+            q = q.expression_attribute_values(k, v);
+        }
+        cond(q.send().await)
+    }
+
     /// A round's claim: the epoch goes up by one, only while nobody holds
     /// a live lease. Answers the new lease.
     #[allow(clippy::too_many_arguments)]

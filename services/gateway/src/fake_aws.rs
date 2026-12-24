@@ -73,6 +73,17 @@ pub struct Store {
     rows_read: std::sync::atomic::AtomicUsize,
     waiting: std::sync::atomic::AtomicUsize,
     most_waiting: std::sync::atomic::AtomicUsize,
+    /// The next update that writes this string waits here (`stop_update`).
+    stopped: Mutex<Option<(String, Arc<Stopped>)>>,
+}
+
+/// An update held between what its caller read and what it writes.
+#[derive(Default)]
+pub struct Stopped {
+    /// The update is here.
+    pub came: tokio::sync::Notify,
+    /// Lets it through.
+    pub go: tokio::sync::Notify,
 }
 
 /// One call being held; counted out when the call is answered.
@@ -100,6 +111,14 @@ impl Store {
     /// Holds every call for `ms` before answering it, from now on.
     pub fn hold_calls(&self, ms: u64) {
         self.hold_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Holds the next `UpdateItem` that writes the string `value`, until the
+    /// test lets it go: another call can come in between.
+    pub fn stop_update(&self, value: &str) -> Arc<Stopped> {
+        let s = Arc::new(Stopped::default());
+        *self.stopped.lock().unwrap() = Some((value.to_string(), s.clone()));
+        s
     }
 
     /// Items DynamoDB read so far.
@@ -495,6 +514,17 @@ async fn handle(
     }
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let (service, op) = target.split_once('.').unwrap_or(("", ""));
+    if op == "UpdateItem" {
+        let held = store.stopped.lock().unwrap().take_if(|(v, _)| {
+            req["ExpressionAttributeValues"]
+                .as_object()
+                .is_some_and(|o| o.values().any(|x| x["S"] == v.as_str()))
+        });
+        if let Some((_, held)) = held {
+            held.came.notify_one();
+            held.go.notified().await;
+        }
+    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match service {
         "DynamoDB_20120810" => dynamo(&store, op, &req),
         "AWSCognitoIdentityProviderService" => cognito(&store, op, &req),

@@ -1012,22 +1012,34 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Respo
             "This run is in CoderHelm's cloud. Takeover is for a run on your machine; to finish a cloud run yourself, cancel it on its page, then pull its branch.",
         );
     }
+    // The machine finished and gave the run back; its work is on its way to
+    // the branch, and its copy is gone. Taken over now, the person would
+    // have neither. While the machine still holds the run it has the copy.
+    if matches!(
+        rec.state,
+        Some(LocalState::Uploading) | Some(LocalState::Checking)
+    ) && !rec.lease.holder.starts_with("local:")
+    {
+        return conflict(
+            "Your machine finished this round, and CoderHelm is checking its work before it goes on the branch. Take the run over once that's done.",
+        );
+    }
     let at = now();
     let was_writing = writing_now(&rec, &claims.sub, at);
     let who = name_of(&rec, claims);
     // The machine that was writing keeps the run's copy for the person
-    // (a runner that can hand over; `runner_api::handed`).
+    // (a runner that can hand over; `runner_api::handed`), also one that
+    // slept past its lease: it has the copy when it wakes.
     let copy_device = rec
         .lease
         .holder
         .strip_prefix("local:")
-        .filter(|_| was_writing)
         .unwrap_or("")
         .to_string();
     let holder = person_holder(&claims.sub);
-    // The epoch moves on: the machine's next checkpoint (heartbeat,
-    // progress, upload or finish) is refused with `epoch_moved`, and it
-    // stops the round. The person's holder keeps it until it lapses, so
+    // The epoch moves on: nothing more of the machine's round is taken
+    // (progress, upload or finish), and its next heartbeat tells it to stop
+    // and keep the copy (`runner::moved_on`). The person's holder keeps it until it lapses, so
     // their session's evidence is written under it.
     let sets = [
         ("local_state", s(state_str(LocalState::TakenOver))),
@@ -1035,6 +1047,7 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Respo
         ("local_taken_over_at", s(&rfc(at))),
         ("local_handed_device", s(&copy_device)),
         ("local_give_back_at", s("")),
+        (super::handed::ASKED, s("")),
     ];
     match t
         .take_over(&team, &run_id, rec.lease.epoch, &holder, at, &sets)
