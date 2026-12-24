@@ -285,6 +285,99 @@ class LocalWait(unittest.TestCase):
             self.assertFalse(sweep.local_wait(run, self.NOW), state)
 
 
+class Landing(unittest.TestCase):
+    """Finished work from a machine is landed again, never failed first."""
+
+    LANDING = {
+        "team_id": "T", "run_id": "R", "round": 1, "epoch": 3,
+        "upload_key": "local-runs/T/R/1/upload-1.json", "regenerate": [], "flags": [],
+    }
+
+    def sweep_one(self, **more):
+        import datetime as dt
+        import json
+
+        now = dt.datetime.now(dt.timezone.utc)
+        run = {
+            "team_id": "T", "run_id": "R", "status": "running", "executor": "local",
+            "local_state": "checking", "local_round": 1, "lease_until": 0,
+            "local_fallback_at": 0, "local_landing": json.dumps(self.LANDING),
+            "updated_at": (now - dt.timedelta(hours=3)).isoformat(), **more,
+        }
+        updates, sent = [], []
+
+        class Table:
+            def scan(self, **kw):
+                return {"Items": [run]}
+
+            def update_item(self, **kw):
+                updates.append(kw)
+
+            def query(self, **kw):
+                return {"Items": []}
+
+            def get_item(self, **kw):
+                return {}
+
+        class Db:
+            class meta:
+                class client:
+                    class exceptions:
+                        ConditionalCheckFailedException = KeyError
+
+            def Table(self, _name):
+                return Table()
+
+        class Queue:
+            def send_message(self, **kw):
+                sent.append(json.loads(kw["MessageBody"]))
+
+        before = (sweep._dynamodb, sweep._sqs, sweep.TICKET_QUEUE_URL)
+        sweep._dynamodb, sweep._sqs, sweep.TICKET_QUEUE_URL = Db(), Queue(), "q"
+        try:
+            sweep.handler({}, None)
+        finally:
+            sweep._dynamodb, sweep._sqs, sweep.TICKET_QUEUE_URL = before
+        failed = [u for u in updates if u["ExpressionAttributeValues"].get(":new") == "failed"]
+        return sent, failed
+
+    def ago(self, minutes):
+        import time
+
+        return int(time.time()) - minutes * 60
+
+    def test_a_quiet_landing_is_sent_again(self):
+        sent, failed = self.sweep_one(local_landing_sent_at=self.ago(20))
+        self.assertEqual(sent, [{**self.LANDING, "type": "LocalLand"}])
+        self.assertEqual(failed, [])
+
+    def test_one_just_queued_or_being_worked_on_is_left_alone(self):
+        for more in (
+            {"local_landing_sent_at": self.ago(2)},
+            {"local_landing_sent_at": self.ago(60), "lease_until": self.ago(-2)},
+        ):
+            self.assertEqual(self.sweep_one(**more), ([], []))
+
+    def test_after_enough_tries_the_run_ends_and_keeps_its_landing(self):
+        sent, failed = self.sweep_one(
+            local_landing_sent_at=self.ago(60), local_landing_sends=sweep.LANDING_MAX_SENDS
+        )
+        self.assertEqual(sent, [])
+        self.assertEqual(len(failed), 1)
+        self.assertNotIn("local_landing", failed[0]["UpdateExpression"])
+
+    def test_an_earlier_rounds_landing_is_not_sent(self):
+        sent, _ = self.sweep_one(local_round=2)
+        self.assertEqual(sent, [])
+
+    def test_the_scan_reads_what_it_needs(self):
+        source = HANDLER.read_text()
+        scan = source[source.index('"ProjectionExpression": ('):]
+        scan = scan[: scan.index("),")]
+        for field in ("local_round", "local_landing", "local_landing_sends", "local_landing_sent_at"):
+            self.assertIn(field, scan)
+
+
 class PlanOwed(unittest.TestCase):
     NOW = StepQueued.NOW
 

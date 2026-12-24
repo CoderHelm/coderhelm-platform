@@ -25,6 +25,7 @@ pub mod fix_router;
 pub mod follow;
 pub mod gate;
 pub mod inbox;
+pub mod landing;
 pub mod learning;
 pub mod lease;
 pub mod links;

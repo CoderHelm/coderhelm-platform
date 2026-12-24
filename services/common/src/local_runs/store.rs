@@ -1477,6 +1477,9 @@ pub struct RunRecord {
     pub ticket_key: String,
     pub assignee_id: String,
     pub held_upload: String,
+    /// The round's finished work on its way to its branch
+    /// (`local_landing`, [`super::landing`]).
+    pub landing: Option<super::LandMessage>,
     /// Other repositories the round may read (`local_repos`, from its
     /// brief), for the run token's `repos` claim at each renewal.
     pub repos: Vec<String>,
@@ -1595,6 +1598,7 @@ impl RunRecord {
             ticket_key: gs(i, "ticket_id"),
             assignee_id: gs(i, "assignee_id"),
             held_upload: gs(i, "local_held_upload"),
+            landing: serde_json::from_str(&gs(i, super::landing::FIELD)).ok(),
             evidence: serde_json::from_str(&gs(i, "local_evidence")).unwrap_or_default(),
             ev_n: gn(i, "local_ev_n").max(0) as u64,
             differs: serde_json::from_str(&gs(i, "local_differs")).ok(),

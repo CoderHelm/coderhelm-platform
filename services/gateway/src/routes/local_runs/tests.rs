@@ -549,6 +549,13 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
     assert_eq!(landed[0]["epoch"], 1);
     let key = landed[0]["upload_key"].as_str().unwrap();
     assert!(f.store.object("bucket", key).is_some());
+    // Kept on the run too: a lost message is no lost work.
+    let rows = f.store.rows("runs");
+    let run = rows.iter().find(|r| r["run_id"] == "RUN1").unwrap();
+    let kept: Value =
+        serde_json::from_str(run["local_landing"].as_str().unwrap_or("null")).unwrap();
+    assert_eq!(kept["upload_key"], landed[0]["upload_key"]);
+    assert_eq!(kept["epoch"], 1);
 
     // The run page shows it.
     let (s, view) = read(

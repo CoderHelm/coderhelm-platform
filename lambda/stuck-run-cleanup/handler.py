@@ -546,6 +546,66 @@ def _epoch(value):
         return 0
 
 
+# Finished work from a person's machine on its way to its branch: the landing
+# is kept on the run (`local_landing`) until it is done, and sent again when
+# nothing has worked on it for this long. A landing that is being worked on
+# renews its lease, and one sent twice lands once (`local_runs::landing`).
+LANDING_QUIET_SECONDS = 10 * 60
+LANDING_MAX_SENDS = 5
+
+
+def pending_landing(run):
+    """The kept landing of the run's current round, or None."""
+    if run.get("executor") != "local":
+        return None
+    try:
+        landing = json.loads(run.get("local_landing") or "")
+    except ValueError:
+        return None
+    if not isinstance(landing, dict) or not landing.get("upload_key"):
+        return None
+    if _epoch(run.get("local_round")) != landing.get("round"):
+        return None
+    return landing
+
+
+def land_again(runs_table, run, now):
+    """True while the run's finished work is still being landed; sends the
+    landing again when it went quiet. False once that was tried enough: the
+    run then ends as any stuck one, and its Retry lands the work."""
+    landing = pending_landing(run)
+    if landing is None:
+        return False
+    ts = int(now.timestamp())
+    last = max(_epoch(run.get("lease_until")), _epoch(run.get("local_landing_sent_at")))
+    if ts < last + LANDING_QUIET_SECONDS:
+        return True
+    if _epoch(run.get("local_landing_sends")) >= LANDING_MAX_SENDS or not TICKET_QUEUE_URL:
+        return False
+    try:
+        runs_table.update_item(
+            Key={"team_id": run["team_id"], "run_id": run["run_id"]},
+            UpdateExpression="SET local_landing_sent_at = :now ADD local_landing_sends :one",
+            ConditionExpression="local_landing = :landing AND #s = :status",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":now": ts,
+                ":one": 1,
+                ":landing": run["local_landing"],
+                ":status": run.get("status", ""),
+            },
+        )
+        _queue().send_message(
+            QueueUrl=TICKET_QUEUE_URL, MessageBody=json.dumps({**landing, "type": "LocalLand"})
+        )
+        logger.info(f"Run {run['run_id']}: its finished work is sent to land again")
+    except _db().meta.client.exceptions.ConditionalCheckFailedException:
+        logger.info(f"Run {run['run_id']}: its landing moved on")
+    except Exception as e:
+        logger.error(f"Landing of {run['run_id']} not sent again: {e}")
+    return True
+
+
 def local_wait(run, now):
     """True while a run on a person's machine legitimately waits: within its
     fallback time or hold, or under a live lease (plus grace), or waiting
@@ -823,6 +883,7 @@ def handler(event, context):
             "step_queued_at, plan_owed, ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, ceil_day, ceil_day_tokens, ceil_limit_run, ceil_limit_day, "
             "#round, pr_number, pr_url, error_message, #q, #w, #r, #oc, #notes, "
             "executor, local_state, lease_until, local_fallback_at, "
+            "local_round, local_landing, local_landing_sends, local_landing_sent_at, "
             + ", ".join(WAIT_FIELDS)
         ),
     }
@@ -852,6 +913,9 @@ def handler(event, context):
             if over:
                 if _hand_off_over_ceiling(runs_table, item, over[0], over[1], now):
                     over_count += 1
+                continue
+            if land_again(runs_table, item, now):
+                # Its finished work is on its way to its branch.
                 continue
             if local_wait(item, now):
                 # A person's machine has it, or it waits for one: the

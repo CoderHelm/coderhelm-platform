@@ -2975,6 +2975,22 @@ pub async fn retry_run(
         .and_then(|v| v.as_s().ok())
         .map(|s| s.as_str())
         .unwrap_or("");
+    // The person's machine finished the round and its work never reached the
+    // branch: Retry lands that work on the same run, and nothing is done over.
+    if let Some(landing) = landing_to_retry(item, status) {
+        retry_landing(&state, &claims, &run_id, item, landing).await?;
+        common::decision_log::on_run_acted(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &claims.team_id,
+            &run_id,
+            common::decision_log::Outcome::Retried,
+        )
+        .await;
+        return Ok(Json(RunActionResult {
+            status: "resuming".into(),
+        }));
+    }
     // The run's pull request is open and its last fix round didn't finish:
     // resume that round on the same run instead of starting the ticket over.
     if let Some(inc) = common::run_round::Incomplete::from_item(item) {
@@ -3124,6 +3140,78 @@ pub async fn retry_run(
     Ok(Json(RunActionResult {
         status: "retrying".into(),
     }))
+}
+
+/// The finished work of a machine's round that never landed, on a run that
+/// ended before it did.
+fn landing_to_retry(
+    item: &run_search::Item,
+    status: &str,
+) -> Option<common::local_runs::LandMessage> {
+    let rec = common::local_runs::store::RunRecord::from_item(item);
+    let ended = status == common::run_status::FAILED
+        || (status == common::run_status::COMPLETED
+            && common::run_round::Incomplete::from_item(item).is_some());
+    rec.landing.filter(|l| {
+        ended
+            && l.round == rec.round
+            && rec.executor == common::local_runs::api::machines::Executor::Local
+    })
+}
+
+/// Puts the run back to work and sends its landing again. The write finds the
+/// run and its landing as they were read, so two presses land it once.
+async fn retry_landing(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+    item: &run_search::Item,
+    landing: common::local_runs::LandMessage,
+) -> Result<(), StatusCode> {
+    let now = chrono::Utc::now();
+    let kept = |k: &str| item.get(k).cloned().unwrap_or_else(|| attr_s(""));
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&claims.team_id))
+        .key("run_id", attr_s(run_id))
+        .condition_expression("#s = :from AND local_landing = :landing")
+        .update_expression(
+            "SET #s = :s, status_run_id = :sri, updated_at = :t, local_state = :checking, \
+             local_landing_sends = :zero, local_landing_sent_at = :now \
+             REMOVE error_message, failed_pass, #inc",
+        )
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD)
+        .expression_attribute_values(":from", kept("status"))
+        .expression_attribute_values(":landing", kept(common::local_runs::landing::FIELD))
+        .expression_attribute_values(":s", attr_s("running"))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::Running, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":t", attr_s(&now.to_rfc3339()))
+        .expression_attribute_values(":checking", attr_s("checking"))
+        .expression_attribute_values(":zero", AttributeValue::N("0".into()))
+        .expression_attribute_values(":now", AttributeValue::N(now.timestamp().to_string()))
+        .send()
+        .await
+        .map_err(|e| {
+            if common::run_fail::is_condition_failed(&e) {
+                StatusCode::CONFLICT
+            } else {
+                error!("Failed to put the run back to land its work: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
+    // Not queued: the work stays on the run, and the sweep sends it.
+    let msg = WorkerMessage::LocalLand(landing);
+    if let Err(e) = super::local_runs::to_worker(state, &msg).await {
+        warn!(run_id, error = %e, "Retry: the landing wasn't queued; the sweep sends it");
+    }
+    info!(run_id, "Retry: the machine's finished work lands again");
+    Ok(())
 }
 
 /// Sends a run that stopped on red CI back to its pull request's red

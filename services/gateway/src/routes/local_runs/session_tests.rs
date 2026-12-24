@@ -676,3 +676,52 @@ async fn the_jira_assignee_takes_over_a_run_that_names_nobody_yet() {
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
 }
+
+/// A machine's finished work never reached its branch and the run ended:
+/// Retry lands that work on the same run, once, and starts nothing over.
+#[tokio::test]
+async fn retry_lands_the_machines_finished_work() {
+    use crate::routes::api::{retry_run, RetryWhere};
+    let (f, state) = setup().await;
+    let t = seed_claimed(&f, &state, "RUNL1").await;
+    let landing = common::local_runs::LandMessage {
+        team_id: TEAM.into(),
+        run_id: "RUNL1".into(),
+        round: 1,
+        epoch: 1,
+        upload_key: "local-runs/larkspur/RUNL1/1/upload-1.json".into(),
+        regenerate: vec![],
+        flags: vec![],
+    };
+    let text = serde_json::to_string(&landing).unwrap();
+    let s = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+    let sets = [("status", s("failed")), ("local_landing", s(&text))];
+    t.set_run(TEAM, "RUNL1", &sets).await.unwrap();
+    let press = || {
+        retry_run(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path("RUNL1".into()),
+            Query(RetryWhere { run_where: None }),
+        )
+    };
+    let before = f.store.sent().len();
+    let first = press().await;
+    assert!(first.is_ok(), "{:?}", first.err());
+    let second = press().await;
+    assert!(second.is_err(), "it lands already");
+    let sent: Vec<Value> = f.store.sent()[before..]
+        .iter()
+        .filter_map(|m| serde_json::from_str(m).ok())
+        .collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        (sent[0]["type"].as_str(), sent[0]["upload_key"].as_str()),
+        (Some("LocalLand"), Some(landing.upload_key.as_str())),
+        "{sent:?}"
+    );
+    let rows = f.store.rows("runs");
+    let run = rows.iter().find(|r| r["run_id"] == "RUNL1").unwrap();
+    assert_eq!(run["status"], "running");
+    assert_eq!(run["local_landing"], json!(text), "kept until it landed");
+}

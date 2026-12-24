@@ -2095,26 +2095,13 @@ pub async fn run_held(
     if let Err(e) = t.put_blob(&key, &next).await {
         return unavailable("Upload not kept", e);
     }
-    if let Err(e) = t
-        .set_run(
-            &team,
-            &run_id,
-            &[
-                ("local_state", s("uploading")),
-                ("local_held_upload", s("")),
-            ],
-        )
-        .await
-    {
-        return unavailable("Run not updated", e);
-    }
     let flags: Vec<_> = rec
         .gate
         .iter()
         .filter(|n| n.code != "out_of_scope")
         .cloned()
         .collect();
-    let msg = common::messages::WorkerMessage::LocalLand(common::local_runs::LandMessage {
+    let landing = common::local_runs::LandMessage {
         team_id: team.clone(),
         run_id: run_id.clone(),
         round: rec.round,
@@ -2122,7 +2109,16 @@ pub async fn run_held(
         upload_key: key,
         regenerate: Vec::new(),
         flags,
-    });
+    };
+    let mut sets = vec![
+        ("local_state", s("uploading")),
+        ("local_held_upload", s("")),
+    ];
+    sets.extend(common::local_runs::landing::keep(&landing, now()));
+    if let Err(e) = t.set_run(&team, &run_id, &sets).await {
+        return unavailable("Run not updated", e);
+    }
+    let msg = common::messages::WorkerMessage::LocalLand(landing);
     if let Err(e) = super::to_worker(&state, &msg).await {
         return unavailable("Landing not queued", e);
     }

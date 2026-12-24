@@ -3822,7 +3822,8 @@ impl World {
             .expect("the run is landed");
     }
 
-    /// The run as the next step leaves it: `status`, with `extra`.
+    /// The run as the next step leaves it: `status`, with `extra`, and the
+    /// machine's work landed.
     async fn end_run(&self, status: &str, extra: &[(&str, &str)]) {
         let mut q = self
             .state
@@ -3831,8 +3832,9 @@ impl World {
             .table_name(&self.state.config.runs_table_name)
             .key("team_id", s_attr(TEAM))
             .key("run_id", s_attr(&self.run_id));
-        let mut sets = vec!["#k0 = :v0".to_string()];
+        let mut sets = vec!["#k0 = :v0".to_string(), "local_landing = :none".to_string()];
         q = q
+            .expression_attribute_values(":none", s_attr(""))
             .expression_attribute_names("#k0", "status")
             .expression_attribute_values(":v0", s_attr(status));
         for (n, (k, v)) in extra.iter().enumerate() {

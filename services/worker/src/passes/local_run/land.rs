@@ -12,10 +12,12 @@
 //! branch move. A first round goes on at the pull request gate, as a cloud
 //! run does; a fix round lands on the pull request through `round::land`.
 
+use aws_sdk_dynamodb::types::AttributeValue;
 use base64::Engine;
 use common::local_runs::api::machines::{Executor, LocalState, Moment, RouteReason};
 use common::local_runs::api::run::{Brief, RoundKind};
 use common::local_runs::api::upload::FileChange;
+use common::local_runs::landing::{self, Pickup, HOLDER as LAND_HOLDER};
 use common::local_runs::store::{state_str, Tables, Write};
 use common::local_runs::LandMessage;
 use tracing::{info, warn};
@@ -28,8 +30,13 @@ use crate::WorkerState;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The holder of a landing's lease.
-pub(crate) const LAND_HOLDER: &str = "cloud:land";
+/// How often a landing renews its lease: a lapsed one means nobody works on
+/// it any more.
+const RENEW_SECS: u64 = 45;
+/// Waits between the tries of a write a landing can't do without.
+const TRY_AGAIN_SECS: [u64; 2] = [1, 3];
+/// When the landing that couldn't start is sent again.
+const SEND_AGAIN_SECS: i32 = 60;
 
 /// Trust words on the run, for the run page and the pull request.
 pub(crate) const VERIFIED: &str = "verified_on_coderhelm";
@@ -85,12 +92,6 @@ pub(crate) fn clean_message(message: &str) -> String {
     } else {
         common::truncate_str(&m, 5000).to_string()
     }
-}
-
-/// The landing may go on: the run's lease is still the machine's round
-/// that uploaded (its epoch and round).
-pub(crate) fn current(rec: &common::local_runs::store::RunRecord, m: &LandMessage) -> bool {
-    rec.lease.epoch == m.epoch && rec.round == m.round
 }
 
 /// Someone's commit identity: `(name, email)`.
@@ -576,43 +577,190 @@ pub(crate) fn trust_of(v: &common::push_gate::Verdict) -> Result<&'static str, S
     }
 }
 
-/// `LocalLand`.
-pub(crate) async fn run(state: &WorkerState, m: LandMessage) -> Result<(), BoxError> {
-    let t = tables(state);
+/// A landing this worker holds: its lease, and what an earlier try left.
+struct Hold {
+    epoch: u64,
+    /// It was started before and stopped halfway.
+    again: bool,
+    /// The commits written so far, by repository.
+    built: std::collections::BTreeMap<String, String>,
+}
+
+impl Hold {
+    /// Keeps the commit written for `repo`, before any branch moves to it.
+    /// Only while the landing is still this worker's.
+    async fn keep(
+        &mut self,
+        t: &Tables,
+        m: &LandMessage,
+        repo: &str,
+        sha: &str,
+    ) -> Result<(), String> {
+        self.built.insert(repo.to_string(), sha.to_string());
+        let text = serde_json::to_string(&self.built).unwrap_or_default();
+        let sets = [(landing::BUILT, s(&text))];
+        match t
+            .fenced(&m.team_id, &m.run_id, LAND_HOLDER, self.epoch, &sets, None)
+            .await?
+        {
+            Write::Done => Ok(()),
+            Write::Refused => Err("the landing moved on".into()),
+        }
+    }
+}
+
+/// Takes the landing when nobody else has it: one that starts, or one that
+/// stopped halfway. `None` when it isn't this worker's to land.
+async fn take(
+    t: &Tables,
+    m: &LandMessage,
+) -> Result<Option<(common::local_runs::store::RunRecord, Hold)>, String> {
     let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
     let Some(rec) = t.run_local(team, run_id).await? else {
-        return Ok(());
+        return Ok(None);
     };
-    if !current(&rec, &m) {
+    let at = now();
+    let pickup = landing::pickup(&rec, m, at);
+    if pickup == Pickup::Leave {
         info!(
             run_id,
             epoch = m.epoch,
             now_epoch = rec.lease.epoch,
-            "Local runs: a landing for a round that moved on is refused"
+            "Local runs: a landing that isn't waiting to be landed is left alone"
         );
-        return Ok(());
+        return Ok(None);
     }
+    let sets = [("local_state", s(state_str(LocalState::Checking)))];
     match t
-        .take_over(
-            team,
-            run_id,
-            m.epoch,
-            LAND_HOLDER,
-            now(),
-            &[("local_state", s(state_str(LocalState::Checking)))],
-        )
+        .take_over(team, run_id, rec.lease.epoch, LAND_HOLDER, at, &sets)
         .await?
     {
         Write::Done => {}
         Write::Refused => {
             info!(run_id, "Local runs: the run moved on before its landing");
-            return Ok(());
+            return Ok(None);
         }
     }
-    let epoch = m.epoch + 1;
-    let landed = land(state, &t, &m, &rec).await;
-    // The landing's lease ends here, whatever happened.
-    let _ = t.release(team, run_id, LAND_HOLDER, epoch, &[]).await;
+    let again = pickup == Pickup::Again;
+    let hold = Hold {
+        epoch: rec.lease.epoch + 1,
+        again,
+        built: std::collections::BTreeMap::new(),
+    };
+    Ok(Some((rec, hold)))
+}
+
+/// Renews the landing's lease for as long as it works. Ends only when the
+/// lease is somebody else's.
+async fn keep_lease(t: &Tables, m: &LandMessage, epoch: u64) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(RENEW_SECS)).await;
+        let renewed = t
+            .renew(&m.team_id, &m.run_id, LAND_HOLDER, epoch, now())
+            .await;
+        if matches!(renewed, Ok(Write::Refused)) {
+            return;
+        }
+    }
+}
+
+/// Takes the landing off the run and gives its lease back.
+async fn end(t: &Tables, m: &LandMessage, epoch: u64, sets: &[(&str, AttributeValue)]) {
+    for wait in TRY_AGAIN_SECS.into_iter().map(Some).chain([None]) {
+        match t
+            .release(&m.team_id, &m.run_id, LAND_HOLDER, epoch, sets)
+            .await
+        {
+            Ok(_) => return,
+            Err(e) => {
+                warn!(run_id = %m.run_id, error = %e, "Local runs: the landing's end wasn't written")
+            }
+        }
+        if let Some(secs) = wait {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        }
+    }
+}
+
+/// Sends a landing that couldn't start once more. When that fails too, the
+/// stuck-run sweep sends it from the run.
+async fn send_again(state: &WorkerState, m: &LandMessage) {
+    if state.config.ticket_queue_url.is_empty() {
+        return;
+    }
+    let msg = crate::models::WorkerMessage::LocalLand(m.clone());
+    let Ok(body) = serde_json::to_string(&msg) else {
+        return;
+    };
+    if let Err(e) = state
+        .sqs
+        .send_message()
+        .queue_url(&state.config.ticket_queue_url)
+        .message_body(body)
+        .delay_seconds(SEND_AGAIN_SECS)
+        .send()
+        .await
+    {
+        warn!(run_id = %m.run_id, error = %e, "Local runs: the landing wasn't sent again; the sweep sends it");
+    }
+}
+
+/// `LocalLand`.
+pub(crate) async fn run(state: &WorkerState, m: LandMessage) -> Result<(), BoxError> {
+    let t = tables(state);
+    let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
+    let mut taken = take(&t, &m).await;
+    for secs in TRY_AGAIN_SECS {
+        let Err(e) = &taken else { break };
+        warn!(run_id, error = %e, "Local runs: the landing couldn't start; trying again");
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        taken = take(&t, &m).await;
+    }
+    let (rec, mut hold) = match taken {
+        Ok(Some(x)) => x,
+        Ok(None) => return Ok(()),
+        // The work waits on the run; it is never dropped here.
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: the landing couldn't start; it is sent again");
+            send_again(state, &m).await;
+            return Ok(());
+        }
+    };
+    let epoch = hold.epoch;
+    if hold.again {
+        let kept = rec_text(state, team, run_id, landing::BUILT).await;
+        hold.built = serde_json::from_str(&kept).unwrap_or_default();
+        info!(
+            run_id,
+            "Local runs: going on with a landing that stopped halfway"
+        );
+    }
+    let landed = tokio::select! {
+        done = Box::pin(land(state, &t, &m, &rec, &mut hold)) => done,
+        _ = keep_lease(&t, &m, epoch) => {
+            info!(run_id, "Local runs: the landing is somebody else's now");
+            return Ok(());
+        }
+    };
+    // Whatever stopped it, the run is somebody else's when the lease is.
+    if landed.is_err()
+        && matches!(
+            t.renew(team, run_id, LAND_HOLDER, epoch, now()).await,
+            Ok(Write::Refused)
+        )
+    {
+        info!(run_id, "Local runs: the landing is somebody else's now");
+        return Ok(());
+    }
+    // The landing's lease ends here, whatever happened. Work that landed
+    // comes off the run in the same write; work that didn't stays on it
+    // until the cloud has gone on from it.
+    let sets = if landed.is_ok() {
+        landing::done()
+    } else {
+        Vec::new()
+    };
+    end(&t, &m, epoch, &sets).await;
     let _ = t.delete_work(team, &rec.person, run_id).await;
     // What the round taught, from what the server recorded (spec 8.5): a
     // local hand-off skips the cloud's end-of-run extraction, so it happens
@@ -649,8 +797,45 @@ pub(crate) async fn run(state: &WorkerState, m: LandMessage) -> Result<(), BoxEr
         )
         .await;
         super::tick::to_cloud(state, team, run_id, RouteReason::RunnerNotReady, Some(&m)).await;
+        let _ = t.set_run(team, run_id, &landing::done()).await;
     }
     Ok(())
+}
+
+/// Whether `branch` already holds `sha`: at it, or with commits on top.
+async fn holds(
+    github: &GitHubClient,
+    (owner, repo, branch): (&str, &str, &str),
+    sha: &str,
+) -> Result<bool, String> {
+    match github.get_ref(owner, repo, branch).await {
+        Err(_) => Ok(false),
+        Ok(head) if head == sha => Ok(true),
+        Ok(head) => github
+            .compare_status(owner, repo, sha, &head)
+            .await
+            .map(|st| st == "ahead" || st == "identical")
+            .map_err(|e| format!("`{branch}` wasn't compared ({e})")),
+    }
+}
+
+/// Whether each of `paths` reads the same on `branch` as in `sha`: the
+/// round's commit is on the pull request already.
+async fn same_there(
+    github: &GitHubClient,
+    (owner, repo, branch): (&str, &str, &str),
+    sha: &str,
+    paths: &[String],
+) -> bool {
+    for path in paths {
+        let ours = github.read_file_if_exists(owner, repo, path, sha).await;
+        let theirs = github.read_file_if_exists(owner, repo, path, branch).await;
+        match (ours, theirs) {
+            (Ok(a), Ok(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+    !paths.is_empty()
 }
 
 async fn land(
@@ -658,6 +843,7 @@ async fn land(
     t: &Tables,
     m: &LandMessage,
     rec: &common::local_runs::store::RunRecord,
+    hold: &mut Hold,
 ) -> Result<(), String> {
     let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
     let accepted: Accepted = t
@@ -688,7 +874,8 @@ async fn land(
     // A round across several repositories lands each of them.
     if !brief.parts.is_empty() {
         return land_parts(
-            state, t, m, rec, &ticket, &brief, accepted, &github, &person, &author, &committer,
+            state, t, m, rec, hold, &ticket, &brief, accepted, &github, &person, &author,
+            &committer,
         )
         .await;
     }
@@ -704,28 +891,39 @@ async fn land(
     let to = rec_text(state, team, run_id, to).await;
     let on = (owner.as_str(), repo.as_str(), to.as_str());
     let who = (&author, &committer);
-    let (sha, left) = rebuild_kept(&github, brief.kind, on, &base, &accepted.commits, who).await?;
-    if !left.is_empty() {
-        crate::passes::add_progress_note(state, team, run_id, &left).await;
-    }
     let hidden = format!("local/{run_id}");
-    github
-        .set_hidden_ref(&owner, &repo, &hidden, &sha)
-        .await
-        .map_err(|e| format!("the hidden ref wasn't written ({e})"))?;
     let changed = touched(&accepted.commits);
-    let (sha, lock_note) = regenerate(
-        state,
-        &github,
-        &ticket,
-        run_id,
-        &sha,
-        &changed,
-        &m.regenerate,
-    )
-    .await;
+    let full = format!("{owner}/{repo}");
+    let (sha, lock_note) = match hold.built.get(&full) {
+        // Written by the try that stopped: the same commits, never a second
+        // copy of them.
+        Some(sha) => (sha.clone(), String::new()),
+        None => {
+            let (sha, left) =
+                rebuild_kept(&github, brief.kind, on, &base, &accepted.commits, who).await?;
+            if !left.is_empty() {
+                crate::passes::add_progress_note(state, team, run_id, &left).await;
+            }
+            github
+                .set_hidden_ref(&owner, &repo, &hidden, &sha)
+                .await
+                .map_err(|e| format!("the hidden ref wasn't written ({e})"))?;
+            let (sha, note) = regenerate(
+                state,
+                &github,
+                &ticket,
+                run_id,
+                &sha,
+                &changed,
+                &m.regenerate,
+            )
+            .await;
+            hold.keep(t, m, &full, &sha).await?;
+            (sha, note)
+        }
+    };
     let _ = github.set_hidden_ref(&owner, &repo, &hidden, &sha).await;
-    let (verdict, _output) = check(state, &github, &ticket, run_id, &sha, changed).await;
+    let (verdict, _output) = check(state, &github, &ticket, run_id, &sha, changed.clone()).await;
     let trust = trust_of(&verdict)?;
     let gate_json = serde_json::to_string(&m.flags).unwrap_or_default();
     let label = super::person_label(&person);
@@ -757,7 +955,13 @@ async fn land(
                 return Err("the pull request's branch isn't on the run".into());
             }
             let wip = common::run_round::wip_branch(&pr_branch);
-            point_branch(&github, &owner, &repo, &wip, &sha).await?;
+            // A try that stopped after its push: the round is on the pull
+            // request, and only what follows is still to do.
+            let there = hold.again
+                && same_there(&github, (&owner, &repo, &pr_branch), &sha, &changed).await;
+            if !there {
+                point_branch(&github, &owner, &repo, &wip, &sha).await?;
+            }
             let pr = crate::passes::round::Pr {
                 github: &github,
                 owner: &owner,
@@ -769,7 +973,14 @@ async fn land(
                 .last()
                 .map(|c| clean_message(&c.message))
                 .unwrap_or_else(|| clean_message(""));
-            match crate::passes::round::land(&pr, &wip, &brief.base_sha, &message).await {
+            let landed = if there {
+                crate::passes::round::Landed::Pushed {
+                    files: changed.len(),
+                }
+            } else {
+                crate::passes::round::land(&pr, &wip, &brief.base_sha, &message).await
+            };
+            match landed {
                 crate::passes::round::Landed::Pushed { files } => {
                     sets.push(("local_fix_pending", s("")));
                     t.set_run(team, run_id, &sets).await?;
@@ -833,7 +1044,11 @@ async fn land(
                 }
                 b
             };
-            point_branch(&github, &owner, &repo, &branch, &sha).await?;
+            // On a second try the branch may have the work already, with
+            // somebody's commits on top: those stay.
+            if !(hold.again && holds(&github, (&owner, &repo, &branch), &sha).await?) {
+                point_branch(&github, &owner, &repo, &branch, &sha).await?;
+            }
             t.set_route(
                 team,
                 run_id,
@@ -895,6 +1110,7 @@ async fn land_parts(
     t: &Tables,
     m: &LandMessage,
     rec: &common::local_runs::store::RunRecord,
+    hold: &mut Hold,
     ticket: &TicketMessage,
     brief: &Brief,
     own: Accepted,
@@ -946,22 +1162,31 @@ async fn land_parts(
         let on = (owner, name, l.branch.as_str());
         let who = (author, committer);
         let (from, commits) = (&accepted.base_sha, &accepted.commits);
-        let (sha, left) = rebuild_kept(github, brief.kind, on, from, commits, who).await?;
-        if !left.is_empty() {
-            crate::passes::add_progress_note(state, team, run_id, &left).await;
-        }
         let hidden = format!("local/{run_id}");
-        github
-            .set_hidden_ref(owner, name, &hidden, &sha)
-            .await
-            .map_err(|e| format!("the hidden ref in {} wasn't written ({e})", l.repo))?;
         let changed = touched(&accepted.commits);
-        let (sha, lock_note) =
-            regenerate(state, github, &repo_msg, run_id, &sha, &changed, &regen).await;
+        let (sha, lock_note) = match hold.built.get(&l.repo) {
+            Some(sha) => (sha.clone(), String::new()),
+            None => {
+                let (sha, left) = rebuild_kept(github, brief.kind, on, from, commits, who).await?;
+                if !left.is_empty() {
+                    crate::passes::add_progress_note(state, team, run_id, &left).await;
+                }
+                github
+                    .set_hidden_ref(owner, name, &hidden, &sha)
+                    .await
+                    .map_err(|e| format!("the hidden ref in {} wasn't written ({e})", l.repo))?;
+                let (sha, note) =
+                    regenerate(state, github, &repo_msg, run_id, &sha, &changed, &regen).await;
+                hold.keep(t, m, &l.repo, &sha).await?;
+                (sha, note)
+            }
+        };
         let _ = github.set_hidden_ref(owner, name, &hidden, &sha).await;
         let (verdict, _output) = check(state, github, &repo_msg, run_id, &sha, changed).await;
         let trust = trust_of(&verdict).map_err(|why| format!("{}: {why}", l.repo))?;
-        point_branch(github, owner, name, &l.branch, &sha).await?;
+        if !(hold.again && holds(github, on, &sha).await?) {
+            point_branch(github, owner, name, &l.branch, &sha).await?;
+        }
         crate::passes::save_repo_checkpoint(
             state,
             team,
@@ -1180,6 +1405,7 @@ mod tests {
     fn a_landing_for_a_moved_epoch_or_round_is_refused() {
         let rec = RunRecord {
             round: 1,
+            executor: Executor::Local,
             lease: Lease {
                 epoch: 4,
                 holder: "local:desk".into(),
@@ -1196,10 +1422,11 @@ mod tests {
             regenerate: vec![],
             flags: vec![],
         };
-        assert!(current(&rec, &m(4, 1)));
-        assert!(!current(&rec, &m(3, 1)));
-        assert!(!current(&rec, &m(5, 1)));
-        assert!(!current(&rec, &m(4, 2)));
+        let of = |epoch, round| landing::pickup(&rec, &m(epoch, round), 0);
+        assert_eq!(of(4, 1), Pickup::First);
+        assert_eq!(of(3, 1), Pickup::Leave);
+        assert_eq!(of(5, 1), Pickup::Leave);
+        assert_eq!(of(4, 2), Pickup::Leave);
     }
 
     #[test]

@@ -15,6 +15,8 @@
 //! - nothing later in the run takes them out again: not a round that writes
 //!   straight to the branch, not one that lands, not a machine's work, which
 //!   lands without those files and with a note that names them;
+//! - a landing of a machine's work that stops halfway, or can't start, is
+//!   picked up again and lands once;
 //! - when the checks fail on the fix again, a CI fix chooses another value
 //!   and leaves the check as it is;
 //! - what a person changed by hand stays as they left it;
@@ -28,6 +30,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use aws_sdk_dynamodb::types::AttributeValue;
 use base64::Engine;
 use common::local_runs::api::machines::RouteReason;
 use common::local_runs::api::plan_here::PLAN_ROUND;
@@ -997,6 +1000,15 @@ impl Shop {
 
     /// The machine sends the old stop and the note as its round's work.
     async fn machine_sends(&self, brief: &Brief) {
+        let landing = self.machine_uploads(brief).await;
+        crate::passes::local_run::land::run(&self.state, landing)
+            .await
+            .unwrap();
+    }
+
+    /// The same work taken by the gate, its landing not started: kept on the
+    /// run as the gate keeps it.
+    async fn machine_uploads(&self, brief: &Brief) -> LandMessage {
         let t = self.tables();
         let now = chrono::Utc::now().timestamp();
         let lease = t
@@ -1034,10 +1046,139 @@ impl Shop {
             regenerate: vec![],
             flags: vec![],
         };
-        crate::passes::local_run::land::run(&self.state, landing)
-            .await
-            .unwrap();
+        let text = serde_json::to_string(&landing).unwrap();
+        t.set_run(
+            TEAM,
+            &self.run,
+            &[("local_landing", AttributeValue::S(text))],
+        )
+        .await
+        .unwrap();
+        landing
     }
+
+    /// One text or number of the run's record.
+    fn on_run(&self, field: &str) -> Value {
+        let rows = self.aws.store.rows("runs");
+        let row = rows.iter().find(|r| r["run_id"] == json!(self.run));
+        row.map_or(Value::Null, |r| r[field].clone())
+    }
+
+    /// The worker that held the landing is gone, and its lease ran out.
+    fn lease_runs_out(&self) {
+        let rows = self.aws.store.rows("runs");
+        let mut row = rows
+            .into_iter()
+            .find(|r| r["run_id"] == json!(self.run))
+            .unwrap();
+        row["lease_until"] = json!(chrono::Utc::now().timestamp() - 1);
+        self.keep_row(&row);
+    }
+
+    /// Somebody commits on the pull request's branch. The new head.
+    fn somebody_commits(&self) -> String {
+        let mut git = self.git.lock().unwrap();
+        let head = git.head();
+        let sha = commit_by(
+            &mut git,
+            "sam",
+            &head,
+            "Add a banner",
+            &[("src/banner.tsx", "export const Banner = () => null;\n")],
+        );
+        let at = format!("{REPO}/git/refs/heads/{BRANCH}");
+        git.answer("PATCH", &at, json!({"sha": sha}).to_string().as_bytes());
+        sha
+    }
+
+    /// The next steps queued for the run so far.
+    fn next_steps(&self) -> usize {
+        let sent = self.aws.store.sent();
+        let ticket = |m: &&String| {
+            matches!(
+                serde_json::from_str::<WorkerMessage>(m),
+                Ok(WorkerMessage::Ticket(_))
+            )
+        };
+        sent.iter().filter(ticket).count()
+    }
+}
+
+/// A person's machine finished its work and the worker landing it stopped at
+/// the write of `step`, after the branch moved. Sent again, the landing goes
+/// on from there: nothing is pushed twice, a commit somebody made meanwhile
+/// stays, and the run goes on once.
+fn a_landing_stops_at(step: &'static str) {
+    use crate::passes::local_run::land;
+    deep(move || async move {
+        let mut r = Shop::left("failed").await;
+        replay_local::ready_machine(&r.tables()).await;
+        r.step(r.retry(Some(ANA))).await;
+        let brief = r.brief(1).await.expect("the machine is asked to code");
+        let landing = r.machine_uploads(&brief).await;
+        let steps = r.next_steps();
+        let held = r.aws.store.stop_update(step);
+        tokio::select! {
+            _ = land::run(&r.state, landing.clone()) => panic!("never wrote {step}\n{}", r.story()),
+            _ = held.came.notified() => {}
+        }
+        let footer = r.git.lock().unwrap().read(BRANCH, FOOTER);
+        assert!(footer.is_some(), "the branch hasn't moved\n{}", r.story());
+        let head = r.somebody_commits();
+
+        // While its lease runs it may still be at work: left alone.
+        land::run(&r.state, landing.clone()).await.unwrap();
+        assert_eq!(r.next_steps(), steps, "two at once\n{}", r.story());
+
+        r.lease_runs_out();
+        land::run(&r.state, landing.clone()).await.unwrap();
+        assert_eq!(r.next_steps(), steps + 1, "it stays stuck\n{}", r.story());
+        assert_eq!(r.git.lock().unwrap().head(), head, "{}", r.story());
+        assert_eq!(r.on_run("local_state"), json!("pushed"));
+        assert_eq!(r.on_run("local_landing"), json!(""));
+        assert_eq!(r.on_run("lease_holder"), json!(""));
+
+        // Done is done, however often it comes.
+        land::run(&r.state, landing).await.unwrap();
+        assert_eq!(r.next_steps(), steps + 1, "{}", r.story());
+        assert_eq!(r.git.lock().unwrap().head(), head, "{}", r.story());
+        r.taken = r.aws.store.sent().len();
+    });
+}
+
+#[test]
+fn a_landing_that_stops_once_the_branch_moved_lands_once() {
+    a_landing_stops_at("pushed");
+}
+
+#[test]
+fn a_landing_that_stops_before_the_next_step_goes_on_to_it() {
+    a_landing_stops_at("implement");
+}
+
+/// The run couldn't be read when its landing came: the landing is sent again,
+/// and the finished work stays on the run.
+#[test]
+fn a_landing_that_cannot_start_is_sent_again() {
+    deep(move || async move {
+        let r = Shop::left("failed").await;
+        replay_local::ready_machine(&r.tables()).await;
+        r.step(r.retry(Some(ANA))).await;
+        let brief = r.brief(1).await.expect("the machine is asked to code");
+        let landing = r.machine_uploads(&brief).await;
+        let before = r.aws.store.sent().len();
+        r.aws.store.fail_reads("runs", TEAM);
+        let _ = crate::passes::local_run::land::run(&r.state, landing.clone()).await;
+        let sent: Vec<WorkerMessage> = r.aws.store.sent()[before..]
+            .iter()
+            .filter_map(|m| serde_json::from_str(m).ok())
+            .collect();
+        assert!(
+            matches!(sent.as_slice(), [WorkerMessage::LocalLand(m)] if *m == landing),
+            "the finished work is dropped: {sent:?}"
+        );
+        assert_ne!(r.on_run("local_landing"), json!(""));
+    });
 }
 
 /// The fix is back on the pull request, `main` gets the hero as `text`, and
