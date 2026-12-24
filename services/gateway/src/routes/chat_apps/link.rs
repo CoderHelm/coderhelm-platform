@@ -623,11 +623,12 @@ mod tests {
 
     #[test]
     fn an_id_token_counts_only_for_this_app_and_this_trip() {
+        let nonce = uuid::Uuid::new_v4().to_string();
         let good = json!({
-            "iss": "https://slack.com", "aud": "1.2", "nonce": "n", "exp": 200,
+            "iss": "https://slack.com", "aud": "1.2", "nonce": nonce, "exp": 200,
             "https://slack.com/team_id": "T1", "https://slack.com/user_id": "U1",
         });
-        let read = |v: &Value| identity(S, &token(v.clone()), "1.2", "n", 100);
+        let read = |v: &Value| identity(S, &token(v.clone()), "1.2", &nonce, 100);
         assert_eq!(read(&good), Some(("T1".into(), "U1".into())));
         for (k, bad) in [
             ("iss", json!("https://slack.example")),
@@ -640,16 +641,17 @@ mod tests {
             v[k] = bad;
             assert_eq!(read(&v), None, "{k}");
         }
-        assert_eq!(identity(S, "nonsense", "1.2", "n", 100), None);
+        assert_eq!(identity(S, "nonsense", "1.2", &nonce, 100), None);
     }
 
     #[test]
     fn a_microsoft_id_token_names_its_tenant_and_account() {
+        let nonce = uuid::Uuid::new_v4().to_string();
         let good = json!({
-            "iss": "https://login.microsoftonline.com/TEN/v2.0", "aud": "a", "nonce": "n",
+            "iss": "https://login.microsoftonline.com/TEN/v2.0", "aud": "a", "nonce": nonce,
             "exp": 200, "tid": "TEN", "oid": "O-Dana", "preferred_username": "someone@else.example",
         });
-        let read = |v: &Value| identity(Platform::Teams, &token(v.clone()), "a", "n", 100);
+        let read = |v: &Value| identity(Platform::Teams, &token(v.clone()), "a", &nonce, 100);
         assert_eq!(read(&good), Some(("ten".into(), "o-dana".into())));
         for (k, bad) in [
             ("iss", json!("https://login.microsoftonline.com/OTHER/v2.0")),
