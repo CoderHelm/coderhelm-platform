@@ -219,6 +219,26 @@ impl Store {
         self.fail_reads(table, &format!("index {index}"));
     }
 
+    /// What was made to fail works again.
+    pub fn works_again(&self) {
+        self.failing.lock().unwrap().clear();
+    }
+
+    /// Makes every update that writes `field` in `table` fail (a server
+    /// error).
+    pub fn fail_updates_of(&self, table: &str, field: &str) {
+        self.fail_reads(table, &format!("update {field}"));
+    }
+
+    fn update_fails(&self, req: &Value) -> bool {
+        let table = req["TableName"].as_str().unwrap_or("");
+        let names = req["ExpressionAttributeNames"].as_object();
+        names.is_some_and(|o| {
+            let mut fields = o.values().filter_map(Value::as_str);
+            fields.any(|f| self.read_fails(table, Some(&format!("update {f}"))))
+        })
+    }
+
     fn read_fails(&self, table: &str, pk: Option<&str>) -> bool {
         let pk = pk.unwrap_or("");
         self.failing
@@ -1128,6 +1148,7 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
             let key = req["Key"].as_object().cloned().unwrap_or_default();
             let pk = key
                 .get("pk")
+                .or_else(|| key.get("team_id"))
                 .and_then(|v| v["S"].as_str())
                 .map(str::to_string);
             if store.read_fails(&table, pk.as_deref()) {
@@ -1144,6 +1165,9 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
         }
         "PutItem" | "DeleteItem" | "UpdateItem" => {
             let kind = &op[..op.len() - 4];
+            if kind == "Update" && store.update_fails(req) {
+                return internal_error();
+            }
             let rows = tables.entry(table).or_default();
             if !write_holds(rows, req, kind) {
                 return error(

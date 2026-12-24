@@ -313,12 +313,20 @@ pub(crate) async fn to_cloud(
         );
         return stopped(TAKEN);
     }
+    let work = t.work(team, &rec.person, run_id).await.ok().flatten();
+    let kind = work.as_ref().map(Work::kind).unwrap_or(rec.kind);
     let holder = cloud_holder("worker");
-    let sets = [
+    let mut sets = vec![
         ("executor", s("cloud")),
         ("route_reason", s(reason.as_str())),
         ("local_state", s(state_str(LocalState::MovedToCloud))),
     ];
+    // The cloud codes from here on: what the machine checked isn't what the
+    // pull request will hold. With the move itself, so a run never moves
+    // with it.
+    if kind != RoundKind::Plan && !is_fix(kind) {
+        sets.push(("local_trust", s("")));
+    }
     match t
         .take_over(team, run_id, rec.lease.epoch, &holder, now(), &sets)
         .await
@@ -341,7 +349,6 @@ pub(crate) async fn to_cloud(
     if rec.move_ask.is_some() {
         let _ = t.settle_move(team, run_id).await;
     }
-    let work = t.work(team, &rec.person, run_id).await.ok().flatten();
     let _ = t.delete_work(team, &rec.person, run_id).await;
     t.audit(
         team,
@@ -351,7 +358,6 @@ pub(crate) async fn to_cloud(
         reason.as_str(),
     )
     .await;
-    let kind = work.as_ref().map(Work::kind).unwrap_or(rec.kind);
     // A plan round that ends is not a move: its plan goes on in the run.
     if kind != RoundKind::Plan {
         super::notice(
@@ -458,11 +464,13 @@ async fn continue_run(
     } else {
         rec.person_name.clone()
     };
-    // The cloud writes from here on: what the machine checked isn't what the
-    // pull request will hold.
-    if let Err(e) = t.set_run(team, run_id, &[("local_trust", s(""))]).await {
-        warn!(run_id, error = %e, "Local runs: the machine's checks still count for the run");
-        return stopped("the machine's checks couldn't be set aside");
+    // A run given back after it moved: what the machine checked isn't what
+    // the person pushed. Any other move set it aside with its own write.
+    if reason == RouteReason::HandedBack {
+        if let Err(e) = t.set_run(team, run_id, &[("local_trust", s(""))]).await {
+            warn!(run_id, error = %e, "Local runs: the machine's checks still count for the run");
+            return stopped("the machine's checks couldn't be set aside");
+        }
     }
     let why = match (landing.is_some(), resumed) {
         _ if reason == RouteReason::HandedBack => {

@@ -1978,7 +1978,12 @@ fn a_run_given_back_by_branch_goes_on_from_the_persons_commits() {
 
         let next = r.next();
         r.step(next).await;
-        assert_eq!(r.branches(), [branch.clone()], "{}", r.whole_story());
+        assert_eq!(
+            r.branches(),
+            std::slice::from_ref(&branch),
+            "{}",
+            r.whole_story()
+        );
         let row = r.row();
         assert_eq!(row["executor"], json!("cloud"), "never the machine's again");
         let text = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
@@ -2048,6 +2053,35 @@ fn a_move_with_the_work_so_far_goes_on_on_the_same_branch() {
         assert_eq!(r.branches(), [branch], "{}", r.whole_story());
         assert_eq!(r.branch_file("src/cart/summary.ts").as_deref(), Some(NOTED));
         assert!(r.branch_file("notes.md").is_some(), "{}", r.whole_story());
+    });
+}
+
+/// The machine's checks are set aside with the write that moves the run: when
+/// they can't be, the run hasn't moved, and it moves whole the next time.
+#[test]
+fn a_run_never_moves_with_the_machines_checks() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let checked = [("local_trust", text("machine"))];
+        r.tables().set_run(TEAM, &r.run, &checked).await.unwrap();
+        r.taken = r.aws.store.sent().len();
+        let moves = || common::local_runs::TickMessage {
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::RunnerNotReady.as_str().into(),
+            },
+            ..r.given()
+        };
+        r.aws.store.fail_updates_of("runs", "local_trust");
+        tick::run(&r.state, moves()).await.unwrap();
+        assert_ne!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+        assert_eq!(r.steps_queued(), 0, "{}", r.whole_story());
+        r.aws.store.works_again();
+        tick::run(&r.state, moves()).await.unwrap();
+        assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+        assert_eq!(r.row()["local_trust"], json!(""), "{}", r.whole_story());
+        assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
     });
 }
 
@@ -2191,7 +2225,12 @@ fn a_retry_goes_on_from_the_commits_that_were_given_back() {
         let mut again = r.ticket(None);
         again.resume_from = Some(earlier);
         r.step(again).await;
-        assert_eq!(r.branches(), [branch.clone()], "{}", r.whole_story());
+        assert_eq!(
+            r.branches(),
+            std::slice::from_ref(&branch),
+            "{}",
+            r.whole_story()
+        );
         assert!(r.story().contains(&branch), "{}", r.whole_story());
         let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
         assert_eq!(kept.as_deref(), Some(NOTED), "{}", r.whole_story());
@@ -2315,7 +2354,8 @@ fn comments_come_after_the_given_back_step() {
     });
 }
 
-/// The run can't be read while its person has it. Whatever comes for it is
+/// The run can't be read while its person has it, or what is said there
+/// can't be kept on it. Whatever comes for it is
 /// sent again, and when the queue refuses that too, the event fails, so the
 /// message is delivered again. Nothing about it is written on the run.
 #[test]
@@ -2333,7 +2373,13 @@ fn a_message_for_a_run_nobody_can_read_comes_again() {
         }
     }
     deep(|| async {
-        for kind in ["ticket", "feedback", "LocalTick"] {
+        let faults = [
+            ("ticket", "read"),
+            ("feedback", "read"),
+            ("LocalTick", "read"),
+            ("feedback", "keep"),
+        ];
+        for (kind, fault) in faults {
             for refused in [false, true] {
                 let mut r = Replay::new().await;
                 r.given_back_by_branch(NOTED).await;
@@ -2345,26 +2391,44 @@ fn a_message_for_a_run_nobody_can_read_comes_again() {
                 let m = message(&r, kind);
                 let (run, before) = (r.run.clone(), r.row());
                 let sent = r.aws.store.sent().len();
-                r.aws.store.fail_reads("runs", TEAM);
+                match fault {
+                    "keep" => r.aws.store.fail_updates_of("runs", "local_follow_next"),
+                    _ => r.aws.store.fail_reads("runs", TEAM),
+                }
                 if refused {
                     r.state.config.ticket_queue_url = String::new();
                     r.state.config.feedback_queue_url = String::new();
                 }
                 let (done, aws) = r.delivered(&m).await;
-                assert_eq!(done, !refused, "{kind}");
+                assert_eq!(done, !refused, "{kind} {fault}");
                 let again = aws.store.sent()[sent..]
                     .iter()
                     .filter_map(|b| serde_json::from_str::<Value>(b).ok())
                     .filter(|v| v["type"] == json!(kind))
                     .count();
-                assert_eq!(again, usize::from(!refused), "{kind}");
+                assert_eq!(again, usize::from(!refused), "{kind} {fault}");
                 let rows = aws.store.rows("runs");
                 let after = rows.iter().find(|r| r["run_id"] == json!(run)).unwrap();
                 for k in ["status", "local_state", "error_message", "error"] {
-                    assert_eq!(after[k], before[k], "{kind}: {k}");
+                    assert_eq!(after[k], before[k], "{kind} {fault}: {k}");
                 }
             }
         }
+    });
+}
+
+/// A look at what waits for a person that can't read the run is queued
+/// again: nobody else would look.
+#[test]
+fn a_look_that_cannot_read_the_run_is_queued_again() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.given_back_by_branch(NOTED).await;
+        let sent = r.aws.store.sent().len();
+        r.aws.store.fail_reads("runs", TEAM);
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(r.looks_queued(sent), 1);
     });
 }
 
