@@ -9,12 +9,12 @@
 //! when it comes back (`super::land`). A round the machine doesn't take
 //! goes back to the cloud with the message that started it.
 
-use common::local_runs::api::machines::{Executor, RouteReason};
+use common::local_runs::api::machines::{Executor, LocalState, RouteReason};
 use common::local_runs::api::run::{Brief, RoundKind};
 use common::local_runs::fix_router::{FixInput, Round};
 use common::local_runs::follow::{self, FollowInput, Merge, Origin, Place, RunChoice, Step};
 use common::local_runs::route::Decision;
-use common::local_runs::store::Tables;
+use common::local_runs::store::{RunRecord, Tables, Write};
 use tracing::{info, warn};
 
 use super::fix_brief::{self, FixSource};
@@ -196,6 +196,11 @@ pub(crate) async fn route_round(
 ) -> Routed {
     let t = tables(state);
     let team = &ticket.team_id;
+    // The run is its person's: nothing takes it from them, whatever machine
+    // or cloud the round would go to.
+    if hold(state, team, run_id, again).await {
+        return Routed::Busy;
+    }
     // A round a machine gave back (or the person sent to the cloud) runs
     // in the cloud, once.
     let pending = super::land::rec_text(state, team, run_id, "local_fix_pending").await;
@@ -335,7 +340,9 @@ pub(crate) async fn route_round(
             };
         }
         Merge::Next => {
-            keep_next(state, team, run_id, &ids, again).await;
+            if let Err(e) = keep_next(state, team, run_id, &ids, again).await {
+                warn!(run_id, error = %e, "Local runs: the trigger wasn't kept for the next round");
+            }
             return Routed::Busy;
         }
         Merge::Join => {
@@ -596,6 +603,10 @@ pub(crate) async fn route_round(
     )
     .await
     {
+        // The person took the run over while the round was made.
+        if hold(state, team, run_id, again).await {
+            return Routed::Busy;
+        }
         warn!(run_id, error = %e, "Local runs: the fix round wasn't offered; the cloud runs it");
         return Routed::Cloud;
     }
@@ -724,50 +735,122 @@ async fn join(
     Ok(())
 }
 
-/// Keeps a trigger that arrived while a round works on the machine, for
-/// the round after it ([`release_next`]).
+/// Whether the run is its person's: they took it over, or gave it back with
+/// their work on its branch and it hasn't gone on from there yet.
+fn with_person(rec: &RunRecord) -> bool {
+    rec.state == Some(LocalState::TakenOver)
+        || (rec.executor == Executor::Local && !rec.given_branch.is_empty())
+}
+
+/// Whether a person has the run now: no step of it goes on in the cloud.
+pub(crate) async fn taken_over(state: &WorkerState, team: &str, run_id: &str) -> bool {
+    let rec = tables(state).run_local(team, run_id).await;
+    matches!(rec, Ok(Some(r)) if r.state == Some(LocalState::TakenOver))
+}
+
+/// Keeps `again` for later when the run is its person's: whether it did.
+/// It comes back when the run goes on ([`release_next`]).
+pub(crate) async fn hold(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    again: &WorkerMessage,
+) -> bool {
+    let t = tables(state);
+    let who = match t.run_local(team, run_id).await {
+        Ok(Some(r)) if with_person(&r) => match first_name(&r.person_name) {
+            n if r.person_name.is_empty() => format!("{}{}", n[..1].to_uppercase(), &n[1..]),
+            n => n,
+        },
+        _ => return false,
+    };
+    let ids = match again {
+        WorkerMessage::Feedback(m) => {
+            let comments: Vec<u64> = m.comments.iter().map(|c| c.id).collect();
+            follow::trigger_ids(m.review_id, &comments, &[], "")
+        }
+        // One look at the checks is enough, however often it was asked for.
+        WorkerMessage::Resume(_) => vec!["resume".to_string()],
+        _ => Vec::new(),
+    };
+    match keep_next(state, team, run_id, &ids, again).await {
+        Ok(new) => {
+            info!(run_id, "Local runs: the run is its person's; this waits");
+            if new && matches!(again, WorkerMessage::Feedback(_)) {
+                let line = format!("{who} has the run. What was said on the pull request waits until the run goes on.");
+                crate::passes::add_progress_note(state, team, run_id, &line).await;
+            }
+            // It went on in the same moment, and nobody else sends this.
+            if matches!(t.run_local(team, run_id).await, Ok(Some(r)) if !with_person(&r)) {
+                release_next(state, team, run_id).await;
+            }
+        }
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: what waits for the person wasn't kept; it comes again");
+            if let Ok(m) = serde_json::to_value(again) {
+                resend(state, &m, 300).await;
+            }
+        }
+    }
+    true
+}
+
+/// How often a list that others add to is tried again.
+const SWAPS: usize = 8;
+
+/// Keeps a trigger that came while a round works, or while a person has the
+/// run, for the round after it ([`release_next`]). Whether it is new.
 async fn keep_next(
     state: &WorkerState,
     team: &str,
     run_id: &str,
     ids: &[String],
     again: &WorkerMessage,
-) {
-    let raw = super::land::rec_text(state, team, run_id, NEXT_FIELD).await;
-    let mut next: Vec<Next> = serde_json::from_str(&raw).unwrap_or_default();
-    if next
-        .iter()
-        .any(|n| !ids.is_empty() && ids.iter().all(|i| n.ids.contains(i)))
-    {
-        return;
+) -> Result<bool, String> {
+    let message = serde_json::to_value(again).map_err(|e| e.to_string())?;
+    let t = tables(state);
+    for _ in 0..SWAPS {
+        let raw = super::land::rec_text(state, team, run_id, NEXT_FIELD).await;
+        let mut next: Vec<Next> = serde_json::from_str(&raw).unwrap_or_default();
+        let covered = |n: &Next| !ids.is_empty() && ids.iter().all(|i| n.ids.contains(i));
+        if next.iter().any(|n| covered(n) || n.message == message) {
+            return Ok(false);
+        }
+        next.push(Next {
+            ids: ids.to_vec(),
+            message: message.clone(),
+        });
+        let json = serde_json::to_string(&next).map_err(|e| e.to_string())?;
+        if t.swap_text(team, run_id, NEXT_FIELD, &raw, &json).await? == Write::Done {
+            return Ok(true);
+        }
     }
-    let Ok(message) = serde_json::to_value(again) else {
-        return;
-    };
-    next.push(Next {
-        ids: ids.to_vec(),
-        message,
-    });
-    if let Ok(json) = serde_json::to_string(&next) {
-        let _ = tables(state)
-            .set_run(team, run_id, &[(NEXT_FIELD, s(&json))])
-            .await;
-    }
+    Err("others kept adding to the list".into())
 }
 
-/// The round on the machine ended: what arrived while it worked starts the
-/// next round now (it joins into one as each arrives).
+/// Sends what waited for a working round, or for the person who had the
+/// run, once.
 pub(crate) async fn release_next(state: &WorkerState, team: &str, run_id: &str) {
-    let raw = super::land::rec_text(state, team, run_id, NEXT_FIELD).await;
-    let next: Vec<Next> = serde_json::from_str(&raw).unwrap_or_default();
-    if next.is_empty() {
-        return;
-    }
-    let _ = tables(state)
-        .set_run(team, run_id, &[(NEXT_FIELD, s(""))])
-        .await;
-    for (i, n) in next.iter().enumerate() {
-        resend(state, &n.message, 5 + 10 * i as i32).await;
+    let t = tables(state);
+    for _ in 0..SWAPS {
+        let raw = super::land::rec_text(state, team, run_id, NEXT_FIELD).await;
+        let next: Vec<Next> = serde_json::from_str(&raw).unwrap_or_default();
+        if next.is_empty() {
+            return;
+        }
+        match t.swap_text(team, run_id, NEXT_FIELD, &raw, "").await {
+            Ok(Write::Done) => {
+                for (i, n) in next.iter().enumerate() {
+                    resend(state, &n.message, 5 + 10 * i as i32).await;
+                }
+                return;
+            }
+            Ok(Write::Refused) => {}
+            Err(e) => {
+                warn!(run_id, error = %e, "Local runs: what waited for the round wasn't sent on");
+                return;
+            }
+        }
     }
 }
 

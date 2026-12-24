@@ -174,6 +174,9 @@ pub struct ClaudeHere {
     /// Why it can't go back by its branch, when the server can say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_push: Option<crate::handed::NoPush>,
+    /// Somebody wrote to the run since; it takes that up once it goes on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }
 
 #[cfg(test)]

@@ -289,6 +289,20 @@ async fn give_it_back_is_offered_only_when_the_branch_can_take_the_work() {
         .set_worker_takes(&[common::local_runs::given::TAKES]);
     let v = page(&state, PRIYA, "RUNO6").await;
     assert!(v["claude"].get("no_push").is_none(), "{v}");
+    assert!(v["claude"].get("waiting").is_none(), "{v}");
+    for (kept, waits) in [
+        (r#"[{"ids":["resume"],"message":{}}]"#, false),
+        (r#"[{"ids":["c1"],"message":{}}]"#, true),
+    ] {
+        let kept = AttributeValue::S(kept.into());
+        tables(&state)
+            .set_run(TEAM, "RUNO6", &[("local_follow_next", kept)])
+            .await
+            .unwrap();
+        let v = page(&state, PRIYA, "RUNO6").await;
+        assert_eq!(v["claude"]["waiting"] == true, waits, "{v}");
+    }
+    let v = page(&state, PRIYA, "RUNO6").await;
     assert_eq!(way(v), "branch");
 
     // A runner that can't do it keeps the page honest too.

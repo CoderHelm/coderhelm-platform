@@ -728,8 +728,13 @@ impl Git {
             }
             ("GET", ["pulls"]) => {
                 let closed = query.contains("state=closed");
+                let from = query.split('&').find_map(|q| q.strip_prefix("head="));
+                let asked = |p: &Pull| match from {
+                    Some(h) => h.replace("%2F", "/").ends_with(&format!(":{}", p.branch)),
+                    None => true,
+                };
                 let list = match &self.pull {
-                    Some(p) if p.merged == closed || query.contains("state=all") => {
+                    Some(p) if (p.merged == closed || query.contains("state=all")) && asked(p) => {
                         vec![self.pull_json()]
                     }
                     _ => vec![],

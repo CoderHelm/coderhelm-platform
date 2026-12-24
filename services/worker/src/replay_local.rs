@@ -2173,3 +2173,198 @@ fn a_retry_goes_on_from_the_commits_that_were_given_back() {
         assert_eq!(kept.as_deref(), Some(NOTED), "{}", r.whole_story());
     });
 }
+
+/// A comment on the pull request while a person has the run, and another
+/// between their give-back and its start: neither takes the run from them,
+/// nothing is written on the branch, and both come after the given-back
+/// round.
+#[test]
+fn comments_wait_while_a_person_has_the_run() {
+    use crate::passes::{feedback, local_run::tick};
+    use common::local_runs::given;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.given_back_by_branch(NOTED).await;
+        let comment = |id: u64| -> common::messages::FeedbackMessage {
+            serde_json::from_value(json!({"team_id": TEAM, "run_id": r.run,
+                "installation_id": 7, "repo_owner": "fernway", "repo_name": "shop",
+                "pr_number": 1, "review_id": id, "review_body": "Say it shorter.",
+                "comments": [], "trigger_author": "bo-lindqvist"}))
+            .unwrap()
+        };
+        let round = WorkerMessage::Feedback(comment(1));
+        let key = Tables::blob_key(TEAM, &r.run, 1, "message");
+        r.tables().put_blob(&key, &round).await.unwrap();
+        let sets = [
+            ("local_round_kind", text("human_review")),
+            ("local_state", text("taken_over")),
+            ("status", text("needs_input")),
+            (given::BRANCH, text("")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let (sent, asked) = (r.aws.store.sent().len(), r.steps().len());
+        let at = r.git.lock().unwrap().refs[&format!("heads/{branch}")].clone();
+        for id in [2, 2] {
+            feedback::run(&r.state, comment(id)).await.unwrap();
+        }
+        let row = r.row();
+        assert_eq!(row["local_state"], json!("taken_over"), "{}", r.story());
+        assert_eq!(row["executor"], json!("local"), "{}", r.story());
+        assert_eq!(r.story().matches("waits until the run goes on").count(), 1);
+
+        // Given back, and its start hasn't come yet.
+        let sets = [
+            ("local_state", text("running")),
+            ("status", text("running")),
+            (given::BRANCH, text(&branch)),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        feedback::run(&r.state, comment(3)).await.unwrap();
+        assert_eq!(r.row()[given::BRANCH], json!(branch), "{}", r.story());
+        assert_eq!(r.aws.store.sent().len(), sent, "{}", r.story());
+        assert_eq!(r.steps().len(), asked, "no model was asked");
+        let now = r.git.lock().unwrap().refs[&format!("heads/{branch}")].clone();
+        assert_eq!(now, at, "nothing was written on the branch");
+
+        tick::run(&r.state, r.given()).await.unwrap();
+        let after = r.aws.store.sent();
+        let reviews: Vec<u64> = after[sent..]
+            .iter()
+            .filter_map(|b| match serde_json::from_str(b) {
+                Ok(WorkerMessage::Feedback(m)) => Some(m.review_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reviews, [1, 2, 3], "{}", r.whole_story());
+        assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+        assert_eq!(r.row()[given::BRANCH], json!(""), "{}", r.whole_story());
+    });
+}
+
+/// Whatever would send a taken-over run elsewhere is refused at the write,
+/// and a step of it that was on its way doesn't start.
+#[test]
+fn nothing_routes_a_run_its_person_has() {
+    use common::local_runs::api::machines::{Executor, LocalState};
+    use common::local_runs::given;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.given_back_by_branch(NOTED).await;
+        let why = RouteReason::AssigneeRunner;
+        let queued = Some(LocalState::Queued);
+        for (state, on) in [("taken_over", ""), ("running", branch.as_str())] {
+            let sets = [("local_state", text(state)), (given::BRANCH, text(on))];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            let t = r.tables();
+            let to = t.set_route(TEAM, &r.run, Executor::Local, why, queued);
+            assert!(to.await.is_err(), "{state}");
+            assert_eq!(r.row()["local_state"], json!(state), "{}", r.story());
+        }
+        let sets = [("local_state", text("taken_over"))];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let (asked, before) = (r.steps().len(), r.row());
+        let mut step = r.ticket(Some(ANA));
+        step.new_run_id = None;
+        step.continuation_run_id = Some(r.run.clone());
+        r.step(step).await;
+        assert_eq!(r.steps().len(), asked, "{}", r.whole_story());
+        assert_eq!(r.row()["local_state"], before["local_state"]);
+    });
+}
+
+/// Finished work that was taken over and given back as it is goes on to its
+/// checks: it isn't coded again.
+#[test]
+fn finished_work_given_back_unchanged_is_not_coded_again() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::given;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        let kept = crate::passes::load_checkpoint(&r.state, TEAM, &r.run).await;
+        let (pass, branch, _) = kept.clone().expect("the landed work is kept");
+        assert_ne!(pass, "implement_started", "{}", r.whole_story());
+        let sets = [
+            ("local_state", text("running")),
+            ("status", text("running")),
+            (given::BRANCH, text(&branch)),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        r.taken = r.aws.store.sent().len();
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
+        let after = crate::passes::load_checkpoint(&r.state, TEAM, &r.run).await;
+        assert_eq!(after, kept, "{}", r.whole_story());
+    });
+}
+
+/// A run that failed on a branch with a person's commits, and its Retry.
+async fn retried(before: impl FnOnce(&mut crate::replay_git::Git, &str)) -> (Replay, String) {
+    use crate::passes::local_run::tick;
+    let mut r = Replay::new().await;
+    let branch = r.given_back_by_branch(NOTED).await;
+    tick::run(&r.state, r.given()).await.unwrap();
+    let failed = [
+        ("status", text("failed")),
+        ("current_pass", text("implement")),
+    ];
+    r.tables().set_run(TEAM, &r.run, &failed).await.unwrap();
+    before(&mut r.git.lock().unwrap(), &branch);
+    let earlier = std::mem::replace(&mut r.run, ulid::Ulid::new().to_string());
+    let mut again = r.ticket(None);
+    again.resume_from = Some(earlier);
+    r.step(again).await;
+    (r, branch)
+}
+
+/// A pull request `title` from `branch`.
+fn pull(title: &str, branch: &str, merged: bool) -> crate::replay_git::Pull {
+    crate::replay_git::Pull {
+        title: title.into(),
+        body: String::new(),
+        branch: branch.into(),
+        draft: false,
+        merged,
+    }
+}
+
+/// A teammate opened a pull request for the ticket since: Retry says so
+/// before it opens another, and keeps the branch with the person's commits.
+#[test]
+fn a_retry_still_sees_a_teammates_open_pull_request() {
+    deep(|| async {
+        let theirs = "SHOP-42: the gift note, my way";
+        let (r, branch) = retried(|g, _| {
+            g.somebody_writes("bo/gift-note", "src/cart/note.ts", "export {};\n");
+            g.pull = Some(pull(theirs, "bo/gift-note", false));
+        })
+        .await;
+        assert!(
+            r.row()["progress_notes"].to_string().contains("#1"),
+            "{}",
+            r.whole_story()
+        );
+        let git = r.git.lock().unwrap();
+        assert_eq!(git.pull.as_ref().unwrap().title, theirs, "no second one");
+        let kept = git.read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept.as_deref(), Some(NOTED));
+    });
+}
+
+/// The branch's pull request was merged with a squash: its commits aren't in
+/// the base, but its work is, so nothing goes on from it.
+#[test]
+fn a_retry_leaves_a_branch_that_was_merged() {
+    deep(|| async {
+        let (r, branch) = retried(|g, branch| {
+            g.pull = Some(pull("Show the gift note", branch, true));
+        })
+        .await;
+        let notes = r.row()["progress_notes"].to_string();
+        let said = format!("`{branch}` was merged");
+        assert!(notes.contains(&said), "{}", r.whole_story());
+        let on = crate::passes::load_checkpoint(&r.state, TEAM, &r.run).await;
+        assert_ne!(on.map(|(_, b, _)| b), Some(branch), "{}", r.whole_story());
+    });
+}

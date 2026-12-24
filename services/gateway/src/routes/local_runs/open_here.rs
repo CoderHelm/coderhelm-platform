@@ -38,6 +38,10 @@ type Item = HashMap<String, AttributeValue>;
 /// empty once the machine was told.
 pub const OPEN_AT: &str = "local_open_at";
 
+/// What the worker keeps for the run's next round
+/// (`passes::local_run::fix_route`).
+const NEXT_FIELD: &str = "local_follow_next";
+
 /// The audit line for a window asked for.
 pub const ASKED_TO_OPEN: &str = "local_run_open_asked";
 
@@ -187,7 +191,13 @@ pub async fn open(
     } else {
         // Taken over and asked in one write, only while this machine's
         // lease still holds the run.
-        let r = super::session::takeover_as(&state, &claims, &run_id, None, Some(&id)).await;
+        let r = {
+            let on = super::session::On {
+                open: Some(&id),
+                ..Default::default()
+            };
+            super::session::takeover_as(&state, &claims, &run_id, on).await
+        };
         if !r.status().is_success() {
             return r;
         }
@@ -237,6 +247,19 @@ pub async fn asked_open(state: &AppState, d: &Device, handed: &[String]) -> Vec<
         }
     }
     out
+}
+
+/// Whether something was said to the run that it takes up once it goes on:
+/// a message to it, or what was written on its pull request.
+fn said_since(item: &Item) -> bool {
+    let kept: Vec<serde_json::Value> =
+        serde_json::from_str(&text(item, NEXT_FIELD)).unwrap_or_default();
+    let on_pull = kept.iter().any(|n| {
+        let ids = n["ids"].as_array();
+        // A look at the checks is nobody's words.
+        !ids.is_some_and(|i| i.len() == 1 && i[0] == "resume")
+    });
+    on_pull || common::steer::of_item(item).iter().any(|m| m.waiting())
 }
 
 /// What "Give it back" on the page came to, while the machine hasn't
@@ -306,6 +329,7 @@ pub async fn view(
             back_asked: false,
             back_failed: String::new(),
             back_again: false,
+            waiting: false,
             give_back: GiveBackWay::Older,
             planning,
             no_push: None,
@@ -340,6 +364,7 @@ pub async fn view(
             .map(|c| c.back_failed.clone())
             .unwrap_or_default(),
         back_again: copy.as_ref().is_some_and(|c| c.back_again),
+        waiting: false,
         give_back: if !can(&d, CAN_OPEN_CLAUDE) {
             GiveBackWay::Older
         } else if can(&d, CAN_GIVE_BACK_BY_BRANCH) && no_push.is_none() {
@@ -364,6 +389,7 @@ pub async fn view(
     };
     v.step = Some(step);
     v.why = why;
+    v.waiting = said_since(item);
     if let Some(step) = back_pressed(item, d.last_seen).filter(|_| can(&d, CAN_OPEN_CLAUDE)) {
         v.step = Some(step);
         v.why = None;

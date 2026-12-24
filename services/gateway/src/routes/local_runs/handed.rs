@@ -3,7 +3,8 @@
 //!
 //! - `POST /api/runner/runs/{run_id}/takeover`: the machine's person takes
 //!   their run over from the terminal (`coderhelm takeover`), as their own
-//!   click would (`session::takeover_as`).
+//!   click would (`session::takeover_as`). A `GET` there says whose the
+//!   run is now and changes nothing.
 //! - `POST /api/runner/runs/{run_id}/handed`: the copy a machine kept at a
 //!   takeover ([`HandedKind::Copy`]), or the person's changes given back
 //!   ([`HandedKind::GiveBack`]). Only while the run is taken over by the
@@ -23,6 +24,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use aws_sdk_dynamodb::types::AttributeValue;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -30,14 +32,14 @@ use axum::{Extension, Json};
 use common::local_runs::gate;
 use common::local_runs::store::{Accepted, RunRecord, Tables};
 use common::run_status::EndedValues;
-use runner_api::handed::{HandedAnswer, HandedKind, HandedPost};
+use runner_api::handed::{HandedAnswer, HandedKind, HandedPost, TakeoverPost, TakeoverStatus};
 use runner_api::machines::LocalState;
 use runner_api::run::{part_folder, Brief, RoundKind};
 use runner_api::upload::{GateNote, UploadKind, UploadRequest, Verdict};
 use runner_api::{ErrorBody, ErrorCode};
 use serde_json::json;
 
-use super::runner::{caller, to_accepted};
+use super::runner::{caller, to_accepted, Caller};
 use super::{fail, ok, tables, unavailable, Shared};
 use crate::models::Claims;
 use crate::AppState;
@@ -93,10 +95,36 @@ async fn taken_by(state: &AppState, team: &str, rec: &RunRecord, person: &str) -
 
 /// `POST /api/runner/runs/{run_id}/takeover`.
 #[utoipa::path(post, path = "/api/runner/runs/{run_id}/takeover", tag = "Runner",
-    params(("run_id" = String, Path)),
+    request_body = TakeoverPost, params(("run_id" = String, Path)),
     responses((status = 200, body = runner_api::handed::TakeoverAnswer),
         (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 409, body = ErrorBody)))]
 pub async fn runner_takeover(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let c = match caller(&state, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    // Runners from before the body send none.
+    let post: TakeoverPost = serde_json::from_slice(&body).unwrap_or_default();
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
+    let on = super::session::On {
+        device: Some(&c.device.device_id),
+        keeps_copy: post.keeps_copy,
+        ..Default::default()
+    };
+    super::session::takeover_as(&state, &c.member, &run_id, on).await
+}
+
+/// `GET /api/runner/runs/{run_id}/takeover`.
+#[utoipa::path(get, path = "/api/runner/runs/{run_id}/takeover", tag = "Runner",
+    params(("run_id" = String, Path)),
+    responses((status = 200, body = TakeoverStatus), (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody)))]
+pub async fn runner_whose(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path(run_id): Path<String>,
@@ -105,9 +133,50 @@ pub async fn runner_takeover(
         Ok(c) => c,
         Err(r) => return r,
     };
-    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
-    let on = Some(c.device.device_id.as_str());
-    super::session::takeover_as(&state, &c.member, &run_id, on, None).await
+    let team = c.device.team_id.as_str();
+    let item = match item(&state, team, &run_id).await {
+        Ok(i) if i.is_empty() => {
+            return fail(
+                StatusCode::NOT_FOUND,
+                ErrorCode::Invalid,
+                "There's no such run on your team.",
+            )
+        }
+        Ok(i) => i,
+        Err(e) => return unavailable("Run not read", e),
+    };
+    let rec = RunRecord::from_item(&item);
+    let by = item
+        .get("local_taken_over_by")
+        .and_then(|v| v.as_s().ok())
+        .map_or("", |v| v.as_str());
+    let mine = by == c.device.person_id;
+    let taken = rec.state == Some(LocalState::TakenOver);
+    let (whose, message) = if over(&rec.status) {
+        ("ended", "This run has ended. Its branch is yours to use.")
+    } else if taken && mine {
+        ("yours", "You have this run.")
+    } else if taken {
+        ("someone_else", "Someone else took this run over.")
+    } else if mine {
+        (
+            "given_back",
+            "You gave this run back, and it went on. Take it over again to work on it.",
+        )
+    } else {
+        ("not_taken", "Nobody took this run over.")
+    };
+    let mut answer = TakeoverStatus {
+        whose: whose.into(),
+        message: message.into(),
+        ..Default::default()
+    };
+    if whose == "yours" {
+        let device = Some(c.device.device_id.as_str());
+        (answer.push_to, answer.no_push) =
+            super::by_branch::named(&state, team, &rec, &item, device).await;
+    }
+    ok(answer)
 }
 
 /// The words a give-back answers.
@@ -299,6 +368,14 @@ pub async fn handed(
         Ok(b) => b,
         Err(e) => return unavailable("Round not read for a hand-off", e),
     };
+    // A copy made from the run's branch has no round of its own, and with
+    // nothing changed in it there is nothing to hold against one.
+    if req.kind == HandedKind::GiveBack
+        && req.commits.is_empty()
+        && req.diff_hash == runner_api::upload::diff_hash(&[])
+    {
+        return give_back_unchanged(&state, &c, &rec, req.round, brief.as_ref()).await;
+    }
     let Some(brief) = brief else {
         return fail(
             StatusCode::CONFLICT,
@@ -453,30 +530,85 @@ pub async fn handed(
                 let why = "This run has ended, so there is nothing to give back. Nothing was removed: your work is still in the copy";
                 return not_taken(&state, &team_id, &rec, why, vec![push(why.into())]).await;
             }
-            // Nothing changed only when the server has nothing from the
-            // copy either, and it is the copy the run was taken over with.
-            let kept = match try_field(&state, &team_id, &run_id, "local_checkpoint").await {
-                Ok(k) => kept_in(&k, &team_id, &run_id, rec.round),
-                Err(e) => return unavailable("Kept work not read for a give-back", e),
-            };
-            let device = match try_field(&state, &team_id, &run_id, "local_handed_device").await {
-                Ok(d) => d,
-                Err(e) => return unavailable("Run's machine not read for a give-back", e),
-            };
-            let another = device != c.device.device_id || req.round != rec.round;
-            if !req.commits.is_empty() || kept || another || several(&brief) {
-                let page = page_line(&rec.ticket_key);
-                return not_taken(&state, &team_id, &rec, &page, vec![push(yours)]).await;
-            }
-            match go_on_as_it_is(&state, &team_id, &run_id, &rec, &c.member).await {
-                Ok(message) => ok(HandedAnswer {
-                    verdict: Verdict::Accepted,
-                    notes: Vec::new(),
-                    message,
-                }),
-                Err(r) => r,
-            }
+            let page = page_line(&rec.ticket_key);
+            not_taken(&state, &team_id, &rec, &page, vec![push(yours)]).await
         }
+    }
+}
+
+/// A give-back that says nothing changed in the copy. Taken only when the
+/// server has nothing from the copy either, and it is the copy the run was
+/// taken over with, or no machine kept one. `brief`: the round's, when it
+/// has one.
+async fn give_back_unchanged(
+    state: &AppState,
+    c: &Caller,
+    rec: &RunRecord,
+    round: u32,
+    brief: Option<&Brief>,
+) -> Response {
+    let (team, run) = (c.device.team_id.as_str(), rec.run_id.as_str());
+    let refuse = |code: &str, note: String, page: String| {
+        let note = GateNote {
+            code: code.into(),
+            path: String::new(),
+            line: 0,
+            message: note,
+        };
+        async move { not_taken(state, team, rec, &page, vec![note]).await }
+    };
+    if over(&rec.status) {
+        let why = "This run has ended, so there is nothing to give back. Nothing was removed: your work is still in the copy";
+        return refuse("push_yourself", why.into(), why.into()).await;
+    }
+    let item = match item(state, team, run).await {
+        Ok(i) => i,
+        Err(e) => return unavailable("Run not read for a give-back", e),
+    };
+    let text = |k: &str| {
+        item.get(k)
+            .and_then(|v| v.as_s().ok())
+            .map_or("", |v| v.as_str())
+    };
+    let kept = kept_in(text("local_checkpoint"), team, run, rec.round);
+    let device = text("local_handed_device");
+    let another = !device.is_empty() && (device != c.device.device_id || round != rec.round);
+    let more = match brief {
+        Some(b) => several(b),
+        None => rec.kind != RoundKind::Plan && text("run_repos").contains(','),
+    };
+    if kept || another || more {
+        let page = page_line(&rec.ticket_key);
+        let yours = match brief {
+            Some(b) => push_yourself(b, &rec.ticket_key, run, text("local_pr_branch")),
+            None => page.clone(),
+        };
+        return refuse("push_yourself", yours, page).await;
+    }
+    match go_on_as_it_is(state, team, run, rec, &c.member).await {
+        Ok(message) => ok(HandedAnswer {
+            verdict: Verdict::Accepted,
+            notes: Vec::new(),
+            message,
+        }),
+        Err(NotOn::Updating) => {
+            let why = super::by_branch::UPDATING;
+            refuse("updating", why.into(), why.into()).await
+        }
+        Err(NotOn::Said(r)) => r,
+    }
+}
+
+/// Why a run wasn't given back as it is.
+pub(super) enum NotOn {
+    /// The worker that runs now doesn't go on from a branch.
+    Updating,
+    Said(Response),
+}
+
+impl From<Response> for NotOn {
+    fn from(r: Response) -> Self {
+        NotOn::Said(r)
     }
 }
 
@@ -551,7 +683,7 @@ async fn go_on_as_it_is(
     run_id: &str,
     rec: &RunRecord,
     member: &Claims,
-) -> Result<String, Response> {
+) -> Result<String, NotOn> {
     let actor = member.email.as_str();
     let stored = item(state, team, run_id)
         .await
@@ -575,7 +707,7 @@ async fn go_on_as_it_is(
     )
     .await
     {
-        return Err(unavailable("Given-back run not moved on", e));
+        return Err(unavailable("Given-back run not moved on", e).into());
     }
     tables(state)
         .audit(team, actor, GIVEN_BACK, run_id, "from_branch")
@@ -669,14 +801,24 @@ pub async fn give_back(
                 Ok(b) => b,
                 Err(e) => return unavailable("Round not read for a give-back", e),
             };
-            if had_copy || kept || brief.as_ref().is_some_and(several) {
-                let why = "No machine can send this run's work now, and CoderHelm can't go on from what it kept. Nothing was removed. Close this run and start the ticket again.";
+            let more = brief.as_ref().is_some_and(several);
+            if had_copy || kept || more {
+                let why = if more {
+                    "No machine can send this run's work now, and it is in several repositories, so CoderHelm can't go on from it. Nothing was removed. Close this run and start the ticket again."
+                } else {
+                    "No machine can send this run's work now, so CoderHelm doesn't go on without it. The run stays yours. Take it over on another machine of yours and give it back from there: it goes on from what is on its branch."
+                };
                 crate::routes::ticket_comments::note(&state, &team, &run_id, why).await;
                 return fail(StatusCode::CONFLICT, ErrorCode::Invalid, why);
             }
             match go_on_as_it_is(&state, &team, &run_id, &rec, &claims).await {
                 Ok(message) => ok(json!({ "waiting_for": "", "message": message })),
-                Err(r) => r,
+                Err(NotOn::Updating) => {
+                    let why = super::by_branch::UPDATING;
+                    crate::routes::ticket_comments::note(&state, &team, &run_id, why).await;
+                    fail(StatusCode::CONFLICT, ErrorCode::Invalid, why)
+                }
+                Err(NotOn::Said(r)) => r,
             }
         }
     }

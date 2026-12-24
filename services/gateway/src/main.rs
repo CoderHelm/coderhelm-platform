@@ -2698,7 +2698,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         .route(
             "/runs/:run_id/takeover",
-            post(routes::local_runs::handed::runner_takeover),
+            post(routes::local_runs::handed::runner_takeover)
+                .get(routes::local_runs::handed::runner_whose),
         )
         .route(
             "/runs/:run_id/move",

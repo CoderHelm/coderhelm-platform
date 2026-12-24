@@ -25,7 +25,7 @@ use runner_api::run::{Brief, RoundKind};
 use runner_api::upload::{GateNote, Verdict};
 use runner_api::ErrorCode;
 
-use super::handed::{not_taken, over, plain_ref, resume, several};
+use super::handed::{not_taken, over, plain_ref, resume, several, NotOn};
 use super::runner::Caller;
 use super::{fail, ok, tables, unavailable};
 use crate::AppState;
@@ -64,7 +64,7 @@ fn none(code: &str, message: &str) -> NoPush {
     }
 }
 
-const UPDATING: &str =
+pub(super) const UPDATING: &str =
     "CoderHelm is being updated and can't take a run back from its branch now. Try again in a few minutes.";
 
 /// The answer while the worker that runs now doesn't take runs back this way.
@@ -82,19 +82,55 @@ fn unread(rec: &RunRecord, e: String) -> NoPush {
 
 /// The run's branch, or why it has none to give it back by, for a page that
 /// is read often: nothing is asked of the worker or of GitHub, only the
-/// round's brief and the run's ticket are read. A takeover and a give-back
-/// ask the live worker too ([`push_to`]).
-#[allow(dead_code)] // the run page reads it
+/// round's brief and the run's ticket are read, and those only for a run
+/// that is taken over. A takeover and a give-back ask the live worker too
+/// ([`push_to`]).
 pub(super) async fn branch_or_why(
     state: &AppState,
     team: &str,
     rec: &RunRecord,
     item: &Item,
 ) -> Branch {
-    match branch_of(&tables(state), team, rec, item).await {
-        Ok(b) => b,
-        Err(e) => Err(unread(rec, e)),
+    if rec.state != Some(LocalState::TakenOver) {
+        return Err(none("not_taken", "Nobody took this run over."));
     }
+    let t = tables(state);
+    let read: Result<Branch, String> = async {
+        match branch_of(&t, team, rec, item).await? {
+            Ok(b) => Ok(match keeper(&t, team, item, None).await? {
+                Some(on) => Err(elsewhere(&on)),
+                None => Ok(b),
+            }),
+            why => Ok(why),
+        }
+    }
+    .await;
+    read.unwrap_or_else(|e| Err(unread(rec, e)))
+}
+
+/// The active machine other than `asks` that keeps the run's copy, by name:
+/// that copy may hold work that isn't on the branch. One that was removed or
+/// replaced sends nothing any more.
+async fn keeper(
+    t: &Tables,
+    team: &str,
+    item: &Item,
+    asks: Option<&str>,
+) -> Result<Option<String>, String> {
+    let keeps = text(item, "local_handed_device");
+    if keeps.is_empty() || asks == Some(keeps) {
+        return Ok(None);
+    }
+    let on = t.device(team, keeps).await?.filter(|d| d.state == "active");
+    Ok(on.map(|d| match d.machine_name.as_str() {
+        "" => "Another machine of yours".to_string(),
+        name => name.to_string(),
+    }))
+}
+
+fn elsewhere(on: &str) -> NoPush {
+    let why = format!("{on} keeps this run's copy. Give the run back from there.");
+    none("other_machine", &why)
 }
 
 /// The branch the person's work goes on before they give the run back, or
@@ -110,18 +146,9 @@ pub(super) async fn push_to(
         Ok(b) => b,
         Err(why) => return Ok(Err(why)),
     };
-    // Another machine's copy may hold work that isn't on the branch. One
-    // that was removed or replaced sends nothing any more.
-    let keeps = text(item, "local_handed_device");
-    if device.is_some_and(|d| !keeps.is_empty() && keeps != d) {
-        let other = tables(state).device(team, keeps).await?;
-        if let Some(d) = other.filter(|d| d.state == "active") {
-            let on = match d.machine_name.as_str() {
-                "" => "Another machine of yours",
-                name => name,
-            };
-            let why = format!("{on} keeps this run's copy. Give the run back from there.");
-            return Ok(Err(none("other_machine", &why)));
+    if device.is_some() {
+        if let Some(on) = keeper(&tables(state), team, item, device).await? {
+            return Ok(Err(elsewhere(&on)));
         }
     }
     if !worker_takes_it(state).await {
@@ -191,7 +218,12 @@ pub(super) async fn page_says(
     let why = match kept {
         Some((at, why)) if at.elapsed() < good_for(why.as_ref()) => why,
         before => {
-            let read = branch_or_why(state, team, rec, item).await.err();
+            // The page asks the machine that keeps the copy, so that one is no
+            // reason here.
+            let read = branch_or_why(state, team, rec, item)
+                .await
+                .err()
+                .filter(|w| w.code != "other_machine");
             let why = last_good(before.map(|(_, why)| why), read);
             let mut m = BRANCHES.lock().unwrap_or_else(|e| e.into_inner());
             m.get_or_insert_with(HashMap::new)
@@ -319,8 +351,8 @@ pub(super) async fn as_it_is(
     rec: &RunRecord,
     item: &Item,
     person: &str,
-) -> Result<Option<String>, Response> {
-    let failed = |e: String| unavailable("Branch not read for a give-back", e);
+) -> Result<Option<String>, NotOn> {
+    let failed = |e: String| NotOn::Said(unavailable("Branch not read for a give-back", e));
     let branch = match branch_of(&tables(state), team, rec, item).await {
         Ok(Ok(b)) => b,
         Ok(Err(_)) => return Ok(None),
@@ -334,7 +366,7 @@ pub(super) async fn as_it_is(
         return Ok(None);
     };
     if !worker_takes_it(state).await {
-        return Err(conflict(UPDATING));
+        return Err(NotOn::Updating);
     }
     let kept = Given {
         branch: &branch,

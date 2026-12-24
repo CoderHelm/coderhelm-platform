@@ -1953,6 +1953,12 @@ pub async fn run(
         }
     }
 
+    // The run is its person's: the checks are looked at once it goes on.
+    let again = crate::models::WorkerMessage::Resume(msg.clone());
+    if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await {
+        return Ok(());
+    }
+
     // ONE PLATFORM WRITER PER RUN: take the writer slot NOW — before ANY branch
     // write, including the squash / mark-ready fast-paths below (wall-clock cap,
     // missed-webhook CI pass) which call squash_branch, a force-push. Acquiring
@@ -14235,8 +14241,6 @@ mod own_round_tests {
     }
 }
 
-/// Sends a resume again after `delay_seconds`: the cloud runs a fix round
-/// a person's machine didn't take (`local_run::fix_route`).
 /// Claims a run that waits for CI: `awaiting_ci` to `running`, for one
 /// resume only. A run its person gave back has gone on with it, so nothing
 /// sends that round again.
@@ -14272,6 +14276,8 @@ pub(crate) async fn resume_round(state: &WorkerState, msg: &ResumeMessage, delay
     send_resume_message(state, msg, delay).await
 }
 
+/// Sends a resume again after `delay_seconds`: the cloud runs a fix round
+/// a person's machine didn't take (`local_run::fix_route`).
 pub(crate) async fn resume_again(state: &WorkerState, msg: &ResumeMessage, delay_seconds: i32) {
     send_delayed_resume(state, msg, delay_seconds).await
 }
