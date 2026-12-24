@@ -1614,6 +1614,9 @@ pub struct Run {
     /// each. Answer them with `POST /api/runs/{run_id}/answer`. Empty when
     /// it asked nothing it can take answers for here.
     pub questions: Vec<RunQuestion>,
+    /// Why its questions can't be answered now: somebody took the run over.
+    #[schema(example = json!(null))]
+    pub questions_closed: Option<String>,
     /// The comment with the questions on the ticket or issue, when known.
     #[schema(example = "https://github.com/acme/web/issues/42#issuecomment-2210")]
     pub questions_url: Option<String>,
@@ -2523,6 +2526,9 @@ pub(crate) fn run_of(
                     .collect()
             })
             .unwrap_or_default(),
+        questions_closed: asked
+            .as_ref()
+            .and_then(|_| super::run_answer::person_has(item)),
         questions_url: asked.and_then(|a| a.comment_url),
         answers: run_answers(item)
             .into_iter()
@@ -2935,6 +2941,7 @@ pub(crate) const RETRIED_FROM: [&str; 7] = [
         (status = 200, description = "The ticket is queued again (`retrying`), or the unfinished round is resumed on the same run (`resuming`).", body = RunActionResult,
             example = json!({ "status": "retrying" })),
         (status = 400, description = "The run is not in a state that can be retried.", body = crate::openapi::ErrorBody),
+        (status = 409, description = "Somebody took the run over and hasn't given it back.", body = crate::openapi::ErrorBody),
         (status = 404, description = "No run with this id in the team.", body = crate::openapi::ErrorBody),
     ),
     security(("api_key" = ["runs"])),
@@ -2969,6 +2976,11 @@ pub async fn retry_run(
         })?;
 
     let item = result.item().ok_or(StatusCode::NOT_FOUND)?;
+
+    // Its person has it: a new run beside them would leave their work out.
+    if super::run_answer::person_has(item).is_some() {
+        return Err(StatusCode::CONFLICT);
+    }
 
     let status = item
         .get("status")

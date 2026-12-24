@@ -3496,7 +3496,7 @@ impl GitHubClient {
     /// Who holds `branch` when it carries commits CoderHelm didn't make and
     /// no open pull request (their names); `None` when it is free: missing,
     /// with an open pull request, or only CoderHelm's own commits.
-    async fn held_by_others(
+    pub(crate) async fn held_by_others(
         &self,
         owner: &str,
         repo: &str,

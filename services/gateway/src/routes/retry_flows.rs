@@ -219,3 +219,22 @@ async fn retry_to_a_machine_without_its_owners_consent_is_refused() {
         Err(StatusCode::BAD_REQUEST)
     );
 }
+
+/// A run its person took over isn't retried beside them.
+#[tokio::test]
+async fn a_run_somebody_took_over_is_not_retried() {
+    let w = World::with_run_stopped_in("implement").await;
+    let mut run = w.f.store.rows("runs")[0].clone();
+    run["status"] = json!("needs_input");
+    run["local_state"] = json!("taken_over");
+    let fields: Vec<(&str, Value)> = run
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    w.f.store.put("runs", &fields);
+    assert_eq!(w.retry().await, Err(StatusCode::CONFLICT));
+    assert!(w.f.store.sent().is_empty());
+    assert_eq!(w.status().await, "needs_input");
+}

@@ -46,6 +46,10 @@ pub struct PriorRun {
     /// A person asked for the run after the ticket's pull request merged
     /// (`common::merged_ticket`).
     pub after_merge: bool,
+    /// The branch the run worked on, as its record names it.
+    pub branch: String,
+    /// A person has the run now: they took it over.
+    pub with_person: bool,
 }
 
 impl PriorRun {
@@ -753,6 +757,12 @@ fn prior_run(item: &Item) -> PriorRun {
             .and_then(|v| v.as_bool().ok())
             .copied()
             .unwrap_or(false),
+        branch: match s(item, super::kept_work::FIELD) {
+            b if b.is_empty() => s(item, "local_branch"),
+            b => b,
+        },
+        with_person: s(item, "local_state") == common::local_runs::store::TAKEN
+            && s(item, "status") == common::run_status::NEEDS_INPUT,
     }
 }
 

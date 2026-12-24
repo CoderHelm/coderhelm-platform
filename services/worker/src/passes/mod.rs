@@ -1515,6 +1515,7 @@ pub mod infra_findings;
 pub mod infra_inventory;
 mod infra_repo;
 pub mod jira_comment;
+mod kept_work;
 pub mod knowledge;
 pub mod knowledge_sync;
 pub mod learning_wait;
@@ -3901,6 +3902,20 @@ async fn run_passes(
             "Ticket has history — the planner gets it"
         );
     }
+    // Commits somebody made on an earlier run's branch: the plan builds on
+    // them and the code goes on top of them (`kept_work`). Work this run
+    // has on a branch already is found by its checkpoint.
+    let coding_on = checkpoint.as_ref().is_some_and(|(_, b, _)| !b.is_empty());
+    let kept_work =
+        if coding_on || dep_run.is_some() || common::security_fixes::is_ticket(&msg.ticket_id) {
+            None
+        } else {
+            kept_work::find(state, msg, run_id, &github, &history).await?
+        };
+    if let Some(k) = &kept_work {
+        let note = msg.ticket_history_note.get_or_insert_default();
+        note.push_str(&k.note());
+    }
     // The cached plan is reused only when nothing that can change it has
     // changed: the ticket, what memory recalled (lessons), the history, and
     // the planner itself, and the team agents that review plans.
@@ -3911,9 +3926,10 @@ async fn run_passes(
         &context_hash,
         &memory_context,
         &format!(
-            "{}{}{approach_key}",
+            "{}{}{approach_key}{}",
             history.digest(),
-            common::run_questions::digest(&msg.answers)
+            common::run_questions::digest(&msg.answers),
+            kept_work.as_ref().map_or("", |k| k.head.as_str())
         ),
         &msg.team_instructions,
         &review_key,
@@ -3955,6 +3971,7 @@ async fn run_passes(
         && !msg.same_run()
         && !context_changed
         && dep_run.is_none()
+        && kept_work.is_none()
         && lookup
             .plan
             .as_ref()
@@ -5219,7 +5236,12 @@ async fn run_passes(
         .filter(|(pass, branch, _)| {
             can_skip_implement || (pass == "implement_started" && !branch.is_empty())
         })
-        .map(|(_, branch, _)| branch.clone());
+        .map(|(_, branch, _)| branch.clone())
+        .or_else(|| {
+            let here = kept_work.as_ref();
+            here.filter(|k| k.is_in(&msg.repo_owner, &msg.repo_name))
+                .map(|k| k.branch.clone())
+        });
     // A Retry still asks about a pull request somebody else opened for the
     // ticket since; a later step of the same run was told already.
     let ask_open_pr = kept_branch.is_none() || (!can_skip_implement && !msg.same_run());
@@ -6206,13 +6228,17 @@ false,
         // A retry that started over here (the earlier run worked in another
         // repo) keeps the ticket's branch already in this repo: commits an
         // earlier attempt made here are picked up, never reset or made twice.
-        let keep_own_branch = (same_run || retry_keeps_branch || retry_started_over)
-            && !skip_branch_reset
-            && ticket_update_pr.is_none()
-            && github
-                .get_ref(&msg.repo_owner, &msg.repo_name, &branch_name)
-                .await
-                .is_ok();
+        let on_kept_work = kept_work
+            .as_ref()
+            .is_some_and(|k| k.is_in(&msg.repo_owner, &msg.repo_name) && k.branch == branch_name);
+        let keep_own_branch =
+            (same_run || retry_keeps_branch || retry_started_over || on_kept_work)
+                && !skip_branch_reset
+                && ticket_update_pr.is_none()
+                && github
+                    .get_ref(&msg.repo_owner, &msg.repo_name, &branch_name)
+                    .await
+                    .is_ok();
         if ticket_update_pr.is_some() {
             // Progress note already posted; the branch keeps the PR's head.
         } else if keep_own_branch {
@@ -6631,6 +6657,26 @@ false,
                     repo_branches.push(b);
                     continue;
                 }
+                // The part whose branch holds somebody's commits goes on
+                // from them, as a later step goes on from this run's own.
+                if let Some(k) = kept_work
+                    .as_ref()
+                    .filter(|k| k.is_in(&repo_task.owner, &repo_task.name))
+                {
+                    save_repo_checkpoint(
+                        state,
+                        &msg.team_id,
+                        run_id,
+                        &repo_task.owner,
+                        &repo_task.name,
+                        "implement_started",
+                        &k.branch,
+                        usage,
+                    )
+                    .await;
+                    repo_branches.push(k.branch.clone());
+                    continue;
+                }
                 let (b, left) = resolve_run_branch(
                     &github,
                     &repo_task.owner,
@@ -6793,6 +6839,9 @@ false,
                 }
                 // Override msg repo for this iteration
                 let mut repo_msg = msg.clone();
+                repo_msg.retry_of_run |= kept_work
+                    .as_ref()
+                    .is_some_and(|k| k.is_in(&repo_task.owner, &repo_task.name));
                 repo_msg.repo_owner = repo_task.owner.clone();
                 repo_msg.repo_name = repo_task.name.clone();
 
@@ -10199,11 +10248,13 @@ async fn run_repo_pipeline(
     // an earlier run.
     // Only GitHub saying the branch isn't there counts as gone: a lookup
     // that fails for a while never resets the branch it protects.
-    let branch_there = own.is_some()
-        && msg.same_run()
-        && !recover::branch_missing(github, repo_owner, repo_name, branch_name).await;
+    // In the run's first step only `kept_work` has saved one: somebody's
+    // commits this run goes on from.
+    let later = msg.same_run() || own.is_some();
+    let branch_there =
+        own.is_some() && !recover::branch_missing(github, repo_owner, repo_name, branch_name).await;
     let kept_own = keeps_repo_branch(
-        msg.same_run(),
+        later,
         own.as_ref().map(|(p, _, _)| p.as_str()),
         branch_there,
     );

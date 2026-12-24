@@ -599,6 +599,12 @@ async fn retry(
     message: &Message,
     by: &str,
 ) -> Result<String, Refusal> {
+    if let Some(why) = super::run_answer::person_has(item) {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            &format!("{why} Your message is kept on the run."),
+        ));
+    }
     let mut ticket = super::api::retry_message(state, claims, item)
         .await
         .map_err(|code| refuse(code, "The run's ticket couldn't be read. Try again."))?;
@@ -634,7 +640,11 @@ async fn retry(
         .update_expression(
             "SET #status = :s, status_run_id = :sri, updated_at = :t, continued_run_id = :nr",
         )
-        .condition_expression("#status = :was")
+        .condition_expression(format!(
+            "#status = :was AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", attr(common::local_runs::store::TAKEN))
         .expression_attribute_names("#status", "status")
         .expression_attribute_values(":t", attr(&now))
         .expression_attribute_values(":nr", attr(&new_run_id))

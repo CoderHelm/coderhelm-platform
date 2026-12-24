@@ -2521,3 +2521,113 @@ fn cleanups_leave_what_a_person_has() {
         assert!(keeps().await);
     });
 }
+
+/// A run whose person left commits on its branch ended, and the ticket
+/// starts again without naming that run: after an answer, or a Retry of a
+/// run whose plan failed. `before` changes what the new run finds.
+async fn starts_again(before: impl FnOnce(&Replay, &str)) -> (Replay, String) {
+    let mut r = Replay::new().await;
+    let branch = r.given_back_by_branch(NOTED).await;
+    let ended = [("status", text("retried")), ("local_state", text(""))];
+    r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
+    before(&r, &branch);
+    r.taken = r.aws.store.sent().len();
+    r.run = ulid::Ulid::new().to_string();
+    (r, branch)
+}
+
+/// The new run plans with the person's commits in front of it, and its code
+/// goes on top of them, on the same branch.
+#[test]
+fn a_new_plan_builds_on_the_commits_a_person_left() {
+    deep(|| async {
+        let (mut r, branch) = starts_again(|_, _| {}).await;
+        r.step(r.ticket(Some(ANA))).await;
+        assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+        let ask = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
+        assert!(
+            ask.contains("## Work already on this run's branch"),
+            "{ask}"
+        );
+        assert!(ask.contains("src/cart/summary.ts"), "{ask}");
+        let next = r
+            .machine_ends_plan(&good_plan(), RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        assert!(r.brief(1).await.is_some(), "{}", r.whole_story());
+        assert_eq!(
+            r.row()["local_branch"],
+            json!(branch),
+            "{}",
+            r.whole_story()
+        );
+        assert_eq!(r.branches(), [branch.clone()], "{}", r.whole_story());
+        let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept.as_deref(), Some(NOTED), "{}", r.whole_story());
+    });
+}
+
+/// The same when the new plan has work in a second repository.
+#[test]
+fn a_plan_across_two_repositories_builds_on_the_commits_too() {
+    deep(|| async {
+        let (mut r, branch) = starts_again(|r, _| {
+            r.git.lock().unwrap().mail = Some(Box::new(Git::named("mail")));
+            r.aws.store.put(
+                "repos",
+                &[
+                    ("pk", json!(TEAM)),
+                    ("sk", json!("REPO#fernway/mail")),
+                    ("repo_name", json!("fernway/mail")),
+                    ("enabled", json!(true)),
+                ],
+            );
+        })
+        .await;
+        r.step(r.ticket(Some(ANA))).await;
+        let next = r
+            .machine_ends_plan(&plan_of_two(), RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        let brief = r.brief(1).await;
+        let brief = brief.unwrap_or_else(|| panic!("no code round\n{}", r.whole_story()));
+        assert_eq!(brief.parts.len(), 1, "{}", r.whole_story());
+        assert_eq!(r.branches(), [branch.clone()], "{}", r.whole_story());
+        let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept.as_deref(), Some(NOTED), "{}", r.whole_story());
+    });
+}
+
+/// The person still has the earlier run: a new one leaves their branch.
+#[test]
+fn a_branch_its_person_still_works_on_is_not_taken_up() {
+    deep(|| async {
+        let (r, _) = starts_again(|_, _| {}).await;
+        let rows = r.aws.store.rows("runs");
+        let earlier = rows[0]["run_id"].as_str().unwrap();
+        let theirs = [
+            ("status", text("needs_input")),
+            ("local_state", text("taken_over")),
+        ];
+        r.tables().set_run(TEAM, earlier, &theirs).await.unwrap();
+        r.step(r.ticket(Some(ANA))).await;
+        assert_eq!(r.row()["kept_branch"], Value::Null, "{}", r.whole_story());
+    });
+}
+
+/// The branch can't be read when the plan starts: the run stops there
+/// instead of planning without the person's commits.
+#[test]
+fn a_branch_that_cannot_be_read_stops_the_plan() {
+    deep(|| async {
+        let (r, _) = starts_again(|r, branch| {
+            let compared: &'static str =
+                Box::leak(format!("...{branch}?per_page=100&page=1").into_boxed_str());
+            r.git.lock().unwrap().refuses = Some(compared);
+        })
+        .await;
+        let step = crate::passes::orchestrate_ticket(&r.state, r.ticket(Some(ANA)));
+        assert!(Box::pin(step).await.is_err(), "{}", r.whole_story());
+        assert!(r.brief(PLAN_ROUND).await.is_none(), "{}", r.whole_story());
+    });
+}
