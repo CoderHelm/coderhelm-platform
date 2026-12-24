@@ -510,6 +510,7 @@ pub fn setup_screen(
     }
     let mut screen = Screen::new(&rs, found, !cfg.choices_seen, this_machine_slots());
     let mut clones: Vec<(String, PathBuf)> = Vec::new();
+    let mut mine = runner_api::own_mcp::OwnMcpInventory::default();
     if rs.own_mcp.on {
         clones = screen
             .found
@@ -528,6 +529,7 @@ pub fn setup_screen(
         screen = screen
             .with_mcp(&inv, &rs.mcp, &rs.own_mcp)
             .with_waiting(&waits);
+        mine = inv;
     }
     let given = crate::setup_steps::take_flags(args, &mut screen.choices)?;
     let mut asked_os = false;
@@ -589,6 +591,20 @@ pub fn setup_screen(
     };
     if let Err(why) = crate::own_mcp::keep_yes(&clones, &patch.mcp, &saved.mcp) {
         println!("{why}");
+    }
+    if asking {
+        for s in crate::own_mcp::need_sign_in(&mine, &saved.mcp, &rs.own_mcp) {
+            let a = ask(&format!(
+                "Sign in to {} so runs can use it? Your browser opens. [Y/n] ",
+                s.shown()
+            ));
+            let yes = a.is_empty() || a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes");
+            match yes.then(|| crate::own_mcp::sign_in_listed(&clones, &s)) {
+                Some(Ok(())) => println!("{}: signed in for runs.", s.name),
+                Some(Err(why)) => println!("{why} Runs go on without it until then."),
+                None => println!("Later: coderhelm settings mcp"),
+            }
+        }
     }
     // Each picked clone, as this machine's way to run its repo, unless
     // the person already chose one.

@@ -26,6 +26,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         "an empty folder of the runner's",
     ),
+    (
+        "own_mcp.rs",
+        "sign_in_here",
+        1,
+        "a folder of the runner's for one server's sign-in",
+    ),
     ("project.rs", "versions_on", 1, "NO_REPO"),
     ("repro.rs", "have_version", 1, "NO_REPO"),
     ("setup.rs", "mise", 1, "NO_REPO"),
