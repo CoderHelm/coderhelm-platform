@@ -4,11 +4,12 @@
 //! The maintenance tick finds the stores still to be moved, or changed by an
 //! older release since, and sends one small job for each. A run that needs a
 //! store before its job came moves it itself. Both hold the store's lock.
-//! A move that fails changes nothing: the old file stays in use for reading,
-//! and after [`MAX_TRIES`] CoderHelm's maintainers are alerted once.
+//! A move that fails changes nothing: the old file stays in use for reading.
+//! After [`memory_move::MAX_TRIES`] CoderHelm's maintainers are alerted, and
+//! it is tried once a day.
 
-use aws_sdk_dynamodb::types::AttributeValue;
 use common::claim::{self, Claim};
+use common::memory_move::{self, sk, Repo, Tries};
 use common::messages::{MemoryMoveMessage, WorkerMessage};
 use memory_store::{Place, Store, Trouble};
 use std::path::Path;
@@ -18,11 +19,8 @@ use tracing::{info, warn};
 use super::{lock, s3_sync};
 use crate::WorkerState;
 
-/// Tries a store gets, counted when they start: one that stops the whole
-/// process counts too.
-pub const MAX_TRIES: u32 = 3;
-/// A store given up on is tried again after this long.
-const TRIES_TTL_SECS: i64 = 30 * 24 * 3600;
+/// The maintainers are alerted about the same store again after this long.
+const ALERT_SECS: u64 = 30 * 24 * 3600;
 /// Jobs sent per look, and how often it looks.
 const SENT_PER_LOOK: usize = 20;
 const LOOK_EVERY_SECS: u64 = 600;
@@ -32,63 +30,24 @@ const JOB_SECS: u64 = 1800;
 /// until its job has said how long that is.
 const KEPT_SECS: u64 = 24 * 3600;
 
-/// Team, owner and repository.
-type Repo<'a> = (&'a str, &'a str, &'a str);
-
-fn sk(what: &str, (_, owner, name): Repo<'_>) -> String {
-    format!("MEMORYMOVE#{what}#{owner}/{name}")
-}
-
-fn num(item: Option<&std::collections::HashMap<String, AttributeValue>>) -> u32 {
-    item.and_then(|i| i.get("tries"))
-        .and_then(|v| v.as_n().ok())
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0)
-}
-
-/// Counts a try as it starts; false when the store has had its tries.
-async fn begin(state: &WorkerState, repo: Repo<'_>) -> bool {
-    let ttl = chrono::Utc::now().timestamp() + TRIES_TTL_SECS;
-    if tries(state, repo).await >= MAX_TRIES {
-        return false;
-    }
-    let sent = state
-        .dynamo
-        .update_item()
-        .table_name(&state.config.settings_table_name)
-        .key("pk", AttributeValue::S(repo.0.to_string()))
-        .key("sk", AttributeValue::S(sk("tries", repo)))
-        .update_expression("SET #t = :t ADD tries :one")
-        .expression_attribute_names("#t", "ttl")
-        .expression_attribute_values(":t", AttributeValue::N(ttl.to_string()))
-        .expression_attribute_values(":one", AttributeValue::N("1".into()))
-        .send()
-        .await;
-    if let Err(e) = sent {
-        warn!(error = %e, "Could not count a memory move");
-        return false;
-    }
-    true
-}
-
-/// Tries so far. A count past its time is none.
-async fn tries(state: &WorkerState, repo: Repo<'_>) -> u32 {
-    let r = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.settings_table_name)
-        .key("pk", AttributeValue::S(repo.0.to_string()))
-        .key("sk", AttributeValue::S(sk("tries", repo)))
-        .send()
-        .await;
-    num(r.ok().as_ref().and_then(|r| r.item()))
+/// Counts a try as it starts, so one that stops the whole process counts
+/// too. Returns the count before it; none when it isn't time for a try.
+async fn begin(state: &WorkerState, repo: Repo<'_>) -> Option<Tries> {
+    let (dynamo, table) = (&state.dynamo, &state.config.settings_table_name);
+    let now = chrono::Utc::now().timestamp();
+    let before = memory_move::tries(dynamo, table, repo).await;
+    let this = Tries {
+        count: before.count + 1,
+        last: now,
+    };
+    let go = before.may_try(now) && memory_move::keep(dynamo, table, repo, this).await;
+    go.then_some(before)
 }
 
 /// Alerts the maintainers about a store that had its tries, once.
 async fn give_up(state: &WorkerState, repo: Repo<'_>, why: &str) {
     let table = &state.config.settings_table_name;
-    let secs = TRIES_TTL_SECS as u64;
-    let won = claim::claim(&state.dynamo, table, repo.0, &sk("alert", repo), secs).await;
+    let won = claim::claim(&state.dynamo, table, repo.0, &sk("alert", repo), ALERT_SECS).await;
     if matches!(won, Claim::Won) {
         let text = format!(
             "The team memory of {}/{} could not be moved to the new engine: {why}",
@@ -107,9 +66,9 @@ pub async fn settle(
     dir: &Path,
     since: Instant,
 ) -> bool {
-    if !begin(state, repo).await {
+    let Some(before) = begin(state, repo).await else {
         return false;
-    }
+    };
     let done = place.settle(dir, since).await;
     s3_sync::cleanup_local(dir);
     match done {
@@ -129,7 +88,9 @@ pub async fn settle(
                 "Team memory moved"
             );
             let table = &state.config.settings_table_name;
-            claim::release(&state.dynamo, table, repo.0, &sk("tries", repo)).await;
+            for what in ["tries", "alert"] {
+                claim::release(&state.dynamo, table, repo.0, &sk(what, repo)).await;
+            }
             true
         }
         Err(e) => {
@@ -139,7 +100,10 @@ pub async fn settle(
                 error = %e,
                 "Team memory not moved; the old file stays in use"
             );
-            if tries(state, repo).await >= MAX_TRIES {
+            if e.passes() {
+                let table = &state.config.settings_table_name;
+                memory_move::keep(&state.dynamo, table, repo, before).await;
+            } else if before.count + 1 >= memory_move::MAX_TRIES {
                 give_up(state, repo, &e.to_string()).await;
             }
             false
@@ -157,9 +121,12 @@ pub async fn open(
     since: Instant,
 ) -> Result<Store, Trouble> {
     match place.open(dir).await {
-        Err(Trouble::Behind) if settle(state, place, repo, dir, since).await => {
-            place.open(dir).await
-        }
+        Err(Trouble::Behind) => {}
+        r => return r,
+    }
+    settle(state, place, repo, dir, since).await;
+    // Also when that failed: somebody else may have moved it in between.
+    match place.open(dir).await {
         // What was learned still helps the run; what the run learns can't be
         // saved.
         Err(Trouble::Behind) => place.open_to_read(dir).await,
@@ -249,11 +216,16 @@ pub(super) async fn look(state: &WorkerState) -> usize {
                 return sent;
             }
             let repo = (team.as_str(), d.owner.as_str(), d.repo.as_str());
-            if d.now && tries(state, repo).await >= MAX_TRIES {
+            if d.now {
+                let tries = memory_move::tries(&state.dynamo, table, repo).await;
                 // Its last try may have stopped the process before it could
                 // say so.
-                give_up(state, repo, "every try failed").await;
-                continue;
+                if tries.stuck() {
+                    give_up(state, repo, "every try failed").await;
+                }
+                if !tries.may_try(chrono::Utc::now().timestamp()) {
+                    continue;
+                }
             }
             let (what, secs) = if d.now {
                 ("job", JOB_SECS)

@@ -1,9 +1,10 @@
 //! Team memory moving out of an older release's file, with real stores of
 //! both engines and the AWS stand-in. Every learning here is invented.
 
-use super::moving::{self, MAX_TRIES};
+use super::moving;
 use super::s3_sync;
 use crate::fake_aws::{self, Store as Aws};
+use common::memory_move::{self, Tries, AGAIN_SECS, MAX_TRIES};
 use common::messages::MemoryMoveMessage;
 use memory_store::{open_files, Place, Store, Trouble};
 use mentedb_core::memory::{MemoryNode, MemoryType};
@@ -110,6 +111,19 @@ impl World {
             repo_name: self.repo.clone(),
         };
         moving::run(&self.state, &msg).await;
+    }
+
+    async fn tries(&self) -> Tries {
+        let repo = ("t1", "acme", self.repo.as_str());
+        memory_move::tries(&self.state.dynamo, "settings", repo).await
+    }
+
+    /// Lets `secs` go by since the last try.
+    async fn wait(&self, secs: i64) {
+        let mut t = self.tries().await;
+        t.last -= secs;
+        let repo = ("t1", "acme", self.repo.as_str());
+        assert!(memory_move::keep(&self.state.dynamo, "settings", repo, t).await);
     }
 
     /// The learnings this release reads: text and tags by id.
@@ -336,6 +350,122 @@ async fn a_store_that_cannot_be_moved_stays_as_it_was_and_is_told_once() {
     w.aws.fail_puts(None);
     assert!(matches!(s.save().await, Err(Trouble::Behind)));
     assert_eq!(w.file(&w.place().key()), None);
+}
+
+#[tokio::test]
+async fn a_store_that_had_its_tries_is_tried_again_each_day() {
+    let w = world().await;
+    teach(&w, &["Run make lint before pushing."]);
+    w.aws.fail_puts(Some("memory-v2.tar.gz"));
+    for _ in 0..MAX_TRIES {
+        w.job().await;
+    }
+    w.aws.fail_puts(None);
+    w.wait(AGAIN_SECS - 60).await;
+    w.job().await;
+    assert_eq!(w.file(&w.place().key()), None, "not a day yet");
+    // A day after, and what the run learns is kept from then on.
+    w.wait(60).await;
+    let (dir, repo) = (scratch("run"), ("t1", "acme", w.repo.as_str()));
+    let s = moving::open(&w.state, &w.place(), repo, &dir.0, Instant::now())
+        .await
+        .unwrap();
+    s.db.store(node("Use tabs in the Makefile.", w.vector()))
+        .unwrap();
+    s.save().await.unwrap();
+    assert_eq!(w.learnings().await.len(), 2);
+    assert_eq!(w.tries().await, Tries::default());
+}
+
+#[tokio::test]
+async fn a_short_fault_of_the_bucket_and_a_count_past_its_time_are_no_tries() {
+    let w = world().await;
+    teach(&w, &["Run make lint before pushing."]);
+    w.aws.slow_down_puts("memory-v2.tar.gz");
+    for _ in 0..=MAX_TRIES {
+        w.job().await;
+        assert_eq!(w.tries().await.count, 0);
+    }
+    w.aws.fail_puts(None);
+    // DynamoDB deletes a row some time after its `ttl`, not at once.
+    w.aws.put(
+        "settings",
+        &[
+            ("pk", serde_json::json!("t1")),
+            (
+                "sk",
+                serde_json::json!(format!("MEMORYMOVE#tries#acme/{}", w.repo)),
+            ),
+            ("tries", serde_json::json!(MAX_TRIES)),
+            (
+                "tried_at",
+                serde_json::json!(chrono::Utc::now().timestamp()),
+            ),
+            ("ttl", serde_json::json!(1)),
+        ],
+    );
+    w.job().await;
+    assert!(w.file(&w.place().key()).is_some());
+}
+
+/// Newer learnings worded like an older one go ahead of it in this engine.
+/// That is no reason to keep a whole store from being moved.
+#[tokio::test]
+async fn a_small_store_with_many_alike_is_moved() {
+    let w = world().await;
+    let base = vector(9_999);
+    w.old_server(|db| {
+        for i in 0..8u64 {
+            let x = vector(i as usize);
+            let v = (0..64).map(|k| base[k] + x[k] * 0.05).collect();
+            let mut n = old_node(&format!("Deploy step word{i}q."), unit(v));
+            n.created_at = now() - (8 - i) * 60_000_000;
+            db.store(n).unwrap();
+        }
+    });
+    assert_eq!(w.old_learnings().len(), 8, "none was taken for a repeat");
+    let done = w.settle().await.unwrap();
+    assert_eq!((done.what, done.learnings), ("moved", 8));
+    let (was, is, _) = done.findable;
+    assert!(is < was, "{is} of {was}: nothing tested");
+    assert_eq!(w.learnings().await.len(), 8);
+}
+
+/// This engine leaves out what it can't read when it converts a file. A
+/// learning left out must not count as one somebody deleted.
+#[tokio::test]
+async fn a_learning_the_old_file_can_no_longer_read_is_not_deleted_here() {
+    let w = world().await;
+    let ids = teach(&w, &["Goes bad.", "Stays."]);
+    w.settle().await.unwrap();
+    teach(&w, &["Learned on the old one."]);
+    let dir = scratch("damage");
+    let key = w.place().old_key();
+    tar::Archive::new(flate2::read::GzDecoder::new(&w.file(&key).unwrap()[..]))
+        .unpack(&dir.0)
+        .unwrap();
+    let pages = dir.0.join("pages.db");
+    let mut b = std::fs::read(&pages).unwrap();
+    let text = b"Goes bad.";
+    let at: Vec<usize> = (0..b.len() - text.len())
+        .filter(|&i| b[i..].starts_with(text))
+        .collect();
+    assert!(!at.is_empty());
+    for i in at {
+        b[i] ^= 0xff;
+    }
+    std::fs::write(&pages, b).unwrap();
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    tar.append_dir_all(".", &dir.0).unwrap();
+    let body = tar.into_inner().unwrap().finish().unwrap();
+    w.aws.put_object("bucket", &key, body);
+
+    let was = w.file(&w.place().key());
+    let e = w.settle().await.unwrap_err();
+    assert!(matches!(e, Trouble::Failed(_)) && !e.passes(), "{e}");
+    assert_eq!(w.file(&w.place().key()), was);
+    assert!(w.learnings().await.contains_key(&ids[0]));
 }
 
 #[tokio::test]

@@ -301,6 +301,9 @@ fn cleanup(dir: &PathBuf) {
     }
 }
 
+/// Said while a store waits for its next try (`common::memory_move`).
+const NOT_MOVED: &str = "CoderHelm couldn't update this repo's memory yet, so it can be read but not changed. It tries again once a day.";
+
 /// What a person is told when their change could not be made, by why.
 fn not_changed(e: &Trouble) -> (StatusCode, String) {
     match e {
@@ -312,7 +315,7 @@ fn not_changed(e: &Trouble) -> (StatusCode, String) {
             StatusCode::CONFLICT,
             "This repo's memory changed at the same moment. Try again.".into(),
         ),
-        Trouble::Failed(e) => (
+        Trouble::Unreachable(e) | Trouble::Failed(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Couldn't change the repository's memory: {e}"),
         ),
@@ -625,7 +628,15 @@ where
     cleanup(&local_dir(team_id, owner, name));
     // Asked once the lock is free: the worker takes it.
     if behind {
-        ask_for_move(state, team_id, owner, name).await;
+        let repo = (team_id, owner, name);
+        let table = &state.config.settings_table_name;
+        let tries = common::memory_move::tries(&state.dynamo, table, repo).await;
+        if tries.may_try(chrono::Utc::now().timestamp()) {
+            ask_for_move(state, team_id, owner, name).await;
+        }
+        if tries.stuck() {
+            return Err((StatusCode::CONFLICT, NOT_MOVED.into()));
+        }
     }
     result
 }
@@ -1807,6 +1818,25 @@ mod move_tests {
         assert_eq!(r.listed().await, want);
         // The older release's file has the same, so nothing is taken over.
         assert_eq!(r.worker_moves_it().await.what, "nothing");
+    }
+
+    #[tokio::test]
+    async fn a_store_that_waits_for_its_daily_try_is_told_as_it_is() {
+        let r = Repo::new().await;
+        let ids = r.older_release(&["Goes."]);
+        let repo = ("t1", "acme", r.repo.as_str());
+        let now = chrono::Utc::now().timestamp();
+        for (last, asked) in [(now, 0), (now - common::memory_move::AGAIN_SECS, 1)] {
+            let t = common::memory_move::Tries {
+                count: common::memory_move::MAX_TRIES,
+                last,
+            };
+            assert!(common::memory_move::keep(&r.state.dynamo, "settings", repo, t).await);
+            let (code, text) = r.delete(&ids[0]).await.unwrap_err();
+            assert_eq!((code, text.as_str()), (StatusCode::CONFLICT, NOT_MOVED));
+            assert_eq!(r.fake.store.sent().len(), asked);
+        }
+        assert_eq!(r.listed().await.len(), 1, "still readable");
     }
 
     #[tokio::test]

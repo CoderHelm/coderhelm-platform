@@ -61,7 +61,7 @@ pub struct Store {
     /// Puts so far: each object's ETag is the number of its put.
     puts: std::sync::atomic::AtomicUsize,
     /// Keys whose puts fail (a server error).
-    failing_puts: Mutex<Vec<String>>,
+    failing_puts: Mutex<Vec<(String, StatusCode)>>,
     /// Every DynamoDB call as IAM authorizes it: `(action, resource)`, the
     /// resource being the table's name, or `table/index/name` for a query of
     /// an index (a transaction is one action per item it writes).
@@ -108,6 +108,8 @@ pub struct S3Object {
     pub content_type: String,
     pub content_encoding: String,
     pub etag: String,
+    /// The version the bucket gave this put.
+    pub version: String,
     /// When it was written (unix seconds).
     pub at: i64,
 }
@@ -138,20 +140,23 @@ impl Store {
 
     /// Keeps an object in the S3 stand-in, as a put would.
     pub fn put_object(&self, bucket: &str, key: &str, body: Vec<u8>) {
+        let (etag, version) = self.next_put();
         self.objects.lock().unwrap().insert(
             format!("/{bucket}/{key}"),
             S3Object {
                 body,
-                etag: self.next_etag(),
+                etag,
+                version,
                 at: chrono::Utc::now().timestamp(),
                 ..Default::default()
             },
         );
     }
 
-    fn next_etag(&self) -> String {
+    /// The ETag and the version of the next put.
+    fn next_put(&self) -> (String, String) {
         let n = self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        format!("\"{n}\"")
+        (format!("\"{n}\""), format!("v{n}"))
     }
 
     /// Makes an object as old as if it was written at `at` (unix seconds).
@@ -171,7 +176,15 @@ impl Store {
     /// error), or none again.
     #[allow(dead_code)]
     pub fn fail_puts(&self, key: Option<&str>) {
-        *self.failing_puts.lock().unwrap() = key.map(str::to_string).into_iter().collect();
+        let k = key.map(|k| (k.to_string(), StatusCode::NOT_IMPLEMENTED));
+        *self.failing_puts.lock().unwrap() = k.into_iter().collect();
+    }
+
+    /// The same for as long as S3 has no time for them.
+    #[allow(dead_code)]
+    pub fn slow_down_puts(&self, key: &str) {
+        let k = (key.to_string(), StatusCode::SERVICE_UNAVAILABLE);
+        *self.failing_puts.lock().unwrap() = vec![k];
     }
 
     /// `GET /bucket?list-type=2&prefix=...`: every object, one page.
@@ -524,8 +537,8 @@ async fn handle(
                 .to_string()
         };
         let failing = store.failing_puts.lock().unwrap().clone();
-        if failing.iter().any(|k| s3_path.ends_with(k)) {
-            return StatusCode::NOT_IMPLEMENTED.into_response();
+        if let Some((_, status)) = failing.iter().find(|(k, _)| s3_path.ends_with(k)) {
+            return status.into_response();
         }
         let mut objects = store.objects.lock().unwrap();
         // A put that names what it replaces is refused when that isn't there.
@@ -543,7 +556,7 @@ async fn handle(
             )
                 .into_response();
         }
-        let etag = store.next_etag();
+        let (etag, version) = store.next_put();
         objects.insert(
             s3_path.clone(),
             S3Object {
@@ -551,10 +564,12 @@ async fn handle(
                 content_type: h("content-type"),
                 content_encoding: h("content-encoding"),
                 etag: etag.clone(),
+                version: version.clone(),
                 at: chrono::Utc::now().timestamp(),
             },
         );
-        return (StatusCode::OK, [("etag", etag)], "").into_response();
+        let hs = [("etag", etag), ("x-amz-version-id", version)];
+        return (StatusCode::OK, hs, "").into_response();
     }
     if target.is_empty() && method == Method::DELETE {
         store.objects.lock().unwrap().remove(&s3_path);
@@ -598,6 +613,9 @@ async fn handle(
         hs.insert("content-length", o.body.len().to_string().parse().unwrap());
         if !o.etag.is_empty() {
             hs.insert("etag", o.etag.parse().unwrap());
+        }
+        if !o.version.is_empty() {
+            hs.insert("x-amz-version-id", o.version.parse().unwrap());
         }
         if !o.content_type.is_empty() {
             hs.insert("content-type", o.content_type.parse().unwrap());

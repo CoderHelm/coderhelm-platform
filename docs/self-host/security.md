@@ -233,7 +233,7 @@ A hardened install can roll back only to releases that know the boundary. A rele
 
 ### Rolling back and team memory
 
-Each repository's team memory is one file in the data bucket, `<team>/teams/<owner>/<repo>/memory-v2.tar.gz`. Older releases read and write `memory.tar.gz` beside it. CoderHelm moves each one over by itself after the update, checks that every learning is the same, and leaves the older file as it was.
+Each repository's team memory is one file in the data bucket, `<team>/teams/<owner>/<repo>/memory-v2.tar.gz`. Older releases read and write `memory.tar.gz` beside it. CoderHelm moves each one over by itself after the update, checks that every learning is the same, and leaves the older file as it was. If one can't be moved, runs and the Memory page still read it, but it can't be changed and what runs learn isn't kept. CoderHelm tries it again every day.
 
 - **Rolling back within 30 days:** the older release has every learning from before the move, and what you deleted or edited since stays deleted or edited. What was learned since the move waits in the new file.
 - **Updating again:** what the older release learned, edited or deleted is taken over into the new file.

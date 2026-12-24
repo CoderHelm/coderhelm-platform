@@ -106,43 +106,70 @@ pub(crate) fn list_v1(db: &mentedb_v1::MenteDb) -> Res<List> {
         .collect()
 }
 
-/// Of at most [`SAMPLE`] learnings spread over `of`, how many a search with
-/// their own vector returns among five, and how many were looked for.
-macro_rules! findable {
+/// What searches find of a store.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Found {
+    /// Learnings a search with their own vector returns among five.
+    pub near: usize,
+    /// The same among [`FAR`]: whether the index has them at all, however
+    /// many others are worded like them.
+    pub far: usize,
+    /// Learnings looked for: at most [`SAMPLE`], spread over all.
+    pub of: usize,
+}
+
+const FAR: usize = 100;
+
+macro_rules! found {
     ($db:expr, $of:expr, $id:ty) => {{
         let step = $of.len().div_ceil(SAMPLE).max(1);
         let now = chrono::Utc::now().timestamp_micros() as u64;
-        let (mut found, mut of) = (0usize, 0usize);
+        let mut found = Found::default();
         for id in $of.keys().step_by(step) {
             let id: $id = id.parse().map_err(text)?;
             let n = $db.get_memory(id).map_err(text)?;
             if n.embedding.is_empty() || n.valid_until.is_some() {
                 continue;
             }
-            of += 1;
-            let hits = $db
-                .recall_hybrid_at(&n.embedding, None, 5, now, None, None, None)
-                .map_err(text)?;
-            found += hits.iter().any(|h| h.0 == id) as usize;
+            let among = |k: usize| -> Res<bool> {
+                let hits = $db.recall_hybrid_at(&n.embedding, None, k, now, None, None, None);
+                Ok(hits.map_err(text)?.iter().any(|h| h.0 == id))
+            };
+            found.of += 1;
+            if among(5)? {
+                found.near += 1;
+                found.far += 1;
+            } else if among(FAR)? {
+                found.far += 1;
+            }
         }
-        (found, of)
+        found
     }};
+}
+
+/// The learnings the old engine reads in its files. One it can't read is an
+/// error.
+pub(crate) fn read_v1(dir: &Path) -> Res<List> {
+    let db = open_v1(dir)?;
+    let l = list_v1(&db)?;
+    db.close().map_err(text)?;
+    Ok(l)
 }
 
 /// What the old engine reads in a store: its learnings, and how many of a
 /// sample it finds.
-pub(crate) fn look_v1(dir: &Path) -> Res<(List, (usize, usize))> {
+pub(crate) fn look_v1(dir: &Path) -> Res<(List, Found)> {
     let db = open_v1(dir)?;
     let l = list_v1(&db)?;
-    let f = findable!(db, l, mentedb_core_v1::types::MemoryId);
+    let f = found!(db, l, mentedb_core_v1::types::MemoryId);
     db.close().map_err(text)?;
     Ok((l, f))
 }
 
-pub(crate) fn look(dir: &Path) -> Res<(List, (usize, usize))> {
+pub(crate) fn look(dir: &Path) -> Res<(List, Found)> {
     let db = open(dir).map_err(text)?;
     let l = list(&db)?;
-    let f = findable!(db, l, mentedb_core::types::MemoryId);
+    let f = found!(db, l, mentedb_core::types::MemoryId);
     db.close().map_err(text)?;
     Ok((l, f))
 }

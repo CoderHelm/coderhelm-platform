@@ -87,8 +87,8 @@ tokio-stream = "0.1"
 
 # MenteDB (agent memory browsing)
 memory-store = { path = "../memory-store" }
-mentedb = "=0.50.2"
-mentedb-core = "=0.50.2"
+mentedb = "=0.53.0"
+mentedb-core = "=0.53.0"
 flate2 = "1"
 tar = "0.4"
 

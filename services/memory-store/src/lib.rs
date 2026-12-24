@@ -18,6 +18,7 @@
 pub mod carry;
 pub mod engine;
 
+use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::Client;
 use carry::List;
 use engine::Res;
@@ -26,6 +27,7 @@ use mentedb_core::MemoryNode;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tracing::warn;
 
 pub use engine::open as open_files;
 
@@ -45,7 +47,16 @@ pub enum Trouble {
     Behind,
     /// Somebody else saved in between; nothing was written.
     Changed,
+    /// The bucket didn't answer just now.
+    Unreachable(String),
     Failed(String),
+}
+
+impl Trouble {
+    /// Says nothing about the store itself: the next try can go through.
+    pub fn passes(&self) -> bool {
+        matches!(self, Trouble::Changed | Trouble::Unreachable(_))
+    }
 }
 
 impl std::fmt::Display for Trouble {
@@ -53,7 +64,7 @@ impl std::fmt::Display for Trouble {
         match self {
             Trouble::Behind => write!(f, "the old file has changes that were not taken over yet"),
             Trouble::Changed => write!(f, "the store was saved by somebody else in between"),
-            Trouble::Failed(e) => write!(f, "{e}"),
+            Trouble::Unreachable(e) | Trouble::Failed(e) => write!(f, "{e}"),
         }
     }
 }
@@ -118,7 +129,8 @@ pub struct Settled {
     /// `nothing`, `moved` or `carried`.
     pub what: &'static str,
     pub learnings: usize,
-    /// Found by their own vector before and after, of how many looked for.
+    /// Found among five by their own vector before and after, of how many
+    /// looked for.
     pub findable: (usize, usize, usize),
     pub added: usize,
     pub taken: usize,
@@ -183,7 +195,7 @@ impl Place {
             .body
             .collect()
             .await
-            .map_err(|e| Trouble::Failed(format!("read {key}: {e}")))?;
+            .map_err(|e| Trouble::Unreachable(format!("read {key}: {e}")))?;
         Ok(Some(Got {
             body: body.to_vec(),
             etag,
@@ -433,12 +445,23 @@ impl Store {
     }
 }
 
-fn failed<E>(what: &str, key: &str, e: E) -> Trouble
+fn failed<E>(what: &str, key: &str, e: SdkError<E>) -> Trouble
 where
     E: std::error::Error + Send + Sync + 'static,
 {
+    let passes = match &e {
+        SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) => true,
+        e => e
+            .raw_response()
+            .is_some_and(|r| matches!(r.status().as_u16(), 429 | 500 | 502 | 503 | 504)),
+    };
     let shown = aws_sdk_s3::error::DisplayErrorContext(&e);
-    Trouble::Failed(format!("{what} {key}: {shown}"))
+    let text = format!("{what} {key}: {shown}");
+    if passes {
+        Trouble::Unreachable(text)
+    } else {
+        Trouble::Failed(text)
+    }
 }
 
 fn id_of(id: &str) -> Res<mentedb_core::types::MemoryId> {
@@ -468,18 +491,27 @@ fn move_over(dir: &Path, old: Got) -> Result<(Settled, Vec<u8>), Trouble> {
     engine::convert(&b)?;
     let (after, found_after) = engine::look(&b)?;
     same(&before, &after)?;
-    // Every learning is compared up to 5,000 of them; above that a search
-    // may miss a few, and not the same few in a new index.
-    if found_after.0 + found_after.1 / 10 < found_before.0 {
+    // Every learning is there. This engine puts the newer of two alike first,
+    // so an older one can miss the first five in a store that is whole; only
+    // an index that doesn't work is a reason to stop.
+    if found_after.far * 2 < found_before.far {
         return Err(Trouble::Failed(format!(
-            "fewer learnings are found than before: {} then {} of {}",
-            found_before.0, found_after.0, found_after.1
+            "the new search index doesn't work: it finds {} of {}, the old one {}",
+            found_after.far, found_after.of, found_before.far
         )));
+    }
+    if found_after.near < found_before.near {
+        warn!(
+            before = found_before.near,
+            after = found_after.near,
+            of = found_after.of,
+            "Fewer learnings are among the first five for their own vector than before the move"
+        );
     }
     let done = Settled {
         what: "moved",
         learnings: after.len(),
-        findable: (found_before.0, found_after.0, found_after.1),
+        findable: (found_before.near, found_after.near, found_after.of),
         ..Default::default()
     };
     Note::new(&old.version, before).write(&b)?;
@@ -507,9 +539,14 @@ fn same(before: &List, after: &List) -> Res<()> {
 fn take_over(dir: &Path, old: Got, noted: Note) -> Result<(Settled, Vec<u8>), Trouble> {
     let (a, b) = (dir.join("old"), dir.join("new"));
     engine::unpack(&old.body, &a)?;
+    let told = engine::read_v1(&a)?;
+    engine::unpack(&old.body, &a)?;
     engine::convert(&a)?;
     let from = open_db(&a)?;
     let theirs = engine::list(&from)?;
+    // Converting leaves out what it can't read. Missing here, that would
+    // count as deleted there.
+    same(&told, &theirs)?;
     // As given: a changed learning replaces the one with its id, whatever
     // else is worded like it.
     let db = engine::open_exact(&b)?;

@@ -6,8 +6,8 @@ license.workspace = true
 
 [dependencies]
 # Pinned: a store opened by one version can't be opened by an older one.
-mentedb = "=0.50.2"
-mentedb-core = "=0.50.2"
+mentedb = "=0.53.0"
+mentedb-core = "=0.53.0"
 # The engine that writes the old copy of a store, for as long as old copies
 # are kept (`Place::retire`).
 mentedb-v1 = { package = "mentedb", version = "=0.41.0" }
