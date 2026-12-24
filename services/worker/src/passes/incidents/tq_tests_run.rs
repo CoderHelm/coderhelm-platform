@@ -201,7 +201,7 @@ fn the_runs_have_a_step_of_their_own_and_run_first_in_it() {
         .find("habits_check::run_owed(&work, || remaining_secs(start)).await;")
         .expect("the owed runs run in the step");
     let first_check = src
-        .find("hand_off_unless_time_for!(\n        proof,")
+        .find("hand_off_unless_time_for!(\n            proof,")
         .expect("the proof check");
     assert!(owed < first_check);
     let check = include_str!("../habits_check.rs");

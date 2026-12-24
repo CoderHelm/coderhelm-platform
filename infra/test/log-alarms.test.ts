@@ -64,6 +64,15 @@ function isShareOfTraffic(p: any, traffic: RegExp) {
   assert.ok(str(p.AlarmActions).includes("AlertTopic"), "the alerts topic");
 }
 
+test("every alarm tells the alerts topic when it starts and when it is over", () => {
+  const alarms = Object.values(monitoring().findResources("AWS::CloudWatch::Alarm")).map((a: any) => a.Properties);
+  assert.ok(alarms.length > 10, `${alarms.length} alarms`);
+  for (const p of alarms) {
+    assert.ok(str(p.AlarmActions ?? []).includes("AlertTopic"), `${p.AlarmName} starts`);
+    assert.deepEqual(p.OKActions, p.AlarmActions, `${p.AlarmName} is over`);
+  }
+});
+
 test("every service's ERROR lines alarm as a share of its invocations", () => {
   for (const name of ["gateway", "worker", "streaming", "updater"]) {
     const p = alarm(`coderhelm-prod-${name}-error-lines`);

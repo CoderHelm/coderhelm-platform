@@ -58,6 +58,13 @@ export class MonitoringStack extends cdk.Stack {
     const alertTopic = new sns.Topic(this, "AlertTopic", {
       topicName: `${prefix}-alerts`,
     });
+    // Every alarm says when it starts and when it is over: whoever reads the
+    // topic by email has no other way to see that a problem has passed.
+    const tell = (alarm: cloudwatch.Alarm) => {
+      const topic = new actions.SnsAction(alertTopic);
+      alarm.addAlarmAction(topic);
+      alarm.addOkAction(topic);
+    };
 
     // Gateway error alarm
     const gatewayErrors = props.gatewayFunction.metricErrors({
@@ -69,7 +76,7 @@ export class MonitoringStack extends cdk.Stack {
       evaluationPeriods: 2,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
-    gatewayAlarm.addAlarmAction(new actions.SnsAction(alertTopic));
+    tell(gatewayAlarm);
 
     // Worker error alarm
     const workerErrors = props.workerFunction.metricErrors({
@@ -81,7 +88,7 @@ export class MonitoringStack extends cdk.Stack {
       evaluationPeriods: 2,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
-    workerAlarm.addAlarmAction(new actions.SnsAction(alertTopic));
+    tell(workerAlarm);
 
     // DLQ depth alarm (messages failing repeatedly)
     const dlqAlarm = new cloudwatch.Alarm(this, "DlqAlarm", {
@@ -96,7 +103,7 @@ export class MonitoringStack extends cdk.Stack {
       evaluationPeriods: 1,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
-    dlqAlarm.addAlarmAction(new actions.SnsAction(alertTopic));
+    tell(dlqAlarm);
 
     // Reviews that didn't finish (a model or GitHub service error). Every
     // failed attempt is counted; an alarm fires when every retry of one failed
@@ -129,7 +136,7 @@ export class MonitoringStack extends cdk.Stack {
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
-    reviewGaveUpAlarm.addAlarmAction(new actions.SnsAction(alertTopic));
+    tell(reviewGaveUpAlarm);
     // The hosted side of hybrid: CoderHelm couldn't sign a relayed event or
     // an answer (KMS refused or failed). Installs that pin CoderHelm's keys
     // refuse unsigned messages, so this stops hybrid traffic until fixed.
@@ -153,7 +160,7 @@ export class MonitoringStack extends cdk.Stack {
         comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
       });
-      signAlarm.addAlarmAction(new actions.SnsAction(alertTopic));
+      tell(signAlarm);
     }
     // Many failed attempts in a short window: the model API (or GitHub) is
     // failing for reviews broadly, even while retries are still running.
@@ -166,7 +173,7 @@ export class MonitoringStack extends cdk.Stack {
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
-    reviewFailedAlarm.addAlarmAction(new actions.SnsAction(alertTopic));
+    tell(reviewFailedAlarm);
     // Each PR the stuck-review sweep picks up, and each job any pass sent
     // again after a transient model error.
     const sweepRequeuedMetric = new logs.MetricFilter(this, "ReviewSweepRequeuedFilter", {
@@ -210,7 +217,7 @@ export class MonitoringStack extends cdk.Stack {
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
-    unaskedAlarm.addAlarmAction(new actions.SnsAction(alertTopic));
+    tell(unaskedAlarm);
     // Each hourly check that found a team which records deploys most days
     // with none recorded for two days while its bots kept working
     // (services/common/src/deploy_stats.rs, `health`). The worker reads the
@@ -232,7 +239,7 @@ export class MonitoringStack extends cdk.Stack {
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
-    deploysStalledAlarm.addAlarmAction(new actions.SnsAction(alertTopic));
+    tell(deploysStalledAlarm);
     const modelRequeuedMetric = new logs.MetricFilter(this, "ModelErrorRequeuedFilter", {
       logGroup: workerLogs,
       filterPattern: logs.FilterPattern.literal('"model_error_requeued"'),
@@ -264,7 +271,7 @@ export class MonitoringStack extends cdk.Stack {
         ["HybridNameParkedAlarm", "hybrid-name-parked", "A CoderHelm address was parked by the name check", parked],
         ["HybridNameUnknownRecordAlarm", "hybrid-name-unknown-record", "A record in the CoderHelm address zone that CoderHelm didn't write", unknown],
       ] as const) {
-        new cloudwatch.Alarm(this, id, {
+        tell(new cloudwatch.Alarm(this, id, {
           alarmName: `${prefix}-${name}`,
           alarmDescription: description,
           metric,
@@ -272,7 +279,7 @@ export class MonitoringStack extends cdk.Stack {
           evaluationPeriods: 1,
           comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
           treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        }).addAlarmAction(new actions.SnsAction(alertTopic));
+        }));
       }
     }
 
@@ -299,7 +306,7 @@ export class MonitoringStack extends cdk.Stack {
         comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
       });
-      alarm.addAlarmAction(new actions.SnsAction(alertTopic));
+      tell(alarm);
       return alarm;
     };
     // The Rust services log JSON (tracing, `level` at the top); the Python

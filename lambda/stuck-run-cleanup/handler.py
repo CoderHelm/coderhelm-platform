@@ -564,7 +564,9 @@ def pending_landing(run):
         return None
     if not isinstance(landing, dict) or not landing.get("upload_key"):
         return None
-    if _epoch(run.get("local_round")) != landing.get("round"):
+    # An earlier round's work comes back when its machine didn't check it
+    # again (`cloud` says why).
+    if _epoch(run.get("local_round")) != landing.get("round") and not landing.get("cloud"):
         return None
     return landing
 

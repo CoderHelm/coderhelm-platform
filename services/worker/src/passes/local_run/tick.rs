@@ -125,6 +125,13 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
                 Some(p) => lapse_wait_secs(&p.local_runs),
                 None => 600,
             };
+            // Only checks are left, and nobody's work waits on the machine.
+            let only_checks =
+                super::check_there::first_landing(&t, &m.team_id, &m.run_id, m.round).await;
+            let lapse = match only_checks {
+                Some(_) => lapse.min(super::check_there::WAIT_SECS),
+                None => lapse,
+            };
             match decide(&rec, work.as_ref(), *epoch, m.round, lapse, now()) {
                 Due::Drop => {}
                 Due::Later(secs) => {
@@ -142,7 +149,7 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
 /// Whether the run may go to the cloud for this reason. One its person took
 /// over stays with them, also when the move was decided before they did;
 /// only somebody's own choice of the cloud moves it.
-fn may_move(rec: &RunRecord, reason: RouteReason) -> bool {
+pub(super) fn may_move(rec: &RunRecord, reason: RouteReason) -> bool {
     rec.state != Some(LocalState::TakenOver) || reason == RouteReason::OverrideCloud
 }
 
@@ -158,6 +165,18 @@ pub(crate) async fn to_cloud(
     landing: Option<&LandMessage>,
 ) {
     let t = tables(state);
+    // Finished work its machine was to check again only lands.
+    let first;
+    let landing = match landing {
+        Some(l) => Some(l),
+        None => match super::check_there::to_cloud(state, &t, team, run_id, reason).await {
+            Ok(()) => return,
+            Err(l) => {
+                first = l;
+                first.as_ref()
+            }
+        },
+    };
     let Ok(Some(rec)) = t.run_local(team, run_id).await else {
         return;
     };
@@ -230,7 +249,7 @@ pub(crate) async fn to_cloud(
         RoundKind::Plan => {
             super::plan_here::after_round(state, &t, team, run_id, &rec, reason).await;
         }
-        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix => {
+        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix | RoundKind::Conflict => {
             super::fix_route::to_cloud(state, team, run_id, reason).await;
         }
         _ => {

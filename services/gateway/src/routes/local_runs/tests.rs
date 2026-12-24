@@ -151,6 +151,8 @@ pub(super) async fn seed_run(f: &fake_aws::Fake, state: &Arc<AppState>, run: &st
         my_db: None,
         plan_prompt: None,
         parts: Vec::new(),
+        recheck: None,
+        check_only: None,
     };
     t.put_blob(&Tables::blob_key(TEAM, run, 1, "brief"), &brief)
         .await
@@ -218,6 +220,7 @@ pub(super) async fn upload(
         diff_hash: hash.unwrap_or_else(|| diff_hash(&commits)),
         commits,
         repo: String::new(),
+        recheck: None,
     };
     read(
         runner::upload(

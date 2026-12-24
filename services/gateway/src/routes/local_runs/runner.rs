@@ -2263,6 +2263,24 @@ pub async fn upload(
         installation_id: w.installation_id,
         person_id: c.device.person_id.clone(),
         commits: to_accepted(&outcome),
+        recheck: req
+            .recheck
+            .clone()
+            .filter(|_| req.kind == UploadKind::Final)
+            .map(runner_api::recheck::Recheck::clean),
+        // Only the lockfile of a changed manifest is of use.
+        lockfiles: outcome
+            .lockfiles
+            .iter()
+            .filter(|(p, _)| {
+                brief.kind == RoundKind::Conflict
+                    || outcome
+                        .regenerate
+                        .iter()
+                        .any(|f| common::local_runs::lock_check::covers(p, f))
+            })
+            .map(|(p, t)| (p.clone(), t.clone()))
+            .collect(),
     };
     // A part: its final upload is kept for the round's own landing; a
     // checkpoint of a part is never kept (the round's own carries the
@@ -2322,6 +2340,7 @@ pub async fn upload(
                 upload_key: key.clone(),
                 regenerate: outcome.regenerate.iter().cloned().collect(),
                 flags: outcome.flags.clone(),
+                cloud: String::new(),
             }
         });
     if let Some(m) = &landing {
@@ -2390,6 +2409,8 @@ async fn parts_only(
         installation_id: w.installation_id,
         person_id: c.device.person_id.clone(),
         commits: Vec::new(),
+        recheck: None,
+        lockfiles: Default::default(),
     };
     if let Err(e) = t.put_blob(&key, &own).await {
         return unavailable("Upload not kept", e);
@@ -2402,6 +2423,7 @@ async fn parts_only(
         upload_key: key,
         regenerate: Vec::new(),
         flags: Vec::new(),
+        cloud: String::new(),
     };
     let mut sets = vec![("local_state", s("uploading"))];
     sets.extend(common::local_runs::landing::keep(&landing, now()));

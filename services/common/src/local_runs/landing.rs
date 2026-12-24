@@ -58,10 +58,17 @@ pub enum Pickup {
     Leave,
 }
 
+/// Whether `m` is the run's current work: its round's, or an earlier round's
+/// that comes back for the cloud's checks after its machine was to check it
+/// in a round of its own (`cloud` says why).
+pub fn of_this_round(rec: &RunRecord, m: &LandMessage) -> bool {
+    rec.round == m.round || !m.cloud.is_empty()
+}
+
 /// Whether `m` may be landed now, from the run as just read. The write that
 /// takes it must find the lease epoch of `rec`, so one of two wins.
 pub fn pickup(rec: &RunRecord, m: &LandMessage, now: i64) -> Pickup {
-    if rec.round != m.round
+    if !of_this_round(rec, m)
         || rec.executor != Executor::Local
         || crate::run_status::ended_by_person(&rec.status)
     {
@@ -97,6 +104,7 @@ mod tests {
             upload_key: "u-1".into(),
             regenerate: vec![],
             flags: vec![],
+            cloud: String::new(),
         }
     }
 

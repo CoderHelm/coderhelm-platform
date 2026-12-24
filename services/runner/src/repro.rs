@@ -469,7 +469,7 @@ const NO_NETWORK: &[&str] = &[
     "operation not permitted",
 ];
 
-fn blocked_line(output: &str) -> Option<String> {
+pub(crate) fn blocked_line(output: &str) -> Option<String> {
     output.lines().rev().take(200).find_map(|l| {
         let low = l.to_ascii_lowercase();
         NO_NETWORK
@@ -1267,6 +1267,30 @@ impl Session {
         );
         self.command = saved;
         (text, false)
+    }
+
+    /// One of the server's commands as CI writes it, by a shell in the
+    /// sandbox (`crate::recheck`).
+    pub fn shell(&mut self, command: &str) -> Result<(Exec, RunResult), String> {
+        let inner = [
+            "bash",
+            "--noprofile",
+            "--norc",
+            "-eo",
+            "pipefail",
+            "-c",
+            command,
+        ]
+        .iter()
+        .map(|w| w.to_string())
+        .collect();
+        let plan = match self.sandboxed(inner, command.to_string(), self.worktree.clone()) {
+            Ok(p) => p,
+            Err(Refuse::Couldnt(why) | Refuse::Tool(why)) => return Err(why),
+        };
+        let e = (self.runner)(&plan);
+        let r = self.result(&e);
+        Ok((e, r))
     }
 
     /// The last reproduction's counts, as a progress summary.

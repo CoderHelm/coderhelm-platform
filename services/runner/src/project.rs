@@ -1480,6 +1480,9 @@ pub fn worktree_from_clone(
 /// Removes a worktree from the clone it belongs to (the person's or
 /// CoderHelm's), never the clone.
 pub fn remove_worktree_of(clone: &Path, worktree: &Path) {
+    if crate::handover::keeps(worktree) {
+        return;
+    }
     crate::copies::forget(worktree);
     if !clone.join(".git").is_dir() {
         home::remove(worktree);
@@ -1990,7 +1993,8 @@ pub fn brought_of(run_id: &str) -> Vec<String> {
 }
 
 /// Run copies no live round holds that are older than a day, removed
-/// with their worktree entries. Answers how many went.
+/// with their worktree entries. Answers how many went. A copy a person took
+/// over is theirs until they give it back, however old it is.
 pub fn sweep_copies(held: &[String]) -> u32 {
     let work = home::work_dir();
     let mut n = 0;
@@ -1999,8 +2003,14 @@ pub fn sweep_copies(held: &[String]) -> u32 {
         if name.starts_with('.') || held.contains(&name) {
             continue;
         }
-        if crate::run::journal_path(&name).exists() {
+        // A run's later copies are named `<run>.2` and on
+        // (`crate::handover::folder_for`).
+        let run = crate::handover::run_in(&name).to_string();
+        if held.contains(&run) || crate::run::journal_path(&run).exists() {
             // A round the daemon recovers on its next start.
+            continue;
+        }
+        if crate::handover::keeps(&e.path()) {
             continue;
         }
         let old = e

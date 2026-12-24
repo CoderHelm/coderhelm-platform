@@ -3152,11 +3152,9 @@ fn landing_to_retry(
     let ended = status == common::run_status::FAILED
         || (status == common::run_status::COMPLETED
             && common::run_round::Incomplete::from_item(item).is_some());
-    rec.landing.filter(|l| {
-        ended
-            && l.round == rec.round
-            && rec.executor == common::local_runs::api::machines::Executor::Local
-    })
+    let here = rec.executor == common::local_runs::api::machines::Executor::Local;
+    let landing = rec.landing.clone()?;
+    (ended && here && common::local_runs::landing::of_this_round(&rec, &landing)).then_some(landing)
 }
 
 /// Puts the run back to work and sends its landing again. The write finds the

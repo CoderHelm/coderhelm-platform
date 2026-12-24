@@ -367,8 +367,14 @@ class Landing(unittest.TestCase):
         self.assertNotIn("local_landing", failed[0]["UpdateExpression"])
 
     def test_an_earlier_rounds_landing_is_not_sent(self):
+        import json
+
         sent, _ = self.sweep_one(local_round=2)
         self.assertEqual(sent, [])
+        # Unless it came back for the cloud's checks.
+        back = {**self.LANDING, "cloud": "it was asleep"}
+        sent, _ = self.sweep_one(local_round=2, local_landing=json.dumps(back))
+        self.assertEqual(sent, [{**back, "type": "LocalLand"}])
 
     def test_the_scan_reads_what_it_needs(self):
         source = HANDLER.read_text()

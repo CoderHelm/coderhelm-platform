@@ -451,6 +451,7 @@ impl Branches for OnGithub<'_> {
             branch,
             self.provider,
             &mut usage,
+            super::pr::Overlap::Model,
         )
         .await;
         self.usage.lock().unwrap().merge(&usage);

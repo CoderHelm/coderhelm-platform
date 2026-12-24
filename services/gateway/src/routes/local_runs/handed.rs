@@ -345,6 +345,7 @@ pub async fn handed(
             diff_hash: req.diff_hash.clone(),
             commits: req.commits.clone(),
             repo: String::new(),
+            recheck: None,
         };
         // The person's own changes: every file they touched is in scope.
         let scope: Vec<String> = changed.iter().cloned().collect();
@@ -391,6 +392,8 @@ pub async fn handed(
             installation_id: installation,
             person_id: person.clone(),
             commits: to_accepted(&outcome),
+            recheck: None,
+            lockfiles: Default::default(),
         };
         if let Err(e) = t.put_blob(&key, &kept).await {
             return unavailable("Hand-off copy not kept", e);

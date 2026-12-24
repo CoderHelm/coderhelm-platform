@@ -101,7 +101,7 @@ Each step checks what you did before it moves on. When a check fails, fix it and
 
 ## The install's own alarms
 
-Every install alarms into its alerts topic (`<prefix>-alerts`; subscribe an email or a chat channel to it). The services catch and log their errors, so Lambda's own `Errors` metric stays at 0 even when they fail; these alarms read the log lines instead, each as a share of the traffic over most of an hour, never a count:
+Every install alarms into its alerts topic (`<prefix>-alerts`; subscribe an email or a chat channel to it). Each alarm tells the topic when it starts and again when it is over. Subscribe it by a path that doesn't go through CoderHelm, such as an email address: an alert route would be down along with the install it reports on. The services catch and log their errors, so Lambda's own `Errors` metric stays at 0 even when they fail; these alarms read the log lines instead, each as a share of the traffic over most of an hour, never a count:
 
 - **`<prefix>-gateway-error-lines`, `-worker-error-lines`, `-streaming-error-lines`, `-updater-error-lines`**: that function logged an ERROR line on 10% or more of its invocations. Read the ERROR lines in its log group.
 - **`<prefix>-github-rate-limited`**: GitHub refused or held back requests on 20% or more of the worker's invocations. The installation's hourly budget is spent; runs, reviews and checks wait for the next hour.

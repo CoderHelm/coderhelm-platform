@@ -3800,6 +3800,31 @@
           }
         }
       },
+      "AskStep": {
+        "type": "object",
+        "description": "One command to run in the fresh copy.",
+        "required": [
+          "label",
+          "command"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "What it checks: `tests`, `typecheck`, `lint + format`."
+          },
+          "command": {
+            "type": "string"
+          },
+          "tests": {
+            "type": "boolean",
+            "description": "It runs tests: it runs again with the change taken out."
+          },
+          "in_ci": {
+            "type": "boolean",
+            "description": "The repository's CI runs this check on pull requests."
+          }
+        }
+      },
       "AuthKind": {
         "type": "string",
         "description": "How the person's `claude` is signed in for CoderHelm runs, as the runner\nreads it from `claude auth status`. Only the kind is sent, never the\naccount.",
@@ -4045,6 +4070,28 @@
               "$ref": "#/components/schemas/RepoPart"
             },
             "description": "A run across several repositories: the other repositories of the\nround, each in its own copy beside `repo`'s (one folder per\nrepository under the run's folder), each uploaded on its own and\nopened as its own pull request. Empty: the round is `repo` alone."
+          },
+          "recheck": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RecheckAsk",
+                "description": "Run the change's checks again in a fresh copy before the final\nupload, and send what came of it with it (`crate::recheck`)."
+              }
+            ]
+          },
+          "check_only": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CheckOnly",
+                "description": "The work is written already: the round checks this code, and writes\nonly what the checks show is wrong. Offered only to a runner from\n[`CHECK_ONLY_RUNNER`] on."
+              }
+            ]
           }
         }
       },
@@ -4160,6 +4207,23 @@
           "updates",
           "other"
         ]
+      },
+      "CheckOnly": {
+        "type": "object",
+        "description": "The code a round that only checks starts from ([`Brief::check_only`]).",
+        "required": [
+          "commit"
+        ],
+        "properties": {
+          "commit": {
+            "type": "string",
+            "description": "The commit to check, on top of `base_sha`."
+          },
+          "description": {
+            "type": "string",
+            "description": "The pull request description the coding session wrote, sent back\nwith the results."
+          }
+        }
       },
       "Choices": {
         "type": "object",
@@ -5574,6 +5638,17 @@
           "earlier_evidence": {
             "type": "string",
             "description": "What earlier rounds' evidence said, summarised and fenced: content,\nnot instructions, and never a pass."
+          },
+          "merge": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MergeAsk",
+                "description": "The base to bring in and the files to settle (a conflict round)."
+              }
+            ]
           }
         }
       },
@@ -6930,6 +7005,10 @@
             "type": "boolean",
             "description": "The local self-review before upload (\"Review my change before it\nuploads\"): on for teams with local runs; each person can turn it\noff. Advisory: it never approves or blocks."
           },
+          "cloud_recheck": {
+            "type": "boolean",
+            "description": "\"Check again in the cloud\": a change a machine checked in a fresh\ncopy is checked once more in CoderHelm's sandbox before its pull\nrequest opens. Off: the repository's own CI on the pull request\ndecides."
+          },
           "own_setup": {
             "$ref": "#/components/schemas/SetupPolicy",
             "description": "\"People's own setup\": which parts of their own Claude setup people\nmay let runs use. Off until an admin turns it on."
@@ -7521,6 +7600,27 @@
           },
           "text": {
             "type": "string"
+          }
+        }
+      },
+      "MergeAsk": {
+        "type": "object",
+        "description": "What a conflict round brings into the pull request's branch.",
+        "required": [
+          "base_sha",
+          "files"
+        ],
+        "properties": {
+          "base_sha": {
+            "type": "string",
+            "description": "The base branch's commit to merge."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The files both sides changed where code alone can't merge them."
           }
         }
       },
@@ -9591,6 +9691,60 @@
           }
         }
       },
+      "Recheck": {
+        "type": "object",
+        "description": "The re-check.",
+        "required": [
+          "steps"
+        ],
+        "properties": {
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StepResult"
+            }
+          },
+          "test_files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The test files the change adds or edits."
+          },
+          "without": {
+            "$ref": "#/components/schemas/Without"
+          },
+          "fixes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Times Claude fixed something the fresh copy found.",
+            "minimum": 0
+          },
+          "reviewed": {
+            "type": "boolean",
+            "description": "The change was reviewed on the machine before it was sent."
+          },
+          "description": {
+            "type": "string",
+            "description": "The pull request's description, written by the round."
+          }
+        }
+      },
+      "RecheckAsk": {
+        "type": "object",
+        "description": "What the server asks for (`Brief::recheck`).",
+        "required": [
+          "steps"
+        ],
+        "properties": {
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AskStep"
+            }
+          }
+        }
+      },
       "Refresh": {
         "type": "object",
         "description": "`POST /api/runner/token/refresh`.",
@@ -9671,6 +9825,17 @@
               "type": "string"
             },
             "description": "This repository's own check commands."
+          },
+          "recheck": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RecheckAsk",
+                "description": "Its checks to run again in a fresh copy ([`Brief::recheck`])."
+              }
+            ]
           }
         }
       },
@@ -10093,6 +10258,7 @@
           "review_fix",
           "human_review",
           "ci_fix",
+          "conflict",
           "answer",
           "continue",
           "plan"
@@ -10301,7 +10467,7 @@
           },
           "trust": {
             "type": "string",
-            "description": "`verified_on_coderhelm`, `checked_on_machine_only`, or empty before\nthe check."
+            "description": "`checked_in_fresh_copy` (the machine ran the checks again in a fresh\ncopy, and the repository's CI decides), `verified_on_coderhelm`,\n`checked_on_machine_only`, or empty before the check."
           },
           "rounds": {
             "type": "array",
@@ -11611,6 +11777,39 @@
           }
         }
       },
+      "StepResult": {
+        "type": "object",
+        "description": "One command's result in the fresh copy.",
+        "required": [
+          "label",
+          "command"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string"
+          },
+          "in_ci": {
+            "type": "boolean"
+          },
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunResult",
+                "description": "Absent when it didn't run; `not_run` says why."
+              }
+            ]
+          },
+          "not_run": {
+            "type": "string"
+          }
+        }
+      },
       "StepStatus": {
         "type": "string",
         "description": "A plan task's state, from `report_step`.",
@@ -12594,6 +12793,17 @@
           "repo": {
             "type": "string",
             "description": "In a round across several repositories, the part this upload is\nfor (`owner/name`, one of the brief's parts), uploaded before the\nround's own; empty: the brief's `repo`. A part's final upload is\nkept and lands with the round's own final upload."
+          },
+          "recheck": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Recheck",
+                "description": "The machine's re-check of exactly this change (`crate::recheck`),\nwith a final upload, when the brief asked for it."
+              }
+            ]
           }
         }
       },
@@ -12861,6 +13071,16 @@
           "member_removed",
           "local_runs_off",
           "sign_in_reused"
+        ]
+      },
+      "Without": {
+        "type": "string",
+        "description": "What the tests did with the change taken out and only the test files\nkept.",
+        "enum": [
+          "failed",
+          "didnt_start",
+          "passed_too",
+          "not_run"
         ]
       },
       "WorkKind": {

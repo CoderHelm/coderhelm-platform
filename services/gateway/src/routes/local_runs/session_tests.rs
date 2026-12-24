@@ -127,6 +127,8 @@ async fn seed_claimed(f: &fake_aws::Fake, state: &Arc<AppState>, run: &str) -> T
         my_db: None,
         plan_prompt: None,
         parts: Vec::new(),
+        recheck: None,
+        check_only: None,
     };
     t.put_blob(&Tables::blob_key(TEAM, run, 1, "brief"), &brief)
         .await
@@ -692,6 +694,7 @@ async fn retry_lands_the_machines_finished_work() {
         upload_key: "local-runs/larkspur/RUNL1/1/upload-1.json".into(),
         regenerate: vec![],
         flags: vec![],
+        cloud: String::new(),
     };
     let text = serde_json::to_string(&landing).unwrap();
     let s = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
