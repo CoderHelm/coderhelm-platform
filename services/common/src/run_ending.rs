@@ -1678,6 +1678,11 @@ mod tests {
             if arg.contains("not_ended(") {
                 w.condition.push(":ended_cancelled :ended_closed".into());
             }
+            // A shared condition is a constant: its own text is read, so a
+            // value it stops using is found here too.
+            if arg.contains("store::NOT_TAKEN") {
+                w.condition.push(crate::local_runs::store::NOT_TAKEN.into());
+            }
         }
         for (needle, sigil, into) in [
             (".expression_attribute_names(", '#', 0),
