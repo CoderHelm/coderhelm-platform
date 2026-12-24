@@ -380,14 +380,15 @@ async fn github_answer(
             return StatusCode::NOT_FOUND.into_response();
         }
         // Tickets a person starts for themselves (`tickets_tests`): #7 is
-        // Priya's, #8 nobody's, #9 Sam's, #10 closed.
+        // Priya's, #9 Sam's, #10 closed, the others nobody's. A test that
+        // pushes to a ticket's branch has a ticket to itself.
         if let Some(number) = rest
             .strip_prefix("issues/")
             .and_then(|n| n.parse::<u64>().ok())
         {
             let on = match number {
                 7 => json!([{ "login": LOGIN }]),
-                8 | 10 => json!([]),
+                8 | 10 | 11 | 12 => json!([]),
                 9 => json!([{ "login": "sam-okoro" }]),
                 _ => return StatusCode::NOT_FOUND.into_response(),
             };

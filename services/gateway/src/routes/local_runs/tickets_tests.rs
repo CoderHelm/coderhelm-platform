@@ -404,7 +404,7 @@ async fn a_ticket_that_is_let_go_is_free_for_a_teammate() {
         .unwrap();
     let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
     let (lena, _, _) = enrol_as(&state, "Lena's MacBook", LENA, super::e2e::TEAMMATE).await;
-    let (s, v) = start(&state, &tok, "larkspur/checkout#8").await;
+    let (s, v) = start(&state, &tok, "larkspur/checkout#11").await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let run = v["run_id"].as_str().unwrap().to_string();
     let branch = v["branch"].as_str().unwrap().to_string();
@@ -415,7 +415,7 @@ async fn a_ticket_that_is_let_go_is_free_for_a_teammate() {
         let (state, run) = (State(state.clone()), Path(run.clone()));
         async move { read(steer::cancel(state, bearer(&tok), run).await).await }
     };
-    let (s, v) = start(&state, &lena, "larkspur/checkout#8").await;
+    let (s, v) = start(&state, &lena, "larkspur/checkout#11").await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     let (s, v) = let_go(lena.clone()).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
@@ -432,12 +432,12 @@ async fn a_ticket_that_is_let_go_is_free_for_a_teammate() {
     let (s, v) = let_go(tok.clone()).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
 
-    let (s, v) = start(&state, &lena, "larkspur/checkout#8").await;
+    let (s, v) = start(&state, &lena, "larkspur/checkout#11").await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["already"], false);
     assert_ne!(v["run_id"], run.as_str());
     assert_ne!(v["branch"], branch.as_str(), "never the other's branch");
-    let (s, v) = start(&state, &tok, "larkspur/checkout#8").await;
+    let (s, v) = start(&state, &tok, "larkspur/checkout#11").await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
 }
 
@@ -447,16 +447,16 @@ async fn a_ticket_that_is_let_go_is_free_for_a_teammate() {
 async fn a_new_copy_starts_from_the_work_on_the_branch() {
     let (_f, state) = opened().await;
     let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
-    let (_, v) = start(&state, &tok, "larkspur/checkout#8").await;
+    let (_, v) = start(&state, &tok, "larkspur/checkout#12").await;
     let base = v["brief"]["base_sha"].as_str().unwrap();
     let branch = v["branch"].as_str().unwrap();
-    let (s, again) = start(&state, &tok, "larkspur/checkout#8").await;
+    let (s, again) = start(&state, &tok, "larkspur/checkout#12").await;
     assert_eq!(
         (s, &again["brief"]["base_sha"]),
         (StatusCode::OK, &json!(base))
     );
     let head = super::e2e::github().push(branch, base, "Half of it");
-    let (s, again) = start(&state, &tok, "larkspur/checkout#8").await;
+    let (s, again) = start(&state, &tok, "larkspur/checkout#12").await;
     assert_eq!((s, &again["already"]), (StatusCode::OK, &json!(true)));
     assert_eq!(again["brief"]["base_sha"], head.as_str(), "{again}");
 }
