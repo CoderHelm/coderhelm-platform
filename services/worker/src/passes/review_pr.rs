@@ -565,6 +565,43 @@ pub(crate) fn failure_plan_for(msg: &ReviewMessage, limit_wait: Option<u64>) -> 
     }
 }
 
+/// The wait of a review whose model call one of the team's limits refused
+/// (the month's tokens, or the reviewer's daily limit), read from the error's
+/// own words. Trying again can't help before the limit has room, so it is no
+/// failure of the review: `None` for any other error.
+pub(crate) fn room_wait(
+    reason: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<common::token_room::Pause> {
+    use common::token_room::{refusal, Pause};
+    if let Some(d) = common::token_watch::read_refusal(reason) {
+        return Some(Pause::day_limit_reached(&d, now));
+    }
+    refusal(reason).map(|r| Pause::limit_reached(&r, now))
+}
+
+/// The title of the check of a review that waits for token room.
+pub(crate) const ROOM_WAIT_TITLE: &str = "Not reviewed yet: waiting for the team's token limit";
+
+/// What CoderHelm answers a person who asked for a review, or asked a
+/// question, that the team's limit holds. A held review runs by itself; a
+/// question does not, and says so.
+pub(crate) fn room_wait_note(question: bool, pause: &common::token_room::Pause) -> String {
+    if question {
+        format!(
+            "I can't answer this yet. {} I don't answer earlier questions by myself then, so \
+             please ask again.",
+            pause.line
+        )
+    } else {
+        format!(
+            "This review is waiting. {} CoderHelm then reviews the newest commit; there is no \
+             need to ask again.",
+            pause.line
+        )
+    }
+}
+
 /// How long GitHub's rate limit holds for this failed review, when it was
 /// the cause: the error says so, or the installation is limited right now.
 pub(crate) fn limit_wait_of(
@@ -1183,6 +1220,13 @@ impl LiveJob {
     fn settle(&self, why: super::review_session::NotReviewed<'_>) {
         let mut s = self.session();
         s.settled = Some(super::review_session::not_reviewed(why));
+        s.restore = false;
+    }
+
+    /// The job ends without a review for a reason with its own check title.
+    fn settle_as(&self, conclusion: &'static str, title: &str) {
+        let mut s = self.session();
+        s.settled = Some((conclusion, title.to_string()));
         s.restore = false;
     }
 
@@ -1875,6 +1919,9 @@ async fn review_failed(
     limit_wait: Option<u64>,
     job: &LiveJob,
 ) {
+    if let Some(pause) = room_wait(reason, chrono::Utc::now()) {
+        return review_waits_for_room(state, msg, head, reason, &pause, job).await;
+    }
     match failure_plan_for(msg, limit_wait) {
         FailurePlan::WaitForLimit { delay_secs } => {
             let (next, hop) = limit_wait_message(msg, head, delay_secs);
@@ -1930,6 +1977,62 @@ async fn review_failed(
         common::review_live::Finished::Failed { reason: &text },
     )
     .await;
+}
+
+/// The team's token limit refused the review's model call: it is kept as owed
+/// and the stuck-review sweep sends it once the limit has room again
+/// (`review_sweep::ROOM_AGAIN`). It spends no attempt, is not counted as a
+/// failed review, and the pull request hears of it only when a person asked.
+async fn review_waits_for_room(
+    state: &WorkerState,
+    msg: &ReviewMessage,
+    head: &str,
+    reason: &str,
+    pause: &common::token_room::Pause,
+    job: &LiveJob,
+) {
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    info!(
+        team_id = %msg.team_id,
+        repo = %repo,
+        pr = msg.pr_number,
+        head = %head,
+        resumes_at = %pause.resumes_at,
+        "review_waits_for_room: the team's token limit holds the review"
+    );
+    if msg.question.is_none() {
+        super::review_sweep::note_waiting(state, msg, head, reason, pause).await;
+        job.settle_as("neutral", ROOM_WAIT_TITLE);
+    }
+    job.finished(
+        state,
+        msg,
+        common::review_live::Finished::Skipped {
+            reason: &pause.line,
+        },
+    )
+    .await;
+    if !person_asked(msg) {
+        return;
+    }
+    // Once per head, or once per question.
+    let once = format!(
+        "REVIEWROOMNOTE#{repo}#{:0>6}#{}",
+        msg.pr_number,
+        if msg.question.is_some() {
+            msg.dedup_key.as_str()
+        } else {
+            head
+        }
+    );
+    if !claim_once(state, &msg.team_id, &once).await {
+        return;
+    }
+    let note = room_wait_note(msg.question.is_some(), pause);
+    let facts = review_facts(msg, head)
+        .state("the review waits for the team's token limit")
+        .as_written();
+    say_on_pull(state, msg, &note, &facts).await;
 }
 
 /// A review that didn't finish for a service error (not GitHub's rate
@@ -2028,6 +2131,23 @@ async fn review_failed_for_service(
     if !claim_once(state, &msg.team_id, &once).await {
         return;
     }
+    let note = gave_up_note(msg, head, reason, now);
+    // Posted as written: the reason it gives is the one the check and the
+    // session show, and its stored gist is its own first sentence.
+    let facts = review_facts(msg, head)
+        .state("the review didn't finish: every retry failed")
+        .stopped(plain_reason(reason))
+        .as_written();
+    say_on_pull(state, msg, &note, &facts).await;
+}
+
+/// Says `note` where it was asked (the inline thread) or on the pull request.
+async fn say_on_pull(
+    state: &WorkerState,
+    msg: &ReviewMessage,
+    note: &str,
+    facts: &common::reply_compose::Facts,
+) {
     let github = match GitHubClient::new(
         &state.secrets.github_app_id,
         &state.secrets.github_private_key,
@@ -2040,14 +2160,7 @@ async fn review_failed_for_service(
             return;
         }
     };
-    let note = gave_up_note(msg, head, reason, now);
     let replier = super::conversation::Replier::new(state, &msg.team_id);
-    // Posted as written: the reason it gives is the one the check and the
-    // session show, and its stored gist is its own first sentence.
-    let facts = review_facts(msg, head)
-        .state("the review didn't finish: every retry failed")
-        .stopped(plain_reason(reason))
-        .as_written();
     let posted = match (msg.question.is_some(), msg.reply_to_comment_id) {
         (true, Some(cid)) => Box::pin(crate::passes::conversation::reply_review(
             &replier,
@@ -2056,8 +2169,8 @@ async fn review_failed_for_service(
             &msg.repo_name,
             msg.pr_number,
             cid,
-            &note,
-            &facts,
+            note,
+            facts,
         ))
         .await
         .map(|_| ()),
@@ -2067,8 +2180,8 @@ async fn review_failed_for_service(
             &msg.repo_owner,
             &msg.repo_name,
             msg.pr_number,
-            common::conversation::Say::reply_all("review", &note),
-            &facts,
+            common::conversation::Say::reply_all("review", note),
+            facts,
         ))
         .await
         .map(|_| ()),
