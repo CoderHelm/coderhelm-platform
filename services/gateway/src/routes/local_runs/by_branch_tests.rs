@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use aws_sdk_dynamodb::types::AttributeValue;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -25,6 +26,7 @@ struct Own {
     f: fake_aws::Fake,
     state: Arc<AppState>,
     tok: String,
+    device: String,
     run: &'static str,
     branch: String,
 }
@@ -39,7 +41,7 @@ impl Own {
             .config
             .worker_function_name = "worker".into();
         f.store.set_worker_takes(&[given::TAKES]);
-        let (tok, _) = claimed(&f, &state, run).await;
+        let (tok, device) = claimed(&f, &state, run).await;
         let branch = format!("shop-500-{}", run.to_lowercase());
         set(&state, run, "local_branch", &branch).await;
         set(&state, run, "base_branch", "main").await;
@@ -50,6 +52,7 @@ impl Own {
             f,
             state,
             tok,
+            device,
             run,
             branch,
         }
@@ -70,8 +73,30 @@ impl Own {
     }
 
     async fn take_with(&self, tok: &str) -> (StatusCode, Value) {
-        let state = State(self.state.clone());
-        read(handed::runner_takeover(state, bearer(tok), Path(self.run.into())).await).await
+        self.take_sending(tok, Bytes::new()).await
+    }
+
+    async fn take_sending(&self, tok: &str, body: Bytes) -> (StatusCode, Value) {
+        let (state, run) = (State(self.state.clone()), Path(self.run.to_string()));
+        read(handed::runner_takeover(state, bearer(tok), run, body).await).await
+    }
+
+    /// From a machine that makes a copy for her.
+    async fn take_keeping(&self, tok: &str) -> Value {
+        let body = Bytes::from_static(br#"{"keeps_copy":true}"#);
+        let (s, v) = self.take_sending(tok, body).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v
+    }
+
+    /// Whose the run is, asked by her machine; asking changes nothing.
+    async fn whose(&self) -> Value {
+        let before = run_item(&self.state, self.run).await;
+        let (state, run) = (State(self.state.clone()), Path(self.run.to_string()));
+        let (s, v) = read(handed::runner_whose(state, bearer(&self.tok), run).await).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(run_item(&self.state, self.run).await, before);
+        v
     }
 
     fn pushed(&self, head: &str) -> HandedPost {
@@ -444,4 +469,167 @@ async fn a_run_that_cannot_go_on_from_a_branch_names_none() {
         set(&o.state, o.run, field, back).await;
     }
     assert_eq!(o.take().await["push_to"], json!(o.branch));
+}
+
+/// A run that waited for an answer: no machine had a copy, and hers made one
+/// from the branch. A round of its own and the round's base are not asked.
+#[tokio::test]
+async fn an_unchanged_copy_made_from_the_branch_is_taken_back() {
+    let made = |o: &Own, head: &str| HandedPost {
+        round: 7,
+        base_sha: "c".repeat(40),
+        ..o.pushed(head)
+    };
+    let o = no_copy("BYB15").await;
+    let tip = super::e2e::github().push(&o.branch, "", "Add the tax");
+    o.accepted(made(&o, &tip)).await;
+    assert_eq!(o.started(), 1);
+
+    let o = no_copy("BYB16").await;
+    super::e2e::github().push(&o.branch, "", "Add the tax");
+    let mut p = made(&o, "");
+    p.pushed = None;
+    o.accepted(p).await;
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run[given::BRANCH], json!(o.branch), "{run}");
+
+    // Still planning, with no branch: it goes on planning.
+    let o = no_copy("BYB17").await;
+    set(&o.state, o.run, "local_round_kind", "plan").await;
+    set(&o.state, o.run, "local_branch", "").await;
+    let mut p = made(&o, "");
+    p.pushed = None;
+    o.accepted(p).await;
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(
+        (&run["status"], &run[given::BRANCH]),
+        (&json!("running"), &json!(""))
+    );
+    let moves = |b: &&String| matches!(serde_json::from_str(b), Ok(WorkerMessage::LocalTick(m)) if matches!(m.tick, Tick::ToCloud { .. }));
+    assert_eq!(o.f.store.sent().iter().filter(moves).count(), 1);
+}
+
+/// The machine that takes over a run nobody has a copy of keeps it from
+/// there. A runner that makes no copy isn't waited for.
+#[tokio::test]
+async fn the_machine_that_makes_a_copy_keeps_the_run() {
+    let o = no_copy("BYB18").await;
+    let kept = || async { run_item(&o.state, o.run).await["local_handed_device"].clone() };
+    assert_eq!(kept().await, json!(""));
+    let v = o.take_keeping(&o.tok).await;
+    assert_eq!(kept().await, json!(o.device), "{v}");
+    assert_eq!(v["was_writing"], false, "{v}");
+    let (_, v) = o.page().await;
+    assert_eq!(v["waiting_for"], "Priya's MacBook", "{v}");
+    // Another machine of hers doesn't take that over while it is there.
+    let (tok, _, laptop) = enrol(&o.state, "Priya's old laptop").await;
+    let v = o.take_keeping(&tok).await;
+    assert_eq!(v["no_push"]["code"], "other_machine", "{v}");
+    assert_eq!(kept().await, json!(o.device));
+    let t = tables(&o.state);
+    t.remove_device(TEAM, &o.device, "removed").await.unwrap();
+    let (s, v) = o.page().await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v.to_string().contains("another machine of yours"), "{v}");
+    let v = o.take_keeping(&tok).await;
+    assert_eq!(v["push_to"], json!(o.branch), "{v}");
+    assert_eq!(kept().await, json!(laptop));
+    super::e2e::github().push(&o.branch, "", "Add the tax");
+    let mut p = nothing();
+    p.round = v["round"].as_u64().unwrap() as u32;
+    let (s, v) = send(&o.state, &tok, o.run, p).await;
+    assert_eq!(
+        (s, &v["verdict"]),
+        (StatusCode::OK, &json!("accepted")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn a_machine_can_ask_whose_the_run_is() {
+    let o = Own::coding("BYB19").await;
+    assert_eq!(o.whose().await["whose"], "not_taken");
+    o.take().await;
+    let v = o.whose().await;
+    assert_eq!(
+        (&v["whose"], &v["push_to"]),
+        (&json!("yours"), &json!(o.branch)),
+        "{v}"
+    );
+    o.f.store.set_worker_takes(&[]);
+    let v = o.whose().await;
+    assert_eq!(
+        (&v["whose"], &v["no_push"]["code"]),
+        (&json!("yours"), &json!("updating")),
+        "{v}"
+    );
+    o.f.store.set_worker_takes(&[given::TAKES]);
+
+    let head = super::e2e::github().push(&o.branch, "", "Round the total");
+    o.accepted(o.pushed(&head)).await;
+    let v = o.whose().await;
+    assert_eq!(
+        (&v["whose"], &v["push_to"]),
+        (&json!("given_back"), &json!("")),
+        "{v}"
+    );
+    // It went on, and works on another machine now: that round goes on.
+    o.went_on().await;
+    let (_, _, other) = enrol(&o.state, "Priya's old laptop").await;
+    set(&o.state, o.run, "executor", "local").await;
+    set(&o.state, o.run, "local_state", "running").await;
+    set(&o.state, o.run, "lease_holder", &format!("local:{other}")).await;
+    assert_eq!(o.whose().await["whose"], "given_back");
+
+    set(&o.state, o.run, "local_state", "taken_over").await;
+    set(&o.state, o.run, "local_taken_over_by", SAM).await;
+    assert_eq!(o.whose().await["whose"], "someone_else");
+    set(&o.state, o.run, "status", "merged").await;
+    assert_eq!(o.whose().await["whose"], "ended");
+}
+
+/// During an update an unchanged copy isn't taken, and both the terminal and
+/// the page that asked say why.
+#[tokio::test]
+async fn an_unchanged_copy_during_an_update_says_so() {
+    let o = Own::taken("BYB20").await;
+    super::e2e::github().push(&o.branch, "", "Round the total");
+    o.f.store.set_worker_takes(&[]);
+    set(&o.state, o.run, handed::ASKED, "now").await;
+    let v = o.stays(nothing(), StatusCode::OK).await;
+    let why = super::by_branch::UPDATING;
+    assert_eq!(
+        (&v["verdict"], &v["notes"][0]["message"]),
+        (&json!("refused"), &json!(why)),
+        "{v}"
+    );
+    let said = super::handed_tests::notes(&o.state, o.run).await;
+    assert_eq!(said, [why]);
+}
+
+/// What the run page reads: the machine that keeps the copy by its name, and
+/// nothing for a run that isn't taken over.
+#[tokio::test]
+async fn the_page_names_the_machine_that_keeps_the_copy() {
+    let o = Own::taken("BYB21").await;
+    let look = || async {
+        let row = o
+            .state
+            .dynamo
+            .get_item()
+            .table_name(&o.state.config.runs_table_name);
+        let row = row.key("team_id", AttributeValue::S(TEAM.into()));
+        let row = row.key("run_id", AttributeValue::S(o.run.into()));
+        let item = row.send().await.unwrap().item().cloned().unwrap();
+        let rec = common::local_runs::store::RunRecord::from_item(&item);
+        super::by_branch::branch_or_why(&o.state, TEAM, &rec, &item).await
+    };
+    let why = look().await.unwrap_err();
+    assert_eq!(why.code, "other_machine");
+    assert!(why.message.contains("Priya's MacBook"), "{}", why.message);
+    let t = tables(&o.state);
+    t.remove_device(TEAM, &o.device, "removed").await.unwrap();
+    assert_eq!(look().await.unwrap(), o.branch);
+    set(&o.state, o.run, "local_state", "running").await;
+    assert_eq!(look().await.unwrap_err().code, "not_taken");
 }
