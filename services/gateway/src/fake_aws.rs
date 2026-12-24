@@ -215,8 +215,40 @@ impl Store {
     }
 
     /// Makes every query of `index` of `table` fail (a server error).
+    #[allow(dead_code)]
     pub fn fail_index(&self, table: &str, index: &str) {
         self.fail_reads(table, &format!("index {index}"));
+    }
+
+    /// What was made to fail works again.
+    #[allow(dead_code)]
+    pub fn works_again(&self) {
+        self.failing.lock().unwrap().clear();
+    }
+
+    /// Makes every update that writes `field` in `table` fail (a server
+    /// error).
+    #[allow(dead_code)]
+    pub fn fail_updates_of(&self, table: &str, field: &str) {
+        self.fail_reads(table, &format!("update {field}"));
+    }
+
+    /// The same for the updates that write `field` and no other named one.
+    #[allow(dead_code)]
+    pub fn fail_updates_of_only(&self, table: &str, field: &str) {
+        self.fail_reads(table, &format!("update only {field}"));
+    }
+
+    fn update_fails(&self, req: &Value) -> bool {
+        let table = req["TableName"].as_str().unwrap_or("");
+        let names = req["ExpressionAttributeNames"].as_object();
+        names.is_some_and(|o| {
+            let mut fields = o.values().filter_map(Value::as_str);
+            fields.any(|f| {
+                self.read_fails(table, Some(&format!("update {f}")))
+                    || (o.len() == 1 && self.read_fails(table, Some(&format!("update only {f}"))))
+            })
+        })
     }
 
     fn read_fails(&self, table: &str, pk: Option<&str>) -> bool {
@@ -1128,6 +1160,7 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
             let key = req["Key"].as_object().cloned().unwrap_or_default();
             let pk = key
                 .get("pk")
+                .or_else(|| key.get("team_id"))
                 .and_then(|v| v["S"].as_str())
                 .map(str::to_string);
             if store.read_fails(&table, pk.as_deref()) {
@@ -1144,6 +1177,9 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
         }
         "PutItem" | "DeleteItem" | "UpdateItem" => {
             let kind = &op[..op.len() - 4];
+            if kind == "Update" && store.update_fails(req) {
+                return internal_error();
+            }
             let rows = tables.entry(table).or_default();
             if !write_holds(rows, req, kind) {
                 return error(

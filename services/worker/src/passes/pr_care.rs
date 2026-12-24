@@ -273,8 +273,11 @@ async fn send(state: &WorkerState, msg: &PrCareMessage, delay: i32) -> bool {
     queue(state, &WorkerMessage::PrCare(msg.clone()), delay).await
 }
 
-/// Puts a message on the worker's queue.
+/// Puts a message on the worker's queue; whether it is there.
 pub async fn queue(state: &WorkerState, msg: &WorkerMessage, delay: i32) -> bool {
+    if state.config.feedback_queue_url.is_empty() {
+        return false;
+    }
     let Ok(body) = serde_json::to_string(msg) else {
         return false;
     };
