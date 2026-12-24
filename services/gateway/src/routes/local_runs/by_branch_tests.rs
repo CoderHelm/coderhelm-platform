@@ -5,15 +5,14 @@
 use std::sync::Arc;
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::Extension;
+use axum::{Extension, Json};
 use common::local_runs::given;
 use common::local_runs::store::Tables;
 use common::local_runs::{Tick, TickMessage};
 use common::messages::WorkerMessage;
-use runner_api::handed::{HandedKind, HandedPost, Pushed};
+use runner_api::handed::{HandedKind, HandedPost, Pushed, TakeoverPost};
 use runner_api::machines::LocalState;
 use serde_json::{json, Value};
 
@@ -73,17 +72,21 @@ impl Own {
     }
 
     async fn take_with(&self, tok: &str) -> (StatusCode, Value) {
-        self.take_sending(tok, Bytes::new()).await
+        self.take_sending(tok, None).await
     }
 
-    async fn take_sending(&self, tok: &str, body: Bytes) -> (StatusCode, Value) {
+    async fn take_sending(
+        &self,
+        tok: &str,
+        body: Option<Json<TakeoverPost>>,
+    ) -> (StatusCode, Value) {
         let (state, run) = (State(self.state.clone()), Path(self.run.to_string()));
         read(handed::runner_takeover(state, bearer(tok), run, body).await).await
     }
 
     /// From a machine that makes a copy for her.
     async fn take_keeping(&self, tok: &str) -> Value {
-        let body = Bytes::from_static(br#"{"keeps_copy":true}"#);
+        let body = Some(Json(TakeoverPost { keeps_copy: true }));
         let (s, v) = self.take_sending(tok, body).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         v
