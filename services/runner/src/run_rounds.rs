@@ -23,8 +23,6 @@ struct Heard {
     answer: Mutex<String>,
     /// The private package, packed.
     package: Mutex<Vec<u8>>,
-    /// A file to save while given back work is on its way.
-    late: Mutex<Option<PathBuf>>,
     /// Requests for it the registry refused.
     refused: AtomicU64,
 }
@@ -93,13 +91,6 @@ fn reply(mut s: TcpStream, heard: &Heard, at: &str) -> Option<()> {
             }
             "upload" => json!({"verdict": "accepted"}),
             "finish" => json!({"next": ""}),
-            "handed" => {
-                // Something is saved in the copy while the work is sent.
-                if let Some(p) = heard.late.lock().unwrap().take() {
-                    std::fs::write(p, "later\n").unwrap();
-                }
-                json!({"verdict": "accepted", "message": "Taken."})
-            }
             "asks" => ask(&body["kind"], &body["subject"], "pending"),
             "ask_1" => ask(&json!("setup"), &json!("x"), &heard.answer.lock().unwrap()),
             "mcp" => json!({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}}),
@@ -402,39 +393,6 @@ fn a_round_after_a_takeover_leaves_the_persons_copy_alone() {
         let beside = home::work_dir().join(format!("{run}.2"));
         assert!(!beside.exists(), "the round's own copy stayed");
     }
-}
-
-/// Giving a copy back: what was sent goes, and a file saved while it was on
-/// its way stays with the copy.
-#[test]
-fn a_file_saved_while_the_copy_is_given_back_stays() {
-    let _h = home::testenv::home("round-late");
-    home::ensure().unwrap();
-    let heard = Arc::new(Heard::default());
-    let api = Api::signed_in(&serve(heard.clone()));
-    let clone = home::clone_dir(REPO);
-    std::fs::create_dir_all(&clone).unwrap();
-    git_in(&clone, &["init", "-q", "-b", "main"]);
-    put(&clone, "total.txt", "1\n");
-    let base = commit(&clone, "main");
-    let take = |run: &str| {
-        let wt = home::work_dir().join(run);
-        git::add_worktree(&clone, &wt, &format!("coderhelm/{run}"), &base).unwrap();
-        let mine = crate::handover::keep(run, "SHOP-412", REPO, 1, &base, &wt, "", false);
-        put(&wt, "total.txt", "2\n");
-        (wt, mine)
-    };
-    let (sent, mine) = take("run_1");
-    crate::handover::give_back(&api, "dev_maple", &mine).unwrap();
-    assert!(!sent.exists() && !crate::handover::path("run_1").exists());
-
-    let (wt, mine) = take("run_2");
-    *heard.late.lock().unwrap() = Some(wt.join("late.txt"));
-    let said = crate::handover::give_back(&api, "dev_maple", &mine).unwrap();
-    assert!(said.contains(&*wt.to_string_lossy()), "{said}");
-    let late = std::fs::read_to_string(wt.join("late.txt")).unwrap();
-    assert_eq!(late, "later\n");
-    assert!(crate::handover::waiting().is_empty());
 }
 
 #[test]

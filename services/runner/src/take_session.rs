@@ -24,7 +24,8 @@ use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use runner_api::handed::TakeoverAnswer;
-use runner_api::run::{Answered, PlanTask};
+use runner_api::run::{Answered, PlanTask, RoundKind};
+use runner_api::steer::RunRow;
 use runner_api::upload as up;
 use serde::{Deserialize, Serialize};
 
@@ -116,17 +117,17 @@ fn no(why: impl Into<String>) -> Outcome {
 
 /// Takes the run over when it isn't the person's yet, opens Claude in its
 /// copy in this terminal, and asks what to do with the work afterwards.
-pub fn open(run_id: &str, _from: From) -> Outcome {
-    session(run_id, true)
+pub fn open(run_id: &str, from: From) -> Outcome {
+    session(run_id, true, from)
 }
 
 /// Asks how a run that is with the person goes back, without opening Claude
 /// first.
 pub fn give_back(run_id: &str) -> Outcome {
-    session(run_id, false)
+    session(run_id, false, From::Command)
 }
 
-fn session(run_id: &str, mut claude_first: bool) -> Outcome {
+fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
     let Some(bin) = claude::bin() else {
         return no(
             "Claude Code isn't installed on this machine, so nothing was taken over. Get it at https://claude.com/claude-code",
@@ -164,7 +165,7 @@ fn session(run_id: &str, mut claude_first: bool) -> Outcome {
     let mut sum = Sum::default();
     loop {
         let ended = if std::mem::replace(&mut claude_first, true) {
-            attend(&bin, &mut h, &ask).unwrap_or_else(|why| {
+            attend(&bin, &mut h, &ask, from).unwrap_or_else(|why| {
                 eprintln!("{why}");
                 Ended::Crashed
             })
@@ -230,11 +231,20 @@ fn unreachable(e: &ApiError) -> String {
 fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Option<Handed>, String> {
     let before: Vec<String> = handover::all().into_iter().map(|h| h.worktree).collect();
     let runs_here = works(entry);
+    let row = if runs_here {
+        RunRow::default()
+    } else {
+        row_of(run_id)
+    };
+    if (entry.kind == RoundKind::Plan || row.step == "plan") && !plan_too(entry, &row) {
+        println!("It stays with CoderHelm, which goes on planning.");
+        return Ok(None);
+    }
     if !runs_here {
         // The code comes from GitHub with the person's own sign-in: that is
         // tried first, so a run nobody can open isn't taken.
         let repo = match entry.repo.as_str() {
-            "" => repo_of(run_id),
+            "" => row.repo,
             r => r.to_string(),
         };
         if !repo.is_empty() {
@@ -291,12 +301,87 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Optio
         .map_err(|why| format!("{} is yours, but its copy couldn't be made. {why} Take it over again to try once more.", a.ticket))
 }
 
-fn repo_of(run_id: &str) -> String {
+fn row_of(run_id: &str) -> RunRow {
     crate::steer_cli::remote_of(&home::Config::load())
         .and_then(|r| r.runs_of(&[run_id.to_string()]).ok())
         .and_then(|rows| rows.into_iter().find(|r| r.run_id == run_id))
-        .map(|r| r.repo)
         .unwrap_or_default()
+}
+
+/// A run without a plan yet has no branch either: code written now can't go
+/// back. Said before anything is taken over; answers whether to go on.
+fn plan_too(entry: &runs::Entry, row: &RunRow) -> bool {
+    let Some(mut s) = Screen::open(Paint::stdout()) else {
+        return false;
+    };
+    let ticket = [&entry.ticket, &row.ticket];
+    let ticket = ticket.into_iter().find(|t| !t.is_empty());
+    let ticket = ticket.map_or("This run", String::as_str);
+    let title = if entry.title.is_empty() {
+        &row.title
+    } else {
+        &entry.title
+    };
+    let up = Instant::now();
+    let mut leave = false;
+    loop {
+        let lines = planning_page(ticket, title, leave, s.size().0, &s.paint);
+        if !s.draw(&lines) {
+            return false;
+        }
+        match s.wait(Duration::from_secs(60)) {
+            Event::Gone => return false,
+            Event::Key(_) if up.elapsed() < READ_FIRST => {}
+            Event::Key(Key::Esc | Key::Quit) => return false,
+            Event::Key(Key::Up | Key::Down | Key::Tab) => leave = !leave,
+            Event::Key(Key::Enter) => return !leave,
+            _ => {}
+        }
+    }
+}
+
+fn planning_page(ticket: &str, title: &str, leave: bool, w: usize, p: &Paint) -> Vec<Line> {
+    let w = w.clamp(20, 100) - 2;
+    let head = Line::new().text(" ").bold(ticket);
+    let mut v = vec![head.text(format!("  {title}")).fit(w, p), Line::new()];
+    for t in [
+        "CoderHelm is still planning this. You can write code here with Claude, but you can't give code back yet.",
+        "If you change nothing, you can give it back and the planning goes on.",
+    ] {
+        v.extend(style::wrap(t, w).into_iter().map(|l| Line::new().text(" ").text(l)));
+    }
+    v.push(Line::new());
+    v.push(option(!leave, true, "Take it over", "Claude opens here").fit(w, p));
+    v.push(option(leave, true, "Leave it planning", "nothing changes").fit(w, p));
+    v.push(Line::new());
+    v.push(
+        keys(&[
+            ("up/down", "choose"),
+            ("enter", "do it"),
+            ("esc", "leave it planning"),
+        ])
+        .fit(w, p),
+    );
+    v
+}
+
+/// One choice with what it does beside it.
+fn option(on: bool, can: bool, label: &str, hint: &str) -> Line {
+    let l = Line::new().text(" ");
+    let l = match (on, can) {
+        (true, _) => l.strong(Tone::Run, "> ").strong(Tone::Run, label),
+        (_, true) => l.text("  ").text(label),
+        _ => l.text("  ").dim(label),
+    };
+    l.to(25).dim(hint)
+}
+
+fn keys(all: &[(&str, &str)]) -> Line {
+    all.iter().enumerate().fold(Line::new(), |l, (i, (k, t))| {
+        l.text(if i == 0 { " " } else { "   " })
+            .bold(k)
+            .dim(format!(" {t}"))
+    })
 }
 
 enum Waited {
@@ -528,7 +613,14 @@ pub fn sweep_briefs() {
 
 /// The run in one file: the ticket, the plan, what is done and open, and
 /// what was said. Everything people wrote is in it as text to read.
-fn brief(h: &Handed, s: &Saved, e: &runs::Entry, talk: &[String], asked: &[String]) -> String {
+fn brief(
+    h: &Handed,
+    s: &Saved,
+    e: &runs::Entry,
+    talk: &[String],
+    asked: &[String],
+    from: From,
+) -> String {
     let data = |label: &str, t: &str| {
         let t: String = t.chars().take(20_000).collect();
         crate::prompt::fenced(
@@ -542,8 +634,18 @@ fn brief(h: &Handed, s: &Saved, e: &runs::Entry, talk: &[String], asked: &[Strin
     } else {
         &e.title
     };
+    let (what, who) = match from {
+        From::Ticket => (
+            "a ticket its person works on",
+            "Nobody has worked on this ticket yet. It is for",
+        ),
+        From::Command | From::Screen => (
+            "a run its person took over",
+            "CoderHelm worked on this ticket in",
+        ),
+    };
     let mut o = format!(
-        "# {}: a run its person took over\n\nCoderHelm worked on this ticket in {}. Its person has it now, in this folder: {}\n\n",
+        "# {}: {what}\n\n{who} {}. Its person has it now, in this folder: {}\n\n",
         h.ticket, h.repo, h.worktree
     );
     o.push_str("## The ticket\n\n");
@@ -620,7 +722,7 @@ fn brief(h: &Handed, s: &Saved, e: &runs::Entry, talk: &[String], asked: &[Strin
 }
 
 /// Writes the brief for `h` and answers where it is.
-fn write_brief(h: &Handed) -> Option<PathBuf> {
+fn write_brief(h: &Handed, from: From) -> Option<PathBuf> {
     let remote = crate::steer_cli::remote_of(&home::Config::load());
     let c = remote
         .as_ref()
@@ -649,7 +751,7 @@ fn write_brief(h: &Handed) -> Option<PathBuf> {
         .filter(|q| !q.is_empty() && !q.contains("took over"))
         .collect();
     let e = runs::find(&runs::list(), &h.run_id).unwrap_or_default();
-    let text = brief(h, &saved(&h.run_id), &e, &talk, &asked);
+    let text = brief(h, &saved(&h.run_id), &e, &talk, &asked, from);
     let to = brief_of(&h.run_id);
     home::private_dir(to.parent()?).ok()?;
     home::write_private(&to, text.as_bytes()).ok()?;
@@ -695,9 +797,25 @@ fn newest(h: &Handed, dir: &Path) -> Option<String> {
         .filter(|id| handover::session_file(dir, id).is_some())
 }
 
+/// The first words to Claude.
+fn hello(ticket: &str, brief: &Path, from: From) -> String {
+    let brief = brief.display();
+    let (about, tell) = match from {
+        From::Ticket => (
+            format!("I'm starting on {ticket} here with you. Nobody has worked on it yet. Read {brief} first: it has the ticket."),
+            "what it asks for, where you would start and what is unclear",
+        ),
+        From::Command | From::Screen => (
+            format!("{ticket} was CoderHelm's until now. I took it over and work on it here with you. Read {brief} first: it is about the run."),
+            "what is done, what was next and what is unclear",
+        ),
+    };
+    format!("{about} Then tell me in three short lines {tell}, and wait for me. Don't change anything before I ask, and don't push: I give the run back myself after leaving you.")
+}
+
 /// Opens Claude in the copy and stays with it until it ends. `ask`: what
 /// the person wants settled there, from the summary.
-fn attend(bin: &Path, h: &mut Handed, ask: &str) -> Result<Ended, String> {
+fn attend(bin: &Path, h: &mut Handed, ask: &str, from: From) -> Result<Ended, String> {
     let wt = PathBuf::from(&h.worktree);
     if !wt.is_dir() {
         return Err(format!("The copy isn't at {} any more.", h.worktree));
@@ -707,13 +825,9 @@ fn attend(bin: &Path, h: &mut Handed, ask: &str) -> Result<Ended, String> {
     let cwd = handover::folder_root(&wt)
         .filter(|r| crate::copies::under(std::slice::from_ref(r)).len() > 1)
         .unwrap_or(wt.clone());
-    let read = if h.opened { None } else { write_brief(h) };
+    let read = if h.opened { None } else { write_brief(h, from) };
     let hello = match &read {
-        Some(p) => format!(
-            "{} was CoderHelm's until now. I took it over and work on it here with you. Read {} first: it is about the run. Then tell me in three short lines what is done, what was next and what is unclear, and wait for me. Don't change anything before I ask, and don't push: I give the run back myself after leaving you.",
-            h.ticket,
-            p.display()
-        ),
+        Some(p) => hello(&h.ticket, p, from),
         None => String::new(),
     };
     let first = if ask.is_empty() {
@@ -923,7 +1037,11 @@ impl Sum {
         if self.why.is_none() && look.files > 0 && h.push_to.is_empty() {
             self.can = false;
             self.why = Some(Stuck {
-                why: give::NOT_YET.into(),
+                why: if e.kind == RoundKind::Plan {
+                    "This run is still planning, and CoderHelm can't take code back before there is a plan. Your work stays here.".into()
+                } else {
+                    give::NOT_YET.into()
+                },
                 ..Default::default()
             });
         }
@@ -1025,18 +1143,8 @@ impl Sum {
                 Choice::Again if settle => ("Open Claude again", "and settle this with it"),
                 Choice::Again => ("Open Claude again", ""),
             };
-            let on = i == self.at;
-            let l = if on {
-                Line::new()
-                    .text(" ")
-                    .strong(Tone::Run, "> ")
-                    .strong(Tone::Run, label)
-            } else if *c == Choice::GiveBack && !self.can {
-                Line::new().text("   ").dim(label)
-            } else {
-                Line::new().text("   ").text(label)
-            };
-            v.push(l.to(25).dim(hint).fit(w, p));
+            let can = *c != Choice::GiveBack || self.can;
+            v.push(option(i == self.at, can, label, hint).fit(w, p));
         }
         v.push(Line::new());
         if self.can {
@@ -1067,10 +1175,14 @@ impl Sum {
                 say(&mut v, Tone::Dim, "A note has at most 4,000 characters.");
             }
         }
-        let gap = |l: Line, k: &str, t: &str| l.text("   ").bold(k).dim(format!(" {t}"));
-        let keys = Line::new().text(" ").bold("up/down").dim(" choose");
-        let keys = gap(keys, "enter", "do it");
-        v.push(gap(keys, "esc", "keep it").fit(w, p));
+        v.push(
+            keys(&[
+                ("up/down", "choose"),
+                ("enter", "do it"),
+                ("esc", "keep it"),
+            ])
+            .fit(w, p),
+        );
         v
     }
 }

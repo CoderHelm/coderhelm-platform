@@ -21,6 +21,8 @@ use runner_api::handed::{HandedAnswer, HandedKind, HandedPost, Pushed};
 use runner_api::upload::{self as up, Verdict};
 
 use crate::api::{Api, ApiError};
+#[cfg(test)]
+use crate::git;
 use crate::handover::{self, Handed};
 use crate::{home, log};
 
@@ -362,18 +364,9 @@ fn from(h: &Handed) -> &str {
     }
 }
 
-/// Another copy beside this one: a run across several repositories.
-fn several(h: &Handed) -> bool {
-    let wt = Path::new(&h.worktree);
-    handover::folder_root(wt).is_some_and(|root| {
-        crate::copies::under(&[root])
-            .iter()
-            .any(|(_, c)| c.worktree != wt)
-    })
-}
-
+/// Work in another repository's copy beside this one, or loose there.
 const SEVERAL: &str =
-    "This run has more than one repository. CoderHelm can't take those back yet, so your work stays here.";
+    "Files outside this run's main repository changed. CoderHelm can't take those back yet, so your work stays here.";
 
 /// A merge, rebase or the like the person hasn't finished.
 fn unfinished(wt: &Path) -> Result<Option<&'static str>, Stuck> {
@@ -423,7 +416,7 @@ fn look_at(h: &Handed) -> Result<Look, Stuck> {
         tests: files.iter().filter(|(p, new)| *new && is_test(p)).count(),
         ..Default::default()
     };
-    if several(h) && (l.files > 0 || handover::others_changed(h)) {
+    if handover::others_changed(h) {
         l.stuck = Some(Stuck::new(SEVERAL));
         return Ok(l);
     }
@@ -1278,9 +1271,6 @@ pub fn give(
     let nothing = now == h.base_sha;
     let mut pushed = None;
     if !nothing {
-        if several(h) {
-            return Err(Stuck::new(SEVERAL));
-        }
         learn_branch(api, dev, h)?;
         if h.push_to.is_empty() {
             return Err(Stuck::new(NOT_YET));
@@ -1339,6 +1329,21 @@ pub fn give(
             }
             handover::save(h);
             handover::forget_brief(h);
+            // Work on the branch brings its note along; alone it is said to
+            // the run.
+            if nothing && !post.note.is_empty() {
+                let words = runner_api::steer::SayPost {
+                    text: post.note.clone(),
+                };
+                let r: Result<serde_json::Value, ApiError> =
+                    api.call(dev, &handover::path_of(&h.run_id, "say"), &words);
+                if r.is_err() {
+                    return Ok(format!(
+                        "{} is back with CoderHelm. Your note couldn't be sent, so say it again: {}",
+                        h.ticket, post.note
+                    ));
+                }
+            }
             Ok(if nothing {
                 format!("{} is back with CoderHelm. Nothing had changed.", h.ticket)
             } else {
@@ -1397,3 +1402,7 @@ pub fn sweep() -> u32 {
     crate::take_session::sweep_briefs();
     n
 }
+
+#[cfg(test)]
+#[path = "give_tests.rs"]
+mod tests;

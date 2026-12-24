@@ -460,12 +460,6 @@ pub fn words(h: &Handed) -> String {
 /// The copy's commits from its start, after committing what's
 /// uncommitted with `message`.
 pub fn post_for(h: &Handed, kind: HandedKind, message: &str) -> Result<HandedPost, String> {
-    post_of(h, kind, message).map(|(p, _)| p)
-}
-
-/// [`post_for`], with the commit it carries: what is committed in the copy
-/// after that isn't in it.
-fn post_of(h: &Handed, kind: HandedKind, message: &str) -> Result<(HandedPost, String), String> {
     let wt = Path::new(&h.worktree);
     let failed = |e: GitError| format!("git failed ({})", e.class);
     git::commit_all(wt, message).map_err(failed)?;
@@ -481,7 +475,7 @@ fn post_of(h: &Handed, kind: HandedKind, message: &str) -> Result<(HandedPost, S
         pushed: None,
         note: String::new(),
     };
-    Ok((p, tip))
+    Ok(p)
 }
 
 /// Where the post would carry a value from the copy's own local files
@@ -526,7 +520,7 @@ pub fn send(
 /// Sends the copy's work as it is at the takeover, so the run page and the
 /// cloud have it. A refusal is said in the log; the copy stays either way.
 pub fn send_copy(api: &Api, dev: &str, h: &Handed) {
-    let Ok((p, _)) = post_of(h, HandedKind::Copy, &format!("{}: work so far", h.ticket)) else {
+    let Ok(p) = post_for(h, HandedKind::Copy, &format!("{}: work so far", h.ticket)) else {
         return;
     };
     let r = send(api, dev, &h.run_id, Path::new(&h.worktree), &p);
@@ -929,6 +923,12 @@ pub fn cmd_from_here(ticket: &str, here: &Path, ask: bool) -> i32 {
 pub(crate) mod tests {
     use super::*;
 
+    /// How many files in the copy are changed and not committed yet.
+    fn loose_files(h: &Handed) -> usize {
+        let s = git::out(Path::new(&h.worktree), &["status", "--porcelain"]).unwrap();
+        s.lines().filter(|l| !l.trim().is_empty()).count()
+    }
+
     #[test]
     fn a_give_back_holding_a_local_value_is_never_sent() {
         let _h = home::testenv::home("handsec");
@@ -1011,7 +1011,7 @@ pub(crate) mod tests {
         std::env::remove_var("CLAUDE_CONFIG_DIR");
 
         assert!(wt.join("total.ts").is_file(), "the copy stays");
-        assert_eq!(uncommitted(&h), 0, "the work so far is committed");
+        assert_eq!(loose_files(&h), 0, "the work so far is committed");
         assert_eq!(git::commits_since(&wt, &base).unwrap().len(), 1);
         assert!(h.session_kept);
         // The conversation is in the person's own folder, under the same
@@ -1065,7 +1065,7 @@ pub(crate) mod tests {
         git::commit_all(&wt, "Fix the rounding").unwrap();
         std::fs::write(wt.join("note.md"), "checked by hand\n").unwrap();
         std::fs::remove_file(wt.join("old.ts")).unwrap();
-        assert_eq!(uncommitted(&h), 2);
+        assert_eq!(loose_files(&h), 2);
 
         let p = post_for(&h, HandedKind::GiveBack, "SHOP-9: my changes").unwrap();
         assert_eq!(p.kind, HandedKind::GiveBack);
@@ -1079,7 +1079,7 @@ pub(crate) mod tests {
             .collect();
         assert!(all.contains(&"total.ts") && all.contains(&"note.md") && all.contains(&"old.ts"));
         assert_eq!(p.diff_hash, runner_api::upload::diff_hash(&p.commits));
-        assert_eq!(uncommitted(&h), 0);
+        assert_eq!(loose_files(&h), 0);
     }
 
     #[test]
@@ -1328,14 +1328,13 @@ pub(crate) mod tests {
         git::add_worktree(&clone, &wt, "coderhelm/run_9", &base).unwrap();
         keep("run_9", "SHOP-9", "larkspur/shop", 1, &base, &wt, "", false);
         let h = load("run_9").unwrap();
-        let (_, sent) = post_of(&h, HandedKind::GiveBack, "mine").unwrap();
         std::fs::write(root.join(FINDER), "").unwrap();
-        assert!(!left_behind(&h, &sent));
+        assert!(!others_changed(&h));
         std::fs::create_dir_all(root.join("team/api")).unwrap();
-        assert!(left_behind(&h, &sent), "a folder that isn't a known copy");
+        assert!(others_changed(&h), "a folder that isn't a known copy");
         std::fs::remove_dir_all(root.join("team")).unwrap();
         std::fs::write(root.join("notes.md"), "mine\n").unwrap();
-        assert!(left_behind(&h, &sent));
+        assert!(others_changed(&h));
         drop_copy(&h);
         assert!(!wt.exists() && root.join("notes.md").exists());
         assert!(keeps(&root) && waiting().is_empty());
@@ -1363,22 +1362,6 @@ pub(crate) mod tests {
         crate::project::sweep_copies(&[]);
         home::remove(&home::clone_dir("larkspur/api"));
         whole(&wts[1].0, "the other repository's copy");
-        let (_, sent) = post_of(&h, HandedKind::GiveBack, "mine").unwrap();
-        assert!(left_behind(&h, &sent), "the other copy's change isn't sent");
-    }
-
-    /// Something was saved in the copy while it was being sent.
-    #[test]
-    fn a_change_made_while_it_was_sent_is_seen() {
-        let _h = home::testenv::home("handlate");
-        home::ensure().unwrap();
-        let (wt, _) = mine("run_8");
-        let h = load("run_8").unwrap();
-        let (_, sent) = post_of(&h, HandedKind::GiveBack, "SHOP-6: my changes").unwrap();
-        assert!(!left_behind(&h, &sent));
-        std::fs::write(wt.join("late.md"), "one more\n").unwrap();
-        assert!(left_behind(&h, &sent));
-        git::commit_all(&wt, "one more").unwrap();
-        assert!(left_behind(&h, &sent));
+        assert!(others_changed(&h), "the other copy's change isn't sent");
     }
 }
