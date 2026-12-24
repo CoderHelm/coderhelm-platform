@@ -361,14 +361,17 @@ pub struct Live<'a> {
 }
 
 impl Live<'_> {
-    /// Whether a person has the attempt's run: it is neither closed nor
-    /// ended for them.
+    /// Whether a person has the attempt's run, or that couldn't be read: it
+    /// is neither closed nor ended for them.
     async fn with_person(&self, rec: &PairRecord, run: &SideView) -> bool {
-        let item = run_item(self.state, &rec.team, &run.run_id).await;
-        item.is_some_and(|i| {
-            let rec = common::local_runs::store::RunRecord::from_item(&i);
-            super::local_run::fix_route::person_with(&rec).is_some()
-        })
+        let t = super::local_run::tables(self.state);
+        match t.run_local(&rec.team, &run.run_id).await {
+            Ok(r) => r.is_some_and(|r| super::local_run::fix_route::person_with(&r).is_some()),
+            Err(e) => {
+                warn!(run_id = %run.run_id, error = %e, "Whose the attempt is couldn't be read: it stays");
+                true
+            }
+        }
     }
 
     fn github(&self) -> Option<crate::clients::github::GitHubClient> {

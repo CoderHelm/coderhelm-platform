@@ -383,7 +383,7 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
         let feature = message.usage_feature();
         let ceiling_ref = serde_json::from_value::<models::WorkerMessage>(raw.clone())?;
         let subject = message.usage_subject();
-        let (_, stopped) = agent::policy::watch_stops(common::usage::with_feature(
+        let handled = agent::policy::watch_stops(common::usage::with_feature(
             feature,
             common::usage::with_subject(
                 subject,
@@ -393,8 +393,8 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
                     Box::pin(handle_message(Arc::clone(&state), message)),
                 ),
             ),
-        ))
-        .await;
+        ));
+        let ((_, stopped), again) = passes::comes_back::watched(handled).await;
         if let Some(step) = &admitted.step {
             passes::github_admission::release(&state, step).await;
         }
@@ -417,6 +417,11 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
                 again["continuation_run_id"] = serde_json::json!(run_id);
             }
             common::agent_policy::pause::keep(&*store, &team, &label, &run_id, &again).await;
+        }
+        // Not handled, and nothing else holds it: a failed event is what
+        // makes SQS deliver it again (`passes::comes_back`).
+        if again {
+            return Err("a message wasn't handled and comes again".into());
         }
     }
 
@@ -527,7 +532,10 @@ async fn handle_kept(state: Arc<WorkerState>, message: models::WorkerMessage) {
         Scope::Over => {}
         // Never run as if the pull request were CoderHelm's own.
         Scope::Unread => {
-            pr_care::queue(&state, &message, 60).await;
+            if !pr_care::queue(&state, &message, 60).await {
+                let e = passes::comes_back::NotKept::new("a round couldn't be kept for later");
+                warn!(error = %e, "The message comes again");
+            }
         }
         Scope::On(kept) => {
             clients::kept::scoped(
@@ -623,6 +631,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // read now, never left for the next event.
             passes::ticket_comments::after_round(&state, &team_id, &run_id).await;
             if let Err(e) = round {
+                if passes::comes_back::asked() {
+                    warn!(run_id, error = %e, "The message comes again");
+                    return;
+                }
                 // The run guard fired: it waits on a person, one way.
                 if passes::run_guard::settle_open_pr(&state, &team_id, &run_id).await {
                     return;
@@ -828,6 +840,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             passes::plan_continue::after_step(&state, &team_id, &started).await;
             passes::ticket_comments::after_round(&state, &team_id, &run_id).await;
             if let Err(e) = resumed {
+                if passes::comes_back::asked() {
+                    warn!(run_id, error = %e, "The message comes again");
+                    return;
+                }
                 // GitHub refusing for a while (its hourly limit, a 5xx, no
                 // answer) is never how a resume ends: the run waits for the
                 // reset as it stands and goes on by itself.

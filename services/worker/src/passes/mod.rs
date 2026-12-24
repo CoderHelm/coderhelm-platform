@@ -1450,6 +1450,7 @@ pub mod code_graph;
 /// The repository's code map: brought to the base before planning, given
 /// to the planner and the coder (`common::code_map`).
 pub(crate) mod code_map;
+pub(crate) mod comes_back;
 mod completeness;
 pub mod conventions;
 pub mod conversation;
@@ -1774,9 +1775,20 @@ pub async fn orchestrate_ticket(
     if is_continuation {
         // Its person took it over: the run goes on when they give it back,
         // with a step of its own.
-        if local_run::fix_route::taken_over(state, &msg.team_id, &run_id).await? {
-            info!(run_id, "The run is its person's: this step doesn't start");
-            return Ok(());
+        match local_run::fix_route::taken_over(state, &msg.team_id, &run_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                info!(run_id, "The run is its person's: this step doesn't start");
+                return Ok(());
+            }
+            Err(e) => {
+                warn!(run_id, error = %e, "Whose the run is couldn't be read: this step comes again");
+                if send_ticket_after(state, &msg, 60).await {
+                    return Ok(());
+                }
+                let why = "a run's step couldn't be sent again";
+                return Err(comes_back::NotKept::new(why).into());
+            }
         }
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         if let Some(hop) = common::github_wait::hop(msg.github_wait.until, now) {
