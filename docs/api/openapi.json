@@ -19396,6 +19396,16 @@
               }
             },
             "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The run could not be cancelled just now and goes on. Try again."
           }
         },
         "security": [

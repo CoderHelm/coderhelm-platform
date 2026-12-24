@@ -2068,6 +2068,109 @@ fn a_persons_own_run_counts_once_when_it_is_given_back() {
     });
 }
 
+impl Replay {
+    /// The hosted deployment with billing enforced, as the worker's start
+    /// sets it up, for the rest of this process (each test has its own).
+    async fn hosted(&self) {
+        use aws_sdk_secretsmanager::config::{retry::RetryConfig, Builder};
+        use aws_sdk_secretsmanager::config::{BehaviorVersion, Region};
+        std::env::set_var("DEPLOYMENT_KIND", "hosted");
+        std::env::set_var("BILLING_TABLE_NAME", "billing");
+        // Nothing answers there: no Stripe config, which no gate reads.
+        let secrets = Builder::new()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .endpoint_url("http://127.0.0.1:9")
+            .retry_config(RetryConfig::disabled())
+            .build();
+        common::billing::init(
+            self.state.dynamo.clone(),
+            self.state.sqs.clone(),
+            &aws_sdk_secretsmanager::Client::from_conf(secrets),
+            "none",
+            &self.state.config.analytics_table_name,
+            &self.state.config.ticket_queue_url,
+            reqwest::Client::new(),
+        )
+        .await;
+        common::billing::counter::install(
+            self.state.dynamo.clone(),
+            &self.state.config.analytics_table_name,
+        );
+        assert!(common::billing::gate::hosted());
+    }
+
+    /// How many runs a month the Free plan allows.
+    fn free_runs(&self, n: u64) {
+        use common::billing::types::{FLAGS_PK, FLAGS_SK};
+        self.aws.store.put(
+            "billing",
+            &[
+                ("pk", json!(FLAGS_PK)),
+                ("sk", json!(FLAGS_SK)),
+                ("enforced", json!(true)),
+                ("free_runs", json!(n)),
+            ],
+        );
+    }
+
+    /// The runs counted for the team this month.
+    fn runs_counted(&self) -> Value {
+        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        let rows = self.aws.store.rows("analytics");
+        let row = rows
+            .iter()
+            .find(|r| r["team_id"] == json!(TEAM) && r["period"] == json!(month));
+        row.map(|r| r[common::billing::usage::RUNS_FIELD].clone())
+            .unwrap_or(Value::Null)
+    }
+}
+
+/// Given back when the plan has no runs left: it waits, uncounted, with the
+/// person's work on its branch. Once the plan has room it is woken, goes on
+/// and has counted once.
+#[test]
+fn a_run_given_back_waits_for_the_plan_and_counts_once() {
+    use crate::passes::{local_run::tick, plan_wake};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.persons_own_given_back().await;
+        r.free_runs(1);
+        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        r.aws.store.put(
+            "analytics",
+            &[
+                ("team_id", json!(TEAM)),
+                ("period", json!(month)),
+                (common::billing::usage::RUNS_FIELD, json!(1)),
+            ],
+        );
+        r.hosted().await;
+        let asked = r.steps().len();
+        tick::run(&r.state, r.given()).await.unwrap();
+        r.go_on().await;
+        let row = r.row();
+        assert_eq!(row["status"], json!("needs_input"), "{}", r.whole_story());
+        let waits = row["waiting_on"].to_string();
+        assert!(waits.contains("plan_limit"), "{waits}");
+        assert_eq!(r.steps().len(), asked, "{}", r.whole_story());
+        assert_eq!((r.runs_counted(), r.counted()), (json!(1), None));
+        // Still no room: a wake leaves it as it is.
+        assert_eq!(plan_wake::wake_team(&r.state, TEAM, None).await, 0);
+        assert_eq!(r.runs_counted(), json!(1));
+
+        r.free_runs(5);
+        assert_eq!(plan_wake::wake_team(&r.state, TEAM, None).await, 1);
+        let next = r.next();
+        r.step(next).await;
+        assert!(r.steps().len() > asked, "{}", r.whole_story());
+        assert!(r.counted().is_some(), "{}", r.whole_story());
+        assert_eq!(r.runs_counted(), json!(2), "{}", r.whole_story());
+        let text = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(text.as_deref(), Some(NOTED), "{}", r.whole_story());
+    });
+}
+
 /// Given back while the team's tokens are used up: the run is the cloud's
 /// again, so it waits at the limit before any model is asked, and the
 /// person's work stays on its branch.

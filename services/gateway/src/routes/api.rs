@@ -3989,6 +3989,7 @@ pub async fn re_review_run(
         (status = 200, description = "The run is cancelled.", body = RunActionResult,
             example = json!({ "status": "cancelled" })),
         (status = 400, description = "The run is not running (or doesn't exist).", body = crate::openapi::ErrorBody),
+        (status = 503, description = "The run could not be cancelled just now and goes on. Try again.", body = crate::openapi::ErrorBody),
     ),
     security(("api_key" = ["runs"])),
 )]

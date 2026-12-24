@@ -391,6 +391,9 @@ fn key_names(o: &Obj) -> &'static [&'static str] {
     } else if o.contains_key("event_id") && !o.contains_key("sk") {
         // The Jira events table.
         &["team_id", "event_id"]
+    } else if o.contains_key("period") && !o.contains_key("sk") {
+        // The analytics table: a team's months, and its counting markers.
+        &["team_id", "period"]
     } else {
         // The runs table's sort key is `run_id`: two runs of a team are
         // two items.
@@ -1239,18 +1242,37 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                 }
                 seen.push((t.clone(), key));
             }
-            let failed = store
+            let kind = "com.amazonaws.dynamodb.v20120810#TransactionCanceledException";
+            let message = "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]";
+            if store
                 .cancel_transactions
                 .load(std::sync::atomic::Ordering::SeqCst)
-                || writes.iter().any(|(t, kind, w)| {
+            {
+                return error(kind, message);
+            }
+            // Which of the writes didn't hold, in their order.
+            let holds: Vec<bool> = writes
+                .iter()
+                .map(|(t, kind, w)| {
                     let rows = tables.get(t).cloned().unwrap_or_default();
-                    !write_holds(&rows, w, kind)
-                });
-            if failed {
-                return error(
-                    "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
-                    "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]",
-                );
+                    write_holds(&rows, w, kind)
+                })
+                .collect();
+            if holds.contains(&false) {
+                let reasons: Vec<Value> = holds
+                    .iter()
+                    .map(|h| match h {
+                        true => json!({ "Code": "None" }),
+                        false => json!({ "Code": "ConditionalCheckFailed" }),
+                    })
+                    .collect();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [("content-type", "application/x-amz-json-1.0")],
+                    json!({ "__type": kind, "message": message, "CancellationReasons": reasons })
+                        .to_string(),
+                )
+                    .into_response();
             }
             for (t, kind, w) in &writes {
                 apply(tables.entry(t.clone()).or_default(), w, kind);

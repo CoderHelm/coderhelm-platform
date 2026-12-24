@@ -361,7 +361,7 @@ pub async fn team_runs(
 #[utoipa::path(post, path = "/api/runner/runs/{run_id}/cancel", tag = "Runner",
     params(("run_id" = String, Path)),
     responses((status = 200, body = CancelAnswer), (status = 403, body = runner_api::ErrorBody),
-        (status = 409, body = runner_api::ErrorBody)))]
+        (status = 409, body = runner_api::ErrorBody), (status = 503, body = runner_api::ErrorBody)))]
 pub async fn cancel(
     State(state): State<Shared>,
     headers: HeaderMap,

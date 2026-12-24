@@ -752,6 +752,34 @@ fn a_tickets_runs_say_where_it_stands() {
         ]),
         TicketState::NeedsAnswer
     );
+    // One that goes on by itself asks nobody anything: what it waits for.
+    use common::token_room::{Pause, PLAN_BUILD_MINUTES, PLAN_RUNS};
+    let next = "2027-01-01T00:00:00Z";
+    for (pause, says) in [
+        (
+            Pause::plan_limit(PLAN_RUNS, 25, 25, next),
+            "waits, no runs left",
+        ),
+        (
+            Pause::plan_limit(PLAN_BUILD_MINUTES, 9, 9, next),
+            "waits, no build minutes left",
+        ),
+        (Pause::no_model_key(), "waits for a model key"),
+    ] {
+        let mut on = common::run_wait::WaitingOn::fixed("Wait", "", "");
+        on.pause = Some(pause);
+        let on = serde_json::to_string(&on).unwrap();
+        let paused = [
+            ("run_id", "R1"),
+            ("status", "needs_input"),
+            ("waiting_on", on.as_str()),
+        ];
+        let at = standing(&[run(&paused)], PRIYA, now);
+        assert_eq!(
+            (at.state, at.doing.as_str()),
+            (TicketState::CoderHelm, says)
+        );
+    }
     let pr = [
         ("run_id", "R1"),
         ("status", "completed"),

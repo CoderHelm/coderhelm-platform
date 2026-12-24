@@ -124,6 +124,24 @@ fn doing(run: &Item) -> String {
     }
 }
 
+/// What a run that goes on by itself waits for: the plan, the team's tokens
+/// or its model, never a person's answer. `None`: it waits for a person.
+fn waits_for(run: &Item) -> Option<String> {
+    use common::token_room::{PauseKind, PLAN_BUILD_MINUTES};
+    let p = common::run_wait::WaitingOn::of_item(run)?.pause?;
+    let words = match p.kind {
+        PauseKind::PlanLimit if p.limit == PLAN_BUILD_MINUTES => "waits, no build minutes left",
+        PauseKind::PlanLimit => "waits, no runs left",
+        PauseKind::TokenLimit | PauseKind::TokenRoom | PauseKind::DailyLimit => {
+            "waits, token limit reached"
+        }
+        PauseKind::NoModelKey => "waits for a model key",
+        PauseKind::ProviderRefused => "waits, model key refused",
+        PauseKind::ProviderBusy => "waits for the model",
+    };
+    Some(words.into())
+}
+
 /// Where the ticket's runs leave it, for `me`. A person's own work comes
 /// first, then a run that works, then one that waits for an answer, then an
 /// open pull request. `Ready`: none of them.
@@ -167,6 +185,12 @@ pub fn standing(runs: &[Item], me: &str, now: chrono::DateTime<chrono::Utc>) -> 
         return Standing::default();
     };
     if st(r, "status") == run_status::NEEDS_INPUT {
+        if let Some(doing) = waits_for(r) {
+            return Standing {
+                doing,
+                ..of(r, TicketState::CoderHelm)
+            };
+        }
         return of(r, TicketState::NeedsAnswer);
     }
     // Letting a run go, or cancelling it, leaves its pull request open.
