@@ -5378,6 +5378,7 @@ async fn a_refused_give_back_prints_commands_that_push_the_work() {
                 plan: Vec::new(),
                 scope: Vec::new(),
                 commands: Vec::new(),
+                recheck: None,
             }];
             t.put_blob(&key, &brief).await.unwrap();
         }
