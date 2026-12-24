@@ -86,7 +86,7 @@ pub(super) async fn page_offers(
     }
     let kept = *SAID.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, takes)) = kept.filter(|_| !cfg!(test)) {
-        let good_for = Duration::from_secs(if takes { 300 } else { 30 });
+        let good_for = Duration::from_secs(if takes { 300 } else { 10 });
         if at.elapsed() < good_for {
             return takes;
         }

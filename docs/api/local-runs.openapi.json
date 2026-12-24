@@ -7981,6 +7981,7 @@
           }
         }
       },
+<<<<<<< HEAD
       "NoWindow": {
         "type": "string",
         "description": "Why no window came.",
@@ -7991,6 +7992,25 @@
           "late",
           "failed"
         ]
+=======
+      "NoPush": {
+        "type": "object",
+        "description": "Why a taken-over run has no branch to give it back by.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`planning`, `several_repositories`, `no_ticket`, `no_branch`,\n`other_machine`, `updating` or `unknown`. With the last two, asking\nagain later can answer a branch. A newer server may send others."
+          },
+          "message": {
+            "type": "string",
+            "description": "The same in a sentence, for the person."
+          }
+        }
+>>>>>>> origin/give-back-by-branch
       },
       "Note": {
         "type": "object",
@@ -12823,7 +12843,18 @@
           },
           "push_to": {
             "type": "string",
-            "description": "The branch the person's work goes on before a give-back\n([`HandedPost::pushed`]). Empty: this run can't be given back that\nway, and with changes it stays with the person."
+            "description": "The branch the person's work goes on before a give-back\n([`HandedPost::pushed`]). Empty: this run can't be given back that\nway ([`Self::no_push`] says why), and with changes it stays with the\nperson."
+          },
+          "no_push": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoPush",
+                "description": "Why `push_to` is empty; absent when it names a branch, and from an\nolder server."
+              }
+            ]
           },
           "was_writing": {
             "type": "boolean",

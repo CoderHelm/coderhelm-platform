@@ -148,6 +148,9 @@ pub struct ClaudeHere {
     /// before it takes such a run over.
     #[serde(default)]
     pub planning: bool,
+    /// Why it can't go back by its branch, when the server can say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_push: Option<crate::handed::NoPush>,
 }
 
 #[cfg(test)]

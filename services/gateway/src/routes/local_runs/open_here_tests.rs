@@ -9,7 +9,9 @@ use axum::http::StatusCode;
 use axum::Extension;
 use runner_api::handed::CAN_HAND_OVER;
 use runner_api::machines::LocalState;
-use runner_api::open_here::{CopyHere, CopyStep, NoWindow, CAN_OPEN_CLAUDE};
+use runner_api::open_here::{
+    CopyHere, CopyStep, NoWindow, CAN_GIVE_BACK_BY_BRANCH, CAN_OPEN_CLAUDE,
+};
 use runner_api::poll::PollRequest;
 use serde_json::{json, Value};
 
