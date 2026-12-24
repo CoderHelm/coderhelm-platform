@@ -709,6 +709,7 @@ pub fn person_state(
         },
         projects: projects_for(set, device, team),
         keep_awake: set.keep_awake,
+        open_window: set.open_window,
         low_priority: set.low_priority,
         // Filled in by the poll from the team's repositories.
         team_repos: Vec::new(),
@@ -1338,6 +1339,7 @@ pub async fn poll(
     beat.toolchain.truncate(20);
     beat.repos.truncate(100);
     beat.held.truncate(10);
+    beat.copies.truncate(10);
     beat.suggestions.truncate(100);
     for sug in beat.suggestions.iter_mut() {
         sug.shape = sug.shape.chars().take(200).collect();
@@ -1469,11 +1471,21 @@ pub async fn poll(
             super::handed::asked_back(&state, &c.device.team_id, &c.device.device_id, &req.handed)
                 .await
         };
+        let open = if req
+            .can
+            .iter()
+            .any(|c| c == runner_api::open_here::CAN_OPEN_CLAUDE)
+        {
+            super::open_here::asked_open(&state, &c.device, &req.handed).await
+        } else {
+            Vec::new()
+        };
         let done = !leases.is_empty()
             || !offers.is_empty()
             || !notices.is_empty()
             || command.is_some()
-            || !give_back.is_empty();
+            || !give_back.is_empty()
+            || !open.is_empty();
         if done || started.elapsed().as_secs() >= wait {
             return ok(PollResponse {
                 offers,
@@ -1483,6 +1495,7 @@ pub async fn poll(
                 person: person.clone(),
                 notices,
                 give_back,
+                open,
                 verdict: Some(verdict.clone()),
                 next_poll_ms: if req.held.is_empty() {
                     1000

@@ -951,13 +951,20 @@ pub async fn takeover(
     if claims.require_role(1).is_err() {
         return forbidden("Your role can't do that.");
     }
-    takeover_as(&state, &claims, &run_id).await
+    takeover_as(&state, &claims, &run_id, None).await
 }
 
 /// The takeover for `claims`: the person's own click or session, or their
 /// machine's `coderhelm takeover` (the runner route answers for the
-/// machine's person).
-pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Response {
+/// machine's person). With `open_on`, the page's "Work on it in Claude Code":
+/// only while that device's lease holds the run, and the machine is asked to
+/// open Claude in the same write.
+pub async fn takeover_as(
+    state: &Shared,
+    claims: &Claims,
+    run_id: &str,
+    open_on: Option<&str>,
+) -> Response {
     let run_id = run_id.to_string();
     if claims.require_role(1).is_err() {
         return forbidden("Your role can't do that.");
@@ -1036,6 +1043,9 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Respo
         .strip_prefix("local:")
         .unwrap_or("")
         .to_string();
+    if open_on.is_some_and(|d| d != copy_device) {
+        return conflict("The run moved on just now. Look at it again and try once more.");
+    }
     let holder = person_holder(&claims.sub);
     // The epoch moves on: nothing more of the machine's round is taken
     // (progress, upload or finish), and its next heartbeat tells it to stop
@@ -1047,6 +1057,10 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Respo
         ("local_taken_over_at", s(&rfc(at))),
         ("local_handed_device", s(&copy_device)),
         ("local_give_back_at", s("")),
+        (
+            super::open_here::OPEN_AT,
+            s(&open_on.map(|_| rfc(at)).unwrap_or_default()),
+        ),
         (super::handed::ASKED, s("")),
     ];
     match t

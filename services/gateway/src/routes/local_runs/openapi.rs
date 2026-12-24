@@ -96,6 +96,7 @@ refresh token). Saves that carry a `version` take it back in `If-Match`. Errors 
         super::session::review_note,
         super::session::takeover,
         super::handed::give_back,
+        super::open_here::open,
     ),
     components(schemas(
         runner_api::ErrorBody,

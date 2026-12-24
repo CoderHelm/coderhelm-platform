@@ -26,7 +26,7 @@ use super::tests::{
 };
 use crate::fake_aws;
 
-async fn claimed(
+pub(super) async fn claimed(
     f: &fake_aws::Fake,
     state: &std::sync::Arc<crate::AppState>,
     run: &str,

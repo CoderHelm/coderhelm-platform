@@ -326,6 +326,7 @@ pub fn can() -> Vec<String> {
     let mut v = vec![
         runner_api::handed::CAN_HAND_OVER.to_string(),
         runner_api::steer::CAN_STEER.to_string(),
+        runner_api::open_here::CAN_OPEN_CLAUDE.to_string(),
     ];
     if cfg!(target_os = "macos") || std::env::var_os("CODERHELM_SETTINGS_OPENER").is_some() {
         v.push(runner_api::notify::CAN_OPEN_NOTIFY_SETTINGS.to_string());
@@ -409,6 +410,21 @@ fn daemon_run(once: bool) -> i32 {
         Ok(a) => Arc::new(a),
         Err(_) => return 1,
     };
+    // Windows with Claude, and the buttons on their notifications: looked
+    // after beside the poll, which may wait.
+    {
+        let (api, dev) = (api.clone(), cfg.device_id.clone());
+        crate::window::forget_gone();
+        std::thread::spawn(move || loop {
+            for run_id in crate::window::tend() {
+                let (api, dev) = (api.clone(), dev.clone());
+                std::thread::spawn(move || {
+                    crate::handover::give_back_from_dashboard(&api, &dev, &run_id)
+                });
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        });
+    }
     let runner_bin = std::env::current_exe().unwrap_or_else(|_| "coderhelm".into());
     // Rounds a crash or reboot left: their work goes up first, then they
     // finish (`checkpoint::salvage_all`).
@@ -678,6 +694,9 @@ fn daemon_run(once: bool) -> i32 {
                 busy.store(false, Ordering::SeqCst);
             });
         }
+        let mut kept = crate::handover::waiting();
+        kept.truncate(10);
+        let copies = crate::window::copies(&kept);
         let req = PollRequest {
             protocol: PROTOCOL,
             runner_version: home::VERSION.into(),
@@ -703,7 +722,11 @@ fn daemon_run(once: bool) -> i32 {
                     interrupted: h.shared.interrupted.load(Ordering::SeqCst),
                 })
                 .collect(),
-            wait_secs: if held.is_empty() { LONG_POLL_SECS } else { 0 },
+            wait_secs: if held.is_empty() {
+                crate::window::poll_wait(&copies, LONG_POLL_SECS)
+            } else {
+                0
+            },
             acks: std::mem::take(&mut acks),
             desktop: {
                 // What macOS says now, read again every few minutes (and
@@ -717,11 +740,8 @@ fn daemon_run(once: bool) -> i32 {
             unchecked: crate::unknown::all(),
             suggestions: suggestions.clone(),
             can: can(),
-            handed: crate::handover::waiting()
-                .into_iter()
-                .take(10)
-                .map(|h| h.run_id)
-                .collect(),
+            handed: kept.into_iter().map(|h| h.run_id).collect(),
+            copies,
             projects: projects.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             notes: notes.clone(),
             folder_access: folder_access.clone(),
@@ -888,8 +908,16 @@ fn daemon_run(once: bool) -> i32 {
                     }
                 }
                 LeaseVerdict::Stop => h.shared.signal(Signal::Stop),
-                LeaseVerdict::HandedOver => h.shared.signal(Signal::HandedOver),
+                LeaseVerdict::HandedOver => {
+                    let link = links.get(&l.run_id).map_or("", |s| s);
+                    crate::window::remember_link(&l.run_id, link);
+                    h.shared.signal(Signal::HandedOver)
+                }
             }
+        }
+        // "Work on it in Claude Code" on the run page.
+        for ask in resp.open.iter().take(5) {
+            crate::window::asked(ask, person.open_window);
         }
         // Copies the person gave back on the run page.
         for run_id in resp.give_back.iter().take(5) {

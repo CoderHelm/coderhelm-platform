@@ -136,6 +136,10 @@ pub struct PollRequest {
     /// (`crate::handed`), so the server can say which were given back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handed: Vec<String>,
+    /// How each of those copies is doing here, for the run page
+    /// (`crate::open_here`). At most ten.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<crate::open_here::CopyHere>,
     /// What the runner found of each repo's own project here (names only:
     /// no file contents, no variable values). Sent when it changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,6 +348,11 @@ pub struct PollResponse {
     /// keeps (`crate::handed`): send each copy as a give-back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub give_back: Vec<String>,
+    /// Runs the person pressed "Work on it in Claude Code" or "Open Claude"
+    /// for, whose copy this machine keeps. Sent only to a runner that named
+    /// [`crate::open_here::CAN_OPEN_CLAUDE`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<crate::open_here::OpenAsk>,
     /// Can this machine run tickets now, as the dashboard says it
     /// (`crate::verdict`): `coderhelm status` prints these words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -432,6 +441,10 @@ pub struct PersonState {
     /// Keep the machine awake while a run goes (on power).
     #[serde(default)]
     pub keep_awake: bool,
+    /// "Open a window on this Mac when I press the button". Absent (an
+    /// older server): off, and such a server never asks for one.
+    #[serde(default)]
+    pub open_window: bool,
     /// Claude runs at a lower CPU priority.
     #[serde(default)]
     pub low_priority: bool,

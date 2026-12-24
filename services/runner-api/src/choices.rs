@@ -23,6 +23,9 @@ pub struct Choices {
     /// Tickets at the same time, 1 to 3.
     pub slots: u32,
     pub keep_awake: bool,
+    /// The run page's button opens a window with Claude on this machine.
+    #[serde(default = "yes")]
+    pub open_window: bool,
     pub low_priority: bool,
     /// Items teammates give the person are accepted without asking each
     /// time. Off: "ask me each time".
@@ -75,6 +78,7 @@ impl Choices {
             repos: set.repos.clone(),
             slots: set.slots.clamp(1, 3),
             keep_awake: set.keep_awake,
+            open_window: set.open_window,
             low_priority: set.low_priority,
             accept_voyage_items: set.accept_voyage_items,
             ask_before_start: set.ask_before_start,
@@ -115,6 +119,8 @@ pub struct ChoicesPatch {
     pub slots: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_awake: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_window: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub low_priority: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,6 +299,9 @@ impl ChoicesPatch {
         if let Some(v) = self.keep_awake {
             set.keep_awake = v;
         }
+        if let Some(v) = self.open_window {
+            set.open_window = v;
+        }
         if let Some(v) = self.low_priority {
             set.low_priority = v;
         }
@@ -456,6 +465,12 @@ pub const SETTINGS: &[Setting] = &[
         kind: Kind::Switch,
     },
     Setting {
+        key: "open-window",
+        label: "Open a window on this machine when I press the button",
+        help: "Work on it in Claude Code, on a run's page, opens your terminal here with Claude. Off: a notification instead.",
+        kind: Kind::Switch,
+    },
+    Setting {
         key: "low-priority",
         label: "Run Claude at lower priority",
         help: "Off by default: runs go at normal speed. On: your own apps get the processor first, and a run may take longer.",
@@ -536,6 +551,7 @@ pub fn value_words(c: &Choices, key: &str) -> String {
         "run-here" => yes(c.on),
         "at-once" => c.slots.to_string(),
         "keep-awake" => yes(c.keep_awake),
+        "open-window" => yes(c.open_window),
         "low-priority" => yes(c.low_priority),
         "teammate-items" => if c.accept_voyage_items {
             "accept"
@@ -603,6 +619,7 @@ pub fn parse(key: &str, value: &str) -> Result<ChoicesPatch, String> {
             match s.key {
                 "run-here" => p.on = Some(v),
                 "keep-awake" => p.keep_awake = Some(v),
+                "open-window" => p.open_window = Some(v),
                 "low-priority" => p.low_priority = Some(v),
                 "notifications" => p.notifications = Some(v),
                 "ask-first" => p.ask_before_start = Some(v),
@@ -655,6 +672,7 @@ pub fn diff(from: &Choices, to: &Choices) -> ChoicesPatch {
         on: ch(from.on, to.on),
         slots: (from.slots != to.slots).then_some(to.slots),
         keep_awake: ch(from.keep_awake, to.keep_awake),
+        open_window: ch(from.open_window, to.open_window),
         low_priority: ch(from.low_priority, to.low_priority),
         accept_voyage_items: ch(from.accept_voyage_items, to.accept_voyage_items),
         ask_before_start: ch(from.ask_before_start, to.ask_before_start),
@@ -772,6 +790,10 @@ mod tests {
 
     #[test]
     fn settings_parse_from_the_cli_and_say_what_to_type_when_wrong() {
+        assert_eq!(
+            parse("open-window", "off").unwrap().open_window,
+            Some(false)
+        );
         assert_eq!(parse("keep-awake", "off").unwrap().keep_awake, Some(false));
         assert_eq!(parse("keep_awake", "ON").unwrap().keep_awake, Some(true));
         assert_eq!(parse("at-once", "2").unwrap().slots, Some(2));

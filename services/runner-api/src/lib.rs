@@ -43,6 +43,8 @@
 //!   already allow, put to the person.
 //! - [`handed`]: taking a run over on the person's machine, and giving it
 //!   back.
+//! - [`open_here`]: "Work on it in Claude Code" on the run page, and the
+//!   window it opens on the person's machine.
 //! - [`steer`]: talking to a run from the terminal, and a run on this
 //!   machine hearing what people tell it.
 //! - [`plan_here`]: planning on the person's machine, its folder, and the
@@ -58,6 +60,7 @@ pub mod evidence;
 pub mod handed;
 pub mod machines;
 pub mod notify;
+pub mod open_here;
 pub mod own_mcp;
 pub mod paths;
 pub mod plan_here;

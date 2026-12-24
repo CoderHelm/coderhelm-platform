@@ -95,7 +95,7 @@ pub async fn runner_takeover(
         Err(r) => return r,
     };
     super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
-    super::session::takeover_as(&state, &c.member, &run_id).await
+    super::session::takeover_as(&state, &c.member, &run_id, None).await
 }
 
 /// The words a give-back answers.
@@ -220,7 +220,7 @@ async fn not_taken(
 }
 
 /// Whether nothing goes on with the run, whoever gives it back.
-fn over(status: &str) -> bool {
+pub(super) fn over(status: &str) -> bool {
     common::run_status::ended_by_person(status) || status == common::run_status::MERGED
 }
 

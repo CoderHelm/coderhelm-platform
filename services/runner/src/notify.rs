@@ -1,6 +1,8 @@
 //! Desktop notifications: a ticket key and fixed words, never a title, a
 //! question or code (the lock screen may show them). A click opens the
-//! notice's signed-in page; a notification never acts.
+//! notice's signed-in page. The only buttons are on a notification about a
+//! copy the person took over (`crate::window`): they leave a note for the
+//! background service, which checks the run again before it does anything.
 //!
 //! What shows them, first found first:
 //! - macOS: `CoderHelm Notifier.app` (next to the binary, or in the
@@ -367,6 +369,27 @@ pub fn helper_result(text: &str) -> Result<(), String> {
 
 /// [`show`], answering which tool showed it (`helper`, `osascript`, ...).
 pub fn deliver(title: &str, body: &str, link: &str) -> Result<&'static str, String> {
+    deliver_with(title, body, link, None)
+}
+
+/// The helper's arguments for the buttons of a run's copy: `open` ("Open
+/// Claude") or `again` ("Open again"), each with "Give it back".
+fn buttons(tool: &Tool, run: Option<(&str, &str)>) -> Vec<String> {
+    match (tool, run) {
+        (Tool::Helper(_), Some((kind, run))) => {
+            vec!["--buttons".into(), kind.into(), "--run".into(), run.into()]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// [`deliver`], with buttons for a copy the person took over.
+pub fn deliver_with(
+    title: &str,
+    body: &str,
+    link: &str,
+    run: Option<(&str, &str)>,
+) -> Result<&'static str, String> {
     if std::env::var("CODERHELM_NOTIFY").as_deref() == Ok("off") {
         return Err("notifications are turned off on this machine".into());
     }
@@ -379,6 +402,7 @@ pub fn deliver(title: &str, body: &str, link: &str) -> Result<&'static str, Stri
         let _ = crate::home::private_dir(result.parent().expect("has a folder"));
     }
     let mut c = command(&t, title, body, link, &group, &result);
+    c.args(buttons(&t, run));
     c.stdin(Stdio::null()).stderr(Stdio::null());
     let r = match &t {
         Tool::NotifySend { actions: true } if !link.is_empty() => wait_for_click(c, link),

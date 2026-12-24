@@ -1,0 +1,330 @@
+//! "Work on it in Claude Code" on the run page (`runner_api::open_here`):
+//! the person's own machine opens Claude in the run's copy.
+//!
+//! - `POST /api/runs/{run_id}/local/open`: takes the run over when it isn't
+//!   the person's yet, and asks the machine that has the copy to open it.
+//!   Everything is checked before anything is taken: the machine is the
+//!   caller's own, active, heard from lately and new enough. Nobody else, an
+//!   admin or an API key included, can open a window on a person's machine.
+//! - [`asked_open`]: the poll's `open`, told once, and only to the machine
+//!   that keeps the copy for the person who took the run over. It names the
+//!   run and nothing else.
+//! - [`view`]: the run page's part, for the run's own person only.
+
+use std::collections::HashMap;
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::Extension;
+use common::local_runs::store::{Device, RunRecord};
+use runner_api::handed::CAN_HAND_OVER;
+use runner_api::machines::{Executor, LocalState};
+use runner_api::open_here::{
+    CantOpen, ClaudeHere, CopyStep, GiveBackWay, NoWindow, OpenAsk, CAN_GIVE_BACK_BY_BRANCH,
+    CAN_OPEN_CLAUDE, OFFLINE_SECS, OPEN_WITHIN_SECS,
+};
+use runner_api::{ErrorBody, ErrorCode};
+use serde::Serialize;
+
+use super::{fail, now, ok, rfc, tables, unavailable, Shared};
+use crate::models::Claims;
+use crate::AppState;
+
+type Item = HashMap<String, AttributeValue>;
+
+/// When the person last asked their machine to open Claude for the run;
+/// empty once the machine was told.
+pub const OPEN_AT: &str = "local_open_at";
+
+/// The audit line for a window asked for.
+pub const ASKED_TO_OPEN: &str = "local_run_open_asked";
+
+/// Presses a minute, per person.
+const PER_MINUTE: u64 = 10;
+
+fn s(v: &str) -> AttributeValue {
+    AttributeValue::S(v.to_string())
+}
+
+fn text(item: &Item, k: &str) -> String {
+    item.get(k)
+        .and_then(|v| v.as_s().ok())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn conflict(msg: &str) -> Response {
+    fail(StatusCode::CONFLICT, ErrorCode::Invalid, msg)
+}
+
+fn can(d: &Device, word: &str) -> bool {
+    d.beat
+        .as_ref()
+        .is_some_and(|b| b.can.iter().any(|c| c == word))
+}
+
+/// Why `d` can't be asked to open Claude now, if it can't.
+fn cant(d: &Device, at: i64) -> Option<CantOpen> {
+    if !d.active() {
+        Some(CantOpen::NoCopy)
+    } else if at - d.last_seen > OFFLINE_SECS {
+        Some(CantOpen::Offline)
+    } else if !can(d, CAN_OPEN_CLAUDE) || !can(d, CAN_HAND_OVER) {
+        Some(CantOpen::OldRunner)
+    } else {
+        None
+    }
+}
+
+fn machine(d: &Device) -> &str {
+    if d.machine_name.trim().is_empty() {
+        "Your machine"
+    } else {
+        &d.machine_name
+    }
+}
+
+/// What to do about it, for the person who pressed.
+fn words(why: CantOpen, name: &str) -> String {
+    match why {
+        CantOpen::Offline => format!("{name} is offline. Wake it up and try again."),
+        CantOpen::OldRunner => {
+            format!("CoderHelm on {name} is too old for this. It updates by itself between runs.")
+        }
+        CantOpen::NoCopy => "No machine of yours has this run's copy.".into(),
+    }
+}
+
+/// The answer to a press.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct Opening {
+    pub run_id: String,
+    /// The machine Claude opens on.
+    pub machine: String,
+}
+
+/// `POST /api/runs/{run_id}/local/open`.
+#[utoipa::path(post, path = "/api/runs/{run_id}/local/open", tag = "Local runs",
+    params(("run_id" = String, Path)),
+    responses((status = 200, description = "The machine was asked; the run is the person's", body = Opening),
+        (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 409, body = ErrorBody),
+        (status = 429, body = ErrorBody)))]
+pub async fn open(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(run_id): Path<String>,
+) -> Response {
+    let forbidden = |msg: &str| fail(StatusCode::FORBIDDEN, ErrorCode::NotYours, msg);
+    if claims.require_role(1).is_err() {
+        return forbidden("Your role can't do that.");
+    }
+    if crate::middleware::rate_limit::allow_shared(
+        &state,
+        "local_open_claude",
+        &claims.sub,
+        PER_MINUTE,
+        60,
+    )
+    .await
+    .is_err()
+    {
+        return fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            "That was asked a few times just now. Try again in a minute.",
+        );
+    }
+    let team = claims.team_id.clone();
+    let t = tables(&state);
+    let item = match super::dash::run_item(&state, &team, &run_id).await {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    let rec = RunRecord::from_item(&item);
+    let taken = rec.state == Some(LocalState::TakenOver);
+    if taken && text(&item, "local_taken_over_by") != claims.sub {
+        return forbidden("Somebody else took this run over.");
+    }
+    let id = if taken {
+        text(&item, "local_handed_device")
+    } else {
+        rec.lease
+            .holder
+            .strip_prefix("local:")
+            .unwrap_or_default()
+            .to_string()
+    };
+    if id.is_empty() {
+        return conflict(&words(CantOpen::NoCopy, ""));
+    }
+    let d = match t.device(&team, &id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return conflict(&words(CantOpen::NoCopy, "")),
+        Err(e) => return unavailable("Machine not read to open Claude", e),
+    };
+    // The one check that decides whose screen a window opens on.
+    if d.person_id.is_empty() || d.person_id != claims.sub {
+        return forbidden("This run is on somebody else's machine. Only they can open it there.");
+    }
+    if let Some(why) = cant(&d, now()) {
+        return conflict(&words(why, machine(&d)));
+    }
+    if taken {
+        if super::handed::over(&rec.status) {
+            return conflict("This run has ended. Your copy stays on the machine.");
+        }
+        if let Err(e) = t
+            .set_run(&team, &run_id, &[(OPEN_AT, s(&rfc(now())))])
+            .await
+        {
+            return unavailable("Opening Claude not recorded", e);
+        }
+    } else {
+        // Taken over and asked in one write, only while this machine's
+        // lease still holds the run.
+        let r = super::session::takeover_as(&state, &claims, &run_id, Some(&id)).await;
+        if !r.status().is_success() {
+            return r;
+        }
+    }
+    t.audit(&team, &claims.email, ASKED_TO_OPEN, &run_id, &d.device_id)
+        .await;
+    ok(Opening {
+        run_id,
+        machine: machine(&d).to_string(),
+    })
+}
+
+/// How long ago `at` was, in seconds; `None` when nothing was asked.
+fn age(at: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|t| now() - t.timestamp())
+}
+
+/// The runs among `handed` (the copies this machine says it keeps) whose
+/// person asked to open Claude: each press is told once.
+pub async fn asked_open(state: &AppState, d: &Device, handed: &[String]) -> Vec<OpenAsk> {
+    let mut out = Vec::new();
+    for run in handed.iter().take(10) {
+        let Ok(item) = super::dash::run_item(state, &d.team_id, run).await else {
+            continue;
+        };
+        let Some(age) = age(&text(&item, OPEN_AT)) else {
+            continue;
+        };
+        let theirs = RunRecord::from_item(&item).state == Some(LocalState::TakenOver)
+            && !d.person_id.is_empty()
+            && text(&item, "local_taken_over_by") == d.person_id
+            && text(&item, "local_handed_device") == d.device_id;
+        if !theirs {
+            continue;
+        }
+        match tables(state)
+            .set_run(&d.team_id, run, &[(OPEN_AT, s(""))])
+            .await
+        {
+            Ok(()) => out.push(OpenAsk {
+                run_id: run.clone(),
+                late: age > OPEN_WITHIN_SECS,
+            }),
+            Err(e) => tracing::warn!(run, error = %e, "A press to open Claude wasn't kept as told"),
+        }
+    }
+    out
+}
+
+/// Whether this server can take the run's work back from its branch.
+fn takes_branch(_item: &Item, _rec: &RunRecord) -> bool {
+    false
+}
+
+/// The run page's "in Claude Code" part: for the person whose machine has
+/// the run, and nobody else. `None` leaves the page as it was.
+pub async fn view(
+    state: &AppState,
+    claims: &Claims,
+    team: &str,
+    item: &Item,
+    rec: &RunRecord,
+) -> Option<ClaudeHere> {
+    let taken = rec.state == Some(LocalState::TakenOver);
+    let id = if taken {
+        if text(item, "local_taken_over_by") != claims.sub {
+            return None;
+        }
+        text(item, "local_handed_device")
+    } else {
+        if rec.executor != Executor::Local
+            || !super::session::TAKEABLE.contains(&rec.status.as_str())
+        {
+            return None;
+        }
+        rec.lease.holder.strip_prefix("local:")?.to_string()
+    };
+    let d = if id.is_empty() {
+        None
+    } else {
+        match tables(state).device(team, &id).await {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(error = %e, "The run's machine wasn't read for its page");
+                return None;
+            }
+        }
+    };
+    let Some(d) = d.filter(|d| d.person_id == claims.sub) else {
+        // Taken over with no copy on a machine: say so. Anything else is
+        // somebody else's machine.
+        return (taken && id.is_empty()).then_some(ClaudeHere {
+            machine: String::new(),
+            can_open: false,
+            cant_open: Some(CantOpen::NoCopy),
+            step: None,
+            why: None,
+            back_asked: false,
+            give_back: GiveBackWay::Older,
+        });
+    };
+    let why_not = cant(&d, now());
+    let copy = d
+        .beat
+        .as_ref()
+        .and_then(|b| b.copies.iter().find(|c| c.run_id == rec.run_id).cloned());
+    let kept = d
+        .beat
+        .as_ref()
+        .is_some_and(|b| b.handed.contains(&rec.run_id));
+    let mut v = ClaudeHere {
+        machine: d.machine_name.clone(),
+        can_open: why_not.is_none(),
+        cant_open: why_not,
+        step: None,
+        why: None,
+        back_asked: copy.as_ref().is_some_and(|c| c.back_asked),
+        give_back: if !can(&d, CAN_OPEN_CLAUDE) {
+            GiveBackWay::Older
+        } else if can(&d, CAN_GIVE_BACK_BY_BRANCH) && takes_branch(item, rec) {
+            GiveBackWay::Branch
+        } else {
+            GiveBackWay::Not
+        },
+    };
+    if !taken {
+        return Some(v);
+    }
+    let (step, why) = match (age(&text(item, OPEN_AT)), copy) {
+        // The machine never heard of the press in time.
+        (Some(a), _) if a > OPEN_WITHIN_SECS => (CopyStep::NotOpened, Some(NoWindow::Late)),
+        (Some(_), _) if !kept => (CopyStep::Stopping, None),
+        (Some(_), _) => (CopyStep::Opening, None),
+        (None, Some(c)) => (c.step, c.why),
+        (None, None) if kept => (CopyStep::Kept, None),
+        (None, None) => (CopyStep::Stopping, None),
+    };
+    v.step = Some(step);
+    v.why = why;
+    Some(v)
+}

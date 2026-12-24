@@ -1,0 +1,239 @@
+//! "Work on it in Claude Code" (`open_here`), against the AWS stand-in: a
+//! window opens only on the presser's own machine, only when that machine
+//! can do it now, and the press is told once, to that machine alone.
+//! Invented data only.
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::Extension;
+use runner_api::handed::CAN_HAND_OVER;
+use runner_api::machines::LocalState;
+use runner_api::open_here::{CopyHere, CopyStep, NoWindow, CAN_OPEN_CLAUDE};
+use runner_api::poll::PollRequest;
+use serde_json::{json, Value};
+
+use super::handed_tests::claimed;
+use super::tests::{beat, claims, enrol, poll, read, setup, ADMIN, PRIYA, SAM, TEAM};
+use super::{dash, now, open_here, rfc, tables};
+
+type State_ = std::sync::Arc<crate::AppState>;
+
+/// A heartbeat of a runner that opens Claude.
+fn able() -> PollRequest {
+    let mut b = beat();
+    b.can = vec![CAN_HAND_OVER.into(), CAN_OPEN_CLAUDE.into()];
+    b
+}
+
+/// The same, with the run's copy kept.
+fn keeping(run: &str) -> PollRequest {
+    let mut b = able();
+    b.handed = vec![run.into()];
+    b
+}
+
+async fn press_as(state: &State_, who: &str, role: &str, run: &str) -> (StatusCode, Value) {
+    read(
+        open_here::open(
+            State(state.clone()),
+            Extension(claims(who, role, None)),
+            Path(run.into()),
+        )
+        .await,
+    )
+    .await
+}
+
+async fn press(state: &State_, run: &str) -> (StatusCode, Value) {
+    press_as(state, PRIYA, "member", run).await
+}
+
+async fn page(state: &State_, who: &str, run: &str) -> Value {
+    let c = claims(who, "member", None);
+    match dash::run_view(state, &c, TEAM, run).await {
+        Ok(v) => serde_json::to_value(v).unwrap(),
+        Err(_) => panic!("the run page reads"),
+    }
+}
+
+async fn state_of(state: &State_, run: &str) -> Option<LocalState> {
+    let rec = tables(state).run_local(TEAM, run).await.unwrap().unwrap();
+    rec.state
+}
+
+#[tokio::test]
+async fn a_press_takes_the_run_and_asks_that_machine_once() {
+    let (f, state) = setup().await;
+    let (tok, device) = claimed(&f, &state, "RUNO1").await;
+    poll(&state, &tok, able()).await;
+    let v = page(&state, PRIYA, "RUNO1").await;
+    assert_eq!(v["claude"]["can_open"], true, "{v}");
+    assert_eq!(v["claude"]["machine"], "Priya's MacBook");
+    assert!(v["claude"].get("step").is_none(), "{v}");
+
+    let (s, v) = press(&state, "RUNO1").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["machine"], "Priya's MacBook");
+    assert_eq!(state_of(&state, "RUNO1").await, Some(LocalState::TakenOver));
+
+    // The round is still stopping: nothing is asked until the copy is kept.
+    let (_, v) = poll(&state, &tok, able()).await;
+    assert!(v.get("open").is_none(), "{v}");
+    let v = page(&state, PRIYA, "RUNO1").await;
+    assert_eq!(v["claude"]["step"], "stopping", "{v}");
+
+    // Another machine of hers that claims to keep the copy hears nothing.
+    let (other, _, _) = enrol(&state, "Priya's Mac mini").await;
+    let (_, v) = poll(&state, &other, keeping("RUNO1")).await;
+    assert!(v.get("open").is_none(), "{v}");
+
+    // Nor does a runner that never said it opens Claude.
+    let mut old = keeping("RUNO1");
+    old.can = vec![CAN_HAND_OVER.into()];
+    let (_, v) = poll(&state, &tok, old).await;
+    assert!(v.get("open").is_none(), "{v}");
+
+    let (_, v) = poll(&state, &tok, keeping("RUNO1")).await;
+    assert_eq!(v["open"], json!([{"run_id": "RUNO1"}]), "the run only");
+    let (_, v) = poll(&state, &tok, keeping("RUNO1")).await;
+    assert!(v.get("open").is_none(), "told once: {v}");
+
+    // The page says what the machine says.
+    let mut b = keeping("RUNO1");
+    b.copies = vec![CopyHere {
+        run_id: "RUNO1".into(),
+        step: CopyStep::NotOpened,
+        why: Some(NoWindow::Locked),
+        back_asked: false,
+    }];
+    poll(&state, &tok, b.clone()).await;
+    let v = page(&state, PRIYA, "RUNO1").await;
+    assert_eq!(v["claude"]["step"], "not_opened", "{v}");
+    assert_eq!(v["claude"]["why"], "locked", "{v}");
+
+    // Open Claude again, on the run that is hers already.
+    let (s, v) = press(&state, "RUNO1").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let v = page(&state, PRIYA, "RUNO1").await;
+    assert_eq!(v["claude"]["step"], "opening", "{v}");
+    let (_, v) = poll(&state, &tok, b).await;
+    assert_eq!(v["open"], json!([{"run_id": "RUNO1"}]));
+
+    let audit = f.store.items("settings", TEAM);
+    assert!(
+        audit
+            .iter()
+            .any(|i| i.to_string().contains(open_here::ASKED_TO_OPEN)
+                && i.to_string().contains(&device)),
+        "the press is in the audit log"
+    );
+}
+
+#[tokio::test]
+async fn nobody_else_opens_a_window_or_takes_the_run() {
+    let (f, state) = setup().await;
+    let (tok, _) = claimed(&f, &state, "RUNO2").await;
+    poll(&state, &tok, able()).await;
+    let others = [
+        (SAM, "member"),
+        (ADMIN, "admin"),
+        ("APIKEY#k_1", "member"),
+        ("APIKEY#k_1", "owner"),
+        (PRIYA, "viewer"),
+    ];
+    for (who, role) in others {
+        let (s, v) = press_as(&state, who, role, "RUNO2").await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{who} {role}: {v}");
+        assert_ne!(state_of(&state, "RUNO2").await, Some(LocalState::TakenOver));
+    }
+    // The ticket is Sam's now, and the run is still on Priya's machine.
+    tables(&state)
+        .set_run(
+            TEAM,
+            "RUNO2",
+            &[("assignee_id", AttributeValue::S(SAM.into()))],
+        )
+        .await
+        .unwrap();
+    let (s, v) = press_as(&state, SAM, "member", "RUNO2").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_ne!(state_of(&state, "RUNO2").await, Some(LocalState::TakenOver));
+    assert!(page(&state, SAM, "RUNO2").await.get("claude").is_none());
+
+    // Once it is Priya's, nobody else opens it either.
+    let (s, v) = press(&state, "RUNO2").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    poll(&state, &tok, keeping("RUNO2")).await;
+    for (who, role) in others {
+        let (s, v) = press_as(&state, who, role, "RUNO2").await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{who} {role}: {v}");
+    }
+    let (_, v) = poll(&state, &tok, keeping("RUNO2")).await;
+    assert!(v.get("open").is_none(), "{v}");
+    assert!(page(&state, SAM, "RUNO2").await.get("claude").is_none());
+}
+
+#[tokio::test]
+async fn an_older_or_sleeping_machine_is_said_and_nothing_is_taken() {
+    let (f, state) = setup().await;
+    let (tok, device) = claimed(&f, &state, "RUNO3").await;
+    let mut old = beat();
+    old.can = vec![CAN_HAND_OVER.into()];
+    poll(&state, &tok, old).await;
+    let v = page(&state, PRIYA, "RUNO3").await;
+    assert_eq!(v["claude"]["cant_open"], "old_runner", "{v}");
+    assert_eq!(v["claude"]["give_back"], "older", "{v}");
+    let (s, v) = press(&state, "RUNO3").await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_ne!(state_of(&state, "RUNO3").await, Some(LocalState::TakenOver));
+
+    tables(&state)
+        .beat(TEAM, &device, &able(), now() - 600)
+        .await
+        .unwrap();
+    let v = page(&state, PRIYA, "RUNO3").await;
+    assert_eq!(v["claude"]["cant_open"], "offline", "{v}");
+    let (s, v) = press(&state, "RUNO3").await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("Priya's MacBook"),
+        "{v}"
+    );
+    assert_ne!(state_of(&state, "RUNO3").await, Some(LocalState::TakenOver));
+}
+
+/// The Mac went to sleep after the press. It wakes to a word about it, never
+/// to a window.
+#[tokio::test]
+async fn a_late_press_is_said_and_never_opens() {
+    let (f, state) = setup().await;
+    let (tok, _) = claimed(&f, &state, "RUNO4").await;
+    poll(&state, &tok, able()).await;
+    assert_eq!(press(&state, "RUNO4").await.0, StatusCode::OK);
+    let long_ago = AttributeValue::S(rfc(now() - 3600));
+    tables(&state)
+        .set_run(TEAM, "RUNO4", &[(open_here::OPEN_AT, long_ago)])
+        .await
+        .unwrap();
+    let v = page(&state, PRIYA, "RUNO4").await;
+    assert_eq!(v["claude"]["step"], "not_opened", "{v}");
+    assert_eq!(v["claude"]["why"], "late", "{v}");
+    let (_, v) = poll(&state, &tok, keeping("RUNO4")).await;
+    assert_eq!(v["open"], json!([{"run_id": "RUNO4", "late": true}]));
+}
+
+#[tokio::test]
+async fn presses_are_limited() {
+    let (f, state) = setup().await;
+    let (tok, _) = claimed(&f, &state, "RUNO5").await;
+    poll(&state, &tok, able()).await;
+    let mut limited = 0;
+    for _ in 0..25 {
+        if press(&state, "RUNO5").await.0 == StatusCode::TOO_MANY_REQUESTS {
+            limited += 1;
+        }
+    }
+    // Two minutes' worth at the most, however the clock falls.
+    assert!(limited >= 5, "{limited}");
+}

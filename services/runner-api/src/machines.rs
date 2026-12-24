@@ -905,6 +905,11 @@ pub struct PersonSettings {
     /// "Keep this Mac awake while a run is going" (plugged in only).
     #[serde(default = "yes")]
     pub keep_awake: bool,
+    /// "Open a window on this Mac when I press the button": "Work on it in
+    /// Claude Code" on the run page opens a terminal window with Claude.
+    /// Off: a notification instead.
+    #[serde(default = "yes")]
+    pub open_window: bool,
     /// "Run Claude at lower priority": runs start a little behind the
     /// person's own apps. Off unless they turn it on: runs go at normal
     /// priority.
@@ -1417,6 +1422,9 @@ pub struct RunLocal {
     /// line "Team work: Security fix for ..., routed by Alex Kim".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<TeamRun>,
+    /// "Work on it in Claude Code", for the run's own person only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude: Option<crate::open_here::ClaudeHere>,
 }
 
 /// A run that is team work, as its run page says it.

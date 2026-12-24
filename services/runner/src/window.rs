@@ -1,0 +1,943 @@
+//! "Work on it in Claude Code" on the run page: a terminal window with
+//! Claude, on this machine, with nothing typed (`runner_api::open_here`).
+//!
+//! - The server names a run and nothing else. The run is looked up in this
+//!   machine's own record of copies (`crate::handover`) and opens only when
+//!   the copy is here and belongs to the person this machine is connected
+//!   as.
+//! - What opens is always the same small file ([`window_file`]): it starts
+//!   CoderHelm and holds no run, no title and nothing the server said. Which
+//!   run it is waits in a private folder, and `coderhelm` in the window
+//!   takes it from there ([`cmd_asked`]).
+//! - No window over a locked screen, with nobody at the desktop, on Linux,
+//!   or with "Open a window on this Mac when I press the button" off: a
+//!   notification instead, whose buttons do the same.
+//! - One window per run. While Claude is open for it a [`Seat`] is held with
+//!   a file lock, so a crash or a closed window frees it by itself; one that
+//!   was freed without a proper end is said: "SHOP-412 is still yours."
+//!
+//! `CODERHELM_WINDOW_OPENER=<executable>` (tests) is run in place of
+//! `/usr/bin/open`, and `CODERHELM_SCREEN=ready|locked` answers for the
+//! screen. A unit test, or anything with `CODERHELM_NO_UNIT` set, never
+//! opens a real window.
+
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use runner_api::open_here::{CopyHere, CopyStep, NoWindow, OpenAsk};
+use serde::{Deserialize, Serialize};
+
+use crate::handover::{self, Handed};
+use crate::{home, log, notify};
+
+/// A window that hasn't started CoderHelm after this long isn't coming.
+const COMES_WITHIN_SECS: i64 = 45;
+
+fn dir() -> PathBuf {
+    home::state_dir().join("window")
+}
+
+/// A run id as a file name; `None` when it isn't one.
+fn name(run_id: &str) -> Option<&str> {
+    let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    (!run_id.is_empty() && run_id.len() <= 80 && run_id.chars().all(ok)).then_some(run_id)
+}
+
+fn file(run_id: &str, kind: &str) -> Option<PathBuf> {
+    Some(dir().join(format!("{}.{kind}", name(run_id)?)))
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn age(p: &Path) -> Option<i64> {
+    std::fs::symlink_metadata(p).ok().map(|m| now() - m.mtime())
+}
+
+/// The runs with a file of `kind`.
+fn runs_with(kind: &str) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir()) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            let run = n.strip_suffix(kind)?.strip_suffix('.')?;
+            name(run).map(str::to_string)
+        })
+        .collect()
+}
+
+// ── What this machine remembers of a run's window ──────────────────────
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Known {
+    /// The run's signed-in page, from its offer.
+    #[serde(default)]
+    link: String,
+    /// No window came the last time one was asked for.
+    #[serde(default)]
+    why: Option<NoWindow>,
+}
+
+fn known(run_id: &str) -> Known {
+    file(run_id, "json")
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn remember(run_id: &str, change: impl FnOnce(&mut Known)) {
+    let Some(p) = file(run_id, "json") else {
+        return;
+    };
+    let before = known(run_id);
+    let mut k = before.clone();
+    change(&mut k);
+    if k != before {
+        let _ = home::write_private(&p, &serde_json::to_vec(&k).unwrap_or_default());
+    }
+}
+
+/// Keeps the run's page address, for the notifications about its copy.
+pub fn remember_link(run_id: &str, link: &str) {
+    if link.starts_with("https://") || link.starts_with("http://") {
+        remember(run_id, |k| k.link = link.to_string());
+    }
+}
+
+// ── The seat: Claude is open for a run ─────────────────────────────────
+
+/// What the window with Claude is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    /// Claude is open.
+    Claude,
+    /// Claude was left; the window asks what to do with the work.
+    Asking,
+    /// The work is on its way to the branch.
+    Sending,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct SeatFile {
+    step: Step,
+    /// It ended properly, or its end was already said.
+    #[serde(default)]
+    ended: bool,
+}
+
+/// Held by the one window that has Claude open for a run. The lock goes with
+/// the process, however it ends.
+pub struct Seat {
+    file: File,
+    run_id: String,
+    step: Step,
+}
+
+fn lock(f: &File, how: libc::c_int) -> bool {
+    // SAFETY: flock on a descriptor this File owns.
+    unsafe { libc::flock(f.as_raw_fd(), how | libc::LOCK_NB) == 0 }
+}
+
+impl Seat {
+    /// The run's seat, or `None` when another window has it.
+    pub fn take(run_id: &str) -> Option<Seat> {
+        let p = file(run_id, "seat")?;
+        home::private_dir(&dir()).ok()?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(p)
+            .ok()?;
+        // The background service looks at a seat for a moment too.
+        let free = (0..20).any(|i| {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            lock(&file, libc::LOCK_EX)
+        });
+        if !free {
+            return None;
+        }
+        let mut seat = Seat {
+            file,
+            run_id: run_id.to_string(),
+            step: Step::Claude,
+        };
+        seat.write(false);
+        remember(run_id, |k| k.why = None);
+        Some(seat)
+    }
+
+    fn write(&mut self, ended: bool) {
+        let b = serde_json::to_vec(&SeatFile {
+            step: self.step,
+            ended,
+        })
+        .unwrap_or_default();
+        let _ = self.file.seek(SeekFrom::Start(0));
+        let _ = self.file.set_len(0);
+        let _ = self.file.write_all(&b);
+    }
+
+    /// What the window does from here on.
+    pub fn step(&mut self, step: Step) {
+        self.step = step;
+        self.write(false);
+    }
+
+    /// The person is done in this window, one way or the other.
+    pub fn leave(mut self) {
+        self.write(true);
+        if let Some(p) = file(&self.run_id, "back") {
+            home::remove(&p);
+        }
+    }
+}
+
+/// What the window that has `run_id` open is doing; `None` when none has.
+pub fn seated(run_id: &str) -> Option<Step> {
+    match look(run_id)? {
+        (true, f) => Some(f.map_or(Step::Claude, |f| f.step)),
+        _ => None,
+    }
+}
+
+/// Whether the seat's file is held, and what it says.
+fn look(run_id: &str) -> Option<(bool, Option<SeatFile>)> {
+    let mut f = File::open(file(run_id, "seat")?).ok()?;
+    let held = !lock(&f, libc::LOCK_SH);
+    let mut b = Vec::new();
+    let _ = f.read_to_end(&mut b);
+    Some((held, serde_json::from_slice(&b).ok()))
+}
+
+/// "Give it back" was pressed on the run page while Claude was open: the
+/// summary in the window starts on it.
+pub fn page_asked(run_id: &str) -> bool {
+    file(run_id, "back").is_some_and(|p| p.exists())
+}
+
+/// The run page's "Give it back" while a window has the run: the answer is
+/// asked for there, and nothing is sent. False when no window has it.
+pub fn give_back_waits(run_id: &str) -> bool {
+    if seated(run_id).is_none() {
+        return false;
+    }
+    if let Some(p) = file(run_id, "back") {
+        let _ = home::write_private(&p, b"");
+    }
+    if let Some(h) = handover::load(run_id) {
+        let k = notify::key(&h.ticket);
+        say(
+            &h,
+            &format!("Give {k} back?"),
+            "Leave Claude in its window and say what happens to your work there.",
+            Buttons::None,
+        );
+    }
+    true
+}
+
+// ── Work on its way with no window ─────────────────────────────────────
+
+static SENDING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn sending(run_id: &str) -> bool {
+    let s = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+    s.as_ref().is_some_and(|s| s.contains(run_id))
+}
+
+/// Runs `f` with the run shown as being put on its branch.
+pub fn while_sending<T>(run_id: &str, f: impl FnOnce() -> T) -> T {
+    let set = |on: bool| {
+        let mut s = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let s = s.get_or_insert_with(HashSet::new);
+        if on {
+            s.insert(run_id.to_string());
+        } else {
+            s.remove(run_id);
+        }
+    };
+    set(true);
+    let r = f();
+    set(false);
+    r
+}
+
+/// How each kept copy is doing, for the poll.
+pub fn copies(kept: &[Handed]) -> Vec<CopyHere> {
+    kept.iter()
+        .take(10)
+        .map(|h| {
+            let k = known(&h.run_id);
+            let step = match seated(&h.run_id) {
+                Some(Step::Claude) => CopyStep::Open,
+                Some(Step::Asking) => CopyStep::Asking,
+                Some(Step::Sending) => CopyStep::Sending,
+                None if sending(&h.run_id) => CopyStep::Sending,
+                None if coming(&h.run_id) => CopyStep::Opening,
+                None if k.why.is_some() => CopyStep::NotOpened,
+                None => CopyStep::Kept,
+            };
+            CopyHere {
+                run_id: h.run_id.clone(),
+                step,
+                why: k.why.filter(|_| step == CopyStep::NotOpened),
+                back_asked: page_asked(&h.run_id),
+            }
+        })
+        .collect()
+}
+
+/// How long the next poll may wait: the page follows a window that opens or
+/// work on its way closely, and an open one now and then.
+pub fn poll_wait(copies: &[CopyHere], most: u64) -> u64 {
+    let of = |s: CopyStep| match s {
+        CopyStep::Opening | CopyStep::Sending => 2,
+        CopyStep::Open | CopyStep::Asking => 10,
+        _ => most,
+    };
+    copies.iter().map(|c| of(c.step)).min().unwrap_or(most)
+}
+
+// ── The screen and the terminal ────────────────────────────────────────
+
+fn stand_in() -> Option<PathBuf> {
+    std::env::var_os("CODERHELM_WINDOW_OPENER")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Whether `ioreg` says the screen is locked; `None` when it doesn't say.
+fn locked_in(ioreg: &str) -> Option<bool> {
+    let after = ioreg.split("<key>IOConsoleLocked</key>").nth(1)?;
+    let v = after.trim_start();
+    if v.starts_with("<true/>") {
+        Some(true)
+    } else if v.starts_with("<false/>") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Why no window may open here now, if none may.
+fn no_window() -> Option<NoWindow> {
+    if stand_in().is_some() {
+        return match std::env::var("CODERHELM_SCREEN").as_deref() {
+            Ok("locked") => Some(NoWindow::Locked),
+            _ => None,
+        };
+    }
+    if !cfg!(target_os = "macos") {
+        return Some(NoWindow::NoWindows);
+    }
+    // SAFETY: getuid has no preconditions.
+    let me = unsafe { libc::getuid() };
+    // Somebody else, or nobody, is signed in at the screen.
+    if std::fs::metadata("/dev/console").map(|m| m.uid()).ok() != Some(me) {
+        return Some(NoWindow::Locked);
+    }
+    let said = Command::new("/usr/sbin/ioreg")
+        .args(["-n", "Root", "-d1", "-a"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| locked_in(&String::from_utf8_lossy(&o.stdout)));
+    // A screen that doesn't say counts as locked.
+    (said != Some(false)).then_some(NoWindow::Locked)
+}
+
+/// The terminals a window may open in: a fixed list, by bundle id.
+const TERMINALS: [(&str, &str); 2] = [
+    ("Apple_Terminal", "com.apple.Terminal"),
+    ("iTerm.app", "com.googlecode.iterm2"),
+];
+
+/// The terminal's name in this process's environment, if it is one of
+/// [`TERMINALS`].
+fn terminal_of(term_program: &str, lc_terminal: &str) -> Option<&'static str> {
+    // tmux says its own name, and passes iTerm's on in LC_TERMINAL.
+    let said = if term_program == "tmux" && lc_terminal == "iTerm2" {
+        "iTerm.app"
+    } else {
+        term_program
+    };
+    TERMINALS.iter().find(|(n, _)| *n == said).map(|(n, _)| *n)
+}
+
+/// Remembers the terminal the person uses CoderHelm in.
+pub fn note_terminal() {
+    // SAFETY: isatty has no preconditions.
+    if unsafe { libc::isatty(0) } != 1 || std::env::var_os("SSH_CONNECTION").is_some() {
+        return;
+    }
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let Some(t) = terminal_of(&env("TERM_PROGRAM"), &env("LC_TERMINAL")) else {
+        return;
+    };
+    let p = dir().join("terminal");
+    // Only on a machine that is set up: nothing is left behind elsewhere.
+    if home::state_dir().is_dir() && std::fs::read_to_string(&p).unwrap_or_default() != t {
+        let _ = home::write_private(&p, t.as_bytes());
+    }
+}
+
+/// The bundle id of the terminal to open: the last one used, else Terminal.
+fn terminal() -> &'static str {
+    let last = std::fs::read_to_string(dir().join("terminal")).unwrap_or_default();
+    TERMINALS
+        .iter()
+        .find(|(n, _)| *n == last)
+        .map_or(TERMINALS[0].1, |(_, id)| id)
+}
+
+// ── The window ─────────────────────────────────────────────────────────
+
+fn quote(p: &Path) -> String {
+    format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"))
+}
+
+/// The whole text of the file a window runs. The same for every run.
+fn window_text(coderhelm: &Path, own_home: Option<&Path>) -> String {
+    let home = own_home
+        .map(|h| format!("CODERHELM_HOME={}\nexport CODERHELM_HOME\n", quote(h)))
+        .unwrap_or_default();
+    format!(
+        "#!/bin/sh\n# CoderHelm opens this when you press the button on a run's page.\n{home}exec {} takeover --asked\n",
+        quote(coderhelm)
+    )
+}
+
+/// Writes the one file a window runs, and answers where it is.
+fn window_file() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let own = std::env::var_os("CODERHELM_HOME").map(|_| home::root());
+    let p = dir().join("CoderHelm.command");
+    home::write_private(&p, window_text(&exe, own.as_deref()).as_bytes())?;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700))?;
+    Ok(p)
+}
+
+/// The command that opens `file` in a terminal.
+fn open_command(file: &Path) -> Command {
+    let mut c = Command::new(stand_in().unwrap_or_else(|| "/usr/bin/open".into()));
+    c.args(["-b", terminal()]).arg(file);
+    c
+}
+
+/// Opens the window; what it is for already waits ([`cmd_asked`]).
+fn launch() -> bool {
+    if stand_in().is_none() && (cfg!(test) || std::env::var_os("CODERHELM_NO_UNIT").is_some()) {
+        return false;
+    }
+    let Ok(file) = window_file() else {
+        return false;
+    };
+    open_command(&file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A window for the run was opened and hasn't said hello yet.
+fn coming(run_id: &str) -> bool {
+    file(run_id, "asked")
+        .and_then(|p| age(&p))
+        .is_some_and(|a| a < COMES_WITHIN_SECS)
+}
+
+/// The run the window that just opened is for: the one asked for first. Each
+/// is taken once.
+fn claim() -> Option<String> {
+    let mut waiting: Vec<(i64, String)> = runs_with("asked")
+        .into_iter()
+        .filter_map(|r| Some((age(&file(&r, "asked")?)?, r)))
+        .filter(|(a, _)| *a < COMES_WITHIN_SECS)
+        .collect();
+    waiting.sort_by(|a, b| b.cmp(a));
+    waiting.into_iter().map(|(_, r)| r).find(|r| {
+        let Some(from) = file(r, "asked") else {
+            return false;
+        };
+        let to = dir().join(format!("{r}.{}.taken", std::process::id()));
+        let mine = std::fs::rename(&from, &to).is_ok();
+        home::remove(&to);
+        mine
+    })
+}
+
+/// `coderhelm takeover --asked`: what the window runs.
+pub fn cmd_asked() -> i32 {
+    let Some(run) = claim() else {
+        println!("Nothing is waiting to open here. Press the button on the run's page again.");
+        return 1;
+    };
+    match crate::take_session::open(&run, crate::take_session::From::Command) {
+        crate::take_session::Outcome::NotOpened(why) => {
+            remember(&run, |k| k.why = Some(NoWindow::Failed));
+            log::event("window_not_opened", &[("run", &run), ("why", &why)]);
+            1
+        }
+        o => o.code(),
+    }
+}
+
+/// The copy of `run_id` that the person this machine is connected as took
+/// over, if it is here.
+fn theirs(run_id: &str) -> Option<Handed> {
+    let cfg = home::Config::load();
+    let h = handover::waiting()
+        .into_iter()
+        .find(|h| h.run_id == run_id)?;
+    let same =
+        !cfg.person_id.is_empty() && h.person_id == cfg.person_id && h.team_id == cfg.team_id;
+    (same && Path::new(&h.worktree).is_dir()).then_some(h)
+}
+
+/// The run page's button: a window, or a notification that says why not.
+pub fn asked(ask: &OpenAsk, windows_on: bool) {
+    let Some(h) = theirs(&ask.run_id) else {
+        log::event("window_refused", &[("run", &ask.run_id)]);
+        return;
+    };
+    let why = if ask.late {
+        Some(NoWindow::Late)
+    } else if !windows_on {
+        Some(NoWindow::TurnedOff)
+    } else {
+        None
+    };
+    open_for(&h, why);
+}
+
+/// Opens Claude for `h` unless `why` speaks against it, or it is open.
+fn open_for(h: &Handed, why: Option<NoWindow>) {
+    let k = notify::key(&h.ticket);
+    if seated(&h.run_id).is_some() {
+        say(
+            h,
+            &format!("Claude is already open for {k}"),
+            "Look for its window on this machine.",
+            Buttons::None,
+        );
+        return;
+    }
+    if coming(&h.run_id) {
+        return;
+    }
+    if let Some(why) = why.or_else(no_window) {
+        return not_opened(h, why);
+    }
+    let Some(p) = file(&h.run_id, "asked") else {
+        return;
+    };
+    remember(&h.run_id, |k| k.why = None);
+    let opened = home::write_private(&p, b"").is_ok() && launch();
+    log::event(
+        "window",
+        &[
+            ("run", &h.run_id),
+            ("opened", if opened { "yes" } else { "no" }),
+        ],
+    );
+    if !opened {
+        home::remove(&p);
+        not_opened(h, NoWindow::Failed);
+    }
+}
+
+fn not_opened(h: &Handed, why: NoWindow) {
+    remember(&h.run_id, |k| k.why = Some(why));
+    log::event(
+        "window_not_opened",
+        &[("run", &h.run_id), ("why", &format!("{why:?}"))],
+    );
+    let k = notify::key(&h.ticket);
+    let body = match why {
+        NoWindow::NoWindows => format!("In a terminal here, run: coderhelm takeover {k}"),
+        NoWindow::Failed => "The window with Claude didn't open. Your work is safe here.".into(),
+        _ => "Open Claude when you're ready.".to_string(),
+    };
+    let buttons = if why == NoWindow::NoWindows {
+        Buttons::None
+    } else {
+        Buttons::Open
+    };
+    say(h, &format!("{k} is with you"), &body, buttons);
+}
+
+// ── Notifications with buttons ─────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Buttons {
+    None,
+    /// "Open Claude" and "Give it back".
+    Open,
+    /// "Open again" and "Give it back".
+    Again,
+}
+
+/// Off the caller's thread: the helper waits for macOS's answer.
+fn say(h: &Handed, title: &str, body: &str, buttons: Buttons) {
+    let (title, body) = (title.to_string(), body.to_string());
+    let link = known(&h.run_id).link;
+    let ask = match buttons {
+        Buttons::None => None,
+        Buttons::Open => Some(("open", h.run_id.clone())),
+        Buttons::Again => Some(("again", h.run_id.clone())),
+    };
+    std::thread::spawn(move || {
+        let _ = notify::deliver_with(
+            &title,
+            &body,
+            &link,
+            ask.as_ref().map(|(k, r)| (*k, r.as_str())),
+        );
+    });
+}
+
+/// What a press on a notification's button asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pressed {
+    Open(String),
+    GiveBack(String),
+}
+
+/// The buttons pressed since the last look. The helper leaves
+/// `<run>.press-open` or `<run>.press-back`; the run is checked again like
+/// any press on the page.
+fn pressed() -> Vec<Pressed> {
+    let take = |kind: &str| -> Vec<String> {
+        runs_with(kind)
+            .into_iter()
+            .filter(|r| {
+                let Some(p) = file(r, kind) else {
+                    return false;
+                };
+                let fresh = age(&p).is_some_and(|a| a < 300);
+                home::remove(&p);
+                fresh
+            })
+            .collect()
+    };
+    let mut v: Vec<Pressed> = take("press-open").into_iter().map(Pressed::Open).collect();
+    v.extend(take("press-back").into_iter().map(Pressed::GiveBack));
+    v
+}
+
+// ── What the background service looks after ────────────────────────────
+
+/// One look: windows that never came, windows closed without an answer, and
+/// buttons pressed. Answers the runs to give back.
+pub fn tend() -> Vec<String> {
+    for run in runs_with("asked") {
+        if coming(&run) {
+            continue;
+        }
+        if let Some(p) = file(&run, "asked") {
+            // Gone already when the window took it just now.
+            if std::fs::remove_file(&p).is_err() {
+                continue;
+            }
+        }
+        if let Some(h) = theirs(&run) {
+            not_opened(&h, NoWindow::Failed);
+        }
+    }
+    for run in runs_with("seat") {
+        let Some((false, Some(f))) = look(&run) else {
+            continue;
+        };
+        let forget = |kind: &str| {
+            if let Some(p) = file(&run, kind) {
+                home::remove(&p);
+            }
+        };
+        if !f.ended {
+            forget("back");
+            if let Some(h) = theirs(&run) {
+                log::event("window_closed", &[("run", &run)]);
+                let k = notify::key(&h.ticket);
+                say(
+                    &h,
+                    &format!("{k} is still yours."),
+                    "Your work is safe on this machine.",
+                    Buttons::Again,
+                );
+            }
+        }
+        // Said once, or nothing to say.
+        if seated(&run).is_none() {
+            forget("seat");
+        }
+    }
+    let mut back = Vec::new();
+    for p in pressed() {
+        match p {
+            // Pressed on this machine, so the page's switch isn't asked.
+            Pressed::Open(run) => {
+                if let Some(h) = theirs(&run) {
+                    open_for(&h, None);
+                }
+            }
+            Pressed::GiveBack(run) => {
+                if theirs(&run).is_some() {
+                    back.push(run);
+                }
+            }
+        }
+    }
+    back
+}
+
+/// Forgets a run whose copy is gone.
+pub fn forget_gone() {
+    let kept: Vec<String> = handover::all().into_iter().map(|h| h.run_id).collect();
+    for run in runs_with("json") {
+        let p = file(&run, "json");
+        let old = p.as_deref().and_then(age).is_some_and(|a| a > 86_400);
+        if old && !kept.contains(&run) {
+            if let Some(p) = p {
+                home::remove(&p);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in opener that writes its arguments down, and Priya's copy of
+    /// one run.
+    fn at_home(name: &str) -> (home::testenv::Home, PathBuf) {
+        let h = home::testenv::home(name);
+        home::ensure().unwrap();
+        let said = home::root().join("opened.txt");
+        let opener = home::root().join("opener");
+        std::fs::write(
+            &opener,
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", quote(&said)),
+        )
+        .unwrap();
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("CODERHELM_WINDOW_OPENER", &opener);
+        std::env::set_var("CODERHELM_SCREEN", "ready");
+        std::env::set_var("CODERHELM_NOTIFY", "off");
+        home::Config {
+            person_id: "USER#priya".into(),
+            team_id: "TEAM#1".into(),
+            ..Default::default()
+        }
+        .save()
+        .unwrap();
+        keep("run_1", "USER#priya");
+        (h, said)
+    }
+
+    fn done() {
+        for k in [
+            "CODERHELM_WINDOW_OPENER",
+            "CODERHELM_SCREEN",
+            "CODERHELM_NOTIFY",
+        ] {
+            std::env::remove_var(k);
+        }
+    }
+
+    fn keep(run: &str, person: &str) {
+        let wt = home::work_dir().join(run);
+        std::fs::create_dir_all(&wt).unwrap();
+        handover::save(&Handed {
+            run_id: run.into(),
+            ticket: "SHOP-412'; rm -rf ~; '".into(),
+            repo: "larkspur/checkout".into(),
+            worktree: wt.to_string_lossy().into(),
+            person_id: person.into(),
+            team_id: "TEAM#1".into(),
+            at: "2026-12-24T15:00:00Z".into(),
+            ..Default::default()
+        });
+    }
+
+    fn ask(run: &str) -> OpenAsk {
+        OpenAsk {
+            run_id: run.into(),
+            late: false,
+        }
+    }
+
+    fn step(run: &str) -> CopyHere {
+        copies(&handover::waiting())
+            .into_iter()
+            .find(|c| c.run_id == run)
+            .unwrap()
+    }
+
+    fn lines(p: &Path) -> usize {
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    #[test]
+    fn a_press_opens_one_fixed_file_and_a_second_press_no_second_window() {
+        let (_h, said) = at_home("win1");
+        asked(&ask("run_1"), true);
+        assert_eq!(step("run_1").step, CopyStep::Opening);
+        assert_eq!(poll_wait(&copies(&handover::waiting()), 25), 2);
+        asked(&ask("run_1"), true);
+        let opened = std::fs::read_to_string(&said).unwrap();
+        assert_eq!(
+            opened.trim(),
+            format!(
+                "-b com.apple.Terminal {}/CoderHelm.command",
+                dir().display()
+            )
+        );
+        // Nothing of the run, its ticket or the server is in what runs.
+        let text = std::fs::read_to_string(dir().join("CoderHelm.command")).unwrap();
+        assert!(!text.contains("run_1") && !text.contains("SHOP"), "{text}");
+        assert!(text.ends_with("' takeover --asked\n"), "{text}");
+        assert_eq!(text.lines().filter(|l| l.starts_with("exec ")).count(), 1);
+        let mode = std::fs::metadata(dir().join("CoderHelm.command"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        // The window takes it once.
+        assert_eq!(claim().as_deref(), Some("run_1"));
+        assert_eq!(claim(), None);
+
+        // Claude is open: still no second window.
+        let mut seat = Seat::take("run_1").unwrap();
+        assert!(Seat::take("run_1").is_none(), "one window per run");
+        assert_eq!(step("run_1").step, CopyStep::Open);
+        asked(&ask("run_1"), true);
+        assert_eq!(lines(&said), 1);
+        assert!(!page_asked("run_1"));
+        assert!(give_back_waits("run_1"), "asked in the window");
+        assert!(page_asked("run_1") && step("run_1").back_asked);
+        seat.step(Step::Asking);
+        assert_eq!(step("run_1").step, CopyStep::Asking);
+        seat.step(Step::Sending);
+        assert_eq!(step("run_1").step, CopyStep::Sending);
+        seat.leave();
+        assert_eq!(step("run_1").step, CopyStep::Kept);
+        assert!(!page_asked("run_1") && !give_back_waits("run_1"));
+        done();
+    }
+
+    #[test]
+    fn no_window_for_a_locked_screen_the_switch_off_or_a_late_press() {
+        let (_h, said) = at_home("win2");
+        let why = || step("run_1").why;
+        std::env::set_var("CODERHELM_SCREEN", "locked");
+        asked(&ask("run_1"), true);
+        assert_eq!(why(), Some(NoWindow::Locked));
+        std::env::set_var("CODERHELM_SCREEN", "ready");
+        asked(&ask("run_1"), false);
+        assert_eq!(why(), Some(NoWindow::TurnedOff));
+        let late = OpenAsk {
+            late: true,
+            ..ask("run_1")
+        };
+        asked(&late, true);
+        assert_eq!(why(), Some(NoWindow::Late));
+        assert_eq!(step("run_1").step, CopyStep::NotOpened);
+        assert_eq!(lines(&said), 0);
+
+        // "Open Claude" in the notification opens it, the switch or not.
+        let p = file("run_1", "press-open").unwrap();
+        home::write_private(&p, b"").unwrap();
+        assert!(tend().is_empty());
+        assert_eq!(lines(&said), 1);
+        assert_eq!(step("run_1").step, CopyStep::Opening);
+        done();
+    }
+
+    #[test]
+    fn only_this_persons_own_copy_here_opens() {
+        let (_h, said) = at_home("win3");
+        keep("run_2", "USER#sam");
+        for run in ["run_2", "run_none", "../run_1", "run_1; true", ""] {
+            asked(&ask(run), true);
+        }
+        std::fs::remove_dir_all(home::work_dir().join("run_1")).unwrap();
+        asked(&ask("run_1"), true);
+        assert_eq!(lines(&said), 0);
+        assert!(runs_with("asked").is_empty());
+        done();
+    }
+
+    #[test]
+    fn a_window_that_never_came_and_one_that_closed_are_noticed_once() {
+        let (_h, _) = at_home("win4");
+        asked(&ask("run_1"), true);
+        let p = file("run_1", "asked").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(120);
+        File::open(&p).unwrap().set_modified(old).unwrap();
+        assert_eq!(claim(), None, "too old to open by surprise");
+        tend();
+        assert_eq!(step("run_1").why, Some(NoWindow::Failed));
+
+        // The window closes with no answer: the lock goes with it.
+        let seat = Seat::take("run_1").unwrap();
+        assert_eq!(step("run_1").why, None);
+        give_back_waits("run_1");
+        tend();
+        assert!(page_asked("run_1"), "still open");
+        drop(seat);
+        tend();
+        assert!(!page_asked("run_1"));
+        assert!(runs_with("seat").is_empty(), "said once");
+        assert_eq!(step("run_1").step, CopyStep::Kept);
+
+        // "Give it back" in that notification.
+        home::write_private(&file("run_1", "press-back").unwrap(), b"").unwrap();
+        assert_eq!(tend(), vec!["run_1".to_string()]);
+        assert!(tend().is_empty());
+        while_sending("run_1", || {
+            assert_eq!(step("run_1").step, CopyStep::Sending)
+        });
+        assert_eq!(step("run_1").step, CopyStep::Kept);
+        done();
+    }
+
+    #[test]
+    fn the_screen_and_the_terminal_are_read_plainly() {
+        let at = |v: &str| format!("<dict><key>IOConsoleLocked</key>\n\t{v}\n</dict>");
+        assert_eq!(locked_in(&at("<true/>")), Some(true));
+        assert_eq!(locked_in(&at("<false/>")), Some(false));
+        assert_eq!(locked_in(&at("<string>x</string>")), None);
+        assert_eq!(locked_in("<dict/>"), None);
+        assert_eq!(terminal_of("iTerm.app", ""), Some("iTerm.app"));
+        assert_eq!(terminal_of("tmux", "iTerm2"), Some("iTerm.app"));
+        assert_eq!(terminal_of("ghostty", ""), None);
+        assert_eq!(terminal_of("x'; rm -rf ~", ""), None);
+        assert_eq!(
+            window_text(Path::new("/a b/it's/coderhelm"), None),
+            "#!/bin/sh\n# CoderHelm opens this when you press the button on a run's page.\nexec '/a b/it'\\''s/coderhelm' takeover --asked\n"
+        );
+    }
+}

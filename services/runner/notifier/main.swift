@@ -1,12 +1,16 @@
 // CoderHelm Notifier: the runner's macOS notifications, so they are
 // CoderHelm's (its name and icon) and a click opens the notice's signed-in
-// page. A notification never acts: it only opens the page.
+// page. A notification about a copy the person took over also has two
+// buttons; a button only leaves a note for the runner, which checks the run
+// again before it does anything.
 //
 //   coderhelm-notifier --title T --body B --link URL [--group G] [--result F]
 //       posts one notification, then quits; with --result, writes what
 //       Notification Center answered to F, so the runner acknowledges only
 //       what macOS took ({"shown":true,"alert_style":"banner"}, or
 //       {"shown":false,"authorization":"denied"}, or an "error");
+//       With --buttons open|again and --run ID: "Open Claude" (or "Open
+//       again") and "Give it back";
 //   coderhelm-notifier --check [--result F]
 //       prints the notification permission and quits, without asking;
 //       with --result, writes it to F as well
@@ -38,12 +42,47 @@ func arg(_ name: String) -> String? {
 /// Asked for: alert, sound and badge, the same every time.
 let asked: UNAuthorizationOptions = [.alert, .sound, .badge]
 
+/// The runner's own folder.
+func stateDir() -> String {
+    let home = ProcessInfo.processInfo.environment["CODERHELM_HOME"]
+        ?? (NSHomeDirectory() as NSString).appendingPathComponent(".coderhelm")
+    return (home as NSString).appendingPathComponent("state")
+}
+
+/// The buttons for a copy the person took over. The Mac must be unlocked.
+func categories() -> Set<UNNotificationCategory> {
+    let back = UNNotificationAction(identifier: "press-back", title: "Give it back",
+                                    options: [.authenticationRequired])
+    func of(_ id: String, _ title: String) -> UNNotificationCategory {
+        let open = UNNotificationAction(identifier: "press-open", title: title,
+                                        options: [.authenticationRequired])
+        return UNNotificationCategory(identifier: id, actions: [open, back],
+                                      intentIdentifiers: [], options: [])
+    }
+    return [of("open", "Open Claude"), of("again", "Open again")]
+}
+
+/// A run id as a file name, or nil.
+func runName(_ s: String?) -> String? {
+    guard let s = s, !s.isEmpty, s.count <= 80,
+          s.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil else { return nil }
+    return s
+}
+
+/// Leaves the press for the runner: an empty file named for the run.
+func leavePress(_ action: String, _ run: String) {
+    let dir = (stateDir() as NSString).appendingPathComponent("window")
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                             attributes: [.posixPermissions: 0o700])
+    let path = (dir as NSString).appendingPathComponent("\(run).\(action)")
+    _ = FileManager.default.createFile(atPath: path, contents: Data(),
+                                       attributes: [.posixPermissions: 0o600])
+}
+
 func writeStatus(_ s: UNNotificationSettings) {
     let word = statusWord(s.authorizationStatus)
     let style = styleWord(s.alertStyle)
-    let home = ProcessInfo.processInfo.environment["CODERHELM_HOME"]
-        ?? (NSHomeDirectory() as NSString).appendingPathComponent(".coderhelm")
-    let dir = (home as NSString).appendingPathComponent("state")
+    let dir = stateDir()
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     let at = Int(Date().timeIntervalSince1970)
     let body = "{\"authorization\":\"\(word)\",\"alert_style\":\"\(style)\",\"at\":\(at)}\n"
@@ -95,6 +134,7 @@ final class Notifier: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
 
     func applicationWillFinishLaunching(_ n: Notification) {
         center.delegate = self
+        center.setNotificationCategories(categories())
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -135,6 +175,10 @@ final class Notifier: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
             c.body = arg("body") ?? ""
             c.threadIdentifier = arg("group") ?? "coderhelm"
             c.userInfo = ["link": arg("link") ?? ""]
+            if let run = runName(arg("run")), let kind = arg("buttons") {
+                c.categoryIdentifier = kind
+                c.userInfo["run"] = run
+            }
             let r = UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil)
             self.center.add(r) { error in
                 self.center.getNotificationSettings { s in
@@ -156,12 +200,17 @@ final class Notifier: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
         done([.banner, .list, .sound])
     }
 
-    // A click: open the signed-in page, then quit.
+    // A click: open the signed-in page, then quit. A button: leave the press
+    // for the runner.
     func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse,
                                 withCompletionHandler done: @escaping () -> Void) {
         if r.actionIdentifier == UNNotificationDefaultActionIdentifier,
            let link = r.notification.request.content.userInfo["link"] as? String {
             openLink(link)
+        }
+        if ["press-open", "press-back"].contains(r.actionIdentifier),
+           let run = runName(r.notification.request.content.userInfo["run"] as? String) {
+            leavePress(r.actionIdentifier, run)
         }
         done()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { NSApp.terminate(nil) }

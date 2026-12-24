@@ -593,7 +593,12 @@ pub fn give_back_from_dashboard(api: &Api, dev: &str, run_id: &str) {
     let Some(h) = waiting().into_iter().find(|h| h.run_id == run_id) else {
         return;
     };
-    let (title, body) = match give_back(api, dev, &h) {
+    // Claude is open for it: the window asks, and nothing is sent.
+    if crate::window::give_back_waits(run_id) {
+        return;
+    }
+    let sent = crate::window::while_sending(run_id, || give_back(api, dev, &h));
+    let (title, body) = match sent {
         Ok(m) => (format!("{} is back with CoderHelm", h.ticket), m),
         Err(e) => (format!("{} wasn't given back", h.ticket), e),
     };

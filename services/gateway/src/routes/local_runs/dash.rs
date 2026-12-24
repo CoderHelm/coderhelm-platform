@@ -1718,6 +1718,7 @@ pub(crate) async fn run_view(
             line: rec.team_line().unwrap_or_default(),
             routed_by: rec.team_by.clone(),
         }),
+        claude: super::open_here::view(state, claims, team, &item, &rec).await,
     })
 }
 

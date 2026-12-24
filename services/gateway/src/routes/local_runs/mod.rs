@@ -39,6 +39,9 @@ pub mod move_run;
 mod move_run_tests;
 #[cfg(test)]
 mod notify_e2e;
+pub mod open_here;
+#[cfg(test)]
+mod open_here_tests;
 #[cfg(test)]
 pub mod openapi;
 pub mod ops;
@@ -187,6 +190,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ),
     ("POST", "/runs/:run_id/local/takeover", "session::takeover"),
     ("POST", "/runs/:run_id/local/giveback", "handed::give_back"),
+    ("POST", "/runs/:run_id/local/open", "open_here::open"),
     ("GET", "/pulls/review-brief", "session::review_brief"),
     ("GET", "/pulls/ci-repro", "session::ci_repro"),
     ("POST", "/pulls/review-notes", "session::review_note"),
