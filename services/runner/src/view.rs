@@ -71,7 +71,7 @@ pub struct Page<'a> {
 }
 
 impl Page<'_> {
-    fn inner(&self) -> usize {
+    pub(crate) fn inner(&self) -> usize {
         self.w.saturating_sub(1).clamp(1, WIDEST.max(self.wide))
     }
 }
@@ -111,7 +111,7 @@ pub fn spin(tick: usize, p: &Paint) -> &'static str {
     p.sym(SPIN[tick % SPIN.len()], SPIN_ASCII[tick % SPIN.len()])
 }
 
-fn rule(w: usize, p: &Paint) -> Line {
+pub(crate) fn rule(w: usize, p: &Paint) -> Line {
     Line::new().dim(p.sym("─", "-").repeat(w))
 }
 
@@ -353,7 +353,7 @@ fn hints(first: &[Hint], last: &[Hint], w: usize) -> Line {
 }
 
 /// The last lines: a rule, then the keys, a note or a question.
-fn footer(g: &Page, keys: &[Hint], last: &[Hint]) -> Vec<Line> {
+pub(crate) fn footer(g: &Page, keys: &[Hint], last: &[Hint]) -> Vec<Line> {
     let (w, p) = (g.inner(), &g.p);
     let mut out = vec![rule(w, p)];
     match g.foot {
@@ -418,7 +418,7 @@ fn footer(g: &Page, keys: &[Hint], last: &[Hint]) -> Vec<Line> {
 
 /// Header, as much of `body` as fits with `see` (a range of its lines) on
 /// the screen, and the footer at the bottom.
-fn assemble(
+pub(crate) fn assemble(
     g: &Page,
     head: Vec<Line>,
     body: Vec<Line>,
@@ -467,7 +467,7 @@ fn b_free(see: (usize, usize), end: usize) -> bool {
 
 // ── The list ───────────────────────────────────────────────────────────
 
-fn mark(on: bool, p: &Paint) -> Line {
+pub(crate) fn mark(on: bool, p: &Paint) -> Line {
     if on {
         Line::new().strong(Tone::Run, p.sym("▎", ">"))
     } else {
@@ -1124,7 +1124,7 @@ fn list_width(g: &Page) -> usize {
     c.row(c.title)
 }
 
-const LIST_LAST: [Hint; 2] = [("?", "help"), ("q", "quit")];
+const LIST_LAST: [Hint; 3] = [("tab", "tickets"), ("?", "help"), ("q", "quit")];
 
 /// `coderhelm watch`: the machine, its runs and the keys that work now.
 pub fn list_page(g: &Page) -> Vec<Line> {
@@ -2063,6 +2063,7 @@ pub const HELP: [(&str, &[Hint]); 3] = [
                 "a ticket's earlier runs; inside a run, open every step",
             ),
             ("page up, page down", "scroll; g and G go to the ends"),
+            ("tab", "your own tickets, to work on one yourself"),
             ("+", "start a ticket on this machine"),
             ("esc", "back to the list"),
             ("q", "leave; your runs go on"),

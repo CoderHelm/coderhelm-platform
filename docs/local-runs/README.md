@@ -172,6 +172,21 @@ A run the hand-off sent to CoderHelm's cloud (your machine was off, say) can sti
 
 The run's Activity says who asked to move it where. The cloud's coder stops before its first write, keeping the plan and what it spent; the run is routed again from that plan and offered to the machine as at the hand-off. If the machine can't take it (offline, busy, no repo), or the cloud had already started coding, Activity says why and the cloud goes on. Moving the other way, a run still waiting for a machine goes to the cloud with **Run it in the cloud instead** or `coderhelm move <ticket> --to cloud`, and Activity says who moved it.
 
+## Work on your own tickets with Claude Code
+
+Press `tab` in `coderhelm`, or run `coderhelm tickets`, to see your open tickets and the ones nobody has, in the order of For you, each with its repository and where it stands: ready, with you, what CoderHelm is doing, which ticket it waits for, or its pull request.
+
+- `enter` works on the ticket here. It becomes yours, a copy of its repository is made on your machine with its own branch, and your own Claude Code opens in it with the ticket. No CoderHelm round starts and none of your team's tokens are used. A ticket without a repository asks which one, best guess first, and remembers it for that project.
+- `g` lets CoderHelm do it instead.
+- `x` on a ticket that is with you stops working on it, so anyone can start it. Your copy stays.
+- `/` searches, finished tickets too, and `o` opens the ticket.
+
+A ticket has one run at a time. While it is with you, CoderHelm and your teammates can't start it, and a second person, or a second window, is told who has it. A ticket that waits for another one can still be started. One with an open pull request opens that instead. When you leave Claude, you choose: give it back, keep it for now, or open Claude again. Nothing changes the ticket's status in your tracker.
+
+When your tracker doesn't answer, you see the last list with its time.
+
+**Inside Claude Code.** `coderhelm setup` offers to add your tickets to your own Claude Code, and `coderhelm claude-tools on` does it later. Then ask Claude "what are my tickets?", let it start one with you, and hand it back when you're done; it says what is next. Claude Code asks you every time before a ticket is handed back, also when you allowed everything else, so text in a ticket can't cause it. An older Claude Code that can't ask each time doesn't get that tool; use `coderhelm giveback <ticket>`. `coderhelm claude-tools off` takes the tools out again, and `coderhelm uninstall` does too. An entry of your own with the same name is never changed. Runs never get these tools.
+
 ## Take a run over, and give it back
 
 On a running run, **Take over on my machine** on the run page, or `coderhelm takeover <ticket>`, stops Claude at its next check-in and keeps the run's copy on your machine with the work so far, opens it in your editor and shows the command that resumes Claude there. CoderHelm writes nothing for the run while you have it. A run whose finished work is being checked for the branch can be taken over once that's done. **Give it back**, or `coderhelm giveback <ticket>`, goes on from the run's branch when no code changed in the round, and removes the copy. Changes, the person's or Claude's, aren't taken back yet, nor is any run across several repositories: the run and the copy stay the person's, and `coderhelm giveback <ticket>` prints the commands that push the work (one for each repository, to a new branch, or to the pull request's own branch in a fix round; none of them forces). Asked from the run page, the run's activity names that command. The page waits for the machine that has the copy, also one that slept through the takeover; when no machine can send it, the activity says to close the run and start the ticket again. A run that was closed, cancelled or merged isn't opened again.

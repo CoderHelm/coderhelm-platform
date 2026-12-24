@@ -76,6 +76,9 @@ fn main() {
         "project" | "projects" => coderhelm_runner::project_cli::run(rest),
         "safe" => cli::safe(rest),
         "daemon" => daemon::daemon(rest.iter().any(|a| a == "--once")),
+        "tickets" => coderhelm_runner::own_tickets::cmd(rest),
+        "claude-tools" => coderhelm_runner::my_mcp::cmd(rest),
+        "mcp" if rest.iter().any(|a| a == "--mine") => coderhelm_runner::my_mcp::serve(),
         "mcp" => {
             let get = |n: &str| {
                 rest.iter()

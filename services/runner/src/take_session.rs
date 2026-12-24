@@ -172,6 +172,10 @@ fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
         } else {
             Ended::Left
         };
+        if h.given {
+            println!("{} is back with CoderHelm.", h.ticket);
+            return Outcome::GivenBack;
+        }
         ask.clear();
         // The branch may be known only now (a run taken over before).
         let look = give::look(&h);
@@ -722,7 +726,7 @@ fn brief(
 }
 
 /// Writes the brief for `h` and answers where it is.
-fn write_brief(h: &Handed, from: From) -> Option<PathBuf> {
+pub(crate) fn write_brief(h: &Handed, from: From) -> Option<PathBuf> {
     let remote = crate::steer_cli::remote_of(&home::Config::load());
     let c = remote
         .as_ref()
@@ -848,6 +852,8 @@ fn attend(bin: &Path, h: &mut Handed, ask: &str, from: From) -> Result<Ended, St
         c.current_dir(&cwd)
             // Set by a Claude Code this terminal may itself be in.
             .env_remove("CLAUDECODE")
+            // Its tools may hand back this run, which this process holds.
+            .env(crate::my_mcp::OPEN_RUN, &h.run_id)
             .envs(env.iter().map(|(k, v)| (k, v)));
         if std::env::var_os("CLAUDE_CONFIG_DIR").is_none()
             && dir != home::user_home().join(".claude")
@@ -880,6 +886,12 @@ fn attend(bin: &Path, h: &mut Handed, ask: &str, from: From) -> Result<Ended, St
             sit(start(None, &id)).map_err(|e| format!("Claude Code couldn't be started ({e})."))?;
     } else if resume.is_none() {
         h.session_id = id;
+    }
+    // Its tools may have handed the run back, or written down where its
+    // work goes: what is on disk is newer.
+    if let Some(now) = handover::load(&h.run_id) {
+        let session_id = std::mem::take(&mut h.session_id);
+        *h = Handed { session_id, ..now };
     }
     if !h.opened || resume.is_none() {
         h.opened = true;

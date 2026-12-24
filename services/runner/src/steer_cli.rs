@@ -42,7 +42,7 @@ pub struct Remote {
     pub typed: Arc<AtomicBool>,
 }
 
-fn words(e: ApiError) -> String {
+pub(crate) fn words(e: ApiError) -> String {
     match e {
         ApiError::Refused { body, .. } => body.message,
         other => format!(
@@ -52,14 +52,14 @@ fn words(e: ApiError) -> String {
     }
 }
 
-fn clean(id: &str) -> String {
+pub(crate) fn clean(id: &str) -> String {
     id.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .take(64)
         .collect()
 }
 
-fn q(s: &str) -> String {
+pub(crate) fn q(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
