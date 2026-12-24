@@ -1711,9 +1711,20 @@ async fn trust_together(
     }
 }
 
-/// A text field of the run record ("" when absent).
+/// A text field of the run record ("" when absent, or when it couldn't be
+/// read: [`read_text`] tells the two apart).
 pub(crate) async fn rec_text(state: &WorkerState, team: &str, run: &str, field: &str) -> String {
-    state
+    read_text(state, team, run, field).await.unwrap_or_default()
+}
+
+/// A text field of the run record ("" when absent).
+pub(crate) async fn read_text(
+    state: &WorkerState,
+    team: &str,
+    run: &str,
+    field: &str,
+) -> Result<String, String> {
+    let read = state
         .dynamo
         .get_item()
         .table_name(&state.config.runs_table_name)
@@ -1724,10 +1735,13 @@ pub(crate) async fn rec_text(state: &WorkerState, team: &str, run: &str, field: 
         .consistent_read(true)
         .send()
         .await
-        .ok()
-        .and_then(|r| r.item)
-        .and_then(|i| i.get(field).and_then(|v| v.as_s().ok()).cloned())
-        .unwrap_or_default()
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+    let item = read.item.unwrap_or_default();
+    Ok(item
+        .get(field)
+        .and_then(|v| v.as_s().ok())
+        .cloned()
+        .unwrap_or_default())
 }
 
 /// The `data` text of a settings item under the team ("" when absent).

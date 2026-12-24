@@ -757,10 +757,7 @@ fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
     let (door, tip) = match give::door(&near, &a.repo, ask, true, false) {
         Ok(d) => d,
         // Nothing to compare with, and work of the run's is here.
-        Err(_) if !left.is_empty() => {
-            let h = handover::adopt(&a.run_id, &a.ticket, &a.repo, &left[0]);
-            return Ok(mine(h));
-        }
+        Err(_) if !left.is_empty() => return Ok(mine(theirs_now(a, &left))),
         Err(s) => return Err(why(s)),
     };
     if at == ours && !has_ours {
@@ -778,21 +775,35 @@ fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
         }
         None => return Err("It has no branch and no code yet.".into()),
     };
-    for l in &left {
+    let mut aside = false;
+    for (i, l) in left.iter().enumerate() {
         if tip.as_ref().is_none_or(|t| give::holds(&l.worktree, t)) {
-            let h = handover::adopt(&a.run_id, &a.ticket, &a.repo, l);
-            return Ok(mine(h));
+            return Ok(mine(theirs_now(a, &left[i..])));
         }
         println!(
             "The run went on after an earlier copy here, which stays at {}.",
             l.worktree.display()
         );
+        handover::set_aside(&a.run_id, &a.ticket, &a.repo, l);
+        aside = true;
     }
     let folder = handover::free_folder(&a.run_id).ok_or("The work folder can't be read.")?;
     let wt = home::work_dir().join(&folder);
     git::add_worktree(&at, &wt, &format!("coderhelm/{folder}"), &base).map_err(failed)?;
     let h = handover::keep(&a.run_id, &a.ticket, &a.repo, round, &base, &wt, "", false);
+    if aside {
+        handover::forget_round(&a.run_id);
+    }
     Ok(mine(h))
+}
+
+/// Makes the first of `left` the person's to work in; the older ones are
+/// kept beside it.
+fn theirs_now(a: &TakeoverAnswer, left: &[handover::Left]) -> Handed {
+    for l in &left[1..] {
+        handover::set_aside(&a.run_id, &a.ticket, &a.repo, l);
+    }
+    handover::adopt(&a.run_id, &a.ticket, &a.repo, &left[0])
 }
 
 // ── What Claude reads first ────────────────────────────────────────────
@@ -1151,7 +1162,7 @@ fn attend(bin: &Path, h: &mut Handed, ask: &str, from: From) -> Result<Ended, St
     }
     // Its tools may have handed the run back, or written down where its
     // work goes: what is on disk is newer.
-    if let Some(now) = handover::load(&h.run_id) {
+    if let Some(now) = handover::again(h) {
         let session_id = std::mem::take(&mut h.session_id);
         *h = Handed { session_id, ..now };
     }

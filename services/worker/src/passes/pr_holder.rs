@@ -154,10 +154,53 @@ async fn runs_on(
     number: u64,
 ) -> Result<Vec<common::local_runs::store::RunRecord>, String> {
     let t = super::local_run::tables(state);
-    let ids = super::covering::runs_for_pr(state, team_id, repo, number).await;
-    let mut runs = Vec::new();
+    let ids = super::covering::read_runs_for_pr(state, team_id, repo, number).await?;
+    let mut runs = open_in_several(state, team_id, repo, number).await?;
     for id in ids.iter().take(MAX_RUNS) {
         runs.extend(t.run_local(team_id, id).await?);
+    }
+    Ok(runs)
+}
+
+/// The team's open runs with `repo#number` among several pull requests:
+/// such a run is listed under one of its repositories only.
+async fn open_in_several(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<common::local_runs::store::RunRecord>, String> {
+    let url = format!("https://github.com/{repo}/pull/{number}");
+    let mut runs = Vec::new();
+    for status in [
+        run_status::NEEDS_INPUT,
+        run_status::RUNNING,
+        run_status::AWAITING_CI,
+    ] {
+        let (url, team) = (url.as_str(), team_id);
+        let items = super::team_runs::read_all(|start| async move {
+            state
+                .dynamo
+                .query()
+                .table_name(&state.config.runs_table_name)
+                .index_name("status-index")
+                .key_condition_expression("team_id = :t AND begins_with(status_run_id, :p)")
+                .filter_expression("contains(pr_urls, :u)")
+                .expression_attribute_values(":t", attr_s(team))
+                .expression_attribute_values(":p", attr_s(&format!("{status}#")))
+                .expression_attribute_values(":u", attr_s(url))
+                .set_exclusive_start_key(start)
+                .send()
+                .await
+                .map(|p| (p.items().to_vec(), p.last_evaluated_key().cloned()))
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+        runs.extend(
+            items
+                .iter()
+                .map(common::local_runs::store::RunRecord::from_item),
+        );
     }
     Ok(runs)
 }

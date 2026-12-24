@@ -356,11 +356,23 @@ class GivenBack(unittest.TestCase):
             self.assertEqual(self.sweep_one(**more), ([], []), more)
 
     def test_it_ends_after_enough_tries_and_nothing_else_is_sent(self):
+        # The worker is told once more: what waited for the run comes then.
         sent, ended = self.sweep_one(local_given_sends=sweep.GIVEN_MAX_SENDS)
-        self.assertEqual((sent, len(ended)), ([], 1))
+        self.assertEqual((sent, len(ended)), ([self.TICK], 1))
         self.assertIn("on `fern-12`", ended[0]["ExpressionAttributeValues"][":err"])
         sent, _ = self.sweep_one(local_given_branch="")
         self.assertEqual(sent, [])
+
+    def test_a_run_its_person_has_is_never_ended(self):
+        import datetime as dt
+
+        long_ago = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).isoformat()
+        for status in ("running", "awaiting_ci"):
+            taken = {
+                "status": status, "local_state": "taken_over", "local_given_branch": "",
+                "updated_at": long_ago, "pr_number": 7, "ceil_passes": 10**6,
+            }
+            self.assertEqual(self.sweep_one(**taken), ([], []), status)
 
     def test_the_scan_reads_what_it_needs(self):
         source = HANDLER.read_text()
