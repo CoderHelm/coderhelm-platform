@@ -11872,7 +11872,7 @@
           },
           "source": {
             "type": "string",
-            "description": "`page`, `cli`, `mcp`, `api` or `pr_comment`."
+            "description": "`page`, `cli`, `mcp`, `api`, `pr_comment`, `slack` or `teams`."
           },
           "text": {
             "type": "string"

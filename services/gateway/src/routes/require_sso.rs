@@ -2382,8 +2382,15 @@ mod tests {
             "require_sso::check_claims(",
             "support_access::check_session("
         ));
-        assert!(body(mw, "app_request")
-            .contains("sign_in::check_session(state, &claims, &proof, handler, true)"));
+        // A connected app and a chat both go through the one place that
+        // checks a person who isn't in the browser.
+        assert!(body(mw, "app_request").contains("person_request("));
+        assert!(before(ra, "get::<ChatCaller>()", "person_request("));
+        assert!(before(
+            body(mw, "person_request"),
+            "sign_in::check_session(state, &claims, &proof, handler, true)",
+            "next.run(req)"
+        ));
         let sa = body(mw, "session_answers_as");
         assert!(sa.contains("check_member_session(") && sa.contains("require_sso::check_claims("));
         let mcp = code(include_str!("../mcp_server.rs"));

@@ -219,6 +219,7 @@ async fn read_run(state: &AppState, team: &str, run_id: &str) -> Result<Item, Re
 pub async fn post_message(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
+    chat: Option<Extension<super::chat_apps::caller::ChatCaller>>,
     Path(run_id): Path<String>,
     Json(body): Json<Say>,
 ) -> Result<Json<Said>, Refusal> {
@@ -234,6 +235,7 @@ pub async fn post_message(
         .as_deref()
         .and_then(Source::parse)
         .unwrap_or(Source::Api);
+    let source = chat.map_or(source, |Extension(c)| c.source);
     say(&state, &claims, &run_id, &body.text, source)
         .await
         .map(Json)

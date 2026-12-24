@@ -13,7 +13,8 @@ use crate::auth::jwt;
 use crate::mcp_server::{self, McpCaller};
 use crate::models::{ApiKeyRef, Claims};
 use crate::openapi;
-use crate::permissions::{self, Access, Capability};
+use crate::permissions::{self, Access, Capability, Holder};
+use crate::routes::chat_apps::caller::ChatCaller;
 use crate::routes::{roles, sign_in, support_access};
 use crate::AppState;
 
@@ -37,6 +38,21 @@ pub async fn require_auth(
     // gateway on the requests it makes itself, never from outside.
     if let Some(caller) = req.extensions().get::<McpCaller>().cloned() {
         return Ok(app_request(&state, req, next, caller).await);
+    }
+    // What a linked person does from Slack (chat_apps::caller::call), set
+    // only by the gateway too.
+    if let Some(caller) = req.extensions().get::<ChatCaller>().cloned() {
+        let proof = caller.proof.clone();
+        let decide = |holder: &Holder, handler: Option<&str>| {
+            caller
+                .decide(holder, handler)
+                .map_err(|(status, capability)| match capability {
+                    Some(c) => refused_for(c),
+                    None => status.into_response(),
+                })
+        };
+        let claims = caller.claims.clone();
+        return Ok(person_request(&state, req, next, claims, proof, decide).await);
     }
 
     // A team API key: its own path, and never a session's (no cookies, no
@@ -251,19 +267,35 @@ async fn refreshed_token(
 /// support view, no cookies, no sliding refresh.
 async fn app_request(
     state: &Arc<AppState>,
-    mut req: Request,
+    req: Request,
     next: Next,
     caller: McpCaller,
+) -> Response {
+    let decide = |holder: &Holder, handler: Option<&str>| {
+        mcp_server::decide(&caller.scopes, caller.tool_handlers, holder, handler)
+            .map_err(|refusal| refusal.response())
+    };
+    let claims = caller.claims.clone();
+    person_request(state, req, next, claims, caller.grant.proof(), decide).await
+}
+
+/// A request the gateway makes for a person who isn't in the browser: the
+/// checks of a session of theirs, then `decide` for the route.
+async fn person_request(
+    state: &Arc<AppState>,
+    mut req: Request,
+    next: Next,
+    mut claims: crate::models::Claims,
+    proof: jwt::SignInProof,
+    decide: impl Fn(&Holder, Option<&str>) -> Result<&'static str, Response>,
 ) -> Response {
     let handler = req
         .extensions()
         .get::<MatchedPath>()
         .and_then(|m| permissions::routed_handler(req.method().as_str(), m.as_str()));
-    let mut claims = caller.claims.clone();
     claims.support_view = None;
     claims.api_key = None;
-    claims = crate::routes::oidc_signin::mark_session(claims, &caller.grant.proof());
-    let proof = caller.grant.proof();
+    claims = crate::routes::oidc_signin::mark_session(claims, &proof);
     let (member, rule) = tokio::join!(
         sign_in::check_member_session(state, &claims),
         sign_in::check_session(state, &claims, &proof, handler, true),
@@ -278,8 +310,8 @@ async fn app_request(
         return refused;
     }
     let holder = roles::holder_for(state, &claims).await;
-    match mcp_server::decide(&caller.scopes, caller.tool_handlers, &holder, handler) {
-        Err(refusal) => return refusal.response(),
+    match decide(&holder, handler) {
+        Err(refusal) => return refusal,
         Ok(effective_role) => {
             if holder.custom.is_some() {
                 claims.role = effective_role.to_string();

@@ -341,6 +341,15 @@ async fn session(
     let Some(token) = raw else {
         return Err(Outcome::Expired);
     };
+    session_of(state, token).await.map(|(c, _)| c)
+}
+
+/// The person a session token is, with every check a session gets, and how
+/// they signed in.
+pub(crate) async fn session_of(
+    state: &Arc<AppState>,
+    token: &str,
+) -> Result<(crate::models::Claims, jwt::SignInProof), Outcome> {
     let Ok(claims) = jwt::validate_token(token, &state.secrets.jwt_secret) else {
         return Err(Outcome::Expired);
     };
@@ -362,7 +371,7 @@ async fn session(
     {
         return Err(Outcome::TeamOnly);
     }
-    Ok(claims)
+    Ok((claims, proof))
 }
 
 /// The team's Jira site host, read from its `JIRA#config` (never written).

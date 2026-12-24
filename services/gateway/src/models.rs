@@ -51,6 +51,10 @@ pub struct Config {
     pub secrets_key_id: String,
     /// E2E results. Empty disables the feature.
     pub tests_table_name: String,
+    /// Where Slack is. Empty: Slack itself (tests give a stand-in's).
+    pub slack_url: String,
+    /// Where Microsoft is, the same way.
+    pub teams_url: String,
 }
 
 impl Config {
@@ -109,6 +113,8 @@ impl Config {
             traces_table_name: std::env::var("TRACES_TABLE_NAME").unwrap_or_default(),
             secrets_key_id: std::env::var("SECRETS_KEY_ID").unwrap_or_default(),
             tests_table_name: std::env::var("TESTS_TABLE_NAME").unwrap_or_default(),
+            slack_url: String::new(),
+            teams_url: String::new(),
         }
     }
 }
@@ -171,6 +177,17 @@ pub struct Secrets {
     pub figma_client_id: Option<String>,
     #[serde(default)]
     pub figma_client_secret: Option<String>,
+    /// The Slack app this deployment registered (`routes::chat_apps`), so a
+    /// team adds it with one click. Without all four a team makes its own
+    /// app from the manifest on the settings page.
+    #[serde(default)]
+    pub slack_app_id: Option<String>,
+    #[serde(default)]
+    pub slack_client_id: Option<String>,
+    #[serde(default)]
+    pub slack_client_secret: Option<String>,
+    #[serde(default)]
+    pub slack_signing_secret: Option<String>,
     /// Hosted side of hybrid only: the key every install's registration
     /// secret and relay key are derived from (common::hybrid::sign). Absent
     /// on self-hosted installs, which then never serve `/hybrid/*`.
