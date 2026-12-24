@@ -145,6 +145,14 @@ pub(super) async fn named(
     }
 }
 
+/// What the page goes on saying when a read failed: what it said before.
+fn last_good(before: Option<Option<NoPush>>, read: Option<NoPush>) -> Option<NoPush> {
+    match before {
+        Some(b) if read.as_ref().is_some_and(|w| w.code == "unknown") => b,
+        _ => read,
+    }
+}
+
 /// What the run page says about giving the run back by its branch: `Err` is
 /// why it can't be. The page is read every few seconds, so both the branch
 /// (per run and round) and the worker's word are kept a while. It decides
@@ -162,6 +170,13 @@ pub(super) async fn page_says(
     static WORKER: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
     const LONG: Duration = Duration::from_secs(300);
     const SHORT: Duration = Duration::from_secs(10);
+    let good_for = |why: Option<&NoPush>| {
+        if why.is_some_and(|w| w.code == "unknown") {
+            SHORT
+        } else {
+            LONG
+        }
+    };
     // Tests share a process and use the same ids.
     let keeps = !cfg!(test);
 
@@ -169,16 +184,15 @@ pub(super) async fn page_says(
     let kept = {
         let mut m = BRANCHES.lock().unwrap_or_else(|e| e.into_inner());
         let m = m.get_or_insert_with(HashMap::new);
-        m.retain(|_, (at, why)| {
-            let brief = why.as_ref().is_some_and(|w| w.code == "unknown");
-            at.elapsed() < if brief { SHORT } else { LONG }
-        });
-        m.get(&key).map(|(_, why)| why.clone())
+        // Longer than an answer is good for: see `last_good`.
+        m.retain(|_, (at, _)| at.elapsed() < LONG * 4);
+        m.get(&key).cloned().filter(|_| keeps)
     };
-    let why = match kept.filter(|_| keeps) {
-        Some(why) => why,
-        None => {
-            let why = branch_or_why(state, team, rec, item).await.err();
+    let why = match kept {
+        Some((at, why)) if at.elapsed() < good_for(why.as_ref()) => why,
+        before => {
+            let read = branch_or_why(state, team, rec, item).await.err();
+            let why = last_good(before.map(|(_, why)| why), read);
             let mut m = BRANCHES.lock().unwrap_or_else(|e| e.into_inner());
             m.get_or_insert_with(HashMap::new)
                 .insert(key, (Instant::now(), why.clone()));
@@ -515,4 +529,20 @@ pub(super) async fn give_back(
         tracing::warn!(run, error = %e, "A given-back run waits for the sweep to go on");
     }
     taken(&branch)
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_read_leaves_the_page_as_it_was() {
+        let un = Some(none("unknown", "Try again."));
+        let several = Some(none("several_repositories", "Several."));
+        assert_eq!(last_good(Some(None), un.clone()), None);
+        assert_eq!(last_good(Some(several.clone()), un.clone()), several);
+        assert_eq!(last_good(None, un.clone()), un, "nothing known yet");
+        assert_eq!(last_good(Some(un), several.clone()), several);
+        assert_eq!(last_good(Some(several), None), None);
+    }
 }
