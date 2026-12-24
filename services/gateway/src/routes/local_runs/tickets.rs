@@ -1003,6 +1003,9 @@ async fn already(state: &AppState, c: &Caller, key: &str, run_id: &str) -> Respo
     // now; a run they took over has its copy where it was coded.
     let item = runs_of(state, team, key).await.unwrap_or_default();
     let item = item.iter().find(|i| st(i, "run_id") == run_id);
+    if let Some(i) = item {
+        out.push_to = push_to(state, team, &rec, i).await;
+    }
     if item.is_some_and(|i| !st(i, FIELD_STARTED).is_empty()) {
         out.branch = item.map_or("", |i| st(i, "local_branch")).into();
         out.brief = match t
@@ -1022,6 +1025,24 @@ async fn already(state: &AppState, c: &Caller, key: &str, run_id: &str) -> Respo
         }
     }
     ok(out)
+}
+
+/// The branch the run is given back from (`by_branch::push_to`). When that
+/// can't be read now the answer goes without it, and the machine asks again
+/// before it pushes.
+async fn push_to(
+    state: &AppState,
+    team: &str,
+    rec: &common::local_runs::store::RunRecord,
+    item: &Item,
+) -> String {
+    match super::by_branch::push_to(state, team, rec, item).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(run_id = %rec.run_id, error = %e, "A ticket's branch wasn't read");
+            String::new()
+        }
+    }
 }
 
 /// `POST /api/runner/tickets/start`: one run of the ticket, with the person
@@ -1247,7 +1268,8 @@ async fn start_for(
         // Not known whose it is: nothing starts.
         Err(e) => return Err(unavailable("Ticket claim not taken", e)),
     }
-    if let Err(e) = write_run(state, c, &message, &brief, &branch).await {
+    let item = run_item(c, &message, &run_id, &branch, &brief.base_sha, super::now());
+    if let Err(e) = write_run(state, c, &message, &brief, &item).await {
         // Nobody works on it: the ticket is free again.
         let gone = state
             .dynamo
@@ -1269,12 +1291,14 @@ async fn start_for(
         .await;
     crate::routes::foryou::person_changed(state, &c.member).await;
     tracing::info!(team_id = %team, run_id = %run_id, "A person started a ticket for themselves");
+    let rec = common::local_runs::store::RunRecord::from_item(&item);
+    let push_to = push_to(state, team, &rec, &item).await;
     Ok(ok(StartedWithMe {
         run_id,
         message: format!("{} is yours. CoderHelm leaves it to you.", ticket.key),
         ticket: ticket.key,
         already: false,
-        push_to: String::new(),
+        push_to,
         branch,
         brief: Some(brief),
         clone: Some(clone),
@@ -1288,7 +1312,7 @@ async fn write_run(
     c: &Caller,
     m: &TicketMessage,
     brief: &Brief,
-    branch: &str,
+    item: &Item,
 ) -> Result<(), String> {
     use common::local_runs::store::Tables;
     let t = tables(state);
@@ -1301,14 +1325,7 @@ async fn write_run(
         .dynamo
         .put_item()
         .table_name(&state.config.runs_table_name)
-        .set_item(Some(run_item(
-            c,
-            m,
-            run,
-            branch,
-            &brief.base_sha,
-            super::now(),
-        )))
+        .set_item(Some(item.clone()))
         .condition_expression("attribute_not_exists(run_id)")
         .send()
         .await

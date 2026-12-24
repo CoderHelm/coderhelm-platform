@@ -1885,3 +1885,142 @@ fn a_ticket_across_two_repositories_is_checked_on_the_machine_in_each() {
         assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
     });
 }
+
+impl Replay {
+    /// Ana took the first code round over, pushed `text` to the run's branch
+    /// and gave the run back; the run's branch.
+    async fn given_back_by_branch(&mut self, text: &str) -> String {
+        self.reach_the_code().await;
+        let branch = self.row()["local_branch"].as_str().unwrap().to_string();
+        assert!(!branch.is_empty(), "{}", self.story());
+        let summary = "src/cart/summary.ts";
+        self.git
+            .lock()
+            .unwrap()
+            .somebody_writes(&branch, summary, text);
+        let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+        let given = common::local_runs::given::BRANCH;
+        let sets = [("local_state", text("running")), (given, text(&branch))];
+        self.tables().set_run(TEAM, &self.run, &sets).await.unwrap();
+        self.taken = self.aws.store.sent().len();
+        branch
+    }
+
+    fn given(&self) -> common::local_runs::TickMessage {
+        common::local_runs::TickMessage {
+            team_id: TEAM.into(),
+            run_id: self.run.clone(),
+            round: 1,
+            tick: common::local_runs::Tick::GivenBack,
+        }
+    }
+
+    /// The steps queued since the run was given back.
+    fn steps_queued(&self) -> usize {
+        let sent = self.aws.store.sent();
+        sent[self.taken..]
+            .iter()
+            .filter(|b| matches!(serde_json::from_str(b), Ok(WorkerMessage::Ticket(_))))
+            .count()
+    }
+
+    /// The run's own branches: the base isn't one.
+    fn branches(&self) -> Vec<String> {
+        let g = self.git.lock().unwrap();
+        let heads = g.refs.keys().filter_map(|r| r.strip_prefix("heads/"));
+        heads.filter(|b| *b != "main").map(String::from).collect()
+    }
+}
+
+/// A first code round given back with the person's commits on its branch:
+/// the run goes on there, once, and on no second branch.
+#[test]
+fn a_run_given_back_by_branch_goes_on_from_the_persons_commits() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.given_back_by_branch(NOTED).await;
+        // The message came twice, at the same moment and once more later.
+        let (a, b) = tokio::join!(
+            tick::run(&r.state, r.given()),
+            tick::run(&r.state, r.given())
+        );
+        assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}\n{}", r.whole_story());
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
+        let row = r.row();
+        assert_eq!(row["executor"], json!("cloud"), "{}", r.whole_story());
+        assert_eq!(row[common::local_runs::given::BRANCH], json!(""));
+
+        let next = r.next();
+        r.step(next).await;
+        assert_eq!(r.branches(), [branch.clone()], "{}", r.whole_story());
+        let text = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(text.as_deref(), Some(NOTED), "{}", r.whole_story());
+    });
+}
+
+/// The start queued the run's step and its worker stopped before it said
+/// so: the next message only says it. One that queued nothing starts again.
+#[test]
+fn a_start_that_stopped_halfway_is_finished_once() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::given;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.given_back_by_branch(NOTED).await;
+        let (t, now) = (r.tables(), chrono::Utc::now().timestamp());
+        let num = |v: i64| aws_sdk_dynamodb::types::AttributeValue::N(v.to_string());
+        let begun = now - given::START_SECS - 60;
+        let cloud = aws_sdk_dynamodb::types::AttributeValue::S("cloud".into());
+        let sets = [(given::START_AT, num(begun)), ("executor", cloud)];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
+
+        let kept = aws_sdk_dynamodb::types::AttributeValue::S(branch);
+        let sets = [(given::START_AT, num(begun)), (given::BRANCH, kept)];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
+        assert_eq!(r.row()[given::BRANCH], json!(""), "{}", r.whole_story());
+    });
+}
+
+/// Taken over again before the message came: the run stays with its person.
+#[test]
+fn a_run_taken_over_again_is_not_started() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.given_back_by_branch(NOTED).await;
+        let taken = aws_sdk_dynamodb::types::AttributeValue::S("taken_over".into());
+        let sets = [("local_state", taken)];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(r.steps_queued(), 0, "{}", r.whole_story());
+        assert_eq!(r.row()["local_state"], json!("taken_over"));
+    });
+}
+
+/// A machine's work so far moves to the cloud, on a branch that has a
+/// person's commit too: the cloud goes on there, not on a second branch.
+#[test]
+fn a_move_with_the_work_so_far_goes_on_on_the_same_branch() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        r.somebody_writes("notes.md", "Mind the gift note.\n");
+        r.taken = r.aws.store.sent().len();
+        let why = RouteReason::RunnerNotReady;
+        tick::to_cloud(&r.state, TEAM, &r.run, why, Some(&r.landing())).await;
+        let next = r.next();
+        r.step(next).await;
+        assert_eq!(r.branches(), [branch], "{}", r.whole_story());
+        assert_eq!(r.branch_file("src/cart/summary.ts").as_deref(), Some(NOTED));
+        assert!(r.branch_file("notes.md").is_some(), "{}", r.whole_story());
+    });
+}

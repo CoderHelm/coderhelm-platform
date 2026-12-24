@@ -200,6 +200,59 @@ async fn given_back_untouched_the_run_goes_to_coderhelm() {
     );
 }
 
+/// The work goes on the run's own branch, named before anything was coded,
+/// and CoderHelm goes on from there.
+#[tokio::test]
+async fn work_on_the_runs_branch_is_given_back() {
+    let (f, mut state) = setup().await;
+    Arc::get_mut(&mut state)
+        .expect("nobody else has the state")
+        .config
+        .worker_function_name = "worker".into();
+    f.store
+        .set_worker_takes(&[common::local_runs::given::TAKES]);
+    ready(&f);
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let (s, v) = start(&state, &tok, "larkspur/checkout#8").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let branch = v["branch"].as_str().unwrap().to_string();
+    assert_eq!(v["push_to"], branch.as_str(), "{v}");
+    let (_, again) = start(&state, &tok, "larkspur/checkout#8").await;
+    assert_eq!(again["push_to"], branch.as_str(), "{again}");
+    let base = v["brief"]["base_sha"].as_str().unwrap();
+    let head = super::e2e::github().push(&branch, base, "Keep the postcode");
+    let run = v["run_id"].as_str().unwrap().to_string();
+    let post = HandedPost {
+        kind: HandedKind::GiveBack,
+        round: 1,
+        base_sha: base.into(),
+        diff_hash: runner_api::upload::diff_hash(&[]),
+        commits: vec![],
+        pushed: Some(runner_api::handed::Pushed {
+            repo: REPO.into(),
+            branch: branch.clone(),
+            head,
+        }),
+        note: "The form is done; the test is left.".into(),
+    };
+    let sent = handed::handed(
+        State(state.clone()),
+        bearer(&tok),
+        axum::extract::Path(run),
+        Json(post),
+    );
+    let (s, a) = read(sent.await).await;
+    assert_eq!(
+        (s, &a["verdict"]),
+        (StatusCode::OK, &json!("accepted")),
+        "{a}"
+    );
+    assert_eq!(
+        runs(&f)[0][common::local_runs::given::BRANCH],
+        branch.as_str()
+    );
+}
+
 #[tokio::test]
 async fn a_ticket_that_isnt_theirs_or_is_over_starts_nothing() {
     let (f, state) = setup().await;

@@ -546,6 +546,59 @@ def _epoch(value):
         return 0
 
 
+# A run its person gave back with their work on its branch: the branch is
+# kept on the run (`local_given_branch`, services/common/src/local_runs/given.rs)
+# until the worker went on from it. The message that starts it is sent again
+# when nothing happened for this long; one sent twice starts the run once.
+GIVEN_QUIET_SECONDS = 10 * 60
+GIVEN_MAX_SENDS = 36
+
+
+def given_back_again(runs_table, run, now):
+    """True while a given-back run still has to go on from its branch: the
+    sweep sends it again and never ends it. False when there is no such
+    branch, or once it was sent often enough."""
+    branch = run.get("local_given_branch") or ""
+    if not branch or run.get("status") != "running" or run.get("local_state") == "taken_over":
+        return False
+    if step_queued(run, now):
+        # Its next step waits in the queue.
+        return True
+    ts = int(now.timestamp())
+    if ts < _epoch(run.get("local_given_sent_at")) + GIVEN_QUIET_SECONDS:
+        return True
+    if _epoch(run.get("local_given_sends")) >= GIVEN_MAX_SENDS or not TICKET_QUEUE_URL:
+        return False
+    try:
+        runs_table.update_item(
+            Key={"team_id": run["team_id"], "run_id": run["run_id"]},
+            UpdateExpression="SET local_given_sent_at = :now ADD local_given_sends :one",
+            ConditionExpression="local_given_branch = :branch AND #s = :running",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":now": ts, ":one": 1, ":branch": branch, ":running": "running",
+            },
+        )
+        _queue().send_message(
+            QueueUrl=TICKET_QUEUE_URL,
+            MessageBody=json.dumps(
+                {
+                    "type": "LocalTick",
+                    "team_id": run["team_id"],
+                    "run_id": run["run_id"],
+                    "round": _epoch(run.get("local_round")),
+                    "tick": {"what": "given_back"},
+                }
+            ),
+        )
+        logger.info(f"Run {run['run_id']}: given back, and told to go on again")
+    except _db().meta.client.exceptions.ConditionalCheckFailedException:
+        logger.info(f"Run {run['run_id']}: it went on from its branch")
+    except Exception as e:
+        logger.error(f"Given-back run {run['run_id']} not sent again: {e}")
+    return True
+
+
 def local_wait(run, now):
     """True while a run on a person's machine legitimately waits: within its
     fallback time or hold, or under a live lease (plus grace), or waiting
@@ -823,6 +876,7 @@ def handler(event, context):
             "step_queued_at, plan_owed, ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, ceil_day, ceil_day_tokens, ceil_limit_run, ceil_limit_day, "
             "#round, pr_number, pr_url, error_message, #q, #w, #r, #oc, #notes, "
             "executor, local_state, lease_until, local_fallback_at, "
+            "local_round, local_given_branch, local_given_sent_at, local_given_sends, "
             + ", ".join(WAIT_FIELDS)
         ),
     }
@@ -852,6 +906,9 @@ def handler(event, context):
             if over:
                 if _hand_off_over_ceiling(runs_table, item, over[0], over[1], now):
                     over_count += 1
+                continue
+            if given_back_again(runs_table, item, now):
+                # Its person's work is on its branch, and it goes on from there.
                 continue
             if local_wait(item, now):
                 # A person's machine has it, or it waits for one: the
