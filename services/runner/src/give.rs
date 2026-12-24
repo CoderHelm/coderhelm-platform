@@ -14,6 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -280,6 +281,9 @@ fn on_github() -> Option<(String, String)> {
     let mut c = Command::new(crate::keystore::which("gh")?);
     c.args([
         "api",
+        // Another GitHub's number would be somebody else's address here.
+        "--hostname",
+        "github.com",
         "user",
         "--jq",
         "[.id, .login, .name // .login] | @tsv",
@@ -724,8 +728,9 @@ fn newer(p: &Path, since: i64, left: &mut usize) -> bool {
             Err(_) => true,
         };
     }
-    m.modified()
-        .is_ok_and(|t| chrono::DateTime::<chrono::Utc>::from(t).timestamp() > since)
+    // Moved or copied with its old time, it is still new here.
+    let (written, put) = (m.mtime(), m.ctime());
+    written.max(put) > since
 }
 
 /// What was written in the copy since the person got it and is in no
@@ -1139,7 +1144,12 @@ fn github(repo: &str, err: &str) -> Stuck {
         return refused(", because a file is too large");
     }
     if has(&["protected branch", "gh006"]) {
-        return refused(", because the branch is protected");
+        // Trying again now can't help; another day it is offered again.
+        return Stuck {
+            closed: true,
+            why: format!("GitHub didn't accept the push, because the branch is protected. Ask somebody who can push to it, or keep it for now. {SAFE}"),
+            ..refused("")
+        };
     }
     if has(&["gh013", "rule violations"]) {
         return refused(", because of a rule of the repository");
@@ -1663,7 +1673,7 @@ pub fn closing(h: &Handed) -> String {
     let on = if h.sent.is_empty() || h.push_to.is_empty() {
         String::new()
     } else {
-        format!(" from the branch {}", h.push_to)
+        format!(" from {}", h.push_to)
     };
     let kept = match only_here(h) {
         Ok(v) if v.is_empty() => String::new(),
@@ -1678,7 +1688,7 @@ pub fn closing(h: &Handed) -> String {
         Err(_) => format!("\nYour copy stays at {}.", h.worktree),
     };
     format!(
-        "It goes on{on}.\nTo take it over again: coderhelm takeover {}, or t in the list.{kept}",
+        "CoderHelm goes on{on}.\nTo take it over again: coderhelm takeover {}, or t in the list.{kept}",
         h.ticket
     )
 }
@@ -1724,7 +1734,7 @@ pub fn give(
     let no_push = match whose(api, dev, h)? {
         Whose::Theirs(no) => no,
         // The yes to an earlier try was lost on its way here.
-        Whose::Back(_) if nothing || now == h.sent => return Ok(done(h, nothing, &now)),
+        Whose::Back(_) if bare || now == h.sent => return Ok(done(h, nothing, &now)),
         Whose::Back(m) => {
             return Err(Stuck {
                 closed: true,

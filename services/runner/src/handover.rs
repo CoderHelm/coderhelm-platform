@@ -126,6 +126,12 @@ pub fn save(h: &Handed) {
     }
 }
 
+/// The same copy's record as it is on disk now, whatever others the run has.
+pub fn again(h: &Handed) -> Option<Handed> {
+    let now: Handed = serde_json::from_slice(&std::fs::read(record_of(h)).ok()?).ok()?;
+    (now.run_id == h.run_id && now.worktree == h.worktree).then_some(now)
+}
+
 /// The run's newest copy here.
 pub fn load(run_id: &str) -> Option<Handed> {
     all().into_iter().find(|h| h.run_id == run_id)
@@ -247,9 +253,37 @@ pub fn adopt(run_id: &str, ticket: &str, repo: &str, left: &Left) -> Handed {
         "",
         false,
     );
+    forget_round(run_id);
+    h
+}
+
+/// `over` of a copy the run went on without.
+const EARLIER: &str = "earlier";
+
+/// Writes down a copy the run went on without: the person's, so nothing
+/// removes it, sends it or works in it, and never the one they work in.
+pub fn set_aside(run_id: &str, ticket: &str, repo: &str, left: &Left) {
+    let h = made(
+        run_id,
+        ticket,
+        repo,
+        left.round,
+        &left.base,
+        &left.worktree,
+        "",
+        false,
+    );
+    save(&Handed {
+        over: EARLIER.into(),
+        ..h
+    });
+    log::event("set_aside", &[("run", run_id)]);
+}
+
+/// Nothing of the run's last round waits to be sent any more.
+pub fn forget_round(run_id: &str) {
     home::remove(&home::runs_state_dir().join(run_id));
     home::remove_run_files(run_id);
-    h
 }
 
 /// The run a folder in the work folder belongs to ([`folder_for`]).
@@ -498,6 +532,40 @@ pub fn keep(
     session_id: &str,
     sessions_kept: bool,
 ) -> Handed {
+    let h = made(
+        run_id,
+        ticket,
+        repo,
+        round,
+        base_sha,
+        worktree,
+        session_id,
+        sessions_kept,
+    );
+    save(&h);
+    log::event(
+        "handed_over",
+        &[
+            ("run", run_id),
+            ("session", if h.session_kept { "kept" } else { "none" }),
+        ],
+    );
+    h
+}
+
+/// The record of a copy that is the person's from here on: committed, and
+/// clean of what a session may have put in it. Not written down yet.
+#[allow(clippy::too_many_arguments)]
+fn made(
+    run_id: &str,
+    ticket: &str,
+    repo: &str,
+    round: u32,
+    base_sha: &str,
+    worktree: &Path,
+    session_id: &str,
+    sessions_kept: bool,
+) -> Handed {
     let _ = git::commit_all(worktree, &format!("{ticket}: work so far, handed over"));
     // From here on the person's own git and editor look into the copy.
     crate::copies::drop_nested(worktree);
@@ -505,7 +573,7 @@ pub fn keep(
     let kept = sessions_kept && session_file(&home::claude_dir(), session_id).is_some();
     let copied = kept && copy_session(session_id, &person_claude_dir()).is_some();
     let cfg = home::Config::load();
-    let h = Handed {
+    Handed {
         run_id: run_id.to_string(),
         ticket: ticket.to_string(),
         repo: repo.to_string(),
@@ -527,16 +595,7 @@ pub fn keep(
         resume: resume_command(worktree, session_id, copied, kept),
         at: chrono::Utc::now().to_rfc3339(),
         ..Default::default()
-    };
-    save(&h);
-    log::event(
-        "handed_over",
-        &[
-            ("run", run_id),
-            ("session", if kept { "kept" } else { "none" }),
-        ],
-    );
-    h
+    }
 }
 
 /// The words for a kept copy: where it is and how to go on.
