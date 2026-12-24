@@ -24,6 +24,10 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The run field with the branch whose commits the run goes on from.
 pub(crate) const FIELD: &str = "kept_branch";
+/// What [`FIELD`] says once the run looked and there was no such branch (no
+/// branch can have this name). Without a value the run hasn't looked yet:
+/// its first step may have stopped before it could.
+pub(crate) const NOTHING: &str = "-";
 /// Earlier runs looked at, newest first.
 const MAX_RUNS: usize = 10;
 /// The most files GitHub names in one comparison.
@@ -66,9 +70,13 @@ pub(crate) async fn find(
         let run = run.to_string();
         async move { super::local_run::land::read_text(state, team, &run, FIELD).await }
     };
-    if msg.same_run() {
-        let branch = read(run_id).await?;
-        if branch.is_empty()
+    let known = match msg.same_run() {
+        true => read(run_id).await?,
+        false => String::new(),
+    };
+    if !known.is_empty() {
+        let branch = known;
+        if branch == NOTHING
             || super::recover::branch_missing(github, &msg.repo_owner, &msg.repo_name, &branch)
                 .await
         {
@@ -76,13 +84,22 @@ pub(crate) async fn find(
         }
         return load(msg, github, branch).await.map(Some);
     }
+    if history.incomplete {
+        return Err("The ticket's earlier runs couldn't be read, so the work on their branches isn't known. Retry this run.".into());
+    }
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    let mut elsewhere = std::collections::BTreeSet::new();
     let mut seen = std::collections::BTreeSet::new();
     for r in history.runs.iter().rev().take(MAX_RUNS) {
+        if r.had_person {
+            let others = r.pr_list.iter().map(|p| p.repo.clone());
+            let others = others.chain([r.repo.clone()]);
+            elsewhere.extend(others.filter(|o| !o.is_empty() && !o.eq_ignore_ascii_case(&repo)));
+        }
         if !r.repo.eq_ignore_ascii_case(&repo) {
             continue;
         }
-        let coded = super::load_checkpoint(state, team, &r.run_id).await;
+        let coded = super::read_checkpoint(state, team, &r.run_id).await?;
         let coded = coded.map(|(_, b, _)| b).unwrap_or_default();
         for branch in [coded, r.branch.clone()] {
             if branch.is_empty() || !seen.insert(branch.clone()) {
@@ -101,10 +118,7 @@ pub(crate) async fn find(
                 continue;
             }
             let kept = load(msg, github, branch).await?;
-            let said = super::local_run::tables(state)
-                .set_run(team, run_id, &[(FIELD, super::attr_s(&kept.branch))])
-                .await;
-            said?;
+            looked(state, team, run_id, &kept.branch).await?;
             info!(run_id, earlier = %r.run_id, branch = %kept.branch, "The run goes on from the commits on the earlier run's branch");
             let line = format!(
                 "Going on from the commits on `{}` ({}): the plan builds on them",
@@ -115,7 +129,24 @@ pub(crate) async fn find(
             return Ok(Some(kept));
         }
     }
+    looked(state, team, run_id, NOTHING).await?;
+    if !elsewhere.is_empty() {
+        let repos: Vec<String> = elsewhere.iter().map(|r| format!("`{r}`")).collect();
+        let line = format!(
+            "Somebody had an earlier run of this ticket that also worked in {}. This plan starts \
+             in `{repo}` and doesn't look at what is on a branch there.",
+            repos.join(", ")
+        );
+        super::add_progress_note(state, team, run_id, &line).await;
+    }
     Ok(None)
+}
+
+/// Notes on the run what it goes on from: a branch, or [`NOTHING`].
+async fn looked(state: &WorkerState, team: &str, run: &str, found: &str) -> Result<(), BoxError> {
+    let tables = super::local_run::tables(state);
+    let sets = [(FIELD, super::attr_s(found))];
+    Ok(tables.set_run(team, run, &sets).await?)
 }
 
 async fn load(

@@ -9627,6 +9627,16 @@
             },
             "type": "array"
           },
+          "questions_closed": {
+            "description": "Why its questions can't be answered now: somebody took the run over.",
+            "examples": [
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "questions_url": {
             "description": "The comment with the questions on the ticket or issue, when known.",
             "examples": [
@@ -19810,6 +19820,16 @@
               }
             },
             "description": "No run with this id in the team."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Somebody took the run over and hasn't given it back."
           },
           "429": {
             "content": {

@@ -50,6 +50,8 @@ pub struct PriorRun {
     pub branch: String,
     /// A person has the run now: they took it over.
     pub with_person: bool,
+    /// A person had the run at some time: they took it over.
+    pub had_person: bool,
 }
 
 impl PriorRun {
@@ -88,6 +90,8 @@ pub struct TicketHistory {
     /// Earlier attempts at the same feature in the run's repository, found
     /// before planning (see `feature::prior`).
     pub prior: crate::passes::feature::prior::Found,
+    /// Not every earlier run could be read: `runs` may lack some.
+    pub incomplete: bool,
 }
 
 /// An earlier pull request for the ticket, read from GitHub: what it said,
@@ -758,11 +762,11 @@ fn prior_run(item: &Item) -> PriorRun {
             .copied()
             .unwrap_or(false),
         branch: match s(item, super::kept_work::FIELD) {
-            b if b.is_empty() => s(item, "local_branch"),
+            b if b.is_empty() || b == super::kept_work::NOTHING => s(item, "local_branch"),
             b => b,
         },
-        with_person: s(item, "local_state") == common::local_runs::store::TAKEN
-            && s(item, "status") == common::run_status::NEEDS_INPUT,
+        with_person: common::local_runs::store::person_of(item).is_some(),
+        had_person: !s(item, "local_taken_over_by").is_empty(),
     }
 }
 
@@ -1224,6 +1228,7 @@ pub async fn load(
             }
             Err(e) => {
                 warn!(ticket_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Could not read the ticket's earlier runs");
+                history.incomplete = true;
                 break;
             }
         }

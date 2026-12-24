@@ -1888,7 +1888,15 @@ pub async fn orchestrate_ticket(
             return Ok(());
         }
     } else if !is_continuation {
-        if let Err(live) = one_run::claim(state, &msg, &run_id).await {
+        if let Err(why) = one_run::claim(state, &msg, &run_id).await {
+            let live = match why {
+                one_run::Refused::HeldBy(live) => live,
+                // It may be somebody's now: the message comes again.
+                one_run::Refused::Unread(e) => {
+                    let why = format!("who has the ticket's runs wasn't read ({e})");
+                    return Err(comes_back::NotKept::new(why).into());
+                }
+            };
             info!(
                 run_id,
                 live = %live,
@@ -5376,18 +5384,27 @@ async fn run_passes(
     if across.len() > 1 {
         let mut parts = Vec::new();
         for rt in &across {
-            let (branch, _) = resolve_run_branch(
-                &github,
-                &rt.owner,
-                &rt.name,
-                &msg.ticket_id,
-                &conventions,
-                &tokens,
-                &rt.name.to_lowercase(),
-                "",
-                msg.attempt.as_ref(),
-            )
-            .await;
+            // The part whose branch holds somebody's commits is offered with
+            // that branch, never beside it.
+            let kept = kept_work.as_ref().filter(|k| k.is_in(&rt.owner, &rt.name));
+            let branch = match kept {
+                Some(k) => k.branch.clone(),
+                None => {
+                    resolve_run_branch(
+                        &github,
+                        &rt.owner,
+                        &rt.name,
+                        &msg.ticket_id,
+                        &conventions,
+                        &tokens,
+                        &rt.name.to_lowercase(),
+                        "",
+                        msg.attempt.as_ref(),
+                    )
+                    .await
+                    .0
+                }
+            };
             parts.push(local_run::multi::Planned {
                 owner: rt.owner.clone(),
                 name: rt.name.clone(),
@@ -16381,10 +16398,27 @@ async fn load_checkpoint_at(
     team_id: &str,
     sk: &str,
 ) -> Option<(String, String, u8)> {
+    read_checkpoint_at(state, team_id, sk).await.ok().flatten()
+}
+
+/// A run's checkpoint, told apart from one that couldn't be read.
+pub(crate) async fn read_checkpoint(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Result<Option<(String, String, u8)>, String> {
+    read_checkpoint_at(state, team_id, &run_checkpoint_key(run_id)).await
+}
+
+async fn read_checkpoint_at(
+    state: &WorkerState,
+    team_id: &str,
+    sk: &str,
+) -> Result<Option<(String, String, u8)>, String> {
     if state.config.checkpoints_table_name.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let result = state
+    let read = state
         .dynamo
         .get_item()
         .table_name(&state.config.checkpoints_table_name)
@@ -16392,16 +16426,21 @@ async fn load_checkpoint_at(
         .key("sk", AttributeValue::S(sk.to_string()))
         .send()
         .await
-        .ok()?;
-    let item = result.item()?;
-    let last_pass = item.get("last_pass")?.as_s().ok()?.clone();
-    let branch = item.get("branch")?.as_s().ok()?.clone();
-    let review_cycle = item
-        .get("review_cycle")
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+    let text = |k: &str| {
+        let v = read.item().and_then(|i| i.get(k));
+        v.and_then(|v| v.as_s().ok()).cloned()
+    };
+    let (Some(last_pass), Some(branch)) = (text("last_pass"), text("branch")) else {
+        return Ok(None);
+    };
+    let review_cycle = read
+        .item()
+        .and_then(|i| i.get("review_cycle"))
         .and_then(|v| v.as_n().ok())
         .and_then(|n| n.parse::<u8>().ok())
         .unwrap_or(0);
-    Some((last_pass, branch, review_cycle))
+    Ok(Some((last_pass, branch, review_cycle)))
 }
 
 /// Build the progress comment body for the GitHub issue.

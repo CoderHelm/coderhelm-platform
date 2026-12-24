@@ -391,6 +391,10 @@ fn key_names(o: &Obj) -> &'static [&'static str] {
     } else if o.contains_key("event_id") && !o.contains_key("sk") {
         // The Jira events table.
         &["team_id", "event_id"]
+    } else if o.contains_key("sk") {
+        // The teams table: a ticket's claim holds a run's id, which is no
+        // part of its key.
+        &["team_id", "sk"]
     } else {
         // The runs table's sort key is `run_id`: two runs of a team are
         // two items.

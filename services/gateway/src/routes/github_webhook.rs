@@ -1786,9 +1786,11 @@ async fn handle_issue_comment(
         )
         .await,
         super::trigger_gate::TicketGate::SkipInFlight
+            | super::trigger_gate::TicketGate::WithPerson(_)
     ) {
         // No second run: the run in flight gets the comment (kept,
-        // acknowledged, read at its next step).
+        // acknowledged, read at its next step), and so does one its person
+        // has.
         let kept = super::ticket_comments::on_github_issue_comment(
             state,
             payload,

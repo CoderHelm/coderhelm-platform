@@ -238,3 +238,295 @@ async fn a_run_somebody_took_over_is_not_retried() {
     assert!(w.f.store.sent().is_empty());
     assert_eq!(w.status().await, "needs_input");
 }
+
+/// A row of the one run as it is now, changed by `with` and put back.
+fn change(w: &World, with: &[(&str, Value)]) {
+    let rows = w.f.store.rows("runs");
+    let mut run = rows.into_iter().find(|r| r["run_id"] == RUN).unwrap();
+    for (k, v) in with {
+        run[*k] = v.clone();
+    }
+    let fields = run.as_object().unwrap().iter();
+    let fields: Vec<(&str, Value)> = fields.map(|(k, v)| (k.as_str(), v.clone())).collect();
+    w.f.store.put("runs", &fields);
+}
+
+/// Two presses at once: one new run.
+#[tokio::test]
+async fn two_presses_of_retry_queue_one_run() {
+    let w = World::with_run_stopped_in("implement").await;
+    w.f.store.hold_calls(20);
+    let (a, b) = tokio::join!(w.retry(), w.retry());
+    assert_eq!(
+        [&a, &b].iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{a:?} {b:?}"
+    );
+    assert_eq!(w.f.store.sent().len(), 1);
+    assert_eq!(w.status().await, "retried");
+}
+
+/// Somebody takes the run over between Retry's read and its write: it stays
+/// theirs, and no run starts beside them.
+#[tokio::test]
+async fn a_run_taken_over_while_retry_is_pressed_stays_its_persons() {
+    let w = World::with_run_stopped_in("implement").await;
+    let held = w.f.store.stop_update("retried");
+    let taken = async {
+        held.came.notified().await;
+        change(
+            &w,
+            &[
+                ("status", json!("needs_input")),
+                ("local_state", json!("taken_over")),
+            ],
+        );
+        held.go.notify_one();
+    };
+    let (retried, ()) = tokio::join!(w.retry(), taken);
+    assert_eq!(retried, Err(StatusCode::CONFLICT));
+    assert!(w.f.store.sent().is_empty());
+    assert_eq!(w.status().await, "needs_input");
+    // The same when only who has it changed.
+    change(
+        &w,
+        &[("status", json!("failed")), ("local_state", json!(""))],
+    );
+    let held = w.f.store.stop_update("retried");
+    let taken = async {
+        held.came.notified().await;
+        change(&w, &[("local_state", json!("taken_over"))]);
+        held.go.notify_one();
+    };
+    let (retried, ()) = tokio::join!(w.retry(), taken);
+    assert_eq!(retried, Err(StatusCode::CONFLICT));
+    assert!(w.f.store.sent().is_empty());
+}
+
+/// A person has another run of the ticket: Retry of an older one starts
+/// nothing. Once theirs is closed, it does.
+#[tokio::test]
+async fn retry_starts_nothing_beside_a_persons_run_of_the_ticket() {
+    let w = World::with_run_stopped_in("implement").await;
+    let theirs = |status: &str| {
+        w.f.store.put(
+            "runs",
+            &[
+                ("team_id", json!(TEAM)),
+                ("run_id", json!("01HZX3M5Q8R2T4V6W7Y9A1B2D4")),
+                ("status", json!(status)),
+                ("local_state", json!("taken_over")),
+                ("ticket_id", json!("GH-41")),
+                ("ticket_source", json!("github")),
+                ("repo", json!("acme/site")),
+            ],
+        );
+    };
+    theirs("needs_input");
+    assert_eq!(w.retry().await, Err(StatusCode::CONFLICT));
+    assert!(w.f.store.sent().is_empty());
+    theirs("closed");
+    assert_eq!(w.retry().await.as_deref(), Ok("retrying"));
+    // Closing lets go of a run: its own Retry starts too.
+    change(
+        &w,
+        &[
+            ("status", json!("closed")),
+            ("local_state", json!("taken_over")),
+        ],
+    );
+    assert_eq!(w.retry().await.as_deref(), Ok("retrying"));
+    assert_eq!(w.f.store.sent().len(), 2);
+}
+
+/// The ticket comes in again (an edit, a person's start) while a person has
+/// its run: nothing starts, their run says so once, and the ticket is free
+/// again when the run is given back, closed or cancelled.
+#[tokio::test]
+async fn a_ticket_whose_run_a_person_has_starts_nothing() {
+    use super::trigger_gate::{gate_ticket_trigger, TicketGate};
+    let w = World::with_run_stopped_in("implement").await;
+    let taken = [
+        ("status", json!("needs_input")),
+        ("local_state", json!("taken_over")),
+        ("runner_person_name", json!("Priya")),
+        ("context_hash", json!("before")),
+    ];
+    change(&w, &taken);
+    let gate = |explicit: bool| {
+        let (state, repo) = (w.state.clone(), Some("acme/site"));
+        async move {
+            let hash = Some("after");
+            gate_ticket_trigger(&state, TEAM, "GH-41", hash, explicit, false, repo, false).await
+        }
+    };
+    for explicit in [false, true, false] {
+        let TicketGate::WithPerson(why) = gate(explicit).await else {
+            panic!("a run may start beside Priya");
+        };
+        assert!(
+            why.starts_with("Priya took this ticket's run over"),
+            "{why}"
+        );
+    }
+    let run = &w.f.store.rows("runs")[0];
+    assert_eq!(
+        run["progress_notes"].as_array().map(Vec::len),
+        Some(1),
+        "{run}"
+    );
+    assert_eq!(run["status"], "needs_input");
+    for over in [
+        [
+            ("status", json!("closed")),
+            ("local_state", json!("taken_over")),
+        ],
+        [
+            ("status", json!("cancelled")),
+            ("local_state", json!("taken_over")),
+        ],
+        [("status", json!("needs_input")), ("local_state", json!(""))],
+    ] {
+        change(&w, &over);
+        assert!(matches!(gate(false).await, TicketGate::Enqueue), "{over:?}");
+    }
+}
+
+/// A closed run whose ticket went on in a later one stays closed.
+#[tokio::test]
+async fn a_run_its_ticket_went_on_from_is_not_reopened() {
+    let w = World::with_run_stopped_in("implement").await;
+    change(
+        &w,
+        &[
+            ("status", json!("closed")),
+            ("closed_from", json!("failed")),
+        ],
+    );
+    let later = "01HZX3M5Q8R2T4V6W7Y9A1B2D4";
+    let row = |repo: &str| {
+        w.f.store.put(
+            "runs",
+            &[
+                ("team_id", json!(TEAM)),
+                ("run_id", json!(later)),
+                ("status", json!("running")),
+                ("ticket_id", json!("GH-41")),
+                ("ticket_source", json!("github")),
+                ("repo", json!(repo)),
+            ],
+        );
+    };
+    let reopen = || {
+        let who = Extension(w.claims());
+        super::run_close::reopen_run(State(w.state.clone()), who, Path(RUN.to_string()))
+    };
+    row("acme/site");
+    let (code, said) = reopen().await.unwrap();
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(
+        said.0["message"].as_str().unwrap().contains(later),
+        "{:?}",
+        said.0
+    );
+    assert_eq!(w.status().await, "closed");
+    // The same number in another repository is another issue.
+    row("acme/other");
+    assert_eq!(reopen().await.unwrap().0, StatusCode::OK);
+    assert_eq!(w.status().await, "failed");
+}
+
+/// The messages a Retry and an answer queue, kept in
+/// `common/contract/queued_ticket` so the worker's tests start a run from
+/// what is really sent (`replay_local`). UPDATE_QUEUED=1 writes them.
+#[tokio::test]
+async fn the_worker_is_tested_with_the_messages_queued_here() {
+    const TEAM: &str = "TEAM#fernway";
+    let f = fake_aws::start().await;
+    let state = fake_aws::state_all_tables(&f.url);
+    let put = |run: &str, status: &str, more: &[(&str, Value)]| {
+        let mut row = vec![
+            ("team_id", json!(TEAM)),
+            ("run_id", json!(run)),
+            ("status", json!(status)),
+            ("ticket_id", json!("SHOP-42")),
+            ("ticket_source", json!("jira")),
+            ("title", json!("Add the gift note to the cart summary")),
+            (
+                "ticket_body",
+                json!("Show the gift note under the item's name in the cart summary."),
+            ),
+            ("repo", json!("fernway/shop")),
+            ("installation_id", json!(7)),
+            ("assignee_id", json!("USER#ana")),
+        ];
+        row.extend(more.iter().cloned());
+        f.store.put("runs", &row);
+    };
+    let t = jwt::create_session_token(
+        "USER#ana",
+        TEAM,
+        "ana@fernway.example",
+        "member",
+        Some("ana-moreau"),
+        &SignInProof::new(false, "password"),
+        &state.secrets.jwt_secret,
+        SESSION_TTL_SECS,
+    )
+    .unwrap();
+    let claims = jwt::validate_token(&t, &state.secrets.jwt_secret).unwrap();
+    // Its plan was what failed: Retry plans again.
+    put(RUN, "failed", &[("current_pass", json!("plan"))]);
+    super::api::retry_run(
+        State(state.clone()),
+        Extension(claims.clone()),
+        Path(RUN.to_string()),
+        axum::extract::Query(super::api::RetryWhere { run_where: None }),
+    )
+    .await
+    .unwrap();
+    let asked = json!({
+        "questions": [{"id": "q1", "question": "Should an empty note show?"}],
+        "asked_at": "2030-01-01T00:00:00Z"
+    });
+    let asks = "01HZX3M5Q8R2T4V6W7Y9A1B2D4";
+    put(
+        asks,
+        "needs_input",
+        &[("questions", json!(asked.to_string()))],
+    );
+    let given = serde_json::from_value(json!({
+        "answers": [{"question_id": "q1", "answer": "No, leave it out."}]
+    }));
+    super::run_answer::answer(&state, &claims, asks, given.unwrap())
+        .await
+        .map_err(|(c, why)| format!("{c} {:?}", why.0))
+        .unwrap();
+    let sent = f.store.sent();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../common/contract/queued_ticket"
+    );
+    for (name, body) in ["retry", "answer"].iter().zip(&sent) {
+        let mut v: Value = serde_json::from_str(body).unwrap();
+        // What differs each time.
+        if v.get("new_run_id").is_some() {
+            v["new_run_id"] = json!("01HZX3M5Q8R2T4V6W7Y9A1B2E5");
+        }
+        for a in v["answers"].as_array_mut().into_iter().flatten() {
+            a["answered_at"] = json!("2030-01-01T00:00:00Z");
+        }
+        let text = serde_json::to_string_pretty(&v).unwrap() + "\n";
+        let file = format!("{dir}/{name}.json");
+        if std::env::var("UPDATE_QUEUED").is_ok_and(|v| v == "1") {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(&file, &text).unwrap();
+        }
+        let kept = std::fs::read_to_string(&file).unwrap_or_default();
+        assert_eq!(
+            kept, text,
+            "run UPDATE_QUEUED=1 cargo test -p gateway queued_here, and commit it"
+        );
+    }
+}

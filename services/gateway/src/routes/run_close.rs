@@ -1053,6 +1053,24 @@ pub async fn reopen_run(
         }
         ReopenPlan::Reopen { to } => to,
     };
+    // A ticket has one current run: a later one took its place.
+    if let Some(item) = &item {
+        let later = super::trigger_gate::later_run(&state, &claims.team_id, item).await;
+        let later = later.map_err(|e| {
+            warn!(run_id, error = %e, "reopen: the ticket's runs weren't read");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        if let Some(later) = later {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "status": run_status::CLOSED,
+                    "run_id": later,
+                    "message": format!("The ticket has a newer run ({later}). Go on with that one."),
+                })),
+            ));
+        }
+    }
     let now = chrono::Utc::now().to_rfc3339();
     let update = state
         .dynamo

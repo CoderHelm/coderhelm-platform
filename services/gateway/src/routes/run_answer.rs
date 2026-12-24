@@ -86,14 +86,7 @@ fn s(item: &Item, key: &str) -> String {
 /// page; `None` when nobody has it. An answer, a Retry or a comment would
 /// start another run beside them.
 pub fn person_has(item: &Item) -> Option<String> {
-    use common::local_runs::store::TAKEN;
-    if s(item, "local_state") != TAKEN || s(item, "status") != common::run_status::NEEDS_INPUT {
-        return None;
-    }
-    let who = match s(item, "runner_person_name") {
-        n if n.is_empty() => "Somebody on the team".to_string(),
-        n => n,
-    };
+    let who = common::local_runs::store::person_of(item)?;
     Some(format!(
         "{who} took this run over and works on it now. It goes on when they give it back."
     ))
@@ -1006,8 +999,9 @@ mod tests {
             run["runner_person_name"] = json!({"S": "Priya"});
         }
         let said = body(&[("q1", "Production only.")]);
-        let refused = answer(&state, &claims("member"), RUN, said).await;
-        let (code, why) = refused.err().expect("refused");
+        let Err((code, why)) = answer(&state, &claims("member"), RUN, said).await else {
+            panic!("the answer was taken");
+        };
         assert_eq!(code, StatusCode::CONFLICT);
         assert!(why.0.to_string().contains("Priya took this run over"));
         let f = fake.lock().unwrap();

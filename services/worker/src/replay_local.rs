@@ -2764,12 +2764,37 @@ async fn starts_again(before: impl FnOnce(&Replay, &str)) -> (Replay, String) {
     (r, branch)
 }
 
-/// The new run plans with the person's commits in front of it, and its code
-/// goes on top of them, on the same branch.
+/// What the run did with the person's commits: it works in the cloud, on
+/// their branch and no other, and their commit is still there.
+fn went_on_from(r: &Replay, branch: &str, commit: &str) {
+    let story = r.whole_story();
+    assert_eq!(r.row()["executor"], json!("cloud"), "{story}");
+    assert_eq!(r.branches(), [branch], "{story}");
+    let g = r.git.lock().unwrap();
+    let kept = g.read(branch, "src/cart/summary.ts");
+    assert_eq!(kept.as_deref(), Some(NOTED), "{story}");
+    let mut before = vec![g.refs[&format!("heads/{branch}")].clone()];
+    while let Some(at) = before.pop() {
+        if at == commit {
+            return;
+        }
+        before.extend(g.parents(&at));
+    }
+    panic!("the person's commit isn't on `{branch}` any more\n{story}");
+}
+
+/// The commit `branch` is at.
+fn at(r: &Replay, branch: &str) -> String {
+    r.git.lock().unwrap().refs[&format!("heads/{branch}")].clone()
+}
+
+/// The new run plans with the person's commits in front of it. A machine
+/// starts from the base, so the code goes on in the cloud, on top of them.
 #[test]
 fn a_new_plan_builds_on_the_commits_a_person_left() {
     deep(|| async {
         let (mut r, branch) = starts_again(|_, _| {}).await;
+        let commit = at(&r, &branch);
         r.step(r.ticket(Some(ANA))).await;
         assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
         let ask = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
@@ -2782,25 +2807,13 @@ fn a_new_plan_builds_on_the_commits_a_person_left() {
             .machine_ends_plan(&good_plan(), RouteReason::AssigneeRunner)
             .await;
         r.step(next).await;
-        assert!(r.brief(1).await.is_some(), "{}", r.whole_story());
-        assert_eq!(
-            r.row()["local_branch"],
-            json!(branch),
-            "{}",
-            r.whole_story()
-        );
-        assert_eq!(
-            r.branches(),
-            std::slice::from_ref(&branch),
-            "{}",
-            r.whole_story()
-        );
-        let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
-        assert_eq!(kept.as_deref(), Some(NOTED), "{}", r.whole_story());
+        assert!(r.brief(1).await.is_none(), "{}", r.whole_story());
+        went_on_from(&r, &branch, &commit);
     });
 }
 
-/// The same when the new plan has work in a second repository.
+/// The same when the new plan has work in a second repository: no machine
+/// round is offered on another branch than the one with the commits.
 #[test]
 fn a_plan_across_two_repositories_builds_on_the_commits_too() {
     deep(|| async {
@@ -2817,55 +2830,160 @@ fn a_plan_across_two_repositories_builds_on_the_commits_too() {
             );
         })
         .await;
+        let commit = at(&r, &branch);
         r.step(r.ticket(Some(ANA))).await;
         let next = r
             .machine_ends_plan(&plan_of_two(), RouteReason::AssigneeRunner)
             .await;
         r.step(next).await;
-        let brief = r.brief(1).await;
-        let brief = brief.unwrap_or_else(|| panic!("no code round\n{}", r.whole_story()));
-        assert_eq!(brief.parts.len(), 1, "{}", r.whole_story());
-        assert_eq!(
-            r.branches(),
-            std::slice::from_ref(&branch),
-            "{}",
-            r.whole_story()
-        );
-        let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
-        assert_eq!(kept.as_deref(), Some(NOTED), "{}", r.whole_story());
+        assert!(r.brief(1).await.is_none(), "{}", r.whole_story());
+        went_on_from(&r, &branch, &commit);
     });
 }
 
-/// The person still has the earlier run: a new one leaves their branch.
+/// The person still has the earlier run: a new one of the ticket doesn't
+/// start, whatever sent it, and theirs is as it was. It starts once their
+/// run is closed.
 #[test]
-fn a_branch_its_person_still_works_on_is_not_taken_up() {
+fn a_ticket_whose_run_a_person_has_starts_no_other() {
     deep(|| async {
-        let (r, _) = starts_again(|_, _| {}).await;
-        let rows = r.aws.store.rows("runs");
-        let earlier = rows[0]["run_id"].as_str().unwrap();
+        let (r, branch) = starts_again(|_, _| {}).await;
+        let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+        let earlier = earlier.as_str().unwrap();
         let theirs = [
             ("status", text("needs_input")),
             ("local_state", text("taken_over")),
         ];
         r.tables().set_run(TEAM, earlier, &theirs).await.unwrap();
         r.step(r.ticket(Some(ANA))).await;
-        assert_eq!(r.row()["kept_branch"], Value::Null, "{}", r.whole_story());
+        assert_eq!(r.row(), Value::Null, "a run started beside them");
+        let row = |id: &str| {
+            let rows = r.aws.store.rows("runs");
+            rows.into_iter().find(|x| x["run_id"] == json!(id)).unwrap()
+        };
+        assert_eq!(row(earlier)["status"], json!("needs_input"));
+        assert_eq!(row(earlier)["local_state"], json!("taken_over"));
+        let notes = row(earlier)["progress_notes"].to_string();
+        assert!(notes.contains("no second run was started"), "{notes}");
+
+        let closed = [("status", text("closed"))];
+        r.tables().set_run(TEAM, earlier, &closed).await.unwrap();
+        r.step(r.ticket(Some(ANA))).await;
+        assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+    });
+}
+
+/// Somebody takes the earlier run over while a new one is starting: it is
+/// theirs, and so is the ticket.
+#[test]
+fn a_run_taken_over_while_another_starts_keeps_the_ticket() {
+    deep(|| async {
+        let (r, _) = starts_again(|_, _| {}).await;
+        let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+        let earlier = earlier.as_str().unwrap();
+        let waits = [("status", text("needs_input"))];
+        r.tables().set_run(TEAM, earlier, &waits).await.unwrap();
+        let held = r.aws.store.stop_update(&r.run);
+        let taken = async {
+            held.came.notified().await;
+            let taken = [("local_state", text("taken_over"))];
+            r.tables().set_run(TEAM, earlier, &taken).await.unwrap();
+            held.go.notify_one();
+        };
+        tokio::join!(r.step(r.ticket(Some(ANA))), taken);
+        assert_eq!(r.row(), Value::Null, "a run started beside them");
+        let rows = r.aws.store.rows("runs");
+        assert_eq!(rows[0]["status"], json!("needs_input"), "{:#}", rows[0]);
+        let holds = r.aws.store.rows("teams");
+        let holds = holds.iter().find(|t| t["run_id"] == json!(earlier));
+        assert!(holds.is_some(), "the ticket isn't theirs");
+    });
+}
+
+/// Whether a person has a run of the ticket can't be read: the message comes
+/// again instead of starting one.
+#[test]
+fn a_ticket_whose_runs_cannot_be_read_starts_later() {
+    deep(|| async {
+        let (r, _) = starts_again(|r, _| r.aws.store.fail_index("runs", "ticket-index")).await;
+        let m = WorkerMessage::Ticket(r.ticket(Some(ANA)));
+        let run = r.run.clone();
+        let (done, aws) = r.delivered(&m).await;
+        assert!(!done, "the message was dropped");
+        let rows = aws.store.rows("runs");
+        assert!(rows.iter().all(|x| x["run_id"] != json!(run)), "it started");
     });
 }
 
 /// The branch can't be read when the plan starts: the run stops there
-/// instead of planning without the person's commits.
+/// instead of planning without the person's commits, and looks again when it
+/// goes on.
 #[test]
 fn a_branch_that_cannot_be_read_stops_the_plan() {
     deep(|| async {
-        let (r, _) = starts_again(|r, branch| {
+        let (mut r, branch) = starts_again(|r, branch| {
             let compared: &'static str =
                 Box::leak(format!("...{branch}?per_page=100&page=1").into_boxed_str());
             r.git.lock().unwrap().refuses = Some(compared);
         })
         .await;
         let step = crate::passes::orchestrate_ticket(&r.state, r.ticket(Some(ANA)));
-        assert!(Box::pin(step).await.is_err(), "{}", r.whole_story());
+        let _ = Box::pin(step).await;
         assert!(r.brief(PLAN_ROUND).await.is_none(), "{}", r.whole_story());
+        assert_eq!(r.row()["kept_branch"], Value::Null, "{}", r.whole_story());
+        r.git.lock().unwrap().refuses = None;
+        let next = r.next();
+        r.step(next).await;
+        assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+    });
+}
+
+/// What the gateway queues for a Retry of a run whose plan failed, and for an
+/// answer (its own test keeps these files): the run it starts finds the
+/// commits.
+#[test]
+fn what_retry_and_an_answer_send_finds_the_commits() {
+    let retry = include_str!("../../common/contract/queued_ticket/retry.json");
+    let answer = include_str!("../../common/contract/queued_ticket/answer.json");
+    for sent in [retry, answer] {
+        let WorkerMessage::Ticket(m) = serde_json::from_str(sent).unwrap() else {
+            panic!("not a ticket: {sent}");
+        };
+        deep(move || async move {
+            let (r, branch) = starts_again(|_, _| {}).await;
+            let mut m = m;
+            m.new_run_id = Some(r.run.clone());
+            r.step(m).await;
+            assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+        });
+    }
+}
+
+/// The kept branch has a copy of a commit from another open pull request:
+/// the change isn't rebuilt on that one, which would replace the commits.
+#[test]
+fn a_kept_branch_is_not_rebuilt_on_another_pull_request() {
+    deep(|| async {
+        let labels = "export const labels = [\"To\", \"From\"];\n";
+        let mut commit = String::new();
+        let (r, branch) = retried(|g, branch| {
+            g.somebody_writes("bo/labels", "src/cart/labels.ts", labels);
+            g.pull = Some(pull("Print the labels", "bo/labels", false));
+            commit = g.somebody_writes(branch, "src/cart/labels.ts", labels);
+        })
+        .await;
+        let g = r.git.lock().unwrap();
+        assert_eq!(
+            g.read(&branch, "src/cart/summary.ts").as_deref(),
+            Some(NOTED)
+        );
+        let mut before = vec![g.refs[&format!("heads/{branch}")].clone()];
+        while let Some(at) = before.pop() {
+            if at == commit {
+                return;
+            }
+            before.extend(g.parents(&at));
+        }
+        panic!("the branch's commits were replaced");
     });
 }

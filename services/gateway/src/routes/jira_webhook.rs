@@ -873,7 +873,8 @@ async fn process_jira_payload(
             .await;
             return result;
         }
-        super::trigger_gate::TicketGate::SkipInFlight => {
+        super::trigger_gate::TicketGate::SkipInFlight
+        | super::trigger_gate::TicketGate::WithPerson(_) => {
             log_jira_event(
                 state,
                 started,

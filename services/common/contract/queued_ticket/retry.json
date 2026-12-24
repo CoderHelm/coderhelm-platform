@@ -1,0 +1,20 @@
+{
+  "type": "ticket",
+  "team_id": "TEAM#fernway",
+  "installation_id": 7,
+  "source": "jira",
+  "ticket_id": "SHOP-42",
+  "title": "Add the gift note to the cart summary",
+  "body": "Show the gift note under the item's name in the cart summary.",
+  "repo_owner": "",
+  "repo_name": "",
+  "issue_number": 0,
+  "sender": "ana-moreau",
+  "base_branch": "main",
+  "image_attachments": [],
+  "continuation": 0,
+  "continuation_run_id": null,
+  "first_attempt_ms": 0,
+  "model_retries": 0,
+  "assignee_id": "USER#ana"
+}

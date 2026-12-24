@@ -1,0 +1,30 @@
+{
+  "type": "ticket",
+  "team_id": "TEAM#fernway",
+  "installation_id": 7,
+  "source": "jira",
+  "ticket_id": "SHOP-42",
+  "title": "Add the gift note to the cart summary",
+  "body": "Show the gift note under the item's name in the cart summary.",
+  "repo_owner": "",
+  "repo_name": "",
+  "issue_number": 0,
+  "sender": "ana-moreau",
+  "base_branch": "main",
+  "image_attachments": [],
+  "continuation": 0,
+  "continuation_run_id": null,
+  "first_attempt_ms": 0,
+  "model_retries": 0,
+  "assignee_id": "USER#ana",
+  "new_run_id": "01HZX3M5Q8R2T4V6W7Y9A1B2E5",
+  "answers": [
+    {
+      "question_id": "q1",
+      "question": "Should an empty note show?",
+      "answer": "No, leave it out.",
+      "author": "@ana-moreau",
+      "answered_at": "2030-01-01T00:00:00Z"
+    }
+  ]
+}

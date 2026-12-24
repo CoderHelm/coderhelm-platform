@@ -493,6 +493,12 @@ async fn fix_round(
     message: &Message,
     person: &super::run_close::Closer,
 ) -> Result<(), Refusal> {
+    if let Some(why) = super::run_answer::person_has(item) {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            &format!("{why} Your message is kept on the run."),
+        ));
+    }
     let repo = s(item, "repo");
     let Some((owner, name)) = repo.split_once('/') else {
         return Err(refuse(
@@ -537,9 +543,11 @@ async fn fix_round(
         )
     })?;
     // Running before the round is queued, so its guard for ended runs
-    // doesn't skip it (as a re-review).
+    // doesn't skip it (as a re-review). Only while it is as it was read and
+    // nobody took it over.
     let now = chrono::Utc::now().to_rfc3339();
-    let _ = state
+    let was = s(item, "status");
+    let marked = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -558,8 +566,27 @@ async fn fix_round(
         )
         .expression_attribute_values(":t", attr(&now))
         .expression_attribute_values(":p", attr("feedback"))
+        .condition_expression(format!(
+            "#s = :was AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", attr(common::local_runs::store::TAKEN))
+        .expression_attribute_values(":was", attr(&was))
         .send()
         .await;
+    if let Err(e) = marked {
+        if common::run_fail::is_condition_failed(&e) {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                "This run moved on while you were writing. Refresh to see where it is; your message is kept on it.",
+            ));
+        }
+        error!(run_id, error = %common::run_fail::error_text(&e), "messages: could not start the round");
+        return Err(refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The round couldn't be started. Try again.",
+        ));
+    }
     state
         .sqs
         .send_message()
@@ -605,6 +632,22 @@ async fn retry(
             &format!("{why} Your message is kept on the run."),
         ));
     }
+    match super::trigger_gate::person_on_ticket_of(state, &claims.team_id, item).await {
+        Ok(None) => {}
+        Ok(Some(why)) => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                &format!("{why} Your message is kept on the run."),
+            ))
+        }
+        Err(e) => {
+            error!(run_id, error = %e, "messages: the ticket's runs weren't read");
+            return Err(refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The run couldn't be started again. Try again.",
+            ));
+        }
+    }
     let mut ticket = super::api::retry_message(state, claims, item)
         .await
         .map_err(|code| refuse(code, "The run's ticket couldn't be read. Try again."))?;
@@ -644,7 +687,7 @@ async fn retry(
             "#status = :was AND {}",
             common::local_runs::store::NOT_TAKEN
         ))
-        .expression_attribute_values(":taken", attr(common::local_runs::store::TAKEN))
+        .expression_attribute_values(":taken", attr(common::local_runs::store::taken_in(status)))
         .expression_attribute_names("#status", "status")
         .expression_attribute_values(":t", attr(&now))
         .expression_attribute_values(":nr", attr(&new_run_id))
