@@ -257,15 +257,31 @@ pub fn plan_reopen(item: Option<&Item>) -> ReopenPlan {
     if status != run_status::CLOSED {
         return ReopenPlan::NotClosed(status);
     }
-    ReopenPlan::Reopen {
-        to: run_status::reopen_status(&s(item, "closed_from")),
-    }
+    // Its person took it over before it was closed: it is theirs again.
+    let to = match taken(item) {
+        true => run_status::NEEDS_INPUT,
+        false => run_status::reopen_status(&s(item, "closed_from")),
+    };
+    ReopenPlan::Reopen { to }
 }
 
-/// What a run reopened as `needs_input` waits for: what it waited for before
-/// it was closed, else a Retry.
+/// Whether a person took the run over and hasn't given it back.
+fn taken(item: &Item) -> bool {
+    s(item, "local_state") == common::local_runs::store::TAKEN
+}
+
+/// What a run reopened as `needs_input` waits for: its person when they took
+/// it over, what it waited for before it was closed, else a Retry.
 pub fn reopened_wait(item: Option<&Item>) -> common::run_wait::WaitingOn {
     use common::run_wait::WaitingOn;
+    let theirs = item.filter(|i| taken(i)).and_then(|i| {
+        let who = Some(s(i, "runner_person_name")).filter(|n| !n.is_empty());
+        let who = who.unwrap_or_else(|| "Somebody on the team".into());
+        super::local_runs::session::taken_wait(&who, &s(i, "pr_url"))
+    });
+    if let Some(theirs) = theirs {
+        return theirs;
+    }
     let asked = item
         .and_then(|i| i.get(common::run_questions::FIELD_QUESTIONS))
         .and_then(|v| v.as_s().ok())
@@ -1083,7 +1099,10 @@ pub async fn reopen_run(
             Ok((
                 StatusCode::OK,
                 Json(
-                    json!({ "status": to, "message": "Reopened. Nothing restarted; use Retry to run it again." }),
+                    json!({ "status": to, "message": match item.as_ref().is_some_and(taken) {
+                        true => "Reopened. The person who took it over still has it, and it goes on when they give it back.",
+                        false => "Reopened. Nothing restarted; use Retry to run it again.",
+                    } }),
                 ),
             ))
         }
