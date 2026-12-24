@@ -28,10 +28,20 @@ fn able() -> PollRequest {
     b
 }
 
-/// The same, with the run's copy kept.
-fn keeping(run: &str) -> PollRequest {
+/// The same, with a copy of the run that was given back before.
+fn had(run: &str) -> PollRequest {
     let mut b = able();
     b.handed = vec![run.into()];
+    b
+}
+
+/// The same, with the run's copy kept for the person.
+fn keeping(run: &str) -> PollRequest {
+    let mut b = had(run);
+    b.copies = vec![CopyHere {
+        run_id: run.into(),
+        ..Default::default()
+    }];
     b
 }
 
@@ -81,6 +91,12 @@ async fn a_press_takes_the_run_and_asks_that_machine_once() {
 
     // The round is still stopping: nothing is asked until the copy is kept.
     let (_, v) = poll(&state, &tok, able()).await;
+    assert!(v.get("open").is_none(), "{v}");
+    let v = page(&state, PRIYA, "RUNO1").await;
+    assert_eq!(v["claude"]["step"], "stopping", "{v}");
+
+    // Nor with only a copy from an earlier time there: the press waits.
+    let (_, v) = poll(&state, &tok, had("RUNO1")).await;
     assert!(v.get("open").is_none(), "{v}");
     let v = page(&state, PRIYA, "RUNO1").await;
     assert_eq!(v["claude"]["step"], "stopping", "{v}");

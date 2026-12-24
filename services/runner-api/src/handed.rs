@@ -46,6 +46,10 @@ pub enum HandedKind {
     /// The person's changes: kept as the run's checkpoint, and the run
     /// goes on from them.
     GiveBack,
+    /// The run page asked this machine for a give-back that didn't happen:
+    /// `note` says why, for the page. Nothing changes on the run. An older
+    /// server refuses the word.
+    Stays,
 }
 
 /// `POST /api/runner/runs/{run_id}/handed`.

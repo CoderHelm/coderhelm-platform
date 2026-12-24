@@ -6239,7 +6239,8 @@
         "description": "What a handed post carries.",
         "enum": [
           "copy",
-          "give_back"
+          "give_back",
+          "stays"
         ]
       },
       "HandedPost": {

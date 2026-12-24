@@ -1479,7 +1479,7 @@ pub async fn poll(
             .iter()
             .any(|c| c == runner_api::open_here::CAN_OPEN_CLAUDE)
         {
-            super::open_here::asked_open(&state, &c.device, &req.handed).await
+            super::open_here::asked_open(&state, &c.device, &req.copies).await
         } else {
             Vec::new()
         };

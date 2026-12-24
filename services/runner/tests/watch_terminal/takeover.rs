@@ -809,3 +809,38 @@ fn a_run_that_ended_meanwhile_is_not_theirs_any_more() {
     let mut t = f.open(&["giveback"]);
     has(&t.ends(), "No run is with you");
 }
+
+/// Its run ended, and was opened again on its page: the list has it again
+/// when it opens, and `t` opens the same copy.
+#[test]
+fn a_run_opened_again_is_back_with_the_same_copy() {
+    let f = fern("tk-again", EDIT);
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.shows("Keep it for now");
+    answer(&mut t, "\x1b");
+    t.ends();
+    let ended = || {
+        let r = with(f.record(), json!({"over": "ended"}));
+        std::fs::write(f.m.state().join("handed/r1.json"), r.to_string()).unwrap();
+    };
+    ended();
+    f.does("echo one more > more.txt\n");
+    let mut t = f.open(&["watch"]);
+    t.shows("With you");
+    t.press("t");
+    t.shows("Keep it for now");
+    answer(&mut t, "\x1b");
+    t.shows("FERN-128 stays yours");
+    t.press("q");
+    t.ends();
+    ended();
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.shows("> Give it back");
+    answer(&mut t, "\x1b");
+    t.ends();
+    assert_eq!(f.took(), 1, "it was theirs all the time");
+    assert!(!f.m.home.join(".coderhelm/work/r1.2").exists());
+    for n in ["cart.test.ts", "more.txt"] {
+        assert!(f.copy().join(n).is_file(), "{n}");
+    }
+}

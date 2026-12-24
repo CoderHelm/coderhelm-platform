@@ -22,7 +22,7 @@ use common::local_runs::store::{Device, RunRecord};
 use runner_api::handed::CAN_HAND_OVER;
 use runner_api::machines::{Executor, LocalState};
 use runner_api::open_here::{
-    CantOpen, ClaudeHere, CopyStep, GiveBackWay, NoWindow, OpenAsk, ANSWERS_WITHIN_SECS,
+    CantOpen, ClaudeHere, CopyHere, CopyStep, GiveBackWay, NoWindow, OpenAsk, ANSWERS_WITHIN_SECS,
     CAN_GIVE_BACK_BY_BRANCH, CAN_OPEN_CLAUDE, OFFLINE_SECS, OPEN_WITHIN_SECS,
 };
 use runner_api::{ErrorBody, ErrorCode};
@@ -217,11 +217,13 @@ fn age(at: &str) -> Option<i64> {
         .map(|t| now() - t.timestamp())
 }
 
-/// The runs among `handed` (the copies this machine says it keeps) whose
-/// person asked to open Claude: each press is told once.
-pub async fn asked_open(state: &AppState, d: &Device, handed: &[String]) -> Vec<OpenAsk> {
+/// The runs among `copies` (those that are with the person on this machine)
+/// whose person asked to open Claude: each press is told once. Not by
+/// `handed`: that also names copies from an earlier time, and the press
+/// waits for the one that is on its way.
+pub async fn asked_open(state: &AppState, d: &Device, copies: &[CopyHere]) -> Vec<OpenAsk> {
     let mut out = Vec::new();
-    for run in handed.iter().take(10) {
+    for run in copies.iter().take(10).map(|c| &c.run_id) {
         let Ok(item) = super::dash::run_item(state, &d.team_id, run).await else {
             continue;
         };
@@ -340,10 +342,6 @@ pub async fn view(
         .beat
         .as_ref()
         .and_then(|b| b.copies.iter().find(|c| c.run_id == rec.run_id).cloned());
-    let kept = d
-        .beat
-        .as_ref()
-        .is_some_and(|b| b.handed.contains(&rec.run_id));
     // Asked only for a run that is theirs, on a runner that gives back so.
     let no_push = if !taken || !can(&d, CAN_GIVE_BACK_BY_BRANCH) {
         None
@@ -381,10 +379,9 @@ pub async fn view(
     let (step, why) = match (age(&text(item, OPEN_AT)), copy) {
         // The machine never heard of the press in time.
         (Some(a), _) if a > OPEN_WITHIN_SECS => (CopyStep::NotOpened, Some(NoWindow::Late)),
-        (Some(_), _) if !kept => (CopyStep::Stopping, None),
+        (Some(_), None) => (CopyStep::Stopping, None),
         (Some(_), _) => (CopyStep::Opening, None),
         (None, Some(c)) => (c.step, c.why),
-        (None, None) if kept => (CopyStep::Kept, None),
         (None, None) => (CopyStep::Stopping, None),
     };
     v.step = Some(step);

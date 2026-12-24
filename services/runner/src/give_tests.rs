@@ -163,6 +163,12 @@ impl World {
             .map(|(_, b)| b.clone())
             .collect()
     }
+    /// What was given back: not the word that a press on the page did nothing.
+    fn given(&self) -> Vec<Value> {
+        let mut told = self.told();
+        told.retain(|b| b["kind"] != "stays");
+        told
+    }
     /// The run is still theirs and `total.txt` says what they wrote.
     fn still_theirs(&self, says: &str) {
         let kept = handover::mine("run_1").expect("the run is still with them");
@@ -296,14 +302,14 @@ fn a_press_on_the_page_that_fails_says_why_there_and_the_next_one_works() {
         assert!(c.back_failed.contains(says), "{}", c.back_failed);
         assert_eq!(c.back_again, again, "{github}");
         w.still_theirs(MINE);
-        assert!(w.told().is_empty() && w.branch().is_empty());
+        assert!(w.given().is_empty() && w.branch().is_empty());
     }
 
     std::fs::remove_file(&hook).unwrap();
     press();
     assert!(page().is_empty(), "it went back");
     assert_eq!(w.file("total.txt"), MINE.trim());
-    assert_eq!(w.told().len(), 1);
+    assert_eq!(w.given().len(), 1);
 }
 
 #[test]
@@ -330,7 +336,7 @@ fn a_press_on_the_page_for_a_run_somebody_else_has_sends_nothing() {
     put(&w.wt, "total.txt", MINE);
     *w.heard.whose.lock().unwrap() = "someone_else".into();
     handover::give_back_from_dashboard(&w.api, "dev_maple", "run_1");
-    assert!(w.told().is_empty() && w.branch().is_empty());
+    assert!(w.given().is_empty() && w.branch().is_empty());
     let now = std::fs::read_to_string(w.wt.join("total.txt")).unwrap();
     assert_eq!(now, MINE);
 }
@@ -833,19 +839,102 @@ fn a_kept_round_of_a_run_its_person_has_becomes_theirs() {
         }
         let no = || (503, json!({"code": "unavailable", "message": "Try again"}));
         *w.heard.answers.lock().unwrap() = vec![no(), no(), no(), no()];
-        assert!(salvage(&w.api, "dev_maple", &j, Some([7; 32])) == Next::Leave);
+        assert!(salvage(&w.api, "dev_maple", &j, Some(rand::random())) == Next::Leave);
         let left = PathBuf::from(&j.worktree);
         assert!(handover::keeps(&left), "it has a record");
         let text = std::fs::read_to_string(left.join("left.txt")).unwrap();
         assert_eq!(text, "nowhere else\n");
         // And again, as after a restart: nothing is sent from it.
         w.heard.posts.lock().unwrap().clear();
-        assert!(salvage(&w.api, "dev_maple", &j, Some([7; 32])) == Next::Leave);
+        assert!(salvage(&w.api, "dev_maple", &j, Some(rand::random())) == Next::Leave);
         assert!(w.heard.posts.lock().unwrap().is_empty());
         let mine = handover::mine("run_1").unwrap();
         assert_eq!(Path::new(&mine.worktree), theirs);
         assert_eq!(handover::waiting().len(), 1);
     }
+}
+
+/// Closed on its page, noted as ended here, and opened again: the same copy
+/// is with them again, also for a give back from the page.
+#[test]
+fn a_run_opened_again_comes_back_with_the_same_copy() {
+    let w = world("give-again");
+    put(&w.wt, "total.txt", MINE);
+    let says = |s: &str| *w.heard.whose.lock().unwrap() = s.into();
+    says("ended");
+    handover::refresh_from(&w.api, "dev_maple");
+    assert!(handover::mine("run_1").is_none());
+    assert!(handover::with_me(&w.api, "dev_maple", "run_1").is_none());
+    assert_eq!(handover::known_runs(), ["run_1"], "the page can still ask");
+    says("");
+    let (title, body) = handover::give_back_asked(&w.api, "dev_maple", "run_1");
+    assert_eq!(title, "SHOP-412 is back with CoderHelm", "{body}");
+    assert_eq!(w.file("total.txt"), MINE.trim());
+    let told = w.told();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0]["pushed"]["head"], json!(w.branch()));
+}
+
+/// The page asks for a run, never for a copy: with one they work in, the
+/// ended one beside it is never the one that is sent.
+#[test]
+fn an_ended_copy_is_never_sent_while_they_work_in_another() {
+    let mut w = world("give-two");
+    put(&w.wt, "total.txt", "the older copy\n");
+    let clone = home::clone_dir(REPO);
+    let wt = home::work_dir().join("run_1.2");
+    git::add_worktree(&clone, &wt, "coderhelm/run_1.2", &w.h.base_sha).unwrap();
+    let mut now = handover::keep("run_1", "SHOP-412", REPO, 1, &w.h.base_sha, &wt, "", false);
+    now.push_to = BRANCH.into();
+    handover::save(&now);
+    put(&wt, "total.txt", MINE);
+    // The ended one's record is the newer of the two.
+    w.h.over = "ended".into();
+    w.h.at = "2999-01-01T00:00:00+00:00".into();
+    handover::save(&w.h);
+    assert_eq!(handover::known_runs(), ["run_1"]);
+    let (title, body) = handover::give_back_asked(&w.api, "dev_maple", "run_1");
+    assert_eq!(title, "SHOP-412 is back with CoderHelm", "{body}");
+    assert_eq!(w.file("total.txt"), MINE.trim());
+    let older = std::fs::read_to_string(w.wt.join("total.txt")).unwrap();
+    assert_eq!(older, "the older copy\n");
+}
+
+/// A server from before the word refuses it: the person still hears why,
+/// after one try, and the copy is as it was.
+#[test]
+fn an_older_server_that_doesnt_know_the_word_changes_nothing() {
+    let w = world("give-old");
+    put(&w.wt, "total.txt", MINE);
+    *w.heard.answers.lock().unwrap() = vec![(422, json!("unknown variant `stays`"))];
+    let _open = crate::take_session::guard("run_1").unwrap();
+    let (title, body) = handover::give_back_asked(&w.api, "dev_maple", "run_1");
+    assert_eq!(title, "SHOP-412 is still yours");
+    assert!(body.contains("open in Claude"), "{body}");
+    assert_eq!(w.told().len(), 1, "said once");
+    w.still_theirs(MINE);
+}
+
+/// Somebody else had it in between: that copy stays aside, and a give back
+/// from the page says so instead of nothing.
+#[test]
+fn a_copy_the_run_went_on_without_stays_aside_and_the_page_hears_it() {
+    let w = world("give-aside");
+    put(&w.wt, "total.txt", MINE);
+    *w.heard.whose.lock().unwrap() = "someone_else".into();
+    handover::refresh_from(&w.api, "dev_maple");
+    w.heard.whose.lock().unwrap().clear();
+    let (title, body) = handover::give_back_asked(&w.api, "dev_maple", "run_1");
+    assert_eq!(title, "SHOP-412 is still yours");
+    assert!(body.contains("went on without the copy"), "{body}");
+    assert!(handover::mine("run_1").is_none());
+    assert_eq!(w.branch(), "", "nothing was pushed");
+    let told = w.told();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0]["kind"], "stays");
+    assert_eq!(told[0]["note"], json!(body));
+    let text = std::fs::read_to_string(w.wt.join("total.txt")).unwrap();
+    assert_eq!(text, MINE);
 }
 
 /// The list asks whose each run is while the person presses keys: a run is
