@@ -83,7 +83,7 @@ npx -y github:CoderHelm/coderhelm-platform auto-update on --window "Sun 03:00" -
 - **Auto-update** *default off*\
   On, off.
 - **Window** *default Sun 03:00*\
-  A day (or `daily`) and an hour. On the beta channel it can also be **Any hour** (`day: "any"`): each new beta installs at the next hourly check, at least **Hours between installs** after the last install.
+  A day (or `daily`) and an hour. On the beta channel it can also be **Any hour** (`day: "any"`): each new beta installs once the hourly check has found it and its release check has passed, at least **Hours between installs** after the last install.
 - **Hours between installs** *default 2*\
   With **Any hour** only: 1 to 168.
 - **Time zone** *default UTC*\
@@ -99,7 +99,7 @@ An automatic update starts only when all of these hold: auto-update is on, the h
 
 ## The model check
 
-Each release lists the models it calls (`models.json`, made from the code and covered by the signed `SHA256SUMS`). The updater reads it only after a read-only build has checked the release's signature and the file's checksum; until then the update waits, which is never a refusal: the hourly check says it is waiting for the release check, tells no one, and installs at the next hour once the check has passed. A check that didn't finish is started again by the next hourly check. Before an update, automatic or from **Update**, the updater asks the worker to make one test call to each, through your current provider (Bedrock or Anthropic keys). If one is refused, the update waits: **Settings, System** and **Setup** say **Update to vX needs your action** with the model, the fix and the AWS console link, and admins get one email. The check runs again daily and the update applies by itself once it passes (with auto-update on). **Re-run the model check** runs it now. CoderHelm never accepts model terms or submits forms for you; see [Model providers](./model-providers.md#bedrock-model-access).
+Each release lists the models it calls (`models.json`, made from the code and covered by the signed `SHA256SUMS`). The updater reads it only after a read-only build has checked the release's signature and the file's checksum; until then the update waits, which is never a refusal: the hourly check says it is waiting for the release check, tells no one, and the update starts within minutes of the check passing. A check that didn't finish is started again by the next hourly check. Before an update, automatic or from **Update**, the updater asks the worker to make one test call to each, through your current provider (Bedrock or Anthropic keys). If one is refused, the update waits: **Settings, System** and **Setup** say **Update to vX needs your action** with the model, the fix and the AWS console link, and admins get one email. The check runs again daily and the update applies by itself once it passes (with auto-update on). **Re-run the model check** runs it now. CoderHelm never accepts model terms or submits forms for you; see [Model providers](./model-providers.md#bedrock-model-access).
 
 An install on Anthropic API keys (the launch parameter **ModelProvider** `anthropic`) never needs Bedrock: the worker makes the test calls with a team's key, never through Bedrock. Each team adds its own key, so until one exists there is nothing to check with: the check notes it, and nothing holds the update. Once a team adds its key, a model refused with that key holds the update like any other.
 
