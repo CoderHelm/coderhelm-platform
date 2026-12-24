@@ -1717,6 +1717,27 @@ fn a_clash_in_one_of_two_repositories_ends_the_machines_checks() {
     });
 }
 
+/// The work went on one repository's branch with somebody's commit, and what
+/// comes after may end in anything, a red check too: the branch is the run's
+/// already, so the cloud goes on there and not on a second one.
+#[test]
+fn a_branch_that_got_the_work_is_the_runs_before_its_checks_end() {
+    deep(|| async {
+        let (r, landing) = two_repositories_done().await;
+        let (branch, _) = somebody_writes_in_mail(&r, "notes.md", "A note.\n").await;
+        let held = r.aws.store.stop_update("checks them together");
+        tokio::select! {
+            _ = crate::passes::local_run::land::run(&r.state, landing) => {
+                panic!("never checked the two together\n{}", r.whole_story())
+            }
+            _ = held.came.notified() => {}
+        }
+        let at = crate::passes::load_repo_checkpoint(&r.state, TEAM, &r.run, "fernway", "mail");
+        let at = at.await.map(|(pass, on, _)| (pass, on));
+        assert_eq!(at, Some(("implement_started".into(), branch)));
+    });
+}
+
 /// Somebody committed on one repository's branch while the machine worked:
 /// their commit stays, with the work on top.
 #[test]

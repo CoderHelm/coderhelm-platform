@@ -26,7 +26,7 @@ use crate::passes::proof::Finding;
 use crate::WorkerState;
 
 /// The landed work's trust when its machine checked it in a fresh copy.
-pub(crate) const TRUST: &str = "checked_in_fresh_copy";
+pub(crate) use common::local_runs::trust::FRESH_COPY as TRUST;
 
 /// Where a run's own re-check is kept: the last landed round's.
 const NAME: &str = "recheck";

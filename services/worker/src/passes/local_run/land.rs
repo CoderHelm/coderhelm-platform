@@ -34,11 +34,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) const LAND_HOLDER: &str = "cloud:land";
 
 /// Trust words on the run, for the run page and the pull request.
-pub(crate) const VERIFIED: &str = "verified_on_coderhelm";
-pub(crate) const MACHINE_ONLY: &str = "checked_on_machine_only";
-/// The work was merged with somebody's commits, and the checks couldn't run
-/// on the two together.
-pub(crate) const NOT_TOGETHER: &str = "not_checked_together";
+pub(crate) use common::local_runs::trust::{MACHINE_ONLY, NOT_TOGETHER, VERIFIED};
 
 pub(crate) use common::local_runs::store::{Accepted, AcceptedCommit};
 
@@ -1365,6 +1361,11 @@ async fn land_parts(
         let put = put_on_branch(github, on, &sha, Earlier::UpTo(&l.head), &changed)
             .await
             .map_err(|e| format!("in {}, {e}", l.repo))?;
+        // The branch is the run's from here on, whatever its checks find: the
+        // cloud goes on there, never on a second one.
+        let save = crate::passes::save_repo_checkpoint;
+        let started = "implement_started";
+        save(state, team, run_id, owner, name, started, &l.branch, &usage).await;
         match put.unchecked(&sha) {
             Some(at) => {
                 let on = (l.branch.as_str(), at);
@@ -1374,7 +1375,7 @@ async fn land_parts(
             }
             None => machine_checks::keep_in(state, team, run_id, &l.repo, kept.as_ref()).await?,
         }
-        crate::passes::save_repo_checkpoint(
+        save(
             state,
             team,
             run_id,

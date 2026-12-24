@@ -10483,7 +10483,11 @@
           },
           "trust": {
             "type": "string",
-            "description": "`checked_in_fresh_copy` (the machine ran the checks again in a fresh\ncopy, and the repository's CI decides), `verified_on_coderhelm`,\n`checked_on_machine_only`, `not_checked_together` (merged with\nsomebody's commits, and the checks couldn't run on the two), or empty\nbefore the check."
+            "description": "`verified_on_coderhelm`, `checked_on_machine_only`, or empty before the\ncheck."
+          },
+          "trust_detail": {
+            "type": "string",
+            "description": "The same, exactly: also `checked_in_fresh_copy` (the machine ran the\nchecks again in a fresh copy, and the repository's CI decides) and\n`not_checked_together` (merged with somebody's commits, and the checks\ncouldn't run on the two together)."
           },
           "rounds": {
             "type": "array",

@@ -582,6 +582,30 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
     .await;
     assert!(other.get("machine_name").is_none(), "{other}");
 
+    // Older dashboards call any check word they don't know verified: `trust`
+    // has only the words they know, and the new field has the exact one.
+    use common::local_runs::trust::{FRESH_COPY, MACHINE_ONLY, NOT_TOGETHER, VERIFIED};
+    for (stored, known) in [
+        (VERIFIED, VERIFIED),
+        (MACHINE_ONLY, MACHINE_ONLY),
+        (FRESH_COPY, MACHINE_ONLY),
+        (NOT_TOGETHER, MACHINE_ONLY),
+        ("a_later_word", MACHINE_ONLY),
+        ("", ""),
+    ] {
+        let word = aws_sdk_dynamodb::types::AttributeValue::S(stored.into());
+        let t = tables(&state);
+        t.set_run(TEAM, "RUN1", &[("local_trust", word)])
+            .await
+            .unwrap();
+        let who = Extension(claims(SAM, "member", None));
+        let shown = dash::run_local(State(state.clone()), who, Path("RUN1".into()));
+        let (_, view) = read(shown.await).await;
+        let word = |field: &str| view[field].as_str().unwrap_or("").to_string();
+        assert_eq!(word("trust"), known, "{stored}: {view}");
+        assert_eq!(word("trust_detail"), stored, "{view}");
+    }
+
     // Finish: the server checks the work; the lease is given back.
     let (s, v) = read(
         runner::finish(
@@ -1494,7 +1518,7 @@ async fn people_rate_a_local_run_once_each() {
 #[tokio::test]
 async fn a_fresh_person_who_enrols_is_on_and_their_next_ticket_routes_to_the_machine() {
     let (_f, state) = setup().await;
-    let t = super::tables(&state);
+    let t = tables(&state);
     let team = claims(PRIYA, "member", Some("priya-raman")).team_id;
     // A person with nothing saved (the fixture's settings removed).
     state
@@ -1557,7 +1581,7 @@ async fn a_fresh_person_who_enrols_is_on_and_their_next_ticket_routes_to_the_mac
 #[tokio::test]
 async fn a_person_who_turned_it_off_stays_off_after_enrolling() {
     let (_f, state) = setup().await;
-    let t = super::tables(&state);
+    let t = tables(&state);
     let team = claims(PRIYA, "member", Some("priya-raman")).team_id;
     let off = runner_api::machines::PersonSettings {
         on: false,
