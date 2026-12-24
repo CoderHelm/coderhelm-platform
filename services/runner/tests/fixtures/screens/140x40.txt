@@ -120,7 +120,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   o web page   p pull request   l log   L copy link   ? help   q quit
+ enter look inside   s say   o web page   p pull request   l log   L copy link   tab tickets   ? help   q quit
 == no change
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -161,7 +161,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   e earlier runs   s say   o web page   l log   L copy link   ? help   q quit
+ enter look inside   e earlier runs   s say   o web page   l log   L copy link   tab tickets   ? help   q quit
 == earlier runs
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -202,7 +202,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   e hide earlier runs   s say   o web page   L copy link   ? help   q quit
+ enter look inside   e hide earlier runs   s say   o web page   L copy link   tab tickets   ? help   q quit
 == one ticket
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -243,7 +243,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   e earlier runs   s say   o web page   l log   L copy link   ? help   q quit
+ enter look inside   e earlier runs   s say   o web page   l log   L copy link   tab tickets   ? help   q quit
 == queued
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -284,7 +284,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   x cancel   o web page   L copy link   ? help   q quit
+ enter look inside   s say   x cancel   o web page   L copy link   tab tickets   ? help   q quit
 == not ready
  CoderHelm  ● Not ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -325,7 +325,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   o web page   l log   L copy link   ? help   q quit
+ enter look inside   s say   o web page   l log   L copy link   tab tickets   ? help   q quit
 == nothing yet
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -366,7 +366,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ? help   q quit
+ tab tickets   ? help   q quit
 == inside
  FERN-128  Let shoppers save a cart for later                                                                                       12m 00s
  ⠋ Coding · fernway/shop · 416k tokens on your Claude plan · 800k reread from cache

@@ -423,6 +423,9 @@ pub struct Search {
 const LINK_JIRA: &str =
     "CoderHelm doesn't know which Jira account is yours. Link it on For you in the dashboard, and your Jira tickets show here.";
 
+/// Said only to a person who sees no ticket at all.
+const NO_JIRA: &str = "Jira isn't connected to CoderHelm, so only GitHub issues show here. An admin connects it in Settings, Integrations.";
+
 /// What the tracker gave.
 #[derive(Default)]
 struct FromJira {
@@ -431,6 +434,8 @@ struct FromJira {
     as_of: i64,
     note: String,
     failed: bool,
+    /// The team has no Jira connected.
+    none: bool,
 }
 
 async fn from_jira(state: &Arc<AppState>, c: &Caller, word: &str) -> FromJira {
@@ -440,9 +445,13 @@ async fn from_jira(state: &Arc<AppState>, c: &Caller, word: &str) -> FromJira {
         course::team_projects(state, team)
     );
     let Some(app) = jira.app.as_ref() else {
-        return FromJira::default();
+        return FromJira {
+            none: true,
+            ..FromJira::default()
+        };
     };
-    let account = crate::identity::linked_jira(state, team, &user_of(&c.member)).await;
+    // As For you shows their sprint; acting on a ticket asks for proof.
+    let account = crate::identity::shown_jira(state, &c.member, &user_of(&c.member)).await;
     let Some(account) = account else {
         return FromJira {
             note: LINK_JIRA.into(),
@@ -572,6 +581,9 @@ pub async fn list(
     also.append(&mut rows);
     let mut rows = also;
     let total = rows.len() as u32;
+    if jira.none && note.is_empty() && rows.is_empty() && word.is_empty() {
+        note = NO_JIRA.into();
+    }
     rows.truncate(MAX_TICKETS);
     let now = chrono::Utc::now();
     let standings =
@@ -1067,9 +1079,32 @@ pub async fn start(
         Err(r) => return r,
     };
     super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
-    match start_for(&state, &c, &req).await {
+    match apart(|| start_for(&state, &c, &req)).await {
         Ok(r) | Err(r) => r,
     }
+}
+
+/// `f`'s work on the heap, made in a frame of its own: a start is long, and
+/// all of it in one frame is more than a thread's stack holds.
+#[inline(never)]
+fn apart<F: std::future::Future>(f: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(f())
+}
+
+/// What a start is made from, once the person may start it.
+struct Ready {
+    asked: TicketRef,
+    /// The ticket's key as its runs keep it.
+    key: String,
+    ticket: Ticket,
+    repo: String,
+    base_branch: String,
+    base_sha: String,
+    installation: u64,
+    token: String,
+    clone: CloneGrant,
+    /// Whose starts are counted.
+    member: String,
 }
 
 async fn start_for(
@@ -1077,6 +1112,18 @@ async fn start_for(
     c: &Caller,
     req: &StartWithMe,
 ) -> Result<Response, Response> {
+    let ready = apart(|| may_begin(state, c, req)).await?;
+    let (message, brief, branch) = apart(|| written(state, c, &ready)).await;
+    apart(|| begin(state, c, &ready, &message, brief, branch)).await
+}
+
+/// Whether they may start it, and everything read for it. The answer is
+/// given here already when the ticket is theirs or somebody has it.
+async fn may_begin(
+    state: &Arc<AppState>,
+    c: &Caller,
+    req: &StartWithMe,
+) -> Result<Ready, Response> {
     if c.member.require_role(1).is_err() {
         return Err(fail(
             StatusCode::FORBIDDEN,
@@ -1103,7 +1150,7 @@ async fn start_for(
         .map_err(|e| unavailable("Runs of a ticket not read", e))?;
     let mut at = standing(&runs, me, chrono::Utc::now());
     if at.state == TicketState::WithYou {
-        return Ok(already(state, c, &key, &at.run_id).await);
+        return Err(apart(|| already(state, c, &key, &at.run_id)).await);
     }
     name_them(state, team, &mut at).await;
     if let Some(why) = stands_in_the_way(&key, &at) {
@@ -1123,9 +1170,9 @@ async fn start_for(
         TicketRef::Github { repo, number } => {
             // Whether they may see the issue at all, before it is read.
             sw::may_start(&w, team, me, repo).await.map_err(refused)?;
-            github_ticket(state, &login, &token, repo, *number).await?
+            apart(|| github_ticket(state, &login, &token, repo, *number)).await?
         }
-        TicketRef::Jira(k) => jira_ticket(state, c, k).await?,
+        TicketRef::Jira(k) => apart(|| jira_ticket(state, c, k)).await?,
     };
     let repo = pick_repo(&ticket, &req.repo).map_err(|m| no(&m))?;
     if matches!(asked, TicketRef::Github { .. }) && !repo.eq_ignore_ascii_case(&ticket.repos[0]) {
@@ -1163,15 +1210,36 @@ async fn start_for(
     if !runner_api::upload::looks_like_sha(&base_sha) {
         return Err(unavailable("Base branch not read", "no commit"));
     }
-    let clone = clone_grant(state, installation, &repo)
+    let clone = apart(|| clone_grant(state, installation, &repo))
         .await
         .map_err(|e| unavailable("Clone token not minted", e))?;
+    Ok(Ready {
+        asked,
+        key,
+        ticket,
+        repo,
+        base_branch,
+        base_sha,
+        installation,
+        token,
+        clone,
+        member: member.id,
+    })
+}
+
+/// The run's ticket as CoderHelm would go on from it, its brief and its
+/// branch. Nothing is saved yet.
+async fn written(state: &AppState, c: &Caller, r: &Ready) -> (TicketMessage, Brief, String) {
+    let team = c.member.team_id.as_str();
+    let me = c.member.sub.as_str();
+    let login = c.member.github_login.clone().unwrap_or_default();
+    let (ticket, repo) = (&r.ticket, &r.repo);
     let run_id = ulid::Ulid::new().to_string();
-    let (owner, name) = repo.split_once('/').unwrap_or((&repo, ""));
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
     let message = TicketMessage {
         team_id: team.to_string(),
-        installation_id: installation,
-        source: match &asked {
+        installation_id: r.installation,
+        source: match &r.asked {
             TicketRef::Github { .. } => TicketSource::Github,
             TicketRef::Jira(_) => TicketSource::Jira,
         },
@@ -1190,7 +1258,7 @@ async fn start_for(
             c.member.github_login.as_deref(),
             &c.member.email,
         ),
-        base_branch: base_branch.clone(),
+        base_branch: r.base_branch.clone(),
         ticket_type: ticket.kind.clone(),
         assignee_id: Some(me.to_string()),
         started_by: Some(me.to_string()),
@@ -1204,7 +1272,7 @@ async fn start_for(
     let wanted = branch_name(&rules, &message, &run_id, true);
     let taken = gh_get(
         state,
-        &token,
+        &r.token,
         &format!("/repos/{repo}/git/ref/heads/{wanted}"),
         false,
     )
@@ -1226,8 +1294,8 @@ async fn start_for(
             .collect::<Vec<_>>()
             .join("\n\n"),
         repo: repo.clone(),
-        base_branch,
-        base_sha: base_sha.clone(),
+        base_branch: r.base_branch.clone(),
+        base_sha: r.base_sha.clone(),
         plan_summary: String::new(),
         plan: Vec::new(),
         fix: None,
@@ -1249,7 +1317,24 @@ async fn start_for(
         recheck: None,
         check_only: None,
     };
-    sw::count_start(w.kv(), team, &member.id, chrono::Utc::now())
+    (message, brief, branch)
+}
+
+/// Takes the ticket and writes its run.
+async fn begin(
+    state: &Arc<AppState>,
+    c: &Caller,
+    r: &Ready,
+    message: &TicketMessage,
+    brief: Brief,
+    branch: String,
+) -> Result<Response, Response> {
+    let team = c.member.team_id.as_str();
+    let me = c.member.sub.as_str();
+    let (ticket, run_id) = (&r.ticket, brief.run_id.clone());
+    let kit = crate::routes::start_work::kit(state, team).await;
+    let w = kit.world();
+    sw::count_start(w.kv(), team, &r.member, chrono::Utc::now())
         .await
         .map_err(refused)?;
 
@@ -1262,20 +1347,20 @@ async fn start_for(
     let sk = one_run::claim_sk(&one_run::canonical(
         &message.source,
         &message.ticket_id,
-        &repo,
+        &r.repo,
         &message.body,
         None,
     ));
     match claims.take(team, &sk, &run_id).await {
         Ok(Taken::Mine) => {}
         Ok(Taken::Held(_)) | Ok(Taken::Moving) => {
-            return Err(no(&who_has_it(state, team, me, &key).await))
+            return Err(no(&who_has_it(state, team, me, &r.key).await))
         }
         // Not known whose it is: nothing starts.
         Err(e) => return Err(unavailable("Ticket claim not taken", e)),
     }
-    let item = run_item(c, &message, &run_id, &branch, &brief.base_sha, super::now());
-    if let Err(e) = write_run(state, c, &message, &brief, &item).await {
+    let item = run_item(c, message, &run_id, &branch, &brief.base_sha, super::now());
+    if let Err(e) = apart(|| write_run(state, c, message, &brief, &item)).await {
         // Nobody works on it: the ticket is free again.
         let gone = state
             .dynamo
@@ -1298,16 +1383,16 @@ async fn start_for(
     crate::routes::foryou::person_changed(state, &c.member).await;
     tracing::info!(team_id = %team, run_id = %run_id, "A person started a ticket for themselves");
     let rec = common::local_runs::store::RunRecord::from_item(&item);
-    let (push_to, _) = by_branch(state, c, &rec, &item).await;
+    let (push_to, _) = apart(|| by_branch(state, c, &rec, &item)).await;
     Ok(ok(StartedWithMe {
         run_id,
         message: format!("{} is yours. CoderHelm leaves it to you.", ticket.key),
-        ticket: ticket.key,
+        ticket: ticket.key.clone(),
         already: false,
         push_to,
         branch,
         brief: Some(brief),
-        clone: Some(clone),
+        clone: Some(r.clone.clone()),
     }))
 }
 

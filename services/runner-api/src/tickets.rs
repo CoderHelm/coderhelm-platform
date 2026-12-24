@@ -47,7 +47,7 @@ pub enum TicketState {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(default)]
 pub struct TicketRow {
-    /// `FERN-140`, or `owner/name#42` for a GitHub issue.
+    /// `WEB-42`, or `owner/name#42` for a GitHub issue.
     pub key: String,
     pub title: String,
     /// The ticket's own page, `https` only; empty when not known.

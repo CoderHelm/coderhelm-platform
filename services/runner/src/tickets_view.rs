@@ -12,13 +12,13 @@ use runner_api::tickets::{TicketList, TicketRow, TicketState};
 
 use crate::form::Key;
 use crate::own_tickets;
-use crate::runs::ago_words;
 use crate::screen::{Event, Screen};
 use crate::steer_cli::Remote;
 use crate::style::{cut, width, wrap, Line, Paint, Tone};
 use crate::take_session::{self, From, Outcome};
 use crate::view::{self, Foot, Hint, Page};
 use crate::watch::Typed;
+use crate::{give, handover};
 
 /// How the person left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +59,8 @@ enum Mode {
         at: usize,
     },
     TakeOver(Box<TicketRow>),
-    Release(Box<TicketRow>),
+    /// With what is said of the work in its copy.
+    Release(Box<TicketRow>, String),
 }
 
 #[derive(Default)]
@@ -73,6 +74,26 @@ struct View {
     mode: Mode,
     note: Option<(Tone, String)>,
     now: i64,
+}
+
+/// What becomes of the work in a run's copy here when the person lets the
+/// ticket go.
+fn work_words(run_id: &str) -> String {
+    let Some(h) = handover::mine(run_id) else {
+        return String::new();
+    };
+    match give::count(&h) {
+        Some(0) => String::new(),
+        Some(1) => format!(
+            "The file you changed isn't sent; it stays in {}.",
+            h.worktree
+        ),
+        Some(n) => format!(
+            "The {n} files you changed aren't sent; they stay in {}.",
+            h.worktree
+        ),
+        None => format!("What is in {} isn't sent; it stays there.", h.worktree),
+    }
 }
 
 /// What a state is called, and how it looks.
@@ -89,7 +110,7 @@ fn state_words(t: &TicketRow) -> (Tone, String) {
         TicketState::Done => (Tone::Dim, "done".into()),
         TicketState::Ready | TicketState::Other => match t.waits_for.as_slice() {
             [] if t.mine => (Tone::Text, "ready".into()),
-            [] => (Tone::Text, "ready, nobody's".into()),
+            [] => (Tone::Text, "ready, unassigned".into()),
             [one] => (Tone::Dim, format!("waits for {one}")),
             [one, more @ ..] => (Tone::Dim, format!("waits for {one} +{}", more.len())),
         },
@@ -98,7 +119,7 @@ fn state_words(t: &TicketRow) -> (Tone, String) {
 
 fn repo_words(t: &TicketRow) -> String {
     match (t.repo.as_str(), t.repos.len()) {
-        ("", 0) => "?".into(),
+        ("", 0) => String::new(),
         ("", n) => format!("{n} repos"),
         (r, _) => r.rsplit('/').next().unwrap_or(r).to_string(),
     }
@@ -106,6 +127,28 @@ fn repo_words(t: &TicketRow) -> String {
 
 fn seconds(at: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(at).map_or(0, |d| d.timestamp())
+}
+
+/// Why the list isn't new, and from when it is.
+fn from_when(l: &TicketList, now: i64) -> String {
+    let at = seconds(&l.as_of);
+    if !l.failed || l.tickets.is_empty() || at == 0 {
+        return l.note.clone();
+    }
+    let ago = match (now - at).max(0) {
+        s if s < 60 => "just now".to_string(),
+        s => {
+            let (n, unit) = match s {
+                s if s < 3600 => (s / 60, "minute"),
+                s if s < 86_400 => (s / 3600, "hour"),
+                s => (s / 86_400, "day"),
+            };
+            format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+        }
+    };
+    format!("{} This list is from {ago}.", l.note)
+        .trim()
+        .to_string()
 }
 
 fn count(l: &TicketList) -> String {
@@ -166,12 +209,9 @@ pub fn lines(l: &TicketList) -> Vec<String> {
     if v.is_empty() && !l.failed {
         v.push("No open tickets.".into());
     }
-    if l.failed && !l.tickets.is_empty() {
-        let at = ago_words(seconds(&l.as_of), chrono::Utc::now().timestamp());
-        v.push(format!("This list is from {at}."));
-    }
-    if !l.note.is_empty() {
-        v.push(crate::style::clean(&l.note));
+    let note = from_when(l, chrono::Utc::now().timestamp());
+    if !note.is_empty() {
+        v.push(crate::style::clean(&note));
     }
     v
 }
@@ -218,11 +258,13 @@ impl View {
         };
         let mut v: Vec<Hint> = match t.state {
             TicketState::WithYou => {
-                vec![("enter", "go on with Claude"), ("x", "stop working on it")]
+                vec![("enter", "open Claude again"), ("x", "let it go")]
             }
             TicketState::CoderHelm | TicketState::NeedsAnswer => vec![("enter", "take it over")],
-            TicketState::PullRequest => vec![("enter", "open its pull request")],
-            TicketState::WithSomeone | TicketState::Done => vec![],
+            TicketState::PullRequest if !t.pr_url.is_empty() => {
+                vec![("enter", "open its pull request")]
+            }
+            TicketState::PullRequest | TicketState::WithSomeone | TicketState::Done => vec![],
             TicketState::Ready | TicketState::Other => vec![
                 ("enter", "work on it with Claude here"),
                 ("g", "let CoderHelm do it"),
@@ -244,17 +286,17 @@ impl View {
             },
             (Mode::TakeOver(t), _) => Foot::Confirm {
                 ask: format!(
-                    "CoderHelm is working on {}. Take it over? It stops, and its work opens here with Claude.",
+                    "CoderHelm is working on {}. Take it over? CoderHelm stops, and its work opens here with Claude.",
                     t.key
                 ),
                 hints: vec![("y", "take it over"), ("n", "leave it")],
             },
-            (Mode::Release(t), _) => Foot::Confirm {
+            (Mode::Release(t, work), _) => Foot::Confirm {
                 ask: format!(
-                    "Stop working on {}? Anyone can start it then. Your copy stays on this machine.",
+                    "Let {} go? Anyone can start it then. {work}",
                     t.key
                 ),
-                hints: vec![("y", "stop"), ("n", "keep it")],
+                hints: vec![("y", "let it go"), ("n", "keep it")],
             },
             (_, Some((tone, t))) => Foot::Note(*tone, t.clone()),
             _ => Foot::Keys,
@@ -315,23 +357,14 @@ impl View {
             body.push(row_line(t, i == on, c, &p));
         }
         let mut say: Vec<(Tone, String)> = Vec::new();
-        let missing = self.list.failed && !self.list.tickets.is_empty();
-        if missing && !self.list.as_of.is_empty() {
-            say.push((
-                Tone::Dim,
-                format!(
-                    "This list is from {}.",
-                    ago_words(seconds(&self.list.as_of), self.now)
-                ),
-            ));
-        }
-        if !self.list.note.is_empty() {
+        let note = from_when(&self.list, self.now);
+        if !note.is_empty() {
             let tone = if self.list.failed {
                 Tone::Need
             } else {
                 Tone::Dim
             };
-            say.push((tone, self.list.note.clone()));
+            say.push((tone, note));
         }
         if self.list.total as usize > self.list.tickets.len() {
             say.push((Tone::Dim, "Search finds the others.".into()));
@@ -479,7 +512,7 @@ impl View {
                     _ => Act::None,
                 }
             }
-            Mode::Release(t) => {
+            Mode::Release(t, _) => {
                 return match k {
                     Key::Char('y' | 'Y') => Act::Release(t),
                     _ => Act::None,
@@ -528,7 +561,8 @@ impl View {
             }
             Key::Char('x') => {
                 if let Some(t) = self.row().filter(|t| t.state == TicketState::WithYou) {
-                    self.mode = Mode::Release(Box::new(t.clone()));
+                    let work = work_words(&t.run_id);
+                    self.mode = Mode::Release(Box::new(t.clone()), work);
                 }
             }
             _ => {}
@@ -781,7 +815,7 @@ pub(crate) mod tests {
             assert!(t.contains("enter work on it"), "{t}");
             // Each state has its own keys.
             for (key, said) in [
-                ("FERN-128", "go on with Claude"),
+                ("FERN-128", "open Claude again"),
                 ("FERN-133", "take it over"),
                 ("FERN-119", "open its pull request"),
             ] {
@@ -801,7 +835,7 @@ pub(crate) mod tests {
         v.list.note = "Your tracker didn't answer.".into();
         let t = text(&v, 80, 16);
         println!("{t}");
-        assert!(t.contains("This list is from 20m ago.") && t.contains("didn't answer"));
+        assert!(t.contains("Your tracker didn't answer. This list is from 20 minutes ago."));
         v.take(TicketList::default());
         assert!(text(&v, 80, 16).contains("no open tickets"));
         drop(h);
@@ -842,6 +876,18 @@ pub(crate) mod tests {
         assert_eq!(v.on_key(Key::Char('g')), Act::None);
         v.on_key(Key::Down);
         assert_eq!(v.on_key(Key::Char('g')), Act::Let("FERN-152".into()));
+        assert!(!text(&v, 80, 16).contains("let it go"));
+        assert_eq!(v.on_key(Key::Char('x')), Act::None);
+        assert!(matches!(v.mode, Mode::Keys), "only the person's own");
+        v.key = "FERN-128".into();
+        assert!(text(&v, 80, 16).contains("x let it go"));
+        assert_eq!(v.on_key(Key::Char('x')), Act::None);
+        let t = text(&v, 80, 16);
+        println!("{t}");
+        assert!(t.contains("Let FERN-128 go?"), "{t}");
+        assert_eq!(v.on_key(Key::Enter), Act::None, "enter is no yes");
+        v.on_key(Key::Char('x'));
+        assert!(matches!(v.on_key(Key::Char('y')), Act::Release(t) if t.run_id == "01YOURS"));
         assert_eq!(v.on_key(Key::Tab), Act::Runs);
         assert_eq!(v.on_key(Key::Char('q')), Act::Quit);
     }

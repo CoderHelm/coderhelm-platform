@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 
 use crate::steer_cli::{self, Remote};
 use crate::take_session::{self, From};
-use crate::{claude, give, handover, home, own_tickets, style, tickets_view, update};
+use crate::{claude, form, give, handover, home, own_tickets, style, tickets_view, update};
 
 /// The server's name in the person's Claude Code.
 pub const NAME: &str = "coderhelm-tickets";
@@ -331,6 +331,7 @@ fn claude_mcp(args: &[&str]) -> Result<(), String> {
     let mut c = Command::new(bin);
     c.arg("mcp")
         .args(args)
+        .current_dir(home::user_home())
         .env_remove("CLAUDECODE")
         .stdin(Stdio::null());
     if pc.dir != home::user_home().join(".claude") {
@@ -414,7 +415,7 @@ pub fn cmd(args: &[String]) -> i32 {
 
 /// Setup's question, yes preselected. Nothing is asked, or changed, when
 /// nobody is there or the tools are there already.
-pub fn setup_step(asking: bool) {
+pub fn setup_step(asking: bool, plain: bool) {
     if claude::bin().is_none() || there(&home::PersonClaude::current().json) != Some(There::No) {
         return;
     }
@@ -422,10 +423,22 @@ pub fn setup_step(asking: bool) {
         println!("Your tickets in your own Claude Code: coderhelm claude-tools on");
         return;
     }
-    println!("Your own Claude Code can list your tickets, start one with you and hand it back.");
-    println!("It asks you each time before it hands anything back.");
-    let a = crate::cli::ask("Add your tickets to your Claude Code? [Y/n] ");
-    if !(a.is_empty() || a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes")) {
+    let Some(mut tty) = form::Tty::open() else {
+        return;
+    };
+    let look = form::Look::detect(plain, tty.width());
+    let mut out = std::io::stdout();
+    let mut ui = form::Ui::new(&mut tty, &mut out, look);
+    let yes = ui.select(
+        "Add your tickets to your own Claude Code?",
+        "It can list your tickets, start one with you and hand it back. It asks you each time before it hands one back.",
+        &[
+            form::Opt::new("Yes, add them").hint("recommended"),
+            form::Opt::new("No"),
+        ],
+        0,
+    );
+    if !matches!(yes, Ok(0)) {
         println!("Later: coderhelm claude-tools on");
         return;
     }

@@ -503,7 +503,7 @@ pub fn setup(args: &[String]) -> i32 {
     // Only once CoderHelm answered: the tools need it.
     if done.is_some() {
         show::say(&step("Your own Claude Code"));
-        crate::my_mcp::setup_step(interactive);
+        crate::my_mcp::setup_step(interactive, crate::repos_cli::plain_flag(args));
     }
 
     let bin = service_bin();

@@ -222,7 +222,7 @@
 
 
 -------------------------------------------------------------------------------
- ? help   q quit
+ tab tickets   ? help   q quit
 == inside
  FERN-128  Let shoppers save a cart for later                           12m 00s
  | Coding

@@ -20,6 +20,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ("claude.rs", "login", 1, "the person's home folder"),
     ("again.rs", "take_over", 1, "NO_REPO, in the sandbox"),
     ("claude.rs", "behind", 1, "the person's home folder"),
+    ("my_mcp.rs", "claude_mcp", 1, "the person's home folder"),
     (
         "own_mcp.rs",
         "list_connectors",

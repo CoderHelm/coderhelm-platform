@@ -178,7 +178,7 @@ Press `tab` in `coderhelm`, or run `coderhelm tickets`, to see your open tickets
 
 - `enter` works on the ticket here. It becomes yours, a copy of its repository is made on your machine with its own branch, and your own Claude Code opens in it with the ticket. No CoderHelm round starts and none of your team's tokens are used. A ticket without a repository asks which one, best guess first, and remembers it for that project.
 - `g` lets CoderHelm do it instead.
-- `x` on a ticket that is with you stops working on it, so anyone can start it. Your copy stays.
+- `x` on a ticket that is with you lets it go, after a yes, so anyone can start it. Your copy stays on your machine, and nothing in it is sent.
 - `/` searches, finished tickets too, and `o` opens the ticket.
 
 A ticket has one run at a time. While it is with you, CoderHelm and your teammates can't start it, and a second person, or a second window, is told who has it. A ticket that waits for another one can still be started. One with an open pull request opens that instead. When you leave Claude, you choose: give it back, keep it for now, or open Claude again. Nothing changes the ticket's status in your tracker.

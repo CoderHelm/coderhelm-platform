@@ -238,6 +238,36 @@ fn a_copy_that_cant_be_made_leaves_the_ticket_with_the_person() {
     t.ends();
 }
 
+/// No tickets, and a first start before anybody connected a tracker.
+#[test]
+fn an_empty_list_says_why_it_is_empty() {
+    let none = "Jira isn't connected to CoderHelm, so only GitHub issues show here. An admin connects it in Settings, Integrations.";
+    for (name, note) in [("empty", ""), ("notracker", none)] {
+        let m = Machine::new(name, "http://127.0.0.1:9");
+        let (url, _) = serve(vec![
+            (
+                "/api/runner/tickets",
+                json!({"tickets": [], "total": 0, "as_of": ago(1), "note": note, "failed": false, "repos": []}),
+            ),
+            ("/api/runner/team-runs", json!({"runs": []})),
+            ("/api/runner/asks", json!({"asks": []})),
+        ]);
+        let p = m.home.join(".coderhelm/config.json");
+        let c = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(&p, c.replace("http://127.0.0.1:9", &url)).unwrap();
+        m.runs(json!([]));
+        m.status(json!([]), json!({}));
+        let mut t = m.open(&["tickets"], (80, 24), &[]);
+        let s = t.shows("You have no open tickets").text();
+        println!("{s}");
+        assert_eq!(s.contains("Jira isn't connected"), !note.is_empty(), "{s}");
+        t.resize((120, 24));
+        println!("{}", t.shows("You have no open tickets").text());
+        t.press("q");
+        t.ends();
+    }
+}
+
 /// The same from inside Claude Code, over the real server.
 #[test]
 fn claude_code_lists_starts_and_hands_back() {

@@ -11987,9 +11987,26 @@
           }
         }
       },
+      "StartWithMe": {
+        "type": "object",
+        "description": "`POST /api/runner/tickets/start`.",
+        "required": [
+          "ticket"
+        ],
+        "properties": {
+          "ticket": {
+            "type": "string",
+            "description": "A ticket key, or a GitHub issue (`owner/name#42` or its address)."
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`, as the person picked it. Empty: the ticket's own."
+          }
+        }
+      },
       "StartedWithMe": {
         "type": "object",
-        "description": "The most tickets one answer lists.\npub const MAX_TICKETS: usize = 50;\n\nWhere a ticket stands.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]\n#[cfg_attr(feature = \"openapi\", derive(utoipa::ToSchema))]\n#[serde(rename_all = \"snake_case\")]\npub enum TicketState {\n    #[default]\n    Ready,\nThe person works on it.\n    WithYou,\nAnother person works on it (`who`), or it is assigned to them.\n    WithSomeone,\nCoderHelm works on it (`doing`).\n    CoderHelm,\nCoderHelm started it and waits for an answer.\n    NeedsAnswer,\nIts pull request is open (`pr_number`).\n    PullRequest,\nFinished in the tracker.\n    Done,\nA state from a newer server.\n    #[serde(other)]\n    Other,\n}\n\nOne ticket of the list.\n#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]\n#[cfg_attr(feature = \"openapi\", derive(utoipa::ToSchema))]\n#[serde(default)]\npub struct TicketRow {\n`FERN-140`, or `owner/name#42` for a GitHub issue.\n    pub key: String,\n    pub title: String,\nThe ticket's own page, `https` only; empty when not known.\n    pub url: String,\n`owner/name`: where its work goes; empty when nobody knows yet.\n    pub repo: String,\nIt has work in more than one repository (`repo` is empty then).\n    #[serde(skip_serializing_if = \"Vec::is_empty\")]\n    pub repos: Vec<String>,\n    pub state: TicketState,\nWhat CoderHelm does with it, in a word or two.\n    #[serde(skip_serializing_if = \"String::is_empty\")]\n    pub doing: String,\nWho has it.\n    #[serde(skip_serializing_if = \"String::is_empty\")]\n    pub who: String,\nThe unfinished tickets it waits for. The person can start it anyway.\n    #[serde(skip_serializing_if = \"Vec::is_empty\")]\n    pub waits_for: Vec<String>,\n    #[serde(skip_serializing_if = \"String::is_empty\")]\n    pub run_id: String,\n    #[serde(skip_serializing_if = \"is_zero\")]\n    pub pr_number: u64,\n    #[serde(skip_serializing_if = \"String::is_empty\")]\n    pub pr_url: String,\nAssigned to the person; false: nobody has it.\n    pub mine: bool,\n}\n\nfn is_zero(n: &u64) -> bool {\n    *n == 0\n}\n\nThe answer of `GET /api/runner/tickets`.\n#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]\n#[cfg_attr(feature = \"openapi\", derive(utoipa::ToSchema))]\n#[serde(default)]\npub struct TicketList {\n    pub tickets: Vec<TicketRow>,\nHow many there are, listed or not.\n    pub total: u32,\nWhen the tracker was read (RFC 3339); empty when it wasn't.\n    pub as_of: String,\nWhat is missing from the list and what to do about it, in one\nsentence. Empty when nothing is.\n    pub note: String,\nThe tracker couldn't be read now, so a list kept from before is\nnewer knowledge than this one.\n    pub failed: bool,\nThe repositories the person may start work in, for a ticket whose\nrepository nobody knows.\n    pub repos: Vec<String>,\n}\n\n`POST /api/runner/tickets/start`.\n#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]\n#[cfg_attr(feature = \"openapi\", derive(utoipa::ToSchema))]\npub struct StartWithMe {\nA ticket key, or a GitHub issue (`owner/name#42` or its address).\n    pub ticket: String,\n`owner/name`, as the person picked it. Empty: the ticket's own.\n    #[serde(default, skip_serializing_if = \"String::is_empty\")]\n    pub repo: String,\n}\n\nThe answer to [`StartWithMe`].\n#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]\n#[cfg_attr(feature = \"openapi\", derive(utoipa::ToSchema))]",
+        "description": "The answer to [`StartWithMe`].",
         "properties": {
           "run_id": {
             "type": "string"
@@ -12940,6 +12957,118 @@
             }
           }
         }
+      },
+      "TicketList": {
+        "type": "object",
+        "description": "The answer of `GET /api/runner/tickets`.",
+        "properties": {
+          "tickets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TicketRow"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many there are, listed or not.",
+            "minimum": 0
+          },
+          "as_of": {
+            "type": "string",
+            "description": "When the tracker was read (RFC 3339); empty when it wasn't."
+          },
+          "note": {
+            "type": "string",
+            "description": "What is missing from the list and what to do about it, in one\nsentence. Empty when nothing is."
+          },
+          "failed": {
+            "type": "boolean",
+            "description": "The tracker couldn't be read now, so a list kept from before is\nnewer knowledge than this one."
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The repositories the person may start work in, for a ticket whose\nrepository nobody knows."
+          }
+        }
+      },
+      "TicketRow": {
+        "type": "object",
+        "description": "One ticket of the list.",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "`WEB-42`, or `owner/name#42` for a GitHub issue."
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "description": "The ticket's own page, `https` only; empty when not known."
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`: where its work goes; empty when nobody knows yet."
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "It has work in more than one repository (`repo` is empty then)."
+          },
+          "state": {
+            "$ref": "#/components/schemas/TicketState"
+          },
+          "doing": {
+            "type": "string",
+            "description": "What CoderHelm does with it, in a word or two."
+          },
+          "who": {
+            "type": "string",
+            "description": "Who has it."
+          },
+          "waits_for": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The unfinished tickets it waits for. The person can start it anyway."
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pr_url": {
+            "type": "string"
+          },
+          "mine": {
+            "type": "boolean",
+            "description": "Assigned to the person; false: nobody has it."
+          }
+        }
+      },
+      "TicketState": {
+        "type": "string",
+        "description": "Where a ticket stands.",
+        "enum": [
+          "ready",
+          "with_you",
+          "with_someone",
+          "coder_helm",
+          "needs_answer",
+          "pull_request",
+          "done",
+          "other"
+        ]
       },
       "Tokens": {
         "type": "object",

@@ -1124,7 +1124,7 @@ fn list_width(g: &Page) -> usize {
     c.row(c.title)
 }
 
-const LIST_LAST: [Hint; 3] = [("tab", "tickets"), ("?", "help"), ("q", "quit")];
+const LIST_LAST: [Hint; 2] = [("?", "help"), ("q", "quit")];
 
 /// `coderhelm watch`: the machine, its runs and the keys that work now.
 pub fn list_page(g: &Page) -> Vec<Line> {
@@ -1134,7 +1134,9 @@ pub fn list_page(g: &Page) -> Vec<Line> {
     };
     let picked = g.rows.iter().position(|r| r.run_id == g.picked);
     let (body, at) = list_body(g);
-    let keys = keys_for(picked.map(|i| &g.rows[i]), g.asks);
+    let mut keys = keys_for(picked.map(|i| &g.rows[i]), g.asks);
+    // Last, so what the picked run needs never makes room for it.
+    keys.push(("tab", "tickets"));
     let (head, foot) = (header(g), footer(g, &keys, &LIST_LAST));
     // The first run shows with its heading above it, when both fit.
     let first = at.first().copied().unwrap_or((0, 0));
@@ -2063,8 +2065,7 @@ pub const HELP: [(&str, &[Hint]); 3] = [
                 "a ticket's earlier runs; inside a run, open every step",
             ),
             ("page up, page down", "scroll; g and G go to the ends"),
-            ("tab", "your own tickets, to work on one yourself"),
-            ("+", "start a ticket on this machine"),
+            ("tab, +", "your own tickets; start one on this machine"),
             ("esc", "back to the list"),
             ("q", "leave; your runs go on"),
         ],
