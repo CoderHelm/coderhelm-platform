@@ -14,7 +14,7 @@
 //!   cloud has it: the copy goes. No network keeps it for the next try;
 //!   after [`KEEP_DAYS`] it goes too.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use runner_api::progress::Summary;
@@ -215,10 +215,31 @@ pub fn hold_copy(j: &Journal) -> crate::secrets::Held {
     )
 }
 
+/// Whether the person has the run now. Then what the round left is theirs.
+fn taken_over(api: &Api, dev: &str, j: &Journal) -> bool {
+    let theirs = crate::handover::whose(api, dev, &j.run_id)
+        .is_ok_and(|s| s.is_some_and(|s| s.whose == "yours"));
+    let worktree = PathBuf::from(&j.worktree);
+    if !theirs || !worktree.is_dir() || crate::handover::keeps(&worktree) {
+        return false;
+    }
+    let left = crate::handover::Left {
+        worktree,
+        base: j.base_sha.clone(),
+        round: j.round,
+    };
+    crate::handover::adopt(&j.run_id, &j.ticket_key, &j.repo, &left);
+    log::event("salvage", &[("run", &j.run_id), ("result", "taken_over")]);
+    true
+}
+
 /// Salvages one kept round; answers what became of it.
 pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next {
     let now = chrono::Utc::now().timestamp();
     if too_old(j, now) {
+        if taken_over(api, dev, j) {
+            return Next::Leave;
+        }
         log::event("salvage_expired", &[("run", &j.run_id)]);
         return Next::Delete;
     }
@@ -270,6 +291,11 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
                     ),
                 ],
             );
+            // "Try again" is also what a run its person took over answers.
+            let reached = matches!(uploaded, Err(ApiError::Refused { .. } | ApiError::Bad(_)));
+            if n == Next::Keep && reached && taken_over(api, dev, j) {
+                return Next::Leave;
+            }
             return n;
         }
         AfterUpload::Finish(o, c) => (o, c),
@@ -287,6 +313,10 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
         },
     );
     let mut n = after_finish(&r);
+    let reached = matches!(r, Err(ApiError::Refused { .. } | ApiError::Bad(_)));
+    if n == Next::Keep && reached && taken_over(api, dev, j) {
+        return Next::Leave;
+    }
     if code == SECRET_CODE && n == Next::Delete {
         crate::runlog::write(
             &j.run_id,
