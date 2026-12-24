@@ -1081,7 +1081,6 @@ mod tests {
         }
         let look = McpChoice {
             look: "a b".into(),
-            shown: None,
             ..c("fernway/shop", true)
         };
         assert!(look.invalid().is_some() && c("fernway/shop", true).invalid().is_none());

@@ -4344,19 +4344,25 @@ mod tests {
         let (home, clone, run_dir) = run_fixture(&t.0, config("one"));
         let pc = PersonClaude::in_home(&home);
         let clones = [("acme/app".to_string(), clone.clone())];
-        let asked = now_ms();
-        record_yes(&pc, &clones, &yes("srv")).unwrap();
-        write(&clone.join(".mcp.json"), &config("two"));
-        record_unapproved(&pc, &clones, &choice(false), asked).unwrap();
-        assert_eq!(
-            on_run(&home, &clone, &run_dir, &clone).2,
-            changed(".mcp.json")
-        );
-        let waits = waiting(&pc, &clones, &choice(true), asked);
-        assert_eq!(waits[&bound_key("acme/app", "srv")], changed(".mcp.json"));
-        write(&clone.join(".mcp.json"), &config("one"));
-        assert!(on_run(&home, &clone, &run_dir, &clone).0);
-        assert!(waiting(&pc, &clones, &choice(true), asked).is_empty());
+        // With a page that shows what a server would start, and with one
+        // that doesn't.
+        for shows in [false, true] {
+            let asked = now_ms();
+            write(&clone.join(".mcp.json"), &config("one"));
+            record_yes(&pc, &clones, &yes("srv")).unwrap();
+            write(&clone.join(".mcp.json"), &config("two"));
+            record_listed(&pc, &clones, &choice(false), asked, shows).unwrap();
+            assert_eq!(
+                on_run(&home, &clone, &run_dir, &clone).2,
+                changed(".mcp.json"),
+                "{shows}"
+            );
+            let waits = waiting(&pc, &clones, &yes("srv"), asked, shows);
+            assert_eq!(waits[&bound_key("acme/app", "srv")], changed(".mcp.json"));
+            write(&clone.join(".mcp.json"), &config("one"));
+            assert!(on_run(&home, &clone, &run_dir, &clone).0, "{shows}");
+            assert!(waiting(&pc, &clones, &yes("srv"), asked, shows).is_empty());
+        }
     }
 
     #[test]
@@ -4466,8 +4472,10 @@ mod tests {
         // A terminal with another Claude folder changes nothing.
         let other = PersonClaude::in_dir(&t.0.join("other"));
         let clones = [("acme/app".to_string(), clone.clone())];
-        assert!(waiting(&other, &clones, &[], now_ms() + 1).is_empty());
-        assert!(run().0);
+        for shows in [false, true] {
+            assert!(waiting(&other, &clones, &[], now_ms() + 1, shows).is_empty());
+            assert!(run().0, "{shows}");
+        }
         // A branch fetched from the repository has a file of that name: the
         // clone's own no longer says yes, the run says so, and nothing is
         // taken back.
@@ -5838,6 +5846,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
     #[test]
     fn the_settings_table_says_on_off_and_why() {
         let inv = OwnMcpInventory {
+            approved: vec![],
             servers: vec![
                 OwnServer {
                     name: "aws-readonly".into(),

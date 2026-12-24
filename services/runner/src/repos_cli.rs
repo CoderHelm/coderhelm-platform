@@ -1420,6 +1420,7 @@ mod tests {
             shown: None,
         };
         let inv = OwnMcpInventory {
+            approved: vec![],
             servers: vec![
                 srv("aws-readonly", true, "all 4 tools are marked read only"),
                 srv("design-tokens", false, "came with the repo"),
@@ -1464,6 +1465,7 @@ mod tests {
         assert!(!s2.mcp[0].on && s2.mcp_changes().is_empty());
         // A production setting stays unticked.
         let prod = OwnMcpInventory {
+            approved: vec![],
             servers: vec![srv(
                 "billing",
                 false,
@@ -1513,6 +1515,7 @@ mod tests {
             shown: None,
         };
         let inv = OwnMcpInventory {
+            approved: vec![],
             servers: vec![
                 srv("tokens", McpScope::Project),
                 srv("docs", McpScope::User),
