@@ -142,7 +142,7 @@ pub(crate) fn memories_of(picked: &[crate::memory::Picked]) -> Vec<Memory> {
                     PickKind::Learned => "learned",
                 }
                 .into(),
-                text: p.content.clone(),
+                text: p.dated(&p.content),
             })
         })
         .collect()
