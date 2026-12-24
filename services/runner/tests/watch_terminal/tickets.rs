@@ -232,7 +232,10 @@ fn a_copy_that_cant_be_made_leaves_the_ticket_with_the_person() {
     t.press("\r");
     let s = t.shows("its copy couldn't be made here").text();
     println!("{s}");
-    assert!(s.contains("Nothing is lost"), "{s}");
+    assert!(
+        s.contains("Nothing is lost") && s.contains("to let it go."),
+        "{s}"
+    );
     assert!(!m.home.join("claude.log").exists());
     assert_eq!(asked(&seen, "/takeover"), 0);
     assert_eq!(asked(&seen, "/tickets/start"), 1);
@@ -339,7 +342,7 @@ fn the_last_list_stands_when_offline() {
     let s = t.shows("couldn't be reached").text();
     println!("{s}");
     assert!(s.contains("FERN-152") && s.contains("minutes ago"), "{s}");
-    assert_eq!(s.matches("again").count(), 1, "{s}");
+    assert_eq!(s.matches("try again").count(), 1, "{s}");
     t.resize((120, 24));
     println!("{}", t.shows("couldn't be reached").text());
     t.press("q");

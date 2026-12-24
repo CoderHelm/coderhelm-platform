@@ -230,7 +230,7 @@ pub fn begin(
         Err(why) => {
             log::event("own_ticket_no_copy", &[("run", &a.run_id)]);
             Err(format!(
-                "{} is yours, but its copy couldn't be made here: {why} Nothing is lost: choose it again to try once more, or press x on it to let it go, so anyone can start it.",
+                "{} is yours, but its copy couldn't be made here: {why} Nothing is lost: choose it again to try once more, or press x to let it go.",
                 a.ticket
             ))
         }
