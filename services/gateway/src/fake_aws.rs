@@ -214,6 +214,11 @@ impl Store {
         self.fail_reads(table, &format!("{pk}|{prefix}"));
     }
 
+    /// Makes every query of `index` of `table` fail (a server error).
+    pub fn fail_index(&self, table: &str, index: &str) {
+        self.fail_reads(table, &format!("index {index}"));
+    }
+
     fn read_fails(&self, table: &str, pk: Option<&str>) -> bool {
         let pk = pk.unwrap_or("");
         self.failing
@@ -725,6 +730,9 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
         let (a, b) = args.split_once(',').unwrap_or((args, ""));
         let have = item.and_then(|i| i.get(&c.name(a.trim())).cloned());
         let want = c.value(b.trim());
+        if let Some(list) = have.as_ref().and_then(|h| h["L"].as_array()) {
+            return list.contains(&want);
+        }
         return match (
             have.as_ref().and_then(|h| h["S"].as_str()),
             want["S"].as_str(),
@@ -1227,6 +1235,11 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                 .and_then(|v| v["S"].as_str().map(str::to_string));
             if req["IndexName"].is_null() && store.read_fails(&table, first_value.as_deref()) {
                 return internal_error();
+            }
+            if let Some(index) = req["IndexName"].as_str() {
+                if store.read_fails(&table, Some(&format!("index {index}"))) {
+                    return internal_error();
+                }
             }
             let prefix = parts
                 .get(1)

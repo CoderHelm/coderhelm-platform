@@ -248,7 +248,7 @@ fn taken_over_worked_on_and_given_back() {
     let s = t.ends();
     picture(&s);
     has(&s, "FERN-128 is back with CoderHelm");
-    has(&s, &format!("It goes on from the branch {BRANCH}."));
+    has(&s, &format!("CoderHelm goes on from {BRANCH}."));
     has(&s, "To take it over again: coderhelm takeover FERN-128");
     put_back(&f, &t);
     assert_eq!(f.took(), 1);
@@ -523,10 +523,32 @@ fn a_copy_a_round_left_here_is_never_replaced() {
             "pending": {"kind": "final", "outcome": "done", "code": ""}});
         std::fs::write(journal.join("journal.json"), j.to_string()).unwrap();
 
+        if went_on {
+            // While Claude is open another copy of the run is written down.
+            f.does(&format!(
+                "{EDIT}cd \"$HOME/.coderhelm/state\"\nls runs/r1 > \"$HOME/round-files\" 2>&1\nsed -e 's/\"over\": \"[a-z]*\"/\"over\": \"\"/' -e 's/\"at\": \"[^\"]*\"/\"at\": \"2999-01-01T00:00:00+00:00\"/' handed/r1.json > new.json && mv new.json handed/r1.json\n"
+            ));
+        }
         let mut t = f.open(&["takeover", "FERN-128"]);
         t.shows("Keep it for now");
-        answer(&mut t, "\x1b");
-        t.ends();
+        if went_on {
+            answer(&mut t, "\r");
+            has(&t.ends(), "is back with CoderHelm");
+            assert_eq!(f.on_branch("cart.ts"), "export const cart = [1];");
+            let there = git(&f.hub, &["ls-tree", "--name-only", BRANCH]);
+            assert!(
+                !there.contains("only-here"),
+                "the older copy was sent: {there}"
+            );
+            let files = std::fs::read_to_string(f.m.home.join("round-files")).unwrap();
+            assert!(
+                !files.contains("journal"),
+                "the round would send it: {files}"
+            );
+        } else {
+            answer(&mut t, "\x1b");
+            t.ends();
+        }
         let text = std::fs::read_to_string(left.join("only-here.ts")).unwrap_or_default();
         assert_eq!(text, "nowhere else\n", "the copy was replaced");
         let c = f.started(0);
@@ -626,11 +648,19 @@ fn a_push_that_is_refused_says_so_and_nothing_is_given_back() {
     });
     picture(&s);
     has(&s, "GitHub said: GH006: Protected branch update failed");
-    has(&s, "try once more");
+    has(&s, "who can push to it, or keep it for now.");
+    // The same again would only be refused again.
+    has(&s, "not possible, see above");
+    assert!(!s.text().contains("try once more"), "{}", s.text());
     has(&s, "> Keep it for now");
+    answer(&mut t, "\r");
+    t.ends();
     f.still_theirs();
+    // Another day it is offered again.
     std::fs::remove_file(&hook).unwrap();
-    answer(&mut t, "\x1b[A\r");
+    let mut t = f.open(&["giveback", "FERN-128"]);
+    t.shows("> Give it back");
+    answer(&mut t, "\r");
     has(&t.ends(), "is back with CoderHelm");
     assert_eq!(f.on_branch("cart.ts"), "export const cart = [1];");
 }

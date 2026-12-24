@@ -69,7 +69,9 @@ fn serve(heard: Arc<Heard>) -> String {
                 )
             } else {
                 let mut next = heard.answers.lock().unwrap();
-                if path.ends_with("/handed") && !next.is_empty() {
+                let ways = ["/handed", "/events", "/upload", "/finish"];
+                let one = ways.iter().any(|w| path.ends_with(w));
+                if one && !next.is_empty() {
                     next.remove(0)
                 } else {
                     (200, json!({"verdict": "accepted", "message": "Taken."}))
@@ -208,7 +210,7 @@ fn everything_goes_on_the_branch_and_then_coderhelm_is_told() {
 
     let said = w.give().unwrap();
     assert!(
-        said.contains(&format!("from the branch {BRANCH}")),
+        said.contains(&format!("CoderHelm goes on from {BRANCH}.")),
         "{said}"
     );
     assert!(said.contains("coderhelm takeover SHOP-412"), "{said}");
@@ -251,7 +253,7 @@ fn a_push_that_fails_leaves_everything_and_works_the_second_time() {
         "{}",
         s.why
     );
-    assert!(s.why.contains("safe in your copy") && s.later, "{}", s.why);
+    assert!(s.why.contains("safe in your copy") && s.closed, "{}", s.why);
     assert_eq!(s.said, "GH006: Protected branch update failed");
     w.still_theirs(MINE);
     assert!(w.told().is_empty() && w.branch().is_empty());
@@ -267,10 +269,6 @@ fn a_press_on_the_page_that_fails_says_why_there_and_the_next_one_works() {
     use runner_api::open_here::CopyStep;
     let w = world("give-page");
     put(&w.wt, "total.txt", MINE);
-    let hook = w.hook(
-        "pre-receive",
-        "echo 'GH006: Protected branch update failed' >&2; exit 1",
-    );
     // As the background service does it when the page's press arrives.
     let press = || {
         crate::window::back_heard("run_1");
@@ -278,17 +276,28 @@ fn a_press_on_the_page_that_fails_says_why_there_and_the_next_one_works() {
         crate::window::back_done("run_1");
     };
     let page = || crate::window::copies(&handover::waiting());
-    press();
-    let c = page().remove(0);
-    assert_eq!(c.step, CopyStep::Kept);
-    assert!(
-        c.back_failed.contains("because the branch is protected"),
-        "{}",
-        c.back_failed
-    );
-    assert!(c.back_again, "it can be tried again");
-    w.still_theirs(MINE);
-    assert!(w.told().is_empty() && w.branch().is_empty());
+    let mut hook = PathBuf::new();
+    for (github, says, again) in [
+        (
+            "GH013: Repository rule violations found",
+            "a rule of the repository",
+            true,
+        ),
+        (
+            "GH006: Protected branch update failed",
+            "the branch is protected",
+            false,
+        ),
+    ] {
+        hook = w.hook("pre-receive", &format!("echo '{github}' >&2; exit 1"));
+        press();
+        let c = page().remove(0);
+        assert_eq!(c.step, CopyStep::Kept);
+        assert!(c.back_failed.contains(says), "{}", c.back_failed);
+        assert_eq!(c.back_again, again, "{github}");
+        w.still_theirs(MINE);
+        assert!(w.told().is_empty() && w.branch().is_empty());
+    }
 
     std::fs::remove_file(&hook).unwrap();
     press();
@@ -628,6 +637,13 @@ fn what_is_sent_is_named_and_what_is_only_here_keeps_the_copy() {
     );
     // Written here, and in no commit.
     put(&w.wt, ".env", "A=1\n");
+    // Copied with its old time, as `mv` and `cp -p` do.
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(90 * 86_400);
+    let env = std::fs::File::options()
+        .write(true)
+        .open(w.wt.join(".env"))
+        .unwrap();
+    env.set_modified(long_ago).unwrap();
     let said = w.give().unwrap();
     assert!(
         said.contains("Only in your copy") && said.contains(".env"),
@@ -757,6 +773,61 @@ fn a_given_back_copy_goes_after_a_week_unless_something_is_new_in_it() {
     }
     assert_eq!(sweep(), 1);
     assert!(!w.wt.exists() && handover::all().is_empty());
+}
+
+/// The run went on, and what the round did here never left: a person who
+/// changed nothing isn't told it was taken.
+#[test]
+fn work_that_was_never_sent_isnt_called_given_back() {
+    let mut w = world("give-unsent");
+    *w.heard.whose.lock().unwrap() = "given_back".into();
+    let s = w.give().unwrap_err();
+    assert!(s.closed && s.why.contains("stays there"), "{}", s.why);
+    assert!(!handover::load("run_1").unwrap().given);
+    assert!(w.wt.join("saved.txt").is_file());
+}
+
+/// The daemon sends what a round left here while its person has the run:
+/// the copy is theirs, and never comes before the one they work in.
+#[test]
+fn a_kept_round_of_a_run_its_person_has_becomes_theirs() {
+    use crate::checkpoint::{salvage, Next};
+    for works_in_another in [false, true] {
+        let w = world("give-kept");
+        let clone = home::clone_dir(REPO);
+        let mut j: crate::run::Journal = serde_json::from_value(json!({
+            "run_id": "run_1", "round": 1, "epoch": 1, "repo": REPO, "worktree": w.wt,
+            "base_sha": w.h.base_sha, "ticket_key": "SHOP-412",
+            "written": chrono::Utc::now().timestamp(),
+            "pending": {"kind": "final", "outcome": "done", "code": ""}
+        }))
+        .unwrap();
+        let theirs = w.wt.clone();
+        if works_in_another {
+            // They have the first copy; the round's is beside it.
+            let left = home::work_dir().join("run_1.2");
+            git::add_worktree(&clone, &left, "coderhelm/run_1.2", &w.h.base_sha).unwrap();
+            j.worktree = left.to_string_lossy().to_string();
+            put(&left, "left.txt", "nowhere else\n");
+        } else {
+            std::fs::remove_file(handover::path("run_1")).unwrap();
+            put(&w.wt, "left.txt", "nowhere else\n");
+        }
+        let no = || (503, json!({"code": "unavailable", "message": "Try again"}));
+        *w.heard.answers.lock().unwrap() = vec![no(), no(), no(), no()];
+        assert!(salvage(&w.api, "dev_maple", &j, Some([7; 32])) == Next::Leave);
+        let left = PathBuf::from(&j.worktree);
+        assert!(handover::keeps(&left), "it has a record");
+        let text = std::fs::read_to_string(left.join("left.txt")).unwrap();
+        assert_eq!(text, "nowhere else\n");
+        // And again, as after a restart: nothing is sent from it.
+        w.heard.posts.lock().unwrap().clear();
+        assert!(salvage(&w.api, "dev_maple", &j, Some([7; 32])) == Next::Leave);
+        assert!(w.heard.posts.lock().unwrap().is_empty());
+        let mine = handover::mine("run_1").unwrap();
+        assert_eq!(Path::new(&mine.worktree), theirs);
+        assert_eq!(handover::waiting().len(), 1);
+    }
 }
 
 /// The list asks whose each run is while the person presses keys: a run is

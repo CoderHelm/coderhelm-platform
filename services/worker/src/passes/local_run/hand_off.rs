@@ -631,8 +631,6 @@ pub(crate) async fn write_round(
         run_id,
         &[
             ("local_fallback_at", n(due_at(&w))),
-            // An earlier round's give-back is over.
-            (common::local_runs::given::BRANCH, s("")),
             ("runner_person", s(&person.user_id)),
             ("runner_person_name", s(&super::person_label(person))),
         ],

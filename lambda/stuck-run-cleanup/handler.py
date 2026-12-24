@@ -554,6 +554,32 @@ GIVEN_QUIET_SECONDS = 10 * 60
 GIVEN_MAX_SENDS = 36
 
 
+def _send_given_back(run):
+    _queue().send_message(
+        QueueUrl=TICKET_QUEUE_URL,
+        MessageBody=json.dumps(
+            {
+                "type": "LocalTick",
+                "team_id": run["team_id"],
+                "run_id": run["run_id"],
+                "round": _epoch(run.get("local_round")),
+                "tick": {"what": "given_back"},
+            }
+        ),
+    )
+
+
+def release_waiting(run):
+    """A given-back run was ended here: the worker looks at what was said
+    while its person had it."""
+    if not run.get("local_given_branch") or not TICKET_QUEUE_URL:
+        return
+    try:
+        _send_given_back(run)
+    except Exception as e:
+        logger.error(f"Run {run['run_id']}: what waited for it wasn't sent: {e}")
+
+
 def given_back_again(runs_table, run, now):
     """True while a given-back run still has to go on from its branch: the
     sweep sends it again and never ends it. False when there is no such
@@ -579,18 +605,7 @@ def given_back_again(runs_table, run, now):
                 ":now": ts, ":one": 1, ":branch": branch, ":status": run["status"],
             },
         )
-        _queue().send_message(
-            QueueUrl=TICKET_QUEUE_URL,
-            MessageBody=json.dumps(
-                {
-                    "type": "LocalTick",
-                    "team_id": run["team_id"],
-                    "run_id": run["run_id"],
-                    "round": _epoch(run.get("local_round")),
-                    "tick": {"what": "given_back"},
-                }
-            ),
-        )
+        _send_given_back(run)
         logger.info(f"Run {run['run_id']}: given back, and told to go on again")
     except _db().meta.client.exceptions.ConditionalCheckFailedException:
         logger.info(f"Run {run['run_id']}: it went on from its branch")
@@ -829,6 +844,7 @@ def _hand_off_over_ceiling(runs_table, run, code, what, now):
             ExpressionAttributeValues=values,
             ConditionExpression="#s = :orig",
         )
+        release_waiting(run)
         return True
     except _db().meta.client.exceptions.ConditionalCheckFailedException:
         logger.info(f"Run {run_id} already resolved (race condition)")
@@ -910,6 +926,9 @@ def handler(event, context):
                 done = settle_waiting(runs_table, item, now)
                 if done:
                     waiting[done] += 1
+                continue
+            if item.get("local_state") == "taken_over":
+                # Its person has it, for as long as they need.
                 continue
             cutoff = running_cutoff if status == "running" else awaiting_cutoff
             # First, whatever else is true of the run: its ceiling isn't a
@@ -1044,6 +1063,7 @@ def handler(event, context):
                 ConditionExpression="#s = :orig",
             )
             failed_count += 1
+            release_waiting(run)
         except _db().meta.client.exceptions.ConditionalCheckFailedException:
             logger.info(f"Run {run_id} already resolved (race condition)")
         except Exception as e:

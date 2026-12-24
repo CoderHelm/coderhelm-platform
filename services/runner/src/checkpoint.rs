@@ -228,7 +228,12 @@ fn taken_over(api: &Api, dev: &str, j: &Journal) -> bool {
         base: j.base_sha.clone(),
         round: j.round,
     };
-    crate::handover::adopt(&j.run_id, &j.ticket_key, &j.repo, &left);
+    // One they work in already stays the one they give back.
+    if crate::handover::mine(&j.run_id).is_some() {
+        crate::handover::set_aside(&j.run_id, &j.ticket_key, &j.repo, &left);
+    } else {
+        crate::handover::adopt(&j.run_id, &j.ticket_key, &j.repo, &left);
+    }
     log::event("salvage", &[("run", &j.run_id), ("result", "taken_over")]);
     true
 }
@@ -236,6 +241,11 @@ fn taken_over(api: &Api, dev: &str, j: &Journal) -> bool {
 /// Salvages one kept round; answers what became of it.
 pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next {
     let now = chrono::Utc::now().timestamp();
+    let copy = Path::new(&j.worktree);
+    if copy.is_dir() && crate::handover::keeps(copy) {
+        // A person has it: nothing is committed there, sent or removed.
+        return Next::Leave;
+    }
     if too_old(j, now) {
         if taken_over(api, dev, j) {
             return Next::Leave;
