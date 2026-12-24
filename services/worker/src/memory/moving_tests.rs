@@ -64,6 +64,14 @@ impl World {
     /// Does what a server on the older release does: its own engine on its
     /// own file, saved whatever is there.
     fn old_server<T>(&self, f: impl FnOnce(&mentedb_v1::MenteDb) -> T) -> T {
+        self.old_server_with(Default::default(), f)
+    }
+
+    fn old_server_with<T>(
+        &self,
+        config: mentedb_v1::CognitiveConfig,
+        f: impl FnOnce(&mentedb_v1::MenteDb) -> T,
+    ) -> T {
         let dir = scratch("old");
         std::fs::create_dir_all(&dir.0).unwrap();
         let key = self.place().old_key();
@@ -75,7 +83,7 @@ impl World {
         let c = mentedb_v1::CognitiveConfig {
             calibration_enabled: false,
             decay_on_recall: false,
-            ..Default::default()
+            ..config
         };
         let db = mentedb_v1::MenteDb::open_with_config(&dir.0, c).unwrap();
         let out = f(&db);
@@ -408,26 +416,37 @@ async fn a_short_fault_of_the_bucket_and_a_count_past_its_time_are_no_tries() {
     assert!(w.file(&w.place().key()).is_some());
 }
 
-/// Newer learnings worded like an older one go ahead of it in this engine.
-/// That is no reason to keep a whole store from being moved.
+/// Of learnings that differ only in their last word, this engine puts every
+/// newer one ahead of an older one before it cuts to five, however near the
+/// vectors are. So of eight, the three oldest are never among the five for
+/// their own vector. That is no reason to keep a whole store from being moved.
 #[tokio::test]
 async fn a_small_store_with_many_alike_is_moved() {
     let w = world().await;
     let base = vector(9_999);
-    w.old_server(|db| {
-        for i in 0..8u64 {
-            let x = vector(i as usize);
+    let names = [
+        "heron", "osprey", "plover", "curlew", "dunlin", "godwit", "avocet", "bittern",
+    ];
+    // All are kept as they come, none taken for a new value of another.
+    let config = mentedb_v1::CognitiveConfig {
+        write_inference: false,
+        memory_dedup: false,
+        ..Default::default()
+    };
+    w.old_server_with(config, |db| {
+        for (i, name) in names.iter().enumerate() {
+            let x = vector(i);
             let v = (0..64).map(|k| base[k] + x[k] * 0.05).collect();
-            let mut n = old_node(&format!("Deploy step word{i}q."), unit(v));
-            n.created_at = now() - (8 - i) * 60_000_000;
+            let text = format!("The staging database is called {name}.");
+            let mut n = old_node(&text, unit(v));
+            n.created_at = now() - (names.len() - i) as u64 * 60_000_000;
             db.store(n).unwrap();
         }
     });
-    assert_eq!(w.old_learnings().len(), 8, "none was taken for a repeat");
+    assert_eq!(w.old_learnings().len(), 8);
     let done = w.settle().await.unwrap();
     assert_eq!((done.what, done.learnings), ("moved", 8));
-    let (was, is, _) = done.findable;
-    assert!(is < was, "{is} of {was}: nothing tested");
+    assert_eq!(done.findable, (8, 5, 8), "before, after, looked for");
     assert_eq!(w.learnings().await.len(), 8);
 }
 
