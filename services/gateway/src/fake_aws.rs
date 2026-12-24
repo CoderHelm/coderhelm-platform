@@ -73,6 +73,8 @@ pub struct Store {
     rows_read: std::sync::atomic::AtomicUsize,
     waiting: std::sync::atomic::AtomicUsize,
     most_waiting: std::sync::atomic::AtomicUsize,
+    /// What the worker's health answer says it takes (`set_worker_takes`).
+    worker_takes: Mutex<Vec<String>>,
     /// The next update that writes this string waits here (`stop_update`).
     stopped: Mutex<Option<(String, Arc<Stopped>)>>,
 }
@@ -111,6 +113,12 @@ impl Store {
     /// Holds every call for `ms` before answering it, from now on.
     pub fn hold_calls(&self, ms: u64) {
         self.hold_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// What the worker says it takes, from now on.
+    #[allow(dead_code)] // the worker's replays don't ask
+    pub fn set_worker_takes(&self, words: &[&str]) {
+        *self.worker_takes.lock().unwrap() = words.iter().map(|w| w.to_string()).collect();
     }
 
     /// Holds the next `UpdateItem` that writes the string `value`, until the
@@ -439,6 +447,12 @@ async fn handle(
             json!({"__type": "InvalidInputException", "message": "no builds here"}).to_string(),
         )
             .into_response();
+    }
+    // Lambda: the worker's health answer, once a test says what it takes.
+    if path.contains("/functions/") && path.ends_with("/invocations") {
+        let takes = store.worker_takes.lock().unwrap().clone();
+        let body = json!({"ok": true, "takes": takes}).to_string();
+        return (StatusCode::OK, body).into_response();
     }
     // SES v2: every email is kept, none goes anywhere.
     if target.is_empty() && method == Method::POST && uri.path() == "/v2/email/outbound-emails" {

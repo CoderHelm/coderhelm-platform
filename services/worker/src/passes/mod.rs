@@ -5206,8 +5206,16 @@ async fn run_passes(
     let own_open = history
         .own_open_pr(&format!("{}/{}", msg.repo_owner, msg.repo_name))
         .map(|p| (p.number, p.branch.clone()));
-    let mut branch_name = if can_skip_implement {
-        checkpoint.as_ref().unwrap().1.clone()
+    // A run goes on where its own work is, also when a person's commits are
+    // there: picking the branch again would take it for a teammate's.
+    let kept_branch = checkpoint
+        .as_ref()
+        .filter(|(pass, branch, _)| {
+            can_skip_implement || (same_run && pass == "implement_started" && !branch.is_empty())
+        })
+        .map(|(_, branch, _)| branch.clone());
+    let mut branch_name = if let Some(branch) = kept_branch {
+        branch
     } else {
         let own_branch = match &own_open {
             Some((number, branch)) => {

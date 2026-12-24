@@ -240,6 +240,42 @@ impl GitHub {
     fn note(&self, s: String) {
         self.seen.lock().unwrap().push(s);
     }
+    /// What git says in the repository's bare copy, `None` when it fails.
+    fn git(&self, repo: &str, args: &[&str]) -> Option<String> {
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(self.projects.join(format!("{repo}.git")))
+            .args([
+                "-c",
+                "user.name=Priya",
+                "-c",
+                "user.email=priya@larkspur.test",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .ok()?;
+        let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        out.status.success().then_some(said)
+    }
+    /// A commit on `from` (the base when empty), pushed to `branch` as a
+    /// person's own push would leave it.
+    pub(super) fn push(&self, branch: &str, from: &str, message: &str) -> String {
+        let from = if from.is_empty() {
+            &self.base_sha
+        } else {
+            from
+        };
+        let tree = format!("{from}^{{tree}}");
+        let made = self.git(REPO, &["commit-tree", &tree, "-p", from, "-m", message]);
+        let made = made.expect("git makes a commit");
+        let name = format!("refs/heads/{branch}");
+        self.git(REPO, &["update-ref", &name, &made])
+            .expect("git moves the branch");
+        made
+    }
     fn seen(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
     }
@@ -323,6 +359,38 @@ async fn github_answer(
                     .into_response();
             }
             return StatusCode::NOT_FOUND.into_response();
+        }
+        // A branch, and how two commits stand, as git has them.
+        if let Some(branch) = rest.strip_prefix("git/ref/heads/") {
+            gh.note(format!("branch {branch}"));
+            if branch.starts_with("unreadable/") {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            return match gh.git(
+                repo,
+                &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+            ) {
+                Some(sha) => axum::Json(json!({"object": {"sha": sha}})).into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            };
+        }
+        if let Some((from, to)) = rest
+            .strip_prefix("compare/")
+            .and_then(|r| r.split_once("..."))
+        {
+            gh.note(format!("compare {from}...{to}"));
+            return match gh.git(repo, &["merge-base", from, to]) {
+                Some(at) => {
+                    let status = match (at == from, at == to) {
+                        (true, true) => "identical",
+                        (true, false) => "ahead",
+                        (false, true) => "behind",
+                        _ => "diverged",
+                    };
+                    axum::Json(json!({"status": status})).into_response()
+                }
+                None => StatusCode::NOT_FOUND.into_response(),
+            };
         }
         if let Some(file) = rest.strip_prefix("contents/") {
             let file = urlencoding::decode(file)

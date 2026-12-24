@@ -5981,6 +5981,21 @@
               "$ref": "#/components/schemas/UploadCommit"
             },
             "description": "Empty for a give-back with nothing changed: the run goes on from\nits branch as it is."
+          },
+          "pushed": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Pushed",
+                "description": "A give-back whose work is already on the run's branch; `commits` is\nempty then. Only after a takeover answered with `push_to`."
+              }
+            ]
+          },
+          "note": {
+            "type": "string",
+            "description": "What the person says goes on with the run, in their words."
           }
         }
       },
@@ -9587,6 +9602,29 @@
           }
         }
       },
+      "Pushed": {
+        "type": "object",
+        "description": "What the person pushed to the run's branch before giving it back.",
+        "required": [
+          "repo",
+          "branch",
+          "head"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "branch": {
+            "type": "string",
+            "description": "The branch [`TakeoverAnswer::push_to`] named."
+          },
+          "head": {
+            "type": "string",
+            "description": "The full id of the last commit pushed, read back from GitHub."
+          }
+        }
+      },
       "QuerySummary": {
         "type": "object",
         "description": "The `query_summary` evidence item's fields: the shape of a query and\nits answer, never a row.",
@@ -10565,7 +10603,11 @@
           },
           "trust": {
             "type": "string",
-            "description": "`checked_in_fresh_copy` (the machine ran the checks again in a fresh\ncopy, and the repository's CI decides), `verified_on_coderhelm`,\n`checked_on_machine_only`, or empty before the check."
+            "description": "`verified_on_coderhelm`, `checked_on_machine_only`, or empty before the\ncheck."
+          },
+          "trust_detail": {
+            "type": "string",
+            "description": "The same, exactly: also `checked_in_fresh_copy` (the machine ran the\nchecks again in a fresh copy, and the repository's CI decides) and\n`not_checked_together` (merged with somebody's commits, and the checks\ncouldn't run on the two together)."
           },
           "rounds": {
             "type": "array",
@@ -12499,6 +12541,10 @@
           },
           "base_sha": {
             "type": "string"
+          },
+          "push_to": {
+            "type": "string",
+            "description": "The branch the person's work goes on before a give-back\n([`HandedPost::pushed`]). Empty: this run can't be given back that\nway, and with changes it stays with the person."
           },
           "was_writing": {
             "type": "boolean",

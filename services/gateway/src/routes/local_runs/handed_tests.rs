@@ -26,7 +26,7 @@ use super::tests::{
 };
 use crate::fake_aws;
 
-async fn claimed(
+pub(super) async fn claimed(
     f: &fake_aws::Fake,
     state: &std::sync::Arc<crate::AppState>,
     run: &str,
@@ -66,7 +66,10 @@ async fn claimed(
 }
 
 /// A run's item as plain JSON (`S` strings and `N` numbers).
-async fn run_item(state: &std::sync::Arc<crate::AppState>, run: &str) -> serde_json::Value {
+pub(super) async fn run_item(
+    state: &std::sync::Arc<crate::AppState>,
+    run: &str,
+) -> serde_json::Value {
     let item = state
         .dynamo
         .get_item()
@@ -101,7 +104,7 @@ fn held(run: &str) -> HeldRun {
     }
 }
 
-fn post(kind: HandedKind, path: &str, body: &str) -> HandedPost {
+pub(super) fn post(kind: HandedKind, path: &str, body: &str) -> HandedPost {
     let commits = commit(path, body);
     HandedPost {
         kind,
@@ -109,10 +112,12 @@ fn post(kind: HandedKind, path: &str, body: &str) -> HandedPost {
         base_sha: BASE.into(),
         diff_hash: diff_hash(&commits),
         commits,
+        pushed: None,
+        note: String::new(),
     }
 }
 
-async fn send(
+pub(super) async fn send(
     state: &std::sync::Arc<crate::AppState>,
     tok: &str,
     run: &str,
@@ -571,13 +576,15 @@ async fn the_commands_name_every_copy_and_a_fix_rounds_pull_request() {
 }
 
 /// A give-back with nothing changed.
-fn nothing() -> HandedPost {
+pub(super) fn nothing() -> HandedPost {
     HandedPost {
         kind: HandedKind::GiveBack,
         round: 1,
         base_sha: BASE.into(),
         diff_hash: diff_hash(&[]),
         commits: Vec::new(),
+        pushed: None,
+        note: String::new(),
     }
 }
 
@@ -603,7 +610,7 @@ async fn refused(
     v["notes"][0]["message"].as_str().unwrap().to_string()
 }
 
-async fn set(state: &std::sync::Arc<crate::AppState>, run: &str, field: &str, to: &str) {
+pub(super) async fn set(state: &std::sync::Arc<crate::AppState>, run: &str, field: &str, to: &str) {
     tables(state)
         .set_run(TEAM, run, &[(field, AttributeValue::S(to.into()))])
         .await

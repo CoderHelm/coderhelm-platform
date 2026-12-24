@@ -26,7 +26,7 @@ use crate::passes::proof::Finding;
 use crate::WorkerState;
 
 /// The landed work's trust when its machine checked it in a fresh copy.
-pub(crate) const TRUST: &str = "checked_in_fresh_copy";
+pub(crate) use common::local_runs::trust::FRESH_COPY as TRUST;
 
 /// Where a run's own re-check is kept: the last landed round's.
 const NAME: &str = "recheck";
@@ -102,13 +102,20 @@ pub(crate) async fn keep_in(
 }
 
 /// The re-check of the run's work in `repo` (`owner/name`): that
-/// repository's own in a run across several, else the run's.
+/// repository's own in a run across several, else the run's. None once the
+/// cloud went on with the run, in any repository: its trust is gone then.
 pub(crate) async fn load_in(
     state: &WorkerState,
     team: &str,
     run: &str,
     repo: &str,
 ) -> Option<Kept> {
+    if super::land::rec_text(state, team, run, "local_trust")
+        .await
+        .is_empty()
+    {
+        return None;
+    }
     match tables(state).blob(&repo_key(team, run, repo)).await {
         Ok(Some(k)) => Some(k),
         _ => load(state, team, run).await,

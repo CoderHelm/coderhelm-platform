@@ -11,6 +11,8 @@
 //! - [`notify`], [`send`], [`links`]: telling the person, once per change;
 //!   [`inbox`]: every moment told, for the dashboard's bell; [`cloud`]: the
 //!   same for runs in the cloud; [`seen`]: who has the run's page open.
+//! - [`given`]: a run given back with its person's work on the branch.
+//! - [`trust`]: how far landed work was checked.
 //! - [`repro`]: the repro brief a CI fix round reproduces the check from.
 //! - [`evidence`]: typed evidence a machine sent back: where it is kept and
 //!   the words it becomes (never a pass).
@@ -24,6 +26,7 @@ pub mod evidence;
 pub mod fix_router;
 pub mod follow;
 pub mod gate;
+pub mod given;
 pub mod inbox;
 pub mod learning;
 pub mod lease;
@@ -40,6 +43,7 @@ pub mod seen;
 pub mod send;
 pub mod store;
 pub mod team_route;
+pub mod trust;
 
 pub use runner_api as api;
 
@@ -77,6 +81,9 @@ pub enum Tick {
     /// Move the run to the cloud now (from its last checkpoint), for
     /// `reason` (a route reason's string).
     ToCloud { reason: String },
+    /// The person who took the run over gave it back with their work on its
+    /// branch, which the run keeps ([`given`]): the run goes on from there.
+    GivenBack,
     /// The round's wait for a machine may be over: if it is still not
     /// claimed (or its lease lapsed), move it to the cloud; otherwise check
     /// again later. Self-scheduled.

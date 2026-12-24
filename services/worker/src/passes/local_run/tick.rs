@@ -110,7 +110,17 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
         t.delete_work(&m.team_id, &rec.person, &m.run_id).await?;
         return Ok(());
     }
+    // Given back with work on its branch: whatever moves the run goes on
+    // from there.
+    if !rec.given_branch.is_empty()
+        && rec.state != Some(LocalState::TakenOver)
+        && rec.status == common::run_status::RUNNING
+    {
+        return given_back(state, &t, &m, &rec).await;
+    }
     match &m.tick {
+        // The run went on already.
+        Tick::GivenBack => {}
         Tick::ToCloud { reason } => {
             if rec.executor == Executor::Local {
                 to_cloud(state, &m.team_id, &m.run_id, reason_of(reason), None).await;
@@ -146,6 +156,65 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
     Ok(())
 }
 
+/// A person gave the run back with their work on its branch
+/// (`common::local_runs::given`): the run goes on from it in the cloud. The
+/// branch stays kept until it does, so an error here only means that the
+/// message comes again.
+async fn given_back(
+    state: &WorkerState,
+    t: &Tables,
+    m: &TickMessage,
+    rec: &RunRecord,
+) -> Result<(), BoxError> {
+    let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
+    let branch = rec.given_branch.as_str();
+    let begun = now();
+    if t.begin_given(team, run_id, branch, begun).await? == Write::Refused {
+        info!(run_id, "Local runs: the given-back run goes on already");
+        return Ok(());
+    }
+    // A start before this one queued the run's step and got no further.
+    let queued = super::land::rec_text(state, team, run_id, "step_queued_at").await;
+    let queued = chrono::DateTime::parse_from_rfc3339(&queued).map_or(0, |q| q.timestamp());
+    let started = rec.given_start_at > 0 && queued >= rec.given_start_at;
+    if !started {
+        // What the machine finished before the takeover: the person had it
+        // in their copy, and what they pushed takes its place.
+        super::check_there::settled(t, team, run_id, rec.round).await;
+        // A fix round goes on from its pull request's branch by itself.
+        if !is_fix(rec.kind) {
+            let usage = crate::models::TokenUsage::default();
+            let at = "implement_started";
+            crate::passes::save_checkpoint(state, team, run_id, at, branch, 0, &usage).await;
+            let kept = crate::passes::load_checkpoint(state, team, run_id).await;
+            if !kept.is_some_and(|(pass, on, _)| pass == at && on == branch) {
+                return Err("the given-back branch wasn't kept as the run's".into());
+            }
+        }
+        let why = RouteReason::HandedBack;
+        let went_on = if rec.executor == Executor::Local {
+            to_cloud(state, team, run_id, why, None).await
+        } else if is_fix(rec.kind) {
+            // It moved before, and that is said and told: only its start is
+            // left.
+            super::fix_route::send_round(state, t, team, run_id, rec.round).await
+        } else {
+            continue_run(state, t, team, run_id, rec, None, why).await
+        };
+        if !went_on {
+            return Err("the given-back run didn't go on".into());
+        }
+    }
+    t.end_given(team, run_id, begun).await?;
+    Ok(())
+}
+
+/// A round on an open pull request.
+fn is_fix(kind: RoundKind) -> bool {
+    use RoundKind::{CiFix, Conflict, HumanReview, ReviewFix};
+    matches!(kind, ReviewFix | HumanReview | CiFix | Conflict)
+}
+
 /// Whether the run may go to the cloud for this reason. One its person took
 /// over stays with them, also when the move was decided before they did;
 /// only somebody's own choice of the cloud moves it.
@@ -156,21 +225,22 @@ fn may_move(rec: &RunRecord, reason: RouteReason) -> bool {
 /// Moves the run to the cloud now: the cloud takes the lease, the waiting
 /// round goes, the person's machine is told, and the run goes on in the
 /// cloud. `landing`: the round's landing that failed its checks (its work
-/// goes on the run's branch for the cloud to go on from).
+/// goes on the run's branch for the cloud to go on from). Whether the run
+/// goes on.
 pub(crate) async fn to_cloud(
     state: &WorkerState,
     team: &str,
     run_id: &str,
     reason: RouteReason,
     landing: Option<&LandMessage>,
-) {
+) -> bool {
     let t = tables(state);
     // Finished work its machine was to check again only lands.
     let first;
     let landing = match landing {
         Some(l) => Some(l),
         None => match super::check_there::to_cloud(state, &t, team, run_id, reason).await {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(l) => {
                 first = l;
                 first.as_ref()
@@ -178,14 +248,14 @@ pub(crate) async fn to_cloud(
         },
     };
     let Ok(Some(rec)) = t.run_local(team, run_id).await else {
-        return;
+        return false;
     };
     if !may_move(&rec, reason) {
         info!(
             run_id,
             "Local runs: a person took the run over; it stays with them"
         );
-        return;
+        return false;
     }
     let holder = cloud_holder("worker");
     let sets = [
@@ -200,11 +270,11 @@ pub(crate) async fn to_cloud(
         Ok(Write::Done) => {}
         Ok(Write::Refused) => {
             info!(run_id, "Local runs: someone else moved the run first");
-            return;
+            return false;
         }
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the run couldn't be moved to the cloud");
-            return;
+            return false;
         }
     }
     let _ = t
@@ -248,14 +318,13 @@ pub(crate) async fn to_cloud(
         // cloud plans it (`plan_here`).
         RoundKind::Plan => {
             super::plan_here::after_round(state, &t, team, run_id, &rec, reason).await;
+            true
         }
-        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix | RoundKind::Conflict => {
-            super::fix_route::to_cloud(state, team, run_id, reason).await;
-        }
+        k if is_fix(k) => super::fix_route::to_cloud(state, team, run_id, reason).await,
         _ => {
             // A run no machine ever claimed started in the cloud.
             let _ = t.set_origin(team, run_id, Executor::Cloud, "").await;
-            continue_run(state, &t, team, run_id, &rec, landing).await
+            continue_run(state, &t, team, run_id, &rec, landing, reason).await
         }
     }
 }
@@ -269,7 +338,8 @@ async fn continue_run(
     run_id: &str,
     rec: &RunRecord,
     landing: Option<&LandMessage>,
-) {
+    reason: RouteReason,
+) -> bool {
     let ticket: TicketMessage = match t.blob(&Tables::blob_key(team, run_id, 0, "ticket")).await {
         Ok(Some(m)) => m,
         _ => {
@@ -284,7 +354,7 @@ async fn continue_run(
                 "The run couldn't go on in CoderHelm's cloud: what it started from is gone. Start it again from the ticket.",
             )
             .await;
-            return;
+            return false;
         }
     };
     // The work so far: the failed landing's upload, else the round's last
@@ -312,7 +382,10 @@ async fn continue_run(
             }
             Ok(false) => {}
             Err(e) => {
-                warn!(run_id, error = %e, "Local runs: the machine's work so far wasn't carried over")
+                warn!(run_id, error = %e, "Local runs: the machine's work so far wasn't carried over");
+                if let Some(line) = super::land::left_alone(&e) {
+                    super::land::say_left_alone(state, team, run_id, &line).await;
+                }
             }
         }
     }
@@ -321,10 +394,23 @@ async fn continue_run(
     } else {
         rec.person_name.clone()
     };
-    let why = if resumed {
-        format!("{who}'s machine didn't finish; CoderHelm's cloud goes on from its work so far")
-    } else {
-        format!("{who}'s machine didn't take the run; CoderHelm's cloud runs it")
+    // The cloud writes from here on: what the machine checked isn't what the
+    // pull request will hold.
+    let _ = t.set_run(team, run_id, &[("local_trust", s(""))]).await;
+    let why = match (landing.is_some(), resumed) {
+        _ if reason == RouteReason::HandedBack => {
+            format!("{who} gave the run back; CoderHelm's cloud goes on from its branch")
+        }
+        (true, true) => {
+            format!("{who}'s machine finished; CoderHelm's cloud goes on from its work")
+        }
+        (true, false) => {
+            format!("{who}'s machine finished; CoderHelm's cloud goes on from the branch")
+        }
+        (false, true) => {
+            format!("{who}'s machine didn't finish; CoderHelm's cloud goes on from its work so far")
+        }
+        (false, false) => format!("{who}'s machine didn't take the run; CoderHelm's cloud runs it"),
     };
     match crate::passes::send_next_step(
         state,
@@ -336,9 +422,10 @@ async fn continue_run(
     )
     .await
     {
-        crate::passes::Handoff::Continued => {}
+        crate::passes::Handoff::Continued => true,
         crate::passes::Handoff::Stopped(reason) => {
             warn!(run_id, reason = %reason, "Local runs: the cloud couldn't go on");
+            false
         }
     }
 }
@@ -367,20 +454,32 @@ async fn carry_work(
         &state.http,
     )
     .map_err(|e| e.to_string())?;
-    let person = super::member(state, &ticket.team_id, &acc.person_id)
-        .await
-        .ok_or("the person is no longer a member")?;
-    let author = super::land::person_identity(&github, &person).await?;
-    let committer = super::land::bot_identity(&github).await?;
     let (owner, name) = (&ticket.repo_owner, &ticket.repo_name);
     let on = (owner.as_str(), name.as_str(), branch);
-    let who = (&author, &committer);
-    let (kind, base) = (RoundKind::Continue, &acc.base_sha);
-    let (sha, left) = super::land::rebuild_kept(&github, kind, on, base, &acc.commits, who).await?;
-    if !left.is_empty() {
-        crate::passes::add_progress_note(state, &ticket.team_id, run_id, &left).await;
-    }
-    super::land::point_branch(&github, &ticket.repo_owner, &ticket.repo_name, branch, &sha).await?;
+    // Its landing wrote it already, lockfiles and all.
+    let sha = match super::land::written(state, &ticket.team_id, run_id, key).await {
+        Some(sha) => sha,
+        None => {
+            let person = super::member(state, &ticket.team_id, &acc.person_id)
+                .await
+                .ok_or("the person is no longer a member")?;
+            let author = super::land::person_identity(&github, &person).await?;
+            let committer = super::land::bot_identity(&github).await?;
+            let who = (&author, &committer);
+            let (kind, base) = (RoundKind::Continue, &acc.base_sha);
+            let made = super::land::rebuild_kept(&github, kind, on, base, &acc.commits, who);
+            let (sha, left) = made.await?;
+            if !left.is_empty() {
+                crate::passes::add_progress_note(state, &ticket.team_id, run_id, &left).await;
+            }
+            sha
+        }
+    };
+    let offered = super::hand_off::OFFERED_HEAD;
+    let offered = super::land::rec_text(state, &ticket.team_id, run_id, offered).await;
+    let paths = super::land::touched(&acc.commits);
+    let earlier = super::land::Earlier::UpTo(&offered);
+    super::land::put_on_branch(&github, on, &sha, earlier, &paths).await?;
     Ok(true)
 }
 
