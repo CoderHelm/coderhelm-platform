@@ -114,7 +114,10 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
     // from there.
     if !rec.given_branch.is_empty()
         && rec.state != Some(LocalState::TakenOver)
-        && rec.status == common::run_status::RUNNING
+        && matches!(
+            rec.status.as_str(),
+            common::run_status::RUNNING | common::run_status::AWAITING_CI
+        )
     {
         return given_back(state, &t, &m, &rec).await;
     }
@@ -154,6 +157,16 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
         }
     }
     Ok(())
+}
+
+/// Whether a run goes on, and why not.
+pub(crate) enum Went {
+    On,
+    Stopped(String),
+}
+
+fn stopped(why: &str) -> Went {
+    Went::Stopped(why.to_string())
 }
 
 /// A person gave the run back with their work on its branch
@@ -197,17 +210,28 @@ async fn given_back(
         } else if is_fix(rec.kind) {
             // It moved before, and that is said and told: only its start is
             // left.
-            super::fix_route::send_round(state, t, team, run_id, rec.round).await
+            match super::fix_route::send_round(state, t, team, run_id, rec.round).await {
+                true => Went::On,
+                false => stopped(NOT_SENT),
+            }
         } else {
             continue_run(state, t, team, run_id, rec, None, why).await
         };
-        if !went_on {
-            return Err("the given-back run didn't go on".into());
+        if let Went::Stopped(why) = went_on {
+            // Said at the first try only: the later ones are the same.
+            if rec.given_start_at == 0 && why != TAKEN {
+                let line = format!("CoderHelm couldn't go on with this run yet: {why}. It tries again by itself. The work you gave back is on `{branch}`.");
+                crate::passes::add_progress_note(state, team, run_id, &line).await;
+            }
+            return Err(format!("the given-back run didn't go on: {why}").into());
         }
     }
     t.end_given(team, run_id, begun).await?;
     Ok(())
 }
+
+const TAKEN: &str = "a person has the run";
+const NOT_SENT: &str = "the round couldn't be sent";
 
 /// A round on an open pull request.
 fn is_fix(kind: RoundKind) -> bool {
@@ -233,14 +257,14 @@ pub(crate) async fn to_cloud(
     run_id: &str,
     reason: RouteReason,
     landing: Option<&LandMessage>,
-) -> bool {
+) -> Went {
     let t = tables(state);
     // Finished work its machine was to check again only lands.
     let first;
     let landing = match landing {
         Some(l) => Some(l),
         None => match super::check_there::to_cloud(state, &t, team, run_id, reason).await {
-            Ok(()) => return true,
+            Ok(()) => return Went::On,
             Err(l) => {
                 first = l;
                 first.as_ref()
@@ -248,14 +272,14 @@ pub(crate) async fn to_cloud(
         },
     };
     let Ok(Some(rec)) = t.run_local(team, run_id).await else {
-        return false;
+        return stopped("the run couldn't be read");
     };
     if !may_move(&rec, reason) {
         info!(
             run_id,
             "Local runs: a person took the run over; it stays with them"
         );
-        return false;
+        return stopped(TAKEN);
     }
     let holder = cloud_holder("worker");
     let sets = [
@@ -270,11 +294,11 @@ pub(crate) async fn to_cloud(
         Ok(Write::Done) => {}
         Ok(Write::Refused) => {
             info!(run_id, "Local runs: someone else moved the run first");
-            return false;
+            return stopped("something else moved the run first");
         }
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the run couldn't be moved to the cloud");
-            return false;
+            return stopped("the run couldn't be moved to the cloud");
         }
     }
     let _ = t
@@ -318,9 +342,12 @@ pub(crate) async fn to_cloud(
         // cloud plans it (`plan_here`).
         RoundKind::Plan => {
             super::plan_here::after_round(state, &t, team, run_id, &rec, reason).await;
-            true
+            Went::On
         }
-        k if is_fix(k) => super::fix_route::to_cloud(state, team, run_id, reason).await,
+        k if is_fix(k) => match super::fix_route::to_cloud(state, team, run_id, reason).await {
+            true => Went::On,
+            false => stopped(NOT_SENT),
+        },
         _ => {
             // A run no machine ever claimed started in the cloud.
             let _ = t.set_origin(team, run_id, Executor::Cloud, "").await;
@@ -339,7 +366,7 @@ async fn continue_run(
     rec: &RunRecord,
     landing: Option<&LandMessage>,
     reason: RouteReason,
-) -> bool {
+) -> Went {
     let ticket: TicketMessage = match t.blob(&Tables::blob_key(team, run_id, 0, "ticket")).await {
         Ok(Some(m)) => m,
         _ => {
@@ -354,7 +381,7 @@ async fn continue_run(
                 "The run couldn't go on in CoderHelm's cloud: what it started from is gone. Start it again from the ticket.",
             )
             .await;
-            return false;
+            return stopped("what the run started from is gone");
         }
     };
     // The work so far: the failed landing's upload, else the round's last
@@ -422,10 +449,10 @@ async fn continue_run(
     )
     .await
     {
-        crate::passes::Handoff::Continued => true,
+        crate::passes::Handoff::Continued => Went::On,
         crate::passes::Handoff::Stopped(reason) => {
             warn!(run_id, reason = %reason, "Local runs: the cloud couldn't go on");
-            false
+            Went::Stopped(reason)
         }
     }
 }

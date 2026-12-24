@@ -219,6 +219,11 @@ async fn work_on_the_runs_branch_is_given_back() {
     assert_eq!(v["push_to"], branch.as_str(), "{v}");
     let (_, again) = start(&state, &tok, "larkspur/checkout#8").await;
     assert_eq!(again["push_to"], branch.as_str(), "{again}");
+    // Their other machine makes no second copy: that one couldn't go back.
+    let (other, _, _) = enrol(&state, "Priya's studio").await;
+    let (s, v2) = start(&state, &other, "larkspur/checkout#8").await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v2}");
+    assert!(v2["message"].as_str().unwrap().contains("Priya's MacBook"));
     let base = v["brief"]["base_sha"].as_str().unwrap();
     let head = super::e2e::github().push(&branch, base, "Keep the postcode");
     let run = v["run_id"].as_str().unwrap().to_string();

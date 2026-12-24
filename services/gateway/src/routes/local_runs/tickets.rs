@@ -1004,7 +1004,18 @@ async fn already(state: &AppState, c: &Caller, key: &str, run_id: &str) -> Respo
     let item = runs_of(state, team, key).await.unwrap_or_default();
     let item = item.iter().find(|i| st(i, "run_id") == run_id);
     if let Some(i) = item {
-        out.push_to = push_to(state, team, &rec, i).await;
+        let (push_to, no_push) = by_branch(state, c, &rec, i).await;
+        if no_push.is_some_and(|n| n.code == "other_machine") {
+            // A second copy could never be given back.
+            let on = match st(i, "runner_machine") {
+                "" => "another machine of yours",
+                name => name,
+            };
+            return no(&format!(
+                "You have {key} already, and its copy is on {on}. Open it there."
+            ));
+        }
+        out.push_to = push_to;
     }
     if item.is_some_and(|i| !st(i, FIELD_STARTED).is_empty()) {
         out.branch = item.map_or("", |i| st(i, "local_branch")).into();
@@ -1027,22 +1038,17 @@ async fn already(state: &AppState, c: &Caller, key: &str, run_id: &str) -> Respo
     ok(out)
 }
 
-/// The branch the run is given back from (`by_branch::push_to`). When that
-/// can't be read now the answer goes without it, and the machine asks again
-/// before it pushes.
-async fn push_to(
+/// The branch the run is given back from, or why there is none
+/// (`by_branch::push_to`). Without one the machine asks again before it
+/// pushes.
+async fn by_branch(
     state: &AppState,
-    team: &str,
+    c: &Caller,
     rec: &common::local_runs::store::RunRecord,
     item: &Item,
-) -> String {
-    match super::by_branch::push_to(state, team, rec, item).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::warn!(run_id = %rec.run_id, error = %e, "A ticket's branch wasn't read");
-            String::new()
-        }
-    }
+) -> (String, Option<runner_api::handed::NoPush>) {
+    let device = Some(c.device.device_id.as_str());
+    super::by_branch::named(state, &c.member.team_id, rec, item, device).await
 }
 
 /// `POST /api/runner/tickets/start`: one run of the ticket, with the person
@@ -1292,7 +1298,7 @@ async fn start_for(
     crate::routes::foryou::person_changed(state, &c.member).await;
     tracing::info!(team_id = %team, run_id = %run_id, "A person started a ticket for themselves");
     let rec = common::local_runs::store::RunRecord::from_item(&item);
-    let push_to = push_to(state, team, &rec, &item).await;
+    let (push_to, _) = by_branch(state, c, &rec, &item).await;
     Ok(ok(StartedWithMe {
         run_id,
         message: format!("{} is yours. CoderHelm leaves it to you.", ticket.key),

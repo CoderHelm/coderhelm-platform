@@ -241,6 +241,7 @@ pub async fn run(
             .ok()
             .and_then(|r| r.item);
         if let Some(ref item) = run_record {
+            given_back_goes_on(state, &msg.team_id, &msg.run_id, item).await;
             run_status = item
                 .get("status")
                 .and_then(|v| v.as_s().ok())
@@ -5247,6 +5248,29 @@ mod graph_tests {
             assert!(tools.iter().any(|t| t.name == name), "{name}");
         }
         assert!(system.contains("graph_callers"));
+    }
+}
+
+/// A run its person gave back goes on with this round once the cloud has
+/// it: nothing sends the round again. Before that this is somebody else's
+/// comment, and the run still has to go on.
+pub(crate) async fn given_back_goes_on(
+    state: &WorkerState,
+    team: &str,
+    run: &str,
+    item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+) {
+    let given = common::local_runs::given::BRANCH;
+    let on_run = |k: &str| item.get(k).and_then(|v| v.as_s().ok());
+    if on_run(given).is_some_and(|b| !b.is_empty())
+        && on_run("executor").is_some_and(|e| e == "cloud")
+    {
+        let none = [(
+            given,
+            aws_sdk_dynamodb::types::AttributeValue::S(String::new()),
+        )];
+        let t = super::local_run::tables(state);
+        let _ = t.set_run(team, run, &none).await;
     }
 }
 
