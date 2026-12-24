@@ -1313,8 +1313,8 @@ fn beside(r: Remote, rx: Receiver<Want>, tell: Tell) {
             }
         }
         if due(last_known, if busy { BUSY } else { IDLE }) {
+            crate::handover::refresh(last_known.is_none());
             last_known = Some(Instant::now());
-            crate::handover::refresh();
             let known = runs::known();
             let ids: Vec<String> = here
                 .iter()

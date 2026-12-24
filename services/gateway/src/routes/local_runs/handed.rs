@@ -347,6 +347,12 @@ pub async fn handed(
             "This run isn't taken over by you now, so there is nothing to hand back.",
         );
     }
+    if req.kind == HandedKind::Stays {
+        // The machine's words, on one line, as long as the page shows.
+        let why = req.note.split_whitespace().collect::<Vec<_>>().join(" ");
+        let why: String = why.chars().filter(|c| !c.is_control()).take(240).collect();
+        return not_taken(&state, &team_id, &rec, &why, Vec::new()).await;
+    }
     if req.kind == HandedKind::Copy
         && field(&state, &team_id, &run_id, "local_handed_device").await != c.device.device_id
     {
@@ -480,7 +486,7 @@ pub async fn handed(
         }
         let name = match req.kind {
             HandedKind::Copy => "handed-copy",
-            HandedKind::GiveBack => "given-back",
+            HandedKind::GiveBack | HandedKind::Stays => "given-back",
         };
         key = Tables::blob_key(&team_id, &run_id, req.round, name);
         let kept = Accepted {
@@ -520,7 +526,7 @@ pub async fn handed(
                 message: "CoderHelm has the work so far; the copy is yours.".into(),
             })
         }
-        HandedKind::GiveBack => {
+        HandedKind::GiveBack | HandedKind::Stays => {
             if over(&rec.status) {
                 let why = "This run has ended, so there is nothing to give back. Nothing was removed: your work is still in the copy";
                 return not_taken(&state, &team_id, &rec, why, vec![push(why.into())]).await;

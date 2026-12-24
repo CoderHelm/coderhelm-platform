@@ -718,11 +718,7 @@ fn daemon_run(once: bool) -> i32 {
             unchecked: crate::unknown::all(),
             suggestions: suggestions.clone(),
             can: can(),
-            handed: crate::handover::waiting()
-                .into_iter()
-                .take(10)
-                .map(|h| h.run_id)
-                .collect(),
+            handed: crate::handover::known_runs().into_iter().take(10).collect(),
             projects: projects.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             notes: notes.clone(),
             folder_access: folder_access.clone(),

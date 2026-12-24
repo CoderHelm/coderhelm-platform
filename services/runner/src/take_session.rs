@@ -158,7 +158,7 @@ fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
         return Outcome::NotOpened("This machine isn't set up for CoderHelm.".into());
     };
     let entry = runs::find(&runs::list(), run_id).unwrap_or_default();
-    let here = handover::mine(run_id).filter(|h| {
+    let here = handover::with_me(&api, &dev, run_id).filter(|h| {
         // A round that began after it is what the person means now.
         Path::new(&h.worktree).is_dir() && !(works(&entry) && entry.started_at > h.at)
     });
