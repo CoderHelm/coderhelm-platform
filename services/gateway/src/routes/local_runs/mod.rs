@@ -102,6 +102,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "/runner/runs/:run_id/takeover",
         "handed::runner_takeover",
     ),
+    (
+        "GET",
+        "/runner/runs/:run_id/takeover",
+        "handed::runner_whose",
+    ),
     ("POST", "/runner/runs/:run_id/move", "move_run::runner_move"),
     ("POST", "/runner/runs/:run_id/handed", "handed::handed"),
     ("GET", "/runner/team-runs", "steer::team_runs"),

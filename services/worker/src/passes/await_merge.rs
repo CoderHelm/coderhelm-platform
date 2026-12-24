@@ -1707,6 +1707,7 @@ async fn evaluate(
         owner,
         repo,
         cfg: &cfg,
+        keep: String::new(),
     };
     match super::dead_base::gate(&stack, &pr).await? {
         super::dead_base::Gate::Live => {}
