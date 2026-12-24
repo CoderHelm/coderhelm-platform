@@ -108,6 +108,37 @@ pub struct NoPush {
     pub message: String,
 }
 
+/// `POST /api/runner/runs/{run_id}/takeover`. Sent without a body it reads
+/// as this with nothing set.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct TakeoverPost {
+    /// This machine makes a copy for the person when no other keeps one.
+    /// The run page's give-back then asks this machine for it.
+    #[serde(default)]
+    pub keeps_copy: bool,
+}
+
+/// `GET /api/runner/runs/{run_id}/takeover`: whose a run is now. Asking
+/// changes nothing. A server that has no such route answers 404 or 405.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct TakeoverStatus {
+    /// `yours`: the machine's person has it. `given_back`: they had it, and
+    /// it went on. `someone_else`: another person has it. `ended`: nothing
+    /// goes on with it. `not_taken`: nobody has it. Read any other word as
+    /// not yours.
+    pub whose: String,
+    /// As [`TakeoverAnswer::push_to`]; only while it is `yours`.
+    #[serde(default)]
+    pub push_to: String,
+    /// As [`TakeoverAnswer::no_push`]; only while it is `yours`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_push: Option<NoPush>,
+    /// One sentence for the person.
+    pub message: String,
+}
+
 /// `POST /api/runner/runs/{run_id}/takeover` (and the person's own route):
 /// what the person now holds.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -122,6 +153,9 @@ pub struct TakeoverAnswer {
     pub pull_request: String,
     #[serde(default)]
     pub base_sha: String,
+    /// The run's round, for [`HandedPost::round`] of a copy made now.
+    #[serde(default)]
+    pub round: u32,
     /// The branch the person's work goes on before a give-back
     /// ([`HandedPost::pushed`]). Empty: this run can't be given back that
     /// way ([`Self::no_push`] says why), and with changes it stays with the
