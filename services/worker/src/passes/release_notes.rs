@@ -422,6 +422,31 @@ async fn jira_summaries(
         .unwrap_or_default()
 }
 
+/// A ticket's summary and description through the Jira app, `None` when it
+/// isn't connected or doesn't answer.
+pub(crate) async fn jira_ticket(
+    state: &WorkerState,
+    team_id: &str,
+    key: &str,
+) -> Option<(String, String)> {
+    let (url, secret) = forge_trigger(state, team_id, "get_issues_url").await?;
+    let body: Value = state
+        .http
+        .post(&url)
+        .json(&json!({ "forge_secret": secret, "keys": [key] }))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let i = body["issues"].as_array()?.first()?;
+    Some((
+        i["summary"].as_str()?.to_string(),
+        i["description"].as_str().unwrap_or("").to_string(),
+    ))
+}
+
 /// A registered Forge web trigger URL (by field) + the shared secret.
 /// What release notes say when nothing can publish to Confluence.
 pub const CONFLUENCE_NOT_CONNECTED: &str = "Confluence publishing needs the Confluence part of the Atlassian connection with an API token: Settings, Integrations, Atlassian, Confluence, Use an API token. The account needs edit access under the parent page.";

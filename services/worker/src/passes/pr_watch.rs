@@ -1560,6 +1560,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
         }
     }
     let open = seen.open;
+    let head = seen.head.clone();
     let probe = match kept {
         // Unchanged: the probe stands as it is.
         Some(_) => None,
@@ -1577,6 +1578,9 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
     };
     // The description's top line says what the pull request waits on:
     // rebuilt when that changed.
+    if open {
+        super::ui_proof_expo::queue_due(state, c, &head).await;
+    }
     let was = c.waiting_line(Standing::from_json(&c.standing).as_ref());
     let now = c.waiting_line(Some(&s));
     record_look(state, c, Some(&s), probe.as_deref()).await;

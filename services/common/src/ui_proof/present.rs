@@ -367,8 +367,14 @@ pub fn check_body(st: &State, run_url: &str) -> Value {
             "summary": summary(st, run_url),
         },
     });
-    if let Some(u) = https(run_url) {
-        b["details_url"] = json!(u);
+    match https(run_url) {
+        Some(u) => b["details_url"] = json!(u),
+        // No run page (a person's pull request): the frames are read here.
+        None => {
+            if let Some(t) = block(st, "") {
+                b["output"]["text"] = json!(t);
+            }
+        }
     }
     b
 }

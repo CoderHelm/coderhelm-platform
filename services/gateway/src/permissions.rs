@@ -807,6 +807,10 @@ pub const CAPABILITIES: &[Capability] = &[
             "preview_access::get",
             "preview_access::put",
             "preview_access::delete",
+            // Its UI proof on a simulator (see routes::expo_proof).
+            "expo_proof::get",
+            "expo_proof::put",
+            "expo_proof::delete",
             // The staging-only CMS write connection (see routes::staging_cms).
             "staging_cms::get",
             "staging_cms::put",
