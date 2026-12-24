@@ -458,6 +458,7 @@ fn the_one_run_guards_never_cancel_the_sibling() {
         status: Some("running".into()),
         idle_hours: 0,
         claim_secs: 30,
+        with_person: false,
     };
     assert_eq!(one_run::decide("r2", Some(&live)), Claim::Held("r1".into()));
     // The pair's second attempt does not take that path: it is admitted by

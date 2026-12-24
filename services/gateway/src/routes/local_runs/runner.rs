@@ -1817,7 +1817,7 @@ pub async fn claim(
     })
 }
 
-async fn mint_read_token(
+pub(super) async fn mint_read_token(
     state: &AppState,
     installation_id: u64,
     body: &common::hybrid::broker::MintBody,

@@ -94,6 +94,7 @@ impl Claims {
             status: runs.get(run.as_str()).map(|s| s.to_string()),
             idle_hours: 0,
             claim_secs: 5,
+            with_person: false,
         })
     }
 }

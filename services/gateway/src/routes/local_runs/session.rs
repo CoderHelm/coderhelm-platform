@@ -95,7 +95,7 @@ pub(super) async fn team_installation(state: &AppState, team: &str) -> Option<u6
 
 /// GitHub's answer to a GET: its status and body (JSON when it is JSON,
 /// else the text as a string).
-async fn gh_get(
+pub(super) async fn gh_get(
     state: &AppState,
     token: &str,
     path: &str,
@@ -936,6 +936,45 @@ pub const TAKEABLE: [&str; 5] = [
     common::run_status::NEEDS_INPUT,
 ];
 
+/// The run waits on the person who has it: `head` in a few words, `more` in
+/// a sentence. Only while the run hasn't ended.
+pub(super) async fn person_has_it(
+    state: &AppState,
+    team: &str,
+    run_id: &str,
+    head: &str,
+    more: &str,
+    pr_url: &str,
+) -> Result<(), String> {
+    use common::run_wait::NeedsInput;
+    let wait = common::run_wait::WaitingOn::action(head, more, pr_url)
+        .ok_or("no words for what the run waits for")?;
+    let why = common::handback::HandBack::new(common::handback::HumanOnly::PersonAction, head)
+        .unwrap_or_else(|| {
+            common::handback::HandBack::of(common::handback::HumanOnly::PersonAction)
+        });
+    let q = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", s(team))
+        .key("run_id", s(run_id))
+        .update_expression("SET #s = :s, status_run_id = :sri, waiting_on = :wo, updated_at = :t")
+        .condition_expression("(#s = :p0 OR #s = :p1 OR #s = :p2 OR #s = :p3 OR #s = :p4)")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
+        .expression_attribute_values(":p0", s(TAKEABLE[0]))
+        .expression_attribute_values(":p1", s(TAKEABLE[1]))
+        .expression_attribute_values(":p2", s(TAKEABLE[2]))
+        .expression_attribute_values(":p3", s(TAKEABLE[3]))
+        .expression_attribute_values(":p4", s(TAKEABLE[4]));
+    q.needs_input(run_id, &wait, &why)
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())
+}
+
 /// `POST /api/runs/{run_id}/local/takeover`.
 #[utoipa::path(post, path = "/api/runs/{run_id}/local/takeover", tag = "Local runs",
     params(("run_id" = String, Path)),
@@ -1065,38 +1104,17 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Respo
     }
     // The run waits on the person who took it over.
     let pr_url = gs("pr_url");
-    let wait = common::run_wait::WaitingOn::action(
+    let waits = person_has_it(
+        state,
+        &team,
+        &run_id,
         &format!("{who} took over"),
         &format!("{who} is finishing this in their own session. Hand it back to CoderHelm when you want it to carry on."),
         &pr_url,
-    );
-    let why = common::handback::HandBack::new(
-        common::handback::HumanOnly::PersonAction,
-        &format!("{who} took over"),
     )
-    .unwrap_or_else(|| common::handback::HandBack::of(common::handback::HumanOnly::PersonAction));
-    if let Some(wait) = wait {
-        use common::run_wait::NeedsInput;
-        let q = state
-            .dynamo
-            .update_item()
-            .table_name(&state.config.runs_table_name)
-            .key("team_id", s(&team))
-            .key("run_id", s(&run_id))
-            .update_expression(
-                "SET #s = :s, status_run_id = :sri, waiting_on = :wo, updated_at = :t",
-            )
-            .condition_expression("(#s = :p0 OR #s = :p1 OR #s = :p2 OR #s = :p3 OR #s = :p4)")
-            .expression_attribute_names("#s", "status")
-            .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
-            .expression_attribute_values(":p0", s(TAKEABLE[0]))
-            .expression_attribute_values(":p1", s(TAKEABLE[1]))
-            .expression_attribute_values(":p2", s(TAKEABLE[2]))
-            .expression_attribute_values(":p3", s(TAKEABLE[3]))
-            .expression_attribute_values(":p4", s(TAKEABLE[4]));
-        if let Err(e) = q.needs_input(&run_id, &wait, &why).send().await {
-            tracing::warn!(run_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "A taken-over run's wait wasn't written");
-        }
+    .await;
+    if let Err(e) = waits {
+        tracing::warn!(run_id, error = %e, "A taken-over run's wait wasn't written");
     }
     t.audit(
         &team,

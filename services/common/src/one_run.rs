@@ -123,14 +123,20 @@ pub struct Holder {
     pub idle_hours: i64,
     /// Seconds since the claim was taken.
     pub claim_secs: i64,
+    /// A person works on the ticket themselves: they took its run over, or
+    /// started it as theirs (`local_state` is `taken_over`).
+    pub with_person: bool,
 }
 
 impl Holder {
     /// Whether the holder is still working the ticket: the same bounds as
     /// the run start's duplicate check, so a run that died can't hold a
-    /// ticket forever.
+    /// ticket forever. One a person works on themselves holds it for as
+    /// long as it waits on them: a second run would write the same change
+    /// beside theirs.
     pub fn live(&self) -> bool {
         match self.status.as_deref() {
+            Some(crate::run_status::NEEDS_INPUT) if self.with_person => true,
             None => self.claim_secs < STARTING_SECS,
             Some("running" | "queued") => self.idle_hours < 2,
             Some("awaiting_ci") => self.idle_hours < 26,
@@ -279,6 +285,7 @@ mod tests {
             status: status.map(str::to_string),
             idle_hours,
             claim_secs,
+            with_person: false,
         };
         assert_eq!(decide("R2", None), Claim::Take);
         assert_eq!(decide("R1", Some(&h(Some("running"), 0, 9))), Claim::Take);
@@ -307,5 +314,33 @@ mod tests {
                 "{ended:?}"
             );
         }
+    }
+    #[test]
+    fn a_ticket_a_person_works_on_is_held_until_they_are_done() {
+        let h = |status: &str| Holder {
+            run_id: "R1".into(),
+            status: Some(status.into()),
+            idle_hours: 400,
+            claim_secs: 2_000_000,
+            with_person: true,
+        };
+        // However long it takes them.
+        assert_eq!(
+            decide("R2", Some(&h("needs_input"))),
+            Claim::Held("R1".into())
+        );
+        for over in ["cancelled", "failed", "completed", "retried"] {
+            assert_eq!(
+                decide("R2", Some(&h(over))),
+                Claim::TakeOver("R1".into()),
+                "{over}"
+            );
+        }
+        // A question nobody answered holds nothing, as before.
+        let asks = Holder {
+            with_person: false,
+            ..h("needs_input")
+        };
+        assert_eq!(decide("R2", Some(&asks)), Claim::TakeOver("R1".into()));
     }
 }

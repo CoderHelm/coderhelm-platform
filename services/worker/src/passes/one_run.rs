@@ -3,6 +3,7 @@
 
 use aws_sdk_dynamodb::types::AttributeValue;
 use common::one_run::{self, Claim, Holder};
+use common::one_run_store::{with_person, ClaimTable};
 use common::run_ending::EndWrite;
 use tracing::{info, warn};
 
@@ -58,88 +59,17 @@ pub async fn ticket_key(state: &WorkerState, msg: &TicketMessage) -> String {
     )
 }
 
-async fn holder(state: &WorkerState, team_id: &str, sk: &str) -> Option<Holder> {
-    let item = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.teams_table_name)
-        .key("team_id", s(team_id))
-        .key("sk", s(sk))
-        .send()
-        .await
-        .ok()?
-        .item?;
-    let get = |i: &std::collections::HashMap<String, AttributeValue>, k: &str| {
-        i.get(k)
-            .and_then(|v| v.as_s().ok())
-            .cloned()
-            .unwrap_or_default()
-    };
-    let run_id = get(&item, "run_id");
-    let now = chrono::Utc::now();
-    let age = |t: &str| {
-        chrono::DateTime::parse_from_rfc3339(t)
-            .ok()
-            .map(|t| now.signed_duration_since(t))
-    };
-    let claim_secs = age(&get(&item, "claimed_at")).map_or(i64::MAX, |d| d.num_seconds());
-    let run = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", s(team_id))
-        .key("run_id", s(&run_id))
-        .projection_expression("#s, updated_at")
-        .expression_attribute_names("#s", "status")
-        .send()
-        .await
-        .ok()
-        .and_then(|r| r.item);
-    Some(Holder {
-        status: run.as_ref().map(|r| get(r, "status")),
-        idle_hours: run
-            .as_ref()
-            .and_then(|r| age(&get(r, "updated_at")))
-            .map_or(i64::MAX, |d| d.num_hours()),
-        claim_secs,
-        run_id,
-    })
+fn claims(state: &WorkerState) -> ClaimTable<'_> {
+    ClaimTable {
+        dynamo: &state.dynamo,
+        teams: &state.config.teams_table_name,
+        runs: &state.config.runs_table_name,
+    }
 }
 
-/// Writes the claim: new, or over `from` (a run that ended). False when
-/// another writer got there first.
-async fn write(
-    state: &WorkerState,
-    team_id: &str,
-    sk: &str,
-    run_id: &str,
-    from: Option<&str>,
-) -> Result<bool, String> {
-    let put = state
-        .dynamo
-        .put_item()
-        .table_name(&state.config.teams_table_name)
-        .item("team_id", s(team_id))
-        .item("sk", s(sk))
-        .item("run_id", s(run_id))
-        .item("claimed_at", s(&chrono::Utc::now().to_rfc3339()));
-    let put = match from {
-        None => put.condition_expression("attribute_not_exists(sk) OR run_id = :me"),
-        Some(old) => put
-            .condition_expression("run_id = :old OR run_id = :me")
-            .expression_attribute_values(":old", s(old)),
-    }
-    .expression_attribute_values(":me", s(run_id));
-    match put.send().await {
-        Ok(_) => Ok(true),
-        Err(e)
-            if e.as_service_error()
-                .is_some_and(|x| x.is_conditional_check_failed_exception()) =>
-        {
-            Ok(false)
-        }
-        Err(e) => Err(aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string()),
-    }
+/// The claim's holder; one that couldn't be read is nobody, like before.
+async fn holder(state: &WorkerState, team_id: &str, sk: &str) -> Option<Holder> {
+    claims(state).holder(team_id, sk).await.ok().flatten()
 }
 
 /// Takes the ticket's claim for fresh run `run_id`. `Err(run)` when a live
@@ -155,7 +85,10 @@ pub async fn claim(state: &WorkerState, msg: &TicketMessage, run_id: &str) -> Re
     let mut from: Option<String> = None;
     // A lost race is read again once; past that the live holder decides.
     for _ in 0..3 {
-        match write(state, &msg.team_id, &sk, run_id, from.as_deref()).await {
+        match claims(state)
+            .write(&msg.team_id, &sk, run_id, from.as_deref())
+            .await
+        {
             Ok(true) => {
                 info!(run_id, ticket = %key, "The run holds its ticket");
                 end_earlier_waits(state, msg, run_id).await;
@@ -200,7 +133,7 @@ async fn end_earlier_waits(state: &WorkerState, msg: &TicketMessage, run_id: &st
         .table_name(&state.config.runs_table_name)
         .index_name("ticket-index")
         .key_condition_expression("team_id = :tid AND ticket_id = :ticket")
-        .projection_expression("run_id, #s, repo")
+        .projection_expression("run_id, #s, repo, local_state")
         .expression_attribute_names("#s", "status")
         .expression_attribute_values(":tid", s(&msg.team_id))
         .expression_attribute_values(":ticket", s(&msg.ticket_id))
@@ -221,6 +154,8 @@ async fn end_earlier_waits(state: &WorkerState, msg: &TicketMessage, run_id: &st
     };
     let runs: Vec<(String, String, String)> = items
         .iter()
+        // One a person works on themselves is never ended from here.
+        .filter(|i| !with_person(i))
         .map(|i| (get(i, "run_id"), get(i, "status"), get(i, "repo")))
         .collect();
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
@@ -303,6 +238,7 @@ pub async fn live_run(state: &WorkerState, team_id: &str, key: &str, repo: &str)
             status: get("status"),
             idle_hours,
             claim_secs: i64::MAX,
+            with_person: with_person(item),
         };
         h.live().then_some(h.run_id)
     })

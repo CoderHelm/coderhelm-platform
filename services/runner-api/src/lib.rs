@@ -75,6 +75,7 @@ pub mod setup;
 pub mod steer;
 pub mod summary;
 pub mod team_work;
+pub mod tickets;
 pub mod unchecked;
 pub mod upload;
 pub mod usage;

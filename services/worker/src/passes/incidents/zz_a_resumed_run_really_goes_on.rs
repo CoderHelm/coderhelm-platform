@@ -149,6 +149,7 @@ fn a_ticket_that_went_on_to_a_later_run_is_not_built_twice() {
         status: status.map(str::to_string),
         idle_hours: 300,
         claim_secs: 1_000_000,
+        with_person: false,
     };
     assert!(passed_on("run-1", Some(&holder("run-2", Some("merged")))));
     assert!(!passed_on("run-1", Some(&holder("run-1", Some("failed")))));

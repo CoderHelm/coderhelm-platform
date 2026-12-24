@@ -320,6 +320,10 @@ pub fn run_override(
 /// The run record's field for the ticket's assignee as a member, as the
 /// run started.
 pub const FIELD_ASSIGNEE: &str = "route_assignee";
+/// The run record's field for the person who started the run to work on it
+/// themselves: nothing of CoderHelm's ran before them, and the run's
+/// `local_branch` is its branch from the first moment.
+pub const FIELD_PERSON_STARTED: &str = "local_started_by_person";
 /// The run record's field for [`crate::messages::TicketMessage::assignee_link`].
 pub const FIELD_ASSIGNEE_LINK: &str = "route_assignee_link";
 /// The run record's field for the give's one-off route.
