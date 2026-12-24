@@ -107,7 +107,7 @@ pub fn here() -> &'static str {
     }
 }
 
-fn spin(tick: usize, p: &Paint) -> &'static str {
+pub fn spin(tick: usize, p: &Paint) -> &'static str {
     p.sym(SPIN[tick % SPIN.len()], SPIN_ASCII[tick % SPIN.len()])
 }
 
@@ -226,7 +226,13 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
     let Some(r) = r else {
         return v;
     };
+    // Its code can come here: from the round here, or from its branch.
+    let mine = r.place == "here" && !r.queued;
     match (r.group, r.state.as_str()) {
+        (Group::WithYou, _) => {
+            v.extend([("t", "open Claude again"), ("g", "give back")]);
+            v.extend([("enter", "look inside"), ("o", "web page")]);
+        }
         (Group::NeedsYou, "awaiting_start") => {
             v.extend([("y", "start it"), ("enter", "look inside")]);
             v.extend([("m", "move"), ("x", "cancel"), ("o", "web page")]);
@@ -248,7 +254,11 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
             v.extend([("t", "take over"), ("x", "cancel"), ("o", "open")]);
         }
         (Group::NeedsYou, _) => {
-            v.extend([("s", "answer"), ("enter", "look inside"), ("o", "web page")]);
+            v.extend([("s", "answer"), ("enter", "look inside")]);
+            if mine {
+                v.push(("t", "take over"));
+            }
+            v.push(("o", "web page"));
             if r.runs > 1 {
                 v.push(("e", "earlier runs"));
             }
@@ -286,6 +296,9 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
                 v.push(("r", "try again"));
             }
             if r.status == "running" {
+                if mine {
+                    v.push(("t", "take over"));
+                }
                 v.push(("x", "cancel"));
             }
         }
@@ -582,6 +595,35 @@ fn working(r: &Row, on: bool, tw: usize, repo: &str, g: &Page) -> Vec<Line> {
         out.extend(g.peek.iter().map(|l| bar.clone().join(l.clone())));
     }
     out
+}
+
+/// A run the person has: what they changed, since when, and the way back in
+/// and out.
+fn with_you(r: &Row, on: bool, tw: usize, g: &Page) -> Vec<Line> {
+    let (w, p) = (g.inner(), &g.p);
+    let says = &r.said.words;
+    let head = mark(on, p)
+        .join(name(r, tw, w.saturating_sub(width(says) + 3), on, p))
+        .right(Line::new().text(says), w);
+    let since = |f: &str| {
+        chrono::DateTime::from_timestamp(r.at, 0)
+            .map(|t| t.with_timezone(&chrono::Local).format(f).to_string())
+            .unwrap_or_default()
+    };
+    let at = if g.now - r.at < 12 * 3600 {
+        since("%H:%M")
+    } else {
+        since("%b %-d, %H:%M")
+    };
+    let keys: Vec<Hint> = keys_for(Some(r), g.asks).into_iter().take(2).collect();
+    let keys = hints(&keys, &[], w / 2 + 8);
+    let lead = mark(on, p)
+        .text("  ")
+        .dim(format!("In your copy since {at}"));
+    if lead.width() + keys.width() + 2 <= w {
+        return vec![head, lead.right(keys, w)];
+    }
+    vec![head, lead, mark(on, p).text(" ").join(keys)]
 }
 
 fn waiting(r: &Row, on: bool, tw: usize, g: &Page) -> Vec<Line> {
@@ -940,6 +982,7 @@ fn idle(g: &Page) -> Vec<Line> {
     let ready = machine_state(g.status, g.now).0 == Tone::Good;
     let of = |f: &dyn Fn(&Row) -> bool| g.rows.iter().filter(|r| !r.earlier && f(r)).count();
     let asks = of(&|r| r.group == Group::NeedsYou);
+    let yours = of(&|r| r.group == Group::WithYou);
     let queued = of(&|r| r.queued);
     let open: Vec<&Row> = g
         .rows
@@ -952,6 +995,9 @@ fn idle(g: &Page) -> Vec<Line> {
         })
         .collect();
     let mut waits = Vec::new();
+    if yours > 0 {
+        waits.push(some(yours, "ticket is with you", "tickets are with you"));
+    }
     if asks > 0 {
         waits.push(some(asks, "ticket needs you", "tickets need you"));
     }
@@ -1017,6 +1063,7 @@ fn list_body(g: &Page) -> (Vec<Line>, Vec<(usize, usize)>) {
     let ends: Vec<&Row> = g.rows.iter().filter(|r| r.group == Group::Recent).collect();
     let cols = (!ends.is_empty()).then(|| columns(&ends, tw, w, Say::Result, g.now, &names));
     let section = |r: &Row| match r.group {
+        Group::WithYou => ("With you", Tone::Run),
         Group::NeedsYou => ("Needs you", Tone::Need),
         Group::Working if r.queued => ("Queued", Tone::Dim),
         Group::Working => ("Running", Tone::Run),
@@ -1047,6 +1094,7 @@ fn list_body(g: &Page) -> (Vec<Line>, Vec<(usize, usize)>) {
         let from = out.len();
         match (r.group, &cols) {
             (Group::Working, _) => out.extend(working(r, on, tw, &names(&r.repo), g)),
+            (Group::WithYou, _) => out.extend(with_you(r, on, tw, g)),
             (Group::NeedsYou, _) => out.extend(waiting(r, on, tw, g)),
             (Group::Recent, Some(c)) => {
                 out.push(ended(r, on, c, g.now, &names, p));
@@ -2030,7 +2078,8 @@ pub const HELP: [(&str, &[Hint]); 3] = [
             ),
             ("i", "interrupt it: it stops where it is and waits for you"),
             ("c", "after an interrupt: go on without a message"),
-            ("t", "take it over: its copy opens here for you"),
+            ("t", "take it over: it opens in your own Claude Code"),
+            ("g", "give one that is with you back to CoderHelm"),
             ("x", "cancel it; it asks first and says what that does"),
             ("r", "try a run again that failed or was cancelled"),
             ("d", "what it changed so far"),

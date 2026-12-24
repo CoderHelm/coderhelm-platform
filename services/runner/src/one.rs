@@ -149,7 +149,7 @@ fn over(r: &Row, for_needs: bool) -> Option<i32> {
     let ended =
         r.group == Group::Recent && !matches!(r.status.as_str(), "running" | "pending" | "queued");
     match r.group {
-        Group::NeedsYou if for_needs => Some(0),
+        Group::NeedsYou | Group::WithYou if for_needs => Some(0),
         _ if ended && for_needs => Some(1),
         _ if ended => {
             let good = !matches!(r.said.tone, Tone::Bad)

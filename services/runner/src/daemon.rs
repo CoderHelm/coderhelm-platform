@@ -667,6 +667,7 @@ fn daemon_run(once: bool) -> i32 {
             let busy = projects_busy.clone();
             std::thread::spawn(move || {
                 crate::project::sweep_copies(&held_ids);
+                crate::give::sweep();
                 let found = crate::project::inventory_with(&repos, &look_for, &chosen, false);
                 crate::project::LocalState {
                     found: found.clone(),
