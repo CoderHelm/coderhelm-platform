@@ -2282,8 +2282,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         cleanup(&worktree);
         return end;
     }
-    // A plan round: the plan goes back, nothing uploads, nothing is
-    // reviewed; the round finishes and its worktrees go.
+    // A plan round: the team's plan reviewers read it, it goes back with
+    // what they said, nothing uploads; the round finishes and its worktrees
+    // go.
     if plan_round {
         end.upload = None;
         if end.outcome == Outcome::Done {
@@ -2291,6 +2292,41 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             if text.trim().is_empty() {
                 end = End::new(Outcome::Failed, "R-NO-PLAN", None);
             } else {
+                let ask = b.plan_prompt.as_ref();
+                let ask = ask.map_or(&[][..], |p| p.reviewers.as_slice());
+                let mut reviews = Vec::new();
+                if !ask.is_empty() && crate::plan_review::reviewable(&text) {
+                    let names: Vec<&str> = ask.iter().map(|r| r.name.as_str()).collect();
+                    crate::runlog::write(
+                        &c.run_id,
+                        "plan",
+                        &format!("Your team's reviewers read the plan: {}", names.join(", ")),
+                    );
+                    shared.alive.store(true, Ordering::SeqCst);
+                    let stop = || shared.current().is_some();
+                    let rc = review::ReviewCtx {
+                        claude: &program,
+                        runner_bin: &ctx.runner_bin,
+                        run_id: &c.run_id,
+                        // The folder that holds every copy, as the planner had it.
+                        worktree: &prof.worktree,
+                        run_dir: &run_dir,
+                        prof: &prof,
+                        settings_file: &settings_file,
+                        env: profile::claude_env(&ctx.cfg),
+                        brief: b,
+                        stop: &stop,
+                        low_priority: ctx.person.low_priority,
+                    };
+                    let mut tokens = stream::Parser::new(&worktree, &home::user_home());
+                    let minutes = (started.elapsed().as_secs() / 60) as u32;
+                    reviews = crate::plan_review::run(&rc, ask, &text, &mut |l: &str| {
+                        for item in tokens.feed(l, minutes) {
+                            ob.push(item.summary, item.urgent);
+                        }
+                    });
+                    shared.alive.store(false, Ordering::SeqCst);
+                }
                 let sub = runner_api::plan_here::PlanSubmit {
                     round: c.round,
                     epoch: shared.epoch.load(Ordering::SeqCst),
@@ -2300,6 +2336,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                         .map(|l| l.label.clone())
                         .unwrap_or_default(),
                     model: parser.model.clone(),
+                    reviews,
                 };
                 let mut sent = Err(ApiError::Net(String::new()));
                 for i in 0..3 {
