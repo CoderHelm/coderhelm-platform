@@ -1925,6 +1925,29 @@ impl Replay {
             .count()
     }
 
+    /// The looks at a given-back run queued since the queue held `from`.
+    fn looks_queued(&self, from: usize) -> usize {
+        let look = |b: &String| {
+            let v: Value = serde_json::from_str(b).unwrap_or(Value::Null);
+            v["type"] == json!("LocalTick") && v["tick"]["what"] == json!("given_back")
+        };
+        self.aws.store.sent()[from..]
+            .iter()
+            .filter(|b| look(b))
+            .count()
+    }
+
+    /// `m` as the queue delivers it: whether it is done with (an event that
+    /// fails is delivered again), and the AWS stand-in after it.
+    async fn delivered(self, m: &WorkerMessage) -> (bool, crate::fake_aws::Fake) {
+        let event = json!({"Records": [{"body": serde_json::to_string(m).unwrap()}]});
+        let event = serde_json::from_value(event).unwrap();
+        let event = lambda_runtime::LambdaEvent::new(event, lambda_runtime::Context::default());
+        let Replay { state, aws, .. } = self;
+        let done = crate::handle_sqs(Arc::new(state), event).await.is_ok();
+        (done, aws)
+    }
+
     /// The run's own branches: the base isn't one.
     fn branches(&self) -> Vec<String> {
         let g = self.git.lock().unwrap();
@@ -2278,12 +2301,69 @@ fn comments_come_after_the_given_back_step() {
             let sets = [("status", text(ends))];
             r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
             let queue = std::mem::take(&mut r.state.config.feedback_queue_url);
-            assert!(tick::run(&r.state, r.given()).await.is_err(), "{ends}");
+            // Refused by the queue: it stays, and is looked at again.
+            let looks = r.looks_queued(sent);
+            tick::run(&r.state, r.given()).await.unwrap();
+            assert_eq!(r.looks_queued(sent), looks + 1, "{ends}");
+            assert_eq!(reviews_sent(&r, sent), Vec::<u64>::new(), "{ends}");
             r.state.config.feedback_queue_url = queue;
             tick::run(&r.state, r.given()).await.unwrap();
             assert_eq!(reviews_sent(&r, sent), [2, 3], "{ends}");
             tick::run(&r.state, r.given()).await.unwrap();
             assert_eq!(reviews_sent(&r, sent), [2, 3], "{ends}: once");
+        }
+    });
+}
+
+/// The run can't be read while its person has it. Whatever comes for it is
+/// sent again, and when the queue refuses that too, the event fails, so the
+/// message is delivered again. Nothing about it is written on the run.
+#[test]
+fn a_message_for_a_run_nobody_can_read_comes_again() {
+    fn message(r: &Replay, kind: &str) -> WorkerMessage {
+        match kind {
+            "ticket" => {
+                let mut m = r.ticket(Some(ANA));
+                m.continuation_run_id = Some(r.run.clone());
+                m.continuation = 1;
+                WorkerMessage::Ticket(m)
+            }
+            "feedback" => WorkerMessage::Feedback(comment_on(r, 2)),
+            _ => WorkerMessage::LocalTick(r.given()),
+        }
+    }
+    deep(|| async {
+        for kind in ["ticket", "feedback", "LocalTick"] {
+            for refused in [false, true] {
+                let mut r = Replay::new().await;
+                r.given_back_by_branch(NOTED).await;
+                let sets = [
+                    ("local_state", text("taken_over")),
+                    ("status", text("needs_input")),
+                ];
+                r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+                let m = message(&r, kind);
+                let (run, before) = (r.run.clone(), r.row());
+                let sent = r.aws.store.sent().len();
+                r.aws.store.fail_reads("runs", TEAM);
+                if refused {
+                    r.state.config.ticket_queue_url = String::new();
+                    r.state.config.feedback_queue_url = String::new();
+                }
+                let (done, aws) = r.delivered(&m).await;
+                assert_eq!(done, !refused, "{kind}");
+                let again = aws.store.sent()[sent..]
+                    .iter()
+                    .filter_map(|b| serde_json::from_str::<Value>(b).ok())
+                    .filter(|v| v["type"] == json!(kind))
+                    .count();
+                assert_eq!(again, usize::from(!refused), "{kind}");
+                let rows = aws.store.rows("runs");
+                let after = rows.iter().find(|r| r["run_id"] == json!(run)).unwrap();
+                for k in ["status", "local_state", "error_message", "error"] {
+                    assert_eq!(after[k], before[k], "{kind}: {k}");
+                }
+            }
         }
     });
 }

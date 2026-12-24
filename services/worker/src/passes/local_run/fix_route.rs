@@ -21,6 +21,7 @@ use super::fix_brief::{self, FixSource};
 use super::{n, s, tables};
 use crate::clients::github::GitHubClient;
 use crate::models::{TicketMessage, WorkerMessage};
+use crate::passes::comes_back::NotKept;
 use crate::WorkerState;
 
 /// The longest CI log a brief carries.
@@ -198,7 +199,7 @@ pub(crate) async fn route_round(
     let team = &ticket.team_id;
     // The run is its person's: nothing takes it from them, whatever machine
     // or cloud the round would go to.
-    if hold(state, team, run_id, again).await {
+    if held(state, team, run_id, again).await {
         return Routed::Busy;
     }
     // A round a machine gave back (or the person sent to the cloud) runs
@@ -604,7 +605,7 @@ pub(crate) async fn route_round(
     .await
     {
         // The person took the run over while the round was made.
-        if hold(state, team, run_id, again).await {
+        if held(state, team, run_id, again).await {
             return Routed::Busy;
         }
         warn!(run_id, error = %e, "Local runs: the fix round wasn't offered; the cloud runs it");
@@ -780,7 +781,7 @@ pub(crate) async fn hold(
     team: &str,
     run_id: &str,
     again: &WorkerMessage,
-) -> Result<bool, String> {
+) -> Result<bool, NotKept> {
     let t = tables(state);
     let (rec, who) = match t.run_local(team, run_id).await {
         Ok(rec) => match rec.and_then(|r| person_with(&r).map(|who| (r, who))) {
@@ -823,13 +824,30 @@ pub(crate) async fn hold(
     Ok(true)
 }
 
-/// Queues the message again. An error when the queue doesn't take it: then
-/// the one being worked on stays and is tried again.
-async fn comes_again(state: &WorkerState, m: &WorkerMessage, secs: i32) -> Result<bool, String> {
-    let m = serde_json::to_value(m).map_err(|e| e.to_string())?;
-    match resend(state, &m, secs).await {
+/// [`hold`] where a round is routed. A message nobody could keep comes again
+/// by itself (`comes_back`), so its round doesn't start here either.
+async fn held(state: &WorkerState, team: &str, run_id: &str, again: &WorkerMessage) -> bool {
+    match hold(state, team, run_id, again).await {
+        Ok(held) => held,
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: the round doesn't start");
+            true
+        }
+    }
+}
+
+/// Queues the message again. When the queue refuses it, the message being
+/// handled fails and its own queue delivers it again (`comes_back`).
+async fn comes_again(state: &WorkerState, m: &WorkerMessage, secs: i32) -> Result<bool, NotKept> {
+    let sent = match serde_json::to_value(m) {
+        Ok(m) => resend(state, &m, secs).await,
+        Err(_) => false,
+    };
+    match sent {
         true => Ok(true),
-        false => Err("a message for a person's run couldn't be kept".into()),
+        false => Err(NotKept::new(
+            "a message for a person's run couldn't be kept",
+        )),
     }
 }
 
@@ -988,22 +1006,26 @@ pub(crate) async fn release_waiting(
     release_next(state, team, run_id).await
 }
 
-/// [`release_waiting`], tried again by itself when it fails.
+/// [`release_waiting`], tried again by itself when it fails: by another
+/// look, or by the message being handled when that isn't queued either.
 pub(crate) async fn release_or_later(state: &WorkerState, team: &str, run_id: &str, round: u32) {
     if let Err(e) = release_waiting(state, team, run_id).await {
         warn!(run_id, error = %e, "Local runs: what waited for the run comes later");
-        look_again(state, team, run_id, round, 60).await;
+        look_soon(state, team, run_id, round).await;
+    }
+}
+
+/// Another look in a minute. When it can't be queued, the message being
+/// handled comes again instead (`comes_back`).
+pub(crate) async fn look_soon(state: &WorkerState, team: &str, run_id: &str, round: u32) {
+    if !look_again(state, team, run_id, round, 60).await {
+        let e = NotKept::new("the next look couldn't be queued");
+        warn!(run_id, error = %e, "Local runs: this message comes again");
     }
 }
 
 /// Queues another look at what waits; whether the queue has it.
-pub(crate) async fn look_again(
-    state: &WorkerState,
-    team: &str,
-    run_id: &str,
-    round: u32,
-    secs: i64,
-) -> bool {
+async fn look_again(state: &WorkerState, team: &str, run_id: &str, round: u32, secs: i64) -> bool {
     let tick = common::local_runs::TickMessage {
         team_id: team.to_string(),
         run_id: run_id.to_string(),
@@ -1338,7 +1360,7 @@ pub(crate) async fn landed(
 async fn release_after_fix(state: &WorkerState, team: &str, run_id: &str, round: u32) {
     if let Err(e) = release_next(state, team, run_id).await {
         warn!(run_id, error = %e, "Local runs: what waited for the round comes later");
-        look_again(state, team, run_id, round, 60).await;
+        look_soon(state, team, run_id, round).await;
     }
 }
 

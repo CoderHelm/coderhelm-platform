@@ -101,14 +101,23 @@ pub(crate) fn reason_of(word: &str) -> RouteReason {
 /// `LocalTick`.
 pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxError> {
     let t = tables(state);
-    let Some(rec) = t.run_local(&m.team_id, &m.run_id).await? else {
-        return Ok(());
+    let rec = match t.run_local(&m.team_id, &m.run_id).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => return Ok(()),
+        // Nobody else looks at what waits for the run's person.
+        Err(e) if matches!(m.tick, Tick::GivenBack) => {
+            warn!(run_id = %m.run_id, error = %e, "Local runs: the run couldn't be read; it is looked at again");
+            super::fix_route::look_soon(state, &m.team_id, &m.run_id, m.round).await;
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
     };
     // A person cancelled or closed it: nothing takes it further, wherever
     // its machine is, and its waiting round goes.
     if common::run_status::ended_by_person(&rec.status) {
-        t.delete_work(&m.team_id, &rec.person, &m.run_id).await?;
-        super::fix_route::release_waiting(state, &m.team_id, &m.run_id).await?;
+        let gone = t.delete_work(&m.team_id, &rec.person, &m.run_id).await;
+        super::fix_route::release_or_later(state, &m.team_id, &m.run_id, rec.round).await;
+        gone?;
         return Ok(());
     }
     // Given back with work on its branch: whatever moves the run goes on
@@ -126,7 +135,7 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
         // The run went on already, or ended: what was said while its person
         // had it is looked at once no step of it works.
         Tick::GivenBack => {
-            super::fix_route::release_waiting(state, &m.team_id, &m.run_id).await?;
+            super::fix_route::release_or_later(state, &m.team_id, &m.run_id, rec.round).await;
         }
         Tick::ToCloud { reason } => {
             if rec.executor == Executor::Local {
@@ -249,12 +258,7 @@ async fn given_back(
     }
     t.end_given(team, run_id, begun).await?;
     // What was said while the person had the run comes after its step.
-    if let Err(e) = super::fix_route::release_waiting(state, team, run_id).await {
-        warn!(run_id, error = %e, "Local runs: what waited for the person comes later");
-        if !super::fix_route::look_again(state, team, run_id, rec.round, 60).await {
-            return Err(e.into());
-        }
-    }
+    super::fix_route::release_or_later(state, team, run_id, rec.round).await;
     Ok(())
 }
 
@@ -456,7 +460,10 @@ async fn continue_run(
     };
     // The cloud writes from here on: what the machine checked isn't what the
     // pull request will hold.
-    let _ = t.set_run(team, run_id, &[("local_trust", s(""))]).await;
+    if let Err(e) = t.set_run(team, run_id, &[("local_trust", s(""))]).await {
+        warn!(run_id, error = %e, "Local runs: the machine's checks still count for the run");
+        return stopped("the machine's checks couldn't be set aside");
+    }
     let why = match (landing.is_some(), resumed) {
         _ if reason == RouteReason::HandedBack => {
             format!("{who} gave the run back; CoderHelm's cloud goes on from its branch")
