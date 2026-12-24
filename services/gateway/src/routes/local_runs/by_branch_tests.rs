@@ -109,6 +109,13 @@ impl Own {
         v
     }
 
+    /// Given back on the run page.
+    async fn page(&self) -> (StatusCode, Value) {
+        let priya = claims(PRIYA, "member", Some("priya-raman"));
+        let state = State(self.state.clone());
+        read(handed::give_back(state, Extension(priya), Path(self.run.into())).await).await
+    }
+
     /// How often the worker was told to go on.
     fn started(&self) -> usize {
         let ours = |m: &TickMessage| m.run_id == self.run && m.tick == Tick::GivenBack;
@@ -237,37 +244,40 @@ async fn an_ended_run_and_another_branch_are_not_taken() {
     }
 }
 
-/// A run a person started from their ticket: no machine had a round of it.
-#[tokio::test]
-async fn a_run_with_no_round_before_it_is_given_back_by_branch() {
-    let o = Own::coding("BYB6").await;
-    let row = json!({
-        "team_id": TEAM, "run_id": "BYB6B", "repo_owner": "larkspur", "repo_name": "checkout",
-        "ticket_id": "SHOP-501", "installation_id": 7, "status": "running", "title": "Tax",
-        "assignee_id": PRIYA, "executor": "local", "base_branch": "main",
-        "local_branch": "shop-501-tax"
-    });
-    let row: Vec<(&str, Value)> = row
-        .as_object()
-        .unwrap()
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.clone()))
-        .collect();
+/// A run a person started from their ticket and took over: no machine had a
+/// round of it, and none keeps a copy.
+async fn no_copy(run: &'static str) -> Own {
+    let o = Own::coding(run).await;
+    let branch = format!("shop-501-{}", run.to_lowercase());
+    let run: &'static str = format!("{run}B").leak();
+    let row = [
+        ("team_id", json!(TEAM)),
+        ("run_id", json!(run)),
+        ("repo_owner", json!("larkspur")),
+        ("repo_name", json!("checkout")),
+        ("ticket_id", json!("SHOP-501")),
+        ("installation_id", json!(7)),
+        ("status", json!("running")),
+        ("title", json!("Tax")),
+        ("assignee_id", json!(PRIYA)),
+        ("executor", json!("local")),
+        ("base_branch", json!("main")),
+        ("local_branch", json!(branch)),
+    ];
     o.f.store.put("runs", &row);
-    let key = Tables::blob_key(TEAM, "BYB6B", 0, "ticket");
+    let key = Tables::blob_key(TEAM, run, 0, "ticket");
     let ticket = json!({"ticket_id": "SHOP-501"});
     tables(&o.state).put_blob(&key, &ticket).await.unwrap();
-    let o = Own {
-        run: "BYB6B",
-        branch: "shop-501-tax".into(),
-        ..o
-    };
+    let o = Own { run, branch, ..o };
     let v = o.take().await;
-    assert_eq!(
-        (&v["push_to"], &v["copy_on"]),
-        (&json!(o.branch), &json!("")),
-        "{v}"
-    );
+    let got = (&v["push_to"], &v["copy_on"], &v["no_push"]);
+    assert_eq!(got, (&json!(o.branch), &json!(""), &Value::Null), "{v}");
+    o
+}
+
+#[tokio::test]
+async fn a_run_with_no_round_before_it_is_given_back_by_branch() {
+    let o = no_copy("BYB6").await;
     let head = super::e2e::github().push(&o.branch, "", "Add the tax");
     o.accepted(HandedPost {
         round: 0,
@@ -275,6 +285,70 @@ async fn a_run_with_no_round_before_it_is_given_back_by_branch() {
     })
     .await;
     assert_eq!(o.started(), 1);
+}
+
+/// Given back on the run page, with no copy anywhere: what was pushed to
+/// the branch from elsewhere is what the run goes on from.
+#[tokio::test]
+async fn a_give_back_from_the_page_goes_on_from_what_was_pushed() {
+    let o = no_copy("BYB10").await;
+    super::e2e::github().push(&o.branch, "", "Add the tax");
+    let (s, v) = o.page().await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["message"].as_str().unwrap().contains(&o.branch), "{v}");
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run[given::BRANCH], json!(o.branch), "{run}");
+    assert_eq!(o.started(), 1);
+
+    // Not read: the run stays theirs.
+    let o = no_copy("BYB11").await;
+    set(&o.state, o.run, "local_branch", "unreadable/shop-501").await;
+    let (s, v) = o.page().await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_state"], "taken_over", "{run}");
+    assert_eq!(o.started(), 0);
+}
+
+/// The copy didn't change, but its branch did: pushed from elsewhere.
+#[tokio::test]
+async fn an_unchanged_copy_goes_on_from_what_was_pushed() {
+    let o = Own::taken("BYB12").await;
+    super::e2e::github().push(&o.branch, "", "Round the total");
+    o.accepted(nothing()).await;
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run[given::BRANCH], json!(o.branch), "{run}");
+    assert_eq!(o.started(), 1);
+}
+
+/// The copy's machine: while it is there the run is given back from it, and
+/// one that was removed doesn't hold the run.
+#[tokio::test]
+async fn only_a_machine_that_is_still_there_keeps_the_run() {
+    let o = Own::taken("BYB13").await;
+    let head = super::e2e::github().push(&o.branch, "", "Round the total");
+    let (_, _, other) = enrol(&o.state, "Priya's old laptop").await;
+    set(&o.state, o.run, "local_handed_device", &other).await;
+    let v = o.stays(o.pushed(&head), StatusCode::OK).await;
+    assert!(v.to_string().contains("Priya's old laptop"), "{v}");
+    assert_eq!(o.take().await["no_push"]["code"], "other_machine");
+    let t = tables(&o.state);
+    t.remove_device(TEAM, &other, "removed").await.unwrap();
+    assert_eq!(o.take().await["push_to"], json!(o.branch));
+    o.accepted(o.pushed(&head)).await;
+}
+
+/// The work landed and a step in the cloud checks it: nobody takes the run
+/// over until that is done.
+#[tokio::test]
+async fn a_run_the_cloud_is_checking_is_not_taken_over() {
+    let o = Own::coding("BYB14").await;
+    set(&o.state, o.run, "local_state", "pushed").await;
+    let (s, v) = o.take_with(&o.tok).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v.to_string().contains("checking it now"), "{v}");
+    set(&o.state, o.run, "status", "needs_input").await;
+    o.take().await;
 }
 
 #[tokio::test]
@@ -340,17 +414,32 @@ async fn a_run_that_cannot_go_on_from_a_branch_names_none() {
     let head = super::e2e::github().push(&o.branch, "", "Round the total");
     // The worker is of another version, or doesn't answer.
     o.f.store.set_worker_takes(&[]);
-    assert_eq!(o.take().await["push_to"], "");
+    let v = o.take().await;
+    assert_eq!(
+        (&v["push_to"], &v["no_push"]["code"]),
+        (&json!(""), &json!("updating"))
+    );
     o.stays(o.pushed(&head), StatusCode::OK).await;
     o.f.store.set_worker_takes(&[given::TAKES]);
-    for (field, to, back) in [
-        ("run_repos", "larkspur/checkout,larkspur/payments", ""),
-        ("local_round_kind", "plan", "initial"),
-        ("local_branch", "main", o.branch.as_str()),
-        ("local_branch", "x;id", o.branch.as_str()),
+    let branch = o.branch.as_str();
+    for (field, to, back, code) in [
+        (
+            "run_repos",
+            "larkspur/checkout,larkspur/payments",
+            "",
+            "several_repositories",
+        ),
+        ("local_round_kind", "plan", "initial", "planning"),
+        ("local_branch", "main", branch, "no_branch"),
+        ("local_branch", "x;id", branch, "no_branch"),
     ] {
         set(&o.state, o.run, field, to).await;
-        assert_eq!(o.take().await["push_to"], "", "{field} {to}");
+        let v = o.take().await;
+        assert_eq!(
+            (&v["push_to"], &v["no_push"]["code"]),
+            (&json!(""), &json!(code))
+        );
+        assert!(!v["no_push"]["message"].as_str().unwrap().is_empty());
         o.stays(o.pushed(&head), StatusCode::OK).await;
         set(&o.state, o.run, field, back).await;
     }

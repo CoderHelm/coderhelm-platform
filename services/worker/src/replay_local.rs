@@ -1955,6 +1955,8 @@ fn a_run_given_back_by_branch_goes_on_from_the_persons_commits() {
         let next = r.next();
         r.step(next).await;
         assert_eq!(r.branches(), [branch.clone()], "{}", r.whole_story());
+        let row = r.row();
+        assert_eq!(row["executor"], json!("cloud"), "never the machine's again");
         let text = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
         assert_eq!(text.as_deref(), Some(NOTED), "{}", r.whole_story());
     });
@@ -2022,5 +2024,152 @@ fn a_move_with_the_work_so_far_goes_on_on_the_same_branch() {
         assert_eq!(r.branches(), [branch], "{}", r.whole_story());
         assert_eq!(r.branch_file("src/cart/summary.ts").as_deref(), Some(NOTED));
         assert!(r.branch_file("notes.md").is_some(), "{}", r.whole_story());
+    });
+}
+
+/// A CI fix round given back: it waits for CI again, or its resume would
+/// leave it, and the resume that takes it is the only one.
+#[test]
+fn a_ci_round_given_back_is_taken_by_one_resume() {
+    use crate::passes::{local_run::tick, resume};
+    use common::local_runs::given;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.given_back_by_branch(NOTED).await;
+        let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+        let kind = [("local_round_kind", text("ci_fix"))];
+        r.tables().set_run(TEAM, &r.run, &kind).await.unwrap();
+        let msg = WorkerMessage::Resume(common::messages::ResumeMessage {
+            team_id: TEAM.into(),
+            run_id: r.run.clone(),
+            installation_id: 7,
+            ..Default::default()
+        });
+        let key = Tables::blob_key(TEAM, &r.run, 1, "message");
+        r.tables().put_blob(&key, &msg).await.unwrap();
+        assert_eq!(r.row()["status"], json!("running"), "{}", r.story());
+
+        tick::run(&r.state, r.given()).await.unwrap();
+        let sent = r.aws.store.sent();
+        let resumes = sent[r.taken..]
+            .iter()
+            .filter(|b| matches!(serde_json::from_str(b), Ok(WorkerMessage::Resume(_))));
+        assert_eq!(resumes.count(), 1, "{}", r.whole_story());
+        assert_eq!(r.row()["status"], json!("awaiting_ci"), "{}", r.story());
+
+        // The worker stopped before it cleared the branch: the round does.
+        let kept = [(given::BRANCH, text("shop-42"))];
+        r.tables().set_run(TEAM, &r.run, &kept).await.unwrap();
+        assert!(resume::claim_waiting(&r.state, TEAM, &r.run).await);
+        assert!(!resume::claim_waiting(&r.state, TEAM, &r.run).await);
+        assert!(r.row()[given::BRANCH].is_null(), "{}", r.story());
+        let before = r.aws.store.sent().len();
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(r.aws.store.sent().len(), before, "sent once only");
+    });
+}
+
+fn text(v: &str) -> aws_sdk_dynamodb::types::AttributeValue {
+    aws_sdk_dynamodb::types::AttributeValue::S(v.into())
+}
+
+/// The queue didn't take a fix round that was given back: the run says so
+/// once, and the next message sends it.
+#[test]
+fn a_given_back_round_the_queue_refused_is_sent_later() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::given;
+    deep(|| async {
+        let resume =
+            json!({"type": "resume", "team_id": TEAM, "run_id": "R", "installation_id": 7});
+        let feedback = json!({"type": "feedback", "team_id": TEAM, "run_id": "R",
+            "installation_id": 7, "repo_owner": "fernway", "repo_name": "shop", "pr_number": 1,
+            "review_id": 0, "review_body": "Say it shorter.", "comments": []});
+        for (kind, mut message) in [("ci_fix", resume), ("human_review", feedback)] {
+            let mut r = Replay::new().await;
+            let branch = r.given_back_by_branch(NOTED).await;
+            let sets = [("local_round_kind", text(kind))];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            message["run_id"] = json!(r.run);
+            let key = Tables::blob_key(TEAM, &r.run, 1, "message");
+            r.tables().put_blob(&key, &message).await.unwrap();
+            let queues = (
+                std::mem::take(&mut r.state.config.ci_fix_queue_url),
+                std::mem::take(&mut r.state.config.feedback_queue_url),
+            );
+            let old = chrono::Utc::now().timestamp() - given::START_SECS - 60;
+            let old = [(
+                given::START_AT,
+                aws_sdk_dynamodb::types::AttributeValue::N(old.to_string()),
+            )];
+            for _ in 0..2 {
+                assert!(tick::run(&r.state, r.given()).await.is_err(), "{kind}");
+                assert_eq!(r.row()[given::BRANCH], json!(branch), "{kind}");
+                r.tables().set_run(TEAM, &r.run, &old).await.unwrap();
+            }
+            let notes = r.row()["progress_notes"].to_string();
+            assert_eq!(notes.matches("tries again by itself").count(), 1, "{notes}");
+
+            r.state.config.ci_fix_queue_url = queues.0;
+            r.state.config.feedback_queue_url = queues.1;
+            let before = r.aws.store.sent().len();
+            tick::run(&r.state, r.given()).await.unwrap();
+            assert_eq!(r.aws.store.sent().len(), before + 1, "{kind}");
+            assert_eq!(r.row()[given::BRANCH], json!(""), "{kind}");
+        }
+    });
+}
+
+/// Another reviewer comments between the give-back and its start: the run
+/// still goes on. Once the cloud has it, the round that begins is it.
+#[test]
+fn another_comment_does_not_stand_for_a_given_back_run() {
+    use crate::passes::{feedback, local_run::tick};
+    use common::local_runs::given;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.given_back_by_branch(NOTED).await;
+        let item = |r: &Replay| {
+            ["executor", given::BRANCH]
+                .map(|k| (k.to_string(), text(r.row()[k].as_str().unwrap_or(""))))
+                .into_iter()
+                .collect()
+        };
+        let local = [("executor", text("local"))];
+        r.tables().set_run(TEAM, &r.run, &local).await.unwrap();
+        feedback::given_back_goes_on(&r.state, TEAM, &r.run, &item(&r)).await;
+        assert_eq!(r.row()[given::BRANCH], json!(branch));
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
+
+        let kept = [(given::BRANCH, text(&branch))];
+        r.tables().set_run(TEAM, &r.run, &kept).await.unwrap();
+        feedback::given_back_goes_on(&r.state, TEAM, &r.run, &item(&r)).await;
+        assert_eq!(r.row()[given::BRANCH], json!(""));
+    });
+}
+
+/// A given-back run failed while it coded, and somebody presses Retry: the
+/// new run goes on from the person's commits, on the same branch.
+#[test]
+fn a_retry_goes_on_from_the_commits_that_were_given_back() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.given_back_by_branch(NOTED).await;
+        tick::run(&r.state, r.given()).await.unwrap();
+        let failed = [
+            ("status", text("failed")),
+            ("current_pass", text("implement")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &failed).await.unwrap();
+        let earlier = std::mem::replace(&mut r.run, ulid::Ulid::new().to_string());
+        let mut again = r.ticket(None);
+        again.resume_from = Some(earlier);
+        r.step(again).await;
+        assert_eq!(r.branches(), [branch.clone()], "{}", r.whole_story());
+        assert!(r.story().contains(&branch), "{}", r.whole_story());
+        let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept.as_deref(), Some(NOTED), "{}", r.whole_story());
     });
 }

@@ -5211,7 +5211,7 @@ async fn run_passes(
     let kept_branch = checkpoint
         .as_ref()
         .filter(|(pass, branch, _)| {
-            can_skip_implement || (same_run && pass == "implement_started" && !branch.is_empty())
+            can_skip_implement || (pass == "implement_started" && !branch.is_empty())
         })
         .map(|(_, branch, _)| branch.clone());
     let mut branch_name = if let Some(branch) = kept_branch {
@@ -16189,20 +16189,20 @@ async fn save_checkpoint_at(
 }
 
 /// Load an existing checkpoint for a run (if any).
-/// The checkpoint a Retry takes up from the run it retries: one that says
-/// the work was implemented (`implement` or a pass after it), on a branch.
-/// A run stopped before its work finished implements again, as before.
+/// The checkpoint a Retry takes up from the run it retries: one that has
+/// work on a branch. A run stopped before its work finished implements on,
+/// on that branch, also when a person's commits are there.
 pub(crate) fn retry_checkpoint(prev: Option<(String, String, u8)>) -> Option<(String, String, u8)> {
     prev.filter(|(last, branch, _)| {
         !branch.is_empty()
             && matches!(
                 last.as_str(),
-                "implement" | "security" | "pr" | "test" | "review"
+                "implement_started" | "implement" | "security" | "pr" | "test" | "review"
             )
     })
 }
 
-/// A Retry (`resume_from`) of a run whose work was done: that run's
+/// A Retry (`resume_from`) of a run that has work on a branch: that run's
 /// checkpoint, saved as this run's (so a continuation of this run keeps
 /// it), when the earlier plan and the branch are still there.
 async fn inherited_checkpoint(
@@ -16219,22 +16219,20 @@ async fn inherited_checkpoint(
     let (last, branch, cycle) = retry_checkpoint(load_checkpoint(state, &msg.team_id, prev).await)?;
     // The plan the work was made against, and the branch holding it.
     load_run_plan(state, msg, prev).await?;
-    github
-        .get_ref(&msg.repo_owner, &msg.repo_name, &branch)
-        .await
-        .ok()
-        .filter(|head| !head.is_empty())?;
+    // Only a branch GitHub says is gone is left: a read that failed is no
+    // reason to leave the work on it.
+    if recover::branch_missing(github, &msg.repo_owner, &msg.repo_name, &branch).await {
+        return None;
+    }
     save_checkpoint(state, &msg.team_id, run_id, &last, &branch, cycle, usage).await;
     info!(run_id, retried = %prev, last_pass = %last, branch = %branch, "Retry: going on from the earlier run's finished work");
-    add_progress_note(
-        state,
-        &msg.team_id,
-        run_id,
-        &format!(
+    let line = match last.as_str() {
+        "implement_started" => format!("Retry: going on from the work on `{branch}`"),
+        _ => format!(
             "Retry: the work on `{branch}` is done; going on from it to the checks and the pull request"
         ),
-    )
-    .await;
+    };
+    add_progress_note(state, &msg.team_id, run_id, &line).await;
     Some((last, branch, cycle))
 }
 
@@ -17862,14 +17860,21 @@ mod retry_resume_tests {
         let error = "HTTP status client error (422 Unprocessable Entity) for url \
                      (https://api.github.com/repos/acme/api/pulls): body is too long";
         assert!(common::run_status::retry_resumes("done", error));
-        for last in ["implement", "security", "pr", "test", "review"] {
+        for last in [
+            "implement_started",
+            "implement",
+            "security",
+            "pr",
+            "test",
+            "review",
+        ] {
             assert_eq!(
                 retry_checkpoint(Some((last.into(), branch.clone(), 0))),
                 Some((last.into(), branch.clone(), 0)),
                 "{last}"
             );
         }
-        for last in ["implement_started", "plan", "triage", ""] {
+        for last in ["plan", "triage", ""] {
             assert_eq!(
                 retry_checkpoint(Some((last.into(), branch.clone(), 0))),
                 None,
