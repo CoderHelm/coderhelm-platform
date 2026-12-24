@@ -4518,6 +4518,7 @@ impl World {
                     .into(),
                 ask: "Plan the change: keep the postcode when the country changes.".into(),
                 repos: vec![REPO.into()],
+                reviewers: Vec::new(),
             }),
             parts: Vec::new(),
             recheck: None,

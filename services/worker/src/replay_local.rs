@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use common::local_runs::api::machines::RouteReason;
-use common::local_runs::api::plan_here::PLAN_ROUND;
+use common::local_runs::api::plan_here::{PlanReview, PlanReviewOutcome, PLAN_ROUND};
 use common::local_runs::api::poll::{ClaudeInfo, PollRequest, RepoReadiness};
 use common::local_runs::api::run::{Brief, RoundKind};
 use common::local_runs::store::{Device, Tables};
@@ -525,11 +525,22 @@ impl Replay {
 
     /// The machine sends `text` as its plan (or none) and its round ends.
     async fn machine_ends_plan(&mut self, text: &str, why: RouteReason) -> TicketMessage {
+        self.machine_ends_plan_reviewed(text, Vec::new(), why).await
+    }
+
+    /// The same, with what the team's plan reviewers said of it there.
+    async fn machine_ends_plan_reviewed(
+        &mut self,
+        text: &str,
+        reviews: Vec<PlanReview>,
+        why: RouteReason,
+    ) -> TicketMessage {
         let t = self.tables();
         if !text.is_empty() {
             let key = Tables::blob_key(TEAM, &self.run, PLAN_ROUND, "plan");
             let d = Draft {
                 text: text.into(),
+                reviews,
                 ..Default::default()
             };
             t.put_blob(&key, &d).await.unwrap();
@@ -889,6 +900,86 @@ fn a_plan_that_shows_nothing_needs_changing_ends_the_run() {
         assert!(r.brief(1).await.is_none(), "{}", r.story());
         assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
         assert_eq!(r.sandbox_jobs(), 0);
+    });
+}
+
+/// The team's plan reviewers run where the plan is written: they go out with
+/// it, their notes go back to the planner, and one that gave no answer stays
+/// open on the plan. The cloud asks no model for any of it.
+#[test]
+fn the_teams_plan_reviewers_run_on_the_machine() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.aws.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("SKILLREPO#fernway/playbook")),
+            ],
+        );
+        for name in ["data", "gifts"] {
+            r.aws.store.put(
+                "settings",
+                &[
+                    ("pk", json!(TEAM)),
+                    (
+                        "sk",
+                        json!(format!("SKILL#fernway/playbook#agents/{name}.md")),
+                    ),
+                    ("repo", json!("fernway/playbook")),
+                    ("path", json!(format!("agents/{name}.md"))),
+                    ("kind", json!("agent")),
+                    ("name", json!(name)),
+                    ("body", json!(format!("You know the shop's {name}."))),
+                    ("rv_set", json!(true)),
+                    ("rv_steps", json!(["plan"])),
+                ],
+            );
+        }
+        r.step(r.ticket(Some(ANA))).await;
+        let sent = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap();
+        let names: Vec<&str> = sent.reviewers.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["data", "gifts"], "{}", r.story());
+        assert!(sent.reviewers[1]
+            .instructions
+            .contains("You know the shop's gifts."));
+        assert!(sent.reviewers[1].question.contains("answer exactly 'none'"));
+
+        let review = |name: &str, outcome, answer: &str| PlanReview {
+            name: name.into(),
+            outcome,
+            answer: answer.into(),
+            ..Default::default()
+        };
+        let reviews = vec![
+            review("data", PlanReviewOutcome::Failed, ""),
+            review(
+                "gifts",
+                PlanReviewOutcome::Answered,
+                "- An empty note isn't handled",
+            ),
+        ];
+        let next = r
+            .machine_ends_plan_reviewed(&good_plan(), reviews, RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        let again = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap();
+        assert!(again.ask.contains("An empty note isn't handled"));
+        assert!(!again.ask.contains("reviewer data"), "not the planner's");
+        assert!(again.reviewers.is_empty(), "they read it once");
+
+        let next = r
+            .machine_ends_plan(&good_plan(), RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        assert!(r.brief(1).await.is_some(), "{}", r.story());
+        assert!(
+            r.story().contains("reviewer data didn't run on this plan"),
+            "{}",
+            r.story()
+        );
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
     });
 }
 

@@ -1369,12 +1369,31 @@ Then the ```fix_location.json block described above."#,
         }
         let mut again = back.clone();
         let mut advised = false;
+        // The team's own plan reviewers read it on the machine, each on its
+        // own, right after it was written.
+        let team = skills.as_ref().map(|s| s.reviewers_for("plan"));
+        let theirs = super::skills::reviews_of_machine_for(&d.reviews, &team.unwrap_or_default());
+        // A reviewer that gave no answer approved nothing.
+        let not_reviewed = super::skills::not_reviewed(&theirs);
         if !super::local_run::plan_here::may_ask_again(state, msg, run_id).await {
             info!(ticket_id = %msg.ticket_id, left = back.len(), "The machine's second plan stands");
         } else if let Some(s) = skills.as_ref().filter(|_| reviewable(&draft)) {
-            // The team's own plan reviewers read it once: their advice goes
-            // to the machine with the rest.
-            if !s.reviewers_for("plan").is_empty() {
+            // Their advice goes to the machine with the rest, once. A runner
+            // too old to run them leaves them to the cloud.
+            if !theirs.is_empty() {
+                super::add_progress_note(
+                    state,
+                    &msg.team_id,
+                    run_id,
+                    &super::skills::machine_review_note(&theirs),
+                )
+                .await;
+                let advice = super::skills::advice_block(&theirs);
+                advised = !advice.is_empty();
+                if advised {
+                    again.push(advice);
+                }
+            } else if !s.reviewers_for("plan").is_empty() {
                 let host = s.host(
                     &executor,
                     Some(super::agent_tools::RepoReads {
@@ -1418,6 +1437,7 @@ Then the ```fix_location.json block described above."#,
         {
             return Err(Box::new(super::local_run::plan_here::OfferedToMac));
         }
+        back.extend(not_reviewed.iter().cloned());
         let files = machine_plan_stands(draft, intent, back);
         if let Some(left) = files
             .fix
@@ -1435,6 +1455,12 @@ Then the ```fix_location.json block described above."#,
                 ),
             )
             .await;
+        }
+        if !not_reviewed.is_empty() {
+            // Never reused by a later run as a plan that went through them.
+            let mut unkeyed = msg.clone();
+            unkeyed.plan_cache_key = None;
+            return keep(state, &unkeyed, run_id, &graphs, files).await;
         }
         return keep(state, msg, run_id, &graphs, files).await;
     }

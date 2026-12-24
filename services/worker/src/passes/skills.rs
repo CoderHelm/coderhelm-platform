@@ -1332,6 +1332,137 @@ pub async fn plan_review_key(state: &WorkerState, team_id: &str) -> String {
     review_key(&reviewers(items.iter(), "plan"))
 }
 
+/// The team's plan reviewers as a person's machine runs them beside the plan
+/// it writes: the brief, the question and the model a review here gives them.
+pub async fn plan_reviewers_for_machine(
+    state: &WorkerState,
+    team_id: &str,
+    provider: &crate::agent::provider::ModelProvider,
+) -> Vec<PlanReviewer> {
+    let st = SkillStore {
+        dynamo: &state.dynamo,
+        table: &state.config.settings_table_name,
+        team: team_id,
+    };
+    let items = match (st.repos().await, st.items().await) {
+        (Ok(repos), Ok(items)) => usable(items, &repos),
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for m in reviewers(items.iter(), "plan") {
+        let body = match st.item(&m.repo, &m.path).await {
+            Ok(Some((now, body))) if now.enabled => body,
+            _ => {
+                warn!(agent = %m.name, "A plan reviewer couldn't be read for the machine");
+                continue;
+            }
+        };
+        let tools = ["Read", "Grep", "Glob"].map(String::from);
+        let (hint, instructions) =
+            agent_system_prompt(&body, Reader::Planner.label(), tools.as_slice());
+        out.push(PlanReviewer {
+            name: m.name.clone(),
+            repo: m.repo.clone(),
+            path: m.path.clone(),
+            instructions,
+            question: review_question("draft plan"),
+            model: pick_model(hint.as_deref(), provider).to_string(),
+        });
+    }
+    out
+}
+
+/// The reviews a machine sent with its plan, read as a review here is.
+pub fn reviews_of_machine(sent: &[PlanReview]) -> Vec<Review> {
+    sent.iter()
+        .map(|r| {
+            let answered = r.outcome == PlanReviewOutcome::Answered && !r.answer.trim().is_empty();
+            let answer = common::live::redact::redact_text(&r.answer).0;
+            Review {
+                name: r.name.clone(),
+                repo: r.repo.clone(),
+                path: r.path.clone(),
+                gaps: answered.then(|| gaps_in(&answer)).flatten(),
+                outcome: match r.outcome {
+                    PlanReviewOutcome::Answered if answered => "answered",
+                    PlanReviewOutcome::SignedOut => "signed_out",
+                    PlanReviewOutcome::PlanLimit => "plan_limit",
+                    _ => "failed",
+                }
+                .into(),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+/// [`reviews_of_machine`], with each of the team's plan reviewers that no
+/// review came back for: it wasn't sent, so it approved nothing either. Empty
+/// when the machine sent none, which leaves them all to the cloud.
+pub fn reviews_of_machine_for(sent: &[PlanReview], team: &[&SkillMeta]) -> Vec<Review> {
+    let mut all = reviews_of_machine(sent);
+    if all.is_empty() {
+        return all;
+    }
+    for m in team {
+        if !all.iter().any(|r| r.repo == m.repo && r.path == m.path) {
+            all.push(Review {
+                name: m.name.clone(),
+                repo: m.repo.clone(),
+                path: m.path.clone(),
+                outcome: "not_sent".into(),
+                ..Default::default()
+            });
+        }
+    }
+    all
+}
+
+/// Why a reviewer on a machine gave no answer.
+fn no_answer(outcome: &str) -> &'static str {
+    match outcome {
+        "not_sent" => "it wasn't sent to the machine",
+        "signed_out" => "Claude was signed out on the machine",
+        "plan_limit" => "the Claude plan on the machine reached its limit",
+        _ => "it gave no answer on the machine",
+    }
+}
+
+/// The reviewers that gave no answer, as points left open on the plan: no
+/// answer is never an approval.
+pub fn not_reviewed(reviews: &[Review]) -> Vec<String> {
+    reviews
+        .iter()
+        .filter(|r| r.outcome != "answered")
+        .map(|r| {
+            format!(
+                "The team's reviewer {} didn't run on this plan ({}), so nobody checked it for that.",
+                r.name,
+                no_answer(&r.outcome)
+            )
+        })
+        .collect()
+}
+
+/// The run's line about reviews that came with a machine's plan.
+pub fn machine_review_note(reviews: &[Review]) -> String {
+    let each: Vec<String> = reviews
+        .iter()
+        .map(|r| {
+            let what = match (r.outcome.as_str(), &r.gaps) {
+                ("answered", Some(_)) => "found gaps".to_string(),
+                ("answered", None) => "no gaps".to_string(),
+                (o, _) => format!("didn't run: {}; left open on the plan", no_answer(o)),
+            };
+            format!("{} ({what})", r.name)
+        })
+        .collect();
+    format!(
+        "The team's reviewers read the plan on the machine: {}",
+        each.join(", ")
+    )
+}
+
 /// What a reviewing agent is asked: our framing, whatever its brief says.
 fn review_question(subject: &str) -> String {
     format!(
@@ -1691,6 +1822,7 @@ impl crate::agent::llm::ToolExecutor for NoTools {
     }
 }
 
+use common::local_runs::api::plan_here::{PlanReview, PlanReviewOutcome, PlanReviewer};
 use common::skills::agent_system_prompt;
 
 /// The team's own model for a brief's hint: `opus` takes the team's heavy
@@ -2360,6 +2492,47 @@ mod tests {
         assert!(g.contains("rollback"));
         assert!(gaps_in("None of the tasks covers the rollback.").is_some());
         assert_eq!(gaps_in("None — the plan fits a change this size."), None);
+    }
+
+    #[test]
+    fn a_reviewer_the_machine_could_not_run_is_left_open_never_an_approval() {
+        let sent = |name: &str, outcome, answer: &str| PlanReview {
+            name: name.into(),
+            outcome,
+            answer: answer.into(),
+            ..Default::default()
+        };
+        let r = reviews_of_machine(&[
+            sent("Payments", PlanReviewOutcome::Answered, "none"),
+            sent("Data", PlanReviewOutcome::Answered, "- No rollback"),
+            sent("Access", PlanReviewOutcome::SignedOut, ""),
+            sent("Copy", PlanReviewOutcome::Answered, " "),
+        ]);
+        let open = not_reviewed(&r);
+        assert_eq!(open.len(), 2, "{open:?}");
+        assert!(open[0].contains("Access") && open[0].contains("signed out"));
+        assert!(open[1].contains("Copy") && open[1].contains("gave no answer"));
+        let advice = advice_block(&r);
+        assert!(advice.contains("### Data") && !advice.contains("Payments"));
+        let note = machine_review_note(&r);
+        assert!(note.contains("Payments (no gaps), Data (found gaps), Access (didn't run"));
+        // One of the team's that wasn't sent is left open too.
+        let team = [reviewer("Payments", &["plan"]), reviewer("Data", &["plan"])];
+        let one = [PlanReview {
+            repo: team[0].repo.clone(),
+            path: team[0].path.clone(),
+            ..sent("Payments", PlanReviewOutcome::Answered, "none")
+        }];
+        let team: Vec<&SkillMeta> = team.iter().collect();
+        let open = not_reviewed(&reviews_of_machine_for(&one, &team));
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert!(open[0].contains("Data") && open[0].contains("wasn't sent"));
+        assert!(reviews_of_machine_for(&[], &team).is_empty());
+        // An outcome a newer runner may send reads as no answer.
+        let odd: PlanReview =
+            serde_json::from_value(json!({"name": "X", "repo": "", "path": "", "outcome": "new"}))
+                .unwrap();
+        assert_eq!(odd.outcome, PlanReviewOutcome::Failed);
     }
 
     fn review(name: &str, outcome: &str, gaps: Option<&str>, cost: f64) -> Review {

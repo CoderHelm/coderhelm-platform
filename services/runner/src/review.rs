@@ -118,6 +118,17 @@ pub fn review_settings(p: &profile::RunProfile) -> Value {
 
 /// The review session's arguments.
 pub fn review_args(settings: &Path, mcp: &Path, keep_sessions: bool, model: &str) -> Vec<String> {
+    read_only_args(settings, mcp, keep_sessions, model, REVIEW_LINE)
+}
+
+/// The arguments of a session that only reads, asked `line`.
+pub fn read_only_args(
+    settings: &Path,
+    mcp: &Path,
+    keep_sessions: bool,
+    model: &str,
+    line: &str,
+) -> Vec<String> {
     let p = profile::RunProfile {
         worktree: PathBuf::new(),
         root: PathBuf::new(),
@@ -132,7 +143,7 @@ pub fn review_args(settings: &Path, mcp: &Path, keep_sessions: bool, model: &str
         },
         keep_sessions,
     };
-    let mut a = p.args(settings, mcp, REVIEW_LINE);
+    let mut a = p.args(settings, mcp, line);
     a.push("--disallowedTools".into());
     a.push("Edit Write MultiEdit NotebookEdit".into());
     a
@@ -333,7 +344,7 @@ pub struct ReviewCtx<'a> {
     pub env: Vec<(String, String)>,
     pub brief: &'a Brief,
     /// The daemon stopped the round (stop, kill switch, lease moved).
-    pub stop: &'a dyn Fn() -> bool,
+    pub stop: &'a (dyn Fn() -> bool + Sync),
     /// Claude runs at a lower priority (the person's switch).
     pub low_priority: bool,
 }
