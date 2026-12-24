@@ -425,6 +425,8 @@ fn a_round_after_a_takeover_leaves_the_persons_copy_alone() {
         let on = git_in(&hers, &["rev-parse", "--abbrev-ref", "HEAD"]);
         assert_eq!(on.trim(), own);
         assert!(crate::handover::keeps(&hers));
+        // The run went on without it: no give back sends it any more.
+        assert!(crate::handover::mine(run).is_none());
         let beside = home::work_dir().join(format!("{run}.2"));
         assert!(!beside.exists(), "the round's own copy stayed");
     }

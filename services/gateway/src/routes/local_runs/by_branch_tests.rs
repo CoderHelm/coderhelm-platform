@@ -633,3 +633,61 @@ async fn the_page_names_the_machine_that_keeps_the_copy() {
     set(&o.state, o.run, "local_state", "running").await;
     assert_eq!(look().await.unwrap_err().code, "not_taken");
 }
+
+/// Taken over, closed and opened again on its page: the same takeover, so a
+/// give back from the page asks the machine for the same copy. Once the run
+/// went on and is taken over again, it is another one.
+#[tokio::test]
+async fn a_run_opened_again_is_the_same_takeover() {
+    use crate::routes::run_close::{close_run, reopen_run};
+    let o = Own::taken("BYB30").await;
+    let at = o.whose().await["taken_at"].clone();
+    assert!(at.as_str().is_some_and(|a| !a.is_empty()), "{at}");
+    let priya = || Extension(claims(PRIYA, "member", Some("priya-raman")));
+    let run = || Path(o.run.to_string());
+    let asks = || async {
+        let beat = runner_api::poll::PollRequest {
+            handed: vec![o.run.into()],
+            ..super::tests::beat()
+        };
+        let (s, v) = super::tests::poll(&o.state, &o.tok, beat).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v["give_back"].clone()
+    };
+
+    let r = close_run(State(o.state.clone()), priya(), run(), None).await;
+    assert_eq!(r.unwrap().0, StatusCode::OK);
+    let v = o.whose().await;
+    assert_eq!((&v["whose"], &v["taken_at"]), (&json!("ended"), &at), "{v}");
+    assert_eq!(o.page().await.0, StatusCode::CONFLICT);
+    assert_eq!(asks().await, Value::Null, "nothing to give back");
+
+    let r = reopen_run(State(o.state.clone()), priya(), run()).await;
+    assert_eq!(r.unwrap().0, StatusCode::OK);
+    let v = o.whose().await;
+    assert_eq!((&v["whose"], &v["taken_at"]), (&json!("yours"), &at), "{v}");
+    let (s, v) = o.page().await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(asks().await, json!([o.run]));
+    assert_eq!(asks().await, Value::Null, "asked once");
+
+    // It has nothing to send: the page, which asked, says why.
+    let why = "The copy on this computer was given back before.";
+    let mut p = nothing();
+    p.kind = HandedKind::Stays;
+    p.note = why.into();
+    o.stays(p, StatusCode::OK).await;
+    let notes = super::handed_tests::notes(&o.state, o.run).await;
+    assert_eq!(notes.iter().filter(|n| n.contains(why)).count(), 1);
+
+    // Another round of it, taken over at another time.
+    o.went_on().await;
+    set(&o.state, o.run, "status", "running").await;
+    set(&o.state, o.run, "executor", "local").await;
+    set(&o.state, o.run, "local_state", "running").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    o.take().await;
+    let v = o.whose().await;
+    assert_eq!(v["whose"], "yours", "{v}");
+    assert_ne!(v["taken_at"], at, "{v}");
+}

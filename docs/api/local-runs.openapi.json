@@ -12691,6 +12691,10 @@
               }
             ]
           },
+          "taken_at": {
+            "type": "string",
+            "description": "Which takeover of the person's this is, while it is `yours` or\n`ended`: the same value for as long as it is the same one. Compare\nit only for being equal."
+          },
           "message": {
             "type": "string",
             "description": "One sentence for the person."

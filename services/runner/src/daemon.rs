@@ -718,7 +718,13 @@ fn daemon_run(once: bool) -> i32 {
             unchecked: crate::unknown::all(),
             suggestions: suggestions.clone(),
             can: can(),
-            handed: crate::handover::known_runs().into_iter().take(10).collect(),
+            handed: crate::handover::known_runs(|id| {
+                held.values().any(|h| h.shared.run_id == id)
+                    || crate::run::journal_path(id).exists()
+            })
+            .into_iter()
+            .take(10)
+            .collect(),
             projects: projects.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             notes: notes.clone(),
             folder_access: folder_access.clone(),

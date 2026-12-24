@@ -737,6 +737,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         finish(ctx, c, shared, &e);
         return e;
     };
+    crate::handover::went_on(&c.run_id);
     let run_root = home::work_dir().join(&folder);
     let mut worktree = run_root.clone();
     // A round across several repositories: one copy each under the run's

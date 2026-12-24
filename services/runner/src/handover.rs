@@ -74,6 +74,10 @@ pub struct Handed {
     /// somewhere else, or ended), in its own word. The copy stays.
     #[serde(default)]
     pub over: String,
+    /// Which takeover the copy is of, as the server names it
+    /// (`TakeoverStatus::taken_at`); empty until it did.
+    #[serde(default)]
+    pub taken_at: String,
     /// What is nowhere but in this copy, once that kept it past its time.
     #[serde(default)]
     pub held: String,
@@ -286,6 +290,17 @@ pub fn set_aside(run_id: &str, ticket: &str, repo: &str, left: &Left) {
         ),
     );
     log::event("set_aside", &[("run", run_id)]);
+}
+
+/// A new round of the run begins here, so the run isn't with the person: the
+/// copies they had of it stay theirs, aside, and are never sent for it.
+pub fn went_on(run_id: &str) {
+    for mut h in all() {
+        if h.run_id == run_id && !h.given && (h.over.is_empty() || h.over == ENDED) {
+            h.over = EARLIER.into();
+            save(&h);
+        }
+    }
 }
 
 /// Nothing of the run's last round waits to be sent any more.
@@ -697,7 +712,15 @@ pub fn whose(api: &Api, dev: &str, run_id: &str) -> Result<Option<TakeoverStatus
 /// Writes down in `h` what the server says about whose it is, when it isn't
 /// the person's any more. Answers whether it is theirs.
 pub fn note_whose(h: &mut Handed, s: &TakeoverStatus) -> bool {
+    // Once, while it is with them: a later takeover isn't this copy's.
+    let first = h.over.is_empty() && h.taken_at.is_empty();
+    if first {
+        h.taken_at.clone_from(&s.taken_at);
+    }
     if s.whose == "yours" {
+        if first && !h.taken_at.is_empty() {
+            save(h);
+        }
         return true;
     }
     if matches!(
@@ -727,9 +750,19 @@ pub fn refresh(first: bool) {
     let Ok(api) = Api::new(&cfg) else {
         return;
     };
-    refresh_from(&api, &cfg.device_id);
+    refresh_all(&api, &cfg.device_id, &ended);
+}
+
+/// [`refresh`] with `ended`, the ended runs to ask about. Stops at the first
+/// question that doesn't reach CoderHelm: the others wouldn't either.
+pub(crate) fn refresh_all(api: &Api, dev: &str, ended: &[String]) {
+    if refresh_from(api, dev).is_err() {
+        return;
+    }
     for run_id in ended {
-        with_me(&api, &cfg.device_id, &run_id);
+        if let Err(ApiError::Net(_)) = opened_again(api, dev, run_id) {
+            return;
+        }
     }
 }
 
@@ -737,31 +770,43 @@ pub fn refresh(first: bool) {
 const ENDED: &str = "ended";
 
 /// The run's copy that is with the person: also one whose run had ended and
-/// was opened again, when the server says it is still theirs. A copy the run
-/// went on without stays aside.
+/// was opened again ([`opened_again`]).
 pub fn with_me(api: &Api, dev: &str, run_id: &str) -> Option<Handed> {
-    if let Some(h) = mine(run_id) {
-        return Some(h);
-    }
-    let mut h = all()
+    mine(run_id).or_else(|| opened_again(api, dev, run_id).ok().flatten())
+}
+
+/// The copy of a run that had ended, when the server says the run is the
+/// person's again by the same takeover. By another one, the run went on
+/// without this copy, which stays aside; so it does when an older server
+/// can't say which it is.
+fn opened_again(api: &Api, dev: &str, run_id: &str) -> Result<Option<Handed>, ApiError> {
+    let ended = all()
         .into_iter()
         .find(|h| h.run_id == run_id && h.over != EARLIER)
-        .filter(|h| !h.given && h.over == ENDED && Path::new(&h.worktree).is_dir())?;
-    let said = whose(api, dev, run_id).ok()??;
-    if said.whose != "yours" {
-        return None;
+        .filter(|h| !h.given && h.over == ENDED && Path::new(&h.worktree).is_dir());
+    let Some(mut h) = ended else {
+        return Ok(None);
+    };
+    let Some(said) = whose(api, dev, run_id)? else {
+        return Ok(None);
+    };
+    if !note_whose(&mut h, &said) || said.taken_at.is_empty() || h.taken_at.is_empty() {
+        return Ok(None);
     }
-    h.over.clear();
+    let same = said.taken_at == h.taken_at;
+    h.over = if same { "" } else { EARLIER }.into();
     save(&h);
-    Some(h)
+    Ok(same.then_some(h))
 }
 
 /// The runs a give-back on the run page can ask this machine about: those
 /// with the person first, then every other it kept a copy of, so the page
-/// hears why there is nothing to send.
-pub fn known_runs() -> Vec<String> {
+/// hears why there is nothing to send. Not one a round `works` on or is
+/// still stopping: its request waits until that round's copy is kept.
+pub fn known_runs(works: impl Fn(&str) -> bool) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
-    for h in waiting().into_iter().chain(all()) {
+    let others = all().into_iter().filter(|h| !works(&h.run_id));
+    for h in waiting().into_iter().chain(others) {
         if !v.contains(&h.run_id) {
             v.push(h.run_id);
         }
@@ -769,11 +814,15 @@ pub fn known_runs() -> Vec<String> {
     v
 }
 
-pub(crate) fn refresh_from(api: &Api, dev: &str) {
+/// Asks about the runs that are with the person. `Err`: CoderHelm can't be
+/// reached, and the rest weren't asked about.
+pub(crate) fn refresh_from(api: &Api, dev: &str) -> Result<(), ApiError> {
     for h in waiting() {
         // Asked without its seat: a key pressed meanwhile opens the run.
-        let Ok(Some(s)) = whose(api, dev, &h.run_id) else {
-            continue;
+        let s = match whose(api, dev, &h.run_id) {
+            Ok(Some(s)) => s,
+            Err(e @ ApiError::Net(_)) => return Err(e),
+            _ => continue,
         };
         // One that is open is asked about when it closes.
         let Some(_seat) = crate::take_session::guard(&h.run_id) else {
@@ -784,6 +833,7 @@ pub(crate) fn refresh_from(api: &Api, dev: &str) {
             note_whose(&mut h, &s);
         }
     }
+    Ok(())
 }
 
 /// Sends the copy's work, unless it holds a value from the copy's local
@@ -877,7 +927,7 @@ fn nothing_here(h: Option<&Handed>) -> &'static str {
             "Its copy isn't on this computer any more. Take the run over again to get one from its branch."
         }
         Some(h) if h.over == ENDED => {
-            "CoderHelm couldn't tell this computer that the run is open again. Try again in a minute."
+            "CoderHelm couldn't say that the copy on this computer is still the one it needs. Try again in a minute, or take the run over again."
         }
         Some(h) if h.given => {
             "The copy on this computer was given back before. Take the run over again to go on with it here."
@@ -1086,6 +1136,10 @@ fn take_words(run_id: &str) -> i32 {
         Ok(x) => x,
         Err(c) => return c,
     };
+    if let Some(h) = with_me(&api, &dev, run_id) {
+        println!("{}", words(&h));
+        return 0;
+    }
     // An earlier takeover's copy isn't the one to wait for.
     let before: Vec<String> = all().into_iter().map(|h| h.worktree).collect();
     let a = match take(&api, &dev, run_id, false) {
