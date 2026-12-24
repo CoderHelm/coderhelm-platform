@@ -968,9 +968,7 @@ mod tests {
         (open_files(&dir).unwrap(), dir)
     }
 
-    /// Learnings on other subjects, `days(i)` old. Kept under 32: from there
-    /// on this engine version's vector index can drop the only link to a
-    /// learning, and what these tests check is the order, not the index.
+    /// Learnings on other subjects, `days(i)` old.
     fn others(db: &MenteDb, n: usize, days: impl Fn(usize) -> u64) {
         for i in 0..n {
             let text = format!(
@@ -1012,13 +1010,13 @@ mod tests {
         let value = "Checkout totals are rounded in the billing worker before the order is saved.";
         let reworded = "Do not round checkout totals in the web handler: the billing worker \
                         rounds them when the order is saved.";
-        // (the newer one, its kind, whether the engine knows it replaces the
-        // older one and stops recalling that)
+        // (the newer one, its kind, whether the engine stops recalling the
+        // older one: only for a correction. Two sentences that differ in one
+        // value can both be true, so both are recalled, the newer first.)
         for (new, kind, replaced) in [
-            (value, MemoryType::Semantic, true),
+            (value, MemoryType::Semantic, false),
             (value, MemoryType::Correction, true),
             (reworded, MemoryType::Correction, true),
-            // Nothing links these two: only their dates say which is current.
             (reworded, MemoryType::Semantic, false),
         ] {
             let (db, dir) = empty_store();

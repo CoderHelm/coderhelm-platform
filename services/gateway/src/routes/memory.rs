@@ -1680,7 +1680,7 @@ mod move_tests {
     struct Repo {
         fake: Fake,
         state: Arc<AppState>,
-        name: String,
+        repo: String,
     }
 
     impl Repo {
@@ -1690,12 +1690,12 @@ mod move_tests {
                 state: crate::fake_aws_state::state(&fake.url),
                 fake,
                 // Its own: the handlers work in /tmp by its name.
-                name: format!("r{}", uuid::Uuid::new_v4().simple()),
+                repo: format!("r{}", uuid::Uuid::new_v4().simple()),
             }
         }
 
         fn place(&self) -> Place {
-            place(&self.state.s3, "bucket", "t1", "acme", &self.name)
+            place(&self.state.s3, "bucket", "t1", "acme", &self.repo)
         }
 
         fn scratch(&self) -> PathBuf {
@@ -1743,7 +1743,7 @@ mod move_tests {
 
         async fn delete(&self, id: &str) -> Result<(), (StatusCode, String)> {
             let q = DeleteQuery {
-                repo: format!("acme/{}", self.name),
+                repo: format!("acme/{}", self.repo),
             };
             let (state, path) = (State(self.state.clone()), Path(id.to_string()));
             delete_memory(state, Extension(claims()), path, Query(q))
@@ -1753,7 +1753,7 @@ mod move_tests {
 
         async fn pin(&self, id: &str) -> Result<(), (StatusCode, String)> {
             let body = UpdateBody {
-                repo: format!("acme/{}", self.name),
+                repo: format!("acme/{}", self.repo),
                 content: None,
                 topic: None,
                 pinned: Some(true),
@@ -1766,7 +1766,7 @@ mod move_tests {
 
         /// What the Memory page lists: id and whether it is pinned.
         async fn listed(&self) -> HashMap<String, bool> {
-            let (db, dir) = open_db(&self.state.s3, "bucket", "t1", "acme", &self.name)
+            let (db, dir) = open_db(&self.state.s3, "bucket", "t1", "acme", &self.repo)
                 .await
                 .unwrap();
             let all = db.memory_ids().into_iter().map(|id| {
@@ -1797,7 +1797,7 @@ mod move_tests {
         assert!(text.contains("Try again in a minute"), "{text}");
         let sent: serde_json::Value = serde_json::from_str(&r.fake.store.sent()[0]).unwrap();
         assert_eq!(sent["type"], "memory_move");
-        assert_eq!(sent["repo_name"], r.name.as_str());
+        assert_eq!(sent["repo_name"], r.repo.as_str());
         assert_eq!(r.listed().await.len(), 3);
 
         r.worker_moves_it().await;
@@ -1833,7 +1833,7 @@ mod move_tests {
         let r = Repo::new().await;
         let long = "Deploy the invented billing service in this order. ".repeat(60);
         let text = long.clone();
-        let id = with_locked_memory(&r.state, "t1", "acme", &r.name, |store| async move {
+        let id = with_locked_memory(&r.state, "t1", "acme", &r.repo, |store| async move {
             assert_eq!(store.db.embed_text("anything").unwrap(), None);
             let n = mentedb_core::memory::MemoryNode::new(
                 mentedb_core::types::AgentId::nil(),
@@ -1847,7 +1847,7 @@ mod move_tests {
         })
         .await
         .unwrap();
-        let (db, dir) = open_db(&r.state.s3, "bucket", "t1", "acme", &r.name)
+        let (db, dir) = open_db(&r.state.s3, "bucket", "t1", "acme", &r.repo)
             .await
             .unwrap();
         assert_eq!(db.embed_text("anything").unwrap(), None);
