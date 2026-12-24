@@ -8,7 +8,7 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::{Extension, Json};
+use axum::Extension;
 use common::local_runs::given;
 use common::local_runs::store::Tables;
 use common::local_runs::{Tick, TickMessage};

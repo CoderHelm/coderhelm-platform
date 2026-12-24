@@ -277,6 +277,14 @@ pub fn set_aside(run_id: &str, ticket: &str, repo: &str, left: &Left) {
         over: EARLIER.into(),
         ..h
     });
+    crate::runlog::write(
+        run_id,
+        "kept",
+        &format!(
+            "Its copy stays at {}: the run went on without it. Remove the folder when you don't need it.",
+            left.worktree.display()
+        ),
+    );
     log::event("set_aside", &[("run", run_id)]);
 }
 

@@ -532,7 +532,10 @@ async fn handle_kept(state: Arc<WorkerState>, message: models::WorkerMessage) {
         Scope::Over => {}
         // Never run as if the pull request were CoderHelm's own.
         Scope::Unread => {
-            pr_care::queue(&state, &message, 60).await;
+            if !pr_care::queue(&state, &message, 60).await {
+                let e = passes::comes_back::NotKept::new("a round couldn't be kept for later");
+                warn!(error = %e, "The message comes again");
+            }
         }
         Scope::On(kept) => {
             clients::kept::scoped(
