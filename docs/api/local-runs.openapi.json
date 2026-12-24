@@ -11379,6 +11379,10 @@
           "by_default": {
             "type": "boolean",
             "description": "This runner uses the person's own skills, helper agents and\nCLAUDE.md on a repository with nothing saved ([`SetupOff::pick`]).\nAn older one uses only what is saved."
+          },
+          "plugins_by_default": {
+            "type": "boolean",
+            "description": "And those of the plugins they turned on in Claude Code. An older\nrunner uses a plugin's only where it is saved."
           }
         }
       },
@@ -11396,7 +11400,7 @@
       },
       "SetupOff": {
         "type": "object",
-        "description": "What a person keeps out of every run on one machine. Runs use their own\nskills, helper agents, CLAUDE.md and tool versions (mise) unless\nsomething is off here or for the repository. Scripts, plugins' items,\nauto memory and hosts stay off until picked.",
+        "description": "What a person keeps out of every run on one machine. Runs use their own\nskills, helper agents, CLAUDE.md and tool versions (mise) unless\nsomething is off here or for the repository, and those of the plugins they\nturned on in Claude Code. Scripts, auto memory and hosts stay off until\npicked.",
         "properties": {
           "skills": {
             "type": "boolean",

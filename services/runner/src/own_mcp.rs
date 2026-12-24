@@ -1597,6 +1597,147 @@ pub fn keep_states(servers: &[OwnServer], failed: &BTreeMap<String, String>) {
     }
 }
 
+// ── Signing in to a server for runs ─────────────────────────────────
+
+/// The server `coderhelm settings mcp signin <name>` means, among those
+/// here. `Err`: what to do instead.
+fn to_sign_in<'a>(
+    here: &'a [Entry],
+    name: &str,
+    repo: Option<&str>,
+    on: &dyn Fn(&Entry) -> bool,
+) -> Result<&'a Entry, String> {
+    let named: Vec<&Entry> = here
+        .iter()
+        .filter(|e| e.name == name)
+        .filter(|e| {
+            repo.is_none_or(|r| e.scope == McpScope::Project && e.repo.eq_ignore_ascii_case(r))
+        })
+        .collect();
+    if named.is_empty() {
+        return Err(format!(
+            "No server named {name} was found on this machine. See them all: coderhelm settings mcp"
+        ));
+    }
+    let signs: Vec<&&Entry> = named.iter().filter(|e| signs_in(&e.config)).collect();
+    if signs.is_empty() {
+        return Err(format!(
+            "{name} has no sign-in of its own: runs use it with the settings it has."
+        ));
+    }
+    let ready: Vec<&&&Entry> = signs.iter().filter(|e| on(e)).collect();
+    let flag = |e: &Entry| match e.scope {
+        McpScope::Project => format!(" --repo {}", e.repo),
+        _ => String::new(),
+    };
+    match ready[..] {
+        [one] => Ok(one),
+        [] => Err(format!(
+            "{name} is off in runs. Turn it on first: coderhelm settings mcp on {name}{}",
+            flag(signs[0])
+        )),
+        // The person's own server is the one its name alone means.
+        [first, ..] if first.scope != McpScope::Project => Ok(first),
+        _ => Err(format!(
+            "More than one repository has a server named {name}. Sign in to the one you mean:\n{}",
+            ready
+                .iter()
+                .map(|e| format!("  coderhelm settings mcp signin {name}{}", flag(e)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )),
+    }
+}
+
+/// Signs `e` in for runs: `claude mcp login` in the runs' own Claude
+/// folder, for the server exactly as a round gets it, since Claude Code
+/// keeps a sign-in by a server's name and settings. The server stays in a
+/// folder of its own there, where no round starts: removing it would
+/// remove its sign-in. `claude` runs one command in a folder.
+fn sign_in(
+    e: &Entry,
+    env: &dyn Fn(&str) -> Option<String>,
+    claude: &dyn Fn(&Path, &[&str]) -> bool,
+) -> Result<(), String> {
+    let entry = run_entry(&e.config, env)
+        .map_err(|var| format!("{} needs {var}, which isn't set here.", e.name))?;
+    let word = hex::encode(Sha256::digest(cache_key(e).as_bytes()));
+    let dir = home::state_dir().join("mcp-signin").join(&word[..16]);
+    home::private_dir(&dir).map_err(|x| format!("{} can't be made: {x}", dir.display()))?;
+    let runs = claude_json(&PersonClaude::in_dir(&home::claude_dir()));
+    let there = runs["projects"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(at, p)| at.ends_with(&word[..16]) && p["mcpServers"][&e.name] == entry);
+    if !there {
+        claude(&dir, &["mcp", "remove", &e.name, "--scope", "local"]);
+        let text = entry.to_string();
+        if !claude(
+            &dir,
+            &["mcp", "add-json", &e.name, &text, "--scope", "local"],
+        ) {
+            return Err(format!("Claude Code didn't take {}'s settings.", e.name));
+        }
+    }
+    if !claude(&dir, &["mcp", "login", &e.name]) {
+        return Err(format!("The sign-in to {} didn't finish.", e.name));
+    }
+    let mut all = last_states();
+    all.insert(cache_key(e), "ok".into());
+    if let Ok(b) = serde_json::to_vec(&all) {
+        let _ = home::write_private(&last_states_path(), &b);
+    }
+    Ok(())
+}
+
+/// [`sign_in`] with this machine's Claude Code, in this terminal.
+fn sign_in_here(e: &Entry) -> Result<(), String> {
+    let bin = crate::claude::bin().ok_or("Claude Code isn't on this machine yet.")?;
+    if crate::term::stdio().is_none() {
+        return Err("A sign-in needs a terminal: run this command in one.".into());
+    }
+    sign_in(e, &|k| std::env::var(k).ok(), &|dir, args| {
+        let mut c = Command::new(&bin);
+        c.args(args)
+            .env("CLAUDE_CONFIG_DIR", home::claude_dir())
+            .current_dir(dir);
+        // Only the sign-in itself talks to the person.
+        match (args.get(1) == Some(&"login"), crate::term::stdio()) {
+            (true, Some((i, o, e))) => c.stdin(i).stdout(o).stderr(e),
+            _ => c
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        };
+        c.status().is_ok_and(|s| s.success())
+    })
+}
+
+/// The servers that are on and need a sign-in before a run can use them.
+pub fn need_sign_in(
+    inv: &OwnMcpInventory,
+    choices: &[McpChoice],
+    policy: &OwnMcpPolicy,
+) -> Vec<OwnServer> {
+    let needs = |s: &&OwnServer| {
+        s.scope != McpScope::Account
+            && s.state == Some(McpState::NeedsSignIn)
+            && om::decide(s, choices, policy).0
+    };
+    inv.servers.iter().filter(needs).cloned().collect()
+}
+
+/// Signs in the server a list shows as `s`.
+pub fn sign_in_listed(clones: &[(String, PathBuf)], s: &OwnServer) -> Result<(), String> {
+    let here = entries(&PersonClaude::current(), clones);
+    let e = here
+        .iter()
+        .find(|e| e.name == s.name && e.scope == s.scope && e.repo == s.repo)
+        .ok_or_else(|| format!("{} isn't on this machine any more.", s.name))?;
+    sign_in_here(e)
+}
+
 // ── claude.ai connectors ────────────────────────────────────────────
 
 /// How long `claude mcp list` has: it checks every connector it lists.
@@ -2234,8 +2375,7 @@ pub fn for_run_at(
             continue;
         }
         // A remote server that signs in through Claude Code works once the
-        // person signed it in for runs (`claude mcp` in the runs' own
-        // Claude folder); the run page says "needed a sign in" when they
+        // person signed it in for runs ([`sign_in`]); the run page says "needed a sign in" when they
         // haven't (`setup::Usage`).
         let entry = match run_entry(&e.config, input.env) {
             Ok(v) => v,
@@ -2479,7 +2619,8 @@ pub fn table(inv: &OwnMcpInventory, choices: &[McpChoice], policy: &OwnMcpPolicy
 }
 
 /// `coderhelm settings mcp [list | on <name> [--repo owner/name] | off
-/// <name> [--repo owner/name] | reset <name>]`.
+/// <name> [--repo owner/name] | reset <name> | signin <name> [--repo
+/// owner/name]]`.
 pub fn settings_cmd(args: &[String]) -> i32 {
     use crate::repos_cli::{connected, print_json, said};
     let json_out = args.iter().any(|a| a == "--json");
@@ -2535,6 +2676,50 @@ pub fn settings_cmd(args: &[String]) -> i32 {
             } else {
                 patch.mcp_reset.push(name.to_string());
             }
+        }
+        "signin" | "sign-in" | "login" => {
+            let Some(name) = w.get(1) else {
+                eprintln!("coderhelm settings mcp signin <server>, for example: coderhelm settings mcp signin notes");
+                return 2;
+            };
+            if !om::server_name_ok(name) || name.starts_with('-') {
+                eprintln!("{name} isn't an MCP server name: letters, digits, - and _.");
+                return 2;
+            }
+            let rs = match api.settings(&cfg.device_id, &patch) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{}", said(&e, "coderhelm settings mcp"));
+                    return 1;
+                }
+            };
+            let account = connectors(CACHE_SECS, &|| list_connectors(CONNECTOR_WAIT));
+            if account
+                .iter()
+                .flatten()
+                .any(|c| om::connector_name(&c.label) == **name)
+            {
+                eprintln!("{name} is a connector of your Claude account: connect it on claude.ai, in Settings, Connectors.");
+                return 1;
+            }
+            let pc = PersonClaude::current();
+            let here = entries(&pc, &clones);
+            let waits = waiting(&pc, &clones, &rs.mcp, now_ms());
+            let on = |e: &Entry| {
+                let s = server_of(e, None, &[], &e.repo);
+                om::decide(&s, &rs.mcp, &rs.own_mcp).0 && left_out_of(&s, &waits).is_none()
+            };
+            let done = to_sign_in(&here, name, repo.as_deref(), &on).and_then(sign_in_here);
+            return match done {
+                Ok(()) => {
+                    println!("{name}: signed in for runs on this machine.");
+                    0
+                }
+                Err(why) => {
+                    eprintln!("{why}");
+                    1
+                }
+            };
         }
         other => {
             eprintln!("coderhelm settings mcp: no command {other}. Try: coderhelm settings mcp, coderhelm settings mcp off orders-db");
@@ -2596,6 +2781,16 @@ pub fn settings_cmd(args: &[String]) -> i32 {
         if let Some(why) = left_out_of(s, &waits).filter(|_| on) {
             println!("\nRuns leave {} out ({}): {why}.", s.name, s.repo);
         }
+    }
+    for s in need_sign_in(&inv, &rs.mcp, &rs.own_mcp) {
+        let repo = match repo_word(&s) {
+            "" => String::new(),
+            r => format!(" --repo {r}"),
+        };
+        println!(
+            "\nSign in to {} for runs: coderhelm settings mcp signin {}{repo}",
+            s.name, s.name
+        );
     }
     println!(
         "\nTools marked read only run; every other tool asks you first (Allow once, Always, Deny).\nA server that looks like a database, cloud administration, payments, email or chat asks for each tool until you turn it on yourself. A connector's tools always ask: CoderHelm can't see which only read."
@@ -2663,6 +2858,96 @@ mod tests {
         }
         let remote = json!({"type": "http", "url": "https://mcp.example.com"});
         assert_eq!(start_apart(&remote, &tree, &dir), Some(remote.clone()));
+    }
+
+    #[test]
+    fn a_sign_in_is_for_the_server_as_runs_get_it() {
+        let _h = home::testenv::home("mcp-signin");
+        home::ensure().unwrap();
+        let e = |name: &str, scope, repo: &str, config: Value| Entry {
+            name: name.into(),
+            scope,
+            repo: repo.into(),
+            config,
+            approved: None,
+        };
+        let http = |url: &str| json!({"type": "http", "url": url});
+        let here = [
+            e("notes", McpScope::User, "", http("https://${HOST}/mcp")),
+            e(
+                "notes",
+                McpScope::Project,
+                "larkspur/web",
+                http("https://a.example.com"),
+            ),
+            e(
+                "designs",
+                McpScope::Project,
+                "larkspur/web",
+                http("https://b.example.com"),
+            ),
+            e(
+                "designs",
+                McpScope::Project,
+                "larkspur/api",
+                http("https://c.example.com"),
+            ),
+            e("local", McpScope::User, "", json!({"command": "local-mcp"})),
+        ];
+        let pick = |name: &str, repo: Option<&str>, on: bool| {
+            to_sign_in(&here, name, repo, &|_| on).map(|e| (e.scope, e.repo.clone()))
+        };
+        assert_eq!(
+            pick("notes", None, true),
+            Ok((McpScope::User, String::new()))
+        );
+        let web = Ok((McpScope::Project, "larkspur/web".to_string()));
+        assert_eq!(pick("notes", Some("larkspur/web"), true), web);
+        let two = pick("designs", None, true).unwrap_err();
+        assert!(two.contains("signin designs --repo larkspur/api"), "{two}");
+        let off = pick("designs", Some("larkspur/api"), false).unwrap_err();
+        assert!(off.contains("mcp on designs --repo larkspur/api"), "{off}");
+        assert!(pick("local", None, true)
+            .unwrap_err()
+            .contains("no sign-in"));
+        assert!(pick("other", None, true).unwrap_err().contains("No server"));
+
+        let ran = std::cell::RefCell::new(Vec::<String>::new());
+        let env = |k: &str| (k == "HOST").then(|| "notes.example.com".to_string());
+        let does = |ok: bool| {
+            ran.borrow_mut().clear();
+            sign_in(&here[0], &env, &|dir, args| {
+                assert!(dir.starts_with(home::state_dir()) && dir.is_dir());
+                ran.borrow_mut().push(args.join(" "));
+                // As `claude mcp add-json` keeps it.
+                if args[1] == "add-json" {
+                    let entry: Value = serde_json::from_str(args[3]).unwrap();
+                    let runs = json!({"projects": {dir.to_str().unwrap(): {"mcpServers": {args[2]: entry}}}});
+                    let at = home::claude_dir().join(".claude.json");
+                    home::write_private(&at, runs.to_string().as_bytes()).unwrap();
+                }
+                args[1] != "login" || ok
+            })
+        };
+        assert!(does(false).unwrap_err().contains("didn't finish"));
+        let entry = run_entry(&here[0].config, &env).unwrap();
+        assert_eq!(
+            *ran.borrow(),
+            [
+                "mcp remove notes --scope local".to_string(),
+                format!("mcp add-json notes {entry} --scope local"),
+                "mcp login notes".into(),
+            ]
+        );
+        assert!(entry.to_string().contains("https://notes.example.com/mcp"));
+        assert_eq!(state_of(&here[0]), Some(McpState::NeedsSignIn));
+        // Again: the server is there as it is, so an earlier sign-in stays.
+        does(true).unwrap();
+        assert_eq!(*ran.borrow(), ["mcp login notes"]);
+        assert_eq!(state_of(&here[0]), None);
+        assert!(sign_in(&here[0], &|_| None, &|_, _| true)
+            .unwrap_err()
+            .contains("needs HOST"));
     }
 
     #[test]

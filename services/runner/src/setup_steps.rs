@@ -482,7 +482,7 @@ fn own_step(ui: &mut Ui, rows: &mut [OwnRow], mac: &str) -> Answer<()> {
     let ticked: Vec<bool> = rows.iter().map(|r| r.on).collect();
     let on = ui.multiselect(
         &format!("Which of your own Claude setup can runs on this {mac} use?"),
-        "Your team's rules win over it. Scripts, plugins and hooks stay out.",
+        "Your team's rules win over it. Scripts and hooks stay out.",
         &opts,
         &ticked,
     )?;
