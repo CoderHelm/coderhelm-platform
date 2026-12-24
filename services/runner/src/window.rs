@@ -471,10 +471,10 @@ fn window_file() -> std::io::Result<PathBuf> {
     Ok(p)
 }
 
-/// The command that opens `file` in a terminal.
-fn open_command(file: &Path) -> Command {
+/// The command that opens `file` in the terminal with this bundle id.
+fn open_command(terminal: &str, file: &Path) -> Command {
     let mut c = Command::new(stand_in().unwrap_or_else(|| "/usr/bin/open".into()));
-    c.args(["-b", terminal()]).arg(file);
+    c.args(["-b", terminal]).arg(file);
     c
 }
 
@@ -486,12 +486,17 @@ fn launch() -> bool {
     let Ok(file) = window_file() else {
         return false;
     };
-    open_command(&file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let opens = |terminal: &str| {
+        open_command(terminal, &file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let (last, always) = (terminal(), TERMINALS[0].1);
+    // The one used last may be gone from this machine.
+    opens(last) || (last != always && opens(always))
 }
 
 /// A window for the run was opened and hasn't said hello yet.
@@ -527,6 +532,11 @@ pub fn cmd_asked() -> i32 {
         println!("Nothing is waiting to open here. Press the button on the run's page again.");
         return 1;
     };
+    if let Err(why) = still_theirs(&run) {
+        println!("{why}");
+        log::event("window_not_opened", &[("run", &run), ("why", &why)]);
+        return 1;
+    }
     match crate::take_session::open(&run, crate::take_session::From::Command) {
         crate::take_session::Outcome::NotOpened(why) => {
             // Open in another window is open.
@@ -537,6 +547,23 @@ pub fn cmd_asked() -> i32 {
             1
         }
         o => o.code(),
+    }
+}
+
+/// The run may have gone back between the press and the window: opening it
+/// would take it over again. Not being able to ask keeps nobody out.
+fn still_theirs(run_id: &str) -> Result<(), String> {
+    let h = theirs(run_id).ok_or("This run isn't with you on this machine any more.")?;
+    let said = handover::api()
+        .ok()
+        .and_then(|(api, dev)| handover::whose(&api, &dev, &h.run_id).ok().flatten());
+    match said {
+        Some(s) if s.whose != "yours" => Err(format!(
+            "{} isn't with you any more. {}",
+            notify::key(&h.ticket),
+            crate::style::clean(&s.message)
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -570,6 +597,10 @@ pub fn asked(ask: &OpenAsk, windows_on: bool) {
 
 /// Opens Claude for `h` unless `why` speaks against it, or it is open.
 fn open_for(h: &Handed, why: Option<NoWindow>) {
+    // The window, or what is said instead of it, says that it is theirs.
+    if let Some(p) = file(&h.run_id, "yours") {
+        home::remove(&p);
+    }
     let k = notify::key(&h.ticket);
     if seated(&h.run_id).is_some() {
         say(
@@ -624,6 +655,39 @@ fn not_opened(h: &Handed, why: NoWindow) {
     say(h, &format!("{k} is with you"), &body, buttons);
 }
 
+/// How long a run that was just taken over waits for its window before the
+/// person is told that it is theirs, and when that is old news.
+const YOURS_AFTER_SECS: i64 = 30;
+const YOURS_UNTIL_SECS: i64 = 900;
+
+/// The round left its copy to the person. The run page's button opens a
+/// window for it in a moment; taken over any other way, they are told.
+pub fn yours_now(run_id: &str) {
+    if let Some(p) = file(run_id, "yours") {
+        let _ = home::write_private(&p, b"");
+    }
+}
+
+/// The runs to tell the person about: taken over a while ago, and no window
+/// was asked for.
+fn told_yours() -> Vec<Handed> {
+    let mut v = Vec::new();
+    for run in runs_with("yours") {
+        let Some((p, a)) = file(&run, "yours").and_then(|p| Some((p.clone(), age(&p)?))) else {
+            continue;
+        };
+        let open = seated(&run).is_some() || coming(&run);
+        if !open && a < YOURS_AFTER_SECS {
+            continue;
+        }
+        home::remove(&p);
+        if !open && a < YOURS_UNTIL_SECS {
+            v.extend(theirs(&run));
+        }
+    }
+    v
+}
+
 // ── Notifications with buttons ─────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -637,6 +701,9 @@ enum Buttons {
 
 /// Off the caller's thread: the helper waits for macOS's answer.
 fn say(h: &Handed, title: &str, body: &str, buttons: Buttons) {
+    if notify::off() {
+        return;
+    }
     let (title, body) = (title.to_string(), body.to_string());
     let link = known(&h.run_id).link;
     let ask = match buttons {
@@ -688,6 +755,14 @@ fn pressed() -> Vec<Pressed> {
 /// One look: windows that never came, windows closed without an answer, and
 /// buttons pressed. Answers the runs to give back.
 pub fn tend() -> Vec<String> {
+    for h in told_yours() {
+        say(
+            &h,
+            &format!("{} is yours now", notify::key(&h.ticket)),
+            "Its copy is on this machine. Open CoderHelm in a terminal: it is on top of the list, under With you.",
+            Buttons::None,
+        );
+    }
     for run in runs_with("asked") {
         if coming(&run) {
             continue;
@@ -966,6 +1041,68 @@ mod tests {
         assert_eq!(step("run_1").back_failed, "CoderHelm is being updated.");
         Seat::take("run_1").unwrap().leave();
         assert_eq!(step("run_1").back_failed, "", "open again since");
+        done();
+    }
+
+    #[test]
+    fn a_terminal_that_is_gone_gives_way_to_terminal() {
+        let (_h, said) = at_home("win5");
+        let opener = home::root().join("opener");
+        let text = std::fs::read_to_string(&opener).unwrap();
+        let gone = format!("{text}[ \"$2\" != com.googlecode.iterm2 ]\n");
+        std::fs::write(&opener, gone).unwrap();
+        home::write_private(&dir().join("terminal"), b"iTerm.app").unwrap();
+        asked(&ask("run_1"), true);
+        let tried = std::fs::read_to_string(&said).unwrap();
+        let tried: Vec<&str> = tried
+            .lines()
+            .map(|l| l.split(' ').nth(1).unwrap())
+            .collect();
+        assert_eq!(tried, ["com.googlecode.iterm2", "com.apple.Terminal"]);
+        assert_eq!(step("run_1").step, CopyStep::Opening);
+        done();
+    }
+
+    #[test]
+    fn one_press_gives_a_window_or_one_notice() {
+        let (_h, _) = at_home("win6");
+        let waited = |secs: u64| {
+            let at = std::time::SystemTime::now() - Duration::from_secs(secs);
+            let p = file("run_1", "yours").unwrap();
+            File::open(p).unwrap().set_modified(at).unwrap();
+        };
+        // Pressed on the page: the window comes, and nothing is said.
+        yours_now("run_1");
+        assert!(told_yours().is_empty(), "the press may still come");
+        asked(&ask("run_1"), true);
+        assert!(runs_with("yours").is_empty());
+        home::remove(&file("run_1", "asked").unwrap());
+        // No window either: that notice is the only one.
+        yours_now("run_1");
+        asked(&ask("run_1"), false);
+        assert!(runs_with("yours").is_empty());
+        // Taken over another way: said once.
+        yours_now("run_1");
+        waited(60);
+        assert_eq!(told_yours().len(), 1);
+        assert!(told_yours().is_empty());
+        // The machine was off meanwhile.
+        yours_now("run_1");
+        waited(3600);
+        assert!(told_yours().is_empty() && runs_with("yours").is_empty());
+        done();
+    }
+
+    #[test]
+    fn a_run_given_back_before_its_window_came_isnt_opened() {
+        let (_h, _) = at_home("win7");
+        // No server to ask: the copy here decides.
+        assert_eq!(still_theirs("run_1"), Ok(()));
+        let mut h = handover::load("run_1").unwrap();
+        h.given = true;
+        handover::save(&h);
+        assert!(still_theirs("run_1").is_err());
+        assert!(still_theirs("run_none").is_err());
         done();
     }
 

@@ -73,6 +73,17 @@ pub fn take(run: &str) -> Vec<Order> {
         .collect()
 }
 
+/// Whether its person took `run` over and wants it stopped at once. The
+/// order stays: whoever stops the round reads it here.
+pub fn hand_over(run: &str) -> bool {
+    std::fs::read_dir(dir(run)).is_ok_and(|rd| {
+        rd.flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+            .any(|o: Order| o == Order::HandOver)
+    })
+}
+
 /// Forgets what was given: the round starts or ended.
 pub fn clear(run: &str) {
     home::remove(&dir(run));
@@ -101,6 +112,9 @@ mod tests {
         give("r2", &Order::GoOn).unwrap();
         assert_eq!(take("r1"), [Order::Interrupt, m]);
         assert!(take("r1").is_empty());
+        assert!(!hand_over("r2"));
+        give("r2", &Order::HandOver).unwrap();
+        assert!(hand_over("r2") && hand_over("r2"));
         clear("r2");
         assert!(take("r2").is_empty());
     }

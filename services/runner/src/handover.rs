@@ -19,7 +19,9 @@
 
 use std::path::{Path, PathBuf};
 
-use runner_api::handed::{HandedAnswer, HandedKind, HandedPost, TakeoverAnswer};
+use runner_api::handed::{
+    HandedAnswer, HandedKind, HandedPost, TakeoverAnswer, TakeoverPost, TakeoverStatus,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{Api, ApiError};
@@ -64,9 +66,17 @@ pub struct Handed {
     /// Claude was opened in the copy.
     #[serde(default)]
     pub opened: bool,
-    /// The branch's commit that holds the work, once it was read back there.
+    /// The copy's own commit the branch holds, once it was read back there.
+    /// Never one of somebody else's on top of it.
     #[serde(default)]
     pub sent: String,
+    /// The server says the run isn't the person's any more (it went on
+    /// somewhere else, or ended), in its own word. The copy stays.
+    #[serde(default)]
+    pub over: String,
+    /// What is nowhere but in this copy, once that kept it past its time.
+    #[serde(default)]
+    pub held: String,
     /// When it was given back.
     #[serde(default)]
     pub given_at: String,
@@ -140,9 +150,12 @@ pub fn all() -> Vec<Handed> {
     v
 }
 
-/// The copies not given back yet.
+/// The copies of runs that are with the person now.
 pub fn waiting() -> Vec<Handed> {
-    all().into_iter().filter(|h| !h.given).collect()
+    all()
+        .into_iter()
+        .filter(|h| !h.given && h.over.is_empty())
+        .collect()
 }
 
 // ── A copy the person took over is theirs ──────────────────────────────
@@ -152,9 +165,91 @@ pub fn waiting() -> Vec<Handed> {
 /// editor, a terminal or Claude is open in it), and its name is never used
 /// again while its record is there. `None`: the records can't be looked at.
 pub fn folder_for(run_id: &str) -> Option<String> {
-    std::iter::once(run_id.to_string())
-        .chain((2..100).map(|n| format!("{run_id}.{n}")))
-        .find(|f| !recorded(f))
+    names(run_id).find(|f| !recorded(f))
+}
+
+/// A name for a copy made now for a person: no record has it, and no folder.
+/// What is in a folder already may be nowhere else.
+pub fn free_folder(run_id: &str) -> Option<String> {
+    let work = home::work_dir();
+    let free = |f: &String| {
+        !recorded(f)
+            && matches!(std::fs::symlink_metadata(work.join(f)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    };
+    names(run_id).find(free)
+}
+
+fn names(run_id: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(run_id.to_string()).chain((2..100).map(move |n| format!("{run_id}.{n}")))
+}
+
+/// A copy a round left here without saying whose it is: kept to be sent when
+/// the network is back, or because its change held a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    pub worktree: PathBuf,
+    pub base: String,
+    pub round: u32,
+}
+
+/// What a round of `run_id` in `repo` left here, newest first. Only to be
+/// asked for while no round of it works here.
+pub fn left_behind(run_id: &str, repo: &str) -> Vec<Left> {
+    let journal = std::fs::read(crate::run::journal_path(run_id))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<crate::run::Journal>(&b).ok());
+    let mut found = Vec::new();
+    for f in names(run_id).filter(|f| !recorded(f)) {
+        let root = home::work_dir().join(f);
+        if !root.is_dir() {
+            continue;
+        }
+        let own = journal.as_ref().filter(|j| {
+            let wt = Path::new(&j.worktree);
+            wt.starts_with(&root) && wt.is_dir() && !j.base_sha.is_empty()
+        });
+        if let Some(j) = own {
+            found.push(Left {
+                worktree: PathBuf::from(&j.worktree),
+                base: j.base_sha.clone(),
+                round: j.round,
+            });
+            continue;
+        }
+        let of_repo = crate::copies::under(std::slice::from_ref(&root))
+            .into_iter()
+            .map(|(_, c)| c)
+            .find(|c| {
+                let clone = c.common.parent();
+                !c.base.is_empty() && clone.is_some_and(|d| crate::project::clone_ok(d, repo))
+            });
+        found.extend(of_repo.map(|c| Left {
+            worktree: c.worktree,
+            base: c.base,
+            round: 0,
+        }));
+    }
+    found.reverse();
+    found
+}
+
+/// Makes what a round left the person's: committed, written down, and no
+/// round's to send or remove any more.
+pub fn adopt(run_id: &str, ticket: &str, repo: &str, left: &Left) -> Handed {
+    let h = keep(
+        run_id,
+        ticket,
+        repo,
+        left.round,
+        &left.base,
+        &left.worktree,
+        "",
+        false,
+    );
+    home::remove(&home::runs_state_dir().join(run_id));
+    home::remove_run_files(run_id);
+    h
 }
 
 /// The run a folder in the work folder belongs to ([`folder_for`]).
@@ -497,9 +592,86 @@ pub fn path_of(run_id: &str, what: &str) -> String {
 }
 
 /// Takes the run over. For the person who has it already it changes
-/// nothing (an older server refuses it then).
-pub fn take(api: &Api, dev: &str, run_id: &str) -> Result<TakeoverAnswer, ApiError> {
-    api.call(dev, &path_of(run_id, "takeover"), &serde_json::json!({}))
+/// nothing (an older server refuses it then). `keeps_copy`: one is made here
+/// when no other machine keeps one.
+pub fn take(
+    api: &Api,
+    dev: &str,
+    run_id: &str,
+    keeps_copy: bool,
+) -> Result<TakeoverAnswer, ApiError> {
+    let r: Result<TakeoverAnswer, ApiError> = api.call(
+        dev,
+        &path_of(run_id, "takeover"),
+        &TakeoverPost { keeps_copy },
+    );
+    // Its words go on a terminal.
+    r.map(|mut a| {
+        for s in [&mut a.ticket, &mut a.repo, &mut a.message, &mut a.copy_on] {
+            *s = crate::style::clean(s);
+        }
+        a
+    })
+}
+
+/// Whose the run is now. Asking changes nothing. `None`: this server can't
+/// say.
+pub fn whose(api: &Api, dev: &str, run_id: &str) -> Result<Option<TakeoverStatus>, ApiError> {
+    match api.get(dev, &path_of(run_id, "takeover")) {
+        Ok(s) => Ok(Some(s)),
+        Err(ApiError::Refused {
+            status: 404 | 405, ..
+        })
+        | Err(ApiError::Bad(404 | 405)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Writes down in `h` what the server says about whose it is, when it isn't
+/// the person's any more. Answers whether it is theirs.
+pub fn note_whose(h: &mut Handed, s: &TakeoverStatus) -> bool {
+    if s.whose == "yours" {
+        return true;
+    }
+    if matches!(
+        s.whose.as_str(),
+        "given_back" | "someone_else" | "ended" | "not_taken"
+    ) && !h.given
+    {
+        h.over.clone_from(&s.whose);
+        save(h);
+    }
+    false
+}
+
+/// Asks about each run that is with the person here, so one that was merged,
+/// closed or given back somewhere else doesn't wait here for ever.
+pub fn refresh() {
+    if waiting().is_empty() {
+        return;
+    }
+    let cfg = home::Config::load();
+    let Ok(api) = Api::new(&cfg) else {
+        return;
+    };
+    refresh_from(&api, &cfg.device_id);
+}
+
+pub(crate) fn refresh_from(api: &Api, dev: &str) {
+    for h in waiting() {
+        // Asked without its seat: a key pressed meanwhile opens the run.
+        let Ok(Some(s)) = whose(api, dev, &h.run_id) else {
+            continue;
+        };
+        // One that is open is asked about when it closes.
+        let Some(_seat) = crate::take_session::guard(&h.run_id) else {
+            continue;
+        };
+        // As it is now, not as it was before the question.
+        if let Some(mut h) = self::mine(&h.run_id) {
+            note_whose(&mut h, &s);
+        }
+    }
 }
 
 /// Sends the copy's work, unless it holds a value from the copy's local
@@ -566,7 +738,8 @@ pub fn give_back_from_dashboard(api: &Api, dev: &str, run_id: &str) {
                 crate::give::give(api, dev, &mut h, "", false, &|_| {})
             });
             if let Err(e) = &sent {
-                let again = !e.closed && e.ask.is_empty();
+                // Something has to change first, there or in Claude.
+                let again = !e.closed && !e.who && e.ask.is_empty();
                 crate::window::back_failed(run_id, &e.why, again);
             }
             match sent {
@@ -777,10 +950,10 @@ fn take_words(run_id: &str) -> i32 {
     };
     // An earlier takeover's copy isn't the one to wait for.
     let before: Vec<String> = all().into_iter().map(|h| h.worktree).collect();
-    let a = match take(&api, &dev, run_id) {
+    let a = match take(&api, &dev, run_id, false) {
         Ok(a) => a,
         Err(ApiError::Refused { body, .. }) => {
-            eprintln!("{}", body.message);
+            eprintln!("{}", crate::style::clean(&body.message));
             return 1;
         }
         Err(e) => {
@@ -858,7 +1031,7 @@ pub fn cmd_giveback(args: &[String]) -> i32 {
     if !plain && said.is_none() && crate::take_session::person_here() {
         return crate::take_session::give_back(&h.run_id).code();
     }
-    let Some(_seat) = crate::take_session::guard(&h.run_id) else {
+    let Some(_seat) = crate::take_session::guard_soon(&h.run_id) else {
         eprintln!(
             "{} is open in Claude. Leave Claude there, then choose Give it back.",
             h.ticket
@@ -871,7 +1044,7 @@ pub fn cmd_giveback(args: &[String]) -> i32 {
         return 1;
     }
     println!("{}", crate::take_session::changed_words(&l));
-    for n in &l.notes {
+    for n in l.sends().iter().chain(&l.notes) {
         println!("{n}");
     }
     let asks = crate::cli::interactive(args);

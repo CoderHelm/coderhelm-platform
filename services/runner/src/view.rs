@@ -2078,8 +2078,10 @@ pub const HELP: [(&str, &[Hint]); 3] = [
             ),
             ("i", "interrupt it: it stops where it is and waits for you"),
             ("c", "after an interrupt: go on without a message"),
-            ("t", "take it over: it opens in your own Claude Code"),
-            ("g", "give one that is with you back to CoderHelm"),
+            (
+                "t, g",
+                "take it over into your own Claude Code; g gives it back",
+            ),
             ("x", "cancel it; it asks first and says what that does"),
             ("r", "try a run again that failed or was cancelled"),
             ("d", "what it changed so far"),

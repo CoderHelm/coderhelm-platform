@@ -23,6 +23,10 @@ struct Heard {
     answer: Mutex<String>,
     /// The private package, packed.
     package: Mutex<Vec<u8>>,
+    /// The person takes the run over just before a message whose path ends
+    /// with the word, or that has it in it; from then on every message is
+    /// told to try again. `checking`: once the round is that far.
+    taken: Mutex<Option<(&'static str, Arc<Shared>)>>,
     /// Requests for it the registry refused.
     refused: AtomicU64,
 }
@@ -96,8 +100,16 @@ fn reply(mut s: TcpStream, heard: &Heard, at: &str) -> Option<()> {
             "mcp" => json!({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}}),
             _ => json!({}),
         };
+        let taken = heard.taken.lock().unwrap().clone();
+        let taken = taken.is_some_and(|(at, shared)| {
+            if path.ends_with(at) || body.to_string().contains(at) {
+                shared.signal(Signal::HandedOver);
+            }
+            matches!(shared.current(), Some(Signal::HandedOver))
+        });
         heard.posts.lock().unwrap().push((path, body));
-        (200, a.to_string().into_bytes())
+        let status = if taken { 503 } else { 200 };
+        (status, a.to_string().into_bytes())
     };
     write!(
         s,
@@ -243,7 +255,7 @@ impl World {
         self.heard.posts.lock().unwrap().clear();
         *self.heard.answer.lock().unwrap() = answer.into();
 
-        let claimed: Claimed = serde_json::from_value(json!({
+        let mut claimed: Claimed = serde_json::from_value(json!({
             "run_id": run_id, "round": 1, "epoch": 1, "lease_until": "2026-12-22T18:00:00Z",
             "run_token": "rt",
             "clone": {"url": URL, "username": "x-access-token", "token": "t",
@@ -278,24 +290,26 @@ impl World {
                 ..Default::default()
             },
         );
-        let shared = Arc::new(Shared {
-            run_id: run_id.into(),
-            ticket_key: "SHOP-412".into(),
-            repo: REPO.into(),
-            round: 1,
-            epoch: AtomicU64::new(1),
-            token: Arc::new(Mutex::new("rt".into())),
-            signal: Mutex::new(None),
-            alive: AtomicBool::new(false),
-            interrupted: AtomicBool::new(false),
-            done: AtomicBool::new(false),
-            acked_seq: AtomicU64::new(0),
-            started: Instant::now(),
-            task: Mutex::new(String::new()),
-            checkpoint_now: AtomicBool::new(false),
-            inbox: Mutex::new(Vec::new()),
-            heard: Mutex::new(Default::default()),
-        });
+        let shared = Arc::new(shared_of(run_id));
+        if let Some((at, s)) = self.heard.taken.lock().unwrap().as_mut() {
+            *s = shared.clone();
+            ctx.person.local_review = true;
+            if *at == "checking" {
+                claimed.brief.recheck = serde_json::from_value(json!({
+                    "steps": [{"label": "Tests", "command": "sleep 3"}]
+                }))
+                .unwrap();
+                let run = run_id.to_string();
+                std::thread::spawn(move || {
+                    let now = || crate::runs::find(&crate::runs::list(), &run);
+                    while now().is_none_or(|e| e.state != "checking") {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    // Pressed at this machine, before the server says it.
+                    crate::orders::give(&run, &crate::orders::Order::HandOver).unwrap();
+                });
+            }
+        }
         run(ctx, claimed, shared);
         std::env::remove_var("CODERHELM_CLAUDE_BIN");
 
@@ -322,6 +336,27 @@ impl World {
             uploads: to("/upload"),
             asks: to("/asks"),
         }
+    }
+}
+
+fn shared_of(run_id: &str) -> Shared {
+    Shared {
+        run_id: run_id.into(),
+        ticket_key: "SHOP-412".into(),
+        repo: REPO.into(),
+        round: 1,
+        epoch: AtomicU64::new(1),
+        token: Arc::new(Mutex::new("rt".into())),
+        signal: Mutex::new(None),
+        alive: AtomicBool::new(false),
+        interrupted: AtomicBool::new(false),
+        done: AtomicBool::new(false),
+        acked_seq: AtomicU64::new(0),
+        started: Instant::now(),
+        task: Mutex::new(String::new()),
+        checkpoint_now: AtomicBool::new(false),
+        inbox: Mutex::new(Vec::new()),
+        heard: Mutex::new(Default::default()),
     }
 }
 
@@ -392,6 +427,32 @@ fn a_round_after_a_takeover_leaves_the_persons_copy_alone() {
         assert!(crate::handover::keeps(&hers));
         let beside = home::work_dir().join(format!("{run}.2"));
         assert!(!beside.exists(), "the round's own copy stayed");
+    }
+}
+
+/// The person takes the run over after Claude is done and before the round
+/// is: while its rules for the review come, while the work goes up, at the
+/// finish. The copy is theirs with everything in it, at once.
+#[test]
+fn a_takeover_while_the_round_finishes_keeps_its_copy() {
+    let w = World::new("round-taken");
+    for (run, at) in [
+        ("run_1", "review_rules"),
+        ("run_2", "checking"),
+        ("run_3", "/upload"),
+        ("run_4", "/finish"),
+    ] {
+        let nobody = Arc::new(shared_of("x"));
+        *w.heard.taken.lock().unwrap() = Some((at, nobody));
+        let began = Instant::now();
+        w.round(run, &w.main, "", json!({}), "");
+        assert!(began.elapsed() < Duration::from_secs(60), "{at}: it waited");
+        let h = crate::handover::mine(run).unwrap_or_else(|| panic!("{at}: no copy is kept"));
+        let wt = PathBuf::from(&h.worktree);
+        let text = std::fs::read_to_string(wt.join("change.txt")).unwrap_or_default();
+        assert_eq!(text, "changed\n", "{at}");
+        assert!(!git::uncommitted(&wt), "{at}: the work isn't committed");
+        assert!(!journal_path(run).exists(), "{at}: it would be sent again");
     }
 }
 

@@ -5545,7 +5545,7 @@ async fn a_run_given_back_goes_on_from_its_branch_and_no_step_loses_work() {
     w.f.store.set_worker_takes(&[]);
     let (went, said) = gives_back(&w, "Keep the note").await;
     assert!(!went, "{said}\n{}", w.dump());
-    assert!(said.contains("still here"), "{said}");
+    assert!(said.contains("Try again in a few minutes"), "{said}");
     still_hers("the give back", &said);
     assert_eq!(w.record().await.state, Some(LocalState::TakenOver));
     w.f.store
@@ -5555,7 +5555,9 @@ async fn a_run_given_back_goes_on_from_its_branch_and_no_step_loses_work() {
     assert!(went, "{said}\n{}", w.dump());
     assert!(went_on(&w), "{said}\n{}", w.dump());
     assert_ne!(w.record().await.state, Some(LocalState::TakenOver));
-    let row = w.f.store.get("runs", TEAM, run).unwrap();
+    // Runs are kept by their id, not under a sort key.
+    let rows = w.f.store.rows("runs");
+    let row = rows.iter().find(|r| r["run_id"] == run).unwrap();
     let on = &row[common::local_runs::given::BRANCH];
     assert_eq!(on, &json!(branch), "{row}");
     let head = there();
@@ -5574,6 +5576,39 @@ async fn a_run_given_back_goes_on_from_its_branch_and_no_step_loses_work() {
     assert!(copy.join("src/late.ts").is_file());
     let (went, said) = gives_back(&w, "").await;
     assert!(!went && said.contains("isn't with you"), "{said}");
+}
+
+/// A copy made from the run's branch, given back with nothing changed: it
+/// isn't the round's own start, and the run goes on all the same, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_fetched_from_its_branch_goes_back_unchanged() {
+    let (run, branch) = ("run_653", "coderhelm/shop-412-653");
+    let (w, copies) = with_priya("backsame", run, branch, false).await;
+    let copy = &copies[0];
+    // The branch has what the round did, and the copy starts there.
+    let tip = git(copy, &["rev-parse", "HEAD"]);
+    let bare = w.gh.projects.join(format!("{REPO}.git"));
+    let name = format!("refs/heads/{branch}");
+    let to = bare.to_string_lossy().to_string();
+    // A copy takes no folder as an address by itself.
+    let allow = ["-c", "protocol.file.allow=always", "push", "-q"];
+    git(
+        copy,
+        &[&allow[..], &[&to, &format!("{tip}:{name}")]].concat(),
+    );
+    let at = w.home().join(format!(".coderhelm/state/handed/{run}.json"));
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+    record["base_sha"] = json!(tip);
+    record["tip"] = json!(tip);
+    std::fs::write(&at, record.to_string()).unwrap();
+
+    let (went, said) = gives_back(&w, "").await;
+    assert!(went, "{said}\n{}", w.dump());
+    assert!(said.contains("Nothing had changed"), "{said}");
+    assert!(went_on(&w), "{said}\n{}", w.dump());
+    let there = git(&bare, &["for-each-ref", "--format=%(objectname)", &name]);
+    assert_eq!(there, tip, "nothing was pushed");
+    assert_ne!(w.record().await.state, Some(LocalState::TakenOver));
 }
 
 /// GitHub can't be read when CoderHelm checks the branch: the answer is to

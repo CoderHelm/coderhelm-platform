@@ -84,6 +84,12 @@ pub(crate) mod stand_in {
     use std::cell::RefCell;
 
     thread_local!(static AT: RefCell<Option<(String, String)>> = const { RefCell::new(None) });
+    thread_local!(static MORE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+
+    /// More of git's settings, beside the address.
+    pub fn more(settings: &[String]) {
+        MORE.with(|m| *m.borrow_mut() = settings.to_vec());
+    }
 
     pub fn set(url: &str, dir: &std::path::Path) {
         let dir = format!("file://{}", dir.display());
@@ -95,12 +101,15 @@ pub(crate) mod stand_in {
         let Some((url, dir)) = at else {
             return Vec::new();
         };
-        vec![
-            "-c".into(),
+        let more = MORE.with(|m| m.borrow().clone());
+        [
             format!("url.{dir}.insteadOf={url}"),
-            "-c".into(),
             "protocol.file.allow=always".into(),
         ]
+        .into_iter()
+        .chain(more)
+        .flat_map(|s| ["-c".to_string(), s])
+        .collect()
     }
 }
 

@@ -383,6 +383,14 @@ fn buttons(tool: &Tool, run: Option<(&str, &str)>) -> Vec<String> {
     }
 }
 
+/// No notification is shown: turned off, or a test with no stand-in for the
+/// notifier.
+pub fn off() -> bool {
+    let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    std::env::var("CODERHELM_NOTIFY").as_deref() == Ok("off")
+        || (!set("CODERHELM_NOTIFIER") && (cfg!(test) || set("CODERHELM_NO_UNIT")))
+}
+
 /// [`deliver`], with buttons for a copy the person took over.
 pub fn deliver_with(
     title: &str,
@@ -390,7 +398,7 @@ pub fn deliver_with(
     link: &str,
     run: Option<(&str, &str)>,
 ) -> Result<&'static str, String> {
-    if std::env::var("CODERHELM_NOTIFY").as_deref() == Ok("off") {
+    if off() {
         return Err("notifications are turned off on this machine".into());
     }
     let t = tool();

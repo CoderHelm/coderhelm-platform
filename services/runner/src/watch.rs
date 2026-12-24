@@ -871,10 +871,6 @@ impl App {
                     "{} isn't working on this machine, so it can't be taken over here.",
                     r.ticket
                 ),
-                "g" => format!(
-                    "{} isn't with you, so there is nothing to give back.",
-                    r.ticket
-                ),
                 "i" if r.action == view::INTERRUPTING => {
                     format!("{} is stopping where it is.", r.ticket)
                 }
@@ -1318,6 +1314,7 @@ fn beside(r: Remote, rx: Receiver<Want>, tell: Tell) {
         }
         if due(last_known, if busy { BUSY } else { IDLE }) {
             last_known = Some(Instant::now());
+            crate::handover::refresh();
             let known = runs::known();
             let ids: Vec<String> = here
                 .iter()
@@ -1540,8 +1537,14 @@ pub fn run(run: Option<String>) -> i32 {
                         break;
                     }
                     match done {
-                        Outcome::GivenBack => app
-                            .say_note(Tone::Good, format!("{} is back with CoderHelm.", r.ticket)),
+                        Outcome::GivenBack => app.say_note(
+                            Tone::Good,
+                            format!(
+                                "{} is back with CoderHelm. Press t on it to take it over again.",
+                                r.ticket
+                            ),
+                        ),
+                        Outcome::NotTheirs(said) => app.say_note(Tone::Text, said),
                         Outcome::Kept => {
                             app.say_note(Tone::Text, format!("{} stays yours.", r.ticket))
                         }
@@ -1893,9 +1896,11 @@ mod tests {
         drawn(&mut a);
         assert!(matches!(a.on_key(Key::Char('y')), Effect::Cancel(r) if r.run_id == "r1"));
         assert!(matches!(a.on_key(Key::Char('t')), Effect::Takeover(r) if r.run_id == "r1"));
-        // Nothing to give back while CoderHelm has it.
+        // g gives back only a run that is with the person; on another it goes
+        // to the top of the list, as it always did.
+        assert!(!text(&mut a).contains("give back"));
         assert_eq!(a.on_key(Key::Char('g')), Effect::None);
-        assert!(text(&mut a).contains("isn't with you"));
+        assert_eq!(a.picked, "r2");
     }
 
     #[test]
