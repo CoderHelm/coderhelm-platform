@@ -1442,7 +1442,7 @@ fn version_words(key: &str, all: &[Version]) -> String {
                 out.push(format!("    Differs in {}", files.join(", ")));
             }
         }
-        let view = Kept::of(&v.config, &v.print.named(), "").view;
+        let view = Kept::view_of(&v.config, &v.print.named());
         out.extend(view.lines().into_iter().map(|l| format!("    {l}")));
     }
     out.join("\n")

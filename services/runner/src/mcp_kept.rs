@@ -95,6 +95,14 @@ impl Kept {
         for (name, hash) in files {
             sums.insert(key(McpPart::File, name), sum(hash));
         }
+        Kept {
+            view: Kept::view_of(config, files),
+            sums,
+        }
+    }
+
+    /// A server as its person sees it, with nothing kept to compare later.
+    pub fn view_of(config: &Value, files: &BTreeMap<String, String>) -> McpView {
         // Only what a run would use: the same choice as [`crate::own_mcp::run_entry`].
         let starts = transport(config) == McpTransport::Stdio;
         let used = |k: &str| part_used(config, k, starts);
@@ -128,10 +136,7 @@ impl Kept {
             .chain(&view.headers)
             .map(|s| shown::hidden_in(s))
             .sum();
-        Kept {
-            view: view.fit(),
-            sums,
-        }
+        view.fit()
     }
 
     /// What differs in `now` from this one.
@@ -168,9 +173,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The two sides of a comparison share it.
+    static SALT: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("{:016x}", rand::random::<u64>()));
+
     fn kept(config: Value, file: &str) -> Kept {
         let files = BTreeMap::from([("tools/server.js".to_string(), file.to_string())]);
-        Kept::of(&config, &files, "salt")
+        Kept::of(&config, &files, &SALT)
     }
 
     #[test]
