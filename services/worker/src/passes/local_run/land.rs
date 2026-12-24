@@ -19,7 +19,7 @@ use base64::Engine;
 use common::local_runs::api::machines::{Executor, LocalState, Moment, RouteReason};
 use common::local_runs::api::run::{Brief, RoundKind};
 use common::local_runs::api::upload::FileChange;
-use common::local_runs::landing::{self, Pickup, HOLDER as LAND_HOLDER};
+use common::local_runs::landing::{self, Pickup};
 use common::local_runs::store::{state_str, Tables, Write};
 use common::local_runs::LandMessage;
 use tracing::{info, warn};
@@ -31,6 +31,9 @@ use crate::models::TicketMessage;
 use crate::WorkerState;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Holds a landing's lease.
+pub(super) use common::local_runs::landing::HOLDER as LAND_HOLDER;
 
 /// How often a landing renews its lease: a lapsed one means nobody works on
 /// it any more.
