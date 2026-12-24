@@ -28,6 +28,7 @@ use axum::response::Response;
 use axum::{Extension, Json};
 use common::local_runs::gate;
 use common::local_runs::store::{Accepted, RunRecord, Tables};
+use common::run_status::EndedValues;
 use runner_api::handed::{HandedAnswer, HandedKind, HandedPost};
 use runner_api::machines::LocalState;
 use runner_api::run::{part_folder, Brief, RoundKind};
@@ -474,11 +475,11 @@ async fn resume(
         .update_expression(
             "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
         )
-        .condition_expression(
-            "local_state = :taken AND #s <> :cancelled AND #s <> :closed AND #s <> :merged",
-        )
-        .expression_attribute_values(":cancelled", s(common::run_status::CANCELLED))
-        .expression_attribute_values(":closed", s(common::run_status::CLOSED))
+        .condition_expression(format!(
+            "local_state = :taken AND #s <> :merged AND {}",
+            common::run_status::not_ended("#s")
+        ))
+        .ended_values()
         .expression_attribute_values(":merged", s(common::run_status::MERGED))
         .expression_attribute_names("#s", "status")
         .expression_attribute_values(":running", s("running"))
