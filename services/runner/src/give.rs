@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use runner_api::handed::{HandedAnswer, HandedKind, HandedPost, Pushed};
+use runner_api::handed::{HandedAnswer, HandedKind, HandedPost, NoPush, Pushed};
 use runner_api::upload::{self as up, Verdict};
 
 use crate::api::{Api, ApiError};
@@ -44,6 +44,8 @@ pub struct Stuck {
     pub why: String,
     /// What to ask Claude for when the person opens it to settle this.
     pub ask: String,
+    /// Trying again at once can't help.
+    pub closed: bool,
 }
 
 impl Stuck {
@@ -54,6 +56,19 @@ impl Stuck {
         Stuck {
             why: why.into(),
             ask: ask.into(),
+            closed: false,
+        }
+    }
+    /// The server has no branch for this run, and says why (an older one
+    /// doesn't).
+    fn no_branch(said: Option<NoPush>) -> Stuck {
+        let said = said.filter(|n| !n.message.is_empty()).unwrap_or(NoPush {
+            code: String::new(),
+            message: NOT_YET.into(),
+        });
+        Stuck {
+            closed: !matches!(said.code.as_str(), "updating" | "unknown"),
+            ..Stuck::new(said.message)
         }
     }
 }
@@ -1224,8 +1239,9 @@ pub fn learn_branch(api: &Api, dev: &str, h: &mut Handed) -> Result<(), Stuck> {
             handover::save(h);
             Ok(())
         }
+        Ok(a) => Err(Stuck::no_branch(a.no_push)),
         // An older server says it is theirs already, and no branch.
-        Ok(_) | Err(ApiError::Refused { .. }) => Ok(()),
+        Err(ApiError::Refused { .. }) => Err(Stuck::no_branch(None)),
         Err(e) => Err(Stuck::new(format!(
             "CoderHelm can't be reached ({}).",
             e.code()
@@ -1272,9 +1288,6 @@ pub fn give(
     let mut pushed = None;
     if !nothing {
         learn_branch(api, dev, h)?;
-        if h.push_to.is_empty() {
-            return Err(Stuck::new(NOT_YET));
-        }
         checked(h, &now)?;
         commit(h)?;
         // Read again when what was committed isn't what was read.

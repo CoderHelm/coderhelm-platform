@@ -1057,7 +1057,7 @@ impl Sum {
         e: &runs::Entry,
         look: Look,
         ended: Ended,
-        offline: Option<Stuck>,
+        unknown: Option<Stuck>,
     ) {
         let e = runs::find(&runs::list(), &h.run_id).unwrap_or_else(|| e.clone());
         self.ticket.clone_from(&h.ticket);
@@ -1065,20 +1065,9 @@ impl Sum {
         self.steps = e.plan.len();
         self.open = e.plan.iter().filter(|t| !t.done).count();
         self.ended = ended;
-        self.can = look.stuck.is_none();
-        self.why = look.stuck.clone().or(offline);
-        // Something to carry, and nowhere the server takes it from.
-        if self.why.is_none() && look.files > 0 && h.push_to.is_empty() {
-            self.can = false;
-            self.why = Some(Stuck {
-                why: if e.kind == RoundKind::Plan {
-                    "This run is still planning, and CoderHelm can't take code back before there is a plan. Your work stays here.".into()
-                } else {
-                    give::NOT_YET.into()
-                },
-                ..Default::default()
-            });
-        }
+        // Nowhere the server takes it from, or it can't be asked.
+        self.why = look.stuck.clone().or(unknown);
+        self.can = look.stuck.is_none() && !self.why.as_ref().is_some_and(|w| w.closed);
         self.look = look;
         self.at = if ended == Ended::Crashed || self.why.as_ref().is_some_and(|w| !w.ask.is_empty())
         {
@@ -1091,7 +1080,7 @@ impl Sum {
     }
 
     fn failed(&mut self, look: Look, s: Stuck) {
-        self.can = look.stuck.is_none() && s.why != give::NOT_YET;
+        self.can = look.stuck.is_none() && !s.closed;
         self.ended = Ended::Left;
         self.look = look;
         self.at = match (s.ask.is_empty(), self.can) {

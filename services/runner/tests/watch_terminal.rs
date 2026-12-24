@@ -1545,3 +1545,6 @@ fn shots() {
     t.shows("No tickets have run here yet");
     keep("empty", &t);
 }
+
+#[path = "watch_terminal/takeover.rs"]
+mod takeover;
