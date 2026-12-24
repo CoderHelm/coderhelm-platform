@@ -13878,6 +13878,9 @@ pub(crate) async fn may_close_own_pr(
     number: u64,
 ) -> Result<(), String> {
     use common::agent_policy::{Agent, Outcome, Request, Wait};
+    if let Some(why) = pr_holder::person_on(state, &provider.scope.team, repo, number).await {
+        return Err(why);
+    }
     let ctx = provider.scope.ctx(Agent::Coder).repo(repo);
     let gate = crate::agent::policy::gate(state, ctx, None).with_wait(Wait::Return);
     let args = serde_json::json!({ "repo": repo, "number": number });

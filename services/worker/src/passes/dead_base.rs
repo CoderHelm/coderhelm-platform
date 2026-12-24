@@ -691,6 +691,8 @@ pub struct GhRepo<'a> {
     pub owner: &'a str,
     pub repo: &'a str,
     pub cfg: &'a super::review_actions::OnApproveConfig,
+    /// A branch that may hold a person's work and is never deleted.
+    pub keep: String,
 }
 
 #[async_trait::async_trait]
@@ -792,6 +794,9 @@ impl Repo for GhRepo<'_> {
     }
 
     async fn delete_branch(&self, branch: &str) -> Result<(), Error> {
+        if branch == self.keep {
+            return Err("a person had its run, so it is kept".into());
+        }
         self.github
             .delete_branch(self.owner, self.repo, branch)
             .await
@@ -911,6 +916,12 @@ pub async fn after_merge(
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
     let cfg = super::review_actions::OnApproveConfig::load(state, &msg.team_id, owner, repo).await;
     let merged = github.get_pull_request(owner, repo, msg.pr_number).await?;
+    let full = format!("{owner}/{repo}");
+    let keep = match super::pr_holder::keeps_branch(state, &msg.team_id, &full, msg.pr_number).await
+    {
+        true => s(&merged, "/head/ref").to_string(),
+        false => String::new(),
+    };
     let r = GhRepo {
         state,
         github: &github,
@@ -919,6 +930,7 @@ pub async fn after_merge(
         owner,
         repo,
         cfg: &cfg,
+        keep,
     };
     let done = on_merged(&r, &merged).await?;
     if !done.moved.is_empty() || done.deleted {
@@ -971,6 +983,7 @@ pub(crate) async fn sweep(
                 owner: &owner,
                 repo: &repo,
                 cfg: &cfg,
+                keep: String::new(),
             };
             match sweep_repo(&r, now).await {
                 Ok(done) => {
