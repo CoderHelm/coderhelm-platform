@@ -75,6 +75,7 @@ pub mod steer_io;
 pub mod stream;
 pub mod style;
 pub mod suggest;
+pub mod take_session;
 pub mod term;
 pub mod unit;
 pub mod unknown;
