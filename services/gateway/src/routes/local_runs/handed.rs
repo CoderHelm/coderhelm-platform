@@ -13,13 +13,14 @@
 //!   the run goes on from its branch. One with changes, or of a run across
 //!   several repositories, is refused with how to push the work
 //!   ([`push_yourself`]): the run stays the person's and the machine keeps
-//!   its copy.
+//!   its copy. One whose work the person pushed to the run's branch is
+//!   taken back from there (`by_branch`).
 //! - `POST /api/runs/{run_id}/local/giveback`: "Give it back" on the run
 //!   page. When a machine keeps the copy, it is told in its next poll
 //!   (`give_back`) and sends it; with no copy anywhere, and no work kept
 //!   from it, the run goes on from its branch as it is.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use aws_sdk_dynamodb::types::AttributeValue;
 use axum::extract::{Path, State};
@@ -57,6 +58,19 @@ async fn field(state: &AppState, team: &str, run: &str, k: &str) -> String {
 /// A run's own text field, empty when unset, or the read's error (a failed
 /// read is never "no machine keeps a copy" or "nothing kept").
 async fn try_field(state: &AppState, team: &str, run: &str, k: &str) -> Result<String, String> {
+    let item = item(state, team, run).await?;
+    Ok(item
+        .get(k)
+        .and_then(|v| v.as_s().ok().cloned())
+        .unwrap_or_default())
+}
+
+/// The run as it is stored, empty when there is none.
+async fn item(
+    state: &AppState,
+    team: &str,
+    run: &str,
+) -> Result<HashMap<String, AttributeValue>, String> {
     let o = state
         .dynamo
         .get_item()
@@ -67,10 +81,7 @@ async fn try_field(state: &AppState, team: &str, run: &str, k: &str) -> Result<S
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    Ok(o.item()
-        .and_then(|i| i.get(k))
-        .and_then(|v| v.as_s().ok().cloned())
-        .unwrap_or_default())
+    Ok(o.item().cloned().unwrap_or_default())
 }
 
 /// Whether `rec` is taken over by `person`, read with the takeover's own
@@ -111,7 +122,7 @@ fn kept_in(kept: &str, team: &str, run: &str, round: u32) -> bool {
 }
 
 /// Whether the brief's round has a copy of more than one repository.
-fn several(brief: &Brief) -> bool {
+pub(super) fn several(brief: &Brief) -> bool {
     brief.kind != RoundKind::Plan && !brief.parts.is_empty()
 }
 
@@ -136,7 +147,7 @@ fn own_branch(ticket: &str, run: &str) -> String {
 }
 
 /// Whether a branch name can stand in a command as it is.
-fn plain_ref(b: &str) -> bool {
+pub(super) fn plain_ref(b: &str) -> bool {
     !b.is_empty()
         && !b.starts_with(['-', '/', '.'])
         && !b.contains("..")
@@ -198,7 +209,7 @@ fn page_line(ticket: &str) -> String {
 
 /// A give-back that wasn't taken. When the run page asked for it, the page
 /// says so too.
-async fn not_taken(
+pub(super) async fn not_taken(
     state: &AppState,
     team: &str,
     rec: &RunRecord,
@@ -220,7 +231,7 @@ async fn not_taken(
 }
 
 /// Whether nothing goes on with the run, whoever gives it back.
-fn over(status: &str) -> bool {
+pub(super) fn over(status: &str) -> bool {
     common::run_status::ended_by_person(status) || status == common::run_status::MERGED
 }
 
@@ -252,6 +263,14 @@ pub async fn handed(
         }
         Err(e) => return unavailable("Run not read for a hand-off", e),
     };
+    if let (HandedKind::GiveBack, Some(pushed)) = (req.kind, &req.pushed) {
+        let item = match item(&state, &team_id, &run_id).await {
+            Ok(i) => i,
+            Err(e) => return unavailable("Run not read for a give-back", e),
+        };
+        let rec = RunRecord::from_item(&item);
+        return super::by_branch::give_back(&state, &c, &rec, &item, &req, pushed).await;
+    }
     if !taken_by(&state, &team_id, &rec, &person).await {
         return fail(
             StatusCode::CONFLICT,
@@ -444,7 +463,7 @@ pub async fn handed(
                 let page = page_line(&rec.ticket_key);
                 return not_taken(&state, &team_id, &rec, &page, vec![push(yours)]).await;
             }
-            if let Err(r) = resume(&state, &team_id, &run_id, &rec, &c.member.email).await {
+            if let Err(r) = go_on_as_it_is(&state, &team_id, &run_id, &rec, &c.member.email).await {
                 return r;
             }
             ok(HandedAnswer {
@@ -456,25 +475,28 @@ pub async fn handed(
     }
 }
 
-/// Ends the takeover and moves the run on from its branch as it is.
-async fn resume(
+/// Ends the takeover, with `more` written on the run in the same write.
+/// What goes on with the run is the caller's to send.
+pub(super) async fn resume(
     state: &AppState,
     team: &str,
     run_id: &str,
-    rec: &RunRecord,
-    actor: &str,
+    more: &[(&str, AttributeValue)],
 ) -> Result<(), Response> {
-    let t = tables(state);
+    let mut set = String::new();
+    for i in 0..more.len() {
+        set.push_str(&format!(", #m{i} = :m{i}"));
+    }
     // Only while still taken over: a second give-back finds it done.
-    let r = state
+    let mut q = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
         .key("team_id", s(team))
         .key("run_id", s(run_id))
-        .update_expression(
-            "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
-        )
+        .update_expression(format!(
+            "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, #s = :st, status_run_id = :sri, updated_at = :t{set} REMOVE waiting_on",
+        ))
         .condition_expression(format!(
             "local_state = :taken AND #s <> :merged AND {}",
             common::run_status::not_ended("#s")
@@ -490,10 +512,13 @@ async fn resume(
             ":sri",
             common::run_ending::restored_sri(common::run_status::RUNNING, run_id),
         )
-        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
-        .send()
-        .await;
-    if let Err(e) = r {
+        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()));
+    for (i, (field, value)) in more.iter().enumerate() {
+        q = q
+            .expression_attribute_names(format!("#m{i}"), *field)
+            .expression_attribute_values(format!(":m{i}"), value.clone());
+    }
+    if let Err(e) = q.send().await {
         let done = matches!(
             e.as_service_error(),
             Some(aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(_))
@@ -511,6 +536,18 @@ async fn resume(
             )
         });
     }
+    Ok(())
+}
+
+/// Ends the takeover and moves the run on from its branch as it is.
+async fn go_on_as_it_is(
+    state: &AppState,
+    team: &str,
+    run_id: &str,
+    rec: &RunRecord,
+    actor: &str,
+) -> Result<(), Response> {
+    resume(state, team, run_id, &[]).await?;
     if let Err(e) = super::send_to_cloud(
         state,
         team,
@@ -522,7 +559,8 @@ async fn resume(
     {
         return Err(unavailable("Given-back run not moved on", e));
     }
-    t.audit(team, actor, GIVEN_BACK, run_id, "from_branch")
+    tables(state)
+        .audit(team, actor, GIVEN_BACK, run_id, "from_branch")
         .await;
     Ok(())
 }
@@ -618,7 +656,7 @@ pub async fn give_back(
                 crate::routes::ticket_comments::note(&state, &team, &run_id, why).await;
                 return fail(StatusCode::CONFLICT, ErrorCode::Invalid, why);
             }
-            match resume(&state, &team, &run_id, &rec, &claims.email).await {
+            match go_on_as_it_is(&state, &team, &run_id, &rec, &claims.email).await {
                 Ok(()) => ok(json!({ "waiting_for": "", "message": NOTHING_CHANGED })),
                 Err(r) => r,
             }

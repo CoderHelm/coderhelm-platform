@@ -935,10 +935,15 @@ async fn run_number(state: &WorkerState, team: &str, run: &str, field: &str) -> 
 /// runs it, from the messages that started it (one for each trigger
 /// joined into the round), for `reason`. The pull request says where and
 /// why in the round's line.
-pub(crate) async fn to_cloud(state: &WorkerState, team: &str, run_id: &str, reason: RouteReason) {
+pub(crate) async fn to_cloud(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    reason: RouteReason,
+) -> bool {
     let t = tables(state);
     let Ok(Some(rec)) = t.run_local(team, run_id).await else {
-        return;
+        return false;
     };
     let _ = t
         .set_run(team, run_id, &[("local_fix_pending", s("cloud"))])
@@ -948,15 +953,28 @@ pub(crate) async fn to_cloud(state: &WorkerState, team: &str, run_id: &str, reas
     let line = follow::round_line(rec.round, Place::Cloud(Some(reason)), &who, &what);
     crate::passes::add_progress_note(state, team, run_id, &line).await;
     record_pr_line(state, team, run_id, "", "", &line).await;
+    let sent = send_round(state, &t, team, run_id, rec.round).await;
+    release_next(state, team, run_id).await;
+    sent
+}
+
+/// Sends what a fix round started from to the cloud; whether anything went.
+pub(crate) async fn send_round(
+    state: &WorkerState,
+    t: &Tables,
+    team: &str,
+    run_id: &str,
+    round: u32,
+) -> bool {
     let parts: Option<Parts> = t
-        .blob(&Tables::blob_key(team, run_id, rec.round, "parts"))
+        .blob(&Tables::blob_key(team, run_id, round, "parts"))
         .await
         .ok()
         .flatten();
     let messages = match parts {
         Some(p) if !p.messages.is_empty() => p.messages,
         _ => t
-            .blob::<serde_json::Value>(&Tables::blob_key(team, run_id, rec.round, "message"))
+            .blob::<serde_json::Value>(&Tables::blob_key(team, run_id, round, "message"))
             .await
             .ok()
             .flatten()
@@ -973,7 +991,7 @@ pub(crate) async fn to_cloud(state: &WorkerState, team: &str, run_id: &str, reas
     for (i, m) in messages.iter().enumerate() {
         resend(state, m, 5 + 60 * i as i32).await;
     }
-    release_next(state, team, run_id).await;
+    !messages.is_empty()
 }
 
 /// The run's line for a round a machine landed.

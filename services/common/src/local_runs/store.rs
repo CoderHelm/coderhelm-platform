@@ -826,6 +826,55 @@ impl Tables {
         q.send().await.map(|_| ()).map_err(err)
     }
 
+    /// A worker begins to go on from the branch a run was given back on:
+    /// refused when that is done, when another is at it, or when the person
+    /// took the run over again.
+    pub async fn begin_given(
+        &self,
+        team: &str,
+        run: &str,
+        branch: &str,
+        now: i64,
+    ) -> Result<Write, String> {
+        use super::given;
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression("SET #at = :now")
+            .condition_expression(
+                "#branch = :branch AND local_state <> :taken AND (attribute_not_exists(#at) OR #at < :old)",
+            )
+            .expression_attribute_names("#at", given::START_AT)
+            .expression_attribute_names("#branch", given::BRANCH)
+            .expression_attribute_values(":now", n(now))
+            .expression_attribute_values(":old", n(now - given::START_SECS))
+            .expression_attribute_values(":branch", s(branch))
+            .expression_attribute_values(":taken", s(state_str(LocalState::TakenOver)));
+        cond(q.send().await)
+    }
+
+    /// The run went on from its given-back branch, in the start begun at
+    /// `begun`: a later give-back is not that start's to end.
+    pub async fn end_given(&self, team: &str, run: &str, begun: i64) -> Result<Write, String> {
+        use super::given;
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression("SET #branch = :none")
+            .condition_expression("#at = :begun")
+            .expression_attribute_names("#at", given::START_AT)
+            .expression_attribute_names("#branch", given::BRANCH)
+            .expression_attribute_values(":none", s(""))
+            .expression_attribute_values(":begun", n(begun));
+        cond(q.send().await)
+    }
+
     /// [`Self::set_run`], refused while a person has the run after taking it
     /// over: for what CoderHelm writes by itself, from something it read
     /// before they did.
@@ -1525,6 +1574,11 @@ pub struct RunRecord {
     /// starts (`move_ask`), while it is on its way or once it took
     /// (`super::move_run`).
     pub move_ask: Option<super::move_run::MoveAsk>,
+    /// The branch its person gave it back on, until the run goes on from it
+    /// ([`super::given`]).
+    pub given_branch: String,
+    /// When a worker last began to ([`super::given::START_AT`]).
+    pub given_start_at: i64,
     /// When the cloud's coder first wrote to the run's branch
     /// (`cloud_code_started_at`): from then on the run stays in the cloud.
     pub cloud_code_started_at: i64,
@@ -1619,6 +1673,8 @@ impl RunRecord {
             team_by: gs(i, "team_by"),
             team_by_id: gs(i, "team_by_id"),
             move_ask: serde_json::from_str(&gs(i, "move_ask")).ok(),
+            given_branch: gs(i, super::given::BRANCH),
+            given_start_at: gn(i, super::given::START_AT),
             cloud_code_started_at: gn(i, "cloud_code_started_at"),
             can_move: gs(i, "can_move"),
             machine_usage: serde_json::from_str(&gs(i, "machine_usage")).unwrap_or_default(),

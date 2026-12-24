@@ -95,7 +95,7 @@ pub(super) async fn team_installation(state: &AppState, team: &str) -> Option<u6
 
 /// GitHub's answer to a GET: its status and body (JSON when it is JSON,
 /// else the text as a string).
-async fn gh_get(
+pub(super) async fn gh_get(
     state: &AppState,
     token: &str,
     path: &str,
@@ -999,8 +999,43 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Respo
     ) {
         return forbidden("Only the person the run is assigned to can take it over.");
     }
+    let push_to = || async {
+        match super::by_branch::push_to(state, &team, &rec, &item).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(run_id = %rec.run_id, error = %e, "A taken-over run's branch wasn't read");
+                String::new()
+            }
+        }
+    };
     if rec.state == Some(LocalState::TakenOver) {
-        return conflict("You already took this run over.");
+        if gs("local_taken_over_by") != claims.sub {
+            return conflict("Someone else took this run over.");
+        }
+        if super::handed::over(&rec.status) {
+            return conflict("This run has ended. Its branch is yours to use.");
+        }
+        // Theirs already: the same answer, and nothing changes.
+        let copy_on = match gs("local_handed_device") {
+            d if d.is_empty() => d,
+            d => match t.device(&team, &d).await {
+                Ok(Some(d)) if !d.machine_name.is_empty() => d.machine_name,
+                Ok(_) => "your machine".to_string(),
+                Err(e) => return unavailable("Machine not read for a takeover", e),
+            },
+        };
+        return ok(json!({
+            "run_id": run_id,
+            "ticket": rec.ticket_key,
+            "repo": rec.repo,
+            "branch": gs("branch"),
+            "pull_request": gs("pr_url"),
+            "base_sha": rec.base_sha,
+            "push_to": push_to().await,
+            "was_writing": false,
+            "copy_on": copy_on,
+            "message": "You already have this run.",
+        }));
     }
     if !TAKEABLE.contains(&rec.status.as_str()) {
         return conflict(
@@ -1048,6 +1083,8 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Respo
         ("local_handed_device", s(&copy_device)),
         ("local_give_back_at", s("")),
         (super::handed::ASKED, s("")),
+        // Theirs again before an earlier give-back went on.
+        (common::local_runs::given::BRANCH, s("")),
     ];
     match t
         .take_over(&team, &run_id, rec.lease.epoch, &holder, at, &sets)
@@ -1113,7 +1150,7 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Respo
         "branch": gs("branch"),
         "pull_request": pr_url,
         "base_sha": rec.base_sha,
-        "push_to": "",
+        "push_to": push_to().await,
         "was_writing": was_writing,
         "copy_on": if copy_device.is_empty() { String::new() } else if rec.machine_name.is_empty() { "your machine".to_string() } else { rec.machine_name.clone() },
         "message": if was_writing {
