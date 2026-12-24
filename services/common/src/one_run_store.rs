@@ -8,12 +8,8 @@ use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_dynamodb::types::AttributeValue;
 use aws_sdk_dynamodb::Client;
 
+use crate::local_runs::store::person_of;
 use crate::one_run::{decide, Claim, Holder};
-
-/// Whether a run's record says a person works on it themselves.
-pub fn with_person(run: &HashMap<String, AttributeValue>) -> bool {
-    text(run, "local_state") == "taken_over"
-}
 
 fn s(v: &str) -> AttributeValue {
     AttributeValue::S(v.to_string())
@@ -53,6 +49,7 @@ impl ClaimTable<'_> {
             .table_name(self.teams)
             .key("team_id", s(team))
             .key("sk", s(sk))
+            .consistent_read(true)
             .send()
             .await
             .map_err(|e| DisplayErrorContext(&e).to_string())?
@@ -74,8 +71,9 @@ impl ClaimTable<'_> {
             .table_name(self.runs)
             .key("team_id", s(team))
             .key("run_id", s(&run_id))
-            .projection_expression("#s, updated_at, local_state")
+            .projection_expression("#s, updated_at, local_state, runner_person_name")
             .expression_attribute_names("#s", "status")
+            .consistent_read(true)
             .send()
             .await
             .map_err(|e| DisplayErrorContext(&e).to_string())?
@@ -87,7 +85,7 @@ impl ClaimTable<'_> {
                 .and_then(|r| age(&text(r, "updated_at")))
                 .map_or(i64::MAX, |d| d.num_hours()),
             claim_secs,
-            with_person: run.as_ref().is_some_and(with_person),
+            person: run.as_ref().and_then(person_of),
             run_id,
         }))
     }

@@ -29,9 +29,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use common::git_conventions as gc;
+use common::local_runs::store::person_of;
 use common::messages::{TicketMessage, TicketSource};
 use common::one_run;
-use common::one_run_store::{with_person, ClaimTable, Taken};
+use common::one_run_store::{ClaimTable, Taken};
 use common::run_status;
 use common::start_work::{self as sw, World};
 use runner_api::machines::LocalState;
@@ -156,7 +157,7 @@ pub fn standing(runs: &[Item], me: &str, now: chrono::DateTime<chrono::Utc>) -> 
         pr_url: st(r, "pr_url").into(),
         ..Standing::default()
     };
-    let held = |r: &&&Item| with_person(r) && st(r, "status") == run_status::NEEDS_INPUT;
+    let held = |r: &&&Item| person_of(r).is_some();
     if let Some(r) = runs.iter().find(held) {
         let by = st(r, "local_taken_over_by");
         if by == me {
@@ -392,10 +393,7 @@ async fn newest_runs(state: &AppState, team: &str) -> Vec<Item> {
 fn also_with_me(runs: &[Item], me: &str, have: &[TicketRow], word: &str) -> Vec<TicketRow> {
     let mut out: Vec<TicketRow> = Vec::new();
     for r in runs {
-        if !with_person(r)
-            || st(r, "local_taken_over_by") != me
-            || st(r, "status") != run_status::NEEDS_INPUT
-        {
+        if person_of(r).is_none() || st(r, "local_taken_over_by") != me {
             continue;
         }
         let key = match st(r, "ticket_id").strip_prefix("GH-") {
@@ -1507,6 +1505,16 @@ async fn write_run(
         .send()
         .await
         .map_err(|e| DisplayErrorContext(&e).to_string())?;
+    // One of the team's runs in its counts, as every run whose record is
+    // written; a counter never stops one.
+    let counts = common::team_counts::DynamoCounts {
+        dynamo: state.dynamo.clone(),
+        table: state.config.analytics_table_name.clone(),
+    };
+    let at = st(item, "created_at");
+    if let Err(e) = common::team_counts::count_run_started(&counts, team, run, at).await {
+        tracing::warn!(run_id = %run, error = %e, "Could not count the run");
+    }
     let who = super::display_name(&c.member);
     person_has_it(
         state,

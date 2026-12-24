@@ -4004,11 +4004,11 @@ pub async fn cancel_run(
 
 /// Which run a cancel ends; any other answers `400`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CancelFrom {
+pub(crate) enum CancelFrom<'a> {
     /// One CoderHelm works on.
     Working,
-    /// One that is with the person who asks: they let it go.
-    WithThem,
+    /// One that is with the person who asks, in this status: they let it go.
+    WithThem(&'a str),
 }
 
 /// Cancels the run, if it is where `from` says in the same write.
@@ -4016,7 +4016,7 @@ pub(crate) async fn cancel_from(
     state: &Arc<AppState>,
     claims: &Claims,
     run_id: &str,
-    from: CancelFrom,
+    from: CancelFrom<'_>,
 ) -> Result<Json<RunActionResult>, StatusCode> {
     claims.require_role(1)?; // member+
     let now = chrono::Utc::now().to_rfc3339();
@@ -4035,11 +4035,11 @@ pub(crate) async fn cancel_from(
         CancelFrom::Working => write
             .condition_expression("#s = :from")
             .expression_attribute_values(":from", attr_s("running")),
-        CancelFrom::WithThem => write
+        CancelFrom::WithThem(status) => write
             .condition_expression(
                 "#s = :from AND local_state = :taken AND local_taken_over_by = :me",
             )
-            .expression_attribute_values(":from", attr_s(common::run_status::NEEDS_INPUT))
+            .expression_attribute_values(":from", attr_s(status))
             .expression_attribute_values(":taken", attr_s("taken_over"))
             .expression_attribute_values(":me", attr_s(&claims.sub)),
     };

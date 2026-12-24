@@ -2,8 +2,9 @@
 //! (`common::one_run`): one run per ticket, whatever carried it in.
 
 use aws_sdk_dynamodb::types::AttributeValue;
+use common::local_runs::store::person_of;
 use common::one_run::{self, Claim, Holder};
-use common::one_run_store::{with_person, ClaimTable};
+use common::one_run_store::ClaimTable;
 use common::run_ending::EndWrite;
 use tracing::{info, warn};
 
@@ -155,7 +156,7 @@ async fn end_earlier_waits(state: &WorkerState, msg: &TicketMessage, run_id: &st
     let runs: Vec<(String, String, String)> = items
         .iter()
         // One a person works on themselves is never ended from here.
-        .filter(|i| !with_person(i))
+        .filter(|i| person_of(i).is_none())
         .map(|i| (get(i, "run_id"), get(i, "status"), get(i, "repo")))
         .collect();
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
@@ -238,7 +239,7 @@ pub async fn live_run(state: &WorkerState, team_id: &str, key: &str, repo: &str)
             status: get("status"),
             idle_hours,
             claim_secs: i64::MAX,
-            with_person: with_person(item),
+            person: person_of(item),
         };
         h.live().then_some(h.run_id)
     })

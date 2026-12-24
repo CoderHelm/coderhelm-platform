@@ -87,6 +87,26 @@ pub const NOT_TAKEN: &str = "(attribute_not_exists(local_state) OR local_state <
 /// The state of a run its person took over, as stored.
 pub const TAKEN: &str = "taken_over";
 
+/// Whether a person has a run now: they took it over or started it as
+/// theirs and didn't give it back, and nobody ended, merged or replaced it
+/// since. Such a run holds its ticket ([`crate::one_run::Holder::live`]).
+pub fn with_person(status: &str, local_state: &str) -> bool {
+    use crate::run_status::{ARCHIVED, CANCELLED, CLOSED, MERGED, RETRIED};
+    local_state == TAKEN && ![CANCELLED, CLOSED, MERGED, RETRIED, ARCHIVED].contains(&status)
+}
+
+/// The person who has the run `item` now, as a page names them.
+pub fn person_of(item: &HashMap<String, AttributeValue>) -> Option<String> {
+    let text = |k: &str| {
+        let v = item.get(k).and_then(|v| v.as_s().ok());
+        v.map(String::as_str).unwrap_or_default()
+    };
+    with_person(text("status"), text("local_state")).then(|| match text("runner_person_name") {
+        "" => "Somebody on the team".to_string(),
+        name => name.to_string(),
+    })
+}
+
 fn failed_condition<E: std::fmt::Debug>(e: &aws_sdk_dynamodb::error::SdkError<E>) -> bool {
     format!("{e:?}").contains("ConditionalCheckFailed")
 }

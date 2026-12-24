@@ -12078,22 +12078,27 @@
         "description": "The answer to [`StartWithMe`].",
         "properties": {
           "run_id": {
-            "type": "string"
+            "type": "string",
+            "default": ""
           },
           "ticket": {
-            "type": "string"
+            "type": "string",
+            "default": ""
           },
           "already": {
             "type": "boolean",
-            "description": "The person had it already: nothing was started. The machine opens\nthe copy it has, or makes one from `brief`."
+            "description": "The person had it already: nothing was started. The machine opens\nthe copy it has, or makes one from `brief`.",
+            "default": false
           },
           "branch": {
             "type": "string",
-            "description": "The run's own branch, named when it was started."
+            "description": "The run's own branch, named when it was started.",
+            "default": ""
           },
           "push_to": {
             "type": "string",
-            "description": "Where the person's work goes before it is given back\n(`TakeoverAnswer::push_to`). Empty: it can't be given back that way."
+            "description": "Where the person's work goes before it is given back\n(`TakeoverAnswer::push_to`). Empty: it can't be given back that way.",
+            "default": ""
           },
           "brief": {
             "oneOf": [
@@ -12104,7 +12109,8 @@
                 "$ref": "#/components/schemas/Brief",
                 "description": "What the work starts from."
               }
-            ]
+            ],
+            "default": null
           },
           "clone": {
             "oneOf": [
@@ -12115,10 +12121,12 @@
                 "$ref": "#/components/schemas/CloneGrant",
                 "description": "A read-only credential for the run's one repository."
               }
-            ]
+            ],
+            "default": null
           },
           "message": {
-            "type": "string"
+            "type": "string",
+            "default": ""
           }
         }
       },
@@ -13078,32 +13086,38 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/TicketRow"
-            }
+            },
+            "default": []
           },
           "total": {
             "type": "integer",
             "format": "int32",
             "description": "How many there are, listed or not.",
+            "default": 0,
             "minimum": 0
           },
           "as_of": {
             "type": "string",
-            "description": "When the tracker was read (RFC 3339); empty when it wasn't."
+            "description": "When the tracker was read (RFC 3339); empty when it wasn't.",
+            "default": ""
           },
           "note": {
             "type": "string",
-            "description": "What is missing from the list and what to do about it, in one\nsentence. Empty when nothing is."
+            "description": "What is missing from the list and what to do about it, in one\nsentence. Empty when nothing is.",
+            "default": ""
           },
           "failed": {
             "type": "boolean",
-            "description": "The tracker couldn't be read now, so a list kept from before is\nnewer knowledge than this one."
+            "description": "The tracker couldn't be read now, so a list kept from before is\nnewer knowledge than this one.",
+            "default": false
           },
           "repos": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "The repositories the person may start work in, for a ticket whose\nrepository nobody knows."
+            "description": "The repositories the person may start work in, for a ticket whose\nrepository nobody knows.",
+            "default": []
           }
         }
       },
@@ -13113,58 +13127,75 @@
         "properties": {
           "key": {
             "type": "string",
-            "description": "`WEB-42`, or `owner/name#42` for a GitHub issue."
+            "description": "`WEB-42`, or `owner/name#42` for a GitHub issue.",
+            "default": ""
           },
           "title": {
-            "type": "string"
+            "type": "string",
+            "default": ""
           },
           "url": {
             "type": "string",
-            "description": "The ticket's own page, `https` only; empty when not known."
+            "description": "The ticket's own page, `https` only; empty when not known.",
+            "default": ""
           },
           "repo": {
             "type": "string",
-            "description": "`owner/name`: where its work goes; empty when nobody knows yet."
+            "description": "`owner/name`: where its work goes; empty when nobody knows yet.",
+            "default": ""
           },
           "repos": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "It has work in more than one repository (`repo` is empty then)."
+            "description": "It has work in more than one repository (`repo` is empty then).",
+            "default": []
           },
           "state": {
-            "$ref": "#/components/schemas/TicketState"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TicketState"
+              }
+            ],
+            "default": "ready"
           },
           "doing": {
             "type": "string",
-            "description": "What CoderHelm does with it, in a word or two."
+            "description": "What CoderHelm does with it, in a word or two.",
+            "default": ""
           },
           "who": {
             "type": "string",
-            "description": "Who has it."
+            "description": "Who has it.",
+            "default": ""
           },
           "waits_for": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "The unfinished tickets it waits for. The person can start it anyway."
+            "description": "The unfinished tickets it waits for. The person can start it anyway.",
+            "default": []
           },
           "run_id": {
-            "type": "string"
+            "type": "string",
+            "default": ""
           },
           "pr_number": {
             "type": "integer",
             "format": "int64",
+            "default": 0,
             "minimum": 0
           },
           "pr_url": {
-            "type": "string"
+            "type": "string",
+            "default": ""
           },
           "mine": {
             "type": "boolean",
-            "description": "Assigned to the person; false: nobody has it."
+            "description": "Assigned to the person; false: nobody has it.",
+            "default": false
           }
         }
       },

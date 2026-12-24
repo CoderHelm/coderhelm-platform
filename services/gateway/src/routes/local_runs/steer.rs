@@ -27,7 +27,6 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use common::dynamo_projection::Projection;
 use common::steer::{self, Source};
-use runner_api::machines::LocalState;
 use runner_api::steer::{
     CancelAnswer, Conversation, RetryAnswer, RetryPost, RunRow, RunRows, SayAnswer, SayPost,
     StartAnswer, StartPost, Taken,
@@ -376,16 +375,15 @@ pub async fn cancel(
         Ok(r) => r.unwrap_or_default(),
         Err(e) => return unavailable("Run not read for a cancel", e),
     };
-    let from = if rec.state == Some(LocalState::TakenOver)
-        && rec.status == common::run_status::NEEDS_INPUT
-    {
-        CancelFrom::WithThem
-    } else {
-        CancelFrom::Working
+    let state_word = rec.state.map_or("", common::local_runs::store::state_str);
+    let theirs = common::local_runs::store::with_person(&rec.status, state_word);
+    let from = match theirs {
+        true => CancelFrom::WithThem(&rec.status),
+        false => CancelFrom::Working,
     };
     match cancel_from(&state, &c.member, &run_id, from).await {
         Ok(Json(r)) => {
-            if from == CancelFrom::WithThem {
+            if theirs {
                 crate::routes::foryou::person_changed(&state, &c.member).await;
             }
             ok(CancelAnswer { status: r.status })
@@ -398,7 +396,7 @@ pub async fn cancel(
         Err(StatusCode::SERVICE_UNAVAILABLE) => {
             unavailable("Run not cancelled", "the write failed")
         }
-        Err(_) if from == CancelFrom::WithThem => {
+        Err(_) if theirs => {
             // Theirs a moment ago, or another person's.
             let (team, me) = (&c.member.team_id, &c.member.sub);
             match super::handed::try_field(&state, team, &run_id, "local_taken_over_by").await {
