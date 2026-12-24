@@ -668,6 +668,11 @@ fn a_push_that_is_refused_says_so_and_nothing_is_given_back() {
 #[test]
 fn the_run_pages_window_opens_claude_and_says_what_it_does() {
     let f = fern("tk-window", EDIT);
+    // A window opens only for the person this machine is connected as.
+    let config = f.m.home.join(".coderhelm/config.json");
+    let mut c: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    c["person_id"] = json!("USER#priya");
+    std::fs::write(&config, c.to_string()).unwrap();
     let mut t = f.open(&["takeover", "FERN-128"]);
     t.shows("Keep it for now");
     answer(&mut t, "\x1b");
