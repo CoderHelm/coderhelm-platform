@@ -17,7 +17,7 @@
 //! is flagged, not followed). [`record`] counts what each agent was handed,
 //! per memory and per agent, so the dashboard says truthfully who uses them.
 
-use super::{select, PickKind, Picked};
+use super::{later_wins, select, PickKind, Picked};
 use crate::WorkerState;
 use aws_sdk_dynamodb::types::AttributeValue;
 use tracing::{info, warn};
@@ -147,6 +147,7 @@ pub fn block(agent: Agent, picked: &[Picked]) -> Block {
             if text.is_empty() {
                 continue;
             }
+            let text = p.dated(&text);
             let label = format!("M{}", out.labels.len() + 1);
             let tag = match kind {
                 PickKind::Pinned => " (pinned by the team: always applies)",
@@ -163,7 +164,7 @@ pub fn block(agent: Agent, picked: &[Picked]) -> Block {
         }
     }
     if !out.labels.is_empty() && !heading.is_empty() {
-        out.text = format!("{heading}{body}");
+        out.text = format!("{heading}{body}{}", later_wins(picked));
     }
     out
 }
@@ -391,6 +392,7 @@ mod tests {
             kind,
             memory_type: MemoryType::Semantic,
             score: 0.05,
+            learned: String::new(),
         }
     }
 

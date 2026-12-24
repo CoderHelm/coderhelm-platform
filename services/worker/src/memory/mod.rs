@@ -108,6 +108,39 @@ pub struct Picked {
     /// How close it is to the task: the similarity of the two texts, 0 to 1
     /// (0 for pinned ones, which are given whatever the task).
     pub score: f32,
+    /// When it was learned (UTC), to the minute.
+    pub learned: String,
+}
+
+/// Said beside learnings that carry a date.
+const LATER_WINS: &str = "Where two of these disagree, follow the one learned later.\n";
+
+impl Picked {
+    /// `text` with when it was learned before it, so an agent given two that
+    /// disagree can tell which is newer. A pinned one always applies and has
+    /// no date.
+    pub fn dated(&self, text: &str) -> String {
+        if self.kind == PickKind::Pinned || self.learned.is_empty() {
+            return text.to_string();
+        }
+        format!("(learned {}) {text}", self.learned)
+    }
+}
+
+/// [`LATER_WINS`] when at least two of `picked` carry a date.
+fn later_wins(picked: &[Picked]) -> &'static str {
+    let dated = |p: &&Picked| p.kind != PickKind::Pinned && !p.learned.is_empty();
+    if picked.iter().filter(dated).count() > 1 {
+        LATER_WINS
+    } else {
+        ""
+    }
+}
+
+fn learned_at(n: &MemoryNode) -> String {
+    chrono::DateTime::from_timestamp_micros(n.created_at as i64)
+        .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
 }
 
 /// The memories for a task: pinned ones, then the team's lessons on where
@@ -167,6 +200,7 @@ pub fn select(
     for n in pinned_nodes(db) {
         out.push(Picked {
             id: n.id.to_string(),
+            learned: learned_at(&n),
             content: n.content,
             kind: PickKind::Pinned,
             memory_type: n.memory_type,
@@ -185,6 +219,7 @@ pub fn select(
                 kind,
                 memory_type: node.memory_type,
                 score: *score,
+                learned: learned_at(node),
             });
         }
     }
@@ -226,7 +261,7 @@ pub fn planner_context(picked: &[Picked]) -> (String, Vec<String>) {
              check these first, before planning code):\n\n",
         );
         for p in of(PickKind::Lesson) {
-            context.push_str(&format!("- {}\n", p.content));
+            context.push_str(&format!("- {}\n", p.dated(&p.content)));
             recalled.push(p.id.clone());
         }
         context.push('\n');
@@ -238,11 +273,12 @@ pub fn planner_context(picked: &[Picked]) -> (String, Vec<String>) {
                 "- **{}** (relevance: {:.2}): {}\n",
                 type_label(p.memory_type),
                 p.score,
-                p.content
+                p.dated(&p.content)
             ));
             recalled.push(p.id.clone());
         }
     }
+    context.push_str(later_wins(picked));
     (context, recalled)
 }
 
@@ -1031,6 +1067,32 @@ mod tests {
                 replaced,
                 "{new} as {kind:?}: {picked:?}"
             );
+            if !replaced {
+                // Both are given: every agent is told when each was learned
+                // and that the later one counts.
+                let day = |ago: u64| {
+                    let t =
+                        chrono::DateTime::from_timestamp_micros((now_micros() - ago * DAY) as i64);
+                    t.unwrap().format("(learned %Y-%m-%d ").to_string()
+                };
+                let said = |text: &str, what: &str, ago: u64| {
+                    let line = text.lines().find(|l| l.contains(what));
+                    assert!(line.is_some_and(|l| l.contains(&day(ago))), "{text}");
+                    assert!(text.contains(LATER_WINS), "{text}");
+                };
+                use super::recall::{block, Agent};
+                for text in [
+                    planner_context(&picked).0,
+                    block(Agent::Coder, &picked).text,
+                    block(Agent::Reviewer, &picked).text,
+                    block(Agent::Feedback, &picked).text,
+                ] {
+                    said(&text, new, 1);
+                    said(&text, old, 60);
+                }
+                let judge = block(Agent::StopJudge, &picked).lines;
+                assert!(judge[0].starts_with(&day(1)), "{judge:?}");
+            }
             db.close().unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
