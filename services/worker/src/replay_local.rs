@@ -1946,7 +1946,8 @@ fn a_branch_that_got_the_work_is_the_runs_before_its_checks_end() {
     deep(|| async {
         let (r, landing) = two_repositories_done().await;
         let (branch, _) = somebody_writes_in_mail(&r, "notes.md", "A note.\n").await;
-        let held = r.aws.store.stop_update("checks them together");
+        let said = format!("`{branch}` has other commits beside the machine's work, so CoderHelm checks them together.");
+        let held = r.aws.store.stop_update(&said);
         tokio::select! {
             _ = crate::passes::local_run::land::run(&r.state, landing) => {
                 panic!("never checked the two together\n{}", r.whole_story())
