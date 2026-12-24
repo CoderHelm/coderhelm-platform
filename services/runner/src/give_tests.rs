@@ -27,6 +27,8 @@ struct Heard {
     whose: Mutex<String>,
     /// Why there is no branch, from a server that says so.
     no_push: Mutex<Option<Value>>,
+    /// Somebody asked whose it is.
+    asked: std::sync::atomic::AtomicBool,
 }
 
 fn serve(heard: Arc<Heard>) -> String {
@@ -57,6 +59,7 @@ fn serve(heard: Arc<Heard>) -> String {
             let (status, a) = if path.ends_with("/takeover") && whose == "older" {
                 (404, json!({}))
             } else if path.ends_with("/takeover") {
+                heard.asked.store(true, std::sync::atomic::Ordering::SeqCst);
                 let to = heard.push_to.lock().unwrap().clone();
                 let why = heard.no_push.lock().unwrap().clone();
                 (
@@ -708,6 +711,29 @@ fn a_given_back_copy_goes_after_a_week_unless_something_is_new_in_it() {
     }
     assert_eq!(sweep(), 1);
     assert!(!w.wt.exists() && handover::all().is_empty());
+}
+
+/// The list asks whose each run is while the person presses keys: a run is
+/// never "open in another terminal" because of that.
+#[test]
+fn asking_whose_it_is_never_keeps_the_person_out() {
+    let w = world("give-refresh");
+    *w.heard.whose.lock().unwrap() = "ended".into();
+    let slow = w.heard.no_push.lock().unwrap();
+    std::thread::scope(|s| {
+        let asks = s.spawn(|| handover::refresh_from(&w.api, "dev_maple"));
+        // The question is with the server, which doesn't answer yet.
+        while !w.heard.asked.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(!asks.is_finished());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!asks.is_finished());
+        assert!(crate::take_session::guard("run_1").is_some());
+        drop(slow);
+        asks.join().unwrap();
+    });
+    assert!(handover::mine("run_1").is_none(), "it ended");
+    assert!(w.wt.exists());
 }
 
 #[test]

@@ -102,6 +102,19 @@ pub fn guard(run_id: &str) -> Option<Seat> {
     (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(Seat(f))
 }
 
+/// [`guard`], for a person who waits: the screen's own upkeep has a run for
+/// a moment, another terminal for as long as it is open.
+pub fn guard_soon(run_id: &str) -> Option<Seat> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let seat = guard(run_id);
+        if seat.is_some() || std::time::Instant::now() >= end {
+            return seat;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn plain(id: &str) -> String {
     id.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
@@ -138,7 +151,7 @@ fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
         return no(format!("{NO_CLAUDE} Nothing was taken over."));
     }
     // Before Claude starts: this terminal has the run, or says who has.
-    let Some(_seat) = guard(run_id) else {
+    let Some(_seat) = guard_soon(run_id) else {
         return no("This run is open in another terminal on this machine already.");
     };
     let Ok((api, dev)) = handover::api() else {
@@ -1398,7 +1411,7 @@ impl Sum {
         for (i, c) in CHOICES.iter().enumerate() {
             let settle = self.why.as_ref().is_some_and(|s| !s.ask.is_empty());
             let (label, hint) = match c {
-                Choice::GiveBack if !self.can => ("Give it back", "not possible yet, see above"),
+                Choice::GiveBack if !self.can => ("Give it back", "not possible, see above"),
                 Choice::GiveBack if self.why.is_some() => ("Give it back", "try once more"),
                 Choice::GiveBack => ("Give it back", "CoderHelm goes on from your work"),
                 Choice::Keep => ("Keep it for now", "it stays yours; nothing runs"),

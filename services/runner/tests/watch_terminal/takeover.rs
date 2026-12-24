@@ -699,7 +699,7 @@ fn what_cant_go_back_is_said_before_the_work_begins() {
     has(&s, "spans two repositories");
     assert!(!f.m.home.join("claude-0").exists());
     answer(&mut t, "\r");
-    let s = t.shows("not possible yet, see above");
+    let s = t.shows("not possible, see above");
     has(&s, "> Keep it for now");
     answer(&mut t, "\x1b");
     t.ends();

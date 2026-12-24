@@ -647,20 +647,28 @@ pub fn note_whose(h: &mut Handed, s: &TakeoverStatus) -> bool {
 /// Asks about each run that is with the person here, so one that was merged,
 /// closed or given back somewhere else doesn't wait here for ever.
 pub fn refresh() {
-    let mine = waiting();
-    if mine.is_empty() {
+    if waiting().is_empty() {
         return;
     }
     let cfg = home::Config::load();
     let Ok(api) = Api::new(&cfg) else {
         return;
     };
-    for mut h in mine {
+    refresh_from(&api, &cfg.device_id);
+}
+
+pub(crate) fn refresh_from(api: &Api, dev: &str) {
+    for h in waiting() {
+        // Asked without its seat: a key pressed meanwhile opens the run.
+        let Ok(Some(s)) = whose(api, dev, &h.run_id) else {
+            continue;
+        };
         // One that is open is asked about when it closes.
         let Some(_seat) = crate::take_session::guard(&h.run_id) else {
             continue;
         };
-        if let Ok(Some(s)) = whose(&api, &cfg.device_id, &h.run_id) {
+        // As it is now, not as it was before the question.
+        if let Some(mut h) = self::mine(&h.run_id) {
             note_whose(&mut h, &s);
         }
     }
@@ -1008,7 +1016,7 @@ pub fn cmd_giveback(args: &[String]) -> i32 {
     if !plain && said.is_none() && crate::take_session::person_here() {
         return crate::take_session::give_back(&h.run_id).code();
     }
-    let Some(_seat) = crate::take_session::guard(&h.run_id) else {
+    let Some(_seat) = crate::take_session::guard_soon(&h.run_id) else {
         eprintln!(
             "{} is open in Claude. Leave Claude there, then choose Give it back.",
             h.ticket
