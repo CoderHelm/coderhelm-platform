@@ -230,6 +230,9 @@ pub(crate) async fn at_plan(
         Ok(()) => HandOff::Local,
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the round across repositories couldn't be offered; the cloud goes on");
+            if super::hand_off::others_work_there(state, &msg.team_id, run_id, &e).await {
+                return HandOff::Cloud;
+            }
             super::record_route(
                 state,
                 &msg.team_id,
@@ -282,7 +285,7 @@ async fn offer(
         let head = github
             .own_head(&p.owner, &p.name, &p.branch, &base_sha)
             .await
-            .map_err(|e| format!("{}'s branch can't be worked over ({e})", p.full()))?;
+            .map_err(|e| format!("In {}, {e}", p.full()))?;
         let tasks = plan_tasks(&p.tasks);
         let repo_msg = for_repo(msg, &p.owner, &p.name, &base_branch);
         let probe =
@@ -368,6 +371,7 @@ async fn offer(
             &[
                 ("local_branch", s(&landings[0].branch)),
                 (super::hand_off::OFFERED_HEAD, s(&landings[0].head)),
+                (super::land::LEFT_ALONE, s("")),
                 ("assignee_id", s(&person.user_id)),
                 ("run_repos", s(&repos.join(","))),
             ],

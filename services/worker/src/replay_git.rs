@@ -57,7 +57,7 @@ pub(crate) struct Git {
     commits: HashMap<String, Commit>,
     trees: HashMap<String, Files>,
     blobs: HashMap<String, Vec<u8>>,
-    refs: BTreeMap<String, String>,
+    pub refs: BTreeMap<String, String>,
     made: u64,
     pub pull: Option<Pull>,
     /// The `tests` check on the pull request's head: `None` while it runs.
@@ -316,6 +316,19 @@ impl Git {
                 committer: json!({"name": author, "date": "2030-01-01T00:00:00Z"}),
             },
         );
+        sha
+    }
+
+    /// Somebody commits one file on `branch`, or makes it with that commit.
+    pub fn somebody_writes(&mut self, branch: &str, path: &str, text: &str) -> String {
+        let name = format!("heads/{branch}");
+        let at = self.refs.get(&name).unwrap_or(&self.refs["heads/main"]);
+        let at = at.clone();
+        let mut files = self.files(&at).cloned().unwrap_or_default();
+        let blob = self.blob(text.as_bytes().to_vec());
+        files.insert(path.into(), (crate::clients::git_mode::FILE.into(), blob));
+        let sha = self.commit_files(files, vec![at], "Change by hand", "sam");
+        self.refs.insert(name, sha.clone());
         sha
     }
 
@@ -654,6 +667,15 @@ impl Git {
                 ))
             }
             ("POST", ["merges"]) => {
+                // Only what a branch has is merged.
+                if !self.refs.contains_key(&format!("heads/{}", s("head")))
+                    && !self
+                        .refs
+                        .values()
+                        .any(|r| self.history(r).contains(&s("head")))
+                {
+                    return Some(missing());
+                }
                 let (into, from) = (self.commit_of(&s("base"))?, self.commit_of(&s("head"))?);
                 if self.history(&into).contains(&from) {
                     return Some((204, Value::Null));

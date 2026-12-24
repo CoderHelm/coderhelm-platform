@@ -162,10 +162,7 @@ fn accounts(v: &mut Value) {
                 } else {
                     "User"
                 };
-                o.insert(
-                    side.into(),
-                    json!({"login": who, "type": kind, "id": 7}),
-                );
+                o.insert(side.into(), json!({"login": who, "type": kind, "id": 7}));
             }
             o.values_mut().for_each(accounts);
         }
@@ -1074,13 +1071,7 @@ impl Shop {
     fn somebody_writes(&self, path: &str, text: &str) -> String {
         let mut git = self.git.lock().unwrap();
         let head = git.head();
-        let sha = commit_by(
-            &mut git,
-            "sam",
-            &head,
-            "Change by hand",
-            &[(path, text)],
-        );
+        let sha = commit_by(&mut git, "sam", &head, "Change by hand", &[(path, text)]);
         let at = format!("{REPO}/git/refs/heads/{BRANCH}");
         git.answer("PATCH", &at, json!({"sha": sha}).to_string().as_bytes());
         sha
@@ -1186,6 +1177,8 @@ fn a_branch_whose_commits_clash_is_left_alone() {
         land::run(&r.state, landing).await.unwrap();
         assert_eq!(r.at(), theirs, "{}", r.story());
         assert!(r.says("The branch stays as it is"), "{}", r.story());
+        assert!(!r.says("didn't pass CoderHelm's checks"), "{}", r.story());
+        assert!(!r.says("didn't take the run"), "{}", r.story());
     });
 }
 
@@ -1232,13 +1225,17 @@ fn a_machine_is_not_asked_to_work_over_a_persons_commit() {
         r.step(r.retry(Some(ANA))).await;
         assert!(r.brief(1).await.is_none(), "{}", r.story());
         assert!(r.has_commit(&theirs), "{}", r.story());
+        assert!(r.says("no machine was asked"), "{}", r.story());
+        let rows = r.aws.store.rows("runs");
+        let run = rows.iter().find(|x| x["run_id"] == json!(r.run)).unwrap();
+        assert_eq!(run["route_why"], json!("other"), "{}", r.story());
     });
 }
 
 /// Each way a branch can stand when the work gets there.
 #[test]
 fn work_is_put_on_a_branch_without_taking_anything_off() {
-    use crate::passes::local_run::land::put_on_branch;
+    use crate::passes::local_run::land::{put_on_branch, Earlier, Put};
     deep(|| async {
         let r = Shop::left("failed").await;
         let git = r.github();
@@ -1268,10 +1265,12 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
 
         // Not read is never "no branch".
         r.git.lock().unwrap().refuses = Some("git/ref/heads/feature/new");
-        let e = put_on_branch(&git, new, &work, "", &paths).await;
-        assert!(e.unwrap_err().contains("wasn't read"));
+        let e = put_on_branch(&git, new, &work, Earlier::UpTo(""), &paths).await;
+        assert!(e.unwrap_err().contains("couldn't be read"));
         r.git.lock().unwrap().refuses = None;
-        put_on_branch(&git, new, &work, "", &paths).await.unwrap();
+        put_on_branch(&git, new, &work, Earlier::UpTo(""), &paths)
+            .await
+            .unwrap();
         assert_eq!(head("feature/new"), work);
 
         // CoderHelm's own earlier try, where the round was offered or not
@@ -1284,20 +1283,75 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         ] {
             make(branch, was);
             let on = ("fernway", "shop", branch);
-            put_on_branch(&git, on, &work, offered, &paths).await.unwrap();
+            let put = put_on_branch(&git, on, &work, Earlier::UpTo(offered), &paths);
+            let put = put.await.unwrap();
             let now = head(branch);
+            assert_eq!(put, Put::InPlace(now.clone()), "{branch}");
             let g = r.git.lock().unwrap();
             assert_eq!(g.parents(&now), vec![was.clone(), work.clone()], "{branch}");
             assert_eq!(g.read(branch, HERO), Some(hero(40)), "{branch}");
             assert_eq!(g.read(branch, LEFT), None, "{branch}");
         }
 
+        // Somebody committed on top of the earlier try: only that is merged
+        // with the work, and nothing CoderHelm made for the merge stays. Not
+        // when GitHub refuses it either.
+        let theirs = {
+            let mut g = r.git.lock().unwrap();
+            let files = [(BANNER, THEIRS)];
+            commit_by(&mut g, "sam", &own, "By hand", &files)
+        };
+        let made_for_it = || {
+            let g = r.git.lock().unwrap();
+            let held = |r: &&String| r.contains("coderhelm-rebase/");
+            g.refs.keys().filter(held).count()
+        };
+        make("feature/e", &theirs);
+        let on = ("fernway", "shop", "feature/e");
+        r.git.lock().unwrap().refuses = Some("/merges");
+        let e = put_on_branch(&git, on, &work, Earlier::UpTo(&own), &paths).await;
+        assert!(e.unwrap_err().contains("couldn't be merged"));
+        assert_eq!((head("feature/e"), made_for_it()), (theirs.clone(), 0));
+        r.git.lock().unwrap().refuses = None;
+        let put = put_on_branch(&git, on, &work, Earlier::UpTo(&own), &paths);
+        assert_eq!(put.await.unwrap(), Put::Merged(head("feature/e")));
+        assert_eq!(made_for_it(), 0);
+        {
+            let now = head("feature/e");
+            let g = r.git.lock().unwrap();
+            assert_eq!(g.parents(&now)[0], theirs);
+            assert_eq!(g.read("feature/e", HERO), Some(hero(40)));
+            assert_eq!(g.read("feature/e", BANNER).as_deref(), Some(THEIRS));
+            assert_eq!(g.read("feature/e", LEFT), None);
+        }
+
         // CoderHelm's own too, but not what the round was offered on.
         make("feature/c", &own);
         let on = ("fernway", "shop", "feature/c");
-        let e = put_on_branch(&git, on, &work, BASE, &paths).await;
+        let e = put_on_branch(&git, on, &work, Earlier::UpTo(BASE), &paths).await;
         assert!(e.unwrap_err().contains("didn't expect"));
-        assert_eq!(head("feature/c"), own);
+        assert_eq!((head("feature/c"), made_for_it()), (own, 0));
+
+        // A round's own branch, left from a round on a pull request that was
+        // rewritten since: only the new work is in its files.
+        make("feature/f", &theirs);
+        let on = ("fernway", "shop", "feature/f");
+        let put = put_on_branch(&git, on, &work, Earlier::All, &paths);
+        assert_eq!(put.await.unwrap(), Put::InPlace(head("feature/f")));
+        assert_eq!(r.git.lock().unwrap().read("feature/f", BANNER), None);
+
+        // A squash made on GitHub, in CoderHelm's name with a person's work.
+        let squash = {
+            let mut g = r.git.lock().unwrap();
+            let message = "Restyle\n\nCo-authored-by: Sam <sam@fernway.example>";
+            commit(&mut g, BASE, message, &[(HERO, &hero(20))])
+        };
+        make("feature/g", &squash);
+        let e = git.own_head("fernway", "shop", "feature/g", BASE).await;
+        assert!(e.unwrap_err().to_string().contains("didn't make"));
+        make("feature/h", &work);
+        let own = git.own_head("fernway", "shop", "feature/h", BASE).await;
+        assert_eq!(own.unwrap(), work);
     });
 }
 

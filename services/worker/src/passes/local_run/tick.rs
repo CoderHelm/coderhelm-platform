@@ -313,9 +313,8 @@ async fn continue_run(
             Ok(false) => {}
             Err(e) => {
                 warn!(run_id, error = %e, "Local runs: the machine's work so far wasn't carried over");
-                if super::land::left_alone(&e) {
-                    let note = format!("The machine's work isn't on its branch: {e}. The branch stays as it is, and CoderHelm's cloud goes on from there.");
-                    crate::passes::add_progress_note(state, team, run_id, &note).await;
+                if let Some(line) = super::land::left_alone(&e) {
+                    super::land::say_left_alone(state, team, run_id, &line).await;
                 }
             }
         }
@@ -325,10 +324,20 @@ async fn continue_run(
     } else {
         rec.person_name.clone()
     };
-    let why = if resumed {
-        format!("{who}'s machine didn't finish; CoderHelm's cloud goes on from its work so far")
-    } else {
-        format!("{who}'s machine didn't take the run; CoderHelm's cloud runs it")
+    // The cloud writes from here on: what the machine checked isn't what the
+    // pull request will hold.
+    let _ = t.set_run(team, run_id, &[("local_trust", s(""))]).await;
+    let why = match (landing.is_some(), resumed) {
+        (true, true) => {
+            format!("{who}'s machine finished; CoderHelm's cloud goes on from its work")
+        }
+        (true, false) => {
+            format!("{who}'s machine finished; CoderHelm's cloud goes on from the branch")
+        }
+        (false, true) => {
+            format!("{who}'s machine didn't finish; CoderHelm's cloud goes on from its work so far")
+        }
+        (false, false) => format!("{who}'s machine didn't take the run; CoderHelm's cloud runs it"),
     };
     match crate::passes::send_next_step(
         state,
@@ -371,23 +380,32 @@ async fn carry_work(
         &state.http,
     )
     .map_err(|e| e.to_string())?;
-    let person = super::member(state, &ticket.team_id, &acc.person_id)
-        .await
-        .ok_or("the person is no longer a member")?;
-    let author = super::land::person_identity(&github, &person).await?;
-    let committer = super::land::bot_identity(&github).await?;
     let (owner, name) = (&ticket.repo_owner, &ticket.repo_name);
     let on = (owner.as_str(), name.as_str(), branch);
-    let who = (&author, &committer);
-    let (kind, base) = (RoundKind::Continue, &acc.base_sha);
-    let (sha, left) = super::land::rebuild_kept(&github, kind, on, base, &acc.commits, who).await?;
-    if !left.is_empty() {
-        crate::passes::add_progress_note(state, &ticket.team_id, run_id, &left).await;
-    }
+    // Its landing wrote it already, lockfiles and all.
+    let sha = match super::land::written(state, &ticket.team_id, run_id, key).await {
+        Some(sha) => sha,
+        None => {
+            let person = super::member(state, &ticket.team_id, &acc.person_id)
+                .await
+                .ok_or("the person is no longer a member")?;
+            let author = super::land::person_identity(&github, &person).await?;
+            let committer = super::land::bot_identity(&github).await?;
+            let who = (&author, &committer);
+            let (kind, base) = (RoundKind::Continue, &acc.base_sha);
+            let made = super::land::rebuild_kept(&github, kind, on, base, &acc.commits, who);
+            let (sha, left) = made.await?;
+            if !left.is_empty() {
+                crate::passes::add_progress_note(state, &ticket.team_id, run_id, &left).await;
+            }
+            sha
+        }
+    };
     let offered = super::hand_off::OFFERED_HEAD;
     let offered = super::land::rec_text(state, &ticket.team_id, run_id, offered).await;
     let paths = super::land::touched(&acc.commits);
-    super::land::put_on_branch(&github, on, &sha, &offered, &paths).await?;
+    let earlier = super::land::Earlier::UpTo(&offered);
+    super::land::put_on_branch(&github, on, &sha, earlier, &paths).await?;
     Ok(true)
 }
 

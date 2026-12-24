@@ -945,10 +945,24 @@ fn note_mode_changes(branch: &str, changes: &[git_mode::ModeChange]) {
     crate::agent::tool_outcome::remark(line);
 }
 
+/// What [`GitHubClient::own_head`] says of a branch with somebody else's
+/// commits.
+pub(crate) const NOT_OWN: &str = "has commits CoderHelm didn't make";
+
+/// A commit's own branch while it is merged ([`GitHubClient::merge_commit`]).
+const HELD_PREFIX: &str = "coderhelm-rebase/";
+
 /// Whether CoderHelm's own app put the commit there, whoever its author is.
 /// One of its commits that somebody rebased is theirs.
 fn written_by_app(c: &serde_json::Value, app: &str) -> bool {
     let login = |p: &str| c.pointer(p).and_then(|v| v.as_str()).unwrap_or("");
+    // A squash made on GitHub names the people whose commits it holds.
+    let message = login("/commit/message").to_ascii_lowercase();
+    let app_name = app.to_ascii_lowercase();
+    let with = |l: &str| l.trim().starts_with("co-authored-by:") && !l.contains(&app_name);
+    if message.lines().any(with) {
+        return false;
+    }
     match login("/committer/login") {
         // GitHub's own name on what the app writes without one.
         "web-flow" => login("/author/login") == app,
@@ -3760,7 +3774,7 @@ impl GitHubClient {
             ));
         };
         let scratch = format!(
-            "coderhelm-rebase/{branch}-{}",
+            "{HELD_PREFIX}{branch}-{}",
             chrono::Utc::now().timestamp_millis()
         );
         self.create_branch(owner, repo, &scratch, &base_sha).await?;
@@ -4392,11 +4406,15 @@ impl GitHubClient {
             req = req.header(k, v);
         }
         let resp = self.send_tracked(req).await?;
-        if resp.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-            return Ok(false);
+        if resp.status() != reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            ok_or_body(resp).await?;
+            return Ok(true);
         }
-        resp.error_for_status()?;
-        Ok(true)
+        let why = resp.text().await.unwrap_or_default();
+        match why.contains("already exists") {
+            true => Ok(false),
+            false => Err(format!("GitHub refused the branch: {why}").into()),
+        }
     }
 
     /// Whether every commit on `head` that `base` doesn't have is CoderHelm's
@@ -4437,7 +4455,7 @@ impl GitHubClient {
         };
         match self.only_own(owner, repo, base, &head).await? {
             true => Ok(head),
-            false => Err(format!("`{branch}` has commits CoderHelm didn't make").into()),
+            false => Err(format!("`{branch}` {NOT_OWN}").into()),
         }
     }
 
@@ -4461,6 +4479,30 @@ impl GitHubClient {
             "parents": [head, sha],
         });
         self.new_commit(owner, repo, body).await
+    }
+
+    /// Merges the commit `sha`, which no branch has to have, into `branch`:
+    /// `false` when the two clash. A branch of its own holds the commit until
+    /// GitHub has answered, and is gone afterwards either way.
+    pub async fn merge_commit(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        sha: &str,
+        message: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let held = format!("{HELD_PREFIX}{branch}-{}", ulid::Ulid::new());
+        let merged = match self.new_branch_at(owner, repo, &held, sha).await {
+            Ok(true) => self.merge_branch(owner, repo, branch, &held, message).await,
+            Ok(false) => Err(format!("`{held}` was there already").into()),
+            Err(e) => Err(e),
+        };
+        // Also when GitHub's answer to making it was lost.
+        if let Err(e) = self.delete_branch(owner, repo, &held).await {
+            tracing::warn!(branch = held, error = %e, "A branch held for a merge wasn't deleted");
+        }
+        merged
     }
 
     /// Moves `branch` to `to` only if it still points at `lease`: `false`

@@ -278,6 +278,9 @@ pub(crate) async fn at_plan(
         Ok(()) => HandOff::Local,
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the round couldn't be offered; the cloud goes on");
+            if others_work_there(state, &msg.team_id, run_id, &e).await {
+                return HandOff::Cloud;
+            }
             super::record_route(
                 state,
                 &msg.team_id,
@@ -373,6 +376,25 @@ pub(crate) async fn record_cloud_only(state: &WorkerState, team: &str, run_id: &
     }
 }
 
+/// The round wasn't offered, for `why`: when that is somebody else's commits
+/// on the branch, the run says so in place of blaming the machine.
+pub(super) async fn others_work_there(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    why: &str,
+) -> bool {
+    if !why.contains(crate::clients::github::NOT_OWN) {
+        return false;
+    }
+    let reason = RouteReason::RoundCloudOnly;
+    super::record_route(state, team, run_id, Executor::Cloud, reason, None).await;
+    record_why(&tables(state), team, run_id, WhereWhy::Other).await;
+    let note = format!("{why}, so CoderHelm's cloud goes on from them and no machine was asked.");
+    crate::passes::add_progress_note(state, team, run_id, &note).await;
+    true
+}
+
 /// Where the run's branch was when its round was offered: CoderHelm's own
 /// commits there are what the round's work takes the place of ("" when there
 /// was no branch).
@@ -404,7 +426,7 @@ pub(crate) async fn offer(
         b => github
             .own_head(owner, repo, b, &base_sha)
             .await
-            .map_err(|e| format!("the run's branch can't be worked over ({e})"))?,
+            .map_err(|e| e.to_string())?,
     };
     let tasks = plan_tasks(&plan.tasks);
     let probe =
@@ -474,6 +496,7 @@ pub(crate) async fn offer(
             &[
                 ("local_branch", s(branch)),
                 (OFFERED_HEAD, s(&head)),
+                (super::land::LEFT_ALONE, s("")),
                 ("assignee_id", s(&person.user_id)),
             ],
         )

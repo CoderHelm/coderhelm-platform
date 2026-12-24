@@ -1138,6 +1138,77 @@ fn an_older_runners_work_is_checked_in_the_cloud() {
     });
 }
 
+impl Replay {
+    /// The round's first landing, as it was sent.
+    fn landing(&self) -> LandMessage {
+        LandMessage {
+            team_id: TEAM.into(),
+            run_id: self.run.clone(),
+            round: 1,
+            epoch: 1,
+            upload_key: Tables::blob_key(TEAM, &self.run, 1, "upload-1"),
+            regenerate: vec![],
+            flags: vec![],
+            cloud: String::new(),
+        }
+    }
+
+    /// Somebody commits on the run's branch, or makes it with their commit.
+    fn somebody_writes(&self, path: &str, text: &str) {
+        let branch = self.row()["local_branch"].as_str().unwrap().to_string();
+        let mut git = self.git.lock().unwrap();
+        git.somebody_writes(&branch, path, text);
+    }
+
+    fn branch_file(&self, path: &str) -> Option<String> {
+        let branch = self.row()["local_branch"].as_str().unwrap().to_string();
+        self.git.lock().unwrap().read(&branch, path)
+    }
+}
+
+/// Somebody committed while the machine worked: nobody checked the two
+/// together, so the machine's check doesn't stand for the branch.
+#[test]
+fn work_merged_with_somebodys_commit_is_checked_again() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        r.somebody_writes("notes.md", "Mind the gift note.\n");
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        assert_eq!(r.branch_file("src/cart/summary.ts").as_deref(), Some(NOTED));
+        assert!(r.branch_file("notes.md").is_some(), "{}", r.whole_story());
+        assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
+        let kept = crate::passes::local_run::machine_checks::load(&r.state, TEAM, &r.run).await;
+        assert!(kept.is_none(), "{}", r.whole_story());
+    });
+}
+
+/// The landing failed after its branch moved, and the run goes on in the
+/// cloud: the branch keeps the lockfile written for the work, and what
+/// somebody took back since stays out.
+#[test]
+fn a_move_to_the_cloud_after_the_push_changes_nothing_on_the_branch() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let zod = ("zod/3.0.0", "sha512-real==");
+        r.git.lock().unwrap().published.insert(zod.0, zod.1);
+        r.reach_the_code().await;
+        let lock = zod_lock("sha512-real==");
+        r.machine_sends_with(1, NOTED, Some(all_passed()), Some((WITH_ZOD, lock.clone())))
+            .await;
+        let why = RouteReason::RunnerNotReady;
+        tick::to_cloud(&r.state, TEAM, &r.run, why, Some(&r.landing())).await;
+        assert_eq!(r.branch_file("package-lock.json"), Some(lock.clone()));
+
+        r.somebody_writes("src/cart/summary.ts", "export const summary = 1;\n");
+        tick::to_cloud(&r.state, TEAM, &r.run, why, Some(&r.landing())).await;
+        let text = r.branch_file("src/cart/summary.ts");
+        assert_eq!(text.as_deref(), Some("export const summary = 1;\n"));
+        assert_eq!(r.branch_file("package-lock.json"), Some(lock));
+    });
+}
+
 /// "Check again in the cloud": the team's switch brings the sandbox back.
 #[test]
 fn the_teams_switch_checks_again_in_the_cloud() {
@@ -1629,12 +1700,22 @@ fn a_commit_in_one_of_two_repositories_stays() {
         crate::passes::local_run::land::run(&r.state, landing)
             .await
             .unwrap();
-        let mut g = r.git.lock().unwrap();
-        let at = format!("/repos/fernway/mail/compare/{theirs}...{branch}");
-        assert_eq!(g.answer("GET", &at, b"").1["status"], json!("ahead"));
-        let mail = g.mail.as_ref().unwrap();
-        let text = mail.read(branch, "src/cart/summary.ts");
-        assert_eq!(text.as_deref(), Some(NOTED));
+        {
+            let mut g = r.git.lock().unwrap();
+            let at = format!("/repos/fernway/mail/compare/{theirs}...{branch}");
+            assert_eq!(g.answer("GET", &at, b"").1["status"], json!("ahead"));
+            let mail = g.mail.as_ref().unwrap();
+            let text = mail.read(branch, "src/cart/summary.ts");
+            assert_eq!(text.as_deref(), Some(NOTED));
+        }
+        // Nobody checked the two together there, so the machine's check
+        // stands only for the other repository.
+        let checked = |repo: &'static str| {
+            crate::passes::local_run::machine_checks::load_in(&r.state, TEAM, &r.run, repo)
+        };
+        assert!(checked("fernway/mail").await.is_none());
+        assert!(checked("fernway/shop").await.is_some());
+        assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
     });
 }
 
