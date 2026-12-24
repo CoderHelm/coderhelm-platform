@@ -307,6 +307,24 @@ fn a_press_on_the_page_that_fails_says_why_there_and_the_next_one_works() {
 }
 
 #[test]
+fn a_window_opens_only_while_the_server_says_the_run_is_theirs() {
+    let w = world("give-window");
+    for (whose, opens) in [
+        ("", true),
+        ("older", true),
+        ("given_back", false),
+        ("someone_else", false),
+        ("ended", false),
+    ] {
+        *w.heard.whose.lock().unwrap() = whose.into();
+        let r = crate::window::went_back(&w.api, "dev_maple", &w.h);
+        assert_eq!(r.is_ok(), opens, "{whose}: {r:?}");
+        // Asking takes nothing over.
+        assert!(w.told().is_empty());
+    }
+}
+
+#[test]
 fn a_press_on_the_page_for_a_run_somebody_else_has_sends_nothing() {
     let w = world("give-page-other");
     put(&w.wt, "total.txt", MINE);

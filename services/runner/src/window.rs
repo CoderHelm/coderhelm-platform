@@ -34,6 +34,7 @@ use std::time::Duration;
 use runner_api::open_here::{CopyHere, CopyStep, NoWindow, OpenAsk};
 use serde::{Deserialize, Serialize};
 
+use crate::api::Api;
 use crate::handover::{self, Handed};
 use crate::{home, log, notify};
 
@@ -554,11 +555,16 @@ pub fn cmd_asked() -> i32 {
 /// would take it over again. Not being able to ask keeps nobody out.
 fn still_theirs(run_id: &str) -> Result<(), String> {
     let h = theirs(run_id).ok_or("This run isn't with you on this machine any more.")?;
-    let said = handover::api()
-        .ok()
-        .and_then(|(api, dev)| handover::whose(&api, &dev, &h.run_id).ok().flatten());
-    match said {
-        Some(s) if s.whose != "yours" => Err(format!(
+    match handover::api() {
+        Ok((api, dev)) => went_back(&api, &dev, &h),
+        Err(_) => Ok(()),
+    }
+}
+
+/// What the server says about whose `h` is; no answer counts as theirs.
+pub(crate) fn went_back(api: &Api, dev: &str, h: &Handed) -> Result<(), String> {
+    match handover::whose(api, dev, &h.run_id) {
+        Ok(Some(s)) if s.whose != "yours" => Err(format!(
             "{} isn't with you any more. {}",
             notify::key(&h.ticket),
             crate::style::clean(&s.message)
