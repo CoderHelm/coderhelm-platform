@@ -18,7 +18,8 @@ use crate::mcp_server::{CallError, McpApi};
 use crate::models::Claims;
 use crate::permissions::{self, Access, Capability, Holder};
 use crate::AppState;
-use common::chat_apps::store::Person;
+use common::chat_apps::store::{self, Person};
+use common::chat_apps::Platform;
 use common::steer::Source;
 
 /// The routes a chat may reach, and no other.
@@ -67,6 +68,40 @@ pub fn proof_of(p: &Person) -> SignInProof {
         entra: p.entra.clone(),
         auth_time: p.auth_time,
     }
+}
+
+/// The member a chat account is linked to, ready for [`call`]. `None` when
+/// it isn't linked, or the member left or was signed out since (the link is
+/// removed then). `workspace` and `user` are what the chat itself signed,
+/// never a name or an email, and whether the person may ask there (a guest,
+/// someone from another company) is the caller's to check first.
+pub async fn linked(
+    state: &AppState,
+    team: &str,
+    platform: Platform,
+    workspace: &str,
+    user: &str,
+) -> Result<Option<ChatCaller>, String> {
+    let kv = super::kv(state);
+    let Some(link) = store::person(&kv, team, platform, workspace, user).await? else {
+        return Ok(None);
+    };
+    let claims =
+        crate::mcp_server::member_claims(state, team, &link.member, &link.email, link.linked_at)
+            .await?;
+    let Some(claims) = claims else {
+        store::unlink(&kv, team, platform, &link.member).await?;
+        return Ok(None);
+    };
+    Ok(Some(ChatCaller {
+        claims,
+        proof: proof_of(&link),
+        source: match platform {
+            Platform::Slack => Source::Slack,
+            Platform::Teams => Source::Teams,
+        },
+        ask: None,
+    }))
 }
 
 pub async fn call(

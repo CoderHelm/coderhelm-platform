@@ -82,6 +82,10 @@ pub enum Signature {
     /// SNS signs the body, not a header: its `x-amz-sns-message-type` (one
     /// of SNS's three) and `x-amz-sns-topic-arn` (a topic's ARN) headers.
     Sns,
+    /// A call that starts a person's automatic task (`common::webhooks::sign`):
+    /// `webhook-id`, `webhook-timestamp` in seconds, and `webhook-signature`
+    /// with a `v1,<base64 of 32 bytes>` entry.
+    Task,
     /// `X-Slack-Signature: v0=<64 hex>` and its timestamp.
     Slack,
     /// `Authorization: Bearer <JWT>`, the Bot Framework's token for a team's
@@ -90,10 +94,6 @@ pub enum Signature {
     /// `X-CoderHelm-Chat-Signature: t=<unix>,v1=<64 hex>`, from this
     /// install's own worker.
     Chat,
-    /// A call that starts a person's automatic task (`common::webhooks::sign`):
-    /// `webhook-id`, `webhook-timestamp` in seconds, and `webhook-signature`
-    /// with a `v1,<base64 of 32 bytes>` entry.
-    Task,
 }
 
 /// One route of the HTTP API.
@@ -105,7 +105,8 @@ pub struct Route {
     #[serde(default)]
     pub signature: Option<Signature>,
     /// The signature route's identity source: API Gateway itself answers 401
-    /// when it is missing, without calling the authorizer.
+    /// when it is missing, without calling the authorizer. A route without one
+    /// is refused here instead.
     // Read by infra/lib/api-routes.ts and the tests, not at run time.
     #[serde(default)]
     #[cfg_attr(not(test), allow(dead_code))]

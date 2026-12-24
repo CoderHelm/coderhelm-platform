@@ -288,40 +288,19 @@ impl Turning<'_> {
             }
             return Err(Stop::Done);
         }
-        let link = store::person(
-            &self.kv,
+        let caller = caller::linked(
+            self.state,
             self.team,
             self.p(),
             &self.conn.workspace,
             &human.account,
         )
         .await?;
-        let Some(link) = link else {
+        let Some(caller) = caller else {
             self.ask_to_link(f, asked).await?;
             return Err(Stop::Done);
         };
-        let claims = crate::mcp_server::member_claims(
-            self.state,
-            self.team,
-            &link.member,
-            &link.email,
-            link.linked_at,
-        )
-        .await?;
-        let Some(claims) = claims else {
-            store::unlink(&self.kv, self.team, self.p(), &link.member).await?;
-            self.ask_to_link(f, asked).await?;
-            return Err(Stop::Done);
-        };
-        Ok(Who {
-            caller: ChatCaller {
-                claims,
-                proof: caller::proof_of(&link),
-                source: self.place.source(),
-                ask: None,
-            },
-            human,
-        })
+        Ok(Who { caller, human })
     }
 
     /// Whether the person still may: `max` in ten minutes from every chat

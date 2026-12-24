@@ -99,7 +99,7 @@ fn the_route_table_is_whole() {
                 r.path
             ),
             Auth::Signature => {
-                assert!(r.signature.is_some() && r.header.is_some(), "{}", r.path)
+                assert!(r.signature.is_some(), "{}", r.path)
             }
             _ => {}
         }
@@ -144,26 +144,6 @@ fn a_signature_header_names_the_route_and_its_check() {
             "/webhooks/alerts/sns",
             Signature::Sns,
             "x-amz-sns-message-type",
-        ),
-        (
-            "/webhooks/slack/events",
-            Signature::Slack,
-            "x-slack-signature",
-        ),
-        (
-            "/webhooks/slack/actions",
-            Signature::Slack,
-            "x-slack-signature",
-        ),
-        (
-            "/webhooks/teams/messages",
-            Signature::BotFramework,
-            "authorization",
-        ),
-        (
-            "/webhooks/chat/turn",
-            Signature::Chat,
-            "x-coderhelm-chat-signature",
         ),
         (
             "/webhooks/tasks/{hook}",
@@ -567,6 +547,55 @@ async fn a_tasks_call_needs_its_three_headers() {
             a.decide(&ask(route, headers, &[])).await,
             Err(Refusal::BadSignatureHeader),
             "{headers:?}"
+        );
+    }
+}
+
+/// The chat routes name no header in the table, so the function alone
+/// refuses a request whose sender's header is missing or malformed.
+#[tokio::test]
+async fn a_chat_call_needs_its_senders_header() {
+    let a = authorizer(Records::default());
+    let hex = "a".repeat(64);
+    let v0 = format!("v0={hex}");
+    let at = ("x-slack-request-timestamp", "1761436800");
+    let sig = ("x-slack-signature", v0.as_str());
+    let own = format!("t=1761436800,v1={hex}");
+    let turn = common::chat_apps::turn::SIGNATURE_HEADER;
+    let events = "POST /webhooks/slack/events";
+    let actions = "POST /webhooks/slack/actions";
+    let teams = "POST /webhooks/teams/messages";
+    let chat = "POST /webhooks/chat/turn";
+    let good: [(&str, &[(&str, &str)]); 4] = [
+        (events, &[at, sig]),
+        (actions, &[at, sig]),
+        (teams, &[("authorization", "Bearer aa.bb.cc")]),
+        (chat, &[(turn, &own)]),
+    ];
+    for (route, headers) in good {
+        assert!(route_for(route).unwrap().header.is_none(), "{route}");
+        assert_eq!(a.decide(&ask(route, headers, &[])).await, Ok(()), "{route}");
+    }
+    let session = cookie(&session(SECRET, 3600));
+    let bad: [(&str, &[(&str, &str)]); 11] = [
+        (events, &[]),
+        (events, &[at]),
+        (events, &[sig]),
+        (events, &[at, ("x-slack-signature", &hex)]),
+        (actions, &[]),
+        (actions, &[("x-slack-request-timestamp", "today"), sig]),
+        (teams, &[]),
+        (teams, &[("authorization", "Bearer aa.bb")]),
+        (teams, &[("authorization", "HMAC aa.bb.cc")]),
+        (chat, &[]),
+        (chat, &[(turn, "t=1761436800,v1=abc")]),
+    ];
+    for (route, headers) in bad {
+        // A session is no substitute for the sender's signature.
+        assert_eq!(
+            a.decide(&ask(route, headers, &[&session])).await,
+            Err(Refusal::BadSignatureHeader),
+            "{route} {headers:?}"
         );
     }
 }

@@ -7,7 +7,6 @@ use common::chat_apps::card::Card;
 use common::chat_apps::store::{Conn, Thread};
 use common::chat_apps::turn::From;
 use common::chat_apps::{fitting, slack, teams, Platform, Said};
-use common::steer::Source;
 use serde_json::Value;
 use tracing::info;
 
@@ -44,13 +43,6 @@ impl Place<'_> {
         match self.chat {
             Chat::Slack(_) => Platform::Slack,
             Chat::Teams(_) => Platform::Teams,
-        }
-    }
-
-    pub fn source(&self) -> Source {
-        match self.chat {
-            Chat::Slack(_) => Source::Slack,
-            Chat::Teams(_) => Source::Teams,
         }
     }
 
