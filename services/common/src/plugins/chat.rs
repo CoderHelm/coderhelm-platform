@@ -132,7 +132,7 @@ pub fn verify_slack(secret: &str, timestamp: &str, body: &[u8], signature: &str,
 pub fn slack_headers_fit(timestamp: &str, signature: &str, now: i64) -> bool {
     let fresh = timestamp
         .parse::<i64>()
-        .is_ok_and(|ts| (now - ts).abs() <= SLACK_MAX_AGE_SECS);
+        .is_ok_and(|ts| now.abs_diff(ts) <= SLACK_MAX_AGE_SECS as u64);
     let whole = signature
         .strip_prefix("v0=")
         .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -201,6 +201,19 @@ mod tests {
         let mut m = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
         m.update(format!("v0:{ts}:{body}").as_bytes());
         format!("v0={}", hex::encode(m.finalize().into_bytes()))
+    }
+
+    #[test]
+    fn slack_headers_must_be_whole_and_recent() {
+        let now = 1_800_000_000;
+        let sig = format!("v0={}", "a".repeat(64));
+        assert!(slack_headers_fit("1800000000", &sig, now));
+        assert!(!slack_headers_fit("1799999000", &sig, now));
+        assert!(!slack_headers_fit("1800000000", "v0=aa", now));
+        for far in [i64::MIN, i64::MIN + now, i64::MAX] {
+            assert!(!slack_headers_fit(&far.to_string(), &sig, now), "{far}");
+            assert!(!verify_slack("sek", &far.to_string(), b"", &sig, now));
+        }
     }
 
     #[test]
