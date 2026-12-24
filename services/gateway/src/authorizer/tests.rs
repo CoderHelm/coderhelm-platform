@@ -551,14 +551,16 @@ async fn a_tasks_call_needs_its_three_headers() {
     }
 }
 
-/// Outside addresses the gateway answers that no install lets through yet.
-/// Nothing is added here: a new address goes in api-routes.json.
-const NOT_LET_THROUGH: [&str; 3] = [
-    "POST /webhooks/jira-link",
+/// Closed on purpose: a message from Slack or Teams must come from a linked
+/// member before it can start a run, and these two don't ask who sent it.
+/// Any other new address goes in api-routes.json.
+const CLOSED: [&str; 2] = [
     "POST /webhooks/slack/plugins",
     "POST /webhooks/teams/plugins/:token",
 ];
 
+/// Every webhook the gateway serves is let through, except [`CLOSED`].
+///
 /// API Gateway answers 404 for a path that isn't in the table, before the
 /// gateway runs: a webhook it serves and the table misses works in every
 /// test and on no install.
@@ -606,5 +608,8 @@ fn every_webhook_the_gateway_serves_is_let_through() {
     }
     assert!(seen >= 14, "only {seen} webhook routes read");
     missing.sort();
-    assert_eq!(missing, NOT_LET_THROUGH, "add new ones to api-routes.json");
+    assert_eq!(
+        missing, CLOSED,
+        "a new address goes in api-routes.json; the closed two wait for a linked sender"
+    );
 }
