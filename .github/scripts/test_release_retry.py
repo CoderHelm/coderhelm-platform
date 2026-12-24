@@ -1,5 +1,6 @@
 import io
 import unittest
+from pathlib import Path
 
 from release_retry import decide, main, not_acquired
 
@@ -131,6 +132,15 @@ class Main(unittest.TestCase):
     def test_a_run_id_is_digits(self):
         env = dict(self.env(), RUN_ID="7; rm -rf /")
         self.assertEqual(main(env, api=FakeApi([run()], [], {}), out=io.StringIO()), 1)
+
+
+class Asked(unittest.TestCase):
+    def test_both_words_for_a_job_no_machine_took_ask_for_a_retry(self):
+        # GitHub's API calls it cancelled; the jobs that need it may read "abandoned".
+        flows = Path(__file__).resolve().parent.parent / "workflows"
+        release = (flows / "runner-release.yml").read_text()
+        self.assertIn("contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'abandoned')", release)
+        self.assertIn('"$RESULT" =~ ^(cancelled|abandoned)$', (flows / "runner-install-mac.yml").read_text())
 
 
 if __name__ == "__main__":
