@@ -721,6 +721,10 @@ fn newer(p: &Path, since: i64, left: &mut usize) -> bool {
         if made {
             return false;
         }
+        // Moved in whole, its files keep all their times.
+        if m.ctime() > since {
+            return true;
+        }
         return match std::fs::read_dir(p) {
             Ok(rd) => rd
                 .into_iter()
