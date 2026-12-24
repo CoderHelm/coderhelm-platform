@@ -924,8 +924,10 @@ fn daemon_run(once: bool) -> i32 {
         // Copies the person gave back on the run page.
         for run_id in resp.give_back.iter().take(5) {
             let (api, dev, run_id) = (api.clone(), cfg.device_id.clone(), run_id.clone());
+            crate::window::back_heard(&run_id);
             std::thread::spawn(move || {
-                crate::handover::give_back_from_dashboard(&api, &dev, &run_id)
+                crate::handover::give_back_from_dashboard(&api, &dev, &run_id);
+                crate::window::back_done(&run_id);
             });
         }
         // The first run may come with the first answer: what the person

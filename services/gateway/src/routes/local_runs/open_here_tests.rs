@@ -109,6 +109,7 @@ async fn a_press_takes_the_run_and_asks_that_machine_once() {
         why: Some(NoWindow::Locked),
         back_asked: false,
         back_failed: "CoderHelm is being updated.".into(),
+        back_again: true,
     }];
     poll(&state, &tok, b.clone()).await;
     let v = page(&state, PRIYA, "RUNO1").await;
@@ -310,4 +311,57 @@ async fn work_that_is_being_checked_is_not_taken_over() {
     let said = v["message"].as_str().unwrap();
     assert!(said.contains("once that's done"), "{v}");
     assert_ne!(state_of(&state, "RUNO7").await, Some(LocalState::TakenOver));
+}
+
+#[tokio::test]
+async fn give_it_back_on_the_page_always_comes_to_an_end() {
+    let (f, state) = setup().await;
+    let (tok, device) = claimed(&f, &state, "RUNO8").await;
+    poll(&state, &tok, able()).await;
+    let (s, v) = press(&state, "RUNO8").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    poll(&state, &tok, keeping("RUNO8")).await;
+    let step = || async {
+        let v = page(&state, PRIYA, "RUNO8").await;
+        v["claude"]["step"].as_str().unwrap_or("").to_string()
+    };
+    let put = |k: &'static str, ago: i64| {
+        let at = AttributeValue::S(rfc(now() - ago));
+        let t = tables(&state);
+        async move { t.set_run(TEAM, "RUNO8", &[(k, at)]).await.unwrap() }
+    };
+    let c = claims(PRIYA, "member", None);
+    let (s, v) = read(
+        super::handed::give_back(State(state.clone()), Extension(c), Path("RUNO8".into())).await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(step().await, "back_pressed");
+
+    // Nothing heard for minutes.
+    put("local_give_back_at", 600).await;
+    assert_eq!(step().await, "no_answer");
+
+    // Told, and not a word since: what it said before is no answer.
+    let (_, v) = poll(&state, &tok, keeping("RUNO8")).await;
+    assert_eq!(v["give_back"], json!(["RUNO8"]), "{v}");
+    assert_eq!(step().await, "back_pressed");
+    put(super::handed::TOLD, 600).await;
+    tables(&state)
+        .beat(TEAM, &device, &keeping("RUNO8"), now() - 700)
+        .await
+        .unwrap();
+    assert_eq!(step().await, "no_answer");
+
+    // Its next word is the answer: why it didn't go back.
+    let mut b = keeping("RUNO8");
+    b.copies = vec![CopyHere {
+        run_id: "RUNO8".into(),
+        back_failed: "GitHub refused the push.".into(),
+        ..Default::default()
+    }];
+    poll(&state, &tok, b).await;
+    let v = page(&state, PRIYA, "RUNO8").await;
+    assert_eq!(v["claude"]["step"], "kept", "{v}");
+    assert_eq!(v["claude"]["back_failed"], "GitHub refused the push.");
 }

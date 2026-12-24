@@ -441,7 +441,7 @@ pub struct PersonState {
     /// Keep the machine awake while a run goes (on power).
     #[serde(default)]
     pub keep_awake: bool,
-    /// "Open a window on this Mac when I press the button". Absent (an
+    /// "Open Claude on this Mac from a run's page". Absent (an
     /// older server): off, and such a server never asks for one.
     #[serde(default)]
     pub open_window: bool,

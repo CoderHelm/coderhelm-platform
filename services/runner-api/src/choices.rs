@@ -466,8 +466,8 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         key: "open-window",
-        label: "Open a window on this machine when I press the button",
-        help: "Work on it in Claude Code, on a run's page, opens your terminal here with Claude. Off: a notification instead.",
+        label: "Open Claude on this machine from a run's page",
+        help: "Off: you get a notification instead.",
         kind: Kind::Switch,
     },
     Setting {

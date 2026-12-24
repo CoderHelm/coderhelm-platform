@@ -556,15 +556,19 @@ pub fn give_back_from_dashboard(api: &Api, dev: &str, run_id: &str) {
     }
     let no = format!("{} is still yours", h.ticket);
     let (title, body) = match crate::take_session::guard(run_id) {
-        None => (
-            no,
-            "It is open in Claude. Leave Claude, then choose Give it back.".to_string(),
-        ),
+        None => {
+            let why = "It is open in Claude. Leave Claude, then choose Give it back.";
+            crate::window::back_failed(run_id, why, false);
+            (no, why.to_string())
+        }
         Some(_seat) => {
             let sent = crate::window::while_sending(run_id, || {
                 crate::give::give(api, dev, &mut h, "", false, &|_| {})
             });
-            crate::window::back_failed(run_id, sent.as_ref().err().map_or("", |e| &e.why));
+            if let Err(e) = &sent {
+                let again = !e.closed && e.ask.is_empty();
+                crate::window::back_failed(run_id, &e.why, again);
+            }
             match sent {
                 Ok(m) => (format!("{} is back with CoderHelm", h.ticket), m),
                 Err(e) => (no, e.why),

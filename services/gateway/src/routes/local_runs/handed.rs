@@ -202,6 +202,10 @@ fn push_yourself(brief: &Brief, ticket: &str, run: &str, pr_branch: &str) -> Str
 /// When the machine was told of the run page's request.
 pub const ASKED: &str = "local_give_back_asked";
 
+/// When the machine was told of it. What the machine said before that isn't
+/// its answer.
+pub const TOLD: &str = "local_give_back_told";
+
 /// The run page's line: its activity shows one, cut at 240 characters, so
 /// the commands are for the terminal.
 fn page_line(ticket: &str) -> String {
@@ -693,7 +697,11 @@ pub async fn asked_back(
         if at.is_empty() || field(state, team, run, "local_handed_device").await != device {
             continue;
         }
-        let told = [("local_give_back_at", s("")), (ASKED, s(&at))];
+        let told = [
+            ("local_give_back_at", s("")),
+            (ASKED, s(&at)),
+            (TOLD, s(&chrono::Utc::now().to_rfc3339())),
+        ];
         match tables(state).set_run(team, run, &told).await {
             Ok(()) => out.push(run.clone()),
             Err(e) => tracing::warn!(run, error = %e, "A give-back's request wasn't kept as told"),

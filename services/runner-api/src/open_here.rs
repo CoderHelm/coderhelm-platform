@@ -25,6 +25,10 @@ pub const CAN_GIVE_BACK_BY_BRANCH: &str = "give_back_by_branch";
 /// later is told, and opens nothing by itself.
 pub const OPEN_WITHIN_SECS: i64 = 180;
 
+/// A machine that says nothing for this long after "Give it back" was
+/// pressed didn't answer.
+pub const ANSWERS_WITHIN_SECS: i64 = 180;
+
 /// A machine not heard from for this long is offline to the page.
 pub const OFFLINE_SECS: i64 = 120;
 
@@ -56,6 +60,11 @@ pub enum CopyStep {
     Sending,
     /// The button was pressed and no window came ([`CopyHere::why`]).
     NotOpened,
+    /// "Give it back" was pressed on the page, and the machine hasn't said
+    /// anything since. Said by the server only.
+    BackPressed,
+    /// The same, for longer than [`ANSWERS_WITHIN_SECS`].
+    NoAnswer,
     /// The copy is there and nothing is open; also a step this side doesn't
     /// know.
     #[default]
@@ -70,7 +79,7 @@ pub enum CopyStep {
 pub enum NoWindow {
     /// The screen was locked, or nobody was at it.
     Locked,
-    /// "Open a window on this Mac when I press the button" is off.
+    /// "Open Claude on this Mac from a run's page" is off.
     TurnedOff,
     /// This machine opens no windows (Linux).
     NoWindows,
@@ -100,6 +109,9 @@ pub struct CopyHere {
     /// for the person. The run and its work are still theirs.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub back_failed: String,
+    /// Trying that again can help.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub back_again: bool,
 }
 
 /// Why the page can't open Claude on the machine now.
@@ -151,6 +163,9 @@ pub struct ClaudeHere {
     /// for the person. The run and its work are still theirs.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub back_failed: String,
+    /// Trying that again can help.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub back_again: bool,
     pub give_back: GiveBackWay,
     /// It has no plan yet, so code written now can't go back. The page asks
     /// before it takes such a run over.

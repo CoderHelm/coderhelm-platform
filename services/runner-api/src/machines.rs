@@ -905,7 +905,7 @@ pub struct PersonSettings {
     /// "Keep this Mac awake while a run is going" (plugged in only).
     #[serde(default = "yes")]
     pub keep_awake: bool,
-    /// "Open a window on this Mac when I press the button": "Work on it in
+    /// "Open Claude on this Mac from a run's page": "Work on it in
     /// Claude Code" on the run page opens a terminal window with Claude.
     /// Off: a notification instead.
     #[serde(default = "yes")]

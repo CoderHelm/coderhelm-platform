@@ -22,8 +22,8 @@ use common::local_runs::store::{Device, RunRecord};
 use runner_api::handed::CAN_HAND_OVER;
 use runner_api::machines::{Executor, LocalState};
 use runner_api::open_here::{
-    CantOpen, ClaudeHere, CopyStep, GiveBackWay, NoWindow, OpenAsk, CAN_GIVE_BACK_BY_BRANCH,
-    CAN_OPEN_CLAUDE, OFFLINE_SECS, OPEN_WITHIN_SECS,
+    CantOpen, ClaudeHere, CopyStep, GiveBackWay, NoWindow, OpenAsk, ANSWERS_WITHIN_SECS,
+    CAN_GIVE_BACK_BY_BRANCH, CAN_OPEN_CLAUDE, OFFLINE_SECS, OPEN_WITHIN_SECS,
 };
 use runner_api::{ErrorBody, ErrorCode};
 use serde::Serialize;
@@ -239,6 +239,26 @@ pub async fn asked_open(state: &AppState, d: &Device, handed: &[String]) -> Vec<
     out
 }
 
+/// What "Give it back" on the page came to, while the machine hasn't
+/// answered it: `None` when nothing was pressed, or it has.
+fn back_pressed(item: &Item, last_seen: i64) -> Option<CopyStep> {
+    let at = |k: &str| {
+        chrono::DateTime::parse_from_rfc3339(&text(item, k))
+            .ok()
+            .map(|t| t.timestamp())
+    };
+    let pressed = match at("local_give_back_at") {
+        Some(p) => p,
+        // Told: its next word is the answer.
+        None => at(super::handed::TOLD).filter(|told| last_seen <= *told)?,
+    };
+    Some(if now() - pressed > ANSWERS_WITHIN_SECS {
+        CopyStep::NoAnswer
+    } else {
+        CopyStep::BackPressed
+    })
+}
+
 /// The run page's "in Claude Code" part: for the person whose machine has
 /// the run, and nobody else. `None` leaves the page as it was.
 pub async fn view(
@@ -285,6 +305,7 @@ pub async fn view(
             why: None,
             back_asked: false,
             back_failed: String::new(),
+            back_again: false,
             give_back: GiveBackWay::Older,
             planning,
             no_push: None,
@@ -318,6 +339,7 @@ pub async fn view(
             .as_ref()
             .map(|c| c.back_failed.clone())
             .unwrap_or_default(),
+        back_again: copy.as_ref().is_some_and(|c| c.back_again),
         give_back: if !can(&d, CAN_OPEN_CLAUDE) {
             GiveBackWay::Older
         } else if can(&d, CAN_GIVE_BACK_BY_BRANCH) && no_push.is_none() {
@@ -342,5 +364,10 @@ pub async fn view(
     };
     v.step = Some(step);
     v.why = why;
+    if let Some(step) = back_pressed(item, d.last_seen).filter(|_| can(&d, CAN_OPEN_CLAUDE)) {
+        v.step = Some(step);
+        v.why = None;
+        v.back_failed.clear();
+    }
     Some(v)
 }

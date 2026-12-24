@@ -10,7 +10,7 @@
 //!   run it is waits in a private folder, and `coderhelm` in the window
 //!   takes it from there ([`cmd_asked`]).
 //! - No window over a locked screen, with nobody at the desktop, on Linux,
-//!   or with "Open a window on this Mac when I press the button" off: a
+//!   or with "Open Claude on this Mac from a run's page" off: a
 //!   notification instead, whose buttons do the same.
 //! - One window per run. While Claude is open for it a [`Seat`] is held with
 //!   a file lock, so a crash or a closed window frees it by itself; one that
@@ -89,6 +89,8 @@ struct Known {
     /// Why giving it back from the page didn't go through the last time.
     #[serde(default)]
     back_failed: String,
+    #[serde(default)]
+    back_again: bool,
 }
 
 fn known(run_id: &str) -> Known {
@@ -273,27 +275,42 @@ fn sending(run_id: &str) -> bool {
     s.as_ref().is_some_and(|s| s.contains(run_id))
 }
 
+/// A give-back from the page was heard and is being looked at, from here
+/// until [`back_done`]: the next poll already says so.
+pub fn back_heard(run_id: &str) {
+    back_failed(run_id, "", false);
+    set_sending(run_id, true);
+}
+
+pub fn back_done(run_id: &str) {
+    set_sending(run_id, false);
+}
+
+fn set_sending(run_id: &str, on: bool) {
+    let mut s = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let s = s.get_or_insert_with(HashSet::new);
+    if on {
+        s.insert(run_id.to_string());
+    } else {
+        s.remove(run_id);
+    }
+}
+
 /// Runs `f` with the run shown as being put on its branch.
 pub fn while_sending<T>(run_id: &str, f: impl FnOnce() -> T) -> T {
-    let set = |on: bool| {
-        let mut s = SENDING.lock().unwrap_or_else(|e| e.into_inner());
-        let s = s.get_or_insert_with(HashSet::new);
-        if on {
-            s.insert(run_id.to_string());
-        } else {
-            s.remove(run_id);
-        }
-    };
-    set(true);
+    set_sending(run_id, true);
     let r = f();
-    set(false);
+    set_sending(run_id, false);
     r
 }
 
 /// Keeps why a give-back asked for on the page didn't go through, for the
-/// page to say; empty once one did.
-pub fn back_failed(run_id: &str, why: &str) {
-    remember(run_id, |k| k.back_failed = why.chars().take(500).collect());
+/// page to say, and whether trying again can help; empty once one did.
+pub fn back_failed(run_id: &str, why: &str, again: bool) {
+    remember(run_id, |k| {
+        k.back_failed = why.chars().take(500).collect();
+        k.back_again = again;
+    });
 }
 
 /// How each kept copy is doing, for the poll.
@@ -317,6 +334,7 @@ pub fn copies(kept: &[Handed]) -> Vec<CopyHere> {
                 why: k.why.filter(|_| step == CopyStep::NotOpened),
                 back_asked: page_asked(&h.run_id),
                 back_failed: k.back_failed,
+                back_again: k.back_again,
             }
         })
         .collect()
@@ -943,7 +961,8 @@ mod tests {
             assert_eq!(step("run_1").step, CopyStep::Sending)
         });
         assert_eq!(step("run_1").step, CopyStep::Kept);
-        back_failed("run_1", "CoderHelm is being updated.");
+        back_failed("run_1", "CoderHelm is being updated.", true);
+        assert!(step("run_1").back_again);
         assert_eq!(step("run_1").back_failed, "CoderHelm is being updated.");
         Seat::take("run_1").unwrap().leave();
         assert_eq!(step("run_1").back_failed, "", "open again since");

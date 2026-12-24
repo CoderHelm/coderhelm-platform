@@ -4651,6 +4651,10 @@
             "type": "string",
             "description": "Why the last \"Give it back\" from the page didn't go through, in words\nfor the person. The run and its work are still theirs."
           },
+          "back_again": {
+            "type": "boolean",
+            "description": "Trying that again can help."
+          },
           "give_back": {
             "$ref": "#/components/schemas/GiveBackWay"
           },
@@ -5012,6 +5016,10 @@
           "back_failed": {
             "type": "string",
             "description": "Why the last \"Give it back\" from the page didn't go through, in words\nfor the person. The run and its work are still theirs."
+          },
+          "back_again": {
+            "type": "boolean",
+            "description": "Trying that again can help."
           }
         }
       },
@@ -5025,6 +5033,8 @@
           "asking",
           "sending",
           "not_opened",
+          "back_pressed",
+          "no_answer",
           "kept"
         ]
       },
@@ -8621,7 +8631,7 @@
           },
           "open_window": {
             "type": "boolean",
-            "description": "\"Open a window on this Mac when I press the button\": \"Work on it in\nClaude Code\" on the run page opens a terminal window with Claude.\nOff: a notification instead."
+            "description": "\"Open Claude on this Mac from a run's page\": \"Work on it in\nClaude Code\" on the run page opens a terminal window with Claude.\nOff: a notification instead."
           },
           "low_priority": {
             "type": "boolean",
@@ -8807,7 +8817,7 @@
           },
           "open_window": {
             "type": "boolean",
-            "description": "\"Open a window on this Mac when I press the button\". Absent (an\nolder server): off, and such a server never asks for one."
+            "description": "\"Open Claude on this Mac from a run's page\". Absent (an\nolder server): off, and such a server never asks for one."
           },
           "low_priority": {
             "type": "boolean",
