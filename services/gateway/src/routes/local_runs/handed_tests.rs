@@ -26,7 +26,7 @@ use super::tests::{
 };
 use crate::fake_aws;
 
-async fn claimed(
+pub(super) async fn claimed(
     f: &fake_aws::Fake,
     state: &std::sync::Arc<crate::AppState>,
     run: &str,
@@ -66,7 +66,10 @@ async fn claimed(
 }
 
 /// A run's item as plain JSON (`S` strings and `N` numbers).
-async fn run_item(state: &std::sync::Arc<crate::AppState>, run: &str) -> serde_json::Value {
+pub(super) async fn run_item(
+    state: &std::sync::Arc<crate::AppState>,
+    run: &str,
+) -> serde_json::Value {
     let item = state
         .dynamo
         .get_item()
@@ -101,7 +104,7 @@ fn held(run: &str) -> HeldRun {
     }
 }
 
-fn post(kind: HandedKind, path: &str, body: &str) -> HandedPost {
+pub(super) fn post(kind: HandedKind, path: &str, body: &str) -> HandedPost {
     let commits = commit(path, body);
     HandedPost {
         kind,
@@ -109,10 +112,12 @@ fn post(kind: HandedKind, path: &str, body: &str) -> HandedPost {
         base_sha: BASE.into(),
         diff_hash: diff_hash(&commits),
         commits,
+        pushed: None,
+        note: String::new(),
     }
 }
 
-async fn send(
+pub(super) async fn send(
     state: &std::sync::Arc<crate::AppState>,
     tok: &str,
     run: &str,
@@ -138,7 +143,13 @@ async fn a_takeover_from_the_terminal_keeps_the_copy_on_the_machine() {
 
     // `coderhelm takeover` on Priya's machine.
     let (s, v) = read(
-        handed::runner_takeover(State(state.clone()), bearer(&tok), Path("RUNH1".into())).await,
+        handed::runner_takeover(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUNH1".into()),
+            None,
+        )
+        .await,
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -270,7 +281,8 @@ async fn a_heartbeat_read_before_the_takeover_leaves_it_alone() {
         };
         stop.came.notified().await;
         let (s, v) = read(
-            handed::runner_takeover(State(state.clone()), bearer(&tok), Path(run.into())).await,
+            handed::runner_takeover(State(state.clone()), bearer(&tok), Path(run.into()), None)
+                .await,
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{what}: {v}");
@@ -478,10 +490,11 @@ async fn a_give_back_goes_on_once_and_only_from_the_person() {
     set(&state, "RUNH2", "local_handed_device", "").await;
     let (s, v) = press().await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    assert!(v.to_string().contains("start the ticket again"), "{v}");
+    assert!(v.to_string().contains("another machine of yours"), "{v}");
     stays_hers(&state, "RUNH2").await;
     // Nor from a machine that isn't the one with the copy.
     set(&state, "RUNH2", "local_checkpoint", "").await;
+    set(&state, "RUNH2", "local_handed_device", "another").await;
     refused(&state, &tok, "RUNH2", nothing()).await;
     set(&state, "RUNH2", "local_handed_device", &device).await;
 
@@ -517,7 +530,13 @@ async fn the_commands_name_every_copy_and_a_fix_rounds_pull_request() {
     let (f, state) = setup().await;
     let (tok, _) = claimed(&f, &state, "RUNH4").await;
     let (s, _) = read(
-        handed::runner_takeover(State(state.clone()), bearer(&tok), Path("RUNH4".into())).await,
+        handed::runner_takeover(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUNH4".into()),
+            None,
+        )
+        .await,
     )
     .await;
     assert_eq!(s, StatusCode::OK);
@@ -571,13 +590,15 @@ async fn the_commands_name_every_copy_and_a_fix_rounds_pull_request() {
 }
 
 /// A give-back with nothing changed.
-fn nothing() -> HandedPost {
+pub(super) fn nothing() -> HandedPost {
     HandedPost {
         kind: HandedKind::GiveBack,
         round: 1,
         base_sha: BASE.into(),
         diff_hash: diff_hash(&[]),
         commits: Vec::new(),
+        pushed: None,
+        note: String::new(),
     }
 }
 
@@ -603,7 +624,7 @@ async fn refused(
     v["notes"][0]["message"].as_str().unwrap().to_string()
 }
 
-async fn set(state: &std::sync::Arc<crate::AppState>, run: &str, field: &str, to: &str) {
+pub(super) async fn set(state: &std::sync::Arc<crate::AppState>, run: &str, field: &str, to: &str) {
     tables(state)
         .set_run(TEAM, run, &[(field, AttributeValue::S(to.into()))])
         .await
@@ -611,7 +632,7 @@ async fn set(state: &std::sync::Arc<crate::AppState>, run: &str, field: &str, to
 }
 
 /// The run page's notes.
-async fn notes(state: &std::sync::Arc<crate::AppState>, run: &str) -> Vec<String> {
+pub(super) async fn notes(state: &std::sync::Arc<crate::AppState>, run: &str) -> Vec<String> {
     let o = state
         .dynamo
         .get_item()

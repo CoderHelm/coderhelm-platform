@@ -735,7 +735,7 @@ pub(super) async fn built(
     team: &str,
     run_id: &str,
 ) -> Result<BTreeMap<String, Built>, String> {
-    let kept = try_text(state, team, run_id, landing::BUILT).await?;
+    let kept = read_text(state, team, run_id, landing::BUILT).await?;
     Ok(serde_json::from_str(&kept).unwrap_or_default())
 }
 
@@ -1333,7 +1333,7 @@ async fn land(
                 }
                 b
             };
-            let offered = try_text(state, team, run_id, super::hand_off::OFFERED_HEAD).await?;
+            let offered = read_text(state, team, run_id, super::hand_off::OFFERED_HEAD).await?;
             let on = (owner.as_str(), repo.as_str(), branch.as_str());
             let earlier = Earlier::UpTo(&offered);
             let put = put_on_branch(&github, on, &sha, earlier, &changed).await?;
@@ -2062,13 +2062,14 @@ async fn trust_together(
     }
 }
 
-/// A text field of the run record ("" when absent).
+/// A text field of the run record ("" when absent, or when it couldn't be
+/// read: [`read_text`] tells the two apart).
 pub(crate) async fn rec_text(state: &WorkerState, team: &str, run: &str, field: &str) -> String {
-    try_text(state, team, run, field).await.unwrap_or_default()
+    read_text(state, team, run, field).await.unwrap_or_default()
 }
 
-/// [`rec_text`], which says when the run couldn't be read.
-pub(super) async fn try_text(
+/// A text field of the run record ("" when absent).
+pub(crate) async fn read_text(
     state: &WorkerState,
     team: &str,
     run: &str,
@@ -2085,10 +2086,12 @@ pub(super) async fn try_text(
         .consistent_read(true)
         .send()
         .await
-        .map_err(|e| format!("the run wasn't read ({e})"))?;
-    Ok(read
-        .item
-        .and_then(|i| i.get(field).and_then(|v| v.as_s().ok()).cloned())
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+    let item = read.item.unwrap_or_default();
+    Ok(item
+        .get(field)
+        .and_then(|v| v.as_s().ok())
+        .cloned()
         .unwrap_or_default())
 }
 

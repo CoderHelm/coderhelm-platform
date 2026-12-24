@@ -15,6 +15,7 @@ use common::local_runs::store::{state_str, RunRecord, Tables, Write};
 use common::local_runs::LandMessage;
 use tracing::warn;
 
+use super::tick::{stopped, Went, MOVED_FIRST, TAKEN};
 use super::{now, s};
 use crate::models::TicketMessage;
 use crate::WorkerState;
@@ -228,20 +229,20 @@ fn ended(work: Option<&str>, reason: RouteReason) -> &'static str {
 
 /// The run moves to the cloud while its machine was to check finished
 /// work: the work lands with the cloud's checks, and nothing is written
-/// again. `Ok` when that is on its way (or someone else moved the run),
-/// `Err` when the run moves as any other does, from this landing if any.
+/// again. `Ok` when that is on its way, or why it isn't; `Err` when the run
+/// moves as any other does, from this landing if any.
 pub(crate) async fn to_cloud(
     state: &WorkerState,
     t: &Tables,
     team: &str,
     run_id: &str,
     reason: RouteReason,
-) -> Result<(), Option<LandMessage>> {
+) -> Result<Went, Option<LandMessage>> {
     let Ok(Some(rec)) = t.run_local(team, run_id).await else {
         return Err(None);
     };
     if !super::tick::may_move(&rec, reason) {
-        return Ok(());
+        return Ok(stopped(TAKEN));
     }
     let work = t.work(team, &rec.person, run_id).await.ok().flatten();
     let round = work.as_ref().map_or(rec.round, |w| w.round);
@@ -263,7 +264,7 @@ pub(crate) async fn to_cloud(
         .await
     {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => return Ok(()),
+        Ok(Write::Refused) => return Ok(stopped(MOVED_FIRST)),
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the landing couldn't be taken back");
             return Err(Some(first));
@@ -275,7 +276,7 @@ pub(crate) async fn to_cloud(
     // Not queued: the work is kept on the run, and the sweep sends it.
     let msg = crate::models::WorkerMessage::LocalLand(landing);
     super::send_later(state, run_id, &msg, 0).await;
-    Ok(())
+    Ok(Went::On)
 }
 
 #[cfg(test)]

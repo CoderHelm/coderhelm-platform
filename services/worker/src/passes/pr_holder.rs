@@ -49,6 +49,9 @@ pub struct Holder {
     /// What holds the slot (`feedback#…`, `resume#…`).
     pub writer_holder: String,
     pub round: Option<Round>,
+    /// The person who has the run: they took it over, or gave it back and
+    /// it hasn't gone on yet.
+    pub person: Option<String>,
 }
 
 impl Holder {
@@ -72,6 +75,9 @@ impl Holder {
                 .unwrap_or(0),
             writer_holder: s("writer_holder"),
             round: Round::from_item(item),
+            person: super::local_run::fix_route::person_with(
+                &common::local_runs::store::RunRecord::from_item(item),
+            ),
         }
     }
 }
@@ -82,6 +88,9 @@ impl Holder {
 pub fn busy(h: &Holder, now: chrono::DateTime<chrono::Utc>, holder: &str) -> Option<String> {
     if run_status::ended_by_person(&h.status) {
         return None;
+    }
+    if let Some(who) = &h.person {
+        return Some(format!("{who} has it"));
     }
     if WORKING.contains(&h.status.as_str()) {
         return Some(match h.status.as_str() {
@@ -133,6 +142,100 @@ pub fn holder_runs(history: &TicketHistory, repo: &str, number: u64) -> Vec<Stri
         })
         .map(|r| r.run_id.clone())
         .collect()
+}
+
+/// Runs of one pull request looked at for a person.
+const MAX_RUNS: usize = 5;
+
+async fn runs_on(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<common::local_runs::store::RunRecord>, String> {
+    let t = super::local_run::tables(state);
+    let ids = super::covering::read_runs_for_pr(state, team_id, repo, number).await?;
+    let mut runs = open_in_several(state, team_id, repo, number).await?;
+    for id in ids.iter().take(MAX_RUNS) {
+        runs.extend(t.run_local(team_id, id).await?);
+    }
+    Ok(runs)
+}
+
+/// The team's open runs with `repo#number` among several pull requests:
+/// such a run is listed under one of its repositories only.
+async fn open_in_several(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<common::local_runs::store::RunRecord>, String> {
+    let url = format!("https://github.com/{repo}/pull/{number}");
+    let mut runs = Vec::new();
+    for status in [
+        run_status::NEEDS_INPUT,
+        run_status::RUNNING,
+        run_status::AWAITING_CI,
+    ] {
+        let (url, team) = (url.as_str(), team_id);
+        let items = super::team_runs::read_all(|start| async move {
+            state
+                .dynamo
+                .query()
+                .table_name(&state.config.runs_table_name)
+                .index_name("status-index")
+                .key_condition_expression("team_id = :t AND begins_with(status_run_id, :p)")
+                .filter_expression("contains(pr_urls, :u)")
+                .expression_attribute_values(":t", attr_s(team))
+                .expression_attribute_values(":p", attr_s(&format!("{status}#")))
+                .expression_attribute_values(":u", attr_s(url))
+                .set_exclusive_start_key(start)
+                .send()
+                .await
+                .map(|p| (p.items().to_vec(), p.last_evaluated_key().cloned()))
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+        runs.extend(
+            items
+                .iter()
+                .map(common::local_runs::store::RunRecord::from_item),
+        );
+    }
+    Ok(runs)
+}
+
+/// Why nothing CoderHelm does on its own closes `repo#number`: a person has
+/// a run of it, or that can't be read.
+pub(crate) async fn person_on(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+    number: u64,
+) -> Option<String> {
+    match runs_on(state, team_id, repo, number).await {
+        Ok(runs) => runs
+            .iter()
+            .find_map(super::local_run::fix_route::person_with)
+            .map(|who| format!("{who} has its run")),
+        Err(_) => Some("its run couldn't be read".to_string()),
+    }
+}
+
+/// Whether the branch of `repo#number` is kept: it may hold a person's work
+/// that nothing else has, also when its run ended meanwhile.
+pub(crate) async fn keeps_branch(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+    number: u64,
+) -> bool {
+    match runs_on(state, team_id, repo, number).await {
+        Ok(runs) => runs
+            .iter()
+            .any(super::local_run::fix_route::has_persons_work),
+        Err(_) => true,
+    }
 }
 
 /// This run's name on an earlier run's writer slot.

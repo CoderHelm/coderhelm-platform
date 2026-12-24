@@ -470,6 +470,8 @@ fn post_of(h: &Handed, kind: HandedKind, message: &str) -> Result<(HandedPost, S
         base_sha: h.base_sha.clone(),
         diff_hash: runner_api::upload::diff_hash(&commits),
         commits,
+        pushed: None,
+        note: String::new(),
     };
     Ok((p, tip))
 }

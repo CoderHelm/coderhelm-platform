@@ -437,6 +437,108 @@ class Landing(unittest.TestCase):
         scan = scan[: scan.index("),")]
         for field in ("local_round", "local_landing", "local_landing_sends", "local_landing_sent_at"):
             self.assertIn(field, scan)
+        # DynamoDB refuses the whole scan when a field is named twice.
+        named = scan.split('": (', 1)[1].replace('"', "").replace("\n", " ")
+        fields = [f.strip() for f in named.split("+ ")[0].split(",") if f.strip()]
+        fields += sweep.WAIT_FIELDS
+        self.assertEqual(sorted(fields), sorted(set(fields)))
+
+
+class GivenBack(unittest.TestCase):
+    """A run given back by its branch is told to go on again, never ended."""
+
+    def sweep_one(self, **more):
+        import datetime as dt
+        import json
+
+        now = dt.datetime.now(dt.timezone.utc)
+        run = {
+            "team_id": "T", "run_id": "R", "status": "running", "executor": "local",
+            "local_state": "running", "local_round": 1, "lease_until": 0, "local_fallback_at": 0,
+            "local_given_branch": "fern-12", "local_given_sent_at": 0,
+            "updated_at": (now - dt.timedelta(hours=3)).isoformat(), **more,
+        }
+        updates, sent = [], []
+
+        class Table:
+            def scan(self, **kw):
+                return {"Items": [run]}
+
+            def update_item(self, **kw):
+                updates.append(kw)
+
+            def query(self, **kw):
+                return {"Items": []}
+
+            def get_item(self, **kw):
+                return {}
+
+        class Db:
+            class meta:
+                class client:
+                    class exceptions:
+                        ConditionalCheckFailedException = KeyError
+
+            def Table(self, _name):
+                return Table()
+
+        class Queue:
+            def send_message(self, **kw):
+                sent.append(json.loads(kw["MessageBody"]))
+
+        before = (sweep._dynamodb, sweep._sqs, sweep.TICKET_QUEUE_URL)
+        sweep._dynamodb, sweep._sqs, sweep.TICKET_QUEUE_URL = Db(), Queue(), "q"
+        try:
+            sweep.handler({}, None)
+        finally:
+            sweep._dynamodb, sweep._sqs, sweep.TICKET_QUEUE_URL = before
+        ended = [u for u in updates if ":new" in u["ExpressionAttributeValues"]]
+        return sent, ended
+
+    TICK = {"type": "LocalTick", "team_id": "T", "run_id": "R", "round": 1, "tick": {"what": "given_back"}}
+
+    def test_one_nobody_started_is_sent_again(self):
+        # Also when the worker stopped after it took the run, and with an
+        # open pull request.
+        for more in ({}, {"executor": "cloud", "local_state": "moved_to_cloud"}, {"pr_number": 7, "status": "awaiting_ci"}):
+            self.assertEqual(self.sweep_one(**more), ([self.TICK], []), more)
+
+    def test_one_just_sent_or_queued_is_left_alone(self):
+        import datetime as dt
+        import time
+
+        queued = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=30)
+        for more in (
+            {"local_given_sent_at": int(time.time()) - 60},
+            {"step_queued_at": queued.isoformat()},
+        ):
+            self.assertEqual(self.sweep_one(**more), ([], []), more)
+
+    def test_it_ends_after_enough_tries_and_nothing_else_is_sent(self):
+        # The worker is told once more: what waited for the run comes then.
+        sent, ended = self.sweep_one(local_given_sends=sweep.GIVEN_MAX_SENDS)
+        self.assertEqual((sent, len(ended)), ([self.TICK], 1))
+        self.assertIn("on `fern-12`", ended[0]["ExpressionAttributeValues"][":err"])
+        sent, _ = self.sweep_one(local_given_branch="")
+        self.assertEqual(sent, [])
+
+    def test_a_run_its_person_has_is_never_ended(self):
+        import datetime as dt
+
+        long_ago = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).isoformat()
+        for status in ("running", "awaiting_ci"):
+            taken = {
+                "status": status, "local_state": "taken_over", "local_given_branch": "",
+                "updated_at": long_ago, "pr_number": 7, "ceil_passes": 10**6,
+            }
+            self.assertEqual(self.sweep_one(**taken), ([], []), status)
+
+    def test_the_scan_reads_what_it_needs(self):
+        source = HANDLER.read_text()
+        scan = source[source.index('"ProjectionExpression": ('):]
+        scan = scan[: scan.index("),")]
+        for field in ("local_round", "local_given_branch", "local_given_sent_at", "local_given_sends"):
+            self.assertIn(field, scan)
 
 
 class PlanOwed(unittest.TestCase):

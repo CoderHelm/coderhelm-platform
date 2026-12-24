@@ -73,6 +73,8 @@ pub struct Store {
     rows_read: std::sync::atomic::AtomicUsize,
     waiting: std::sync::atomic::AtomicUsize,
     most_waiting: std::sync::atomic::AtomicUsize,
+    /// What the worker's health answer says it takes (`set_worker_takes`).
+    worker_takes: Mutex<Vec<String>>,
     /// The next update that writes this string waits here (`stop_update`).
     stopped: Mutex<Option<(String, Arc<Stopped>)>>,
 }
@@ -118,6 +120,12 @@ impl Store {
     /// Holds every call for `ms` before answering it, from now on.
     pub fn hold_calls(&self, ms: u64) {
         self.hold_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// What the worker says it takes, from now on.
+    #[allow(dead_code)] // the worker's replays don't ask
+    pub fn set_worker_takes(&self, words: &[&str]) {
+        *self.worker_takes.lock().unwrap() = words.iter().map(|w| w.to_string()).collect();
     }
 
     /// Holds the next `UpdateItem` that writes the string `value`, until the
@@ -217,6 +225,43 @@ impl Store {
     /// `prefix` fail (a server error); other reads of `pk` work.
     pub fn fail_prefix_queries(&self, table: &str, pk: &str, prefix: &str) {
         self.fail_reads(table, &format!("{pk}|{prefix}"));
+    }
+
+    /// Makes every query of `index` of `table` fail (a server error).
+    #[allow(dead_code)]
+    pub fn fail_index(&self, table: &str, index: &str) {
+        self.fail_reads(table, &format!("index {index}"));
+    }
+
+    /// What was made to fail works again.
+    #[allow(dead_code)]
+    pub fn works_again(&self) {
+        self.failing.lock().unwrap().clear();
+    }
+
+    /// Makes every update that writes `field` in `table` fail (a server
+    /// error).
+    #[allow(dead_code)]
+    pub fn fail_updates_of(&self, table: &str, field: &str) {
+        self.fail_reads(table, &format!("update {field}"));
+    }
+
+    /// The same for the updates that write `field` and no other named one.
+    #[allow(dead_code)]
+    pub fn fail_updates_of_only(&self, table: &str, field: &str) {
+        self.fail_reads(table, &format!("update only {field}"));
+    }
+
+    fn update_fails(&self, req: &Value) -> bool {
+        let table = req["TableName"].as_str().unwrap_or("");
+        let names = req["ExpressionAttributeNames"].as_object();
+        names.is_some_and(|o| {
+            let mut fields = o.values().filter_map(Value::as_str);
+            fields.any(|f| {
+                self.read_fails(table, Some(&format!("update {f}")))
+                    || (o.len() == 1 && self.read_fails(table, Some(&format!("update only {f}"))))
+            })
+        })
     }
 
     fn read_fails(&self, table: &str, pk: Option<&str>) -> bool {
@@ -459,6 +504,12 @@ async fn handle(
             json!({"__type": "InvalidInputException", "message": "no builds here"}).to_string(),
         )
             .into_response();
+    }
+    // Lambda: the worker's health answer, once a test says what it takes.
+    if path.contains("/functions/") && path.ends_with("/invocations") {
+        let takes = store.worker_takes.lock().unwrap().clone();
+        let body = json!({"ok": true, "takes": takes}).to_string();
+        return (StatusCode::OK, body).into_response();
     }
     // SES v2: every email is kept, none goes anywhere.
     if target.is_empty() && method == Method::POST && uri.path() == "/v2/email/outbound-emails" {
@@ -724,6 +775,9 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
         let (a, b) = args.split_once(',').unwrap_or((args, ""));
         let have = item.and_then(|i| i.get(&c.name(a.trim())).cloned());
         let want = c.value(b.trim());
+        if let Some(list) = have.as_ref().and_then(|h| h["L"].as_array()) {
+            return list.contains(&want);
+        }
         return match (
             have.as_ref().and_then(|h| h["S"].as_str()),
             want["S"].as_str(),
@@ -1146,6 +1200,9 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
         }
         "PutItem" | "DeleteItem" | "UpdateItem" => {
             let kind = &op[..op.len() - 4];
+            if kind == "Update" && store.update_fails(req) {
+                return internal_error();
+            }
             let rows = tables.entry(table).or_default();
             if !write_holds(rows, req, kind) {
                 return error(
@@ -1237,6 +1294,11 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                 .and_then(|v| v["S"].as_str().map(str::to_string));
             if req["IndexName"].is_null() && store.read_fails(&table, first_value.as_deref()) {
                 return internal_error();
+            }
+            if let Some(index) = req["IndexName"].as_str() {
+                if store.read_fails(&table, Some(&format!("index {index}"))) {
+                    return internal_error();
+                }
             }
             let prefix = parts
                 .get(1)

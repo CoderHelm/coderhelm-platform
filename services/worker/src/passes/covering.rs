@@ -408,15 +408,42 @@ pub struct GhCover<'a> {
     pub merger: Option<restack::ModelMerger<'a>>,
 }
 
-/// The team's runs that recorded `owner/name#number`, newest first.
+/// The team's runs that recorded `owner/name#number`, newest first: those
+/// that could be read ([`read_runs_for_pr`] says when some couldn't).
 pub async fn runs_for_pr(
     state: &WorkerState,
     team_id: &str,
     repo_full: &str,
     number: u64,
 ) -> Vec<String> {
-    let url = format!("https://github.com/{repo_full}/pull/{number}");
     let mut out = Vec::new();
+    if let Err(e) = runs_into(&mut out, state, team_id, repo_full, number).await {
+        warn!(repo_full, number, error = %e, "A pull request's runs couldn't all be read");
+    }
+    out
+}
+
+/// The same, or why they couldn't be read: "no run" and "not read" are two
+/// answers to whoever closes or deletes.
+pub(crate) async fn read_runs_for_pr(
+    state: &WorkerState,
+    team_id: &str,
+    repo_full: &str,
+    number: u64,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    runs_into(&mut out, state, team_id, repo_full, number).await?;
+    Ok(out)
+}
+
+async fn runs_into(
+    out: &mut Vec<String>,
+    state: &WorkerState,
+    team_id: &str,
+    repo_full: &str,
+    number: u64,
+) -> Result<(), String> {
+    let url = format!("https://github.com/{repo_full}/pull/{number}");
     let mut start = None;
     for _ in 0..10 {
         let page = state
@@ -436,9 +463,8 @@ pub async fn runs_for_pr(
             .set_exclusive_start_key(start.take())
             .send()
             .await;
-        let Ok(page) = page else {
-            break;
-        };
+        let page =
+            page.map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
         out.extend(
             page.items()
                 .iter()
@@ -449,7 +475,7 @@ pub async fn runs_for_pr(
             _ => break,
         }
     }
-    out
+    Ok(())
 }
 
 #[async_trait::async_trait]

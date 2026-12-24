@@ -13,6 +13,9 @@ mod asks_tests;
 pub mod brain;
 #[cfg(test)]
 mod brain_tests;
+mod by_branch;
+#[cfg(test)]
+mod by_branch_tests;
 #[cfg(test)]
 mod choices_tests;
 #[cfg(test)]
@@ -98,6 +101,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "POST",
         "/runner/runs/:run_id/takeover",
         "handed::runner_takeover",
+    ),
+    (
+        "GET",
+        "/runner/runs/:run_id/takeover",
+        "handed::runner_whose",
     ),
     ("POST", "/runner/runs/:run_id/move", "move_run::runner_move"),
     ("POST", "/runner/runs/:run_id/handed", "handed::handed"),

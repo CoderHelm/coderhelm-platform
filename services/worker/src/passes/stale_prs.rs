@@ -425,7 +425,8 @@ pub async fn run_repo(env: &dyn Env, inp: &Inputs) -> Result<Outcome, Error> {
                 }
                 env.pause().await;
                 let mut deleted = false;
-                if stale::may_delete_branch(cfg, pr, &pulls) {
+                // Read again: a person may have taken the run over since.
+                if stale::may_delete_branch(cfg, pr, &pulls) && env.held(pr).await.is_none() {
                     let branch = pr["head"]["ref"].as_str().unwrap_or("");
                     match env.delete_branch(branch).await {
                         Ok(()) => deleted = true,
@@ -685,7 +686,12 @@ pub(crate) async fn held_by_coderhelm(
         }
         Err(_) => return Some("its auto-merge state couldn't be read".to_string()),
     }
-    let runs = super::covering::runs_for_pr(state, team_id, &repo, pr).await;
+    if let Some(why) = super::pr_holder::person_on(state, team_id, &repo, pr).await {
+        return Some(why);
+    }
+    let Ok(runs) = super::covering::read_runs_for_pr(state, team_id, &repo, pr).await else {
+        return Some("its CoderHelm runs couldn't be read".to_string());
+    };
     let run_id = runs.first()?;
     let item = match state
         .dynamo
@@ -1530,6 +1536,12 @@ mod tests {
             .contains("working on it"));
         item.insert("status".into(), attr_s("needs_input"));
         assert_eq!(hold_of_run("r", &item, now()), None);
+        // Its person has it: whoever that is, by name.
+        let mut theirs = item.clone();
+        theirs.insert("local_state".into(), attr_s("taken_over"));
+        theirs.insert("runner_person_name".into(), attr_s("Priya Raman"));
+        let why = hold_of_run("r", &theirs, now()).unwrap();
+        assert!(why.contains("Priya has it"), "{why}");
         let hold = common::draft_hold::DraftHold::new(
             common::draft_hold::Kind::Waiting,
             vec![common::draft_hold::Reason::new(

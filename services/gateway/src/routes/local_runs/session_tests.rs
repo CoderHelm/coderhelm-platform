@@ -291,9 +291,15 @@ async fn a_takeover_fences_the_machine_out_and_the_run_waits_on_the_person() {
     assert_eq!(wait.handback, "person_action");
     assert_eq!(wait.action, "Priya Raman took over");
 
-    // Once: a second takeover is refused.
-    let (s, _) = take(&state, priya, "RUNT1").await;
-    assert_eq!(s, StatusCode::CONFLICT);
+    // Asking again answers the same and moves nothing; for anybody else it
+    // is refused.
+    let before = row(&state, "RUNT1").await;
+    let (s, again) = take(&state, priya, "RUNT1").await;
+    assert_eq!(s, StatusCode::OK, "{again}");
+    assert_eq!(again["branch"], v["branch"]);
+    let (s, _) = take(&state, claims(SAM, "member", None), "RUNT1").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(row(&state, "RUNT1").await, before);
     let audit = f
         .store
         .items("settings", TEAM)
