@@ -281,12 +281,33 @@ async fn give_it_back_is_offered_only_when_the_branch_can_take_the_work() {
         .await
         .unwrap();
     // The worker that runs now doesn't go on from such a branch.
-    assert_eq!(way(page(&state, PRIYA, "RUNO6").await), "not");
+    let v = page(&state, PRIYA, "RUNO6").await;
+    assert_eq!(v["claude"]["no_push"]["code"], "updating", "{v}");
+    assert_eq!(way(v), "not");
     f.store
         .set_worker_takes(&[common::local_runs::given::TAKES]);
-    assert_eq!(way(page(&state, PRIYA, "RUNO6").await), "branch");
+    let v = page(&state, PRIYA, "RUNO6").await;
+    assert!(v["claude"].get("no_push").is_none(), "{v}");
+    assert_eq!(way(v), "branch");
 
     // A runner that can't do it keeps the page honest too.
     poll(&state, &tok, keeping("RUNO6")).await;
     assert_eq!(way(page(&state, PRIYA, "RUNO6").await), "not");
+}
+
+#[tokio::test]
+async fn work_that_is_being_checked_is_not_taken_over() {
+    let (f, state) = setup().await;
+    let (tok, _) = claimed(&f, &state, "RUNO7").await;
+    poll(&state, &tok, able()).await;
+    let pushed = AttributeValue::S("pushed".into());
+    tables(&state)
+        .set_run(TEAM, "RUNO7", &[("local_state", pushed)])
+        .await
+        .unwrap();
+    let (s, v) = press(&state, "RUNO7").await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let said = v["message"].as_str().unwrap();
+    assert!(said.contains("once that's done"), "{v}");
+    assert_ne!(state_of(&state, "RUNO7").await, Some(LocalState::TakenOver));
 }

@@ -156,6 +156,9 @@ pub async fn open(
             .unwrap_or_default()
             .to_string()
     };
+    if let Some(why) = super::session::being_checked(&rec).filter(|_| !taken) {
+        return conflict(why);
+    }
     if id.is_empty() {
         return conflict(&words(CantOpen::NoCopy, ""));
     }
@@ -184,7 +187,7 @@ pub async fn open(
     } else {
         // Taken over and asked in one write, only while this machine's
         // lease still holds the run.
-        let r = super::session::takeover_as(&state, &claims, &run_id, Some(&id)).await;
+        let r = super::session::takeover_as(&state, &claims, &run_id, None, Some(&id)).await;
         if !r.status().is_success() {
             return r;
         }
@@ -296,6 +299,14 @@ pub async fn view(
         .beat
         .as_ref()
         .is_some_and(|b| b.handed.contains(&rec.run_id));
+    // Asked only for a run that is theirs, on a runner that gives back so.
+    let no_push = if !taken || !can(&d, CAN_GIVE_BACK_BY_BRANCH) {
+        None
+    } else {
+        super::by_branch::page_says(state, team, rec, item)
+            .await
+            .err()
+    };
     let mut v = ClaudeHere {
         machine: d.machine_name.clone(),
         can_open: why_not.is_none(),
@@ -309,15 +320,13 @@ pub async fn view(
             .unwrap_or_default(),
         give_back: if !can(&d, CAN_OPEN_CLAUDE) {
             GiveBackWay::Older
-        } else if can(&d, CAN_GIVE_BACK_BY_BRANCH)
-            && super::by_branch::page_offers(state, team, rec, item).await
-        {
+        } else if can(&d, CAN_GIVE_BACK_BY_BRANCH) && no_push.is_none() {
             GiveBackWay::Branch
         } else {
             GiveBackWay::Not
         },
         planning,
-        no_push: None,
+        no_push,
     };
     if !taken {
         return Some(v);

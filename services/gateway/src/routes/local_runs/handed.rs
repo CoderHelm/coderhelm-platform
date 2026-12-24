@@ -106,7 +106,8 @@ pub async fn runner_takeover(
         Err(r) => return r,
     };
     super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
-    super::session::takeover_as(&state, &c.member, &run_id, None).await
+    let on = Some(c.device.device_id.as_str());
+    super::session::takeover_as(&state, &c.member, &run_id, on, None).await
 }
 
 /// The words a give-back answers.
@@ -463,40 +464,37 @@ pub async fn handed(
                 let page = page_line(&rec.ticket_key);
                 return not_taken(&state, &team_id, &rec, &page, vec![push(yours)]).await;
             }
-            if let Err(r) = go_on_as_it_is(&state, &team_id, &run_id, &rec, &c.member.email).await {
-                return r;
+            match go_on_as_it_is(&state, &team_id, &run_id, &rec, &c.member).await {
+                Ok(message) => ok(HandedAnswer {
+                    verdict: Verdict::Accepted,
+                    notes: Vec::new(),
+                    message,
+                }),
+                Err(r) => r,
             }
-            ok(HandedAnswer {
-                verdict: Verdict::Accepted,
-                notes: Vec::new(),
-                message: NOTHING_CHANGED.into(),
-            })
         }
     }
 }
 
-/// Ends the takeover, with `more` written on the run in the same write.
-/// What goes on with the run is the caller's to send.
+/// Ends the takeover, with the branch the work was pushed to kept on the run
+/// in the same write (none of it for a run that goes on as it is). What goes
+/// on with the run is the caller's to send.
 pub(super) async fn resume(
     state: &AppState,
     team: &str,
     run_id: &str,
-    more: &[(&str, AttributeValue)],
+    given: &super::by_branch::Given<'_>,
 ) -> Result<(), Response> {
-    let mut set = String::new();
-    for i in 0..more.len() {
-        set.push_str(&format!(", #m{i} = :m{i}"));
-    }
     // Only while still taken over: a second give-back finds it done.
-    let mut q = state
+    let r = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
         .key("team_id", s(team))
         .key("run_id", s(run_id))
-        .update_expression(format!(
-            "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, #s = :st, status_run_id = :sri, updated_at = :t{set} REMOVE waiting_on",
-        ))
+        .update_expression(
+            "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
+        )
         .condition_expression(format!(
             "local_state = :taken AND #s <> :merged AND {}",
             common::run_status::not_ended("#s")
@@ -512,13 +510,15 @@ pub(super) async fn resume(
             ":sri",
             common::run_ending::restored_sri(common::run_status::RUNNING, run_id),
         )
-        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()));
-    for (i, (field, value)) in more.iter().enumerate() {
-        q = q
-            .expression_attribute_names(format!("#m{i}"), *field)
-            .expression_attribute_values(format!(":m{i}"), value.clone());
-    }
-    if let Err(e) = q.send().await {
+        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
+        .expression_attribute_values(":gb", s(given.branch))
+        .expression_attribute_values(":gh", s(given.head))
+        .expression_attribute_values(":gp", s(given.by))
+        .expression_attribute_values(":gt", AttributeValue::N(super::now().to_string()))
+        .expression_attribute_values(":zero", AttributeValue::N("0".into()))
+        .send()
+        .await;
+    if let Err(e) = r {
         let done = matches!(
             e.as_service_error(),
             Some(aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(_))
@@ -539,15 +539,29 @@ pub(super) async fn resume(
     Ok(())
 }
 
-/// Ends the takeover and moves the run on from its branch as it is.
+/// Ends the takeover and moves the run on from its branch as it is: with
+/// whatever is on it by now. The words for the person.
 async fn go_on_as_it_is(
     state: &AppState,
     team: &str,
     run_id: &str,
     rec: &RunRecord,
-    actor: &str,
-) -> Result<(), Response> {
-    resume(state, team, run_id, &[]).await?;
+    member: &Claims,
+) -> Result<String, Response> {
+    let actor = member.email.as_str();
+    let stored = item(state, team, run_id)
+        .await
+        .map_err(|e| unavailable("Run not read for a give-back", e))?;
+    if let Some(branch) = super::by_branch::as_it_is(state, team, rec, &stored, &member.sub).await?
+    {
+        tables(state)
+            .audit(team, actor, GIVEN_BACK, run_id, "from_branch")
+            .await;
+        return Ok(format!(
+            "Nothing changed in the copy; CoderHelm goes on from what is on `{branch}`."
+        ));
+    }
+    resume(state, team, run_id, &Default::default()).await?;
     if let Err(e) = super::send_to_cloud(
         state,
         team,
@@ -562,7 +576,7 @@ async fn go_on_as_it_is(
     tables(state)
         .audit(team, actor, GIVEN_BACK, run_id, "from_branch")
         .await;
-    Ok(())
+    Ok(NOTHING_CHANGED.into())
 }
 
 /// `POST /api/runs/{run_id}/local/giveback`.
@@ -656,8 +670,8 @@ pub async fn give_back(
                 crate::routes::ticket_comments::note(&state, &team, &run_id, why).await;
                 return fail(StatusCode::CONFLICT, ErrorCode::Invalid, why);
             }
-            match go_on_as_it_is(&state, &team, &run_id, &rec, &claims.email).await {
-                Ok(()) => ok(json!({ "waiting_for": "", "message": NOTHING_CHANGED })),
+            match go_on_as_it_is(&state, &team, &run_id, &rec, &claims).await {
+                Ok(message) => ok(json!({ "waiting_for": "", "message": message })),
                 Err(r) => r,
             }
         }
