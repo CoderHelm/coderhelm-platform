@@ -780,24 +780,21 @@ pub(crate) async fn hold(
     team: &str,
     run_id: &str,
     again: &WorkerMessage,
-) -> bool {
+) -> Result<bool, String> {
     let t = tables(state);
     let (rec, who) = match t.run_local(team, run_id).await {
         Ok(rec) => match rec.and_then(|r| person_with(&r).map(|who| (r, who))) {
             Some(theirs) => theirs,
-            None => return false,
+            None => return Ok(false),
         },
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: whose the run is couldn't be read; this comes again");
-            if let Ok(m) = serde_json::to_value(again) {
-                resend(state, &m, 60).await;
-            }
-            return true;
+            return comes_again(state, again, 60).await;
         }
     };
     let ids = match again {
         WorkerMessage::Feedback(m) => {
-            let comments: Vec<u64> = m.comments.iter().map(|c| c.id).collect();
+            let comments: Vec<u64> = m.comments.iter().filter_map(|c| c.comment_id).collect();
             follow::trigger_ids(m.review_id, &comments, &[], "")
         }
         // One look at the checks is enough, however often it was asked for.
@@ -820,12 +817,20 @@ pub(crate) async fn hold(
         }
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: what waits for the person wasn't kept; it comes again");
-            if let Ok(m) = serde_json::to_value(again) {
-                resend(state, &m, 300).await;
-            }
+            return comes_again(state, again, 300).await;
         }
     }
-    true
+    Ok(true)
+}
+
+/// Queues the message again. An error when the queue doesn't take it: then
+/// the one being worked on stays and is tried again.
+async fn comes_again(state: &WorkerState, m: &WorkerMessage, secs: i32) -> Result<bool, String> {
+    let m = serde_json::to_value(m).map_err(|e| e.to_string())?;
+    match resend(state, &m, secs).await {
+        true => Ok(true),
+        false => Err("a message for a person's run couldn't be kept".into()),
+    }
 }
 
 /// The takeover whose commenters were told that a person has the run.
@@ -850,8 +855,9 @@ async fn tell_waiting(
     if at == was {
         return;
     }
-    let told = tables(state).swap_text(team, run_id, TOLD_FIELD, &was, &at);
-    if !matches!(told.await, Ok(Write::Done)) {
+    let t = tables(state);
+    let told = t.swap_text(team, run_id, TOLD_FIELD, &was, &at).await;
+    if !matches!(told, Ok(Write::Done)) {
         return;
     }
     let said = async {

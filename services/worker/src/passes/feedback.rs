@@ -32,7 +32,7 @@ pub async fn run(
     // While a person has the run, nothing here touches its branch or its
     // pull request: the whole message waits until the run goes on.
     let again = crate::models::WorkerMessage::Feedback(msg.clone());
-    if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await {
+    if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await? {
         return Ok(());
     }
 

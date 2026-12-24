@@ -1876,7 +1876,7 @@ pub async fn run(
     // nothing here sets its status meanwhile.
     if matches!(status.as_str(), "awaiting_ci" | "running") {
         let again = crate::models::WorkerMessage::Resume(msg.clone());
-        if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await {
+        if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await? {
             return Ok(());
         }
     }
