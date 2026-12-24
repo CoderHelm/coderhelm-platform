@@ -281,6 +281,7 @@ pub async fn view(
             step: None,
             why: None,
             back_asked: false,
+            back_failed: String::new(),
             give_back: GiveBackWay::Older,
             planning,
             no_push: None,
@@ -302,6 +303,10 @@ pub async fn view(
         step: None,
         why: None,
         back_asked: copy.as_ref().is_some_and(|c| c.back_asked),
+        back_failed: copy
+            .as_ref()
+            .map(|c| c.back_failed.clone())
+            .unwrap_or_default(),
         give_back: if !can(&d, CAN_OPEN_CLAUDE) {
             GiveBackWay::Older
         } else if can(&d, CAN_GIVE_BACK_BY_BRANCH)

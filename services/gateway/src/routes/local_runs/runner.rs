@@ -1340,6 +1340,9 @@ pub async fn poll(
     beat.repos.truncate(100);
     beat.held.truncate(10);
     beat.copies.truncate(10);
+    for c in &mut beat.copies {
+        c.back_failed = c.back_failed.chars().take(500).collect();
+    }
     beat.suggestions.truncate(100);
     for sug in beat.suggestions.iter_mut() {
         sug.shape = sug.shape.chars().take(200).collect();

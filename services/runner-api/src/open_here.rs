@@ -96,6 +96,10 @@ pub struct CopyHere {
     /// answer is waited for in that window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub back_asked: bool,
+    /// Why the last "Give it back" from the page didn't go through, in words
+    /// for the person. The run and its work are still theirs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub back_failed: String,
 }
 
 /// Why the page can't open Claude on the machine now.
@@ -143,6 +147,10 @@ pub struct ClaudeHere {
     pub why: Option<NoWindow>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub back_asked: bool,
+    /// Why the last "Give it back" from the page didn't go through, in words
+    /// for the person. The run and its work are still theirs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub back_failed: String,
     pub give_back: GiveBackWay,
     /// It has no plan yet, so code written now can't go back. The page asks
     /// before it takes such a run over.

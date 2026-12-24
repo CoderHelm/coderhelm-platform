@@ -4647,6 +4647,10 @@
           "back_asked": {
             "type": "boolean"
           },
+          "back_failed": {
+            "type": "string",
+            "description": "Why the last \"Give it back\" from the page didn't go through, in words\nfor the person. The run and its work are still theirs."
+          },
           "give_back": {
             "$ref": "#/components/schemas/GiveBackWay"
           },
@@ -5004,6 +5008,10 @@
           "back_asked": {
             "type": "boolean",
             "description": "\"Give it back\" was pressed on the page while Claude was open: the\nanswer is waited for in that window."
+          },
+          "back_failed": {
+            "type": "string",
+            "description": "Why the last \"Give it back\" from the page didn't go through, in words\nfor the person. The run and its work are still theirs."
           }
         }
       },

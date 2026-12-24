@@ -108,11 +108,16 @@ async fn a_press_takes_the_run_and_asks_that_machine_once() {
         step: CopyStep::NotOpened,
         why: Some(NoWindow::Locked),
         back_asked: false,
+        back_failed: "CoderHelm is being updated.".into(),
     }];
     poll(&state, &tok, b.clone()).await;
     let v = page(&state, PRIYA, "RUNO1").await;
     assert_eq!(v["claude"]["step"], "not_opened", "{v}");
     assert_eq!(v["claude"]["why"], "locked", "{v}");
+    assert_eq!(
+        v["claude"]["back_failed"], "CoderHelm is being updated.",
+        "{v}"
+    );
 
     // Open Claude again, on the run that is hers already.
     let (s, v) = press(&state, "RUNO1").await;

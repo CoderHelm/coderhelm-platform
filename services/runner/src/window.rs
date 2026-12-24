@@ -86,6 +86,9 @@ struct Known {
     /// No window came the last time one was asked for.
     #[serde(default)]
     why: Option<NoWindow>,
+    /// Why giving it back from the page didn't go through the last time.
+    #[serde(default)]
+    back_failed: String,
 }
 
 fn known(run_id: &str) -> Known {
@@ -178,7 +181,10 @@ impl Seat {
             step: Step::Claude,
         };
         seat.write(false);
-        remember(run_id, |k| k.why = None);
+        remember(run_id, |k| {
+            k.why = None;
+            k.back_failed.clear();
+        });
         Some(seat)
     }
 
@@ -284,6 +290,12 @@ pub fn while_sending<T>(run_id: &str, f: impl FnOnce() -> T) -> T {
     r
 }
 
+/// Keeps why a give-back asked for on the page didn't go through, for the
+/// page to say; empty once one did.
+pub fn back_failed(run_id: &str, why: &str) {
+    remember(run_id, |k| k.back_failed = why.chars().take(500).collect());
+}
+
 /// How each kept copy is doing, for the poll.
 pub fn copies(kept: &[Handed]) -> Vec<CopyHere> {
     kept.iter()
@@ -304,6 +316,7 @@ pub fn copies(kept: &[Handed]) -> Vec<CopyHere> {
                 step,
                 why: k.why.filter(|_| step == CopyStep::NotOpened),
                 back_asked: page_asked(&h.run_id),
+                back_failed: k.back_failed,
             }
         })
         .collect()
@@ -930,6 +943,10 @@ mod tests {
             assert_eq!(step("run_1").step, CopyStep::Sending)
         });
         assert_eq!(step("run_1").step, CopyStep::Kept);
+        back_failed("run_1", "CoderHelm is being updated.");
+        assert_eq!(step("run_1").back_failed, "CoderHelm is being updated.");
+        Seat::take("run_1").unwrap().leave();
+        assert_eq!(step("run_1").back_failed, "", "open again since");
         done();
     }
 
