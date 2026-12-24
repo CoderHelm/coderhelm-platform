@@ -695,14 +695,7 @@ mod tests {
     async fn a_forged_pointer_reaches_nobody() {
         let kv = Memory::new();
         let k = index_key(S, "A1", "T1");
-        kv.put(
-            crate::plugins::kv::CHAT_INDEX,
-            &k,
-            &serde_json::json!({"team": "TEAM#b"}),
-            Expect::Any,
-        )
-        .await
-        .unwrap();
+        flag::claim_chat(&kv, "TEAM#b", &k).await.unwrap();
         assert!(conn_for(&kv, S, "A1", "T1").await.is_none());
     }
 

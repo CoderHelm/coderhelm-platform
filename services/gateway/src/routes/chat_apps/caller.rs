@@ -131,6 +131,11 @@ pub async fn start(
     Extension(claims): Extension<Claims>,
     caller: Option<Extension<ChatCaller>>,
 ) -> Result<Json<Value>, Refusal> {
+    // Members and up, as every other way to start work.
+    claims.require_role(1).map_err(|code| {
+        let words = "Only members can start work. Ask an admin for member access.";
+        (code, Json(json!({ "error": words })))
+    })?;
     let Some(ask) = caller.and_then(|Extension(c)| c.ask) else {
         return Err((
             StatusCode::NOT_FOUND,

@@ -370,7 +370,7 @@ impl World {
             .await
     }
 
-    async fn from_slack(&self, uri: &str, body: String, ts: i64, sig: &str) -> StatusCode {
+    async fn as_slack(&self, uri: &str, body: String, ts: i64, sig: &str) -> StatusCode {
         let r = Request::builder()
             .method("POST")
             .uri(uri)
@@ -401,7 +401,7 @@ impl World {
         let ts = chrono::Utc::now().timestamp();
         let sig = slack_signature(ts, &body);
         let s = self
-            .from_slack("/webhooks/slack/events", body, ts, &sig)
+            .as_slack("/webhooks/slack/events", body, ts, &sig)
             .await;
         self.pump().await;
         s
@@ -470,7 +470,7 @@ impl World {
         let ts = chrono::Utc::now().timestamp();
         let sig = slack_signature(ts, &body);
         let s = self
-            .from_slack("/webhooks/slack/actions", body, ts, &sig)
+            .as_slack("/webhooks/slack/actions", body, ts, &sig)
             .await;
         self.pump().await;
         s
@@ -808,10 +808,7 @@ async fn an_unsigned_old_or_changed_event_does_nothing() {
         (body.clone(), old, slack_signature(old, &body)),
         (body.replace(WS, "T0OTHER"), now, good.clone()),
     ] {
-        assert_eq!(
-            w.from_slack(uri, b, ts, &sig).await,
-            StatusCode::UNAUTHORIZED
-        );
+        assert_eq!(w.as_slack(uri, b, ts, &sig).await, StatusCode::UNAUTHORIZED);
     }
     // Headers that can't be Slack's: the body isn't read, not even for
     // Slack's check of the address.
@@ -819,7 +816,7 @@ async fn an_unsigned_old_or_changed_event_does_nothing() {
     for (ts, sig) in [(old, slack_signature(old, &check)), (now, String::new())] {
         for uri in [uri, "/webhooks/slack/actions"] {
             for b in [check.clone(), "not json".into()] {
-                let s = w.from_slack(uri, b, ts, &sig).await;
+                let s = w.as_slack(uri, b, ts, &sig).await;
                 assert_eq!(s, StatusCode::UNAUTHORIZED);
             }
         }
@@ -885,7 +882,7 @@ async fn a_caught_request_does_nothing_the_second_time() {
     let now = chrono::Utc::now().timestamp();
     let (b, sig) = (body("EvX"), slack_signature(now, &body("EvX")));
     for _ in 0..2 {
-        let s = w.from_slack(uri, b.clone(), now, &sig).await;
+        let s = w.as_slack(uri, b.clone(), now, &sig).await;
         assert_eq!(s, StatusCode::OK);
         w.pump().await;
     }
@@ -895,9 +892,9 @@ async fn a_caught_request_does_nothing_the_second_time() {
         .unwrap();
     assert_eq!(kept.len(), 1);
     // The same signature under a newer time, or another event id.
-    let s = w.from_slack(uri, b.clone(), now + 1, &sig).await;
+    let s = w.as_slack(uri, b.clone(), now + 1, &sig).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let s = w.from_slack(uri, body("EvY"), now, &sig).await;
+    let s = w.as_slack(uri, body("EvY"), now, &sig).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
 

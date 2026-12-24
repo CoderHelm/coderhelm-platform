@@ -149,6 +149,30 @@ const INBOUND: &[(&str, &str, &str, &str)] = &[
         "a random per-team token, matched to the team's current one, and its HMAC secret",
     ),
     (
+        "routes::chat_apps::events",
+        "gateway/src/routes/chat_apps/mod.rs",
+        "signed(&state, &headers, &body, &named)",
+        "the one team that connected this app in this workspace (chat_apps::store::conn_for), and that app's signing secret",
+    ),
+    (
+        "routes::chat_apps::actions",
+        "gateway/src/routes/chat_apps/mod.rs",
+        "signed(&state, &headers, &body, &named)",
+        "the same app, workspace and signing secret as its events",
+    ),
+    (
+        "routes::chat_apps::messages",
+        "gateway/src/routes/chat_apps/mod.rs",
+        "proven.fits(&conn.app_id, &v)",
+        "the one team that connected this bot in this tenant, and the Bot Framework's own token for that bot",
+    ),
+    (
+        "routes::chat_apps::turn::receive",
+        "gateway/src/routes/chat_apps/turn.rs",
+        "turn::verify(&state.secrets.jwt_secret, sig, &body, now)",
+        "this install's own signature over the turn, which names the team its event was checked for",
+    ),
+    (
         "routes::tests::ci_upload",
         "gateway/src/routes/tests.rs",
         "teams_for(&state, &claims)",

@@ -28,6 +28,11 @@ pub fn manifest(app: &str, api: &str, site: &str) -> Value {
             .unwrap_or("")
             .to_string()
     };
+    // Teams wants both addresses. An install with no site of its own gives its
+    // dashboard's.
+    let legal = |page: &str| {
+        crate::public_urls::site_url().map_or(site.to_string(), |s| format!("{s}/{page}"))
+    };
     json!({
         "$schema": "https://developer.microsoft.com/json-schemas/teams/v1.17/MicrosoftTeams.schema.json",
         "manifestVersion": "1.17",
@@ -36,8 +41,8 @@ pub fn manifest(app: &str, api: &str, site: &str) -> Value {
         "developer": {
             "name": "CoderHelm",
             "websiteUrl": site,
-            "privacyUrl": "https://coderhelm.com/privacy",
-            "termsOfUseUrl": "https://coderhelm.com/terms",
+            "privacyUrl": legal("privacy"),
+            "termsOfUseUrl": legal("terms"),
         },
         "name": { "short": "CoderHelm", "full": "CoderHelm" },
         "description": {
