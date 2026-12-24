@@ -50,6 +50,10 @@ fn ticket_list() -> Value {
 /// A machine with CoderHelm's clone of the shop, so nothing is fetched, and
 /// a ticket that starts from its commit.
 fn with_tickets(name: &str, clone_from: &str) -> (Machine, Seen) {
+    with_list(name, clone_from, ticket_list())
+}
+
+fn with_list(name: &str, clone_from: &str, list: Value) -> (Machine, Seen) {
     use std::os::unix::fs::PermissionsExt;
     let m = Machine::new(name, "http://127.0.0.1:9");
     let repo = m.home.join(".coderhelm/repos/fernway/shop");
@@ -96,12 +100,16 @@ fn with_tickets(name: &str, clone_from: &str) -> (Machine, Seen) {
     let handed = format!("/api/runner/runs/{RUN}/handed");
     let (url, seen) = serve(vec![
         ("/api/runner/tickets/start", started),
-        ("/api/runner/tickets", ticket_list()),
+        ("/api/runner/tickets", list),
         ("/api/runner/team-runs", json!({"runs": []})),
         ("/api/runner/asks", json!({"asks": []})),
         (
             Box::leak(handed.into_boxed_str()),
             json!({"verdict": "accepted", "message": ""}),
+        ),
+        (
+            Box::leak(format!("/api/runner/runs/{RUN}/cancel").into_boxed_str()),
+            json!({"status": "cancelled"}),
         ),
     ]);
     let p = m.home.join(".coderhelm/config.json");
@@ -234,6 +242,48 @@ fn a_copy_that_cant_be_made_leaves_the_ticket_with_the_person() {
         assert!(Instant::now() < end, "enter tries again");
         std::thread::sleep(Duration::from_millis(50));
     }
+    t.press("q");
+    t.ends();
+}
+
+/// Let go after a yes: the server is told, the copy stays as it is, and the
+/// screen says where.
+#[test]
+fn a_ticket_that_is_let_go_keeps_its_copy() {
+    let mut list = ticket_list();
+    list["tickets"][0]["state"] = json!("with_you");
+    list["tickets"][0]["run_id"] = json!(RUN);
+    let (m, seen) = with_list("letgo", SHOP, list);
+    let claude = m.home.join("claude");
+    let env = [("CODERHELM_CLAUDE_BIN", claude.to_str().unwrap())];
+    let mut t = m.open(&["tickets"], (100, 24), &env);
+    t.shows("FERN-152");
+    t.press("\r");
+    t.shows("Give it back");
+    read();
+    std::thread::sleep(Duration::from_millis(400));
+    t.press("\x1b");
+    t.shows("FERN-140 stays yours.");
+    let copy = m.home.join(".coderhelm/work").join(RUN);
+    std::fs::write(copy.join("cart.ts"), "export const cart = [1];\n").unwrap();
+    t.press("x");
+    let s = t.shows("Let FERN-140 go?").text();
+    println!("{s}");
+    assert!(s.contains("The file you changed isn't sent"), "{s}");
+    assert_eq!(asked(&seen, "/cancel"), 0, "only after a yes");
+    t.press("y");
+    let s = t.shows("isn't yours any more").text();
+    println!("{s}");
+    assert!(s.contains("Your copy stays at"), "{s}");
+    assert_eq!(asked(&seen, "/cancel"), 1);
+    assert_eq!(
+        std::fs::read_to_string(copy.join("cart.ts")).unwrap(),
+        "export const cart = [1];\n"
+    );
+    let kept = m.home.join(".coderhelm/state/handed");
+    let kept = std::fs::read_dir(kept).unwrap().flatten().next().unwrap();
+    let kept = std::fs::read_to_string(kept.path()).unwrap();
+    assert!(kept.contains("ended"), "{kept}");
     t.press("q");
     t.ends();
 }

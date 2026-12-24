@@ -194,7 +194,7 @@ fn stands_in_the_way(key: &str, at: &Standing) -> Option<String> {
             at.doing
         )),
         TicketState::NeedsAnswer => Some(format!(
-            "CoderHelm started {key} and waits for an answer. Answer it, or cancel that run to do the ticket yourself."
+            "CoderHelm started {key} and waits for an answer. Answer it, or close it on its page to do the ticket yourself."
         )),
         TicketState::PullRequest => Some(format!(
             "{key} has a pull request open, #{}. Go on there.",
@@ -482,9 +482,9 @@ async fn from_jira(state: &Arc<AppState>, c: &Caller, word: &str) -> FromJira {
             let key = word.trim().to_ascii_uppercase();
             let known = |l: &[Value]| l.iter().any(|i| i["key"].as_str() == Some(&key));
             if chat_work_tickets::valid_key(&key) && !known(&issues) {
-                let http = common::mcp_remote::http::GuardedHttps;
+                let http = team_jira::http_for(team);
                 let one = [key.clone()];
-                if let Ok(l) = chat_work_tickets::ask_jira(&http, app, &one, None).await {
+                if let Ok(l) = chat_work_tickets::ask_jira(&*http, app, &one, None).await {
                     issues.extend(l.into_iter().filter(|i| i["key"].as_str() == Some(&key)));
                 }
             }
@@ -510,7 +510,7 @@ async fn from_jira(state: &Arc<AppState>, c: &Caller, word: &str) -> FromJira {
             ..FromJira::default()
         },
         Err(team_jira::Missing::Failed(e)) => FromJira {
-            note: format!("Jira couldn't be read: {}", e.trim_end_matches('.')) + ".",
+            note: format!("Jira couldn't be read: {}.", e.trim_end_matches('.')),
             failed: true,
             ..FromJira::default()
         },
@@ -554,15 +554,19 @@ pub async fn list(
             "Your role doesn't allow starting runs, so there are no tickets to work on here.",
         );
     }
-    let word = common::truncate_str(q.q.trim(), 100).to_string();
+    ok(apart(|| list_for(&state, &c, &q.q)).await)
+}
+
+async fn list_for(state: &Arc<AppState>, c: &Caller, word: &str) -> TicketList {
+    let word = common::truncate_str(word.trim(), 100).to_string();
     let team = c.member.team_id.clone();
     let me = c.member.sub.clone();
     let login = c.member.github_login.clone().unwrap_or_default();
     let (jira, issues, runs, repos) = tokio::join!(
-        from_jira(&state, &c, &word),
-        from_github(&state, &login, &team),
-        newest_runs(&state, &team),
-        crate::routes::brain::load_repos(&state, &team),
+        apart(|| from_jira(state, c, &word)),
+        apart(|| from_github(state, &login, &team)),
+        newest_runs(state, &team),
+        crate::routes::brain::load_repos(state, &team),
     );
     let on: Vec<String> = repos.into_iter().map(|r| r.name).collect();
     let mut rows = jira.rows;
@@ -598,7 +602,7 @@ pub async fn list(
     rows.truncate(MAX_TICKETS);
     let now = chrono::Utc::now();
     let standings =
-        futures::future::join_all(rows.iter().map(|r| runs_of(&state, &team, &r.key))).await;
+        futures::future::join_all(rows.iter().map(|r| runs_of(state, &team, &r.key))).await;
     for (r, runs) in rows.iter_mut().zip(standings) {
         match runs {
             Ok(l) => place(r, standing(&l, &me, now)),
@@ -611,7 +615,7 @@ pub async fn list(
             }
         }
     }
-    ok(TicketList {
+    TicketList {
         tickets: rows,
         total,
         as_of: match jira.as_of {
@@ -622,7 +626,7 @@ pub async fn list(
         note,
         failed,
         repos: on,
-    })
+    }
 }
 
 // ── Starting one with the person ─────────────────────────────────────────
@@ -1052,6 +1056,14 @@ async fn already(state: &AppState, c: &Caller, key: &str, run_id: &str) -> Respo
             Err(e) => return unavailable("Run brief not read", e),
         };
         if let Some(i) = super::session::team_installation(state, team).await {
+            if let Some(b) = &mut out.brief {
+                match pushed_tip(state, i, &rec.repo, &out.branch).await {
+                    Ok(Some(tip)) => b.base_sha = tip,
+                    Ok(None) => {}
+                    // A copy without the work on the branch is never made.
+                    Err(e) => return unavailable("Run branch not read", e),
+                }
+            }
             out.clone = match clone_grant(state, i, &rec.repo).await {
                 Ok(g) => Some(g),
                 Err(e) => return unavailable("Clone token not minted", e),
@@ -1059,6 +1071,30 @@ async fn already(state: &AppState, c: &Caller, key: &str, run_id: &str) -> Respo
         }
     }
     ok(out)
+}
+
+/// Where the run's branch is on GitHub: a new copy starts from the work the
+/// person pushed there. `None`: nothing is pushed yet.
+async fn pushed_tip(
+    state: &AppState,
+    installation: u64,
+    repo: &str,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    if branch.is_empty() {
+        return Ok(None);
+    }
+    let token = super::installation_token(state, installation).await?;
+    let path = format!("/repos/{repo}/git/ref/heads/{branch}");
+    match gh_get(state, &token, &path, false).await? {
+        (404, _) => Ok(None),
+        (200, v) => v["object"]["sha"]
+            .as_str()
+            .filter(|t| runner_api::upload::looks_like_sha(t))
+            .map(|t| Some(t.to_string()))
+            .ok_or_else(|| "the branch has no commit".into()),
+        (status, _) => Err(format!("GitHub answered {status}")),
+    }
 }
 
 /// The branch the run is given back from, or why there is none
@@ -1128,6 +1164,11 @@ async fn start_for(
     apart(|| begin(state, c, &ready, &message, brief, branch)).await
 }
 
+/// Said while the worker that runs now would not leave the ticket to them
+/// (`one_run::LEAVES_TO_PERSON`).
+const UPDATING: &str =
+    "CoderHelm is being updated, so you can't start a ticket yourself for a few minutes. Nothing was started. Try again soon.";
+
 /// Whether they may start it, and everything read for it. The answer is
 /// given here already when the ticket is theirs or somebody has it.
 async fn may_begin(
@@ -1167,7 +1208,14 @@ async fn may_begin(
     if let Some(why) = stands_in_the_way(&key, &at) {
         return Err(no(&why));
     }
-    sw::limits(&w, team).await.map_err(refused)?;
+    // No token is spent on it, so only the plan's runs are counted here. A
+    // run that is given back is held to the token limits like any other.
+    if let Some(why) = w.plan_reached(team).await {
+        return Err(refused(sw::Refusal::Billing(why)));
+    }
+    if !super::by_branch::worker_says(state, one_run::LEAVES_TO_PERSON).await {
+        return Err(no(UPDATING));
+    }
 
     let installation = w
         .installation(team)

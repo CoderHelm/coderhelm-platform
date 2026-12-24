@@ -27,6 +27,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use common::dynamo_projection::Projection;
 use common::steer::{self, Source};
+use runner_api::machines::LocalState;
 use runner_api::steer::{
     CancelAnswer, Conversation, RetryAnswer, RetryPost, RunRow, RunRows, SayAnswer, SayPost,
     StartAnswer, StartPost, Taken,
@@ -35,6 +36,7 @@ use runner_api::ErrorCode;
 
 use super::runner::caller;
 use super::{fail, ok, tables, unavailable, Shared};
+use crate::routes::api::{cancel_from, CancelFrom};
 use crate::routes::run_messages;
 
 /// Messages waiting for the running session of `run`, as the lease carries
@@ -353,7 +355,9 @@ pub async fn team_runs(
 
 /// `POST /api/runner/runs/{run_id}/cancel`: cancels the run, as the button
 /// on its page does and checked the same way. A machine working on it hears
-/// at its next poll (`runner::renew_held`).
+/// at its next poll (`runner::renew_held`). A run that is with the person
+/// who asks is let go: it ends, its ticket is free for anyone, and their
+/// copy and their branch stay as they are.
 #[utoipa::path(post, path = "/api/runner/runs/{run_id}/cancel", tag = "Runner",
     params(("run_id" = String, Path)),
     responses((status = 200, body = CancelAnswer), (status = 403, body = runner_api::ErrorBody),
@@ -368,12 +372,33 @@ pub async fn cancel(
         Err(r) => return r,
     };
     super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
-    match crate::routes::api::cancel_run(State(state), Extension(c.member), Path(run_id)).await {
-        Ok(Json(r)) => ok(CancelAnswer { status: r.status }),
+    let rec = match tables(&state).run_local(&c.member.team_id, &run_id).await {
+        Ok(r) => r.unwrap_or_default(),
+        Err(e) => return unavailable("Run not read for a cancel", e),
+    };
+    let from = if rec.state == Some(LocalState::TakenOver)
+        && rec.status == common::run_status::NEEDS_INPUT
+    {
+        CancelFrom::WithThem
+    } else {
+        CancelFrom::Working
+    };
+    match cancel_from(&state, &c.member, &run_id, from).await {
+        Ok(Json(r)) => {
+            if from == CancelFrom::WithThem {
+                crate::routes::foryou::person_changed(&state, &c.member).await;
+            }
+            ok(CancelAnswer { status: r.status })
+        }
         Err(StatusCode::FORBIDDEN) => fail(
             StatusCode::FORBIDDEN,
             ErrorCode::AccessDenied,
             "Your role can't cancel runs. A member of your team can.",
+        ),
+        Err(_) if from == CancelFrom::WithThem => fail(
+            StatusCode::CONFLICT,
+            ErrorCode::NotYours,
+            "Someone else has this run, so only they can let it go here.",
         ),
         Err(_) => fail(
             StatusCode::CONFLICT,

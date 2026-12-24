@@ -203,6 +203,9 @@ const NOTHING: [&str; 2] = [
     "Tickets assigned to you, and unassigned ones you can take, show up here.",
 ];
 
+/// What to do then.
+const NEXT: &str = "Press / to look for any other ticket, or r to read the list again.";
+
 /// The list without a screen: a line for each ticket, and what is missing.
 pub fn lines(l: &TicketList) -> Vec<String> {
     let p = Paint::PLAIN;
@@ -350,12 +353,19 @@ impl View {
         } else if self.list.tickets.is_empty() && !self.list.failed {
             if !self.word.is_empty() {
                 body.push(Line::new().text("   No ticket has that in it."));
+                body.push(
+                    Line::new()
+                        .text("   ")
+                        .dim("Press esc for all of them, or / to try another word."),
+                );
             } else if self.list.note.is_empty() {
                 let [what, how] = NOTHING;
                 body.push(Line::new().text("   ").text(what));
                 for l in wrap(how, inner.saturating_sub(4)) {
                     body.push(Line::new().text("   ").dim(l));
                 }
+                body.push(Line::new());
+                body.push(Line::new().text("   ").dim(NEXT));
             }
         }
         let c = columns(&self.list.tickets, inner);
@@ -367,7 +377,10 @@ impl View {
             body.push(row_line(t, i == on, c, &p));
         }
         let mut say: Vec<(Tone, String)> = Vec::new();
-        let note = from_when(&self.list, self.now);
+        let mut note = from_when(&self.list, self.now);
+        if self.list.failed {
+            note = format!("{note} Press r to try again.").trim().to_string();
+        }
         if !note.is_empty() {
             let tone = if self.list.failed {
                 Tone::Need
@@ -670,8 +683,8 @@ pub fn on(s: &mut Screen, r: &Remote, word: &str) -> Left {
                 v.say(Tone::Dim, "Asking CoderHelm...");
                 let (r, tx, w) = (r.clone(), tx.clone(), waker.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(match r.cancel(&t.run_id) {
-                        Ok(()) => News::Did(Tone::Text, format!("{} isn't yours any more.", t.key)),
+                    let _ = tx.send(match own_tickets::let_go(&r, &t.key, &t.run_id) {
+                        Ok(said) => News::Did(Tone::Text, said),
                         Err(e) => News::Did(Tone::Bad, e),
                     });
                     w.wake();

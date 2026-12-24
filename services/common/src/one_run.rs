@@ -113,6 +113,12 @@ pub fn claim_sk(canonical: &str) -> String {
 /// holds for this long.
 pub const STARTING_SECS: i64 = 300;
 
+/// The worker's word, in its health answer's `takes`, that it leaves a
+/// ticket to the person whose run holds it. One from before would start a
+/// second run of the ticket and end the person's, so nobody is given a
+/// ticket until the worker says it.
+pub const LEAVES_TO_PERSON: &str = "leaves_to_person";
+
 /// Who holds a ticket's claim, as the run table shows them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder {

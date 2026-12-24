@@ -968,7 +968,7 @@
         "tags": [
           "Runner"
         ],
-        "summary": "`POST /api/runner/runs/{run_id}/cancel`: cancels the run, as the button\non its page does and checked the same way. A machine working on it hears\nat its next poll (`runner::renew_held`).",
+        "summary": "`POST /api/runner/runs/{run_id}/cancel`: cancels the run, as the button\non its page does and checked the same way. A machine working on it hears\nat its next poll (`runner::renew_held`). A run that is with the person\nwho asks is let go: it ends, its ticket is free for anyone, and their\ncopy and their branch stay as they are.",
         "operationId": "cancel",
         "parameters": [
           {

@@ -491,7 +491,13 @@ pub fn cmd_cancel(args: &[String]) -> i32 {
             return 1;
         }
     }
-    let done = r.cancel(&run);
+    // One the person has: their copy is said, and stays.
+    let theirs = crate::handover::mine(&run).is_some();
+    let done = if theirs {
+        crate::own_tickets::let_go(&r, key, &run)
+    } else {
+        r.cancel(&run).map(|()| format!("Cancelling {key}."))
+    };
     if json {
         println!(
             "{}",
@@ -503,7 +509,7 @@ pub fn cmd_cancel(args: &[String]) -> i32 {
         );
     } else {
         match &done {
-            Ok(()) => println!("Cancelling {key}."),
+            Ok(said) => println!("{said}"),
             Err(e) => eprintln!("{e}"),
         }
     }

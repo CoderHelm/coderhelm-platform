@@ -245,6 +245,16 @@ pub(super) async fn poll(
 /// Enrol a machine for Priya: start, consent, token. Answers (access,
 /// refresh, device id).
 pub(super) async fn enrol(state: &Arc<AppState>, name: &str) -> (String, String, String) {
+    enrol_as(state, name, PRIYA, "priya-raman").await
+}
+
+/// The same for the member `who`, whose GitHub login is `login`.
+pub(super) async fn enrol_as(
+    state: &Arc<AppState>,
+    name: &str,
+    who: &str,
+    login: &str,
+) -> (String, String, String) {
     let start = EnrolStart {
         machine_name: name.into(),
         os_user: "priya".into(),
@@ -280,7 +290,7 @@ pub(super) async fn enrol(state: &Arc<AppState>, name: &str) -> (String, String,
         (s, v["code"].as_str()),
         (StatusCode::BAD_REQUEST, Some("authorization_pending"))
     );
-    let priya = claims(PRIYA, "member", Some("priya-raman"));
+    let priya = claims(who, "member", Some(login));
     let (s, view) = read(
         dash::consent(
             State(state.clone()),

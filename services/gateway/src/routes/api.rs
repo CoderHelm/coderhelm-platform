@@ -3998,24 +3998,56 @@ pub async fn cancel_run(
     axum::extract::Path(run_id): axum::extract::Path<String>,
 ) -> Result<Json<RunActionResult>, StatusCode> {
     claims.require_role(1)?; // member+
+    cancel_from(&state, &claims, &run_id, CancelFrom::Working).await
+}
+
+/// Which run a cancel ends; any other answers `400`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelFrom {
+    /// One CoderHelm works on.
+    Working,
+    /// One that is with the person who asks: they let it go.
+    WithThem,
+}
+
+/// Cancels the run, if it is where `from` says in the same write.
+pub(crate) async fn cancel_from(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    run_id: &str,
+    from: CancelFrom,
+) -> Result<Json<RunActionResult>, StatusCode> {
+    claims.require_role(1)?; // member+
     let now = chrono::Utc::now().to_rfc3339();
 
-    state
+    let write = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(&claims.team_id))
-        .key("run_id", attr_s(&run_id))
+        .key("run_id", attr_s(run_id))
         .update_expression(
             "SET #s = :s, status_run_id = :sri, updated_at = :t, cancelled_by = :cb, cancel_reason = :cr",
         )
-        .expression_attribute_names("#s", "status")
-        .condition_expression("#s = :running")
+        .expression_attribute_names("#s", "status");
+    let write = match from {
+        CancelFrom::Working => write
+            .condition_expression("#s = :from")
+            .expression_attribute_values(":from", attr_s("running")),
+        CancelFrom::WithThem => write
+            .condition_expression(
+                "#s = :from AND local_state = :taken AND local_taken_over_by = :me",
+            )
+            .expression_attribute_values(":from", attr_s(common::run_status::NEEDS_INPUT))
+            .expression_attribute_values(":taken", attr_s("taken_over"))
+            .expression_attribute_values(":me", attr_s(&claims.sub)),
+    };
+    write
         // Stopped by the person who cancelled, named (`common::run_ending`).
         .run_status(
             ":s",
             &common::run_ending::gate(
-                &run_id,
+                run_id,
                 &common::run_ending::RunEnd::Stopped(common::run_ending::Stopped {
                     reason: common::run_ending::Stop::CancelledBy {
                         who: claims.email.clone(),
@@ -4027,7 +4059,6 @@ pub async fn cancel_run(
         .expression_attribute_values(":t", attr_s(&now))
         .expression_attribute_values(":cb", attr_s(&claims.email))
         .expression_attribute_values(":cr", attr_s("cancelled_by_user"))
-        .expression_attribute_values(":running", attr_s("running"))
         .send()
         .await
         .map_err(|e| {
@@ -4042,7 +4073,7 @@ pub async fn cancel_run(
         &state.dynamo,
         &state.config.runs_table_name,
         &claims.team_id,
-        &run_id,
+        run_id,
         chrono::Utc::now().timestamp(),
     )
     .await;
@@ -4053,7 +4084,7 @@ pub async fn cancel_run(
         .get_item()
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(&claims.team_id))
-        .key("run_id", attr_s(&run_id))
+        .key("run_id", attr_s(run_id))
         .projection_expression("ticket_id")
         .send()
         .await
@@ -4061,13 +4092,13 @@ pub async fn cancel_run(
         .and_then(|o| o.item)
         .and_then(|i| i.get("ticket_id").and_then(|v| v.as_s().ok()).cloned());
     if let Some(ticket) = ticket {
-        super::security::on_run_ended(&state, &claims.team_id, &ticket).await;
+        super::security::on_run_ended(state, &claims.team_id, &ticket).await;
     }
     common::decision_log::on_run_acted(
         &state.dynamo,
         &state.config.settings_table_name,
         &claims.team_id,
-        &run_id,
+        run_id,
         common::decision_log::Outcome::CancelledRun,
     )
     .await;

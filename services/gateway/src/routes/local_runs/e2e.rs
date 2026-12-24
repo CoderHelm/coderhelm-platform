@@ -61,6 +61,8 @@ const TEAM: &str = "TEAM#larkspur";
 const USER: &str = "USER#priya";
 const EMAIL: &str = "priya.raman@larkspur.example";
 const LOGIN: &str = "priya-raman";
+/// Somebody else who can write to the same repositories.
+pub(super) const TEAMMATE: &str = "lena-moss";
 const REPO: &str = "larkspur/checkout";
 /// The second repository of a run across several (`Edit::Parts`).
 const PART: &str = "larkspur/payments";
@@ -243,7 +245,7 @@ impl GitHub {
         self.seen.lock().unwrap().push(s);
     }
     /// What git says in the repository's bare copy, `None` when it fails.
-    fn git(&self, repo: &str, args: &[&str]) -> Option<String> {
+    pub(super) fn git(&self, repo: &str, args: &[&str]) -> Option<String> {
         let out = Command::new("git")
             .arg("--git-dir")
             .arg(self.projects.join(format!("{repo}.git")))
@@ -346,6 +348,21 @@ async fn github_answer(
         gh.note(format!("refused {method} {path}"));
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    // The open issues assigned to somebody: Priya's #7.
+    if path == "/search/issues" {
+        let hers = uri.query().unwrap_or("").contains("assignee:priya-raman");
+        let items = if hers {
+            json!([{
+                "number": 7,
+                "title": "Keep the postcode",
+                "html_url": format!("https://github.com/{REPO}/issues/7"),
+                "repository_url": format!("https://api.github.com/repos/{REPO}"),
+            }])
+        } else {
+            json!([])
+        };
+        return axum::Json(json!({ "items": items })).into_response();
+    }
     let which = [REPO, PART].into_iter().find_map(|r| {
         path.strip_prefix(&format!("/repos/{r}/"))
             .map(|rest| (r, rest))
@@ -356,7 +373,7 @@ async fn github_answer(
             .and_then(|r| r.strip_suffix("/permission"))
         {
             gh.note(format!("permission {login}"));
-            if login == LOGIN {
+            if login == LOGIN || login == TEAMMATE {
                 return axum::Json(json!({"permission": "write", "role_name": "write"}))
                     .into_response();
             }

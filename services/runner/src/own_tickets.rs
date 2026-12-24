@@ -30,7 +30,7 @@ const OLD_SERVER: &str =
 
 // ── The list ───────────────────────────────────────────────────────────
 
-fn kept_file() -> PathBuf {
+pub(crate) fn kept_file() -> PathBuf {
     home::state_dir().join("tickets.json")
 }
 
@@ -93,7 +93,7 @@ pub fn list(r: &Remote, word: &str) -> TicketList {
 
 // ── Which repository ───────────────────────────────────────────────────
 
-fn picks_file() -> PathBuf {
+pub(crate) fn picks_file() -> PathBuf {
     home::state_dir().join("ticket_repos.json")
 }
 
@@ -230,11 +230,38 @@ pub fn begin(
         Err(why) => {
             log::event("own_ticket_no_copy", &[("run", &a.run_id)]);
             Err(format!(
-                "{} is yours, but its copy couldn't be made here: {why} Nothing is lost: choose it again to try once more, or press x on it in coderhelm tickets to let it go.",
+                "{} is yours, but its copy couldn't be made here: {why} Nothing is lost: choose it again to try once more, or press x on it to let it go, so anyone can start it.",
                 a.ticket
             ))
         }
     }
+}
+
+/// Lets the person's run of `ticket` go: it ends, and anyone can start the
+/// ticket. Nothing here is removed, and nothing in it is sent. Says where
+/// its copy is.
+pub fn let_go(r: &Remote, ticket: &str, run_id: &str) -> Result<String, String> {
+    // Never under somebody who works in it.
+    let Some(_seat) = take_session::guard_soon(run_id) else {
+        return Err(format!(
+            "{ticket} is open in another window on this machine. Leave Claude there first."
+        ));
+    };
+    r.cancel(run_id)?;
+    log::event("own_ticket_let_go", &[("run", run_id)]);
+    let free = format!("{ticket} isn't yours any more, and anyone can start it.");
+    Ok(match handover::mine(run_id) {
+        Some(mut h) => {
+            h.over = "ended".into();
+            handover::save(&h);
+            if Path::new(&h.worktree).is_dir() {
+                format!("{free} Your copy stays at {}.", h.worktree)
+            } else {
+                free
+            }
+        }
+        None => format!("{free} A copy on another machine of yours stays there."),
+    })
 }
 
 /// Tells CoderHelm that this machine has the run's copy, so it is asked for
@@ -386,7 +413,9 @@ fn git_words(class: &str) -> &'static str {
 /// back or kept it. `run_id` is the run they have of it, if any: its copy
 /// here opens also when CoderHelm can't be reached.
 pub fn work_on(r: &Remote, ticket: &str, repo: &str, run_id: &str) -> Outcome {
+    // The server's words can carry a name somebody chose.
     let no = |why: String| {
+        let why = crate::style::clean(&why);
         eprintln!("{why}");
         Outcome::NotOpened(why)
     };

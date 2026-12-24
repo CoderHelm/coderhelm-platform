@@ -6,10 +6,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use common::local_runs::store::Tables;
+use common::mcp_remote::http::{Http, HttpError, HttpRequest, HttpResponse};
 use common::messages::TicketMessage;
 use common::one_run::{self, Claim};
 use common::one_run_store::{ClaimTable, Taken};
@@ -18,10 +19,24 @@ use runner_api::run::Brief;
 use runner_api::tickets::{StartWithMe, TicketState};
 use serde_json::{json, Value};
 
-use super::tests::{bearer, enrol, read, setup, PRIYA, REPO, SAM, TEAM};
+use super::tests::{bearer, enrol, enrol_as, member, read, setup, PRIYA, REPO, SAM, TEAM};
 use super::tickets::{board_rows, issue_rows, no_jira, standing};
-use super::{handed, tables, tickets};
+use super::{handed, steer, tables, tickets};
+use crate::routes::team_jira;
 use crate::{fake_aws, AppState};
+
+/// A team with its repository, and a worker of this version.
+async fn opened() -> (fake_aws::Fake, Arc<AppState>) {
+    let (f, mut state) = setup().await;
+    Arc::get_mut(&mut state)
+        .expect("nobody else has the state")
+        .config
+        .worker_function_name = "worker".into();
+    f.store
+        .set_worker_takes(&[common::local_runs::given::TAKES, one_run::LEAVES_TO_PERSON]);
+    ready(&f);
+    (f, state)
+}
 
 fn ready(f: &fake_aws::Fake) {
     f.store.put(
@@ -45,9 +60,18 @@ fn ready(f: &fake_aws::Fake) {
 }
 
 async fn start(state: &Arc<AppState>, tok: &str, ticket: &str) -> (StatusCode, Value) {
+    start_in(state, tok, ticket, "").await
+}
+
+async fn start_in(
+    state: &Arc<AppState>,
+    tok: &str,
+    ticket: &str,
+    repo: &str,
+) -> (StatusCode, Value) {
     let ask = StartWithMe {
         ticket: ticket.into(),
-        repo: String::new(),
+        repo: repo.into(),
     };
     read(tickets::start(State(state.clone()), bearer(tok), Json(ask)).await).await
 }
@@ -58,8 +82,7 @@ fn runs(f: &fake_aws::Fake) -> Vec<Value> {
 
 #[tokio::test]
 async fn a_ticket_started_by_a_person_is_theirs_and_nothing_runs() {
-    let (f, state) = setup().await;
-    ready(&f);
+    let (f, state) = opened().await;
     let (tok, _, device) = enrol(&state, "Priya's MacBook").await;
     let sent = f.store.sent().len();
     let (s, v) = start(&state, &tok, "larkspur/checkout#7").await;
@@ -164,8 +187,7 @@ async fn a_ticket_started_by_a_person_is_theirs_and_nothing_runs() {
 
 #[tokio::test]
 async fn given_back_untouched_the_run_goes_to_coderhelm() {
-    let (f, state) = setup().await;
-    ready(&f);
+    let (f, state) = opened().await;
     let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
     let (s, v) = start(&state, &tok, "larkspur/checkout#8").await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -204,14 +226,7 @@ async fn given_back_untouched_the_run_goes_to_coderhelm() {
 /// and CoderHelm goes on from there.
 #[tokio::test]
 async fn work_on_the_runs_branch_is_given_back() {
-    let (f, mut state) = setup().await;
-    Arc::get_mut(&mut state)
-        .expect("nobody else has the state")
-        .config
-        .worker_function_name = "worker".into();
-    f.store
-        .set_worker_takes(&[common::local_runs::given::TAKES]);
-    ready(&f);
+    let (f, state) = opened().await;
     let (tok, _, device) = enrol(&state, "Priya's MacBook").await;
     let (s, v) = start(&state, &tok, "larkspur/checkout#8").await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -267,8 +282,7 @@ async fn work_on_the_runs_branch_is_given_back() {
 
 #[tokio::test]
 async fn a_ticket_that_isnt_theirs_or_is_over_starts_nothing() {
-    let (f, state) = setup().await;
-    ready(&f);
+    let (f, state) = opened().await;
     let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
     for (ticket, says) in [
         (
@@ -301,8 +315,7 @@ async fn a_ticket_that_isnt_theirs_or_is_over_starts_nothing() {
 
 #[tokio::test]
 async fn somebody_elses_run_of_the_ticket_is_named_and_kept() {
-    let (f, state) = setup().await;
-    ready(&f);
+    let (f, state) = opened().await;
     let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
     let now = chrono::Utc::now().to_rfc3339();
     let put = |fields: &[(&str, Value)]| {
@@ -353,8 +366,7 @@ async fn somebody_elses_run_of_the_ticket_is_named_and_kept() {
 
 #[tokio::test]
 async fn two_windows_at_once_make_one_run() {
-    let (f, state) = setup().await;
-    ready(&f);
+    let (f, state) = opened().await;
     let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
     let (a, b) = tokio::join!(
         start(&state, &tok, "larkspur/checkout#7"),
@@ -373,6 +385,276 @@ async fn two_windows_at_once_make_one_run() {
             "{v}"
         );
     }
+}
+
+/// Let go by the person who has it, the ticket is free: a teammate starts
+/// it, and the branch they pushed stays. Nobody else can let it go.
+#[tokio::test]
+async fn a_ticket_that_is_let_go_is_free_for_a_teammate() {
+    const LENA: &str = "USER#lena";
+    let (f, state) = opened().await;
+    member(&f, LENA, "member", Some(super::e2e::TEAMMATE), "active");
+    let on = runner_api::machines::PersonSettings {
+        on: true,
+        ..Default::default()
+    };
+    tables(&state)
+        .save_settings(TEAM, LENA, &on, 0)
+        .await
+        .unwrap();
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let (lena, _, _) = enrol_as(&state, "Lena's MacBook", LENA, super::e2e::TEAMMATE).await;
+    let (s, v) = start(&state, &tok, "larkspur/checkout#8").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let run = v["run_id"].as_str().unwrap().to_string();
+    let branch = v["branch"].as_str().unwrap().to_string();
+    let base = v["brief"]["base_sha"].as_str().unwrap();
+    super::e2e::github().push(&branch, base, "Half of it");
+
+    let let_go = |tok: String| {
+        let (state, run) = (State(state.clone()), Path(run.clone()));
+        async move { read(steer::cancel(state, bearer(&tok), run).await).await }
+    };
+    let (s, v) = start(&state, &lena, "larkspur/checkout#8").await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (s, v) = let_go(lena.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(runs(&f)[0]["status"], "needs_input");
+
+    let (s, v) = let_go(tok.clone()).await;
+    assert_eq!((s, &v["status"]), (StatusCode::OK, &json!("cancelled")));
+    let gone = &runs(&f)[0];
+    assert_eq!(gone["status"], "cancelled");
+    assert_eq!(gone["local_branch"], branch.as_str());
+    let kept = super::e2e::github().git(REPO, &["rev-parse", &format!("refs/heads/{branch}")]);
+    assert!(kept.is_some(), "the pushed work stays");
+    // Again changes nothing.
+    let (s, v) = let_go(tok.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+
+    let (s, v) = start(&state, &lena, "larkspur/checkout#8").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["already"], false);
+    assert_ne!(v["run_id"], run.as_str());
+    assert_ne!(v["branch"], branch.as_str(), "never the other's branch");
+    let (s, v) = start(&state, &tok, "larkspur/checkout#8").await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+}
+
+/// A machine without the copy makes it from what was pushed, not from where
+/// the run began.
+#[tokio::test]
+async fn a_new_copy_starts_from_the_work_on_the_branch() {
+    let (_f, state) = opened().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let (_, v) = start(&state, &tok, "larkspur/checkout#8").await;
+    let base = v["brief"]["base_sha"].as_str().unwrap();
+    let branch = v["branch"].as_str().unwrap();
+    let (s, again) = start(&state, &tok, "larkspur/checkout#8").await;
+    assert_eq!(
+        (s, &again["brief"]["base_sha"]),
+        (StatusCode::OK, &json!(base))
+    );
+    let head = super::e2e::github().push(branch, base, "Half of it");
+    let (s, again) = start(&state, &tok, "larkspur/checkout#8").await;
+    assert_eq!((s, &again["already"]), (StatusCode::OK, &json!(true)));
+    assert_eq!(again["brief"]["base_sha"], head.as_str(), "{again}");
+}
+
+/// A worker from before would start a second run of the ticket and end the
+/// person's: nobody is given one until the update is through.
+#[tokio::test]
+async fn during_an_update_nobody_is_given_a_ticket() {
+    let (f, state) = opened().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    f.store
+        .set_worker_takes(&[common::local_runs::given::TAKES]);
+    let (s, v) = start(&state, &tok, "larkspur/checkout#8").await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("being updated"));
+    assert!(runs(&f).is_empty());
+}
+
+/// The team's Jira app: one sprint, and a lookup by key.
+struct Tracker;
+
+#[async_trait::async_trait]
+impl Http for Tracker {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let ask: Value = serde_json::from_slice(&req.body.unwrap_or_default()).unwrap();
+        let issues = json!([
+            {"key": "FERN-141", "summary": "Email the receipt again", "assignee_id": HERS, "assignee": "Priya Raman", "status": "To do", "status_category": "new", "type": "Story", "description": "Send it once more from the order page."},
+            {"key": "FERN-150", "summary": "Tidy the footer", "assignee_id": "", "assignee": "", "status": "To do", "status_category": "new"},
+            {"key": "FERN-160", "summary": "Receipt in two languages", "assignee_id": "acct-sam-0002", "assignee": "Sam Okoro", "status": "To do", "status_category": "new"},
+            {"key": "FERN-9", "summary": "Old receipt text", "assignee_id": HERS, "assignee": "Priya Raman", "status": "Done", "status_category": "done"},
+        ]);
+        let mut answer = json!({"issues": issues});
+        if ask["team_sprint"].is_object() {
+            answer["team_sprint"] = json!({"found": true, "kind": "scrum"});
+        } else {
+            let keys = ask["keys"].clone();
+            let asked = |i: &Value| keys.as_array().is_some_and(|k| k.contains(&i["key"]));
+            answer["issues"] = issues
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| asked(i))
+                .cloned()
+                .collect();
+        }
+        Ok(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&answer).unwrap(),
+        })
+    }
+}
+
+const HERS: &str = "acct-priya-0001";
+
+/// A Jira with one project on. `proven`: Priya confirmed her account with a
+/// code; else CoderHelm only knows her email there.
+fn with_jira(f: &fake_aws::Fake, proven: bool) {
+    team_jira::use_http(TEAM, Arc::new(Tracker));
+    f.store.put(
+        "jira-config",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("JIRA#config")),
+            (
+                "add_comment_url",
+                json!("https://jira-app.example.com/comment"),
+            ),
+            (
+                "get_issues_url",
+                json!("https://jira-app.example.com/issues"),
+            ),
+            ("forge_secret", json!("s")),
+            ("site_url", json!("https://fern.example.com")),
+        ],
+    );
+    f.store.put(
+        "jira-config",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("JIRA#PROJECT#FERN")),
+            ("enabled", json!(true)),
+        ],
+    );
+    let mut account = vec![
+        ("pk", json!(TEAM)),
+        ("sk", json!(format!("JIRAUSER#{HERS}"))),
+        ("name", json!("Priya Raman")),
+        ("email", json!("priya@larkspur.example")),
+    ];
+    if proven {
+        account.push(("linked_user", json!("priya")));
+        account.push(("link_method", json!("code")));
+        f.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("FORYOU#JIRA#priya")),
+                ("account_id", json!(HERS)),
+                ("method", json!("code")),
+            ],
+        );
+    }
+    f.store.put("settings", &account);
+}
+
+async fn listed(state: &Arc<AppState>, tok: &str, word: &str) -> (Vec<(String, String)>, Value) {
+    let q = Query(tickets::Search { q: word.into() });
+    let (s, v) = read(tickets::list(State(state.clone()), bearer(tok), q).await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let word = |t: &Value, k: &str| t[k].as_str().unwrap_or("").to_string();
+    let rows = v["tickets"].as_array().unwrap().iter();
+    let rows = rows.map(|t| (word(t, "key"), word(t, "state"))).collect();
+    (rows, v)
+}
+
+fn pairs(want: &[(&str, &str)]) -> Vec<(String, String)> {
+    want.iter()
+        .map(|(k, s)| (k.to_string(), s.to_string()))
+        .collect()
+}
+
+/// The whole list, from Jira and GitHub, on a test's own small stack.
+#[tokio::test]
+async fn the_list_is_read_from_both_trackers_and_follows_a_start() {
+    let (f, state) = opened().await;
+    with_jira(&f, true);
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let (rows, v) = listed(&state, &tok, "").await;
+    let want = [
+        ("FERN-141", "ready"),
+        ("FERN-150", "ready"),
+        ("larkspur/checkout#7", "ready"),
+    ];
+    assert_eq!(rows, pairs(&want), "{v}");
+    assert_eq!(
+        (&v["failed"], &v["note"]),
+        (&json!(false), &json!("")),
+        "{v}"
+    );
+    assert_eq!(v["repos"], json!([REPO]));
+    // A search finds what is somebody else's, and says so.
+    let (rows, v) = listed(&state, &tok, "FERN-160").await;
+    assert_eq!(rows, pairs(&[("FERN-160", "with_someone")]), "{v}");
+    assert_eq!(v["tickets"][0]["who"], "Sam Okoro");
+    let (s, v) = start(&state, &tok, "larkspur/checkout#7").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (rows, v) = listed(&state, &tok, "").await;
+    assert!(
+        rows.contains(&("larkspur/checkout#7".into(), "with_you".into())),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn a_jira_ticket_is_started_by_the_person_it_is_assigned_to() {
+    let (f, state) = opened().await;
+    with_jira(&f, true);
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    for (ticket, says) in [
+        ("FERN-160", "FERN-160 is assigned to Sam Okoro."),
+        ("FERN-9", "FERN-9 is finished in Jira already."),
+        ("FERN-777", "CoderHelm can't find FERN-777 in Jira."),
+    ] {
+        let (s, v) = start_in(&state, &tok, ticket, REPO).await;
+        assert_eq!((s, &v["message"]), (StatusCode::CONFLICT, &json!(says)));
+    }
+    assert!(runs(&f).is_empty());
+    let (s, v) = start_in(&state, &tok, "FERN-141", REPO).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let r = &runs(&f)[0];
+    for (k, want) in [
+        ("ticket_id", "FERN-141"),
+        ("ticket_source", "jira"),
+        ("status", "needs_input"),
+        ("local_taken_over_by", PRIYA),
+        ("repo", REPO),
+    ] {
+        assert_eq!(r[k], want, "{k}");
+    }
+    let body = v["brief"]["ticket_body"].as_str().unwrap();
+    assert!(body.contains("Send it once more"), "{body}");
+}
+
+/// A match by email shows their tickets; it doesn't let them act as that
+/// Jira account.
+#[tokio::test]
+async fn a_match_without_proof_lists_tickets_and_starts_none() {
+    let (f, state) = opened().await;
+    with_jira(&f, false);
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let (rows, v) = listed(&state, &tok, "").await;
+    assert!(rows.contains(&("FERN-141".into(), "ready".into())), "{v}");
+    let (s, v) = start_in(&state, &tok, "FERN-141", REPO).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let says = v["message"].as_str().unwrap();
+    assert!(says.contains("which Jira account is yours"), "{says}");
+    assert!(runs(&f).is_empty());
 }
 
 fn run(fields: &[(&str, &str)]) -> HashMap<String, AttributeValue> {
