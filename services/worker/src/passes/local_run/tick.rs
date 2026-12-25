@@ -691,7 +691,7 @@ const LEFT_OUT: &str = "local_carry_left_out";
 /// nothing to carry. `kind`: the round it was made in. `theirs`: only while
 /// the run is still with the person who took it over, and keeps this work.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn carry_work(
+async fn carry_work(
     state: &WorkerState,
     t: &Tables,
     team: &str,

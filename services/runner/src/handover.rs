@@ -254,9 +254,11 @@ pub fn left_behind(run_id: &str, repo: &str) -> Vec<Left> {
 }
 
 /// Makes what a round left the person's: committed, written down, and no
-/// round's to send or remove any more.
-pub fn adopt(run_id: &str, ticket: &str, repo: &str, left: &Left) -> Handed {
-    let h = keep(
+/// round's to send or remove any more. `now`: the round the run is in. A copy
+/// of another one, or of one nobody knows, doesn't say how it was made.
+pub fn adopt(run_id: &str, ticket: &str, repo: &str, left: &Left, now: u32) -> Handed {
+    let h = keep_made(
+        (left.round == now && now != 0).then_some(false),
         run_id,
         ticket,
         repo,
@@ -277,6 +279,7 @@ const EARLIER: &str = "earlier";
 /// removes it, sends it or works in it, and never the one they work in.
 pub fn set_aside(run_id: &str, ticket: &str, repo: &str, left: &Left) {
     let h = made(
+        None,
         run_id,
         ticket,
         repo,
@@ -560,9 +563,7 @@ pub fn resume_command(worktree: &Path, session_id: &str, copied: bool, kept: boo
     }
 }
 
-/// What a takeover keeps: the work so far committed in the copy, the copy
-/// and the conversation left in place, the record saved, and the copy's
-/// resume command. Nothing is deleted.
+/// [`keep_made`] for the copy a round worked in.
 #[allow(clippy::too_many_arguments)]
 pub fn keep(
     run_id: &str,
@@ -574,7 +575,37 @@ pub fn keep(
     session_id: &str,
     sessions_kept: bool,
 ) -> Handed {
+    keep_made(
+        Some(false),
+        run_id,
+        ticket,
+        repo,
+        round,
+        base_sha,
+        worktree,
+        session_id,
+        sessions_kept,
+    )
+}
+
+/// What a takeover keeps: the work so far committed in the copy, the copy
+/// and the conversation left in place, the record saved, and the copy's
+/// resume command. Nothing is deleted. `from_branch`: how the copy was made
+/// ([`Handed::from_branch`]).
+#[allow(clippy::too_many_arguments)]
+pub fn keep_made(
+    from_branch: Option<bool>,
+    run_id: &str,
+    ticket: &str,
+    repo: &str,
+    round: u32,
+    base_sha: &str,
+    worktree: &Path,
+    session_id: &str,
+    sessions_kept: bool,
+) -> Handed {
     let h = made(
+        from_branch,
         run_id,
         ticket,
         repo,
@@ -599,6 +630,7 @@ pub fn keep(
 /// clean of what a session may have put in it. Not written down yet.
 #[allow(clippy::too_many_arguments)]
 fn made(
+    from_branch: Option<bool>,
     run_id: &str,
     ticket: &str,
     repo: &str,
@@ -636,7 +668,7 @@ fn made(
         brought: crate::project::brought_of(run_id),
         resume: resume_command(worktree, session_id, copied, kept),
         at: chrono::Utc::now().to_rfc3339(),
-        from_branch: Some(false),
+        from_branch,
         ..Default::default()
     }
 }
@@ -1742,6 +1774,39 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&hers).unwrap();
         assert!(copies().is_empty() && spared().is_empty());
         assert_eq!(folder_for("run_7").unwrap(), "run_7.2");
+    }
+
+    /// How a copy was made is in its record from the first time it is
+    /// written: a program that stops right after leaves the right word.
+    #[test]
+    fn the_record_says_how_a_copy_was_made() {
+        let _h = home::testenv::home("handmade");
+        home::ensure().unwrap();
+        let (wt, base) = mine("run_7");
+        let said = || load("run_7").unwrap().from_branch;
+        assert_eq!(said(), Some(false), "a round worked in it");
+        let how = Some(true);
+        keep_made(
+            how,
+            "run_7",
+            "SHOP-6",
+            "larkspur/shop",
+            1,
+            &base,
+            &wt,
+            "",
+            false,
+        );
+        assert_eq!(said(), Some(true));
+        for (round, now, says) in [(2, 2, Some(false)), (1, 2, None), (0, 0, None)] {
+            let left = Left {
+                worktree: wt.clone(),
+                base: base.clone(),
+                round,
+            };
+            adopt("run_7", "SHOP-6", "larkspur/shop", &left, now);
+            assert_eq!(said(), says, "{round} in {now}");
+        }
     }
 
     /// Records nobody can look at: no folder is free, and nothing waits.

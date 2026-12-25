@@ -366,10 +366,13 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
     // can't be looked at isn't said to be one or the other.
     let from_branch = if runs_here {
         Some(false)
-    } else if repo.is_empty() || std::fs::read_dir(home::work_dir()).is_err() {
+    } else if repo.is_empty() || !can_look() {
         None
     } else {
-        Some(handover::left_behind(run_id, &repo).is_empty())
+        match handover::left_behind(run_id, &repo).first() {
+            None => Some(true),
+            Some(l) => (l.round == entry.round && l.round != 0).then_some(false),
+        }
     };
     if from_branch != Some(false) {
         println!("Taking it over. This can take a few seconds...");
@@ -423,8 +426,12 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
             // It ended before it heard: there is no copy, its branch is.
             // Said again, so that what the round saved is on it first.
             Waited::Ended if handover::left_behind(run_id, &a.repo).is_empty() => {
-                if let Ok(now) = handover::take(api, dev, run_id, true, Some(true)) {
-                    a = now;
+                println!("The round had ended. Getting what it saved can take a few seconds...");
+                match handover::take(api, dev, run_id, true, Some(true)) {
+                    Ok(now) => a = now,
+                    Err(ApiError::Refused { body, .. }) => return Err(style::clean(&body.message)),
+                    // The run is theirs already, and the branch is there.
+                    Err(_) => {}
                 }
             }
             Waited::Ended => {}
@@ -448,6 +455,15 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
         println!("An earlier copy of it stays at {old}.");
     }
     Ok(Got::Copy(Box::new(h), news))
+}
+
+/// Whether the work folder can be looked at. One that isn't there yet has
+/// nothing in it.
+fn can_look() -> bool {
+    match std::fs::read_dir(home::work_dir()) {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Whether `copy` is one of this run's that is still there.
@@ -820,7 +836,7 @@ fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
     let (door, tip) = match give::door(&near, &a.repo, ask, true, false) {
         Ok(d) => d,
         // Nothing to compare with, and work of the run's is here.
-        Err(_) if !left.is_empty() => return Ok(mine(theirs_now(a, &left))),
+        Err(_) if !left.is_empty() => return Ok(mine(theirs_now(a, &left, round))),
         Err(s) => return Err(why(s)),
     };
     if at == ours && !has_ours {
@@ -841,7 +857,7 @@ fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
     let mut aside = false;
     for (i, l) in left.iter().enumerate() {
         if tip.as_ref().is_none_or(|t| give::holds(&l.worktree, t)) {
-            return Ok(mine(theirs_now(a, &left[i..])));
+            return Ok(mine(theirs_now(a, &left[i..], round)));
         }
         println!(
             "The run went on after an earlier copy here, which stays at {}.",
@@ -853,23 +869,23 @@ fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
     let folder = handover::free_folder(&a.run_id).ok_or("The work folder can't be read.")?;
     let wt = home::work_dir().join(&folder);
     git::add_worktree(&at, &wt, &format!("coderhelm/{folder}"), &base).map_err(failed)?;
-    let h = handover::keep(&a.run_id, &a.ticket, &a.repo, round, &base, &wt, "", false);
+    let how = Some(true);
+    let h = handover::keep_made(
+        how, &a.run_id, &a.ticket, &a.repo, round, &base, &wt, "", false,
+    );
     if aside {
         handover::forget_round(&a.run_id);
     }
-    Ok(mine(Handed {
-        from_branch: Some(true),
-        ..h
-    }))
+    Ok(mine(h))
 }
 
 /// Makes the first of `left` the person's to work in; the older ones are
 /// kept beside it.
-fn theirs_now(a: &TakeoverAnswer, left: &[handover::Left]) -> Handed {
+fn theirs_now(a: &TakeoverAnswer, left: &[handover::Left], round: u32) -> Handed {
     for l in &left[1..] {
         handover::set_aside(&a.run_id, &a.ticket, &a.repo, l);
     }
-    handover::adopt(&a.run_id, &a.ticket, &a.repo, &left[0])
+    handover::adopt(&a.run_id, &a.ticket, &a.repo, &left[0], round)
 }
 
 // ── What Claude reads first ────────────────────────────────────────────

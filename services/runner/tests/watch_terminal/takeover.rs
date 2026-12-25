@@ -496,8 +496,14 @@ fn all_text(dir: &Path) -> String {
 /// without it, the branch opens beside it.
 #[test]
 fn a_copy_a_round_left_here_is_never_replaced() {
-    for went_on in [false, true] {
-        let f = fern(if went_on { "tk-left2" } else { "tk-left" }, EDIT);
+    for (name, went_on, round) in [
+        ("tk-left", false, 1),
+        ("tk-left2", true, 1),
+        ("tk-left3", false, 2),
+    ] {
+        let f = fern_with(name, EDIT, json!({"round": round}));
+        let now = json!({"round": round, "state": "stopped", "ended_at": ago(120)});
+        f.m.runs(json!([with(working(), now)]));
         let clone = f.m.home.join(".coderhelm/repos").join(REPO);
         let left = f.copy();
         std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
@@ -552,6 +558,16 @@ fn a_copy_a_round_left_here_is_never_replaced() {
         }
         let text = std::fs::read_to_string(left.join("only-here.ts")).unwrap_or_default();
         assert_eq!(text, "nowhere else\n", "the copy was replaced");
+        if !went_on {
+            // The copy of an earlier round isn't said to have this one's work.
+            let says = if round == 1 {
+                json!(false)
+            } else {
+                Value::Null
+            };
+            assert_eq!(f.asked("/takeover")[0]["from_branch"], says, "{round}");
+            assert_eq!(f.record()["from_branch"], says, "{round}");
+        }
         let c = f.started(0);
         let cwd = c.lines().next().unwrap();
         let folder = if went_on { "work/r1.2" } else { "work/r1" };
@@ -872,4 +888,22 @@ fn a_round_that_ended_meanwhile_leaves_the_branch() {
     answer(&mut t, "\r");
     t.ends();
     assert_eq!(f.asked("/handed").last().unwrap()["from_branch"], true);
+}
+
+/// The server refuses the second takeover, as the run went to somebody else
+/// meanwhile: its words are shown, and no copy is made.
+#[test]
+fn a_round_that_ended_and_a_run_that_is_gone_makes_no_copy() {
+    let no = json!({"refuse_from_branch": "Sam took this run over."});
+    let f = fern_with("tk-round-gone", EDIT, no);
+    let state = |s: &str| f.m.runs(json!([with(working(), json!({"state": s}))]));
+    state("running");
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.until("the run taken over", |_| f.took() == 1);
+    state("stopped");
+    let end = t.ends();
+    has(&end, "The round had ended.");
+    has(&end, "Sam took this run over.");
+    assert_eq!(f.took(), 2);
+    assert!(!f.copy().exists(), "a copy was made");
 }

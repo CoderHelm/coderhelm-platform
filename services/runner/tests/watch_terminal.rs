@@ -59,6 +59,7 @@ fn serve(answers: Vec<(&'static str, Value)>) -> (String, Seen) {
                         return;
                     }
                 };
+                let from_branch = body.contains("\"from_branch\":true");
                 kept.lock().unwrap().push((path.clone(), body));
                 let token = json!({
                     "access_token": "at", "expires_in": 900, "refresh_token": "rt2",
@@ -73,7 +74,14 @@ fn serve(answers: Vec<(&'static str, Value)>) -> (String, Seen) {
                         .find(|(p, _)| path.starts_with(p))
                         .map(|(_, v)| v.clone())
                 };
+                // A takeover the server refuses once the copy is to be made
+                // from the branch.
+                let no = a.as_ref().map(|a| a["refuse_from_branch"].clone());
+                let no = no.filter(|n| n.is_string() && from_branch);
                 let (code, a) = match a {
+                    Some(_) if no.is_some() => {
+                        ("409 Conflict", json!({"code": "invalid", "message": no}))
+                    }
                     Some(a) => ("200 OK", a),
                     None => (
                         "404 Not Found",

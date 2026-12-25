@@ -2040,13 +2040,18 @@ fn a_start_that_stopped_halfway_is_finished_once() {
 }
 
 /// Kept work of a taken-over run, as a round of `kind` saved it: `path` with
-/// `text`, started from main. Answers the branch and the work's key.
+/// `text`, started from its branch, or from main without one. Answers the branch and the work's key.
 async fn keeps(r: &Replay, kind: &str, path: &str, text: &str) -> (String, String) {
     use base64::Engine;
     let branch = r.row()["local_branch"].as_str().unwrap().to_string();
     let key = Tables::blob_key(TEAM, &r.run, 1, "checkpoint");
+    let base = {
+        let refs = &r.git.lock().unwrap().refs;
+        let of = refs.get(&format!("heads/{branch}"));
+        of.unwrap_or(&refs["heads/main"]).clone()
+    };
     let work = Accepted {
-        base_sha: r.git.lock().unwrap().refs["heads/main"].clone(),
+        base_sha: base,
         repo: "fernway/shop".into(),
         installation_id: 7,
         person_id: ANA.into(),
@@ -2119,7 +2124,7 @@ fn kept_work_of_a_persons_review_goes_on_the_branch_whole() {
             r.reach_the_code().await;
             let path = "src/cart/limit.ts";
             let theirs = "export const limit = 60;\nexport const asked = true;\n";
-            let (branch, key) = keeps(&r, kind, path, theirs).await;
+            let branch = r.row()["local_branch"].as_str().unwrap().to_string();
             {
                 let mut g = r.git.lock().unwrap();
                 let fix = "SHOP-42: Fix the failing checks";
@@ -2138,7 +2143,12 @@ fn kept_work_of_a_persons_review_goes_on_the_branch_whole() {
                 });
                 g.ci = Some("success");
             }
-            let _ = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+            let (_, key) = keeps(&r, kind, path, theirs).await;
+            let put = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+            assert_eq!(put, Ok(true), "{kind}: {}", r.story());
+            let there = r.git.lock().unwrap().read(&branch, path);
+            let fixed = "export const limit = 80;\n";
+            assert_eq!(there.as_deref(), Some(if whole { theirs } else { fixed }));
             let said = r.row()["local_carry_left_out"].clone();
             let said = said.as_str().unwrap_or("");
             assert_eq!(said.is_empty(), whole, "{kind}: {said}");
@@ -2146,33 +2156,30 @@ fn kept_work_of_a_persons_review_goes_on_the_branch_whole() {
     });
 }
 
-/// A worker that comes late: the run went back to CoderHelm while the work
-/// was made ready, and nothing is written on its branch any more.
+/// A worker that comes late: the run went back to CoderHelm, or its kept work
+/// was let go of, while that was made ready. Nothing is written on its branch
+/// any more.
 #[test]
 fn kept_work_that_comes_late_is_not_written() {
     use crate::passes::local_run::tick;
     deep(|| async {
-        let mut r = Replay::new().await;
-        r.reach_the_code().await;
-        let path = "src/cart/summary.ts";
-        let (branch, key) = keeps(&r, "initial", path, NOTED).await;
-        let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
-        for (state, kept) in [("running", key.as_str()), ("taken_over", "")] {
-            let sets = [
-                ("local_state", text(state)),
-                ("local_checkpoint", text(kept)),
-            ];
-            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
-            let on = ("fernway", "shop", branch.as_str());
-            let kind = RoundKind::Initial;
-            let put =
-                tick::carry_work(&r.state, &r.tables(), TEAM, 7, &r.run, &key, on, kind, true)
-                    .await;
-            assert_eq!(put, Ok(false), "{state}");
-            assert_ne!(
-                r.git.lock().unwrap().read(&branch, path).as_deref(),
-                Some(NOTED)
-            );
+        for (field, value) in [("local_state", "running"), ("local_checkpoint", "")] {
+            let mut r = Replay::new().await;
+            r.reach_the_code().await;
+            let path = "src/cart/summary.ts";
+            let (branch, key) = keeps(&r, "initial", path, NOTED).await;
+            let (store, row) = (r.aws.store.clone(), r.row());
+            r.git.lock().unwrap().at_commit = Some(Box::new(move || {
+                let mut row = row.as_object().unwrap().clone();
+                row.insert(field.into(), json!(value));
+                let row: Vec<_> = row.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                store.put("runs", &row);
+            }));
+            let put = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+            assert_eq!(r.row()[field], json!(value), "it changed on the way");
+            assert_eq!(put, Ok(false), "{field}");
+            let there = r.git.lock().unwrap().read(&branch, path);
+            assert_ne!(there.as_deref(), Some(NOTED), "{field}");
         }
     });
 }
