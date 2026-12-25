@@ -235,7 +235,8 @@ fn taken_over(api: &Api, dev: &str, j: &Journal) -> bool {
     if theirs.is_some_and(|mut h| crate::handover::note_whose(&mut h, &said)) {
         crate::handover::set_aside(&j.run_id, &j.ticket_key, &j.repo, &left);
     } else {
-        let h = crate::handover::adopt(&j.run_id, &j.ticket_key, &j.repo, &left);
+        // Sent back under this round's own number, which the server compares.
+        let h = crate::handover::adopt(&j.run_id, &j.ticket_key, &j.repo, &left, j.round);
         crate::handover::save(&crate::handover::Handed {
             taken_at: said.taken_at,
             ..h

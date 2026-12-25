@@ -325,7 +325,8 @@ pub fn let_go(r: &Remote, ticket: &str, run_id: &str) -> Result<String, String> 
 /// each time the ticket is opened here, so one that didn't arrive costs
 /// nothing. Answers the machine that keeps it when that is another one.
 fn holds(r: &Remote, run_id: &str) -> Option<String> {
-    let say = || handover::take(&r.api, &r.dev, run_id, true);
+    // The copy is here already: nothing is made from the branch now.
+    let say = || handover::take(&r.api, &r.dev, run_id, true, Some(false));
     let mut a = say();
     if matches!(a, Err(ApiError::Refused { status: 409, .. })) {
         // Another machine said the same in this moment: now it is known.
@@ -449,7 +450,9 @@ fn make_copy(a: &StartedWithMe, b: &Brief, c: &CloneGrant) -> Result<Handed, Str
             to
         }
     };
-    let h = handover::keep(
+    // No round worked in it.
+    let h = handover::keep_made(
+        Some(true),
         &a.run_id,
         &a.ticket,
         &b.repo,

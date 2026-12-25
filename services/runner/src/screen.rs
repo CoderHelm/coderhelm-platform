@@ -141,15 +141,35 @@ impl Screen {
             pipe: p[0],
             waker: Waker(Arc::new(AtomicI32::new(p[1]))),
         };
-        s.enter().then_some(s)
+        // What was typed before a question was there isn't its answer.
+        s.take(libc::TCSAFLUSH).then_some(s)
     }
 
     pub fn waker(&self) -> Waker {
         self.waker.clone()
     }
 
-    /// Takes the terminal (again).
+    /// Takes the terminal again after [`Screen::leave`]. Of what was typed
+    /// before the screen was there, only what leaves or moves counts
+    /// ([`still_meant`]).
     pub fn enter(&mut self) -> bool {
+        if !self.take(libc::TCSADRAIN) {
+            return false;
+        }
+        while matches!(self.ready(Duration::ZERO, false), Some((true, _))) && self.fill() {}
+        self.keys = still_meant(self.keys.make_contiguous());
+        true
+    }
+
+    /// The same after a program with keys of its own: what was typed was for
+    /// that one.
+    pub fn enter_anew(&mut self) -> bool {
+        self.keys.clear();
+        self.take(libc::TCSAFLUSH)
+    }
+
+    /// `when`: whether what is typed already is kept or dropped.
+    fn take(&mut self, when: libc::c_int) -> bool {
         // SAFETY: tcgetattr fills a zeroed termios from our terminal;
         // tcsetattr sets a changed copy, `restore` the saved one.
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
@@ -158,7 +178,10 @@ impl Screen {
         }
         *UP.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.fd, t));
         let raw = raw_of(t);
-        unsafe { libc::tcsetattr(self.fd, libc::TCSAFLUSH, &raw) };
+        // A resize in this moment interrupts it: then once more.
+        while unsafe { libc::tcsetattr(self.fd, when, &raw) } != 0
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {}
         self.shown.clear();
         self.size = (0, 0);
         self.titled.clear();
@@ -366,6 +389,46 @@ impl Drop for Screen {
     }
 }
 
+/// What counts of `typed`, which came before the screen it goes to: q,
+/// Ctrl-C, Esc and the arrows. Any other key could start or answer something
+/// the person didn't see yet.
+fn still_meant(typed: &[u8]) -> VecDeque<u8> {
+    let mut out = VecDeque::new();
+    let mut i = 0;
+    while let Some(&b) = typed.get(i) {
+        i += 1;
+        if b != 0x1b {
+            if matches!(b, b'q' | 3) {
+                out.push_back(b);
+            }
+            continue;
+        }
+        match typed.get(i) {
+            // Esc by itself, or the start of an arrow that is still coming.
+            None | Some(0x1b) => out.push_back(b),
+            Some(b'[' | b'O') => {
+                let from = i + 1;
+                let len = typed[from..].iter().position(|c| (0x40..=0x7e).contains(c));
+                let end = len.map_or(typed.len(), |n| from + n + 1);
+                let code = &typed[from..end];
+                if matches!(code, [b'A'..=b'D']) {
+                    out.extend(&typed[i - 1..end]);
+                }
+                i = end;
+                // A paste goes with all that is in it.
+                if code == b"200~" {
+                    let rest = &typed[i..];
+                    let done = rest.windows(6).position(|w| w == b"\x1b[201~");
+                    i = done.map_or(typed.len(), |n| i + n + 6);
+                }
+            }
+            // A key pressed with Alt.
+            Some(_) => i += 1,
+        }
+    }
+    out
+}
+
 /// What to write to go from one screen to the next: each line that
 /// changed, then what is left below cleared.
 fn changes(was: &[String], now: &[String], rows: usize, s: &mut String) {
@@ -394,6 +457,21 @@ mod tests {
         // last row.
         changes(&l(&["a", "b", "c"]), &l(&["a"]), 2, &mut s);
         assert_eq!(s, "\x1b[2;1H\x1b[K");
+    }
+
+    #[test]
+    fn only_leaving_and_moving_count_from_before_the_screen() {
+        let left = |t: &[u8]| Vec::from(still_meant(t));
+        assert_eq!(left(b"xyq"), b"q");
+        assert_eq!(left(b"gt+s\r\n \t\x7f"), b"");
+        assert_eq!(left(b"x\x03"), b"\x03");
+        assert_eq!(left(b"y\x1b"), b"\x1b");
+        assert_eq!(left(b"\x1b[Ax\x1bOB\x1b\x1b[D"), b"\x1b[A\x1bOB\x1b\x1b[D");
+        // Another key's code, one with Alt, and one that isn't whole.
+        assert_eq!(left(b"\x1b[5~\x1b[1;5A\x1b[Hq"), b"q");
+        assert_eq!(left(b"\x1bqy\x1b[1"), b"");
+        assert_eq!(left(b"\x1b[200~q\x1b[Aq\x1b[201~q"), b"q");
+        assert_eq!(left(b"\x1b[200~quit"), b"");
     }
 
     #[test]
