@@ -399,6 +399,11 @@ pub struct RunnerSettings {
     /// ([`crate::own_mcp::with_older_server`]).
     #[serde(default)]
     pub owner_answers: bool,
+    /// The page shows what a repository's server would start before the
+    /// person says yes. Absent (an older server): the runner lists one as
+    /// before ([`crate::own_mcp::OwnServer::look`]).
+    #[serde(default)]
+    pub shows_mcp: bool,
     /// Servers on before the defaults changed
     /// ([`crate::machines::PersonSettings::mcp_were_on`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

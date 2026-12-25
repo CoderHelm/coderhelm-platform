@@ -144,10 +144,11 @@ pub async fn runner_whose(
         Err(e) => return unavailable("Run not read", e),
     };
     let rec = RunRecord::from_item(&item);
-    let by = item
-        .get("local_taken_over_by")
-        .and_then(|v| v.as_s().ok())
-        .map_or("", |v| v.as_str());
+    let text = |k: &str| {
+        let v = item.get(k).and_then(|v| v.as_s().ok());
+        v.map_or("", |v| v.as_str())
+    };
+    let by = text("local_taken_over_by");
     let mine = by == c.device.person_id;
     let taken = rec.state == Some(LocalState::TakenOver);
     let (whose, message) = if over(&rec.status) {
@@ -169,6 +170,9 @@ pub async fn runner_whose(
         message: message.into(),
         ..Default::default()
     };
+    if mine && matches!(whose, "yours" | "ended") {
+        answer.taken_at = text("local_taken_over_at").into();
+    }
     if whose == "yours" {
         let device = Some(c.device.device_id.as_str());
         (answer.push_to, answer.no_push) =
@@ -346,6 +350,12 @@ pub async fn handed(
             "This run isn't taken over by you now, so there is nothing to hand back.",
         );
     }
+    if req.kind == HandedKind::Stays {
+        // The machine's words, on one line, as long as the page shows.
+        let why = req.note.split_whitespace().collect::<Vec<_>>().join(" ");
+        let why: String = why.chars().filter(|c| !c.is_control()).take(240).collect();
+        return not_taken(&state, &team_id, &rec, &why, Vec::new()).await;
+    }
     if req.kind == HandedKind::Copy
         && field(&state, &team_id, &run_id, "local_handed_device").await != c.device.device_id
     {
@@ -479,7 +489,7 @@ pub async fn handed(
         }
         let name = match req.kind {
             HandedKind::Copy => "handed-copy",
-            HandedKind::GiveBack => "given-back",
+            HandedKind::GiveBack | HandedKind::Stays => "given-back",
         };
         key = Tables::blob_key(&team_id, &run_id, req.round, name);
         let kept = Accepted {
@@ -519,7 +529,7 @@ pub async fn handed(
                 message: "CoderHelm has the work so far; the copy is yours.".into(),
             })
         }
-        HandedKind::GiveBack => {
+        HandedKind::GiveBack | HandedKind::Stays => {
             if over(&rec.status) {
                 let why = "This run has ended, so there is nothing to give back. Nothing was removed: your work is still in the copy";
                 return not_taken(&state, &team_id, &rec, why, vec![push(why.into())]).await;
@@ -820,24 +830,41 @@ pub async fn give_back(
 
 /// The runs among `handed` (the copies a machine keeps) the person gave
 /// back on the run page: the poll's `give_back`. Each request is told once,
-/// so a machine that can't answer it isn't asked at every poll.
+/// so a machine that can't answer it isn't asked at every poll. Leaves in
+/// `handed` the runs that can still be given back to this machine: the poll
+/// looks at the others only once.
 pub async fn asked_back(
     state: &AppState,
     team: &str,
     device: &str,
-    handed: &[String],
+    handed: &mut Vec<String>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    for run in handed.iter().take(10) {
-        let at = field(state, team, run, "local_give_back_at").await;
-        if at.is_empty() || field(state, team, run, "local_handed_device").await != device {
+    let mut left = Vec::new();
+    for run in handed.drain(..).take(10) {
+        let Ok(item) = item(state, team, &run).await else {
+            left.push(run);
+            continue;
+        };
+        let text = |k: &str| item.get(k).and_then(|v| v.as_s().ok().cloned());
+        if text("local_handed_device").as_deref() != Some(device) {
             continue;
         }
-        let told = [("local_give_back_at", s("")), (ASKED, s(&at))];
-        match tables(state).set_run(team, run, &told).await {
-            Ok(()) => out.push(run.clone()),
-            Err(e) => tracing::warn!(run, error = %e, "A give-back's request wasn't kept as told"),
+        let at = text("local_give_back_at").unwrap_or_default();
+        if !at.is_empty() {
+            let told = [("local_give_back_at", s("")), (ASKED, s(&at))];
+            match tables(state).set_run(team, &run, &told).await {
+                Ok(()) => out.push(run.clone()),
+                Err(e) => {
+                    tracing::warn!(run, error = %e, "A give-back's request wasn't kept as told")
+                }
+            }
+        }
+        let rec = RunRecord::from_item(&item);
+        if rec.state == Some(LocalState::TakenOver) && !over(&rec.status) {
+            left.push(run);
         }
     }
+    *handed = left;
     out
 }

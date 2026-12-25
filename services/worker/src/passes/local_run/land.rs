@@ -778,7 +778,11 @@ pub(crate) async fn run(state: &WorkerState, mut m: LandMessage) -> Result<(), B
             .set_run(
                 team,
                 run_id,
-                &[("local_state", s(state_str(LocalState::CheckFailed)))],
+                &[
+                    ("local_state", s(state_str(LocalState::CheckFailed))),
+                    // Whenever it moves, the cloud goes on from this work.
+                    ("local_checkpoint", s(&m.upload_key)),
+                ],
             )
             .await;
         super::notice(
@@ -800,7 +804,7 @@ pub(crate) async fn run(state: &WorkerState, mut m: LandMessage) -> Result<(), B
                 crate::passes::add_progress_note(state, team, run_id, &line).await;
             }
         }
-        super::tick::to_cloud(state, team, run_id, RouteReason::RunnerNotReady, Some(&m)).await;
+        super::tick::to_cloud_after(state, &m).await;
     }
     Ok(())
 }

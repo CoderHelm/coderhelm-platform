@@ -1930,20 +1930,37 @@ pub async fn orchestrate_ticket(
                     }
                     // It ends instead, and its ticket hears why once.
                     local_run::assignee::settle(state, &mut msg).await;
-                    match create_run_record(state, &msg, &run_id, RecordDetail::Minimal).await {
-                        Ok(()) => {
-                            let stop = common::run_ending::Stopped {
-                                reason: common::run_ending::Stop::Guard {
-                                    why: RUNS_UNREAD.into(),
-                                },
-                                tried: common::run_ending::Tried::default(),
-                            };
-                            stop_run(state, &msg, &run_id, RUNS_UNREAD, stop, &usage, 0).await;
+                    let mut wrote =
+                        create_run_record(state, &msg, &run_id, RecordDetail::Unstarted).await;
+                    if let Err(e) = &wrote {
+                        // Cancelled while it waited, or it runs: not this
+                        // message's to end, and nothing to tell.
+                        if record_is_there(&**e) {
+                            info!(
+                                run_id,
+                                "Not started and not ended: its run went on or was ended"
+                            );
+                            return Ok(());
                         }
-                        Err(e) => {
-                            warn!(run_id, error = %common::run_fail::error_text(&*e), "Run record write failed");
-                            notify_ticket_failed(state, &msg, &run_id, RUNS_UNREAD).await;
-                        }
+                        warn!(run_id, error = %common::run_fail::error_text(&**e), "Run record write failed");
+                        wrote =
+                            create_run_record(state, &msg, &run_id, RecordDetail::Minimal).await;
+                    }
+                    let ours = match &wrote {
+                        Ok(()) => true,
+                        Err(e) => record_is_there(&**e) && still_queued(state, &msg, &run_id).await,
+                    };
+                    if ours {
+                        let stop = common::run_ending::Stopped {
+                            reason: common::run_ending::Stop::Guard {
+                                why: RUNS_UNREAD.into(),
+                            },
+                            tried: common::run_ending::Tried::default(),
+                        };
+                        stop_run(state, &msg, &run_id, RUNS_UNREAD, stop, &usage, 0).await;
+                    } else if !run_record_exists(state, &msg.team_id, &run_id).await {
+                        // No record to fail: the ticket still hears why.
+                        notify_ticket_failed(state, &msg, &run_id, RUNS_UNREAD).await;
                     }
                     release_ticket_lock(state, &msg.team_id, &msg.ticket_id).await;
                     return Ok(());
@@ -11293,9 +11310,39 @@ fn panic_reason(p: &(dyn std::any::Any + Send)) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecordDetail {
     Full,
+    /// The same for a run that ends before it starts: written only while
+    /// there is no record, or the one its start left is still queued.
+    Unstarted,
     /// No ticket body or images: written when the full record was refused,
-    /// so a run that can't start still has a record that says why.
+    /// so a run that can't start still has a record that says why. Never
+    /// over a record that is there: that one has the ticket's text.
     Minimal,
+}
+
+/// Whether a run's record wasn't written because one it may not replace is
+/// there ([`RecordDetail::Unstarted`], [`RecordDetail::Minimal`]).
+fn record_is_there(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    use aws_sdk_dynamodb::{error::SdkError, operation::put_item::PutItemError};
+    e.downcast_ref::<SdkError<PutItemError>>()
+        .is_some_and(common::run_fail::is_condition_failed)
+}
+
+/// Whether the run's record is still the one its start left.
+async fn still_queued(state: &WorkerState, msg: &TicketMessage, run_id: &str) -> bool {
+    let read = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(run_id))
+        .projection_expression("#s")
+        .expression_attribute_names("#s", "status")
+        .consistent_read(true)
+        .send()
+        .await;
+    let item = read.ok().and_then(|o| o.item);
+    item.and_then(|i| i.get("status")?.as_s().ok().cloned())
+        .is_some_and(|s| s == common::run_status::QUEUED)
 }
 
 /// The reason a run that could not start gives, in plain words, with the
@@ -11330,7 +11377,7 @@ async fn create_run_record(
     run_id: &str,
     detail: RecordDetail,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let full = detail == RecordDetail::Full;
+    let full = detail != RecordDetail::Minimal;
     let now = chrono::Utc::now().to_rfc3339();
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
     let mut put = state
@@ -11385,6 +11432,14 @@ async fn create_run_record(
         )
         .item("created_at", attr_s(&now))
         .item("updated_at", attr_s(&now));
+    put = match detail {
+        RecordDetail::Full => put,
+        RecordDetail::Unstarted => put
+            .condition_expression("attribute_not_exists(run_id) OR #s = :queued")
+            .expression_attribute_names("#s", "status")
+            .expression_attribute_values(":queued", attr_s(common::run_status::QUEUED)),
+        RecordDetail::Minimal => put.condition_expression("attribute_not_exists(run_id)"),
+    };
     for (k, v) in common::start_work::run_fields(msg) {
         put = put.item(k, attr_s(&v));
     }

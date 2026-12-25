@@ -2207,8 +2207,28 @@ fn a_fix_round_that_waited_goes_to_the_cloud_with_its_message() {
             let key = Tables::blob_key(TEAM, &r.run, 2, "message");
             r.tables().put_blob(&key, &message).await.unwrap();
             r.taken = r.aws.store.sent().len();
-            let why = RouteReason::RunnerNotReady;
-            tick::to_cloud(&r.state, TEAM, &r.run, why, None).await;
+            let moves = || common::local_runs::TickMessage {
+                tick: common::local_runs::Tick::ToCloud {
+                    reason: RouteReason::RunnerNotReady.as_str().into(),
+                },
+                ..r.given()
+            };
+            // The round can't be read: nothing moves, and it is tried again.
+            r.aws.store.fail_reads("settings", TEAM);
+            tick::run(&r.state, moves()).await.unwrap();
+            r.aws.store.works_again();
+            let queued = r.aws.store.sent()[r.taken..].to_vec();
+            let again: Vec<Value> = queued
+                .iter()
+                .filter_map(|b| serde_json::from_str(b).ok())
+                .collect();
+            assert_eq!(again.len(), 1, "{kind}: {again:?}");
+            assert_eq!(again[0]["tick"]["what"], json!("to_cloud"), "{kind}");
+            assert_eq!(r.row()["executor"], json!("local"), "{kind}");
+            let work = r.tables().work(TEAM, ANA, &r.run).await.unwrap();
+            assert_eq!(work.map(|w| w.round), Some(2), "{kind}");
+
+            tick::run(&r.state, moves()).await.unwrap();
             let sent = r.aws.store.sent()[r.taken..]
                 .iter()
                 .filter(|b| match serde_json::from_str(b) {
@@ -2221,6 +2241,394 @@ fn a_fix_round_that_waited_goes_to_the_cloud_with_its_message() {
             assert_eq!(r.steps_queued(), 0, "{kind}: {}", r.whole_story());
             assert_eq!(r.row()["local_round"], json!(2), "{kind}");
         }
+    });
+}
+
+impl Replay {
+    /// The first round landed and its pull request is open: a reviewer's
+    /// comment `id` is routed as a round of its own.
+    async fn a_comment_is_routed(&self, id: u64) -> crate::passes::local_run::fix_route::Routed {
+        use crate::passes::local_run::{fix_brief::FixSource, fix_route};
+        let secrets = &self.state.secrets;
+        let github = crate::clients::github::GitHubClient::new(
+            &secrets.github_app_id,
+            &secrets.github_private_key,
+            7,
+            &self.state.http,
+        )
+        .unwrap();
+        let src = FixSource {
+            text: "Say it shorter.".into(),
+            review_id: id,
+            ..Default::default()
+        };
+        fix_route::route_round(
+            &self.state,
+            &github,
+            &self.ticket(Some(ANA)),
+            &self.run,
+            self.row()["local_branch"].as_str().unwrap(),
+            common::local_runs::api::run::RoundKind::HumanReview,
+            src,
+            Vec::new(),
+            "bo-lindqvist",
+            &WorkerMessage::Feedback(comment_on(self, id)),
+        )
+        .await
+    }
+
+    async fn first_round_landed() -> Replay {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        r.tables().delete_work(TEAM, ANA, &r.run).await.unwrap();
+        let sets = [
+            ("status", text("awaiting_ci")),
+            ("local_state", text("pushed")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        r.taken = r.aws.store.sent().len();
+        r
+    }
+}
+
+impl Replay {
+    fn moves(&self) -> common::local_runs::TickMessage {
+        common::local_runs::TickMessage {
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::RunnerNotReady.as_str().into(),
+            },
+            ..self.given()
+        }
+    }
+
+    /// The first round's work is finished but not landed: Ana's machine has
+    /// the round that checks it again, and went to sleep long ago. The look
+    /// that finds that out.
+    async fn sleeps_over_the_checks(&mut self) -> common::local_runs::TickMessage {
+        self.sleeps_over_the_checks_of(RoundKind::Initial).await
+    }
+
+    async fn sleeps_over_the_checks_of(
+        &mut self,
+        kind: RoundKind,
+    ) -> common::local_runs::TickMessage {
+        use base64::Engine;
+        self.reach_the_code().await;
+        let t = self.tables();
+        let brief = self.brief(1).await.unwrap();
+        let first = self.landing();
+        let work = Accepted {
+            base_sha: brief.base_sha.clone(),
+            repo: "fernway/shop".into(),
+            installation_id: 7,
+            person_id: ANA.into(),
+            commits: vec![AcceptedCommit {
+                message: "Show the gift note in the cart summary".into(),
+                files: vec![FileChange {
+                    path: "src/cart/summary.ts".into(),
+                    mode: crate::clients::git_mode::FILE.into(),
+                    content_b64: Some(base64::engine::general_purpose::STANDARD.encode(NOTED)),
+                }],
+            }],
+            recheck: None,
+            lockfiles: Default::default(),
+        };
+        t.put_blob(&first.upload_key, &work).await.unwrap();
+        let key = Tables::blob_key(TEAM, &self.run, 2, "first-landing");
+        t.put_blob(&key, &first).await.unwrap();
+        let mut waits = t.work(TEAM, ANA, &self.run).await.unwrap().unwrap();
+        (waits.round, waits.kind, waits.state) = (2, Some(kind), "claimed".into());
+        t.put_work(&waits).await.unwrap();
+        let long_ago = chrono::Utc::now().timestamp() - 7200;
+        let lease = t
+            .claim_lease(TEAM, &self.run, "device:mbp", 2, kind, long_ago, &[])
+            .await
+            .unwrap()
+            .expect("the machine takes the round");
+        self.taken = self.aws.store.sent().len();
+        common::local_runs::TickMessage {
+            round: 2,
+            tick: common::local_runs::Tick::Check { epoch: lease.epoch },
+            ..self.given()
+        }
+    }
+
+    /// The landings queued since `taken`.
+    fn landings_queued(&self) -> Vec<LandMessage> {
+        self.aws.store.sent()[self.taken..]
+            .iter()
+            .filter_map(|b| match serde_json::from_str(b) {
+                Ok(WorkerMessage::LocalLand(m)) => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The finished work lands once, and the run never went to the cloud.
+    async fn only_lands(&self, kind: RoundKind) {
+        let what = format!("{kind:?}: {}", self.whole_story());
+        let lands = self.landings_queued();
+        let sent = self.aws.store.sent().len() - self.taken;
+        assert_eq!((lands.len(), sent), (1, 1), "{what}");
+        assert_eq!(self.row()["executor"], json!("local"), "{what}");
+        let rec = self.tables().run_local(TEAM, &self.run).await.unwrap();
+        let rec = rec.unwrap();
+        assert!(
+            crate::passes::local_run::land::current(&rec, &lands[0]),
+            "{what}: the landing isn't refused"
+        );
+    }
+
+    /// The ticks queued since `taken`.
+    fn ticks_queued(&self) -> Vec<common::local_runs::TickMessage> {
+        self.aws.store.sent()[self.taken..]
+            .iter()
+            .filter_map(|b| match serde_json::from_str(b) {
+                Ok(WorkerMessage::LocalTick(m)) => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// The machine slept over the checks of finished work, and that work can't
+/// be sent to land: the cloud goes on from it, whatever fails on the way.
+#[test]
+fn finished_work_that_could_not_be_sent_to_land_goes_on_in_the_cloud() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        for fails in ["the send", "the answer", "the move"] {
+            let mut r = Replay::new().await;
+            let look = r.sleeps_over_the_checks().await;
+            r.aws.store.refuse_sends("\"LocalLand\"");
+            match fails {
+                "the answer" => r.aws.store.lose_answer("checking"),
+                "the move" => r.aws.store.fail_updates_of("runs", "local_trust"),
+                _ => {}
+            }
+            tick::run(&r.state, look).await.unwrap();
+            if fails == "the move" {
+                r.aws.store.works_again();
+                let again = r.ticks_queued();
+                assert_eq!(again.len(), 1, "{again:?}");
+                assert_eq!(r.row()["executor"], json!("local"));
+                tick::run(&r.state, again[0].clone()).await.unwrap();
+            }
+            let what = format!("{fails}: {}", r.whole_story());
+            assert_eq!(r.row()["executor"], json!("cloud"), "{what}");
+            let landed = r.branch_file("src/cart/summary.ts");
+            assert_eq!(landed.as_deref(), Some(NOTED), "{what}");
+            assert_eq!(r.steps_queued(), 1, "{what}");
+        }
+    });
+}
+
+/// Two moves of one run at the same moment, both from what they read before
+/// either wrote: the finished work lands, and the other move stops.
+#[test]
+fn two_moves_at_once_land_finished_work_once() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        for kind in [RoundKind::Initial, RoundKind::CiFix] {
+            let mut r = Replay::new().await;
+            let look = r.sleeps_over_the_checks_of(kind).await;
+            let stop = r.aws.store.stop_update("checking");
+            let second = async {
+                stop.came.notified().await;
+                tick::run(&r.state, r.moves()).await.unwrap();
+                stop.go.notify_one();
+            };
+            let (first, ()) = tokio::join!(tick::run(&r.state, look), second);
+            first.unwrap();
+            r.only_lands(kind).await;
+        }
+    });
+}
+
+/// The worker went away right after it took finished work back: the same look
+/// comes again and finishes the move, and once more it finds nothing to do.
+#[test]
+fn a_look_that_comes_again_lands_the_work_it_took_back() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::{store::Write, Tick};
+    deep(|| async {
+        for kind in [RoundKind::Initial, RoundKind::CiFix] {
+            let mut r = Replay::new().await;
+            let look = r.sleeps_over_the_checks_of(kind).await;
+            let Tick::Check { epoch } = look.tick else {
+                panic!("{look:?}")
+            };
+            let now = chrono::Utc::now().timestamp();
+            let holder = "cloud:check-there:gone";
+            let sets = [("local_state", text("checking"))];
+            let t = r.tables();
+            let took = t.take_over(TEAM, &r.run, epoch, holder, now, &sets).await;
+            assert_eq!(took.unwrap(), Write::Done);
+            t.delete_work(TEAM, ANA, &r.run).await.unwrap();
+            for _ in 0..2 {
+                tick::run(&r.state, look.clone()).await.unwrap();
+                r.only_lands(kind).await;
+            }
+        }
+    });
+}
+
+/// A machine's work didn't land and the move after it fails: when the move
+/// is tried again, the cloud still goes on from that work.
+#[test]
+fn work_that_did_not_land_is_there_when_the_move_is_tried_again() {
+    use crate::passes::local_run::{land, tick};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let look = r.sleeps_over_the_checks().await;
+        let common::local_runs::Tick::Check { epoch } = look.tick else {
+            panic!("{look:?}")
+        };
+        // Its round's brief is gone, so it is refused.
+        let sent = LandMessage {
+            round: look.round,
+            epoch,
+            ..r.landing()
+        };
+        r.aws.store.fail_updates_of("runs", "route_reason");
+        land::run(&r.state, sent).await.unwrap();
+        r.aws.store.works_again();
+        assert_eq!(r.row()["executor"], json!("local"), "{}", r.whole_story());
+        let again = r.ticks_queued();
+        assert_eq!(again.len(), 1, "{again:?} {}", r.whole_story());
+        tick::run(&r.state, again[0].clone()).await.unwrap();
+        assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+        let landed = r.branch_file("src/cart/summary.ts");
+        assert_eq!(landed.as_deref(), Some(NOTED), "{}", r.whole_story());
+        assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
+    });
+}
+
+/// A look at a run that can't be read now comes again as it was, by the
+/// queue it came from when no other takes it.
+#[test]
+fn a_move_that_cannot_read_the_run_comes_again() {
+    use crate::passes::{comes_back, local_run::tick};
+    deep(|| async {
+        for (table, queue) in [("runs", true), ("settings", true), ("runs", false)] {
+            let mut r = Replay::new().await;
+            let check = r.sleeps_over_the_checks().await;
+            for m in [check, r.moves()] {
+                let what = format!("{table}, {queue}: {m:?}");
+                r.taken = r.aws.store.sent().len();
+                r.aws.store.fail_reads(table, TEAM);
+                let url = r.state.config.ticket_queue_url.clone();
+                if !queue {
+                    r.state.config.ticket_queue_url = String::new();
+                }
+                let (done, again) = comes_back::watched(tick::run(&r.state, m.clone())).await;
+                r.state.config.ticket_queue_url = url;
+                r.aws.store.works_again();
+                assert!(done.is_ok(), "{what}");
+                assert_eq!(again, !queue, "{what}");
+                let queued = r.ticks_queued();
+                let once = if queue { vec![m] } else { vec![] };
+                assert_eq!(queued, once, "{what}");
+                assert_eq!(r.row()["executor"], json!("local"), "{what}");
+            }
+        }
+    });
+}
+
+/// Ana took the round over that only checks her machine's work: a move
+/// decided before that leaves it with her.
+#[test]
+fn a_late_move_leaves_the_checks_their_person_took_over() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.sleeps_over_the_checks().await;
+        let taken = [("local_state", text("taken_over"))];
+        r.tables().set_run(TEAM, &r.run, &taken).await.unwrap();
+        let before = r.row();
+        tick::run(&r.state, r.moves()).await.unwrap();
+        assert_eq!(r.row(), before);
+        assert_eq!(r.aws.store.sent().len(), r.taken, "{}", r.whole_story());
+        let key = Tables::blob_key(TEAM, &r.run, 2, "first-landing");
+        let first: Option<LandMessage> = r.tables().blob(&key).await.unwrap();
+        assert!(first.is_some(), "the finished work still waits");
+    });
+}
+
+/// A comment that comes while the machine works on another round waits for
+/// the next one. When it can't be kept there it comes again, by the queue it
+/// came from when no other takes it.
+#[test]
+fn a_comment_that_could_not_wait_for_the_next_round_comes_again() {
+    use crate::passes::{comes_back, local_run::fix_route::Routed};
+    deep(|| async {
+        for (fails, refused) in [(false, false), (true, false), (true, true)] {
+            let mut r = Replay::first_round_landed().await;
+            let work = common::local_runs::store::Work {
+                team_id: TEAM.into(),
+                person_id: ANA.into(),
+                run_id: r.run.clone(),
+                round: 2,
+                state: "claimed".into(),
+                follow_up: true,
+                triggers: vec!["review:1".into()],
+                ..Default::default()
+            };
+            r.tables().put_work(&work).await.unwrap();
+            if fails {
+                r.aws.store.fail_updates_of("runs", "local_follow_next");
+            }
+            if refused {
+                r.state.config.feedback_queue_url = String::new();
+            }
+            let (routed, again) = comes_back::watched(r.a_comment_is_routed(9)).await;
+            let what = format!("fails {fails}, refused {refused}: {}", r.whole_story());
+            assert_eq!(routed, Routed::Busy, "{what}");
+            let kept = r.row()["local_follow_next"].to_string();
+            assert_eq!(kept.contains("Say it shorter."), !fails, "{what}");
+            let sent = reviews_sent(&r, r.taken);
+            let once: &[u64] = if fails && !refused { &[9] } else { &[] };
+            assert_eq!(sent, once, "{what}");
+            assert_eq!(again, refused, "{what}");
+        }
+    });
+}
+
+/// The run is taken over with a fix round that is only just being offered:
+/// it has the pull request's branch to be given back by, and the comment
+/// isn't kept a second time.
+#[test]
+fn a_run_taken_over_while_its_round_is_offered_has_its_branch() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.ready_machine().await;
+        let branch = r.row()["local_branch"].clone();
+        // The round is in the queue, and the run doesn't say so yet.
+        let stop = r.aws.store.stop_update("queued");
+        let person = async {
+            stop.came.notified().await;
+            let work = r.tables().work(TEAM, ANA, &r.run).await.unwrap().unwrap();
+            assert_eq!(work.round, 2);
+            r.tables().delete_work(TEAM, ANA, &r.run).await.unwrap();
+            let round = aws_sdk_dynamodb::types::AttributeValue::N("2".into());
+            let sets = [
+                ("local_state", text("taken_over")),
+                ("status", text("needs_input")),
+                ("local_round", round),
+                ("local_round_kind", text("human_review")),
+            ];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            stop.go.notify_one();
+        };
+        let (routed, ()) = tokio::join!(r.a_comment_is_routed(9), person);
+        assert_eq!(routed, Routed::Busy, "{}", r.whole_story());
+        let row = r.row();
+        assert_eq!(row["local_pr_branch"], branch, "{}", r.whole_story());
+        let kept = row["local_follow_next"].as_str().unwrap_or("");
+        assert!(!kept.contains("Say it shorter."), "{kept}");
+        assert_eq!(reviews_sent(&r, r.taken), Vec::<u64>::new());
     });
 }
 
@@ -3215,42 +3623,193 @@ fn a_persons_commit_stays_when_the_pull_request_opens() {
     });
 }
 
-/// A pull request that repeats another one's commits is held only while that
-/// one is open: once it is closed, the hold is gone from the description.
+/// A draft on the ticket's branch that repeats #42's commits, `asks` naming
+/// files a person has to look at, and GitHub as CoderHelm reads it.
+async fn repeats_42(asks: &[&str]) -> (Replay, crate::clients::github::GitHubClient) {
+    use crate::passes::stack;
+    let r = Replay::new().await;
+    let gh = crate::clients::github::GitHubClient::new(
+        &r.state.secrets.github_app_id,
+        &r.state.secrets.github_private_key,
+        7,
+        &r.state.http,
+    )
+    .unwrap();
+    let looks = stack::Dependency {
+        number: 42,
+        branch: "bo/labels".into(),
+        unresolved: asks.iter().map(|f| f.to_string()).collect(),
+        ..Default::default()
+    };
+    let body = "## Summary\n\nThe gift note.".to_string();
+    {
+        let mut g = r.git.lock().unwrap();
+        g.somebody_writes("coderhelm/shop-42", "src/cart/summary.ts", NOTED);
+        g.pull = Some(crate::replay_git::Pull {
+            body: stack::put_section(&body, &looks.section()),
+            draft: true,
+            ..pull("Show the gift note", "coderhelm/shop-42", false)
+        });
+    }
+    // #42 was pushed over and this one couldn't be rebuilt on it.
+    let repeated = stack::Dependency {
+        not_stacked: true,
+        unresolved: vec![],
+        ..looks
+    };
+    stack::note_pr(&gh, "fernway", "shop", 1, &repeated).await;
+    (r, gh)
+}
+
+/// The ready decision on that draft; its description afterwards.
+async fn decided(r: &Replay, gh: &crate::clients::github::GitHubClient) -> String {
+    use crate::passes::{ready, stack};
+    let ctx = ready::Ctx::new(&r.state, gh, TEAM, "fernway", "shop", 1);
+    Box::pin(ready::settle(&ctx)).await;
+    let now = r.git.lock().unwrap().pull.clone().unwrap();
+    let held = stack::hold(&now.body).is_some();
+    assert!(now.draft || !held, "held and marked ready: {}", now.body);
+    now.body
+}
+
+/// #42 as GitHub answers it.
+fn pull_42(state: &str, merged: bool, branch: &str) -> Option<Value> {
+    Some(json!({"number": 42, "state": state, "merged": merged, "head": {"ref": branch}}))
+}
+
+/// A pull request that repeats another one's commits is held while that one
+/// is open, can't be read, or has the branch this one is based on. Then the
+/// hold goes: with no word when the other merged, and with a line when it
+/// was closed, as its commits are then only here.
 #[test]
 fn a_hold_ends_with_the_pull_request_it_waits_for() {
     use crate::passes::stack;
     deep(|| async {
-        let r = Replay::new().await;
-        let dep = stack::Dependency {
-            number: 42,
-            branch: "bo/labels".into(),
-            not_stacked: true,
-            ..Default::default()
-        };
-        let body = stack::put_section("## Summary\n\nThe gift note.", &dep.section());
-        r.git.lock().unwrap().pull = Some(crate::replay_git::Pull {
-            body: body.clone(),
-            ..pull("Show the gift note", "coderhelm/shop-42", false)
-        });
-        let gh = crate::clients::github::GitHubClient::new(
-            &r.state.secrets.github_app_id,
-            &r.state.secrets.github_private_key,
-            1,
-            &r.state.http,
-        )
-        .unwrap();
-        // #42 can't be read: it may still be open.
-        let kept = stack::let_go(&gh, "fernway", "shop", 1, body.clone()).await;
-        assert_eq!(kept, body);
-        assert!(stack::hold(&kept).is_some());
-        r.git.lock().unwrap().closed = Some(42);
-        let now = stack::let_go(&gh, "fernway", "shop", 1, body).await;
-        assert_eq!(stack::hold(&now), None, "{now}");
-        let saved = r.git.lock().unwrap().pull.clone().unwrap().body;
-        assert!(!saved.contains("#42"), "{saved}");
-        assert!(saved.contains("The gift note."), "{saved}");
+        let line = "#42 was closed without merging; its commits are still in this pull request.";
+        for merged in [true, false] {
+            let (r, gh) = repeats_42(&[]).await;
+            for waits in [
+                None,
+                pull_42("open", false, "bo/labels"),
+                pull_42("closed", merged, "main"),
+            ] {
+                r.git.lock().unwrap().other = waits.clone();
+                let body = decided(&r, &gh).await;
+                assert!(stack::hold(&body).is_some(), "{waits:?}: {body}");
+            }
+            r.git.lock().unwrap().other = pull_42("closed", merged, "bo/labels");
+            let body = decided(&r, &gh).await;
+            assert_eq!(stack::hold(&body), None, "{merged}: {body}");
+            assert!(body.contains("The gift note."), "{body}");
+            assert_eq!(body.contains(line), !merged, "{body}");
+            assert!(!body.contains("## Repeats"), "{body}");
+        }
     });
+}
+
+/// Files a person has to look at stay named, and hold the pull request,
+/// after the other one was pushed over and after it merged.
+#[test]
+fn files_to_look_at_hold_whatever_the_other_becomes() {
+    use crate::passes::stack;
+    deep(|| async {
+        let (r, gh) = repeats_42(&["src/cart/labels.ts"]).await;
+        for state in ["open", "closed"] {
+            r.git.lock().unwrap().other = pull_42(state, state == "closed", "bo/labels");
+            let body = decided(&r, &gh).await;
+            assert!(stack::hold(&body).is_some(), "{state}: {body}");
+            assert!(body.contains("- `src/cart/labels.ts`"), "{state}: {body}");
+        }
+    });
+}
+
+/// `m` again and again while its ticket's runs can't be read, up to the last
+/// try, which isn't made.
+async fn waited(r: &Replay, mut m: TicketMessage) -> TicketMessage {
+    r.aws.store.fail_index("runs", "ticket-index");
+    while common::model_retry::requeue_delay(m.model_retries).is_some() {
+        let before = r.aws.store.sent().len();
+        r.step(m).await;
+        assert!(r.git.lock().unwrap().said.is_empty(), "told before the end");
+        let sent = r.aws.store.sent();
+        let WorkerMessage::Ticket(next) = serde_json::from_str(&sent[before]).unwrap() else {
+            panic!("not the ticket: {}", sent[before]);
+        };
+        m = next;
+    }
+    m
+}
+
+/// A ticket that can't start hears why once, after the last try.
+#[test]
+fn a_ticket_that_never_starts_is_told_once() {
+    deep(|| async {
+        let r = Replay::new().await;
+        let last = waited(&r, issue(&r)).await;
+        r.step(last).await;
+        let said = r.git.lock().unwrap().said.clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        let why = "couldn't check whether somebody is working on this ticket's run";
+        assert!(said[0].contains(why), "{said:?}");
+    });
+}
+
+/// The ticket as a GitHub issue.
+fn issue(r: &Replay) -> TicketMessage {
+    TicketMessage {
+        source: TicketSource::Github,
+        ticket_id: "GH-7".into(),
+        issue_number: 7,
+        ..r.ticket(None)
+    }
+}
+
+/// The record its start left for a run that hasn't begun.
+fn queued(r: &Replay, body: &str) {
+    let fields = [
+        ("team_id", json!(TEAM)),
+        ("run_id", json!(r.run)),
+        ("status", json!("queued")),
+        ("ticket_body", json!(body)),
+    ];
+    r.aws.store.put_new("runs", &fields);
+}
+
+/// A task in somebody's own words is written nowhere else: its text is still
+/// there when it couldn't start.
+#[test]
+fn a_task_that_never_starts_keeps_its_text() {
+    deep(|| async {
+        let r = Replay::new().await;
+        let m = TicketMessage {
+            source: TicketSource::Task,
+            ..r.ticket(None)
+        };
+        queued(&r, &m.body);
+        let last = waited(&r, m.clone()).await;
+        r.step(last).await;
+        assert_eq!(r.row()["status"], json!("failed"), "{}", r.whole_story());
+        assert_eq!(r.row()["ticket_body"], json!(m.body));
+    });
+}
+
+/// Somebody cancelled it, or it runs already, while it waited: it stays so
+/// and its ticket hears nothing.
+#[test]
+fn a_run_that_went_on_meanwhile_is_not_failed() {
+    for status in ["cancelled", "running"] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            queued(&r, "Its text");
+            let last = waited(&r, issue(&r)).await;
+            let now = [("status", text(status))];
+            r.tables().set_run(TEAM, &r.run, &now).await.unwrap();
+            r.step(last).await;
+            assert_eq!(r.row()["status"], json!(status), "{}", r.whole_story());
+            assert_eq!(r.row()["ticket_body"], json!("Its text"));
+            assert!(r.git.lock().unwrap().said.is_empty(), "the ticket was told");
+        });
+    }
 }
 
 /// The person's run is under another id of the same ticket, so only the
