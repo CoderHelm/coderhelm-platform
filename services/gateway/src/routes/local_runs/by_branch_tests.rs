@@ -410,7 +410,7 @@ const STARTED_AGAIN: &str = "started again in a new run";
 /// or the page asks: it never goes on beside the new one.
 #[tokio::test]
 async fn a_run_whose_ticket_was_started_again_is_not_given_back() {
-    for (run, how) in [("BYB60", Again::StartOver), ("BYB61", Again::Retry)] {
+    for (run, how) in [("BYB65", Again::StartOver), ("BYB66", Again::Retry)] {
         let o = Own::taken(run).await;
         let head = super::e2e::github().push(&o.branch, "", "Round the total");
         let_go_and_start_again(&o, how).await;
@@ -435,7 +435,7 @@ async fn a_run_whose_ticket_was_started_again_is_not_given_back() {
 /// writes.
 #[tokio::test]
 async fn a_ticket_started_again_during_the_give_back_stops_it() {
-    for (run, how) in [("BYB62", Again::StartOver), ("BYB63", Again::Retry)] {
+    for (run, how) in [("BYB67", Again::StartOver), ("BYB68", Again::Retry)] {
         let o = Own::taken(run).await;
         let head = super::e2e::github().push(&o.branch, "", "Round the total");
         let stop = o.f.store.stop_update(&head);
