@@ -99,6 +99,9 @@ struct Known {
     /// There is no copy here, and why none could be had.
     #[serde(default)]
     failed: String,
+    /// The run page's last press ([`OpenAsk::ask`]).
+    #[serde(default)]
+    ask: String,
 }
 
 fn known(run_id: &str) -> Known {
@@ -372,14 +375,14 @@ fn here(h: &Handed) -> CopyHere {
 }
 
 /// A run the page asked for that has no copy here: on its way, or why not,
-/// for an hour. `None` when there is nothing to say.
+/// for a day. `None` when there is nothing to say.
 fn without(run_id: &str) -> Option<CopyHere> {
     let k = known(run_id);
     let comes = file(run_id, "want").is_some_and(|p| p.exists())
         || coming(run_id)
         || seated(run_id).is_some();
     let said = file(run_id, "json").and_then(|p| age(&p));
-    if !comes && (k.why.is_none() || said.is_none_or(|a| a > 3600)) {
+    if !comes && (k.why.is_none() || said.is_none_or(|a| a > 86_400)) {
         return None;
     }
     Some(CopyHere {
@@ -391,6 +394,11 @@ fn without(run_id: &str) -> Option<CopyHere> {
         },
         why: k.why.filter(|_| !comes),
         failed: if comes { String::new() } else { k.failed },
+        no_copy: if !comes && handover::nothing_here(run_id) {
+            k.ask
+        } else {
+            String::new()
+        },
         ..Default::default()
     })
 }
@@ -665,16 +673,56 @@ fn yours_there(run_id: &str) -> Result<(), String> {
     }
 }
 
+/// `why` as the run page says it: read anywhere, so "this computer" is that
+/// one, and with one thing to do about it.
+fn for_the_page(why: &str) -> String {
+    use crate::give;
+    let why = why
+        .trim_end_matches(" Take it over again to try once more.")
+        .trim_end_matches(" Nothing was taken over.");
+    let has = |s: &str| why.contains(s);
+    let todo = if has(give::NOT_SIGNED_IN) {
+        "Sign in to GitHub on that computer, then open Claude again."
+    } else if has(give::NO_ACCESS) {
+        "Ask for access to that repository on GitHub, then open Claude again."
+    } else if has(give::OFFLINE) || has("CoderHelm can't be reached") {
+        "Check that computer's internet connection, then open Claude again."
+    } else if has(give::NO_GIT) {
+        "Install Git on that computer, then open Claude again."
+    } else if has("Claude Code isn't installed") {
+        "Then open Claude again."
+    } else if has("open in another terminal") {
+        "Go on in that one."
+    } else if has(crate::take_session::NO_CODE) {
+        "Give it back, and CoderHelm goes on with it."
+    } else if ["Try again", "Open it on", "open CoderHelm there"]
+        .iter()
+        .any(|s| has(s))
+        || has(NOT_HERE)
+    {
+        ""
+    } else {
+        "Open Claude again to try once more."
+    };
+    let why = why
+        .replace("This computer", "That computer")
+        .replace("this computer", "that computer")
+        .replace("This machine", "That computer")
+        .replace("this machine", "that computer")
+        .replace("from here now", "from there now")
+        .replace("started here", "started there");
+    format!("{why} {todo}").trim_end().to_string()
+}
+
 /// Why no window came for a run, for the page; in words when the run has no
 /// copy here either.
 fn could_not(run_id: &str, why: &str) {
     let none = theirs(run_id).is_none();
-    // The page has a button for that.
-    let why = why.trim_end_matches(" Take it over again to try once more.");
+    let why = for_the_page(why);
     remember(run_id, |k| {
         k.why = Some(NoWindow::Failed);
         k.failed = if none {
-            crate::style::clean(why).chars().take(500).collect()
+            crate::style::clean(&why).chars().take(500).collect()
         } else {
             String::new()
         };
@@ -755,11 +803,15 @@ pub fn asked(ask: &OpenAsk, windows_on: bool) {
         if ask.late {
             log::event("window_refused", &[("run", &ask.run_id)]);
         } else {
+            remember(&ask.run_id, |k| k.ask = ask.ask.clone());
             want(&ask.run_id, windows_on);
         }
         return;
     };
-    remember(&h.run_id, |k| k.pressed = true);
+    remember(&h.run_id, |k| {
+        k.pressed = true;
+        k.ask = ask.ask.clone();
+    });
     let why = if ask.late {
         Some(NoWindow::Late)
     } else if !windows_on {
@@ -1078,7 +1130,8 @@ mod tests {
     fn ask(run: &str) -> OpenAsk {
         OpenAsk {
             run_id: run.into(),
-            late: false,
+            ask: "2026-12-25T06:00:00Z".into(),
+            ..Default::default()
         }
     }
 
@@ -1322,7 +1375,7 @@ mod tests {
         );
         assert_eq!(
             c.failed,
-            "SHOP-9 is yours, but its copy couldn't be made. GitHub didn't let you in."
+            "SHOP-9 is yours, but its copy couldn't be made. GitHub didn't let you in. Open Claude again to try once more."
         );
         // The switch off keeps its own reason, and "Open Claude" opens it.
         asked(&ask("run_9"), false);
@@ -1332,6 +1385,19 @@ mod tests {
         home::write_private(&file("run_9", "press-open").unwrap(), b"").unwrap();
         tend();
         assert_eq!(runs_with("want"), ["run_9"]);
+        // Nothing of it is here: said back with the press it answers, not
+        // while a window is on its way, and not once anything is there.
+        let none = || named("run_9").unwrap().no_copy;
+        assert_eq!(none(), "");
+        could_not("run_9", "Git couldn't be started here.");
+        home::remove(&file("run_9", "want").unwrap());
+        assert_eq!(none(), ask("run_9").ask);
+        let left = home::work_dir().join("run_9.2");
+        std::fs::create_dir_all(&left).unwrap();
+        assert_eq!(none(), "", "an earlier copy is here");
+        std::fs::remove_dir(&left).unwrap();
+        assert_eq!(none(), ask("run_9").ask);
+        asked(&ask("run_9"), true);
         // A copy that is there says how it is, as any other.
         keep("run_9", "USER#priya");
         wanted("run_9", |_| panic!("a copy that is here is opened"));
@@ -1339,6 +1405,36 @@ mod tests {
         let c = named("run_9").unwrap();
         assert_eq!((c.step, c.failed.as_str()), (CopyStep::Opening, ""));
         done();
+    }
+
+    #[test]
+    fn the_page_reads_what_to_do_about_it() {
+        let repo = "larkspur/checkout";
+        for (why, says) in [
+            (
+                format!("{} for {repo}.", crate::give::NOT_SIGNED_IN),
+                "GitHub didn't accept that computer's git sign-in for larkspur/checkout. Sign in to GitHub on that computer, then open Claude again.",
+            ),
+            (
+                format!("{} {repo} on GitHub. Nothing was taken over.", crate::give::NO_ACCESS),
+                "That computer's git sign-in can't open larkspur/checkout on GitHub. Ask for access to that repository on GitHub, then open Claude again.",
+            ),
+            (
+                crate::give::OFFLINE.into(),
+                "GitHub can't be reached from there now. Check that computer's internet connection, then open Claude again.",
+            ),
+            (
+                crate::give::NO_GIT.into(),
+                "Git couldn't be started there. Install Git on that computer, then open Claude again.",
+            ),
+            (NO_ANSWER.into(), NO_ANSWER),
+            (
+                "The window with Claude didn't open.".into(),
+                "The window with Claude didn't open. Open Claude again to try once more.",
+            ),
+        ] {
+            assert_eq!(for_the_page(&why), says);
+        }
     }
 
     #[test]

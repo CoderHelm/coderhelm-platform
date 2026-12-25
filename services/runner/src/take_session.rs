@@ -756,6 +756,8 @@ fn waiting_page(
     v
 }
 
+pub const NO_CODE: &str = "It has no branch and no code yet.";
+
 /// The run's copy when no round works on it here: the one a round left
 /// behind, unless the run went on without it; else made from its branch, in
 /// the clone runs use. Nothing that is here already is touched.
@@ -818,7 +820,7 @@ fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
             give::fetch(&door, &at, &a.repo, &a.base_sha, &a.base_sha).map_err(why)?;
             a.base_sha.clone()
         }
-        None => return Err("It has no branch and no code yet.".into()),
+        None => return Err(NO_CODE.into()),
     };
     let mut aside = false;
     for (i, l) in left.iter().enumerate() {

@@ -351,6 +351,7 @@ pub(super) async fn as_it_is(
     rec: &RunRecord,
     item: &Item,
     person: &str,
+    no_copy: &str,
 ) -> Result<Option<String>, NotOn> {
     let failed = |e: String| NotOn::Said(unavailable("Branch not read for a give-back", e));
     let branch = match branch_of(&tables(state), team, rec, item).await {
@@ -373,7 +374,7 @@ pub(super) async fn as_it_is(
         head: &at,
         by: person,
     };
-    resume(state, team, &rec.run_id, &kept).await?;
+    resume(state, team, &rec.run_id, &kept, no_copy).await?;
     // Kept on the run: the sweep sends it when this one is lost.
     if let Err(e) = go_on(state, team, rec).await {
         tracing::warn!(run = %rec.run_id, error = %e, "A given-back run waits for the sweep to go on");
@@ -533,7 +534,7 @@ pub(super) async fn give_back(
         head: &pushed.head,
         by: person,
     };
-    if let Err(r) = resume(state, team, run, &kept).await {
+    if let Err(r) = resume(state, team, run, &kept, "").await {
         return r;
     }
     // Before the run goes on, so whatever writes next reads it.

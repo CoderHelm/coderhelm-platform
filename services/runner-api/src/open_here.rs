@@ -38,13 +38,17 @@ pub const ANSWERS_WITHIN_SECS: i64 = 180;
 pub const OFFLINE_SECS: i64 = 120;
 
 /// One press of the button, for the machine that has the copy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct OpenAsk {
     pub run_id: String,
     /// The press is older than [`OPEN_WITHIN_SECS`]: say it, open nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub late: bool,
+    /// Names this press. A machine that finds no copy says it back
+    /// ([`CopyHere::no_copy`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ask: String,
 }
 
 /// How a copy the person has is doing on its machine.
@@ -110,6 +114,10 @@ pub struct CopyHere {
     /// couldn't get one, in words for the person.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub failed: String,
+    /// The last press ([`OpenAsk::ask`]), while nothing of the run is on this
+    /// machine's disk and nothing of it is on its way there.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub no_copy: String,
     /// "Give it back" was pressed on the page while Claude was open: the
     /// answer is waited for in that window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -170,6 +178,10 @@ pub struct ClaudeHere {
     /// one, in words for the person.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub failed: String,
+    /// The machine looked and has nothing of the run: it can go back right
+    /// away, from its branch as it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_copy: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub back_asked: bool,
     /// Why the last "Give it back" from the page didn't go through, in words
@@ -215,6 +227,7 @@ mod tests {
         let a = OpenAsk {
             run_id: "run_1".into(),
             late: false,
+            ask: String::new(),
         };
         assert_eq!(
             serde_json::to_value(&a).unwrap(),

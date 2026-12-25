@@ -18,7 +18,7 @@ use runner_api::run::RoundKind;
 use serde_json::{json, Value};
 
 use super::handed_tests::{claimed, nothing, post, run_item, send, set};
-use super::tests::{bearer, claims, enrol, read, setup, PRIYA, REPO, SAM, TEAM};
+use super::tests::{bearer, beat, claims, enrol, poll, read, setup, PRIYA, REPO, SAM, TEAM};
 use super::{handed, tables};
 use crate::{fake_aws, AppState};
 
@@ -618,6 +618,127 @@ async fn an_unchanged_copy_during_an_update_says_so() {
     );
     let said = super::handed_tests::notes(&o.state, o.run).await;
     assert_eq!(said, [why]);
+}
+
+/// Her machine says that nothing of the run is on its disk: only then, and
+/// only as the answer to the last press, "Give it back" on the page goes on
+/// from the branch without asking that machine.
+#[tokio::test]
+async fn a_run_its_machine_has_nothing_of_goes_back_from_its_branch() {
+    use runner_api::open_here::*;
+    let o = Own::coding("BYB31").await;
+    super::e2e::github().push(&o.branch, "", "Add the tax");
+    o.take().await;
+    let mut able = beat();
+    able.can = vec![
+        runner_api::handed::CAN_HAND_OVER.into(),
+        CAN_OPEN_CLAUDE.into(),
+        CAN_GIVE_BACK_BY_BRANCH.into(),
+        CAN_OPEN_WITHOUT_COPY.into(),
+    ];
+    poll(&o.state, &o.tok, able.clone()).await;
+    let press = || async {
+        let c = claims(PRIYA, "member", None);
+        let r = super::open_here::open(State(o.state.clone()), Extension(c), Path(o.run.into()));
+        assert_eq!(r.await.status(), StatusCode::OK);
+    };
+    // The press reaches the machine, which finds nothing.
+    let told = || async {
+        press().await;
+        let (_, v) = poll(&o.state, &o.tok, able.clone()).await;
+        v["open"][0]["ask"].as_str().unwrap().to_string()
+    };
+    let says = |step: CopyStep, ask: &str| {
+        let mut b = able.clone();
+        b.copies = vec![CopyHere {
+            run_id: o.run.into(),
+            step,
+            why: Some(NoWindow::Failed),
+            failed: "GitHub can't be reached from there now.".into(),
+            no_copy: ask.into(),
+            ..Default::default()
+        }];
+        async move { poll(&o.state, &o.tok, b).await }
+    };
+    let look = || async {
+        let c = claims(PRIYA, "member", None);
+        let v = super::dash::run_view(&o.state, &c, TEAM, o.run).await;
+        serde_json::to_value(v.ok().unwrap()).unwrap()["claude"].clone()
+    };
+    let offered = || async { look().await["no_copy"] == true };
+    // Not offered, and pressed anyway it waits for the machine, as before.
+    let waits = || async {
+        assert!(!offered().await);
+        let (s, v) = o.page().await;
+        assert_ne!((s, &v["waiting_for"]), (StatusCode::OK, &json!("")), "{v}");
+        assert_eq!(o.started(), 0);
+        let run = run_item(&o.state, o.run).await;
+        assert_eq!(run["local_state"], "taken_over", "{run}");
+        set(&o.state, o.run, "local_give_back_at", "").await;
+    };
+
+    // In no list, or in the list without the press's name, as an older
+    // runner says it.
+    let first = told().await;
+    waits().await;
+    says(CopyStep::NotOpened, "").await;
+    waits().await;
+    // Another machine of hers says it: this run's copy was never there.
+    let (other, _, _) = enrol(&o.state, "Priya's Mac mini").await;
+    let mut b = able.clone();
+    b.copies = vec![CopyHere {
+        run_id: o.run.into(),
+        step: CopyStep::NotOpened,
+        no_copy: first.clone(),
+        ..Default::default()
+    }];
+    poll(&o.state, &other, b).await;
+    waits().await;
+    // An answer to another press, or while a window makes a copy.
+    says(CopyStep::NotOpened, "2026-01-02T03:04:05Z").await;
+    waits().await;
+    says(CopyStep::Opening, &first).await;
+    waits().await;
+    says(CopyStep::NotOpened, &first).await;
+    assert!(offered().await);
+    // Work of the round that only the server has.
+    let key = Tables::blob_key(TEAM, o.run, 1, "checkpoint");
+    set(&o.state, o.run, "local_checkpoint", &key).await;
+    waits().await;
+    let kept = super::open_here::KEPT_WORK;
+    assert_eq!(look().await["no_push"]["message"], kept);
+    assert_eq!(o.page().await.1["message"], kept);
+    set(&o.state, o.run, "local_checkpoint", "").await;
+    assert!(offered().await);
+    // Pressed again: the old answer counts no more, not even for a give-back
+    // that had read it already.
+    press().await;
+    waits().await;
+    let given = super::by_branch::Given::default();
+    let r = handed::resume(&o.state, TEAM, o.run, &given, &first).await;
+    assert_eq!(r.unwrap_err().status(), StatusCode::CONFLICT);
+
+    let ask = told().await;
+    says(CopyStep::NotOpened, &ask).await;
+    assert!(offered().await);
+    let (s, v) = o.page().await;
+    assert_eq!((s, &v["waiting_for"]), (StatusCode::OK, &json!("")), "{v}");
+    assert_eq!(o.started(), 1);
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_state"], "running", "{run}");
+    assert_eq!(run[given::BRANCH], json!(o.branch), "{run}");
+
+    // Taken over again: what the machine still says was about the takeover
+    // before, and answers nothing in this one.
+    set(&o.state, o.run, "status", "running").await;
+    set(&o.state, o.run, "executor", "local").await;
+    o.take().await;
+    set(&o.state, o.run, "local_handed_device", &o.device).await;
+    says(CopyStep::NotOpened, &ask).await;
+    assert!(!offered().await);
+    let (_, v) = o.page().await;
+    assert_eq!(v["waiting_for"], "Priya's MacBook", "{v}");
+    assert_eq!(o.started(), 1, "not again");
 }
 
 /// What the run page reads: the machine that keeps the copy by its name, and

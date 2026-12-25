@@ -47,6 +47,17 @@ fn keeping(run: &str) -> PollRequest {
     b
 }
 
+/// The poll's `open`, each press named, without its name.
+fn opens(v: &Value) -> Value {
+    let mut v = v["open"].clone();
+    for o in v.as_array_mut().unwrap() {
+        let o = o.as_object_mut().unwrap();
+        let ask = o.remove("ask").unwrap();
+        assert!(!ask.as_str().unwrap().is_empty());
+    }
+    v
+}
+
 async fn press_as(state: &State_, who: &str, role: &str, run: &str) -> (StatusCode, Value) {
     read(
         open_here::open(
@@ -124,7 +135,7 @@ async fn a_press_takes_the_run_and_asks_that_machine_once() {
     assert!(v.get("open").is_none(), "{v}");
 
     let (_, v) = poll(&state, &tok, keeping("RUNO1")).await;
-    assert_eq!(v["open"], json!([{"run_id": "RUNO1"}]), "the run only");
+    assert_eq!(opens(&v), json!([{"run_id": "RUNO1"}]), "the run only");
     let (_, v) = poll(&state, &tok, keeping("RUNO1")).await;
     assert!(v.get("open").is_none(), "told once: {v}");
 
@@ -153,7 +164,7 @@ async fn a_press_takes_the_run_and_asks_that_machine_once() {
     let v = page(&state, PRIYA, "RUNO1").await;
     assert_eq!(v["claude"]["step"], "opening", "{v}");
     let (_, v) = poll(&state, &tok, b).await;
-    assert_eq!(v["open"], json!([{"run_id": "RUNO1"}]));
+    assert_eq!(opens(&v), json!([{"run_id": "RUNO1"}]));
 
     let audit = f.store.items("settings", TEAM);
     assert!(
@@ -255,7 +266,7 @@ async fn a_late_press_is_said_and_never_opens() {
     assert_eq!(v["claude"]["step"], "not_opened", "{v}");
     assert_eq!(v["claude"]["why"], "late", "{v}");
     let (_, v) = poll(&state, &tok, keeping("RUNO4")).await;
-    assert_eq!(v["open"], json!([{"run_id": "RUNO4", "late": true}]));
+    assert_eq!(opens(&v), json!([{"run_id": "RUNO4", "late": true}]));
 }
 
 /// A run with no copy on its machine: the press waits on the machine's own
@@ -292,7 +303,7 @@ async fn a_machine_with_no_copy_is_asked_once_and_says_why_it_couldnt() {
     let (_, v) = poll(&state, &other, b.clone()).await;
     assert!(v.get("open").is_none(), "{v}");
     let (_, v) = poll(&state, &tok, b.clone()).await;
-    assert_eq!(v["open"], json!([{"run_id": "RUNO12"}]));
+    assert_eq!(opens(&v), json!([{"run_id": "RUNO12"}]));
     let (_, v) = poll(&state, &tok, b.clone()).await;
     assert!(v.get("open").is_none(), "told once: {v}");
     assert_eq!(step().await.0, "opening", "until the machine says more");

@@ -194,6 +194,16 @@ fn kept_in(kept: &str, team: &str, run: &str, round: u32) -> bool {
         .is_some_and(|dir| kept.starts_with(dir))
 }
 
+/// Whether the server keeps work of this round that isn't on the branch.
+pub(super) fn kept_here(
+    item: &HashMap<String, AttributeValue>,
+    team: &str,
+    rec: &RunRecord,
+) -> bool {
+    let kept = item.get("local_checkpoint").and_then(|v| v.as_s().ok());
+    kept.is_some_and(|k| kept_in(k, team, &rec.run_id, rec.round))
+}
+
 /// Whether the brief's round has a copy of more than one repository.
 pub(super) fn several(brief: &Brief) -> bool {
     brief.kind != RoundKind::Plan && !brief.parts.is_empty()
@@ -594,7 +604,7 @@ async fn give_back_unchanged(
         };
         return refuse("push_yourself", yours, page).await;
     }
-    match go_on_as_it_is(state, team, run, rec, &c.member).await {
+    match go_on_as_it_is(state, team, run, rec, &c.member, "").await {
         Ok(message) => ok(HandedAnswer {
             verdict: Verdict::Accepted,
             notes: Vec::new(),
@@ -624,14 +634,24 @@ impl From<Response> for NotOn {
 /// Ends the takeover, with the branch the work was pushed to kept on the run
 /// in the same write (none of it for a run that goes on as it is). What goes
 /// on with the run is the caller's to send.
+///
+/// `no_copy`: the press its machine answered with "nothing of it is here"
+/// ([`super::open_here::no_copy_there`]). The run goes back only while that
+/// is still the last press.
 pub(super) async fn resume(
     state: &AppState,
     team: &str,
     run_id: &str,
     given: &super::by_branch::Given<'_>,
+    no_copy: &str,
 ) -> Result<(), Response> {
+    let same_press = if no_copy.is_empty() {
+        "attribute_exists(run_id)"
+    } else {
+        "local_open_told = :told AND local_open_at = :e"
+    };
     // Only while still taken over: a second give-back finds it done.
-    let r = state
+    let q = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -641,7 +661,7 @@ pub(super) async fn resume(
             "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
         )
         .condition_expression(format!(
-            "local_state = :taken AND #s <> :merged AND {}",
+            "local_state = :taken AND #s <> :merged AND {} AND {same_press}",
             common::run_status::not_ended("#s")
         ))
         .ended_values()
@@ -660,20 +680,24 @@ pub(super) async fn resume(
         .expression_attribute_values(":gh", s(given.head))
         .expression_attribute_values(":gp", s(given.by))
         .expression_attribute_values(":gt", AttributeValue::N(super::now().to_string()))
-        .expression_attribute_values(":zero", AttributeValue::N("0".into()))
-        .send()
-        .await;
-    if let Err(e) = r {
+        .expression_attribute_values(":zero", AttributeValue::N("0".into()));
+    let q = if no_copy.is_empty() {
+        q
+    } else {
+        q.expression_attribute_values(":told", s(no_copy))
+    };
+    if let Err(e) = q.send().await {
         let done = matches!(
             e.as_service_error(),
             Some(aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(_))
         );
         return Err(if done {
-            fail(
-                StatusCode::CONFLICT,
-                ErrorCode::EpochMoved,
-                "This run was already given back, or it has ended.",
-            )
+            let why = if no_copy.is_empty() {
+                "This run was already given back, or it has ended."
+            } else {
+                "The run moved on just now. Look at it again and try once more."
+            };
+            fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, why)
         } else {
             unavailable(
                 "Run not given back",
@@ -692,12 +716,14 @@ async fn go_on_as_it_is(
     run_id: &str,
     rec: &RunRecord,
     member: &Claims,
+    no_copy: &str,
 ) -> Result<String, NotOn> {
     let actor = member.email.as_str();
     let stored = item(state, team, run_id)
         .await
         .map_err(|e| unavailable("Run not read for a give-back", e))?;
-    if let Some(branch) = super::by_branch::as_it_is(state, team, rec, &stored, &member.sub).await?
+    if let Some(branch) =
+        super::by_branch::as_it_is(state, team, rec, &stored, &member.sub, no_copy).await?
     {
         tables(state)
             .audit(team, actor, GIVEN_BACK, run_id, "from_branch")
@@ -706,7 +732,7 @@ async fn go_on_as_it_is(
             "Nothing changed in the copy; CoderHelm goes on from what is on `{branch}`."
         ));
     }
-    resume(state, team, run_id, &Default::default()).await?;
+    resume(state, team, run_id, &Default::default(), no_copy).await?;
     if let Err(e) = super::send_to_cloud(
         state,
         team,
@@ -772,8 +798,8 @@ pub async fn give_back(
         Ok(d) => d,
         Err(e) => return unavailable("Run's machine not read for a give-back", e),
     };
-    let had_copy = !device.is_empty();
-    let machine = if device.is_empty() {
+    let mut had_copy = !device.is_empty();
+    let mut machine = if device.is_empty() {
         None
     } else {
         match t.device(&team, &device).await {
@@ -781,6 +807,18 @@ pub async fn give_back(
             Err(e) => return unavailable("Machine not read for a give-back", e),
         }
     };
+    // Its own answer to the last press: nothing of the run is on its disk,
+    // so nothing waits for it.
+    let no_copy = match &machine {
+        Some(d) => match item(&state, &team, &run_id).await {
+            Ok(i) => super::open_here::no_copy_there(&i, d).unwrap_or_default(),
+            Err(e) => return unavailable("Run not read for a give-back", e),
+        },
+        None => String::new(),
+    };
+    if !no_copy.is_empty() {
+        (had_copy, machine) = (false, None);
+    }
     match machine.filter(|d| d.state == "active") {
         Some(d) => {
             // The machine keeps the copy: it sends it at its next poll.
@@ -814,14 +852,23 @@ pub async fn give_back(
             if had_copy || kept || more {
                 let why = if more {
                     "No machine can send this run's work now, and it is in several repositories, so CoderHelm can't go on from it. Nothing was removed. Close this run and start the ticket again."
+                } else if !no_copy.is_empty() {
+                    super::open_here::KEPT_WORK
                 } else {
                     "No machine can send this run's work now, so CoderHelm doesn't go on without it. The run stays yours. Take it over on another machine of yours and give it back from there: it goes on from what is on its branch."
                 };
                 crate::routes::ticket_comments::note(&state, &team, &run_id, why).await;
                 return fail(StatusCode::CONFLICT, ErrorCode::Invalid, why);
             }
-            match go_on_as_it_is(&state, &team, &run_id, &rec, &claims).await {
-                Ok(message) => ok(json!({ "waiting_for": "", "message": message })),
+            match go_on_as_it_is(&state, &team, &run_id, &rec, &claims, &no_copy).await {
+                Ok(message) => {
+                    let message = if no_copy.is_empty() {
+                        message
+                    } else {
+                        "CoderHelm goes on from the run's branch.".to_string()
+                    };
+                    ok(json!({ "waiting_for": "", "message": message }))
+                }
                 Err(NotOn::Updating) => {
                     let why = super::by_branch::UPDATING;
                     crate::routes::ticket_comments::note(&state, &team, &run_id, why).await;

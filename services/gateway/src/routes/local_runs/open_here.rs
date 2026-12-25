@@ -19,7 +19,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Extension;
 use common::local_runs::store::{Device, RunRecord, Tables, Write};
-use runner_api::handed::CAN_HAND_OVER;
+use runner_api::handed::{NoPush, CAN_HAND_OVER};
 use runner_api::machines::{Executor, LocalState};
 use runner_api::open_here::{
     CantOpen, ClaudeHere, CopyHere, CopyStep, GiveBackWay, NoWindow, OpenAsk, ANSWERS_WITHIN_SECS,
@@ -39,9 +39,10 @@ type Item = HashMap<String, AttributeValue>;
 /// empty once the machine was told.
 pub const OPEN_AT: &str = "local_open_at";
 
-/// When a machine that named no copy was asked to open the run, and how long
-/// the page waits for what it says to that.
-const TOLD_AT: &str = "local_open_told";
+/// When a machine was told of a press, in this takeover: the name of that
+/// press ([`OpenAsk::ask`]). And how long the page waits for what a machine
+/// that named no copy says to it.
+pub const TOLD_AT: &str = "local_open_told";
 const SAYS_WITHIN_SECS: i64 = 30;
 
 /// When the person took the run over.
@@ -53,6 +54,9 @@ const NEXT_FIELD: &str = "local_follow_next";
 
 /// The audit line for a window asked for.
 pub const ASKED_TO_OPEN: &str = "local_run_open_asked";
+
+/// Why a run its machine has nothing of doesn't go back.
+pub(super) const KEPT_WORK: &str = "You can't give it back from here: CoderHelm keeps half-done work of this run that isn't on its branch yet.";
 
 /// Presses a minute, per person.
 const PER_MINUTE: u64 = 10;
@@ -305,11 +309,13 @@ pub async fn asked_there(state: &AppState, d: &Device, copies: &[CopyHere]) -> V
         if !theirs(&item, d) || text(&item, OPEN_AT).is_empty() {
             continue;
         }
-        let told = [(OPEN_AT, s("")), (TOLD_AT, s(&rfc(now())))];
+        let ask = chrono::Utc::now().to_rfc3339();
+        let told = [(OPEN_AT, s("")), (TOLD_AT, s(&ask))];
         match t.set_run(&d.team_id, &run, &told).await {
             Ok(()) => out.push(OpenAsk {
                 run_id: run,
                 late: false,
+                ask,
             }),
             Err(e) => tracing::warn!(run, error = %e, "A press to open Claude wasn't kept as told"),
         }
@@ -326,6 +332,24 @@ fn theirs(item: &Item, d: &Device) -> bool {
         && !d.person_id.is_empty()
         && text(item, "local_taken_over_by") == d.person_id
         && text(item, "local_handed_device") == d.device_id
+}
+
+/// The press `d` answered with "nothing of the run is here", when that is
+/// what it says now, to the last press of this takeover. Not being in its
+/// list says nothing: that names ten, and a copy can be on its way.
+pub(super) fn no_copy_there(item: &Item, d: &Device) -> Option<String> {
+    let run = text(item, "run_id");
+    let told = text(item, TOLD_AT);
+    if !theirs(item, d)
+        || told.is_empty()
+        || cant(d, now()).is_some()
+        || !text(item, OPEN_AT).is_empty()
+        || asks(d).iter().any(|a| a.run == run)
+    {
+        return None;
+    }
+    let c = d.beat.as_ref()?.copies.iter().find(|c| c.run_id == run)?;
+    (c.step == CopyStep::NotOpened && c.no_copy == told).then_some(told)
 }
 
 /// How long ago `at` was, in seconds; `None` when nothing was asked.
@@ -351,13 +375,13 @@ pub async fn asked_open(state: &AppState, d: &Device, copies: &[CopyHere]) -> Ve
         if !theirs(&item, d) {
             continue;
         }
-        match tables(state)
-            .set_run(&d.team_id, run, &[(OPEN_AT, s(""))])
-            .await
-        {
+        let ask = chrono::Utc::now().to_rfc3339();
+        let told = [(OPEN_AT, s("")), (TOLD_AT, s(&ask))];
+        match tables(state).set_run(&d.team_id, run, &told).await {
             Ok(()) => out.push(OpenAsk {
                 run_id: run.clone(),
                 late: age > OPEN_WITHIN_SECS,
+                ask,
             }),
             Err(e) => tracing::warn!(run, error = %e, "A press to open Claude wasn't kept as told"),
         }
@@ -443,6 +467,7 @@ pub async fn view(
             step: None,
             why: None,
             failed: String::new(),
+            no_copy: false,
             back_asked: false,
             back_failed: String::new(),
             back_again: false,
@@ -465,6 +490,16 @@ pub async fn view(
             .await
             .err()
     };
+    // What the give-back itself refuses isn't offered.
+    let nothing_there = taken && no_copy_there(item, &d).is_some();
+    let no_push = match no_push {
+        None if nothing_there && super::handed::kept_here(item, team, rec) => Some(NoPush {
+            code: "kept_work".into(),
+            message: KEPT_WORK.into(),
+        }),
+        p => p,
+    };
+    let no_copy = nothing_there && no_push.as_ref().is_none_or(|w| w.code == "planning");
     let mut v = ClaudeHere {
         machine: d.machine_name.clone(),
         can_open: why_not.is_none(),
@@ -472,6 +507,7 @@ pub async fn view(
         step: None,
         why: None,
         failed: copy.as_ref().map(|c| c.failed.clone()).unwrap_or_default(),
+        no_copy,
         back_asked: copy.as_ref().is_some_and(|c| c.back_asked),
         back_failed: copy
             .as_ref()

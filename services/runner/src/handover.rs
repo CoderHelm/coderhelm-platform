@@ -179,6 +179,20 @@ pub fn folder_for(run_id: &str) -> Option<String> {
     names(run_id).find(|f| !recorded(f))
 }
 
+/// Whether nothing of `run_id` is on this machine: no copy of anybody's, no
+/// folder, no record, and no round that still works. What can't be looked at
+/// counts as something.
+pub fn nothing_here(run_id: &str) -> bool {
+    let work = home::work_dir();
+    let entry = crate::runs::find(&crate::runs::list(), run_id).unwrap_or_default();
+    !crate::take_session::works(&entry)
+        && names(run_id).all(|f| {
+            !recorded(&f)
+                && matches!(std::fs::symlink_metadata(work.join(f)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
 /// A name for a copy made now for a person: no record has it, and no folder.
 /// What is in a folder already may be nowhere else.
 pub fn free_folder(run_id: &str) -> Option<String> {

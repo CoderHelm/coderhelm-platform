@@ -1191,6 +1191,9 @@ async fn take_as_read(
             super::open_here::OPEN_AT,
             s(&on.open.map(|_| rfc(at)).unwrap_or_default()),
         ),
+        // What a machine said of an earlier takeover's press isn't an answer
+        // in this one.
+        (super::open_here::TOLD_AT, s("")),
         (super::handed::ASKED, s("")),
         // Theirs again before an earlier give-back went on.
         (common::local_runs::given::BRANCH, s("")),

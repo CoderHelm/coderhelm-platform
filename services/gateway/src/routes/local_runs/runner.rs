@@ -1344,6 +1344,7 @@ pub async fn poll(
     for c in &mut beat.copies {
         c.back_failed = c.back_failed.chars().take(500).collect();
         c.failed = c.failed.chars().take(500).collect();
+        c.no_copy = c.no_copy.chars().take(40).collect();
     }
     beat.suggestions.truncate(100);
     for sug in beat.suggestions.iter_mut() {
