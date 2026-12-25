@@ -183,7 +183,8 @@ impl Store {
     }
 
     /// The next `UpdateItem` that writes the string `value` is done, but its
-    /// caller hears of an error.
+    /// caller hears of an error. A `PutItem`'s caller hears of a server
+    /// error, so its client sends it again.
     #[allow(dead_code)]
     pub fn lose_answer(&self, value: &str) {
         *self.unanswered.lock().unwrap() = Some(value.to_string());
@@ -360,6 +361,12 @@ impl Store {
     #[allow(dead_code)]
     pub fn fail_updates_of_only(&self, table: &str, field: &str) {
         self.fail_reads(table, &format!("update only {field}"));
+    }
+
+    /// Makes every put of an item into `table` fail (a server error).
+    #[allow(dead_code)]
+    pub fn fail_items(&self, table: &str) {
+        self.fail_reads(table, "put");
     }
 
     /// Makes the queue refuse every message.
@@ -796,14 +803,18 @@ async fn handle(
             held.go.notified().await;
         }
     }
-    let unanswered = op == "UpdateItem"
+    let sets = match op {
+        "UpdateItem" => &req["ExpressionAttributeValues"],
+        "PutItem" => &req["Item"],
+        _ => &Value::Null,
+    };
+    let unanswered = !sets.is_null()
         && store
             .unanswered
             .lock()
             .unwrap()
             .take_if(|v| {
-                req["ExpressionAttributeValues"]
-                    .as_object()
+                sets.as_object()
                     .is_some_and(|o| o.values().any(|x| writes(x, v)))
             })
             .is_some();
@@ -837,6 +848,7 @@ async fn handle(
         other => store.unsupported(format!("service {other}")),
     }));
     match result {
+        Ok(_) if unanswered && op == "PutItem" => internal_error(),
         Ok(_) if unanswered => error("ValidationException", "stand-in lost the answer"),
         Ok(r) => r,
         Err(p) => {
@@ -1410,7 +1422,9 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
         }
         "PutItem" | "DeleteItem" | "UpdateItem" => {
             let kind = &op[..op.len() - 4];
-            if kind == "Update" && store.update_fails(req) {
+            if (kind == "Update" && store.update_fails(req))
+                || (kind == "Put" && store.read_fails(&table, Some("put")))
+            {
                 return internal_error();
             }
             let rows = tables.entry(table).or_default();

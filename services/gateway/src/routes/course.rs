@@ -2518,7 +2518,13 @@ pub async fn accept_value(
                 Ok(Json(r)) => Ok(
                     json!({"done": true, "result": r, "message": format!("The run for {ticket} was asked to try again.")}),
                 ),
-                Err(code) => Err(refuse(code, "The run couldn't be retried.")),
+                Err(no) => {
+                    let why = no.why.as_deref();
+                    Err(refuse(
+                        no.status,
+                        why.unwrap_or("The run couldn't be retried."),
+                    ))
+                }
             }
         }
         Accept::Fix { repo, number, .. } => {

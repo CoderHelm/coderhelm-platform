@@ -357,6 +357,7 @@ mod tests {
             // A new run: the one step settles who it is for.
             route_from: None,
             started_by: None,
+            recorded: false,
             origin: None,
         });
         let json = serde_json::to_string(&msg).unwrap();

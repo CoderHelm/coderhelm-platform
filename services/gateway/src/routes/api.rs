@@ -1,5 +1,5 @@
 use axum::extract::Query;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::{extract::State, http::StatusCode, Extension, Json};
 use common::run_ending::EndWrite;
 use serde_json::{json, Value};
@@ -2913,6 +2913,66 @@ pub(crate) const RETRIED_FROM: [&str; 7] = [
     "closed",
 ];
 
+/// Why Retry or Start over started nothing, with a sentence for the person
+/// who pressed it.
+#[derive(Debug)]
+pub struct NotStarted {
+    pub status: StatusCode,
+    pub why: Option<String>,
+    /// The run of the ticket to go to instead.
+    pub run_id: Option<String>,
+}
+
+impl NotStarted {
+    fn because(why: impl Into<String>) -> NotStarted {
+        NotStarted {
+            status: StatusCode::CONFLICT,
+            why: Some(why.into()),
+            run_id: None,
+        }
+    }
+
+    fn see(self, run_id: String) -> NotStarted {
+        NotStarted {
+            run_id: Some(run_id),
+            ..self
+        }
+    }
+}
+
+impl From<StatusCode> for NotStarted {
+    fn from(status: StatusCode) -> NotStarted {
+        match status {
+            // A write that only holds while the run is as it was read.
+            StatusCode::CONFLICT => NotStarted::because(
+                "This run just changed. Refresh the page to see where it is now.",
+            ),
+            _ => NotStarted {
+                status,
+                why: None,
+                run_id: None,
+            },
+        }
+    }
+}
+
+impl IntoResponse for NotStarted {
+    fn into_response(self) -> Response {
+        let Some(why) = self.why else {
+            return self.status.into_response();
+        };
+        let code = match self.status {
+            StatusCode::BAD_GATEWAY => "github_unread",
+            _ => "conflict",
+        };
+        let mut body = json!({ "error": why, "code": code });
+        if let Some(run_id) = self.run_id {
+            body["run_id"] = json!(run_id);
+        }
+        (self.status, Json(body)).into_response()
+    }
+}
+
 /// POST /api/runs/:run_id/retry — re-enqueue a failed run to the ticket queue.
 #[utoipa::path(
     post,
@@ -2941,7 +3001,7 @@ pub(crate) const RETRIED_FROM: [&str; 7] = [
         (status = 200, description = "The ticket is queued again (`retrying`), or the unfinished round is resumed on the same run (`resuming`).", body = RunActionResult,
             example = json!({ "status": "retrying" })),
         (status = 400, description = "The run is not in a state that can be retried.", body = crate::openapi::ErrorBody),
-        (status = 409, description = "Somebody took the run over and hasn't given it back.", body = crate::openapi::ErrorBody),
+        (status = 409, description = "Somebody has this run or another run of its ticket. `error` says who, and `run_id` is that other run.", body = crate::openapi::ErrorBody),
         (status = 404, description = "No run with this id in the team.", body = crate::openapi::ErrorBody),
     ),
     security(("api_key" = ["runs"])),
@@ -2951,14 +3011,14 @@ pub async fn retry_run(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(run_id): axum::extract::Path<String>,
     axum::extract::Query(retry_q): axum::extract::Query<RetryWhere>,
-) -> Result<Json<RunActionResult>, StatusCode> {
+) -> Result<Json<RunActionResult>, NotStarted> {
     claims.require_role(1)?; // member+
                              // Block if token limit exceeded
     if super::github_webhook::check_run_budget(&state, &claims.team_id)
         .await
         .is_some()
     {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
     // Fetch the failed run
@@ -2978,8 +3038,8 @@ pub async fn retry_run(
     let item = result.item().ok_or(StatusCode::NOT_FOUND)?;
 
     // Its person has it: a new run beside them would leave their work out.
-    if super::run_answer::person_has(item).is_some() {
-        return Err(StatusCode::CONFLICT);
+    if let Some(why) = super::run_answer::person_has(item) {
+        return Err(NotStarted::because(why));
     }
 
     let status = item
@@ -3031,16 +3091,16 @@ pub async fn retry_run(
         }));
     }
     if !RETRIED_FROM.contains(&status) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
     // Nor beside a person who has another run of the ticket.
     match super::trigger_gate::person_on_ticket_of(&state, &claims.team_id, item).await {
         Ok(None) => {}
-        Ok(Some(_)) => return Err(StatusCode::CONFLICT),
+        Ok(Some((theirs, why))) => return Err(NotStarted::because(why).see(theirs)),
         Err(e) => {
             error!(run_id, error = %e, "Retry: the ticket's runs weren't read");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
         }
     }
 
@@ -3061,7 +3121,7 @@ pub async fn retry_run(
         if super::security::queue_retry(&state, event).await.is_err() {
             error!(run_id, "Failed to enqueue the security retry");
             unmark_retried(&state, &claims.team_id, &run_id, status).await;
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
         }
         info!(
             run_id,
@@ -3131,7 +3191,7 @@ pub async fn retry_run(
     if let Err(e) = sent {
         error!("Failed to enqueue retry: {e}");
         unmark_retried(&state, &claims.team_id, &run_id, status).await;
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
     }
 
     info!(run_id, "Run retried — dispatched to SQS");
@@ -3661,51 +3721,6 @@ async fn resume_round(
     Ok(())
 }
 
-/// Close a PR and delete a branch via the GitHub App token. Best-effort.
-async fn github_reset_branch(
-    state: &AppState,
-    installation_id: u64,
-    owner: &str,
-    repo: &str,
-    branch: &str,
-    pr_number: u64,
-) {
-    let token = match crate::auth::github_app::get_installation_token(state, installation_id).await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            warn!("reset: could not get installation token: {e}");
-            return;
-        }
-    };
-    // Close the PR (if any) so the fresh run doesn't reuse it.
-    if pr_number > 0 {
-        let url = format!("https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}");
-        let _ = state
-            .http
-            .patch(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "Coderhelm-bot")
-            .json(&serde_json::json!({ "state": "closed" }))
-            .send()
-            .await;
-    }
-    // Delete the working branch so the run starts from a clean base. GitHub
-    // 422s if it's already gone — fine.
-    if !branch.is_empty() {
-        let url = format!("https://api.github.com/repos/{owner}/{repo}/git/refs/heads/{branch}");
-        let _ = state
-            .http
-            .delete(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "Coderhelm-bot")
-            .send()
-            .await;
-    }
-}
-
 /// Whether a run may be started over. A run still in flight would have its
 /// branch deleted out from under the worker and race a duplicate run (cancel
 /// it first); a merged run shipped, and starting over would rebuild the same
@@ -3726,13 +3741,13 @@ pub async fn reset_and_rerun(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     axum::extract::Path(run_id): axum::extract::Path<String>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, NotStarted> {
     claims.require_role(1)?; // member+
     if super::github_webhook::check_run_budget(&state, &claims.team_id)
         .await
         .is_some()
     {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
     let result = state
@@ -3759,17 +3774,31 @@ pub async fn reset_and_rerun(
     let rec = common::local_runs::store::RunRecord::from_item(item);
     let theirs = rec.state == Some(common::local_runs::api::machines::LocalState::TakenOver)
         || !rec.given_branch.is_empty();
-    if !reset_allowed(status) || (theirs && !common::run_status::ended_by_person(status)) {
-        return Err(StatusCode::CONFLICT);
+    if !reset_allowed(status) {
+        return Err(NotStarted::because(match status {
+            common::run_status::MERGED => {
+                "This run's pull request merged, so there is nothing to start over."
+            }
+            _ => "This run is still working. Cancel it first, then start it over.",
+        }));
+    }
+    if theirs && !common::run_status::ended_by_person(status) {
+        return Err(NotStarted::because(
+            super::run_answer::person_has(item).unwrap_or_else(|| {
+                "Somebody gave this run back with their work, and it hasn't gone on with it yet. \
+                 Wait until it has."
+                    .to_string()
+            }),
+        ));
     }
     // Nor while a person has another run of the ticket: that one may be on
     // the same branch and pull request.
     match super::trigger_gate::person_on_ticket_of(&state, &claims.team_id, item).await {
         Ok(None) => {}
-        Ok(Some(_)) => return Err(StatusCode::CONFLICT),
+        Ok(Some((theirs, why))) => return Err(NotStarted::because(why).see(theirs)),
         Err(e) => {
             error!(run_id, error = %e, "Start over: the ticket's runs weren't read");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
         }
     }
     // Nor when the ticket went on in a later run, whoever works on it: the
@@ -3781,12 +3810,32 @@ pub async fn reset_and_rerun(
                 run_id,
                 later, "Start over refused: the ticket has a newer run"
             );
-            return Err(StatusCode::CONFLICT);
+            let why = super::trigger_gate::has_newer(&later);
+            return Err(NotStarted::because(why).see(later));
         }
         Err(e) => {
             error!(run_id, error = %e, "Start over: the ticket's runs weren't read");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
         }
+    }
+    let runs = match super::trigger_gate::runs_of(&state, &claims.team_id, item).await {
+        Ok(runs) => runs,
+        Err(e) => {
+            error!(run_id, error = %e, "Start over: the ticket's runs weren't read");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
+        }
+    };
+    if let Some(other) = super::trigger_gate::gave_way_to(item) {
+        let why =
+            "This run never started, because another run had its ticket. Go on with that one.";
+        return Err(NotStarted::because(why).see(other.to_string()));
+    }
+    // Tried again a moment ago: the run that goes on may take this branch.
+    if super::trigger_gate::next_is_due(&runs, item) {
+        return Err(NotStarted::because(
+            "This ticket was tried again, and its new run isn't here yet. Go on there once it is. \
+             If none starts, comment on the ticket.",
+        ));
     }
 
     let repo = item
@@ -3796,7 +3845,7 @@ pub async fn reset_and_rerun(
         .unwrap_or("");
     let parts: Vec<&str> = repo.splitn(2, '/').collect();
     if parts.len() != 2 {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
     }
 
     let mut installation_id = item
@@ -3819,20 +3868,40 @@ pub async fn reset_and_rerun(
         .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(0);
 
+    // The branch goes only when all that is on it is CoderHelm's.
+    let work = super::start_over::Work {
+        installation_id,
+        repo,
+        branch: &branch,
+        pr: pr_number,
+        retry_works: RETRIED_FROM.contains(&status),
+    };
+    let mut runs = runs;
+    if runs.is_empty() {
+        runs.push(item.clone());
+    }
+    let at = match work.may_go(&state, &runs).await {
+        Ok(at) => at,
+        Err(super::start_over::Stays::Theirs(why)) => return Err(NotStarted::because(why)),
+        Err(super::start_over::Stays::Unread(e)) => {
+            warn!(run_id, error = %e, "Start over: GitHub didn't say whose commits the branch has");
+            return Err(NotStarted {
+                status: StatusCode::BAD_GATEWAY,
+                ..NotStarted::because(
+                    "GitHub couldn't be read, so it isn't clear whose work is on the branch. \
+                     Nothing changed. Try again in a moment.",
+                )
+            });
+        }
+    };
+
     // Marked first, only while nobody has it: from here it can't be taken
     // over, so nobody starts working on the branch that goes.
     mark_retried(&state, &claims.team_id, &run_id, status).await?;
-
-    // Clean the GitHub side: close PR + delete branch.
-    github_reset_branch(
-        &state,
-        installation_id,
-        parts[0],
-        parts[1],
-        &branch,
-        pr_number,
-    )
-    .await;
+    if let Err(why) = work.drop_it(&state, at).await {
+        unmark_retried(&state, &claims.team_id, &run_id, status).await;
+        return Err(NotStarted::because(why));
+    }
 
     let ticket_source = item
         .get("ticket_source")
@@ -3919,7 +3988,7 @@ pub async fn reset_and_rerun(
     if let Err(e) = queued {
         error!(run_id, "Failed to enqueue reset run: {e}");
         unmark_retried(&state, &claims.team_id, &run_id, status).await;
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
     }
 
     info!(
