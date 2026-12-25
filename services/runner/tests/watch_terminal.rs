@@ -77,10 +77,15 @@ fn serve(answers: Vec<(&'static str, Value)>) -> (String, Seen) {
                 // A takeover the server refuses once the copy is to be made
                 // from the branch.
                 let no = a.as_ref().map(|a| a["refuse_from_branch"].clone());
-                let no = no.filter(|n| n.is_string() && from_branch);
+                let no = no.filter(|n| n.is_object() && from_branch);
                 let (code, a) = match a {
                     Some(_) if no.is_some() => {
-                        ("409 Conflict", json!({"code": "invalid", "message": no}))
+                        let no = no.unwrap();
+                        let code = match no["code"].as_str() {
+                            Some("unavailable") => "503 Service Unavailable",
+                            _ => "409 Conflict",
+                        };
+                        (code, no)
                     }
                     Some(a) => ("200 OK", a),
                     None => (
