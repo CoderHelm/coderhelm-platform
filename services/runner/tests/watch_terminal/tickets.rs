@@ -22,6 +22,7 @@ exit 0
 "#;
 
 const RUN: &str = "01JFERNWAYSHOPCARTPICKUP01";
+const TAKEOVER: &str = "/api/runner/runs/01JFERNWAYSHOPCARTPICKUP01/takeover";
 
 fn ticket_list() -> Value {
     let row = |key: &str, title: &str, repo: &str, state: &str, more: Value| {
@@ -55,6 +56,26 @@ fn with_tickets(name: &str, clone_from: &str) -> (Machine, Seen) {
 
 /// `answer`: what a start is answered instead of the ticket.
 fn with_list(name: &str, clone_from: &str, list: Value, answer: Option<Value>) -> (Machine, Seen) {
+    with_keeper(name, clone_from, list, answer, None)
+}
+
+/// What a machine hears about a run whose copy another one keeps.
+fn on_studio() -> Value {
+    json!({
+        "run_id": RUN, "ticket": "FERN-140", "repo": "fernway/shop", "push_to": "",
+        "no_push": {"code": "other_machine", "message": "Its copy is on another machine."},
+        "was_writing": false, "copy_on": "Fern-Studio", "whose": "yours", "message": "You already have this run.",
+    })
+}
+
+/// `keeper`: what the server says when this machine says it has the copy.
+fn with_keeper(
+    name: &str,
+    clone_from: &str,
+    list: Value,
+    answer: Option<Value>,
+    keeper: Option<Value>,
+) -> (Machine, Seen) {
     use std::os::unix::fs::PermissionsExt;
     let m = Machine::new(name, "http://127.0.0.1:9");
     let repo = m.home.join(".coderhelm/repos/fernway/shop");
@@ -99,7 +120,7 @@ fn with_list(name: &str, clone_from: &str, list: Value, answer: Option<Value>) -
         "message": "",
     });
     let handed = format!("/api/runner/runs/{RUN}/handed");
-    let (url, seen) = serve(vec![
+    let mut answers: Vec<(&'static str, Value)> = vec![
         ("/api/runner/tickets/start", answer.unwrap_or(started)),
         ("/api/runner/tickets", list),
         ("/api/runner/team-runs", json!({"runs": []})),
@@ -112,7 +133,11 @@ fn with_list(name: &str, clone_from: &str, list: Value, answer: Option<Value>) -
             Box::leak(format!("/api/runner/runs/{RUN}/cancel").into_boxed_str()),
             json!({"status": "cancelled"}),
         ),
-    ]);
+    ];
+    if let Some(k) = keeper {
+        answers.push((TAKEOVER, k));
+    }
+    let (url, seen) = serve(answers);
     let p = m.home.join(".coderhelm/config.json");
     let c = std::fs::read_to_string(&p).unwrap();
     std::fs::write(&p, c.replace("http://127.0.0.1:9", &url)).unwrap();
@@ -246,6 +271,85 @@ fn a_copy_that_cant_be_made_leaves_the_ticket_with_the_person() {
         assert!(Instant::now() < end, "enter tries again");
         std::thread::sleep(Duration::from_millis(50));
     }
+    t.press("q");
+    t.ends();
+}
+
+/// Another machine of hers was quicker: the copy this start made goes again,
+/// with its record and its branch, and Claude never opens.
+#[test]
+fn a_ticket_another_machine_keeps_opens_nothing_here() {
+    let (m, seen) = with_keeper("twomacs", SHOP, ticket_list(), None, Some(on_studio()));
+    let claude = m.home.join("claude");
+    let env = [("CODERHELM_CLAUDE_BIN", claude.to_str().unwrap())];
+    let mut t = m.open(&["tickets"], (80, 24), &env);
+    t.shows("FERN-152");
+    t.press("\r");
+    let s = t.shows("Fern-Studio").text();
+    println!("{s}");
+    let words: Vec<&str> = s.split_whitespace().collect();
+    assert!(words.join(" ").contains("Nothing was opened here."), "{s}");
+    t.resize((120, 24));
+    println!("{}", t.shows("Fern-Studio").text());
+    assert_eq!(took(&seen), [r#"{"keeps_copy":true}"#]);
+    assert!(!m.home.join("claude.log").exists());
+    let at = m.home.join(".coderhelm");
+    assert!(!at.join("work").join(RUN).exists());
+    let kept = std::fs::read_dir(at.join("state/handed")).unwrap();
+    assert_eq!(kept.count(), 0);
+    assert!(!at
+        .join("repos/fernway/shop/.git/refs/heads/coderhelm")
+        .join(RUN)
+        .exists());
+    t.press("q");
+    t.ends();
+}
+
+/// This machine has an older copy with her work, and another one keeps the
+/// run's: hers stays as it is, and Claude doesn't open in it.
+#[test]
+fn an_older_copy_stays_when_another_machine_keeps_the_run() {
+    let mut list = ticket_list();
+    list["tickets"][0]["state"] = json!("with_you");
+    list["tickets"][0]["run_id"] = json!(RUN);
+    let (m, _) = with_list("oldcopy", SHOP, list.clone(), None);
+    let claude = m.home.join("claude");
+    let env = [("CODERHELM_CLAUDE_BIN", claude.to_str().unwrap())];
+    let mut t = m.open(&["tickets"], (100, 24), &env);
+    t.shows("FERN-152");
+    t.press("\r");
+    t.shows("Give it back");
+    read();
+    std::thread::sleep(Duration::from_millis(400));
+    t.press("\x1b");
+    t.shows("FERN-140 stays yours.");
+    t.press("q");
+    t.ends();
+    let cart = m.home.join(".coderhelm/work").join(RUN).join("cart.ts");
+    std::fs::write(&cart, "export const cart = [1];\n").unwrap();
+    std::fs::remove_file(m.home.join("claude.log")).unwrap();
+    let no = json!({"refused": {"code": "invalid", "message":
+        "You have FERN-140 already, and its copy is on Fern-Studio."}});
+    let (url, _) = serve(vec![
+        ("/api/runner/tickets/start", no),
+        ("/api/runner/tickets", list),
+        (TAKEOVER, on_studio()),
+        ("/api/runner/team-runs", json!({"runs": []})),
+        ("/api/runner/asks", json!({"asks": []})),
+    ]);
+    let p = m.home.join(".coderhelm/config.json");
+    let mut c: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    c["server"] = json!(url);
+    std::fs::write(&p, c.to_string()).unwrap();
+    let mut t = m.open(&["tickets"], (100, 24), &env);
+    t.shows("FERN-152");
+    t.press("\r");
+    println!("{}", t.shows("Fern-Studio").text());
+    assert!(!m.home.join("claude.log").exists());
+    assert_eq!(
+        std::fs::read_to_string(&cart).unwrap(),
+        "export const cart = [1];\n"
+    );
     t.press("q");
     t.ends();
 }

@@ -153,11 +153,11 @@ fn instead(run: &Item, me: &str) -> String {
     match super::session::cant_take(&rec, assignee, me) {
         None => String::new(),
         Some(super::session::CantTake::Checked(why)) => why.into(),
-        Some(super::session::CantTake::NotHere) if waits_for(run).is_some() => CLOSE_IT.into(),
-        Some(super::session::CantTake::NotHere) if st(run, "status") == run_status::NEEDS_INPUT => {
+        Some(_) if waits_for(run).is_some() => CLOSE_IT.into(),
+        Some(_) if st(run, "status") == run_status::NEEDS_INPUT => {
             "Answer it on its page, or close it there to do the ticket yourself.".into()
         }
-        Some(super::session::CantTake::NotHere) => {
+        Some(_) => {
             format!("This run isn't on your machine. {CLOSE_IT}")
         }
     }
@@ -749,17 +749,18 @@ async fn jira_ticket(state: &Arc<AppState>, c: &Caller, key: &str) -> Result<Tic
         ));
     };
     let read = ticket_details::gather(state, team, key).await;
-    let raw = read.board.as_ref().or(read.jira.as_ref());
-    let Some(raw) = raw else {
-        let why = read.jira_off.clone().unwrap_or_default();
-        return Err(no(&if why.is_empty() {
-            format!("CoderHelm can't find {key} in Jira.")
-        } else {
-            format!("{key} couldn't be read, so nothing was started: {why}.")
-        }));
+    // Who has it now is only Jira's to say: the board CoderHelm keeps can be
+    // days old.
+    if let Some(why) = &read.jira_off {
+        tracing::warn!(ticket = %key, error = %why, "A ticket wasn't read from Jira, so it wasn't started");
+        return Err(no(&format!(
+            "{key} couldn't be read from Jira just now, so nothing was started. Try again in a moment."
+        )));
+    }
+    let Some(asked) = read.jira.as_ref() else {
+        return Err(no(&format!("CoderHelm can't find {key} in Jira.")));
     };
-    // The newest word on who has it comes from Jira itself.
-    let asked = read.jira.as_ref().unwrap_or(raw);
+    let raw = read.board.as_ref().unwrap_or(asked);
     let assignee = asked["assignee_id"]
         .as_str()
         .or_else(|| raw["assignee_id"].as_str());
@@ -1026,7 +1027,7 @@ async fn who_has_it(state: &AppState, team: &str, me: &str, key: &str) -> String
     let mut at = standing(&runs, me, chrono::Utc::now());
     name_them(state, team, &mut at).await;
     if at.state == TicketState::WithYou {
-        return format!("You started {key} just now in another window.");
+        return format!("You started {key} just now in another window or on another machine.");
     }
     stands_in_the_way(key, &at)
         .unwrap_or_else(|| format!("{key} was started just now by somebody else."))

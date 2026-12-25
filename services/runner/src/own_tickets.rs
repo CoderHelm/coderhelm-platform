@@ -15,7 +15,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use runner_api::project::CopyFrom;
+use runner_api::handed::TakeoverAnswer;
+use runner_api::project::{CopyFrom, RepoProject};
 use runner_api::run::{Brief, CloneGrant};
 use runner_api::tickets::{StartWithMe, StartedWithMe, TicketList, TicketRow};
 
@@ -157,19 +158,42 @@ pub struct Begun {
     pub theirs: bool,
 }
 
-fn ask(r: &Remote, ticket: &str, repo: &str) -> Result<StartedWithMe, String> {
+/// Why a ticket isn't open here.
+#[derive(Debug, Default)]
+pub struct Unbegun {
+    pub why: String,
+    /// CoderHelm answered, and said no.
+    refused: bool,
+    /// Another machine of the person's keeps its copy.
+    elsewhere: bool,
+}
+
+impl std::convert::From<String> for Unbegun {
+    fn from(why: String) -> Self {
+        Unbegun {
+            why,
+            ..Default::default()
+        }
+    }
+}
+
+fn ask(r: &Remote, ticket: &str, repo: &str) -> Result<StartedWithMe, Unbegun> {
     let body = StartWithMe {
         ticket: ticket.to_string(),
         repo: repo.to_string(),
     };
     match r.api.call(&r.dev, "/api/runner/tickets/start", &body) {
         Ok(a) => Ok(a),
-        Err(ApiError::Bad(404)) => Err(OLD_SERVER.into()),
+        Err(ApiError::Bad(404)) => Err(OLD_SERVER.to_string().into()),
         Err(ApiError::Refused {
             status: 404,
             ref body,
-        }) if body.message.is_empty() => Err(OLD_SERVER.into()),
-        Err(e) => Err(steer_cli::words(e)),
+        }) if body.message.is_empty() => Err(OLD_SERVER.to_string().into()),
+        Err(e) => Err(Unbegun {
+            refused: matches!(e, ApiError::Refused { .. }),
+            why: steer_cli::words(e),
+            elsewhere: false,
+        }),
     }
 }
 
@@ -185,11 +209,13 @@ pub fn begin(
     ticket: &str,
     repo: &str,
     say: &mut dyn FnMut(&str),
-) -> Result<Begun, String> {
+) -> Result<Begun, Unbegun> {
     say("Asking CoderHelm for the ticket");
     let a = ask(r, ticket, repo)?;
     if a.run_id.is_empty() || steer_cli::clean(&a.run_id) != a.run_id {
-        return Err("CoderHelm's answer names no run, so nothing was opened.".into());
+        return Err("CoderHelm's answer names no run, so nothing was opened."
+            .to_string()
+            .into());
     }
     let begun = |folder| Begun {
         run_id: a.run_id.clone(),
@@ -197,16 +223,32 @@ pub fn begin(
         folder,
         theirs: a.brief.is_some(),
     };
-    let there = |mut h: Handed| {
+    let there = |h: &mut Handed| {
         if !a.push_to.is_empty() && h.push_to != a.push_to {
             h.push_to.clone_from(&a.push_to);
-            handover::save(&h);
+            handover::save(h);
         }
-        holds(r, &a.run_id);
-        begun(Some(PathBuf::from(&h.worktree)))
+    };
+    // A copy that was here before stays as it is, whoever keeps the run's.
+    let before = |mut h: Handed| {
+        there(&mut h);
+        match holds(r, &a.run_id) {
+            Some(on) => Err(kept_on(
+                &a.ticket,
+                &on,
+                &format!(" The copy on this machine stays at {}.", h.worktree),
+            )),
+            None => {
+                // Not kept yet when its first start was cut off.
+                if let Some(b) = &a.brief {
+                    take_session::remember(b);
+                }
+                Ok(begun(Some(PathBuf::from(&h.worktree))))
+            }
+        }
     };
     if let Some(h) = copy_here(&a.run_id) {
-        return Ok(there(h));
+        return before(h);
     }
     let (Some(brief), Some(clone)) = (&a.brief, &a.clone) else {
         return Ok(begun(None));
@@ -216,23 +258,37 @@ pub fn begin(
         return Err(format!(
             "{} is open in another window on this machine already.",
             a.ticket
-        ));
+        )
+        .into());
     };
     if let Some(h) = copy_here(&a.run_id) {
-        return Ok(there(h));
+        return before(h);
     }
     say(&format!("Getting the code of {}", brief.repo));
     match make_copy(&a, brief, clone) {
-        Ok(h) => {
+        Ok(mut h) => {
+            there(&mut h);
+            if let Some(on) = holds(r, &a.run_id) {
+                log::event("own_ticket_elsewhere", &[("run", &a.run_id)]);
+                let left = if take_away(&h) {
+                    " Nothing was opened here.".to_string()
+                } else {
+                    handover::put_aside(&h);
+                    format!(" The copy made here stays at {}.", h.worktree)
+                };
+                return Err(kept_on(&a.ticket, &on, &left));
+            }
+            settle(&mut h, brief);
             log::event("own_ticket_started", &[("run", &a.run_id)]);
-            Ok(there(h))
+            Ok(begun(Some(PathBuf::from(&h.worktree))))
         }
         Err(why) => {
             log::event("own_ticket_no_copy", &[("run", &a.run_id)]);
             Err(format!(
                 "{} is yours, but its copy couldn't be made here: {why} Nothing is lost: choose it again to try once more, or press x to let it go.",
                 a.ticket
-            ))
+            )
+            .into())
         }
     }
 }
@@ -267,14 +323,84 @@ pub fn let_go(r: &Remote, ticket: &str, run_id: &str) -> Result<String, String> 
 /// Tells CoderHelm that this machine has the run's copy, so it is asked for
 /// it and no other machine of the person's makes a second one. Said again
 /// each time the ticket is opened here, so one that didn't arrive costs
-/// nothing.
-fn holds(r: &Remote, run_id: &str) {
-    if let Err(e) = handover::take(&r.api, &r.dev, run_id, true) {
-        log::event(
-            "own_ticket_holder",
-            &[("run", run_id), ("error", &e.code())],
-        );
+/// nothing. Answers the machine that keeps it when that is another one.
+fn holds(r: &Remote, run_id: &str) -> Option<String> {
+    let say = || handover::take(&r.api, &r.dev, run_id, true);
+    let mut a = say();
+    if matches!(a, Err(ApiError::Refused { status: 409, .. })) {
+        // Another machine said the same in this moment: now it is known.
+        a = say();
     }
+    match a {
+        Ok(a) => elsewhere(&a, &home::Config::load().machine_name),
+        Err(e) => {
+            log::event(
+                "own_ticket_holder",
+                &[("run", run_id), ("error", &e.code())],
+            );
+            None
+        }
+    }
+}
+
+/// The person's other machine that keeps the run's copy, by the server's
+/// answer to the machine named `here`.
+fn elsewhere(a: &TakeoverAnswer, here: &str) -> Option<String> {
+    let other = match a.no_push.as_ref().map(|n| n.code.as_str()) {
+        Some("other_machine") => true,
+        // Only the machine that keeps the copy gets as far as these.
+        None | Some("updating") => false,
+        // Another reason came first: the name is all there is.
+        Some(_) => !a.copy_on.is_empty() && !here.is_empty() && a.copy_on != here,
+    };
+    other.then(|| match a.copy_on.as_str() {
+        "" | "your machine" => "another machine of yours".to_string(),
+        name => name.to_string(),
+    })
+}
+
+fn kept_on(ticket: &str, on: &str, left: &str) -> Unbegun {
+    Unbegun {
+        why: format!(
+            "{ticket} is yours already, and its copy is on {on}. Open coderhelm there to go on, or give it back from there first.{left}"
+        ),
+        refused: true,
+        elsewhere: true,
+    }
+}
+
+/// Whether another machine keeps the run's copy. Asking changes nothing.
+fn other_keeps(r: &Remote, run_id: &str) -> bool {
+    let s = handover::whose(&r.api, &r.dev, run_id).ok().flatten();
+    s.and_then(|s| s.no_push)
+        .is_some_and(|n| n.code == "other_machine")
+}
+
+/// Takes away the copy this start just made, with its record and branch.
+/// Only while it is as git made it: a commit, a change or any other file in
+/// it, also one git ignores, keeps it all.
+fn take_away(h: &Handed) -> bool {
+    let wt = Path::new(&h.worktree);
+    let says = |args: &[&str]| git::out(wt, args).ok().map(|s| s.trim().to_string());
+    let untouched = says(&["rev-parse", "HEAD"]).is_some_and(|t| t == h.base_sha)
+        && says(&[
+            "status",
+            "--porcelain",
+            "--ignored",
+            "--untracked-files=all",
+        ])
+        .is_some_and(|s| s.is_empty());
+    let Some(c) = crate::copies::of(wt).filter(|_| untouched) else {
+        return false;
+    };
+    handover::drop_copy(h);
+    if wt.exists() {
+        return false;
+    }
+    // Only while it holds nothing but the commit it was made at.
+    let branch = format!("refs/heads/{}", h.branch);
+    let _ = git::out(&c.common, &["update-ref", "-d", &branch, &h.base_sha]);
+    true
 }
 
 /// The run's copy, made as a round's is (`crate::run`): from the person's
@@ -289,15 +415,7 @@ fn make_copy(a: &StartedWithMe, b: &Brief, c: &CloneGrant) -> Result<Handed, Str
     {
         return Err("CoderHelm's answer doesn't name a repository this machine can use.".into());
     }
-    let choice = project::LocalState::load()
-        .chosen
-        .get(&b.repo)
-        .filter(|p| p.confirmed && !p.clone.is_empty())
-        .cloned();
-    let theirs = choice
-        .as_ref()
-        .map(|p| project::unlabel(&p.clone))
-        .filter(|t| project::clone_ok(t, &b.repo));
+    let (choice, theirs) = chosen(&b.repo);
     let full = "there is no free folder for it.";
     let mut worktree = None;
     if let (Some(p), Some(t)) = (&choice, &theirs) {
@@ -331,7 +449,7 @@ fn make_copy(a: &StartedWithMe, b: &Brief, c: &CloneGrant) -> Result<Handed, Str
             to
         }
     };
-    let mut h = handover::keep(
+    let h = handover::keep(
         &a.run_id,
         &a.ticket,
         &b.repo,
@@ -341,21 +459,41 @@ fn make_copy(a: &StartedWithMe, b: &Brief, c: &CloneGrant) -> Result<Handed, Str
         "",
         false,
     );
+    Ok(h)
+}
+
+/// The person's clone of `repo`, when they chose one, with how it is used.
+fn chosen(repo: &str) -> (Option<RepoProject>, Option<PathBuf>) {
+    let choice = project::LocalState::load()
+        .chosen
+        .get(repo)
+        .filter(|p| p.confirmed && !p.clone.is_empty())
+        .cloned();
+    let theirs = choice
+        .as_ref()
+        .map(|p| project::unlabel(&p.clone))
+        .filter(|t| project::clone_ok(t, repo));
+    (choice, theirs)
+}
+
+/// The rest of a new copy, once it is known to be the run's: the ticket's
+/// text, the person's local files, and its line in the history.
+fn settle(h: &mut Handed, b: &Brief) {
+    take_session::remember(b);
     // After the record, which commits what is loose: the person's own local
     // files are never part of the work, and never sent.
-    if let (Some(p), Some(t)) = (&choice, &theirs) {
+    if let (Some(p), Some(t)) = chosen(&b.repo) {
         if !p.files.is_empty() {
-            let (brought, _) = project::bring(t, &worktree, &p.files);
-            project::remember_brought(&a.run_id, &brought);
-            h.brought = project::brought_of(&a.run_id);
-            handover::save(&h);
+            let (brought, _) = project::bring(&t, Path::new(&h.worktree), &p.files);
+            project::remember_brought(&h.run_id, &brought);
+            h.brought = project::brought_of(&h.run_id);
+            handover::save(h);
         }
     }
-    take_session::remember(b);
     let at = runs::now();
     runs::upsert(runs::Entry {
-        run_id: a.run_id.clone(),
-        ticket: a.ticket.clone(),
+        run_id: h.run_id.clone(),
+        ticket: h.ticket.clone(),
         title: b.ticket_title.clone(),
         repo: b.repo.clone(),
         round: b.round,
@@ -366,7 +504,6 @@ fn make_copy(a: &StartedWithMe, b: &Brief, c: &CloneGrant) -> Result<Handed, Str
         ended_at: at,
         ..Default::default()
     });
-    Ok(h)
 }
 
 /// A folder name nothing has used: no copy, no record of one and no branch
@@ -427,10 +564,15 @@ pub fn work_on(r: &Remote, ticket: &str, repo: &str, run_id: &str) -> Outcome {
     match begin(r, ticket, repo, &mut say) {
         Ok(b) if b.theirs => take_session::open(&b.run_id, From::Ticket),
         Ok(b) => take_session::open(&b.run_id, From::Screen),
-        Err(_) if !run_id.is_empty() && copy_here(run_id).is_some() => {
+        Err(e)
+            if !e.elsewhere
+                && !run_id.is_empty()
+                && copy_here(run_id).is_some()
+                && !(e.refused && other_keeps(r, run_id)) =>
+        {
             take_session::open(run_id, From::Screen)
         }
-        Err(why) => no(why),
+        Err(e) => no(e.why),
     }
 }
 
@@ -531,6 +673,73 @@ mod tests {
         remember_pick("FERN-141", &shop);
         assert_eq!(repos_for(&row("FERN-150"), &all)[0], shop);
         assert_eq!(repos_for(&row("OAK-1"), &all)[0], "fernway/api");
+    }
+
+    #[test]
+    fn the_machine_that_keeps_the_copy_is_named() {
+        let here = "Priya's MacBook";
+        let of = |code: &str, on: &str, push_to: &str| {
+            let no_push = (!code.is_empty()).then(|| runner_api::handed::NoPush {
+                code: code.into(),
+                ..Default::default()
+            });
+            let a = TakeoverAnswer {
+                no_push,
+                copy_on: on.into(),
+                push_to: push_to.into(),
+                ..Default::default()
+            };
+            elsewhere(&a, here)
+        };
+        let studio = Some("Mac Studio".to_string());
+        assert_eq!(of("other_machine", "Mac Studio", ""), studio);
+        assert_eq!(of("unknown", "Mac Studio", ""), studio);
+        let unnamed = of("other_machine", "your machine", "");
+        assert_eq!(unnamed.unwrap(), "another machine of yours");
+        // This one keeps it, whatever name it has there by now.
+        assert_eq!(of("", "Mac Studio", "coderhelm/fern-140"), None);
+        assert_eq!(of("updating", "Mac Studio", ""), None);
+        assert_eq!(of("unknown", here, ""), None);
+        assert_eq!(of("no_branch", "", ""), None);
+    }
+
+    /// The copy goes only while it is as git made it.
+    #[test]
+    fn a_copy_with_anything_in_it_is_never_taken_away() {
+        let _h = home::testenv::home("takeaway");
+        home::ensure().unwrap();
+        let clone = home::repos_dir().join("fernway/shop");
+        std::fs::create_dir_all(&clone).unwrap();
+        std::fs::write(clone.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(clone.join("cart.ts"), "1\n").unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let who = ["-c", "user.name=P", "-c", "user.email=p@fernway.example"];
+            git::out(dir, &[&who[..], args].concat()).unwrap()
+        };
+        git(&clone, &["init", "-q", "-b", "main"]);
+        git(&clone, &["add", "."]);
+        git(&clone, &["commit", "-q", "-m", "The cart"]);
+        let base = git(&clone, &["rev-parse", "HEAD"]).trim().to_string();
+        let wt = home::work_dir().join("01RUN");
+        git::add_worktree(&clone, &wt, "coderhelm/01RUN", &base).unwrap();
+        let h = handover::keep("01RUN", "FERN-1", "fernway/shop", 1, &base, &wt, "", false);
+        // A new file, one git ignores, a change, a commit.
+        for f in ["note.txt", ".env"] {
+            std::fs::write(wt.join(f), "mine").unwrap();
+            assert!(!take_away(&h), "{f}");
+            assert_eq!(std::fs::read_to_string(wt.join(f)).unwrap(), "mine");
+            std::fs::remove_file(wt.join(f)).unwrap();
+        }
+        std::fs::write(wt.join("cart.ts"), "2\n").unwrap();
+        assert!(!take_away(&h));
+        git(&wt, &["commit", "-q", "-a", "-m", "Mine"]);
+        assert!(!take_away(&h));
+        assert!(handover::mine("01RUN").is_some());
+        git(&wt, &["reset", "-q", "--hard", &base]);
+        assert!(take_away(&h));
+        assert!(!wt.exists() && handover::load("01RUN").is_none());
+        assert!(!git(&clone, &["branch", "--list"]).contains("01RUN"));
+        assert!(clone.join("cart.ts").exists());
     }
 
     #[test]

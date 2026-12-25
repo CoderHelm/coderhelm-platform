@@ -290,6 +290,19 @@ async fn a_takeover_is_offered_only_where_the_server_allows_it() {
             common::local_runs::route::FIELD_ASSIGNEE: whose})
     };
     let mut offered = 0;
+    let (ended, cloud) = ("This run has ended", "in CoderHelm's cloud");
+    let refusals = [
+        "",
+        "",
+        "",
+        "is checking it now",
+        "is checking its work",
+        cloud,
+        cloud,
+        cloud,
+        ended,
+        "Only the person the run is assigned to",
+    ];
     let cases = [
         // On her machine: working, asking, waiting to start.
         run("running", "local", "", PRIYA),
@@ -337,6 +350,10 @@ async fn a_takeover_is_offered_only_where_the_server_allows_it() {
             handed::runner_takeover(State(state.clone()), bearer(&tok), Path(id), None).await;
         let (s, v) = read(take).await;
         assert_eq!(at.instead.is_empty(), s == StatusCode::OK, "{fields}: {v}");
+        // The takeover says which part of the same rule refused it.
+        let said = v["message"].as_str().unwrap_or("");
+        assert!(said.contains(refusals[n]), "{fields}: {v}");
+        assert_eq!(refusals[n].is_empty(), s == StatusCode::OK, "{fields}: {v}");
         offered += usize::from(at.instead.is_empty());
     }
     assert_eq!(offered, 3);
@@ -605,7 +622,8 @@ async fn a_used_up_token_limit_doesnt_stop_a_persons_own_work() {
     assert_eq!(runs(&f)[0]["status"], "needs_input");
 }
 
-/// The team's Jira app: one sprint, and a lookup by key.
+/// The team's Jira app: one sprint, and a lookup by key, which gets no
+/// answer for FERN-170.
 struct Tracker;
 
 #[async_trait::async_trait]
@@ -616,6 +634,7 @@ impl Http for Tracker {
             {"key": "FERN-141", "summary": "Email the receipt again", "assignee_id": HERS, "assignee": "Priya Raman", "status": "To do", "status_category": "new", "type": "Story", "description": "Send it once more from the order page."},
             {"key": "FERN-150", "summary": "Tidy the footer", "assignee_id": "", "assignee": "", "status": "To do", "status_category": "new"},
             {"key": "FERN-160", "summary": "Receipt in two languages", "assignee_id": "acct-sam-0002", "assignee": "Sam Okoro", "status": "To do", "status_category": "new"},
+            {"key": "FERN-170", "summary": "Print the receipt", "assignee_id": HERS, "assignee": "Priya Raman", "status": "To do", "status_category": "new"},
             {"key": "FERN-9", "summary": "Old receipt text", "assignee_id": HERS, "assignee": "Priya Raman", "status": "Done", "status_category": "done"},
         ]);
         let mut answer = json!({"issues": issues});
@@ -623,6 +642,13 @@ impl Http for Tracker {
             answer["team_sprint"] = json!({"found": true, "kind": "scrum"});
         } else {
             let keys = ask["keys"].clone();
+            if keys == json!(["FERN-170"]) {
+                return Ok(HttpResponse {
+                    status: 503,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                });
+            }
             let asked = |i: &Value| keys.as_array().is_some_and(|k| k.contains(&i["key"]));
             answer["issues"] = issues
                 .as_array()
@@ -718,6 +744,7 @@ async fn the_list_is_read_from_both_trackers_and_follows_a_start() {
     let (rows, v) = listed(&state, &tok, "").await;
     let want = [
         ("FERN-141", "ready"),
+        ("FERN-170", "ready"),
         ("FERN-150", "ready"),
         ("larkspur/checkout#7", "ready"),
     ];
@@ -769,6 +796,21 @@ async fn a_jira_ticket_is_started_by_the_person_it_is_assigned_to() {
     }
     let body = v["brief"]["ticket_body"].as_str().unwrap();
     assert!(body.contains("Send it once more"), "{body}");
+}
+
+/// The board CoderHelm keeps says the ticket is hers, but Jira doesn't
+/// answer when she starts it: somebody else may have it by now.
+#[tokio::test]
+async fn a_ticket_jira_doesnt_answer_for_isnt_started_from_the_kept_board() {
+    let (f, state) = opened().await;
+    with_jira(&f, true);
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let (rows, v) = listed(&state, &tok, "").await;
+    assert!(rows.contains(&("FERN-170".into(), "ready".into())), "{v}");
+    let (s, v) = start_in(&state, &tok, "FERN-170", REPO).await;
+    let says = "FERN-170 couldn't be read from Jira just now, so nothing was started. Try again in a moment.";
+    assert_eq!((s, &v["message"]), (StatusCode::CONFLICT, &json!(says)));
+    assert!(runs(&f).is_empty());
 }
 
 /// A match by email shows their tickets; it doesn't let them act as that

@@ -1018,20 +1018,27 @@ pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
 /// Why `me` can't take CoderHelm's run over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CantTake {
-    /// It isn't theirs, isn't on a machine, or is over.
-    NotHere,
+    /// It is somebody else's.
+    NotTheirs,
+    /// It is over, or waits for something no person can do for it.
+    Over,
+    /// It is in CoderHelm's cloud.
+    Cloud,
     /// Not yet ([`being_checked`]).
     Checked(&'static str),
 }
 
-/// Whether [`takeover_as`] refuses `me` the run nobody has, for a list that
-/// offers only what works. `None`: it takes it over.
+/// The one rule for taking over a run nobody has: [`takeover_as`] decides by
+/// it, and a list offers only what it allows. `None`: `me` can.
 pub(super) fn cant_take(rec: &RunRecord, assignee: &str, me: &str) -> Option<CantTake> {
-    if !is_theirs(rec, assignee, me)
-        || !TAKEABLE.contains(&rec.status.as_str())
-        || rec.executor != Executor::Local
-    {
-        return Some(CantTake::NotHere);
+    if !is_theirs(rec, assignee, me) {
+        return Some(CantTake::NotTheirs);
+    }
+    if !TAKEABLE.contains(&rec.status.as_str()) {
+        return Some(CantTake::Over);
+    }
+    if rec.executor != Executor::Local {
+        return Some(CantTake::Cloud);
     }
     being_checked(rec).map(CantTake::Checked)
 }
@@ -1136,11 +1143,9 @@ async fn take_as_read(
             .cloned()
             .unwrap_or_default()
     };
-    if !is_theirs(
-        &rec,
-        &gs(common::local_runs::route::FIELD_ASSIGNEE),
-        &claims.sub,
-    ) {
+    let assignee = gs(common::local_runs::route::FIELD_ASSIGNEE);
+    let cant = cant_take(&rec, &assignee, &claims.sub);
+    if cant == Some(CantTake::NotTheirs) {
         return Ok(forbidden(
             "Only the person the run is assigned to can take it over.",
         ));
@@ -1209,18 +1214,12 @@ async fn take_as_read(
             "message": "You already have this run.",
         })));
     }
-    if !TAKEABLE.contains(&rec.status.as_str()) {
-        return Ok(conflict(
-            "This run has ended; there is nothing to take over. Its branch is yours to use.",
-        ));
-    }
-    if rec.executor != Executor::Local {
-        return Ok(conflict(
-            "This run is in CoderHelm's cloud. Takeover is for a run on your machine; to finish a cloud run yourself, cancel it on its page, then pull its branch.",
-        ));
-    }
-    if let Some(why) = being_checked(&rec) {
-        return Ok(conflict(why));
+    if let Some(cant) = cant {
+        return Ok(conflict(match cant {
+            CantTake::Cloud => "This run is in CoderHelm's cloud. Takeover is for a run on your machine; to finish a cloud run yourself, cancel it on its page, then pull its branch.",
+            CantTake::Checked(why) => why,
+            CantTake::Over | CantTake::NotTheirs => "This run has ended; there is nothing to take over. Its branch is yours to use.",
+        }));
     }
     let at = now();
     let was_writing = writing_now(&rec, &claims.sub, at);

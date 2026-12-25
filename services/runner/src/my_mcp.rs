@@ -213,7 +213,8 @@ impl Does for Real {
         let r = remote()?;
         let b = match own_tickets::begin(&r, ticket, repo, &mut |_| {}) {
             Ok(b) => b,
-            Err(why) if repo.is_empty() => {
+            Err(e) if repo.is_empty() => {
+                let why = e.why;
                 // Without a repository only the person knows where it goes.
                 let l = own_tickets::list(&r, ticket);
                 let asked = l.tickets.iter().find(|t| {
@@ -229,7 +230,7 @@ impl Does for Real {
                     None => why,
                 });
             }
-            Err(why) => return Err(why),
+            Err(e) => return Err(e.why),
         };
         if !repo.is_empty() {
             own_tickets::remember_pick(&b.ticket, repo);
