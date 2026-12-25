@@ -17,7 +17,7 @@ use runner_api::handed::HandedPost;
 
 use super::handed::{kept_here, plain_ref};
 use super::session::On;
-use super::{s, tables};
+use super::tables;
 use crate::AppState;
 
 type Item = HashMap<String, AttributeValue>;
@@ -27,6 +27,10 @@ type Item = HashMap<String, AttributeValue>;
 const PUT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 12 });
 /// The files named in a question.
 const NAMED: usize = 3;
+
+fn s(v: &str) -> AttributeValue {
+    AttributeValue::S(v.to_string())
+}
 
 fn text<'a>(item: &'a Item, k: &str) -> &'a str {
     item.get(k)

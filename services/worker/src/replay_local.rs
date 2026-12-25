@@ -2139,9 +2139,9 @@ fn kept_work_of_a_persons_review_goes_on_the_branch_whole() {
                 g.ci = Some("success");
             }
             let _ = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
-            let said =
-                r.whole_story().contains("export const limit") || r.whole_story().contains(path);
-            assert_eq!(!said, whole, "{kind}: {}", r.whole_story());
+            let said = r.row()["local_carry_left_out"].clone();
+            let said = said.as_str().unwrap_or("");
+            assert_eq!(said.is_empty(), whole, "{kind}: {said}");
         }
     });
 }

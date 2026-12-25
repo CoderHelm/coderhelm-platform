@@ -897,7 +897,7 @@ async fn a_round_offered_while_it_is_taken_over_is_taken() {
 
 /// The round's last save, which isn't on the branch.
 async fn half_done(o: &Own) -> String {
-    let commits = super::handed_tests::commit("src/tax.ts", "half\n");
+    let commits = super::tests::commit("src/tax.ts", "half\n");
     let commits = commits
         .into_iter()
         .map(|c| common::local_runs::store::AcceptedCommit {

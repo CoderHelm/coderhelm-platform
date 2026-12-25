@@ -1201,7 +1201,7 @@ fn take_words(run_id: &str) -> i32 {
     }
     // An earlier takeover's copy isn't the one to wait for.
     let before: Vec<String> = all().into_iter().map(|h| h.worktree).collect();
-    let a = match take(&api, &dev, run_id, false) {
+    let a = match take(&api, &dev, run_id, false, None) {
         Ok(a) => a,
         Err(ApiError::Refused { body, .. }) => {
             eprintln!("{}", crate::style::clean(&body.message));
