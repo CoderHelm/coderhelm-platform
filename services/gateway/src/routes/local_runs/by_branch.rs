@@ -25,7 +25,9 @@ use runner_api::run::{Brief, RoundKind};
 use runner_api::upload::{GateNote, Verdict};
 use runner_api::ErrorCode;
 
-use super::handed::{not_taken, not_taken_yet, over, plain_ref, resume, several, NotOn};
+use super::handed::{
+    not_taken, not_taken_yet, nothing_to_give, over, plain_ref, resume, several, NotOn,
+};
 use super::runner::Caller;
 use super::{fail, ok, tables, unavailable};
 use crate::AppState;
@@ -491,8 +493,9 @@ fn taken(branch: &str) -> Response {
     })
 }
 
+/// Not `EpochMoved`: the runner has words of its own for that and drops these.
 fn conflict(why: &str) -> Response {
-    fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, why)
+    fail(StatusCode::CONFLICT, ErrorCode::Invalid, why)
 }
 
 /// `handed` for a give-back that names what was pushed.
@@ -533,7 +536,7 @@ pub(super) async fn give_back(
         not_taken(state, team, rec, &why, vec![note]).await
     };
     if over(&rec.status) {
-        return refuse("This run has ended, so there is nothing to give back. Nothing was removed: your work is still in the copy.".into()).await;
+        return refuse(nothing_to_give(&rec.status, &c.device)).await;
     }
     let sha = |v: &str| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit());
     if !req.commits.is_empty() || !sha(&pushed.head) {
@@ -574,19 +577,6 @@ pub(super) async fn give_back(
             return refuse(format!("GitHub doesn't show your last commit on `{branch}`. Nothing was removed: your work is still in the copy. If you pushed it just now, give the run back again in a minute. If not, push it first.")).await
         }
         Err(e) => return unavailable("Branch not read for a give-back", e),
-    }
-    match super::kept::ask_first(state, team, rec, item, req, &branch).await {
-        Ok(None) => {}
-        Ok(Some((ask, mark))) => {
-            let note = GateNote {
-                code: "kept_work".into(),
-                path: String::new(),
-                line: 0,
-                message: ask.clone(),
-            };
-            return not_taken_yet(state, team, rec, &ask, vec![note], mark).await;
-        }
-        Err(e) => return unavailable("Kept work not read for a give-back", e),
     }
     match super::kept::ask_first(state, team, rec, item, req, &branch).await {
         Ok(None) => {}

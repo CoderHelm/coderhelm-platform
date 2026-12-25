@@ -164,8 +164,19 @@ pub struct Unbegun {
     pub why: String,
     /// CoderHelm answered, and said no.
     refused: bool,
-    /// Another machine of the person's keeps its copy.
-    elsewhere: bool,
+    /// No copy here is the run's any more, so none is opened: another
+    /// machine keeps it, or the run isn't the person's now.
+    stop: bool,
+}
+
+impl Unbegun {
+    fn stop(why: String) -> Self {
+        Unbegun {
+            why,
+            refused: true,
+            stop: true,
+        }
+    }
 }
 
 impl std::convert::From<String> for Unbegun {
@@ -192,7 +203,7 @@ fn ask(r: &Remote, ticket: &str, repo: &str) -> Result<StartedWithMe, Unbegun> {
         Err(e) => Err(Unbegun {
             refused: matches!(e, ApiError::Refused { .. }),
             why: steer_cli::words(e),
-            elsewhere: false,
+            stop: false,
         }),
     }
 }
@@ -232,12 +243,11 @@ pub fn begin(
     // A copy that was here before stays as it is, whoever keeps the run's.
     let before = |mut h: Handed| {
         there(&mut h);
-        match holds(r, &a.run_id) {
-            Some(on) => Err(kept_on(
-                &a.ticket,
-                &on,
-                &format!(" The copy on this machine stays at {}.", h.worktree),
-            )),
+        match not_here(r, &a) {
+            Some(why) => Err(Unbegun::stop(format!(
+                "{why} The copy on this machine stays at {}.",
+                h.worktree
+            ))),
             None => {
                 // Not kept yet when its first start was cut off.
                 if let Some(b) = &a.brief {
@@ -268,15 +278,15 @@ pub fn begin(
     match make_copy(&a, brief, clone) {
         Ok(mut h) => {
             there(&mut h);
-            if let Some(on) = holds(r, &a.run_id) {
-                log::event("own_ticket_elsewhere", &[("run", &a.run_id)]);
+            if let Some(why) = not_here(r, &a) {
+                log::event("own_ticket_not_here", &[("run", &a.run_id)]);
                 let left = if take_away(&h) {
-                    " Nothing was opened here.".to_string()
+                    "Nothing was opened here.".to_string()
                 } else {
                     handover::put_aside(&h);
-                    format!(" The copy made here stays at {}.", h.worktree)
+                    format!("The copy made here stays at {}.", h.worktree)
                 };
-                return Err(kept_on(&a.ticket, &on, &left));
+                return Err(Unbegun::stop(format!("{why} {left}")));
             }
             settle(&mut h, brief);
             log::event("own_ticket_started", &[("run", &a.run_id)]);
@@ -323,21 +333,32 @@ pub fn let_go(r: &Remote, ticket: &str, run_id: &str) -> Result<String, String> 
 /// Tells CoderHelm that this machine has the run's copy, so it is asked for
 /// it and no other machine of the person's makes a second one. Said again
 /// each time the ticket is opened here, so one that didn't arrive costs
-/// nothing. Answers the machine that keeps it when that is another one.
-fn holds(r: &Remote, run_id: &str) -> Option<String> {
+/// nothing. Answers why the run isn't worked on here, when another machine
+/// keeps its copy or it isn't the person's any more.
+fn not_here(r: &Remote, s: &StartedWithMe) -> Option<String> {
     // The copy is here already: nothing is made from the branch now.
-    let say = || handover::take(&r.api, &r.dev, run_id, true, Some(false));
+    let say = || handover::take(&r.api, &r.dev, &s.run_id, true, Some(false));
     let mut a = say();
     if matches!(a, Err(ApiError::Refused { status: 409, .. })) {
         // Another machine said the same in this moment: now it is known.
         a = say();
     }
     match a {
-        Ok(a) => elsewhere(&a, &home::Config::load().machine_name),
+        Ok(a) => elsewhere(&a, &home::Config::load().machine_name).map(|on| {
+            format!(
+                "{} is yours already, and its copy is on {on}. Open coderhelm there to go on, or give it back from there first.",
+                s.ticket
+            )
+        }),
+        // It ended or somebody else took it while the code came.
+        Err(ApiError::Refused {
+            status: 403 | 409,
+            body,
+        }) if !body.message.is_empty() => Some(body.message),
         Err(e) => {
             log::event(
                 "own_ticket_holder",
-                &[("run", run_id), ("error", &e.code())],
+                &[("run", &s.run_id), ("error", &e.code())],
             );
             None
         }
@@ -358,16 +379,6 @@ fn elsewhere(a: &TakeoverAnswer, here: &str) -> Option<String> {
         "" | "your machine" => "another machine of yours".to_string(),
         name => name.to_string(),
     })
-}
-
-fn kept_on(ticket: &str, on: &str, left: &str) -> Unbegun {
-    Unbegun {
-        why: format!(
-            "{ticket} is yours already, and its copy is on {on}. Open coderhelm there to go on, or give it back from there first.{left}"
-        ),
-        refused: true,
-        elsewhere: true,
-    }
 }
 
 /// Whether another machine keeps the run's copy. Asking changes nothing.
@@ -568,7 +579,7 @@ pub fn work_on(r: &Remote, ticket: &str, repo: &str, run_id: &str) -> Outcome {
         Ok(b) if b.theirs => take_session::open(&b.run_id, From::Ticket),
         Ok(b) => take_session::open(&b.run_id, From::Screen),
         Err(e)
-            if !e.elsewhere
+            if !e.stop
                 && !run_id.is_empty()
                 && copy_here(run_id).is_some()
                 && !(e.refused && other_keeps(r, run_id)) =>
