@@ -602,7 +602,7 @@ pub fn mcp_entries(claude_json: &Path) -> BTreeMap<String, Value> {
         .as_object()
         .map(|m| {
             m.iter()
-                .filter(|(k, _)| su::server_name_ok(k))
+                .filter(|(k, v)| su::server_name_ok(k) && !crate::my_mcp::is_ours(v))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         })

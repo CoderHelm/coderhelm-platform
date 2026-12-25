@@ -43,6 +43,8 @@ pub fn wipe(reason: &str, everything: bool) {
         crate::kept::dir(),
         crate::runlog::dir(),
         home::state_dir().join("runs.json"),
+        crate::own_tickets::kept_file(),
+        crate::own_tickets::picks_file(),
     ] {
         remove(&d);
     }
@@ -102,6 +104,11 @@ mod tests {
         std::fs::write(home::claude_dir().join("x.jsonl"), "session").unwrap();
         std::fs::create_dir_all(home::work_dir().join("run_1")).unwrap();
         keystore::set(keystore::REFRESH, "rt").unwrap();
+        // Ticket titles and repository names are the team's too.
+        let lists = ["tickets.json", "ticket_repos.json"].map(|f| home::state_dir().join(f));
+        for f in &lists {
+            std::fs::write(f, "{}").unwrap();
+        }
         let c = home::Config {
             device_id: "dev_1".into(),
             server: "https://coderhelm.larkspur.example".into(),
@@ -112,6 +119,7 @@ mod tests {
         assert!(!home::repos_dir().exists());
         assert!(!home::claude_dir().exists());
         assert!(!home::work_dir().exists());
+        assert!(lists.iter().all(|f| !f.exists()));
         assert!(keystore::get(keystore::REFRESH).is_none());
         let after = home::Config::load();
         assert!(!after.enrolled());

@@ -968,7 +968,7 @@
         "tags": [
           "Runner"
         ],
-        "summary": "`POST /api/runner/runs/{run_id}/cancel`: cancels the run, as the button\non its page does and checked the same way. A machine working on it hears\nat its next poll (`runner::renew_held`).",
+        "summary": "`POST /api/runner/runs/{run_id}/cancel`: cancels the run, as the button\non its page does and checked the same way. A machine working on it hears\nat its next poll (`runner::renew_held`). A run that is with the person\nwho asks is let go: it ends, its ticket is free for anyone, and their\ncopy and their branch stay as they are.",
         "operationId": "cancel",
         "parameters": [
           {
@@ -1002,6 +1002,16 @@
             }
           },
           "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "",
             "content": {
               "application/json": {
@@ -1134,6 +1144,109 @@
             }
           },
           "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/tickets": {
+      "get": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`GET /api/runner/tickets`: the person's tickets and the ones nobody has.",
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Only tickets whose key or title has this, finished ones too",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/tickets/start": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/tickets/start`: one run of the ticket, with the person\nwho asks from its first moment.",
+        "operationId": "start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartWithMe"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartedWithMe"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Somebody has the ticket, or its repository has to be picked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
             "description": "",
             "content": {
               "application/json": {
@@ -12506,6 +12619,80 @@
           }
         }
       },
+      "StartWithMe": {
+        "type": "object",
+        "description": "`POST /api/runner/tickets/start`.",
+        "required": [
+          "ticket"
+        ],
+        "properties": {
+          "ticket": {
+            "type": "string",
+            "description": "A ticket key, or a GitHub issue (`owner/name#42` or its address)."
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`, as the person picked it. Empty: the ticket's own."
+          }
+        }
+      },
+      "StartedWithMe": {
+        "type": "object",
+        "description": "The answer to [`StartWithMe`].",
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "default": ""
+          },
+          "ticket": {
+            "type": "string",
+            "default": ""
+          },
+          "already": {
+            "type": "boolean",
+            "description": "The person had it already: nothing was started. The machine opens\nthe copy it has, or makes one from `brief`.",
+            "default": false
+          },
+          "branch": {
+            "type": "string",
+            "description": "The run's own branch, named when it was started.",
+            "default": ""
+          },
+          "push_to": {
+            "type": "string",
+            "description": "Where the person's work goes before it is given back\n(`TakeoverAnswer::push_to`). Empty: it can't be given back that way.",
+            "default": ""
+          },
+          "brief": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Brief",
+                "description": "What the work starts from."
+              }
+            ],
+            "default": null
+          },
+          "clone": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CloneGrant",
+                "description": "A read-only credential for the run's one repository."
+              }
+            ],
+            "default": null
+          },
+          "message": {
+            "type": "string",
+            "default": ""
+          }
+        }
+      },
       "Stats": {
         "type": "object",
         "required": [
@@ -13468,6 +13655,146 @@
             }
           }
         }
+      },
+      "TicketList": {
+        "type": "object",
+        "description": "The answer of `GET /api/runner/tickets`.",
+        "properties": {
+          "tickets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TicketRow"
+            },
+            "default": []
+          },
+          "total": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many there are, listed or not.",
+            "default": 0,
+            "minimum": 0
+          },
+          "as_of": {
+            "type": "string",
+            "description": "When the tracker was read (RFC 3339); empty when it wasn't.",
+            "default": ""
+          },
+          "note": {
+            "type": "string",
+            "description": "What is missing from the list and what to do about it, in one\nsentence. Empty when nothing is.",
+            "default": ""
+          },
+          "failed": {
+            "type": "boolean",
+            "description": "The tracker couldn't be read now, so a list kept from before is\nnewer knowledge than this one.",
+            "default": false
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The repositories the person may start work in, for a ticket whose\nrepository nobody knows.",
+            "default": []
+          }
+        }
+      },
+      "TicketRow": {
+        "type": "object",
+        "description": "One ticket of the list.",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "`WEB-42`, or `owner/name#42` for a GitHub issue.",
+            "default": ""
+          },
+          "title": {
+            "type": "string",
+            "default": ""
+          },
+          "url": {
+            "type": "string",
+            "description": "The ticket's own page, `https` only; empty when not known.",
+            "default": ""
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`: where its work goes; empty when nobody knows yet.",
+            "default": ""
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "It has work in more than one repository (`repo` is empty then).",
+            "default": []
+          },
+          "state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TicketState"
+              }
+            ],
+            "default": "ready"
+          },
+          "doing": {
+            "type": "string",
+            "description": "What CoderHelm does with it, in a word or two.",
+            "default": ""
+          },
+          "instead": {
+            "type": "string",
+            "description": "CoderHelm's run of it can't be taken over by the person: what they\ncan do instead, in a sentence. Empty when it can.",
+            "default": ""
+          },
+          "who": {
+            "type": "string",
+            "description": "Who has it.",
+            "default": ""
+          },
+          "waits_for": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The unfinished tickets it waits for. The person can start it anyway.",
+            "default": []
+          },
+          "run_id": {
+            "type": "string",
+            "default": ""
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "default": 0,
+            "minimum": 0
+          },
+          "pr_url": {
+            "type": "string",
+            "default": ""
+          },
+          "mine": {
+            "type": "boolean",
+            "description": "Assigned to the person; false: nobody has it.",
+            "default": false
+          }
+        }
+      },
+      "TicketState": {
+        "type": "string",
+        "description": "Where a ticket stands.",
+        "enum": [
+          "ready",
+          "with_you",
+          "with_someone",
+          "coder_helm",
+          "needs_answer",
+          "pull_request",
+          "done",
+          "other"
+        ]
       },
       "Tokens": {
         "type": "object",

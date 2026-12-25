@@ -302,7 +302,10 @@ fn every_path_that_ends_a_claim_tells_the_findings() {
     // Before any early return of the handler (a reopen returns early).
     assert!(told < handler.find("return ").unwrap());
     let api = include_str!("../../../../gateway/src/routes/api.rs");
-    assert!(fn_src(api, "pub async fn cancel_run(").contains("super::security::on_run_ended("));
+    // Both cancels, the page's and the machine's, end the run there.
+    assert!(fn_src(api, "pub async fn cancel_run(").contains("cancel_from("));
+    let cancel = fn_src(api, "pub(crate) async fn cancel_from(");
+    assert!(cancel.contains("super::security::on_run_ended("));
     let retry = fn_src(api, "pub async fn retry_run(");
     let event_at = retry
         .find("super::security::retry_event(")

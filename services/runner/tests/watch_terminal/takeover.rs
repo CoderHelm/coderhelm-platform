@@ -924,20 +924,50 @@ fn a_round_that_ended_meanwhile_leaves_the_branch() {
     assert_eq!(f.asked("/handed").last().unwrap()["from_branch"], true);
 }
 
-/// The server refuses the second takeover, as the run went to somebody else
-/// meanwhile: its words are shown, and no copy is made.
-#[test]
-fn a_round_that_ended_and_a_run_that_is_gone_makes_no_copy() {
-    let no = json!({"refuse_from_branch": "Sam took this run over."});
-    let f = fern_with("tk-round-gone", EDIT, no);
+/// The round ended while it was taken over, and the server answers `no` when
+/// the copy is to be made from the branch.
+fn ended_and_refused(name: &str, code: &str, says: &str) -> (Fern, Tty) {
+    let no = json!({"refuse_from_branch": {"code": code, "message": says}});
+    let f = fern_with(name, EDIT, no);
     let state = |s: &str| f.m.runs(json!([with(working(), json!({"state": s}))]));
     state("running");
-    let mut t = f.open(&["takeover", "FERN-128"]);
+    let t = f.open(&["takeover", "FERN-128"]);
     t.until("the run taken over", |_| f.took() == 1);
     state("stopped");
+    (f, t)
+}
+
+/// The run went to somebody else meanwhile: the server's words are shown, and
+/// no copy is made.
+#[test]
+fn a_round_that_ended_and_a_run_that_is_gone_makes_no_copy() {
+    let says = "Sam took this run over.";
+    let (f, mut t) = ended_and_refused("tk-round-gone", "invalid", says);
     let end = t.ends();
     has(&end, "The round had ended.");
-    has(&end, "Sam took this run over.");
+    has(&end, says);
     assert_eq!(f.took(), 2);
     assert!(!f.copy().exists(), "a copy was made");
+}
+
+/// A server that can't answer now, and an older one that says the run is
+/// theirs already, don't take it from them: the copy is made.
+#[test]
+fn a_round_that_ended_opens_from_the_branch_whatever_the_server_can_say() {
+    for (name, code, says) in [
+        ("tk-round-busy", "unavailable", "Try again in a moment."),
+        (
+            "tk-round-older",
+            "invalid",
+            "You already took this run over.",
+        ),
+    ] {
+        let (f, mut t) = ended_and_refused(name, code, says);
+        t.shows("Keep it for now");
+        assert!(f.took() >= 2);
+        assert!(f.copy().join("saved.ts").is_file(), "{name}: no copy");
+        answer(&mut t, "\x1b");
+        t.ends();
+        assert_eq!(f.record()["from_branch"], true, "{name}");
+    }
 }

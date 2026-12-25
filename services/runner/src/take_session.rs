@@ -429,13 +429,14 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
                 println!("The round had ended. Getting what it saved can take a few seconds...");
                 match handover::take(api, dev, run_id, true, Some(true)) {
                     Ok(now) => a = now,
+                    // The run is theirs already, and the branch is there.
+                    Err(e) if e.transient() => {}
                     // An older server's word for "it is yours".
                     Err(ApiError::Refused { body, .. })
                         if !body.message.contains("already took") =>
                     {
                         return Err(style::clean(&body.message))
                     }
-                    // The run is theirs already, and the branch is there.
                     Err(_) => {}
                 }
             }
@@ -1080,7 +1081,7 @@ fn brief(
 }
 
 /// Writes the brief for `h` and answers where it is.
-fn write_brief(h: &Handed, from: From) -> Option<PathBuf> {
+pub(crate) fn write_brief(h: &Handed, from: From) -> Option<PathBuf> {
     let remote = crate::steer_cli::remote_of(&home::Config::load());
     let c = remote
         .as_ref()
@@ -1209,6 +1210,8 @@ fn attend(bin: &Path, h: &mut Handed, ask: &str, from: From) -> Result<Ended, St
         c.current_dir(&cwd)
             // Set by a Claude Code this terminal may itself be in.
             .env_remove("CLAUDECODE")
+            // Its tools may hand back this run, which this process holds.
+            .env(crate::my_mcp::OPEN_RUN, &h.run_id)
             .envs(env.iter().map(|(k, v)| (k, v)));
         if std::env::var_os("CLAUDE_CONFIG_DIR").is_none()
             && dir != home::user_home().join(".claude")

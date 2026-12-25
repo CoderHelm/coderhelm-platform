@@ -71,7 +71,7 @@ pub struct Page<'a> {
 }
 
 impl Page<'_> {
-    fn inner(&self) -> usize {
+    pub(crate) fn inner(&self) -> usize {
         self.w.saturating_sub(1).clamp(1, WIDEST.max(self.wide))
     }
 }
@@ -111,7 +111,7 @@ pub fn spin(tick: usize, p: &Paint) -> &'static str {
     p.sym(SPIN[tick % SPIN.len()], SPIN_ASCII[tick % SPIN.len()])
 }
 
-fn rule(w: usize, p: &Paint) -> Line {
+pub(crate) fn rule(w: usize, p: &Paint) -> Line {
     Line::new().dim(p.sym("─", "-").repeat(w))
 }
 
@@ -353,7 +353,7 @@ fn hints(first: &[Hint], last: &[Hint], w: usize) -> Line {
 }
 
 /// The last lines: a rule, then the keys, a note or a question.
-fn footer(g: &Page, keys: &[Hint], last: &[Hint]) -> Vec<Line> {
+pub(crate) fn footer(g: &Page, keys: &[Hint], last: &[Hint]) -> Vec<Line> {
     let (w, p) = (g.inner(), &g.p);
     let mut out = vec![rule(w, p)];
     match g.foot {
@@ -418,7 +418,7 @@ fn footer(g: &Page, keys: &[Hint], last: &[Hint]) -> Vec<Line> {
 
 /// Header, as much of `body` as fits with `see` (a range of its lines) on
 /// the screen, and the footer at the bottom.
-fn assemble(
+pub(crate) fn assemble(
     g: &Page,
     head: Vec<Line>,
     body: Vec<Line>,
@@ -467,7 +467,7 @@ fn b_free(see: (usize, usize), end: usize) -> bool {
 
 // ── The list ───────────────────────────────────────────────────────────
 
-fn mark(on: bool, p: &Paint) -> Line {
+pub(crate) fn mark(on: bool, p: &Paint) -> Line {
     if on {
         Line::new().strong(Tone::Run, p.sym("▎", ">"))
     } else {
@@ -1134,7 +1134,10 @@ pub fn list_page(g: &Page) -> Vec<Line> {
     };
     let picked = g.rows.iter().position(|r| r.run_id == g.picked);
     let (body, at) = list_body(g);
-    let keys = keys_for(picked.map(|i| &g.rows[i]), g.asks);
+    let mut keys = keys_for(picked.map(|i| &g.rows[i]), g.asks);
+    // After what the picked run needs, before what only opens a page.
+    let page = keys.iter().position(|(k, _)| *k == "o");
+    keys.insert(page.unwrap_or(keys.len()), ("tab", "tickets"));
     let (head, foot) = (header(g), footer(g, &keys, &LIST_LAST));
     // The first run shows with its heading above it, when both fit.
     let first = at.first().copied().unwrap_or((0, 0));
@@ -2063,7 +2066,7 @@ pub const HELP: [(&str, &[Hint]); 3] = [
                 "a ticket's earlier runs; inside a run, open every step",
             ),
             ("page up, page down", "scroll; g and G go to the ends"),
-            ("+", "start a ticket on this machine"),
+            ("tab, +", "your own tickets; start one on this machine"),
             ("esc", "back to the list"),
             ("q", "leave; your runs go on"),
         ],
@@ -2771,7 +2774,7 @@ mod tests {
         assert!(!last(2).contains("cancel"));
         assert!(last(3).contains("e earlier runs"));
         assert!(last(4).contains("e hide earlier runs"));
-        assert_eq!(last(8), " ? help   q quit");
+        assert_eq!(last(8), " tab tickets   ? help   q quit");
         assert_eq!(
             last(9),
             " up down pick   enter open   e open all   s say   i interrupt   t take over   esc back   ? help"

@@ -86,12 +86,16 @@ impl Home {
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("TERM", "dumb")
             .env("CODERHELM_HOME", self.dir.join(".coderhelm"))
+            .env("CODERHELM_LINK_DIRS", "")
             .env("CODERHELM_KEYSTORE", "file")
             .env("CODERHELM_KEYSTORE_KEY", "heal-test-key")
             .env("CODERHELM_NOTIFY", "off")
             .env("CODERHELM_NO_BROWSER", "1")
             .env("CODERHELM_LAUNCHCTL", self.launchctl())
             .env("FAKE_LAUNCHD", self.fake())
+            // No release is reached: a newer one would replace the runner
+            // under test.
+            .env("https_proxy", "http://127.0.0.1:9")
             .stdin(Stdio::null())
             .status()
             .unwrap()

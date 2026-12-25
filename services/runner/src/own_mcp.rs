@@ -423,6 +423,8 @@ fn entries_with(
     let user_settings = read_json(&pc.dir.join("settings.json"), 1 << 20);
     let mut out: Vec<Entry> = servers_in(&cj["mcpServers"])
         .into_iter()
+        // The person's own tools for their tickets are no run's.
+        .filter(|(_, config)| !crate::my_mcp::is_ours(config))
         .map(|(name, config)| Entry {
             name,
             scope: McpScope::User,
@@ -435,6 +437,9 @@ fn entries_with(
     for (repo, dir) in clones {
         let pe = project_entry(&cj, dir);
         for (name, config) in servers_in(&pe["mcpServers"]) {
+            if crate::my_mcp::is_ours(&config) {
+                continue;
+            }
             out.push(Entry {
                 name,
                 scope: McpScope::Local,
