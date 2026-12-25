@@ -390,6 +390,93 @@ async fn an_older_run_is_not_started_over_beside_a_person() {
     assert_eq!(w.f.store.sent().len(), 1);
 }
 
+/// The ticket went on in a newer run: the branch of an older one may be that
+/// run's too, so the older one isn't started over. One that ended with nothing
+/// of a person on it is in nobody's way.
+#[tokio::test]
+async fn an_older_run_is_not_started_over_under_a_newer_one() {
+    let w = World::with_run_stopped_in("implement").await;
+    let newer = |status: &str, more: &[(&str, Value)]| {
+        let mut row = vec![
+            ("team_id", json!(TEAM)),
+            ("run_id", json!("01HZX3M5Q8R2T4V6W7Y9A1B2D4")),
+            ("status", json!(status)),
+            ("ticket_id", json!("GH-41")),
+            ("ticket_source", json!("github")),
+            ("repo", json!("acme/site")),
+        ];
+        row.extend(more.iter().cloned());
+        w.f.store.put("runs", &row);
+    };
+    let start_over = || {
+        let who = Extension(w.claims());
+        super::api::reset_and_rerun(State(w.state.clone()), who, Path(RUN.to_string()))
+    };
+    let ana = [("local_taken_over_by", json!("USER#ana"))];
+    let given = [("local_given_branch", json!("coderhelm/gh-41-card-block"))];
+    let kept = [("kept_branch", json!("coderhelm/gh-41-card-block"))];
+    let looked = [("kept_branch", json!("-"))];
+    let refused: [(&str, &[(&str, Value)]); 12] = [
+        // Given back, and it goes on.
+        ("running", &ana),
+        ("queued", &[]),
+        ("running", &[]),
+        ("awaiting_ci", &[]),
+        ("needs_input", &[]),
+        ("completed", &[]),
+        // Over, with a person's commits on the branch.
+        ("failed", &ana),
+        ("cancelled", &given),
+        ("closed", &kept),
+        ("retried", &ana),
+        ("archived", &ana),
+        ("merged", &[]),
+    ];
+    for (status, more) in refused {
+        newer(status, more);
+        let answer = start_over().await.err();
+        assert_eq!(answer, Some(StatusCode::CONFLICT), "{status} {more:?}");
+        assert_eq!(w.status().await, "failed", "{status} {more:?}");
+    }
+    assert!(w.f.store.sent().is_empty());
+    let free: [(&str, &[(&str, Value)]); 4] = [
+        ("failed", &looked),
+        ("cancelled", &[]),
+        ("closed", &[]),
+        ("retried", &[]),
+    ];
+    for (n, (status, more)) in free.into_iter().enumerate() {
+        newer(status, more);
+        change(&w, &[("status", json!("failed"))]);
+        assert!(start_over().await.is_ok(), "{status} {more:?}");
+        assert_eq!(w.f.store.sent().len(), n + 1, "{status}");
+    }
+    // The same number in another repository is another issue.
+    newer("running", &[("repo", json!("acme/other"))]);
+    change(&w, &[("status", json!("failed"))]);
+    assert!(start_over().await.is_ok());
+}
+
+/// The queue refuses the message: the run is as it was, and Start over works
+/// again.
+#[tokio::test]
+async fn a_start_over_the_queue_refused_can_be_pressed_again() {
+    let w = World::with_run_stopped_in("implement").await;
+    let start_over = || {
+        let who = Extension(w.claims());
+        super::api::reset_and_rerun(State(w.state.clone()), who, Path(RUN.to_string()))
+    };
+    w.f.store.fail_sends();
+    let refused = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(start_over().await.err(), refused);
+    assert_eq!(w.status().await, "failed");
+    assert!(w.f.store.sent().is_empty());
+    w.f.store.works_again();
+    assert!(start_over().await.is_ok());
+    assert_eq!(w.status().await, "retried");
+    assert_eq!(w.f.store.sent().len(), 1);
+}
+
 /// The ticket comes in again (an edit, a person's start) while a person has
 /// its run: nothing starts, their run says so once, and the ticket is free
 /// again when the run is given back, closed or cancelled.
@@ -525,7 +612,7 @@ async fn the_worker_is_tested_with_the_messages_queued_here() {
     let claims = jwt::validate_token(&t, &state.secrets.jwt_secret).unwrap();
     // Its plan was what failed: Retry plans again.
     put(RUN, "failed", &[("current_pass", json!("plan"))]);
-    super::api::retry_run(
+    let retried = super::api::retry_run(
         State(state.clone()),
         Extension(claims.clone()),
         Path(RUN.to_string()),
@@ -533,6 +620,7 @@ async fn the_worker_is_tested_with_the_messages_queued_here() {
     )
     .await
     .unwrap();
+    assert_eq!(retried.0.status, "retrying");
     let asked = json!({
         "questions": [{"id": "q1", "question": "Should an empty note show?"}],
         "asked_at": "2030-01-01T00:00:00Z"
@@ -562,7 +650,8 @@ async fn the_worker_is_tested_with_the_messages_queued_here() {
         if v.get("new_run_id").is_some() {
             v["new_run_id"] = json!("01HZX3M5Q8R2T4V6W7Y9A1B2E5");
         }
-        for a in v["answers"].as_array_mut().into_iter().flatten() {
+        let answers = v.get_mut("answers").and_then(Value::as_array_mut);
+        for a in answers.into_iter().flatten() {
             a["answered_at"] = json!("2030-01-01T00:00:00Z");
         }
         let text = serde_json::to_string_pretty(&v).unwrap() + "\n";

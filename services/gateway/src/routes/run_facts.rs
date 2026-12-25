@@ -490,6 +490,10 @@ mod tests {
         ),
         ("pass_history", "the current step is in `current_pass`"),
         ("questions_url", "the questions are in `questions`"),
+        (
+            "questions_closed",
+            "whose answers are refused: the answer's reply says so",
+        ),
         ("answers", "answers continue the run, which Chat reads"),
         ("answers_url", "answers continue the run, which Chat reads"),
         ("continued_run_id", "the continuing run is its own record"),

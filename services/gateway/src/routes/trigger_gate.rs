@@ -418,6 +418,36 @@ pub(crate) async fn person_on_ticket_of(
     Ok(with_person(&runs).map(|(_, who)| theirs(&who)))
 }
 
+/// A run of `item`'s ticket later than `item` that its branch may matter to
+/// ([`branch_counts`]): `item` isn't started over then.
+pub(crate) async fn later_run_counts(
+    state: &AppState,
+    team_id: &str,
+    item: &Item,
+) -> Result<Option<String>, String> {
+    let runs = ticket_runs(state, team_id, field(item, "ticket_id")).await?;
+    let issue = field(item, "ticket_source") == "github";
+    let runs = own_runs(runs, issue.then(|| field(item, "repo")));
+    let mine = field(item, "run_id");
+    let mut later = runs.iter().filter(|r| field(r, "run_id") > mine);
+    Ok(later
+        .find(|r| branch_counts(r))
+        .map(|r| field(r, "run_id").to_string()))
+}
+
+/// Whether the branch of the run `i` still matters: always, until the run
+/// failed, was cancelled, closed or archived, or went on in another run, and
+/// after that while a person's commits may be on it.
+fn branch_counts(i: &Item) -> bool {
+    use common::run_status::{ARCHIVED, CANCELLED, CLOSED, FAILED, RETRIED};
+    let over = [FAILED, CANCELLED, CLOSED, RETRIED, ARCHIVED].contains(&field(i, "status"));
+    let persons = !field(i, "local_taken_over_by").is_empty()
+        || !field(i, common::local_runs::given::BRANCH).is_empty()
+        // The worker writes "-" when it looked and found none.
+        || !["", "-"].contains(&field(i, "kept_branch"));
+    !over || persons
+}
+
 /// The newest run of `item`'s ticket when that is a later one than `item`.
 pub(crate) async fn later_run(
     state: &AppState,

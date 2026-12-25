@@ -3772,6 +3772,22 @@ pub async fn reset_and_rerun(
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
     }
+    // Nor when the ticket went on in a later run, whoever works on it: the
+    // branch may be that one's now, or hold a person's commits.
+    match super::trigger_gate::later_run_counts(&state, &claims.team_id, item).await {
+        Ok(None) => {}
+        Ok(Some(later)) => {
+            info!(
+                run_id,
+                later, "Start over refused: the ticket has a newer run"
+            );
+            return Err(StatusCode::CONFLICT);
+        }
+        Err(e) => {
+            error!(run_id, error = %e, "Start over: the ticket's runs weren't read");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
 
     let repo = item
         .get("repo")

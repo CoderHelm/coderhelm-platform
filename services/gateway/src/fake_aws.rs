@@ -239,6 +239,12 @@ impl Store {
         self.fail_reads(table, &format!("update only {field}"));
     }
 
+    /// Makes the queue refuse every message.
+    #[allow(dead_code)]
+    pub fn fail_sends(&self) {
+        self.fail_reads("sqs", "send");
+    }
+
     fn update_fails(&self, req: &Value) -> bool {
         let table = req["TableName"].as_str().unwrap_or("");
         let names = req["ExpressionAttributeNames"].as_object();
@@ -591,6 +597,9 @@ async fn handle(
         "DynamoDB_20120810" => dynamo(&store, op, &req),
         "AWSCognitoIdentityProviderService" => cognito(&store, op, &req),
         "TrentService" => kms(&store, op, &req),
+        "AmazonSQS" if op == "SendMessage" && store.read_fails("sqs", Some("send")) => {
+            error("AccessDenied", "the queue refuses the message")
+        }
         "AmazonSQS" if op == "SendMessage" => {
             let mut sent = store.sent.lock().unwrap();
             sent.push((
