@@ -432,7 +432,7 @@ async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
     use common::local_runs::{check_again::FIRST_LANDING, store::Tables, Tick, TickMessage};
     use common::messages::WorkerMessage;
     let (f, state) = setup().await;
-    claimed(&f, &state, "RUNO14").await;
+    let (_, device) = claimed(&f, &state, "RUNO14").await;
     let t = tables(&state);
     let text = |v: &str| AttributeValue::S(v.into());
     let sets = [
@@ -446,7 +446,8 @@ async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
     work.round = round + 1;
     work.state = "queued".into();
     work.device = String::new();
-    work.created_at = rfc(now());
+    work.follow_up = true;
+    work.target_device = device.clone();
     work.fallback_at = now() + 300;
     t.put_work(&work).await.unwrap();
     let key = Tables::blob_key(TEAM, "RUNO14", round + 1, FIRST_LANDING);
@@ -485,19 +486,33 @@ async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
     let before = moves().len();
     let (s, v) = take().await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    assert!(
-        v["message"].as_str().unwrap().contains("If it's off"),
-        "{v}"
-    );
+    let said = v["message"].as_str().unwrap();
+    assert!(said.contains("waits up to 5 minutes"), "{v}");
+    assert!(said.contains("\"Run in cloud now\""), "{v}");
     assert_eq!(v["message"], json!(listed().await));
     let at = state_of(&state, "RUNO14").await;
     assert_ne!(at, Some(LocalState::TakenOver));
     assert_eq!(moves().len(), before, "the machine has its time");
 
-    // Past that time the cloud is asked for it, however long somebody chose
-    // to wait since: the look that was to do it may be gone.
-    work.created_at = rfc(now() - 360);
+    // Somebody chose to wait longer: that holds here too.
     work.fallback_at = now() + 6 * 3600;
+    t.put_work(&work).await.unwrap();
+    let (s, v) = take().await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let said = v["message"].as_str().unwrap();
+    assert!(said.contains("waits up to 6 hours"), "{v}");
+    assert_eq!(moves().len(), before, "{v}");
+
+    // Past that time the cloud is asked for it, for the run as it is now:
+    // the look that was to do it may be gone.
+    let epoch = t
+        .run_local(TEAM, "RUNO14")
+        .await
+        .unwrap()
+        .unwrap()
+        .lease
+        .epoch;
+    work.fallback_at = now() - 1;
     t.put_work(&work).await.unwrap();
     let (s, v) = take().await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
@@ -509,7 +524,10 @@ async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
     assert_eq!(sent.len(), before + 1, "{sent:?}");
     let last = sent.last().unwrap();
     assert_eq!((last.run_id.as_str(), last.round), ("RUNO14", round + 1));
-    assert!(matches!(last.tick, Tick::ToCloud { .. }), "{last:?}");
+    assert!(
+        matches!(last.tick, Tick::ToCloud { epoch: Some(e), .. } if e == epoch),
+        "{last:?}"
+    );
 
     // Once it is over, the run is theirs to take.
     t.delete_blob(&key).await;

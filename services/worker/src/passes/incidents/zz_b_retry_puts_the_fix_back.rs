@@ -1432,8 +1432,8 @@ fn the_machine_checks_the_code_that_lands_without_some_of_its_files() {
         let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
         let waits = t.work(TEAM, ANA, &r.run).await.unwrap().unwrap();
         assert_eq!((rec.round, waits.round), (1, 2), "{}", r.story());
-        let now = chrono::Utc::now().timestamp();
-        for (at, asked) in [(now, Asked::Waits), (now + 301, Asked::Late)] {
+        let (now, due) = (chrono::Utc::now().timestamp(), waits.due_at());
+        for (at, asked) in [(now, Asked::Until(due)), (due, Asked::Late)] {
             let is = t.check_asked(TEAM, &rec, Some(&waits), at).await;
             assert_eq!(is, Ok(Some(asked)), "{}", r.story());
         }
@@ -1469,6 +1469,7 @@ fn the_cloud_checks_it_when_the_machine_went_away() {
             round: 2,
             tick: common::local_runs::Tick::ToCloud {
                 reason: RouteReason::AssigneeOfflineWaited.as_str().into(),
+                epoch: None,
             },
         };
         crate::passes::local_run::tick::run(&r.state, gone)

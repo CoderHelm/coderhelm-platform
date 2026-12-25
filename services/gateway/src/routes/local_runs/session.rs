@@ -997,27 +997,34 @@ pub async fn takeover(
 
 const BEING_CHECKED: &str = "Your machine finished this round, and CoderHelm is checking its work before it goes on the branch. Take the run over once that's done.";
 
-/// The same while its machine is asked to check that work once more.
-fn asked_words(asked: Asked) -> &'static str {
-    match asked {
-        Asked::Waits => "Your machine finished this round and is asked to check once more what goes on the branch. If it's off, CoderHelm checks it after a few minutes. Take the run over once that's done.",
-        Asked::Late => "Your machine finished this round but didn't check once more what goes on the branch, so CoderHelm checks it now. Take the run over once that's done.",
-    }
+/// The same while its machine is asked to check that work once more, until
+/// when, and how to end the wait.
+fn asked_words(asked: Asked, now: i64) -> String {
+    let Asked::Until(due) = asked else {
+        return "Your machine finished this round and didn't check once more what goes on the branch, so CoderHelm checks it now. Take the run over once that's done.".into();
+    };
+    let left = match (due - now + 59) / 60 {
+        ..=1 => "a minute".to_string(),
+        m @ ..=89 => format!("{m} minutes"),
+        m => format!("{} hours", (m + 30) / 60),
+    };
+    format!("Your machine finished this round and is asked to check once more what goes on the branch. CoderHelm waits up to {left} for it. To not wait, choose \"Run in cloud now\" on the run page. Take the run over once the check is done.")
 }
 
 /// Why a run that [`cant_take`] allows can't be taken over yet, for a list:
 /// the takeover reads the same.
-pub(super) async fn not_yet(t: &Tables, team: &str, rec: &RunRecord) -> Option<&'static str> {
+pub(super) async fn not_yet(t: &Tables, team: &str, rec: &RunRecord) -> Option<String> {
     // Its machine has the work.
     if rec.lease.holder.starts_with("local:") {
         return None;
     }
+    let at = now();
     let read = async {
         let waiting = t.work(team, &rec.person, &rec.run_id).await?;
-        t.check_asked(team, rec, waiting.as_ref(), now()).await
+        t.check_asked(team, rec, waiting.as_ref(), at).await
     };
     match read.await {
-        Ok(asked) => asked.map(asked_words),
+        Ok(asked) => asked.map(|a| asked_words(a, at)),
         Err(e) => {
             tracing::warn!(run_id = %rec.run_id, error = %e, "Finished work not read for a list");
             None
@@ -1318,14 +1325,24 @@ async fn take_as_read(
         Ok(None) => {}
         Ok(Some(asked)) => {
             // Past its time nothing else may end the wait: its own look can
-            // be lost, or come to nothing once the run's epoch moved.
+            // be lost, or come to nothing once the run's epoch moved. Only
+            // for the run as it was read: a machine that takes it keeps it.
             if asked == Asked::Late {
                 let why = RouteReason::AssigneeOfflineWaited.as_str();
-                if let Err(e) = super::send_to_cloud(state, &team, &run_id, number, why).await {
+                if let Err(e) = super::send_to_cloud_at(
+                    state,
+                    &team,
+                    &run_id,
+                    number,
+                    why,
+                    Some(rec.lease.epoch),
+                )
+                .await
+                {
                     return Ok(unavailable("Finished work not sent to its checks", e));
                 }
             }
-            return Ok(conflict(asked_words(asked)));
+            return Ok(conflict(&asked_words(asked, at)));
         }
         Err(e) => return Ok(unavailable("Finished work not read for a takeover", e)),
     }

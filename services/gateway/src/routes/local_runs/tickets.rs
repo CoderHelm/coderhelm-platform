@@ -174,7 +174,7 @@ pub(super) async fn look_closer(state: &AppState, team: &str, runs: &[Item], at:
     };
     let rec = common::local_runs::store::RunRecord::from_item(run);
     if let Some(why) = super::session::not_yet(&tables(state), team, &rec).await {
-        at.instead = why.into();
+        at.instead = why;
     }
 }
 

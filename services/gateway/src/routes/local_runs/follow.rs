@@ -324,12 +324,13 @@ pub async fn run_follow_up(
                     "No follow-up is waiting for your machine.",
                 );
             };
-            if let Err(e) = super::send_to_cloud(
+            if let Err(e) = super::send_to_cloud_at(
                 &state,
                 &team,
                 &run_id,
                 w.round,
                 RouteReason::OverrideCloud.as_str(),
+                Some(rec.lease.epoch),
             )
             .await
             {

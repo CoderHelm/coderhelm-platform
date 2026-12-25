@@ -4815,7 +4815,7 @@ async fn a_plan_is_written_on_priyas_machine_end_to_end() {
     assert!(
         sent.iter().any(|m| matches!(m, WorkerMessage::LocalTick(t)
             if t.run_id == w.run_id
-                && t.tick == common::local_runs::Tick::ToCloud { reason: "plan_done".into() })),
+                && t.tick == common::local_runs::Tick::ToCloud { reason: "plan_done".into(), epoch: None })),
         "the worker is told to go on from the plan\n{}",
         w.dump()
     );
@@ -4854,7 +4854,7 @@ async fn an_offline_mac_is_said_and_the_cloud_offered_never_switched_silently() 
     assert!(
         w.sent().iter().any(|m| matches!(m, WorkerMessage::LocalTick(t)
             if t.run_id == w.run_id
-                && t.tick == common::local_runs::Tick::ToCloud { reason: "override_cloud".into() })),
+                && t.tick == common::local_runs::Tick::ToCloud { reason: "override_cloud".into(), epoch: None })),
         "{}",
         w.dump()
     );

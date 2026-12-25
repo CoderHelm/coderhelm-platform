@@ -10,7 +10,6 @@
 
 use common::local_runs::api::machines::{Executor, LocalState, RouteReason, WhereWhy};
 use common::local_runs::api::run::{Brief, CheckOnly, CHECK_ONLY_RUNNER};
-use common::local_runs::check_again::WAIT_MINUTES;
 use common::local_runs::route::{ready_for, Decision, Machine, ONLINE_SECS};
 use common::local_runs::store::{state_str, RunRecord, Tables, Write};
 use common::local_runs::LandMessage;
@@ -20,6 +19,9 @@ use super::{n, now, s};
 use crate::models::TicketMessage;
 use crate::WorkerState;
 
+/// How long the machine has to take the round, and to come back when it
+/// went away in the middle of it, whatever the team waits for its work.
+const WAIT_MINUTES: u32 = 5;
 pub(crate) const WAIT_SECS: i64 = WAIT_MINUTES as i64 * 60;
 /// The landing a round that only checks came from, kept beside its brief.
 const FIRST: &str = common::local_runs::check_again::FIRST_LANDING;

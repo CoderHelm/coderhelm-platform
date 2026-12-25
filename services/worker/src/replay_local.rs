@@ -2297,6 +2297,7 @@ fn a_run_never_moves_with_the_machines_checks() {
         let moves = || common::local_runs::TickMessage {
             tick: common::local_runs::Tick::ToCloud {
                 reason: RouteReason::RunnerNotReady.as_str().into(),
+                epoch: None,
             },
             ..r.given()
         };
@@ -2327,6 +2328,7 @@ fn a_run_handed_back_as_it_is_moves_in_one_write() {
         let moves = common::local_runs::TickMessage {
             tick: common::local_runs::Tick::ToCloud {
                 reason: RouteReason::HandedBack.as_str().into(),
+                epoch: None,
             },
             ..r.given()
         };
@@ -2416,6 +2418,7 @@ fn a_fix_round_that_waited_goes_to_the_cloud_with_its_message() {
             let moves = || common::local_runs::TickMessage {
                 tick: common::local_runs::Tick::ToCloud {
                     reason: RouteReason::RunnerNotReady.as_str().into(),
+                    epoch: None,
                 },
                 ..r.given()
             };
@@ -2503,6 +2506,19 @@ impl Replay {
         common::local_runs::TickMessage {
             tick: common::local_runs::Tick::ToCloud {
                 reason: RouteReason::RunnerNotReady.as_str().into(),
+                epoch: None,
+            },
+            ..self.given()
+        }
+    }
+
+    /// The move as somebody asked for it who read the run at `epoch`.
+    fn moves_at(&self, epoch: u64) -> common::local_runs::TickMessage {
+        common::local_runs::TickMessage {
+            round: 2,
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::AssigneeOfflineWaited.as_str().into(),
+                epoch: Some(epoch),
             },
             ..self.given()
         }
@@ -2649,6 +2665,52 @@ fn two_moves_at_once_land_finished_work_once() {
             first.unwrap();
             r.only_lands(kind).await;
         }
+    });
+}
+
+/// The same move asked for twice, by two presses of one button: the finished
+/// work lands once, and nothing is coded in the cloud.
+#[test]
+fn a_move_asked_for_twice_lands_finished_work_once() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::Tick;
+    deep(|| async {
+        for kind in [RoundKind::Initial, RoundKind::CiFix] {
+            let mut r = Replay::new().await;
+            let look = r.sleeps_over_the_checks_of(kind).await;
+            let Tick::Check { epoch } = look.tick else {
+                panic!("{look:?}")
+            };
+            let asked = r.moves_at(epoch);
+            for _ in 0..2 {
+                tick::run(&r.state, asked.clone()).await.unwrap();
+                r.only_lands(kind).await;
+            }
+            // The run's own look comes after them.
+            tick::run(&r.state, look).await.unwrap();
+            r.only_lands(kind).await;
+        }
+    });
+}
+
+/// A machine took the round after the move was asked for: it goes on there.
+#[test]
+fn a_move_asked_for_before_a_machine_took_the_round_leaves_it_there() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::Tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let look = r.sleeps_over_the_checks().await;
+        let Tick::Check { epoch } = look.tick else {
+            panic!("{look:?}")
+        };
+        let before = r.row();
+        tick::run(&r.state, r.moves_at(epoch - 1)).await.unwrap();
+        assert_eq!(r.row(), before);
+        assert_eq!(r.aws.store.sent().len(), r.taken, "{}", r.whole_story());
+        let key = Tables::blob_key(TEAM, &r.run, 2, "first-landing");
+        let first: Option<LandMessage> = r.tables().blob(&key).await.unwrap();
+        assert!(first.is_some(), "the finished work still waits");
     });
 }
 
