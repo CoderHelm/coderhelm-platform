@@ -1493,9 +1493,7 @@ pub fn remove_worktree_of(clone: &Path, worktree: &Path) {
     c.args(["worktree", "remove", "--force"]).arg(worktree);
     let _ = run_for(c, 60);
     home::remove(worktree);
-    let mut c = git::cmd(Some(clone));
-    c.args(["worktree", "prune"]);
-    let _ = run_for(c, 60);
+    crate::copies::drop_entry(&clone.join(".git"), worktree);
 }
 
 /// The git folders a worktree of the person's clone writes to when it

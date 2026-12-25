@@ -780,7 +780,7 @@ async fn a_jira_ticket_is_started_by_the_person_it_is_assigned_to() {
     for (ticket, says) in [
         ("FERN-160", "FERN-160 is assigned to Sam Okoro."),
         ("FERN-9", "FERN-9 is finished in Jira already."),
-        ("FERN-777", "CoderHelm can't find FERN-777 in Jira."),
+        ("FERN-777", "CoderHelm couldn't read FERN-777 in Jira, so nothing was started. It may have moved to another project, or CoderHelm may not have access to it. Try again in a moment."),
     ] {
         let (s, v) = start_in(&state, &tok, ticket, REPO).await;
         assert_eq!((s, &v["message"]), (StatusCode::CONFLICT, &json!(says)));
@@ -931,6 +931,19 @@ fn a_tickets_runs_say_where_it_stands() {
         standing(&[newer, run(&mine)], PRIYA, now).state,
         TicketState::WithYou
     );
+    // One that gave way never started: the ticket stands where the run that
+    // had it stands. One that went on in a later run is no such run.
+    let asks = [("run_id", "R1"), ("status", "needs_input")];
+    let gave_way = |to| run(&[("run_id", "R2"), ("status", "retried"), ("retried_as", to)]);
+    for (old, stands) in [
+        (run(&pr), TicketState::PullRequest),
+        (run(&asks), TicketState::NeedsAnswer),
+    ] {
+        let at = standing(&[old.clone(), gave_way("R1")], PRIYA, now);
+        assert_eq!((at.state, at.run_id.as_str()), (stands, "R1"));
+        let at = standing(&[old, gave_way("R3")], PRIYA, now);
+        assert_eq!(at.state, TicketState::Ready);
+    }
 }
 
 #[test]

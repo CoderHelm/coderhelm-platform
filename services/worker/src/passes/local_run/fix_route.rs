@@ -754,9 +754,10 @@ async fn join(
 /// round the cloud has goes on by itself, and a run that ended before it
 /// went on is nobody's.
 fn with_person(rec: &RunRecord) -> bool {
-    use common::run_status::{ended_by_person, AWAITING_CI, MERGED, RUNNING};
+    use common::local_runs::store::{with_person, TAKEN};
+    use common::run_status::{AWAITING_CI, RUNNING};
     if rec.state == Some(LocalState::TakenOver) {
-        return !(ended_by_person(&rec.status) || rec.status == MERGED);
+        return with_person(&rec.status, TAKEN);
     }
     !rec.given_branch.is_empty()
         && [RUNNING, AWAITING_CI].contains(&rec.status.as_str())

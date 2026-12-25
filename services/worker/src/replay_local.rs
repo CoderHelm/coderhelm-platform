@@ -4463,30 +4463,56 @@ fn a_run_taken_over_while_another_starts_keeps_the_ticket() {
     });
 }
 
-/// The same a moment earlier: nobody had it when the new run looked, and
-/// they take it over before that run has written that it holds the ticket.
+/// The same at every moment before that: they take it over just before each
+/// thing the new run writes, until it has ended the earlier run's wait. One
+/// of those moments is after it looked who has the ticket and before it has
+/// written that the ticket is its own.
 #[test]
 fn a_run_taken_over_just_before_another_holds_the_ticket_keeps_it() {
     deep(|| async {
-        let (r, _) = starts_again(|_, _| {}).await;
-        let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
-        let earlier = earlier.as_str().unwrap();
-        let waits = [("status", text("needs_input"))];
-        r.tables().set_run(TEAM, earlier, &waits).await.unwrap();
-        let held = r.aws.store.stop_put(&r.run);
-        let taken = async {
-            held.came.notified().await;
-            let taken = [("local_state", text("taken_over"))];
-            r.tables().set_run(TEAM, earlier, &taken).await.unwrap();
-            held.go.notify_one();
-        };
-        tokio::join!(r.step(r.ticket(Some(ANA))), taken);
-        assert_eq!(r.row(), Value::Null, "a run started beside them");
-        let rows = r.aws.store.rows("runs");
-        assert_eq!(rows[0]["status"], json!("needs_input"), "{:#}", rows[0]);
-        let holds = r.aws.store.rows("teams");
-        let holds = holds.iter().find(|t| t["run_id"] == json!(earlier));
-        assert!(holds.is_some(), "the ticket isn't theirs");
+        for n in 0.. {
+            let (r, _) = starts_again(|_, _| {}).await;
+            let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+            let earlier = earlier.as_str().unwrap();
+            let row = || {
+                let rows = r.aws.store.rows("runs");
+                rows.into_iter().find(|x| x["run_id"] == *earlier).unwrap()
+            };
+            let waits = [("status", text("needs_input"))];
+            r.tables().set_run(TEAM, earlier, &waits).await.unwrap();
+            let mut held = r.aws.store.stop_put(&r.run);
+            let taken = async {
+                for _ in 0..n {
+                    held.came.notified().await;
+                    let next = r.aws.store.stop_put(&r.run);
+                    held.go.notify_one();
+                    held = next;
+                }
+                held.came.notified().await;
+                let waits = row()["status"] == "needs_input";
+                if waits {
+                    let taken = [("local_state", text("taken_over"))];
+                    r.tables().set_run(TEAM, earlier, &taken).await.unwrap();
+                }
+                held.go.notify_one();
+                waits
+            };
+            let mut step = Box::pin(r.step(r.ticket(Some(ANA))));
+            let theirs = tokio::select! {
+                waits = taken => waits,
+                _ = &mut step => false,
+            };
+            if !theirs {
+                assert!(n >= 2, "{n}: it never wrote that it holds the ticket");
+                return;
+            }
+            step.await;
+            assert_eq!(r.row(), Value::Null, "{n}: a run started beside them");
+            assert_eq!(row()["status"], json!("needs_input"), "{n}: {:#}", row());
+            let holds = r.aws.store.rows("teams");
+            let holds = holds.iter().find(|t| t["run_id"] == *earlier);
+            assert!(holds.is_some(), "{n}: the ticket isn't theirs");
+        }
     });
 }
 

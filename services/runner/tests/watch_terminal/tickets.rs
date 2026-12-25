@@ -160,9 +160,12 @@ fn asked(seen: &Seen, part: &str) -> usize {
         .count()
 }
 
+/// What was posted to take a run over. Asking whose it is sends nothing.
 fn took(seen: &Seen) -> Vec<Value> {
     let seen = seen.lock().unwrap();
-    let took = seen.iter().filter(|(p, _)| p.ends_with("/takeover"));
+    let took = seen
+        .iter()
+        .filter(|(p, b)| p.ends_with("/takeover") && !b.is_empty());
     took.map(|(_, b)| serde_json::from_str(b).unwrap_or_default())
         .collect()
 }
@@ -309,6 +312,30 @@ fn a_ticket_another_machine_keeps_opens_nothing_here() {
         .join("repos/fernway/shop/.git/refs/heads/coderhelm")
         .join(RUN)
         .exists());
+    t.press("q");
+    t.ends();
+}
+
+/// She let the ticket go on its page while the code was downloading: the
+/// server's words show, Claude never opens, and the new copy goes again.
+#[test]
+fn a_ticket_let_go_while_its_code_comes_opens_nothing() {
+    let over = json!({"refused": {"code": "invalid", "message": "This run has ended. Its branch is yours to use."}});
+    let (m, seen) = with_keeper("overnow", SHOP, ticket_list(), None, Some(over));
+    let claude = m.home.join("claude");
+    let env = [("CODERHELM_CLAUDE_BIN", claude.to_str().unwrap())];
+    let mut t = m.open(&["tickets"], (80, 24), &env);
+    t.shows("FERN-152");
+    t.press("\r");
+    let s = t.shows("This run has ended.").text();
+    println!("{s}");
+    let words: Vec<&str> = s.split_whitespace().collect();
+    assert!(words.join(" ").contains("Nothing was opened here."), "{s}");
+    assert_eq!(took(&seen).len(), 2, "asked once more, then believed");
+    assert!(!m.home.join("claude.log").exists());
+    assert!(!m.home.join(".coderhelm/work").join(RUN).exists());
+    let kept = std::fs::read_dir(m.home.join(".coderhelm/state/handed")).unwrap();
+    assert_eq!(kept.count(), 0);
     t.press("q");
     t.ends();
 }

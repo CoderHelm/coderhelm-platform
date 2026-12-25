@@ -434,7 +434,7 @@ pub(crate) fn drop_copy(h: &Handed) {
         let wt = c.worktree.to_string_lossy();
         let _ = git::out(&c.common, &["worktree", "remove", "--force", &wt]);
         home::remove_now(&c.worktree);
-        let _ = git::out(&c.common, &["worktree", "prune"]);
+        crate::copies::drop_entry(&c.common, &c.worktree);
         home::remove_now(&file);
         // The folders it was in, once nothing is left in them.
         for d in c.worktree.ancestors().skip(1) {
