@@ -1111,6 +1111,61 @@ pub fn put_section(body: &str, section: &str) -> String {
     format!("{}\n\n{section}", body.trim_end())
 }
 
+/// The pull request whose commits this one repeats, when its stack section
+/// says so.
+fn repeats(body: &str) -> Option<u64> {
+    let (a, b) = (body.find(SECTION_START)?, body.find(SECTION_END)?);
+    let said = body.get(a..b)?.split_once("## Repeats #")?.1;
+    let end = said.find(|c: char| !c.is_ascii_digit());
+    said[..end.unwrap_or(said.len())].parse().ok()
+}
+
+/// `body` without its stack section.
+fn without_section(body: &str) -> String {
+    match (body.find(SECTION_START), body.find(SECTION_END)) {
+        (Some(a), Some(b)) if b > a => {
+            let after = body[b + SECTION_END.len()..].trim_start();
+            format!("{}\n\n{after}", body[..a].trim_end())
+                .trim()
+                .to_string()
+        }
+        _ => body.to_string(),
+    }
+}
+
+/// Lets go of a pull request held because it repeats another one's commits,
+/// once that one is merged or closed: there is nothing left to wait for.
+/// Files that need a person's look keep theirs. Returns the body as it is
+/// now; while the other one is open or can't be read, the hold stays.
+pub async fn let_go(gh: &GitHubClient, owner: &str, repo: &str, pr: u64, body: String) -> String {
+    let Some(n) = repeats(&body) else {
+        return body;
+    };
+    match gh.get_pull_request(owner, repo, n).await {
+        Ok(p) if p["state"].as_str() == Some("closed") => {}
+        Ok(_) => return body,
+        Err(e) => {
+            tracing::warn!(pr, dep = n, error = %e, "Couldn't read the pull request this one repeats");
+            return body;
+        }
+    }
+    let now = without_section(&body);
+    match crate::passes::description::save(gh, owner, repo, pr, &now).await {
+        Ok(()) => {
+            tracing::info!(
+                pr,
+                dep = n,
+                "The repeated pull request is closed: no longer held"
+            );
+            now
+        }
+        Err(e) => {
+            tracing::warn!(pr, dep = n, error = %e, "Couldn't take the stack section out");
+            body
+        }
+    }
+}
+
 /// States the dependency in the open pull request.
 pub async fn note_pr(github: &GitHubClient, owner: &str, repo: &str, pr: u64, dep: &Dependency) {
     let Ok(p) = github.get_pull_request(owner, repo, pr).await else {
@@ -1128,6 +1183,28 @@ pub async fn note_pr(github: &GitHubClient, owner: &str, repo: &str, pr: u64, de
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_repeated_commits_name_what_to_wait_for() {
+        let mut d = Dependency {
+            number: 42,
+            branch: "abc-12-schema".into(),
+            not_stacked: true,
+            ..Default::default()
+        };
+        let body = put_section("## Summary\n\nOne field.", &d.section());
+        let after = format!("{body}\n\nCloses #7");
+        assert_eq!(repeats(&after), Some(42));
+        let gone = without_section(&after);
+        assert_eq!(gone, "## Summary\n\nOne field.\n\nCloses #7");
+        assert_eq!((repeats(&gone), hold(&gone)), (None, None));
+        // Files somebody has to look at stay held whatever #42 becomes.
+        d.not_stacked = false;
+        d.unresolved = vec!["src/a.ts".into()];
+        let body = put_section("Body", &d.section());
+        assert_eq!(repeats(&body), None);
+        assert!(hold(&body).is_some());
+    }
 
     #[test]
     fn a_ticket_names_what_it_depends_on() {

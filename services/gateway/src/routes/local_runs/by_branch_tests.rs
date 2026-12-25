@@ -14,6 +14,7 @@ use common::local_runs::{Tick, TickMessage};
 use common::messages::WorkerMessage;
 use runner_api::handed::{HandedKind, HandedPost, Pushed, TakeoverPost};
 use runner_api::machines::LocalState;
+use runner_api::run::RoundKind;
 use serde_json::{json, Value};
 
 use super::handed_tests::{claimed, nothing, post, run_item, send, set};
@@ -142,6 +143,15 @@ impl Own {
         let priya = claims(PRIYA, "member", Some("priya-raman"));
         let state = State(self.state.clone());
         read(handed::give_back(state, Extension(priya), Path(self.run.into())).await).await
+    }
+
+    /// Given back on the page, or from her copy with nothing changed in it.
+    async fn page_or_untouched(&self, page: bool, round: u32) -> (StatusCode, Value) {
+        if page {
+            return self.page().await;
+        }
+        let p = HandedPost { round, ..nothing() };
+        self.give(p).await
     }
 
     /// How often the worker was told to go on.
@@ -676,4 +686,84 @@ async fn the_page_names_the_machine_that_keeps_the_copy() {
     assert_eq!(look().await.unwrap(), o.branch);
     set(&o.state, o.run, "local_state", "running").await;
     assert_eq!(look().await.unwrap_err().code, "not_taken");
+}
+
+/// A round that waits for her machine, which nobody claimed: the run's last
+/// claimed round is an earlier one (`was`, its number and kind).
+async fn waiting(o: &Own, round: u32, kind: RoundKind, was: (u32, &str)) {
+    let t = tables(&o.state);
+    let mut w = t.work(TEAM, PRIYA, o.run).await.unwrap().unwrap();
+    (w.round, w.kind, w.state) = (round, Some(kind), "queued".into());
+    w.device.clear();
+    t.put_work(&w).await.unwrap();
+    let text = |v: &str| AttributeValue::S(v.into());
+    let sets = [
+        ("lease_holder", text("")),
+        ("lease_until", AttributeValue::N("0".into())),
+        ("local_state", text("queued")),
+        ("local_pr_branch", text(&o.branch)),
+        ("local_round", AttributeValue::N(was.0.to_string())),
+        ("local_round_kind", text(was.1)),
+        ("status", text("awaiting_ci")),
+    ];
+    t.set_run(TEAM, o.run, &sets).await.unwrap();
+}
+
+/// Taken over while a fix round still waited for a machine: the run keeps
+/// which round that was, so it goes on with what started it.
+#[tokio::test]
+async fn a_round_nobody_claimed_stays_the_runs_when_it_is_taken_over() {
+    let rounds = [
+        ("BYB30", 2, RoundKind::CiFix, (1, "initial")),
+        ("BYB31", 3, RoundKind::HumanReview, (2, "ci_fix")),
+        // Planned there, and its coding waits: it is past its plan.
+        ("BYB32", 1, RoundKind::Initial, (0, "plan")),
+    ];
+    for (run, round, kind, was) in rounds {
+        for on_the_page in [false, true] {
+            let o = Own::coding(run).await;
+            waiting(&o, round, kind, was).await;
+            let v = match on_the_page {
+                false => o.take_keeping(&o.tok).await,
+                true => {
+                    let priya = Extension(claims(PRIYA, "member", Some("priya-raman")));
+                    let (state, id) = (State(o.state.clone()), Path(run.to_string()));
+                    read(super::session::takeover(state, priya, id).await)
+                        .await
+                        .1
+                }
+            };
+            assert_eq!(v["round"], json!(round), "{run}: {v}");
+            // As everything that goes on with the run reads it.
+            let t = tables(&o.state);
+            let named = || async {
+                let rec = t.run_local(TEAM, run).await.unwrap().unwrap();
+                (rec.round, rec.kind)
+            };
+            assert_eq!(named().await, (round, kind), "{run}");
+            let work = t.work(TEAM, PRIYA, run).await.unwrap();
+            assert!(work.is_none(), "{run}: off the queue");
+            super::e2e::github().push(&o.branch, "", "Add the tax");
+            let (s, v) = o.page_or_untouched(on_the_page, round).await;
+            assert_eq!(s, StatusCode::OK, "{run}: {v}");
+            let after = run_item(&o.state, run).await;
+            assert_eq!(after[given::BRANCH], json!(o.branch), "{run}: {after}");
+            assert_eq!(named().await, (round, kind), "{run}");
+            assert_eq!(o.started(), 1, "{run}: told once");
+        }
+    }
+}
+
+/// The takeover and the queue change together or not at all.
+#[tokio::test]
+async fn a_takeover_that_loses_its_write_leaves_the_round_waiting() {
+    let o = Own::coding("BYB33").await;
+    waiting(&o, 2, RoundKind::CiFix, (1, "initial")).await;
+    let before = run_item(&o.state, o.run).await;
+    o.f.store.cancel_transactions();
+    let (s, v) = o.take_with(&o.tok).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(run_item(&o.state, o.run).await, before);
+    let work = tables(&o.state).work(TEAM, PRIYA, o.run).await.unwrap();
+    assert_eq!(work.map(|w| w.round), Some(2));
 }
