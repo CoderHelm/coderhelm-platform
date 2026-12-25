@@ -371,6 +371,121 @@ async fn a_run_closed_and_reopened_is_still_its_persons() {
     assert_eq!(o.started(), 1);
 }
 
+/// How a ticket is started again on its run's page.
+#[derive(Clone, Copy, Debug)]
+enum Again {
+    StartOver,
+    Retry,
+}
+
+/// Its person lets the run go, and the ticket is started again.
+async fn let_go_and_start_again(o: &Own, how: Again) {
+    use crate::routes::api;
+    // As every run's record has it.
+    set(&o.state, o.run, "repo", REPO).await;
+    let (state, run) = (State(o.state.clone()), Path(o.run.to_string()));
+    let (s, v) = read(super::steer::cancel(state, bearer(&o.tok), run).await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let sent = o.f.store.sent().len();
+    let who = Extension(claims(PRIYA, "member", Some("priya-raman")));
+    let (state, run) = (State(o.state.clone()), Path(o.run.to_string()));
+    let refused = match how {
+        Again::StartOver => api::reset_and_rerun(state, who, run).await.err(),
+        Again::Retry => {
+            let at = axum::extract::Query(api::RetryWhere { run_where: None });
+            api::retry_run(state, who, run, at).await.err()
+        }
+    };
+    assert_eq!(refused.map(|no| no.status), None, "{how:?}");
+    assert_eq!(o.f.store.sent().len(), sent + 1, "{how:?}: a new run");
+}
+
+/// The old run stays as it was left, and nothing of it starts.
+async fn stays_over(o: &Own) {
+    assert_eq!(run_item(&o.state, o.run).await["status"], "retried");
+    assert_eq!(o.started(), 0);
+}
+
+const STARTED_AGAIN: &str = "started again in a new run";
+
+/// A run let go whose ticket was started again is over, whatever the machine
+/// or the page asks: it never goes on beside the new one.
+#[tokio::test]
+async fn a_run_whose_ticket_was_started_again_is_not_given_back() {
+    for (run, how) in [("BYB65", Again::StartOver), ("BYB66", Again::Retry)] {
+        let o = Own::taken(run).await;
+        let head = super::e2e::github().push(&o.branch, "", "Round the total");
+        let_go_and_start_again(&o, how).await;
+
+        let v = o.whose().await;
+        assert_eq!(v["whose"], "ended", "{how:?}: {v}");
+        assert!(v.to_string().contains(STARTED_AGAIN), "{how:?}: {v}");
+        for p in [o.pushed(&head), nothing()] {
+            let v = o.stays(p, StatusCode::OK).await.to_string();
+            assert!(v.contains(STARTED_AGAIN), "{how:?}: {v}");
+            assert!(v.contains("the copy on Priya's MacBook"), "{how:?}: {v}");
+        }
+        for (s, v) in [o.page().await, o.take_with(&o.tok).await] {
+            assert_eq!(s, StatusCode::CONFLICT, "{how:?}: {v}");
+            assert!(v.to_string().contains(STARTED_AGAIN), "{how:?}: {v}");
+        }
+        stays_over(&o).await;
+    }
+}
+
+/// The ticket is started again between what the give-back read and what it
+/// writes.
+#[tokio::test]
+async fn a_ticket_started_again_during_the_give_back_stops_it() {
+    for (run, how) in [("BYB67", Again::StartOver), ("BYB68", Again::Retry)] {
+        let o = Own::taken(run).await;
+        let head = super::e2e::github().push(&o.branch, "", "Round the total");
+        let stop = o.f.store.stop_update(&head);
+        let giving = {
+            let (state, tok, p) = (o.state.clone(), o.tok.clone(), o.pushed(&head));
+            tokio::spawn(async move { send(&state, &tok, run, p).await })
+        };
+        stop.came.notified().await;
+        let_go_and_start_again(&o, how).await;
+        stop.go.notify_one();
+        let (s, v) = giving.await.unwrap();
+        assert_eq!(s, StatusCode::CONFLICT, "{how:?}: {v}");
+        assert!(v.to_string().contains(STARTED_AGAIN), "{how:?}: {v}");
+        stays_over(&o).await;
+    }
+}
+
+/// The work CoderHelm keeps changes between what the give-back read and what
+/// it writes: the run is still hers, and the next give-back is taken.
+#[tokio::test]
+async fn kept_work_that_changes_during_the_give_back_asks_for_another() {
+    let o = Own::taken("BYB64").await;
+    let head = super::e2e::github().push(&o.branch, "", "Round the total");
+    let stop = o.f.store.stop_update(&head);
+    let giving = {
+        let (state, tok, p) = (o.state.clone(), o.tok.clone(), o.pushed(&head));
+        let run = o.run;
+        tokio::spawn(async move { send(&state, &tok, run, p).await })
+    };
+    stop.came.notified().await;
+    // An earlier round's, so nothing is asked about it.
+    let key = Tables::blob_key(TEAM, o.run, 0, "handed-copy");
+    set(&o.state, o.run, "local_checkpoint", &key).await;
+    stop.go.notify_one();
+    let (s, v) = giving.await.unwrap();
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["code"], "invalid", "the runner shows the words: {v}");
+    assert_eq!(
+        v["message"], "Something changed just now. Give it back again.",
+        "{v}"
+    );
+    assert_eq!(o.whose().await["whose"], "yours");
+    assert_eq!(o.started(), 0);
+
+    o.accepted(o.pushed(&head)).await;
+    assert_eq!(o.started(), 1);
+}
+
 /// A run a person started from their ticket and took over: no machine had a
 /// round of it, and none keeps a copy.
 async fn no_copy(run: &'static str) -> Own {

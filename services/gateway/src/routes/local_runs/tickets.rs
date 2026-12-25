@@ -184,9 +184,13 @@ const CLOSE_IT: &str = "Close it on its page to do the ticket yourself.";
 
 /// Where the ticket's runs leave it, for `me`. A person's own work comes
 /// first, then a run that works, then one that waits for an answer, then an
-/// open pull request. `Ready`: none of them.
+/// open pull request. `Ready`: none of them. A run that never started because
+/// an earlier one had the ticket says nothing.
 pub fn standing(runs: &[Item], me: &str, now: chrono::DateTime<chrono::Utc>) -> Standing {
-    let mut runs: Vec<&Item> = runs.iter().collect();
+    let mut runs: Vec<&Item> = runs
+        .iter()
+        .filter(|r| trigger_gate::gave_way_to(r).is_none())
+        .collect();
     runs.sort_by(|a, b| st(b, "run_id").cmp(st(a, "run_id")));
     let of = |r: &Item, state: TicketState| Standing {
         state,
@@ -782,7 +786,9 @@ async fn jira_ticket(state: &Arc<AppState>, c: &Caller, key: &str) -> Result<Tic
         )));
     }
     let Some(asked) = read.jira.as_ref() else {
-        return Err(no(&format!("CoderHelm can't find {key} in Jira.")));
+        return Err(no(&format!(
+            "CoderHelm couldn't read {key} in Jira, so nothing was started. It may have moved to another project, or CoderHelm may not have access to it. Try again in a moment."
+        )));
     };
     let raw = read.board.as_ref().unwrap_or(asked);
     let assignee = asked["assignee_id"]

@@ -5696,6 +5696,55 @@ async fn a_run_fetched_from_its_branch_goes_back_unchanged() {
     assert_ne!(w.record().await.state, Some(LocalState::TakenOver));
 }
 
+/// The run is closed and its ticket retried while the give-back is on its
+/// way: Priya reads that, and where her copy is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ticket_started_again_during_a_give_back_is_said_in_the_terminal() {
+    use crate::routes::{api, run_close};
+    let (run, branch) = ("run_654", "coderhelm/shop-412-654");
+    let (w, copies) = with_priya("backagain", run, branch, false).await;
+    let at = copies[0].join("src/note.ts");
+    std::fs::write(&at, "export const note = 1;\n").unwrap();
+    let page = || {
+        (
+            State(w.state.clone()),
+            axum::Extension(w.priya()),
+            axum::extract::Path(run.to_string()),
+        )
+    };
+    // As every run's record has it.
+    set(&w.state, run, "repo", REPO).await;
+    // The write that ends the takeover names the branch.
+    let stop = w.f.store.stop_update(branch);
+    let started_again = async {
+        let came = tokio::time::timeout(Duration::from_secs(120), stop.came.notified()).await;
+        assert!(came.is_ok(), "no give-back came\n{}", w.dump());
+        let (state, who, id) = page();
+        let closed = run_close::close_run(state, who, id, None).await.unwrap();
+        assert_eq!(closed.0, StatusCode::OK, "{:?}", closed.1 .0);
+        let (state, who, id) = page();
+        let to = axum::extract::Query(api::RetryWhere { run_where: None });
+        let r = api::retry_run(state, who, id, to).await;
+        assert!(r.is_ok(), "the retry was taken: {:?}", r.err());
+        stop.go.notify_one();
+    };
+    let ((went, said), ()) = tokio::join!(gives_back(&w, ""), started_again);
+    assert!(!went, "{said}\n{}", w.dump());
+    for words in [
+        "started again in a new run",
+        "Nothing was removed",
+        "The copy is at /",
+        ".coderhelm/work/run_654.",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    assert!(!said.contains("isn't with you any more"), "{said}");
+    let now = std::fs::read_to_string(&at).unwrap();
+    assert_eq!(now, "export const note = 1;\n");
+    assert!(!went_on(&w), "{said}");
+    assert_eq!(w.record().await.status, "retried");
+}
+
 /// GitHub can't be read when CoderHelm checks the branch: the answer is to
 /// try again, and the run stays with its person.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -179,6 +179,41 @@ pub fn forget(worktree: &Path) {
     home::remove(&file(worktree));
 }
 
+/// Takes what is left of a removed copy out of its clone's list of
+/// worktrees: that one entry, in the git folder `common`. Never `git
+/// worktree prune`: in the person's own clone it also forgets worktrees of
+/// theirs on a disk that isn't connected now.
+pub fn drop_entry(common: &Path, worktree: &Path) {
+    if std::fs::symlink_metadata(worktree).is_ok() {
+        return;
+    }
+    let link = real(&worktree.join(".git"));
+    let list = common.join("worktrees");
+    for e in std::fs::read_dir(&list).into_iter().flatten().flatten() {
+        let own = e.path();
+        let Ok(said) = std::fs::read_to_string(own.join("gitdir")) else {
+            continue;
+        };
+        // Written from the entry's folder when it isn't a whole path.
+        if e.file_type().is_ok_and(|t| t.is_dir()) && real(&own.join(said.trim())) == link {
+            home::remove_now(&own);
+        }
+    }
+    // As git leaves it: gone when it is empty.
+    let _ = std::fs::remove_dir(&list);
+}
+
+/// A path by the real name of the part of it that is there.
+fn real(p: &Path) -> PathBuf {
+    let there = p
+        .ancestors()
+        .find_map(|a| Some((a, a.canonicalize().ok()?)));
+    match there {
+        Some((a, r)) => p.strip_prefix(a).map_or(r.clone(), |rest| r.join(rest)),
+        None => p.to_path_buf(),
+    }
+}
+
 /// The copies written down in any of `roots`, each with the file that says
 /// it.
 pub fn under(roots: &[PathBuf]) -> Vec<(PathBuf, Copy)> {
@@ -438,6 +473,45 @@ mod tests {
         let wt = home::work_dir().join("run_1");
         git::add_worktree(&clone, &wt, "coderhelm/run_1", &base).unwrap();
         (h, clone, wt, base)
+    }
+
+    /// The person's other worktree is on a disk that isn't connected: it is
+    /// still their clone's when a copy goes, however it goes.
+    #[test]
+    fn removing_a_copy_forgets_no_other_worktree() {
+        let (_h, clone, wt, base) = copy("copies-entry");
+        let disk = home::state_dir().join("disk");
+        let path = disk.join("review").to_string_lossy().to_string();
+        git::out(&clone, &["worktree", "add", "--detach", &path, &base]).unwrap();
+        let away = home::state_dir().join("disk-away");
+        std::fs::rename(&disk, &away).unwrap();
+        let listed = |what: &str| {
+            let l = git::out(&clone, &["worktree", "list", "--porcelain"]).unwrap();
+            assert!(l.contains("/disk/review"), "{what}: {l}");
+            assert!(!l.contains("/run_"), "{what}: {l}");
+        };
+        crate::project::remove_worktree_of(&clone, &wt);
+        listed("a round's copy");
+        let again = |n: &str| {
+            let at = home::work_dir().join(n);
+            git::add_worktree(&clone, &at, &format!("coderhelm/{n}"), &base).unwrap();
+            at
+        };
+        git::remove_worktree(&clone, &again("run_2")).unwrap();
+        listed("a round's copy in CoderHelm's clone");
+        // Its folder went by hand before: its entry goes all the same.
+        let gone = again("run_3");
+        std::fs::remove_dir_all(&gone).unwrap();
+        crate::project::remove_worktree_of(&clone, &gone);
+        listed("a copy whose folder was gone");
+        let given = again("run_4");
+        let repo = "larkspur/checkout";
+        let h = crate::handover::keep("run_4", "SHOP-4", repo, 1, &base, &given, "", false);
+        crate::handover::drop_copy(&h);
+        assert!(!given.exists());
+        listed("a copy that was given back");
+        std::fs::rename(&away, &disk).unwrap();
+        assert!(git::out(&disk.join("review"), &["status"]).is_ok());
     }
 
     fn repo(at: &Path) {

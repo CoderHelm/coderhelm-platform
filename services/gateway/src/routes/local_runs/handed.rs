@@ -29,7 +29,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::{Extension, Json};
 use common::local_runs::gate;
-use common::local_runs::store::{Accepted, RunRecord, Tables};
+use common::local_runs::store::{Accepted, Device, RunRecord, Tables};
 use common::run_status::EndedValues;
 use runner_api::handed::{HandedAnswer, HandedKind, HandedPost, TakeoverPost, TakeoverStatus};
 use runner_api::machines::LocalState;
@@ -160,7 +160,7 @@ pub async fn runner_whose(
     let mine = by == c.device.person_id;
     let taken = rec.state == Some(LocalState::TakenOver);
     let (whose, message) = if over(&rec.status) {
-        ("ended", "This run has ended. Its branch is yours to use.")
+        ("ended", over_words(&rec.status))
     } else if taken && mine {
         ("yours", "You have this run.")
     } else if taken {
@@ -338,9 +338,46 @@ pub(super) async fn not_taken_yet(
     })
 }
 
-/// Whether nothing goes on with the run, whoever gives it back.
+/// Whether nothing goes on with the run, whoever gives it back: it ended, or
+/// its ticket went on in another run.
 pub(super) fn over(status: &str) -> bool {
-    common::run_status::ended_by_person(status) || status == common::run_status::MERGED
+    use common::local_runs::store::{with_person, TAKEN};
+    !with_person(status, TAKEN)
+}
+
+/// Whether the run is over because its ticket was started again.
+fn started_again(status: &str) -> bool {
+    status == common::run_status::RETRIED
+}
+
+/// What a machine is told of a run that is [`over`].
+pub(super) fn over_words(status: &str) -> &'static str {
+    if started_again(status) {
+        "This ticket was started again in a new run, so this one is over."
+    } else {
+        "This run has ended. Its branch is yours to use."
+    }
+}
+
+/// Why a run that is [`over`] isn't given back.
+fn not_back(status: &str) -> &'static str {
+    if started_again(status) {
+        "This ticket was started again in a new run, so this one can't be given back."
+    } else {
+        "This run has ended, so there is nothing to give back."
+    }
+}
+
+/// The same to the machine `d`, which has the copy.
+pub(super) fn nothing_to_give(status: &str, d: &Device) -> String {
+    let at = match d.machine_name.trim() {
+        "" => String::new(),
+        name => format!(" on {name}"),
+    };
+    format!(
+        "{} Nothing was removed: your work is still in the copy{at}.",
+        not_back(status)
+    )
 }
 
 /// `POST /api/runner/runs/{run_id}/handed`.
@@ -569,8 +606,8 @@ pub async fn handed(
         }
         HandedKind::GiveBack | HandedKind::Stays => {
             if over(&rec.status) {
-                let why = "This run has ended, so there is nothing to give back. Nothing was removed: your work is still in the copy";
-                return not_taken(&state, &team_id, &rec, why, vec![push(why.into())]).await;
+                let why = nothing_to_give(&rec.status, &c.device);
+                return not_taken(&state, &team_id, &rec, &why, vec![push(why.clone())]).await;
             }
             let page = page_line(&rec.ticket_key);
             not_taken(&state, &team_id, &rec, &page, vec![push(yours)]).await
@@ -600,8 +637,8 @@ async fn give_back_unchanged(
         async move { not_taken(state, team, rec, &page, vec![note]).await }
     };
     if over(&rec.status) {
-        let why = "This run has ended, so there is nothing to give back. Nothing was removed: your work is still in the copy";
-        return refuse("push_yourself", why.into(), why.into()).await;
+        let why = nothing_to_give(&rec.status, &c.device);
+        return refuse("push_yourself", why.clone(), why).await;
     }
     let item = match item(state, team, run).await {
         Ok(i) => i,
@@ -690,11 +727,13 @@ pub(super) async fn resume(
             "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
         )
         .condition_expression(format!(
-            "local_state = :taken AND #s <> :merged AND {} AND {same_press} AND {as_seen}",
+            "local_state = :taken AND NOT (#s IN (:merged, :retried, :archived)) AND {} AND {same_press} AND {as_seen}",
             common::run_status::not_ended("#s")
         ))
         .ended_values()
         .expression_attribute_values(":merged", s(common::run_status::MERGED))
+        .expression_attribute_values(":retried", s(common::run_status::RETRIED))
+        .expression_attribute_values(":archived", s(common::run_status::ARCHIVED))
         .expression_attribute_names("#s", "status")
         .expression_attribute_values(":running", s("running"))
         .expression_attribute_values(":taken", s("taken_over"))
@@ -725,13 +764,33 @@ pub(super) async fn resume(
             e.as_service_error(),
             Some(aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(_))
         );
+        if done && no_copy.is_some() {
+            // The machine answered a press that is no longer the run's.
+            let why = "The run moved on just now. Look at it again and try once more.";
+            return Err(fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, why));
+        }
         return Err(if done {
-            let why = if no_copy.is_none() {
-                "This run was already given back, or it has ended."
-            } else {
-                "The run moved on just now. Look at it again and try once more."
+            // What happened since the look: the ticket was started again, or
+            // the run is still theirs and only the kept work changed.
+            const AGAIN: &str = "Something changed just now. Give it back again.";
+            let why = match item(state, team, run_id).await {
+                Err(_) => AGAIN.to_string(),
+                Ok(now) => {
+                    let now = RunRecord::from_item(&now);
+                    if started_again(&now.status) {
+                        format!(
+                            "{} Nothing was removed: your copy stays where it is.",
+                            not_back(&now.status)
+                        )
+                    } else if now.state == Some(LocalState::TakenOver) && !over(&now.status) {
+                        AGAIN.to_string()
+                    } else {
+                        "This run was already given back, or it has ended.".to_string()
+                    }
+                }
             };
-            fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, why)
+            // The runner has words of its own for `EpochMoved` and drops these.
+            fail(StatusCode::CONFLICT, ErrorCode::Invalid, &why)
         } else {
             unavailable(
                 "Run not given back",
@@ -822,11 +881,8 @@ pub async fn give_back(
         );
     }
     if over(&rec.status) {
-        return fail(
-            StatusCode::CONFLICT,
-            ErrorCode::Invalid,
-            "This run has ended, so there is nothing to give back. A copy on a machine stays there.",
-        );
+        let why = format!("{} A copy on a machine stays there.", not_back(&rec.status));
+        return fail(StatusCode::CONFLICT, ErrorCode::Invalid, &why);
     }
     let device = match try_field(&state, &team, &run_id, "local_handed_device").await {
         Ok(d) => d,
