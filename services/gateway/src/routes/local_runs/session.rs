@@ -1012,7 +1012,8 @@ fn asked_words(asked: Asked, now: i64) -> String {
 }
 
 /// Why a run that [`cant_take`] allows can't be taken over yet, for a list:
-/// the takeover reads the same.
+/// the takeover reads the same. Not when the machine's time is over: only
+/// asking for the takeover sends that work on, so a list has to offer it.
 pub(super) async fn not_yet(t: &Tables, team: &str, rec: &RunRecord) -> Option<String> {
     // Its machine has the work.
     if rec.lease.holder.starts_with("local:") {
@@ -1024,7 +1025,8 @@ pub(super) async fn not_yet(t: &Tables, team: &str, rec: &RunRecord) -> Option<S
         t.check_asked(team, rec, waiting.as_ref(), at).await
     };
     match read.await {
-        Ok(asked) => asked.map(|a| asked_words(a, at)),
+        Ok(None | Some(Asked::Late)) => None,
+        Ok(Some(asked)) => Some(asked_words(asked, at)),
         Err(e) => {
             tracing::warn!(run_id = %rec.run_id, error = %e, "Finished work not read for a list");
             None

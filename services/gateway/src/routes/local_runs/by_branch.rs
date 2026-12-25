@@ -588,32 +588,6 @@ pub(super) async fn give_back(
         }
         Err(e) => return unavailable("Kept work not read for a give-back", e),
     }
-    match super::kept::ask_first(state, team, rec, item, req, &branch).await {
-        Ok(None) => {}
-        Ok(Some((ask, mark))) => {
-            let note = GateNote {
-                code: "kept_work".into(),
-                path: String::new(),
-                line: 0,
-                message: ask.clone(),
-            };
-            return not_taken_yet(state, team, rec, &ask, vec![note], mark).await;
-        }
-        Err(e) => return unavailable("Kept work not read for a give-back", e),
-    }
-    match super::kept::ask_first(state, team, rec, item, req, &branch).await {
-        Ok(None) => {}
-        Ok(Some((ask, mark))) => {
-            let note = GateNote {
-                code: "kept_work".into(),
-                path: String::new(),
-                line: 0,
-                message: ask.clone(),
-            };
-            return not_taken_yet(state, team, rec, &ask, vec![note], mark).await;
-        }
-        Err(e) => return unavailable("Kept work not read for a give-back", e),
-    }
     let kept = Given {
         branch: &branch,
         head: &pushed.head,

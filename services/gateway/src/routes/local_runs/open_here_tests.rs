@@ -436,7 +436,7 @@ async fn asked_to_check(f: &fake_aws::Fake, state: &State_, run: &str) -> Work {
         ("lease_holder", text("")),
         ("local_state", text("queued")),
         (common::local_runs::route::FIELD_ASSIGNEE, text(PRIYA)),
-        // As every write of the worker leaves it: the list goes by it.
+        // The note written with the offer leaves it: the list goes by it.
         ("updated_at", text(&chrono::Utc::now().to_rfc3339())),
     ];
     t.set_run(TEAM, run, &sets).await.unwrap();
@@ -532,6 +532,8 @@ async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
         .epoch;
     work.fallback_at = now() - 1;
     t.put_work(&work).await.unwrap();
+    // Only the takeover asks for it, so the list offers that.
+    assert_eq!(listed().await, "");
     let (s, v) = take().await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert!(
