@@ -282,6 +282,44 @@ async fn an_ended_run_and_another_branch_are_not_taken() {
     }
 }
 
+/// GitHub may answer from just before a push: it is asked again before the
+/// person hears that their commit isn't there.
+#[tokio::test]
+async fn a_commit_github_shows_a_moment_later_is_taken() {
+    let gh = super::e2e::github();
+    let at = |sha: &str| (200, json!({"object": {"sha": sha}}));
+    // The branch as it was before the push, then no such branch.
+    for (run, early) in [("BYB40", true), ("BYB41", false)] {
+        let o = Own::taken(run).await;
+        let before = gh.push(&o.branch, "", "Round the total");
+        let head = gh.push(&o.branch, &before, "Round the tax too");
+        let old = if early {
+            at(&before)
+        } else {
+            (404, Value::Null)
+        };
+        let ask = format!("GET /repos/{REPO}/git/ref/heads/{}", o.branch);
+        gh.says(&ask, vec![old.clone(), old, at(&head)]);
+        o.accepted(o.pushed(&head)).await;
+        assert_eq!(o.started(), 1);
+    }
+}
+
+/// One that never shows is refused, and the run stays theirs.
+#[tokio::test]
+async fn a_commit_github_never_shows_is_not_taken() {
+    let gh = super::e2e::github();
+    let o = Own::taken("BYB42").await;
+    let before = gh.push(&o.branch, "", "Round the total");
+    let head = gh.push("shop-500-elsewhere", &before, "Round the tax too");
+    let v = o.stays(o.pushed(&head), StatusCode::OK).await;
+    assert!(
+        v.to_string()
+            .contains("GitHub doesn't show your last commit"),
+        "{v}"
+    );
+}
+
 /// A run closed while its person has it is theirs again once it's reopened:
 /// nothing starts beside them, and they can give it back.
 #[tokio::test]
@@ -313,7 +351,10 @@ async fn a_run_closed_and_reopened_is_still_its_persons() {
     let (state, who, run) = at();
     let again = axum::extract::Query(api::RetryWhere { run_where: None });
     let retried = api::retry_run(state, who, run, again).await;
-    assert_eq!(retried.err(), Some(StatusCode::CONFLICT));
+    assert_eq!(
+        retried.err().map(|no| no.status),
+        Some(StatusCode::CONFLICT)
+    );
     assert_eq!(o.f.store.sent().len(), sent, "nothing started");
 
     o.accepted(o.pushed(&head)).await;

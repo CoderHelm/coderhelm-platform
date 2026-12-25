@@ -978,6 +978,7 @@ pub fn ticket_of_run(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        recorded: false,
         origin: common::start_work::origin_of(item),
     })
 }

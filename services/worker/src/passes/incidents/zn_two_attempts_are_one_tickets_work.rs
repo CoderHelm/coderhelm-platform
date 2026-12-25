@@ -477,7 +477,9 @@ fn the_one_run_guards_never_cancel_the_sibling() {
     // The records two attempts are read from are kept per kind of work: the
     // run notes its kind once triage has read it.
     assert!(m.contains("earned::note_work(state, &msg.team_id, run_id"));
-    assert!(m.contains("!second_attempt && is_ticket_already_running"));
+    assert!(m.contains(
+        "!is_continuation && !second_attempt {\n        if let Some(live) = run_already_on("
+    ));
 }
 
 #[test]

@@ -201,8 +201,11 @@ impl Repo for Fake {
         let n = pr["number"].as_u64().unwrap();
         self.0.lock().unwrap().reviewed.push((n, head.to_string()));
     }
-    async fn delete_branch(&self, branch: &str) -> Result<(), Error> {
+    async fn delete_branch(&self, branch: &str, at: Option<&str>) -> Result<(), Error> {
         let mut w = self.0.lock().unwrap();
+        if at.is_some_and(|at| w.branches[branch] != at) {
+            return Err("somebody pushed since".into());
+        }
         w.branches.remove(branch);
         w.deleted.push(branch.to_string());
         Ok(())
@@ -282,6 +285,20 @@ async fn gate_merges(f: &Fake, n: u64, at: i64) -> bool {
 
 fn main_has(f: &Fake, change: &str) -> bool {
     f.0.lock().unwrap().content("main").contains(change)
+}
+
+/// A commit pushed to the branch after its merge is nowhere else.
+#[tokio::test]
+async fn a_merged_branch_somebody_pushed_to_since_stays() {
+    let f = stacked(BOT);
+    assert!(gate_merges(&f, 1, NOW - 2 * DAY).await);
+    let merged = f.0.lock().unwrap().pr(1).clone();
+    let branch = "coderhelm/feature-a".to_string();
+    f.0.lock().unwrap().branches.insert(branch, "later".into());
+    let done = dead_base::on_merged(&f, &merged).await.unwrap();
+    assert_eq!(done.moved.len(), 1);
+    assert!(!done.deleted);
+    assert!(f.0.lock().unwrap().deleted.is_empty());
 }
 
 #[tokio::test]

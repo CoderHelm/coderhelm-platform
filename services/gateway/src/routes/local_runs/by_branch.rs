@@ -426,6 +426,42 @@ async fn holds(
     }
 }
 
+/// How long to wait before each further look for a commit GitHub doesn't
+/// show on its branch yet: a read right after a push may be from before it.
+#[cfg(not(test))]
+const LOOK_AGAIN_MS: [u64; 3] = [1000, 1000, 2000];
+#[cfg(test)]
+const LOOK_AGAIN_MS: [u64; 3] = [5, 5, 5];
+
+/// The person waits for the answer: no further look after this long.
+const LOOKS_END: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether `branch` holds `head` on GitHub, asked again a few times before
+/// the answer is no.
+async fn has_pushed(
+    state: &AppState,
+    token: &str,
+    repo: &str,
+    branch: &str,
+    head: &str,
+) -> Result<bool, String> {
+    let began = std::time::Instant::now();
+    let mut waits = LOOK_AGAIN_MS
+        .map(std::time::Duration::from_millis)
+        .into_iter();
+    loop {
+        if let Some(at) = read_branch(state, token, repo, branch).await? {
+            if holds(state, token, repo, head, &at).await? {
+                return Ok(true);
+            }
+        }
+        let Some(wait) = waits.next().filter(|w| began.elapsed() + *w < LOOKS_END) else {
+            return Ok(false);
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
 /// Tells the worker that the run goes on. Sent twice, it starts once.
 async fn go_on(state: &AppState, team: &str, rec: &RunRecord) -> Result<(), String> {
     let tick = TickMessage {
@@ -522,17 +558,12 @@ pub(super) async fn give_back(
         Ok(t) => t,
         Err(e) => return unavailable("GitHub not asked for a give-back", e),
     };
-    let on_it = match read_branch(state, &token, &rec.repo, &branch).await {
-        Ok(Some(at)) => holds(state, &token, &rec.repo, &pushed.head, &at).await,
-        Ok(None) => Ok(false),
-        Err(e) => return unavailable("Branch not read for a give-back", e),
-    };
-    match on_it {
+    match has_pushed(state, &token, &rec.repo, &branch, &pushed.head).await {
         Ok(true) => {}
         Ok(false) => {
-            return refuse(format!("Your last commit isn't on `{branch}` on GitHub. Nothing was removed: your work is still in the copy. Push it, then give the run back again.")).await
+            return refuse(format!("GitHub doesn't show your last commit on `{branch}`. Nothing was removed: your work is still in the copy. If you pushed it just now, give the run back again in a minute. If not, push it first.")).await
         }
-        Err(e) => return unavailable("Branch not compared for a give-back", e),
+        Err(e) => return unavailable("Branch not read for a give-back", e),
     }
     let kept = Given {
         branch: &branch,

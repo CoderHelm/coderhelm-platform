@@ -1826,6 +1826,9 @@ pub struct RunRecord {
     /// The branch its person gave it back on, until the run goes on from it
     /// ([`super::given`]).
     pub given_branch: String,
+    /// Who took the run over last (their user id): it stays after they gave
+    /// it back, since their changes may be on the branch.
+    pub taken_by: String,
     /// When a worker last began to ([`super::given::START_AT`]).
     pub given_start_at: i64,
     /// When the cloud's coder first wrote to the run's branch
@@ -1923,6 +1926,7 @@ impl RunRecord {
             team_by_id: gs(i, "team_by_id"),
             move_ask: serde_json::from_str(&gs(i, "move_ask")).ok(),
             given_branch: gs(i, super::given::BRANCH),
+            taken_by: gs(i, "local_taken_over_by"),
             given_start_at: gn(i, super::given::START_AT),
             cloud_code_started_at: gn(i, "cloud_code_started_at"),
             can_move: gs(i, "can_move"),

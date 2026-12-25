@@ -524,6 +524,7 @@ pub fn message_of(
             &m.email,
         ),
         new_run_id: Some(t.run_id.clone()),
+        recorded: true,
         // The run is the member's own work, so it goes to their machine when
         // that is ready for the repository.
         assignee_id: Some(t.member.clone()),
