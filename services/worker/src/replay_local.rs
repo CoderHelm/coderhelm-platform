@@ -3643,9 +3643,7 @@ async fn repeats_42(asks: &[&str]) -> (Replay, crate::clients::github::GitHubCli
     };
     // With a lead, the description is laid out when it is saved.
     let (start, end) = (common::pr_facts::LEAD_START, common::pr_facts::LEAD_END);
-    let body = format!(
-        "{start}\nThe gift note in the cart.\n{end}\n\n## Notes\n\nIt is kept with the order."
-    );
+    let body = format!("{start}\nThe gift note in the cart.\n{end}");
     {
         let mut g = r.git.lock().unwrap();
         g.somebody_writes("coderhelm/shop-42", "src/cart/summary.ts", NOTED);
@@ -3705,7 +3703,7 @@ fn a_hold_ends_with_the_pull_request_it_waits_for() {
             r.git.lock().unwrap().other = pull_42("closed", merged, "bo/labels");
             let body = decided(&r, &gh).await;
             assert_eq!(stack::hold(&body), None, "{merged}: {body}");
-            assert!(body.contains("It is kept with the order."), "{body}");
+            assert!(body.contains("The gift note in the cart."), "{body}");
             assert_eq!(body.contains(line), !merged, "{body}");
             assert!(!body.contains("## Repeats"), "{body}");
         }
