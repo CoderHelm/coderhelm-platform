@@ -118,6 +118,7 @@ impl Own {
                 branch: self.branch.clone(),
                 head: head.into(),
             }),
+            from_branch: Some(false),
             ..nothing()
         }
     }
@@ -1041,7 +1042,7 @@ async fn a_round_offered_while_it_is_taken_over_is_taken() {
 
 /// The round's last save, which isn't on the branch.
 async fn half_done(o: &Own) -> String {
-    let commits = super::handed_tests::commit("src/tax.ts", "half\n");
+    let commits = super::tests::commit("src/tax.ts", "half\n");
     let commits = commits
         .into_iter()
         .map(|c| common::local_runs::store::AcceptedCommit {
@@ -1325,4 +1326,29 @@ async fn a_run_nobody_has_a_copy_of_goes_back_by_itself() {
     assert_eq!(run["local_state"], "running", "{run}");
     polls(answers("", &ask)).await;
     assert_eq!(o.started(), 1, "once");
+}
+
+/// The round ended just as its own machine took the run over, so that made
+/// its copy from the branch: the give-back says so, although machine, round
+/// and start are the same. One that doesn't say is asked too.
+#[tokio::test]
+async fn the_rounds_machine_says_how_its_copy_was_made() {
+    for (run, from_branch, says) in [
+        ("BYB51", Some(true), "was made without"),
+        ("BYB52", None, "may not have"),
+    ] {
+        let o = Own::coding(run).await;
+        let key = half_done(&o).await;
+        o.take_making(&o.tok, Some(false)).await;
+        let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+        let given = HandedPost {
+            from_branch,
+            ..o.pushed(&head)
+        };
+        let v = o.stays(given, StatusCode::OK).await;
+        assert_eq!(v["notes"][0]["code"], "kept_work", "{v}");
+        assert!(v.to_string().contains(says), "{v}");
+        let row = run_item(&o.state, o.run).await;
+        assert_eq!(row["local_checkpoint"], json!(key), "{row}");
+    }
 }

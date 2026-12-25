@@ -277,6 +277,7 @@ fn taken_over_worked_on_and_given_back() {
     let head = git(&f.hub, &["rev-parse", BRANCH]);
     assert_eq!(back["pushed"]["head"], json!(head));
     assert_eq!(back["note"], "Keep the icon");
+    assert_eq!(back["from_branch"], true, "its copy came from the branch");
     assert_eq!(f.record()["given"], true);
     assert!(f.copy().join("cart.test.ts").is_file(), "the copy stays");
 }
@@ -880,4 +881,29 @@ fn a_run_opened_again_is_back_with_the_same_copy() {
     for n in ["cart.test.ts", "more.txt"] {
         assert!(f.copy().join(n).is_file(), "{n}");
     }
+}
+
+/// The round ends as its own machine takes the run over: the copy is made
+/// from the branch after all, which CoderHelm hears before it is made and
+/// when it goes back.
+#[test]
+fn a_round_that_ended_meanwhile_leaves_the_branch() {
+    let f = fern("tk-round-ended", EDIT);
+    let state = |s: &str| f.m.runs(json!([with(working(), json!({"state": s}))]));
+    state("running");
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.until("the run taken over", |_| f.took() == 1);
+    assert_eq!(f.asked("/takeover")[0]["from_branch"], false);
+    state("stopped");
+    t.shows("esc keep it");
+    let took: Vec<Value> = f
+        .asked("/takeover")
+        .into_iter()
+        .filter(|b| b["keeps_copy"] == true)
+        .collect();
+    assert_eq!(took.len(), 2, "{took:?}");
+    assert_eq!(took[1]["from_branch"], true);
+    answer(&mut t, "\r");
+    t.ends();
+    assert_eq!(f.asked("/handed").last().unwrap()["from_branch"], true);
 }

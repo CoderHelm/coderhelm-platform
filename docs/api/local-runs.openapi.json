@@ -6327,6 +6327,13 @@
               "null"
             ],
             "description": "The question this give-back answers ([`HandedAnswer::question`]):\nthe person was asked, and it goes on all the same. Empty when nothing\nwas asked. Absent from an older runner, whose next give-back after a\nquestion is the answer."
+          },
+          "from_branch": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether this copy was made from the run's branch. `false`: it is the\none a round worked in. Absent when that isn't known, and from an\nolder runner."
           }
         }
       },
@@ -13222,7 +13229,7 @@
               "boolean",
               "null"
             ],
-            "description": "Whether that copy is made from the run's branch, because no round\nleft one on this machine. Absent from an older runner."
+            "description": "Whether that copy is made from the run's branch, because no round\nleft one on this machine. Absent when that can't be told, and from an\nolder runner."
           },
           "keeps_copy": {
             "type": "boolean",
