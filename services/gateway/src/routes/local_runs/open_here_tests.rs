@@ -3,6 +3,7 @@
 //! can do it now, and the press is told once, to that machine alone.
 //! Invented data only.
 
+use crate::fake_aws;
 use aws_sdk_dynamodb::types::AttributeValue;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
