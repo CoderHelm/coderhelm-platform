@@ -101,6 +101,54 @@ pub async fn start_gate(state: &WorkerState, msg: &TicketMessage, run_id: &str) 
     gate::run_gate(&msg.team_id, run_id).await
 }
 
+/// Whether CoderHelm's first own step of a run its person started comes now:
+/// the run was theirs until they gave it back, so it hasn't counted yet. A
+/// record that can't be read is asked again at the run's next step.
+pub async fn uncounted(state: &WorkerState, team_id: &str, run_id: &str) -> bool {
+    use common::local_runs::route::{FIELD_PERSON_COUNTED, FIELD_PERSON_STARTED};
+    let r = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .projection_expression("#started, #counted")
+        .expression_attribute_names("#started", FIELD_PERSON_STARTED)
+        .expression_attribute_names("#counted", FIELD_PERSON_COUNTED)
+        .consistent_read(true)
+        .send()
+        .await;
+    match r {
+        Ok(out) => out.item().is_some_and(|i| {
+            !s(i, FIELD_PERSON_STARTED).is_empty() && s(i, FIELD_PERSON_COUNTED).is_empty()
+        }),
+        Err(e) => {
+            warn!(team_id, run_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Whether the run counted wasn't read; its next step asks again");
+            false
+        }
+    }
+}
+
+/// The run passed [`start_gate`], so no later step of it counts again.
+pub async fn counted(state: &WorkerState, team_id: &str, run_id: &str) {
+    let r = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("SET #counted = :now")
+        .condition_expression("attribute_exists(run_id)")
+        .expression_attribute_names("#counted", common::local_runs::route::FIELD_PERSON_COUNTED)
+        .expression_attribute_values(":now", attr_s(&chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await;
+    if let Err(e) = r {
+        // The run's marker keeps it at one in the month.
+        warn!(team_id, run_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "The run's count wasn't noted");
+    }
+}
+
 /// The team's runs that wait on the plan or a model key.
 async fn waiting_runs(state: &WorkerState, team_id: &str) -> Vec<Item> {
     let filter = super::team_runs::Filter {

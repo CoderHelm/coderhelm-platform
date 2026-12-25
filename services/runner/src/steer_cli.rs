@@ -42,7 +42,7 @@ pub struct Remote {
     pub typed: Arc<AtomicBool>,
 }
 
-fn words(e: ApiError) -> String {
+pub(crate) fn words(e: ApiError) -> String {
     match e {
         ApiError::Refused { body, .. } => body.message,
         other => format!(
@@ -52,14 +52,14 @@ fn words(e: ApiError) -> String {
     }
 }
 
-fn clean(id: &str) -> String {
+pub(crate) fn clean(id: &str) -> String {
     id.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .take(64)
         .collect()
 }
 
-fn q(s: &str) -> String {
+pub(crate) fn q(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
@@ -491,7 +491,13 @@ pub fn cmd_cancel(args: &[String]) -> i32 {
             return 1;
         }
     }
-    let done = r.cancel(&run);
+    // One the person has: their copy is said, and stays.
+    let theirs = crate::handover::mine(&run).is_some();
+    let done = if theirs {
+        crate::own_tickets::let_go(&r, key, &run)
+    } else {
+        r.cancel(&run).map(|()| format!("Cancelling {key}."))
+    };
     if json {
         println!(
             "{}",
@@ -503,7 +509,7 @@ pub fn cmd_cancel(args: &[String]) -> i32 {
         );
     } else {
         match &done {
-            Ok(()) => println!("Cancelling {key}."),
+            Ok(said) => println!("{said}"),
             Err(e) => eprintln!("{e}"),
         }
     }

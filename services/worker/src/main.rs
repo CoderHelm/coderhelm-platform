@@ -319,7 +319,10 @@ async fn health(
         "ok": true,
         "version": std::env::var("CODERHELM_VERSION").ok(),
         // What a gateway of another version asks before it relies on it.
-        "takes": [common::local_runs::given::TAKES],
+        "takes": [
+            common::local_runs::given::TAKES,
+            common::one_run::LEAVES_TO_PERSON,
+        ],
     }))
 }
 

@@ -58,7 +58,12 @@ async fn field(state: &AppState, team: &str, run: &str, k: &str) -> String {
 
 /// A run's own text field, empty when unset, or the read's error (a failed
 /// read is never "no machine keeps a copy" or "nothing kept").
-async fn try_field(state: &AppState, team: &str, run: &str, k: &str) -> Result<String, String> {
+pub(super) async fn try_field(
+    state: &AppState,
+    team: &str,
+    run: &str,
+    k: &str,
+) -> Result<String, String> {
     let item = item(state, team, run).await?;
     Ok(item
         .get(k)

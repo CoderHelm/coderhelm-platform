@@ -28,6 +28,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("logs", "a run's log, or the runner's own"),
     ("watch", "every run here, live"),
     ("start", "start a ticket on this machine"),
+    ("tickets", "your own tickets, to work on one yourself"),
     ("asks", "what runs are asking you to allow"),
     ("allow", "answer a run's ask: once, always or deny"),
     ("say", "tell a run what to do differently"),
@@ -56,6 +57,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("notifications", "whether macOS shows them; test; fix"),
     ("notify", "test notifications"),
     ("claude-login", "sign in Claude for runs again"),
+    (
+        "claude-tools",
+        "your tickets in your own Claude Code; on, off",
+    ),
     ("completion", "print or install tab completion"),
     ("uninstall", "take CoderHelm off this machine"),
     ("help", "every command"),

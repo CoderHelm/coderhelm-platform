@@ -296,6 +296,16 @@ pub fn set_aside(run_id: &str, ticket: &str, repo: &str, left: &Left) {
     say_aside(run_id, &left.worktree);
 }
 
+/// Puts `h` aside: another machine of the person's keeps the copy the run
+/// goes on from. It stays as it is and is never sent for the run.
+pub(crate) fn put_aside(h: &Handed) {
+    save(&Handed {
+        over: EARLIER.into(),
+        ..h.clone()
+    });
+    say_aside(&h.run_id, Path::new(&h.worktree));
+}
+
 fn say_aside(run_id: &str, copy: &Path) {
     crate::runlog::write(
         run_id,

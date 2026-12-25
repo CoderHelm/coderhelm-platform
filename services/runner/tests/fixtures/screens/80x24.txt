@@ -72,7 +72,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   o web page   p pull request   ? help   q quit
+ enter look inside   s say   tab tickets   o web page   ? help   q quit
 == no change
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────
@@ -97,7 +97,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────
- enter look inside   e earlier runs   s say   o web page   ? help   q quit
+ enter look inside   e earlier runs   s say   tab tickets   ? help   q quit
 == earlier runs
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────
@@ -122,7 +122,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────
- enter look inside   e hide earlier runs   s say   o web page   ? help   q quit
+ enter look inside   e hide earlier runs   s say   ? help   q quit
 == one ticket
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────
@@ -147,7 +147,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────
- enter look inside   e earlier runs   s say   o web page   ? help   q quit
+ enter look inside   e earlier runs   s say   tab tickets   ? help   q quit
 == queued
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────
@@ -172,7 +172,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   x cancel   o web page   ? help   q quit
+ enter look inside   s say   x cancel   tab tickets   ? help   q quit
 == not ready
  CoderHelm  ● Not ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────
@@ -197,7 +197,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────
- enter look inside   s say   o web page   l log   L copy link   ? help   q quit
+ enter look inside   s say   tab tickets   o web page   l log   ? help   q quit
 == nothing yet
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────────────────────────
@@ -222,7 +222,7 @@
 
 
 ───────────────────────────────────────────────────────────────────────────────
- ? help   q quit
+ tab tickets   ? help   q quit
 == inside
  FERN-128  Let shoppers save a cart for later                           12m 00s
  ⠋ Coding
