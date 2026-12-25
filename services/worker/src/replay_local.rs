@@ -2306,8 +2306,14 @@ impl Replay {
     /// the round that checks it again, and went to sleep long ago. The look
     /// that finds that out.
     async fn sleeps_over_the_checks(&mut self) -> common::local_runs::TickMessage {
+        self.sleeps_over_the_checks_of(RoundKind::Initial).await
+    }
+
+    async fn sleeps_over_the_checks_of(
+        &mut self,
+        kind: RoundKind,
+    ) -> common::local_runs::TickMessage {
         use base64::Engine;
-        use common::local_runs::api::run::RoundKind;
         self.reach_the_code().await;
         let t = self.tables();
         let brief = self.brief(1).await.unwrap();
@@ -2332,10 +2338,9 @@ impl Replay {
         let key = Tables::blob_key(TEAM, &self.run, 2, "first-landing");
         t.put_blob(&key, &first).await.unwrap();
         let mut waits = t.work(TEAM, ANA, &self.run).await.unwrap().unwrap();
-        (waits.round, waits.state) = (2, "claimed".into());
+        (waits.round, waits.kind, waits.state) = (2, Some(kind), "claimed".into());
         t.put_work(&waits).await.unwrap();
         let long_ago = chrono::Utc::now().timestamp() - 7200;
-        let kind = RoundKind::Initial;
         let lease = t
             .claim_lease(TEAM, &self.run, "device:mbp", 2, kind, long_ago, &[])
             .await
@@ -2347,6 +2352,32 @@ impl Replay {
             tick: common::local_runs::Tick::Check { epoch: lease.epoch },
             ..self.given()
         }
+    }
+
+    /// The landings queued since `taken`.
+    fn landings_queued(&self) -> Vec<LandMessage> {
+        self.aws.store.sent()[self.taken..]
+            .iter()
+            .filter_map(|b| match serde_json::from_str(b) {
+                Ok(WorkerMessage::LocalLand(m)) => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The finished work lands once, and the run never went to the cloud.
+    async fn only_lands(&self, kind: RoundKind) {
+        let what = format!("{kind:?}: {}", self.whole_story());
+        let lands = self.landings_queued();
+        let sent = self.aws.store.sent().len() - self.taken;
+        assert_eq!((lands.len(), sent), (1, 1), "{what}");
+        assert_eq!(self.row()["executor"], json!("local"), "{what}");
+        let rec = self.tables().run_local(TEAM, &self.run).await.unwrap();
+        let rec = rec.unwrap();
+        assert!(
+            crate::passes::local_run::land::current(&rec, &lands[0]),
+            "{what}: the landing isn't refused"
+        );
     }
 
     /// The ticks queued since `taken`.
@@ -2389,6 +2420,55 @@ fn finished_work_that_could_not_be_sent_to_land_goes_on_in_the_cloud() {
             let landed = r.branch_file("src/cart/summary.ts");
             assert_eq!(landed.as_deref(), Some(NOTED), "{what}");
             assert_eq!(r.steps_queued(), 1, "{what}");
+        }
+    });
+}
+
+/// Two moves of one run at the same moment, both from what they read before
+/// either wrote: the finished work lands, and the other move stops.
+#[test]
+fn two_moves_at_once_land_finished_work_once() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        for kind in [RoundKind::Initial, RoundKind::CiFix] {
+            let mut r = Replay::new().await;
+            let look = r.sleeps_over_the_checks_of(kind).await;
+            let stop = r.aws.store.stop_update("checking");
+            let second = async {
+                stop.came.notified().await;
+                tick::run(&r.state, r.moves()).await.unwrap();
+                stop.go.notify_one();
+            };
+            let (first, ()) = tokio::join!(tick::run(&r.state, look), second);
+            first.unwrap();
+            r.only_lands(kind).await;
+        }
+    });
+}
+
+/// The worker went away right after it took finished work back: the same look
+/// comes again and finishes the move, and once more it finds nothing to do.
+#[test]
+fn a_look_that_comes_again_lands_the_work_it_took_back() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::{store::Write, Tick};
+    deep(|| async {
+        for kind in [RoundKind::Initial, RoundKind::CiFix] {
+            let mut r = Replay::new().await;
+            let look = r.sleeps_over_the_checks_of(kind).await;
+            let Tick::Check { epoch } = look.tick else {
+                panic!("{look:?}")
+            };
+            let now = chrono::Utc::now().timestamp();
+            let holder = "cloud:check-there:gone";
+            let sets = [("local_state", text("checking"))];
+            let t = r.tables();
+            let took = t.take_over(TEAM, &r.run, epoch, holder, now, &sets).await;
+            assert_eq!(took.unwrap(), Write::Done);
+            for _ in 0..2 {
+                tick::run(&r.state, look.clone()).await.unwrap();
+                r.only_lands(kind).await;
+            }
         }
     });
 }
