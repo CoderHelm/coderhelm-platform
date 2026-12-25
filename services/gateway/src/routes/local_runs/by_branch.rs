@@ -423,9 +423,12 @@ async fn holds(
 /// How long to wait before each further look for a commit GitHub doesn't
 /// show on its branch yet: a read right after a push may be from before it.
 #[cfg(not(test))]
-const LOOK_AGAIN_MS: [u64; 3] = [1000, 2000, 3000];
+const LOOK_AGAIN_MS: [u64; 3] = [1000, 1000, 2000];
 #[cfg(test)]
 const LOOK_AGAIN_MS: [u64; 3] = [5, 5, 5];
+
+/// The person waits for the answer: no further look after this long.
+const LOOKS_END: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether `branch` holds `head` on GitHub, asked again a few times before
 /// the answer is no.
@@ -436,17 +439,20 @@ async fn has_pushed(
     branch: &str,
     head: &str,
 ) -> Result<bool, String> {
-    let mut waits = LOOK_AGAIN_MS.iter();
+    let began = std::time::Instant::now();
+    let mut waits = LOOK_AGAIN_MS
+        .map(std::time::Duration::from_millis)
+        .into_iter();
     loop {
         if let Some(at) = read_branch(state, token, repo, branch).await? {
             if holds(state, token, repo, head, &at).await? {
                 return Ok(true);
             }
         }
-        let Some(ms) = waits.next() else {
+        let Some(wait) = waits.next().filter(|w| began.elapsed() + *w < LOOKS_END) else {
             return Ok(false);
         };
-        tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
+        tokio::time::sleep(wait).await;
     }
 }
 
