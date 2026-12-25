@@ -3613,7 +3613,7 @@ async fn decided(r: &Replay, gh: &crate::clients::github::GitHubClient) -> Strin
 }
 
 /// #42 as GitHub answers it.
-fn other(state: &str, merged: bool, branch: &str) -> Option<Value> {
+fn pull_42(state: &str, merged: bool, branch: &str) -> Option<Value> {
     Some(json!({"number": 42, "state": state, "merged": merged, "head": {"ref": branch}}))
 }
 
@@ -3630,14 +3630,14 @@ fn a_hold_ends_with_the_pull_request_it_waits_for() {
             let (r, gh) = repeats_42(&[]).await;
             for waits in [
                 None,
-                other("open", false, "bo/labels"),
-                other("closed", merged, "main"),
+                pull_42("open", false, "bo/labels"),
+                pull_42("closed", merged, "main"),
             ] {
                 r.git.lock().unwrap().other = waits.clone();
                 let body = decided(&r, &gh).await;
                 assert!(stack::hold(&body).is_some(), "{waits:?}: {body}");
             }
-            r.git.lock().unwrap().other = other("closed", merged, "bo/labels");
+            r.git.lock().unwrap().other = pull_42("closed", merged, "bo/labels");
             let body = decided(&r, &gh).await;
             assert_eq!(stack::hold(&body), None, "{merged}: {body}");
             assert!(body.contains("The gift note."), "{body}");
@@ -3655,7 +3655,7 @@ fn files_to_look_at_hold_whatever_the_other_becomes() {
     deep(|| async {
         let (r, gh) = repeats_42(&["src/cart/labels.ts"]).await;
         for state in ["open", "closed"] {
-            r.git.lock().unwrap().other = other(state, state == "closed", "bo/labels");
+            r.git.lock().unwrap().other = pull_42(state, state == "closed", "bo/labels");
             let body = decided(&r, &gh).await;
             assert!(stack::hold(&body).is_some(), "{state}: {body}");
             assert!(body.contains("- `src/cart/labels.ts`"), "{state}: {body}");
