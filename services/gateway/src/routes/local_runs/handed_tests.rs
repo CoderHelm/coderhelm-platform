@@ -7,7 +7,6 @@
 //! data only.
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -148,7 +147,7 @@ async fn a_takeover_from_the_terminal_keeps_the_copy_on_the_machine() {
             State(state.clone()),
             bearer(&tok),
             Path("RUNH1".into()),
-            Bytes::new(),
+            None,
         )
         .await,
     )
@@ -282,13 +281,8 @@ async fn a_heartbeat_read_before_the_takeover_leaves_it_alone() {
         };
         stop.came.notified().await;
         let (s, v) = read(
-            handed::runner_takeover(
-                State(state.clone()),
-                bearer(&tok),
-                Path(run.into()),
-                Bytes::new(),
-            )
-            .await,
+            handed::runner_takeover(State(state.clone()), bearer(&tok), Path(run.into()), None)
+                .await,
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{what}: {v}");
@@ -540,7 +534,7 @@ async fn the_commands_name_every_copy_and_a_fix_rounds_pull_request() {
             State(state.clone()),
             bearer(&tok),
             Path("RUNH4".into()),
-            Bytes::new(),
+            None,
         )
         .await,
     )

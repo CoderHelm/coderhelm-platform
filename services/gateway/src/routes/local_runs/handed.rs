@@ -24,7 +24,6 @@
 use std::collections::{BTreeSet, HashMap};
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -102,14 +101,14 @@ pub async fn runner_takeover(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path(run_id): Path<String>,
-    body: Bytes,
+    body: Option<Json<TakeoverPost>>,
 ) -> Response {
     let c = match caller(&state, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
     // Runners from before the body send none.
-    let post: TakeoverPost = serde_json::from_slice(&body).unwrap_or_default();
+    let post = body.map(|Json(b)| b).unwrap_or_default();
     super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     let on = super::session::On {
         device: Some(&c.device.device_id),
