@@ -229,7 +229,7 @@ fn a_ticket_is_worked_on_with_claude_here() {
     read();
     std::thread::sleep(Duration::from_millis(400));
     t.press("\x1b");
-    t.shows("FERN-140 stays yours.");
+    t.list_says("FERN-140 stays yours.");
     // Again: the same copy, not a second one.
     read();
     t.press("\r");
@@ -244,7 +244,7 @@ fn a_ticket_is_worked_on_with_claude_here() {
     );
     std::thread::sleep(Duration::from_millis(400));
     t.press("\x1b");
-    t.shows("stays yours.");
+    t.list_says("stays yours.");
     t.press("\t");
     t.shows("With you");
     t.press("q");
@@ -331,7 +331,7 @@ fn an_older_copy_stays_when_another_machine_keeps_the_run() {
     read();
     std::thread::sleep(Duration::from_millis(400));
     t.press("\x1b");
-    t.shows("FERN-140 stays yours.");
+    t.list_says("FERN-140 stays yours.");
     t.press("q");
     t.ends();
     let cart = m.home.join(".coderhelm/work").join(RUN).join("cart.ts");
@@ -380,7 +380,7 @@ fn a_ticket_that_is_let_go_keeps_its_copy() {
     read();
     std::thread::sleep(Duration::from_millis(400));
     t.press("\x1b");
-    t.shows("FERN-140 stays yours.");
+    t.list_says("FERN-140 stays yours.");
     let copy = m.home.join(".coderhelm/work").join(RUN);
     std::fs::write(copy.join("cart.ts"), "export const cart = [1];\n").unwrap();
     // A y typed right behind isn't an answer: nobody read the question yet.
@@ -436,9 +436,7 @@ fn keys_typed_while_a_run_goes_back_do_nothing_to_the_list() {
     t.press("\r");
     t.shows("Giving it back to CoderHelm");
     t.press("xy");
-    let s = t.until("the list again", |t| {
-        t.alternate && t.text().contains("FERN-140 is back with CoderHelm")
-    });
+    let s = t.list_says("FERN-140 is back with CoderHelm");
     println!("{}", s.text());
     read();
     let s = t.screen().text();
