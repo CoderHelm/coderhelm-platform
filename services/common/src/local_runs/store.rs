@@ -257,6 +257,10 @@ impl Device {
     }
 }
 
+/// The blob of a round that only checks what lands: the landing its machine
+/// checks again. Until that is over the work is named nowhere else.
+pub const FIRST_LANDING: &str = "first-landing";
+
 impl Tables {
     /// Save a new machine and its team pointer.
     pub async fn put_device(&self, d: &Device) -> Result<(), String> {

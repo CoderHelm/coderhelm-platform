@@ -31,7 +31,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::{Extension, Json};
-use common::local_runs::store::{state_str, RunRecord, Tables, Write};
+use common::local_runs::store::{state_str, RunRecord, Tables, Write, FIRST_LANDING};
 use runner_api::machines::{Executor, LocalState};
 use runner_api::{ErrorBody, ErrorCode};
 use serde::Deserialize;
@@ -957,6 +957,8 @@ pub async fn takeover(
     takeover_as(&state, &claims, &run_id, On::default()).await
 }
 
+const BEING_CHECKED: &str = "Your machine finished this round, and CoderHelm is checking its work before it goes on the branch. Take the run over once that's done.";
+
 /// Why a run on the person's machine can't be taken over yet: CoderHelm
 /// checks the machine's work now.
 pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
@@ -968,7 +970,7 @@ pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
         Some(LocalState::Uploading) | Some(LocalState::Checking)
     ) && !rec.lease.holder.starts_with("local:")
     {
-        return Some("Your machine finished this round, and CoderHelm is checking its work before it goes on the branch. Take the run over once that's done.");
+        return Some(BEING_CHECKED);
     }
     // The work is on its branch and a step in the cloud checks it now: two
     // would work on the run at once.
@@ -1163,6 +1165,16 @@ async fn take_as_read(
     }
     if let Some(why) = being_checked(&rec) {
         return Ok(conflict(why));
+    }
+    // The same while the machine is asked to check what lands, before it takes
+    // that round: its finished work isn't on the branch, nor in a copy.
+    if !rec.lease.holder.starts_with("local:") {
+        let first = Tables::blob_key(&team, &run_id, rec.round, FIRST_LANDING);
+        match t.blob::<serde_json::Value>(&first).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return Ok(conflict(BEING_CHECKED)),
+            Err(e) => return Ok(unavailable("Finished work not read for a takeover", e)),
+        }
     }
     let at = now();
     let was_writing = writing_now(&rec, &claims.sub, at);

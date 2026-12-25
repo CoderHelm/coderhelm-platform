@@ -424,6 +424,43 @@ async fn work_that_is_being_checked_is_not_taken_over() {
     assert_ne!(state_of(&state, "RUNO7").await, Some(LocalState::TakenOver));
 }
 
+/// The machine is asked to check what lands, and hasn't taken that round yet:
+/// its finished work is neither on the branch nor in a copy.
+#[tokio::test]
+async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
+    let (f, state) = setup().await;
+    claimed(&f, &state, "RUNO14").await;
+    let t = tables(&state);
+    let round = t.run_local(TEAM, "RUNO14").await.unwrap().unwrap().round;
+    let first = common::local_runs::store::FIRST_LANDING;
+    let key = common::local_runs::store::Tables::blob_key(TEAM, "RUNO14", round, first);
+    t.put_blob(&key, &json!({"upload_key": "upload-1"}))
+        .await
+        .unwrap();
+    let hers = claims(PRIYA, "member", None);
+    let take = || async {
+        let on = super::session::On::default();
+        read(super::session::takeover_as(&state, &hers, "RUNO14", on).await).await
+    };
+    let text = |v: &str| AttributeValue::S(v.into());
+    let sets = [("lease_holder", text("")), ("local_state", text("queued"))];
+    t.set_run(TEAM, "RUNO14", &sets).await.unwrap();
+    let (s, v) = take().await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("once that's done"),
+        "{v}"
+    );
+    assert_ne!(
+        state_of(&state, "RUNO14").await,
+        Some(LocalState::TakenOver)
+    );
+    // Once it is over, the run is theirs to take.
+    t.delete_blob(&key).await;
+    let (s, v) = take().await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
 #[tokio::test]
 async fn give_it_back_on_the_page_always_comes_to_an_end() {
     let (f, state) = setup().await;

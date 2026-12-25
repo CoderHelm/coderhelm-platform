@@ -24,7 +24,7 @@ use crate::WorkerState;
 const WAIT_MINUTES: u32 = 5;
 pub(crate) const WAIT_SECS: i64 = WAIT_MINUTES as i64 * 60;
 /// The landing a round that only checks came from, kept beside its brief.
-const FIRST: &str = "first-landing";
+const FIRST: &str = common::local_runs::store::FIRST_LANDING;
 
 /// The code that lands and that nobody has checked yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
