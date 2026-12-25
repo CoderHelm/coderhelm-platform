@@ -620,12 +620,19 @@ impl World for Live<'_> {
         if let Err(e) = super::conversation::github(&gh, owner, name, loser.pr, say).await {
             warn!(pr = loser.pr, error = %e, "Could not say why the attempt was closed");
         }
-        if let Err(e) = gh.close_pull_request(owner, name, loser.pr).await {
-            warn!(pr = loser.pr, error = %e, "Could not close the attempt that was not kept");
-            return;
-        }
+        let closed = match gh.close_pull_request(owner, name, loser.pr).await {
+            Ok(pr) => pr,
+            Err(e) => {
+                warn!(pr = loser.pr, error = %e, "Could not close the attempt that was not kept");
+                return;
+            }
+        };
         if !loser.branch.is_empty() {
-            if let Err(e) = gh.delete_branch(owner, name, &loser.branch).await {
+            let base = closed["base"]["ref"].as_str().unwrap_or("");
+            let at = (owner.as_str(), name.as_str(), loser.pr);
+            let branch = (loser.branch.as_str(), base);
+            let gone = super::pr_holder::drop_branch(self.state, &gh, &rec.team, at, branch).await;
+            if let Err(e) = gone {
                 warn!(branch = %loser.branch, error = %e, "Could not delete the attempt's branch");
             }
         }

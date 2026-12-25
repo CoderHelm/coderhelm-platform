@@ -303,7 +303,10 @@ async fn a_run_closed_and_reopened_is_still_its_persons() {
     let (state, who, run) = at();
     let again = axum::extract::Query(api::RetryWhere { run_where: None });
     let retried = api::retry_run(state, who, run, again).await;
-    assert_eq!(retried.err(), Some(StatusCode::CONFLICT));
+    assert_eq!(
+        retried.err().map(|no| no.status),
+        Some(StatusCode::CONFLICT)
+    );
     assert_eq!(o.f.store.sent().len(), sent, "nothing started");
 
     o.accepted(o.pushed(&head)).await;

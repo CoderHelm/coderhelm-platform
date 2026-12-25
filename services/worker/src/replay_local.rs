@@ -2750,6 +2750,66 @@ fn cleanups_leave_what_a_person_has() {
     });
 }
 
+/// Work that is given up takes its branch with it, but never a person's: not
+/// their commits, and not a branch of a run they took over, whose changes may
+/// have landed as CoderHelm's.
+#[test]
+fn a_given_up_branch_stays_with_a_persons_work_on_it() {
+    use crate::passes::pr_holder::drop_branch;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let theirs = r.given_back_by_branch(NOTED).await;
+        let on = [
+            ("team_repo", text(&format!("{TEAM}#fernway/shop"))),
+            (
+                "pr_number",
+                aws_sdk_dynamodb::types::AttributeValue::N("1".into()),
+            ),
+            ("local_state", text("")),
+            (common::local_runs::given::BRANCH, text("")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &on).await.unwrap();
+        let gh = crate::clients::github::GitHubClient::new(
+            &r.state.secrets.github_app_id,
+            &r.state.secrets.github_private_key,
+            4242,
+            &r.state.http,
+        )
+        .unwrap();
+        let drop = |branch: &'static str| {
+            let (state, gh) = (&r.state, &gh);
+            drop_branch(state, gh, TEAM, ("fernway", "shop", 1), (branch, "main"))
+        };
+        let there = |b: &str| {
+            r.git
+                .lock()
+                .unwrap()
+                .read(b, "src/cart/summary.ts")
+                .is_some()
+        };
+        let theirs: &'static str = Box::leak(theirs.into_boxed_str());
+        let why = drop(theirs).await.unwrap_err();
+        assert!(why.contains("commits CoderHelm didn't make"), "{why}");
+        assert!(there(theirs));
+        // One with nothing past its base.
+        const OWN: &str = "coderhelm/gift-note-old";
+        gh.create_branch("fernway", "shop", OWN, "main")
+            .await
+            .unwrap();
+        let taken = |by: &str| [("local_taken_over_by", text(by))];
+        r.tables()
+            .set_run(TEAM, &r.run, &taken("USER#ana"))
+            .await
+            .unwrap();
+        let why = drop(OWN).await.unwrap_err();
+        assert!(why.contains("took a run of it over"), "{why}");
+        assert!(there(OWN));
+        r.tables().set_run(TEAM, &r.run, &taken("")).await.unwrap();
+        drop(OWN).await.unwrap();
+        assert!(!there(OWN));
+    });
+}
+
 /// A run whose person left commits on its branch ended, and the ticket
 /// starts again without naming that run: after an answer, or a Retry of a
 /// run whose plan failed. `before` changes what the new run finds.

@@ -1,4 +1,6 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use common::branch_commits::{more_ahead, not_all_by, whose, written_by_app};
+pub(crate) use common::branch_commits::{NOT_OWN, TOO_MANY};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -945,90 +947,8 @@ fn note_mode_changes(branch: &str, changes: &[git_mode::ModeChange]) {
     crate::agent::tool_outcome::remark(line);
 }
 
-/// What [`GitHubClient::own_head`] says of a branch with somebody else's
-/// commits.
-pub(crate) const NOT_OWN: &str = "has commits CoderHelm didn't make";
-/// The same of a branch with more commits than GitHub lists.
-pub(crate) const TOO_MANY: &str = "has too many commits to tell whether all are CoderHelm's";
-/// How many commits GitHub lists at most.
-const LISTED: usize = 250;
-
 /// A commit's own branch while it is merged ([`GitHubClient::merge_commit`]).
 const HELD_PREFIX: &str = "coderhelm-rebase/";
-
-/// Whether CoderHelm's own app put the commit there, whoever its author is.
-/// One of its commits that somebody rebased is theirs.
-fn written_by_app(c: &serde_json::Value, app: &str) -> bool {
-    let login = |p: &str| c.pointer(p).and_then(|v| v.as_str()).unwrap_or("");
-    // A squash made on GitHub names the people whose commits it holds.
-    let message = login("/commit/message").to_ascii_lowercase();
-    let app_name = app.to_ascii_lowercase();
-    let with = |l: &str| l.trim().starts_with("co-authored-by:") && !l.contains(&app_name);
-    if message.lines().any(with) {
-        return false;
-    }
-    match login("/committer/login") {
-        // GitHub's own name on what the app writes without one.
-        "web-flow" => login("/author/login") == app,
-        // No account linked: the app's own address.
-        "" => {
-            login("/commit/committer/email").ends_with(&format!("+{app}@users.noreply.github.com"))
-        }
-        by => by == app,
-    }
-}
-
-/// Adds a compare page's commits to `ahead`; whether another page is to be
-/// read ([`LISTED`] are enough to answer). An error when the page doesn't
-/// list the commits it says there are: one left out may be a person's.
-fn more_ahead(
-    ahead: &mut Vec<serde_json::Value>,
-    page: &serde_json::Value,
-) -> Result<bool, String> {
-    let (Some(listed), Some(total)) = (
-        page["commits"].as_array(),
-        page["total_commits"].as_u64().map(|n| n as usize),
-    ) else {
-        return Err("GitHub's answer doesn't list the branch's commits".to_string());
-    };
-    ahead.extend(listed.iter().cloned());
-    if ahead.len() >= total || ahead.len() >= LISTED {
-        return Ok(false);
-    }
-    if listed.is_empty() {
-        let n = ahead.len();
-        return Err(format!("GitHub listed {n} of the branch's {total} commits"));
-    }
-    Ok(true)
-}
-
-/// Why these commits aren't all the app's own; `None` when they are.
-fn not_all_by(ahead: &[serde_json::Value], app: &str) -> Option<&'static str> {
-    if !ahead.iter().all(|c| written_by_app(c, app)) {
-        return Some(NOT_OWN);
-    }
-    (ahead.len() >= LISTED).then_some(TOO_MANY)
-}
-
-/// Who to name for a commit that isn't all CoderHelm's own.
-fn whose(c: &serde_json::Value, app: &str) -> String {
-    let text = |p: &str| c.pointer(p).and_then(|v| v.as_str());
-    let author = text("/author/login").or_else(|| text("/commit/author/name"));
-    if !is_bot_commit(c) {
-        return author.unwrap_or("someone").to_string();
-    }
-    let with = |l: &str| {
-        let (key, who) = l.trim().split_once(':')?;
-        let name = who.split('<').next()?.trim();
-        let person = key.eq_ignore_ascii_case("co-authored-by") && !who.contains(app);
-        (person && !name.is_empty()).then(|| name.to_string())
-    };
-    text("/commit/message")
-        .and_then(|m| m.lines().find_map(with))
-        .or_else(|| text("/committer/login").map(str::to_string))
-        .or_else(|| text("/commit/committer/name").map(str::to_string))
-        .unwrap_or_else(|| "someone".to_string())
-}
 
 pub fn is_bot_commit(c: &serde_json::Value) -> bool {
     common::person_lines::is_bot_commit(c, None)
@@ -7557,8 +7477,9 @@ impl GitHubClient {
         self.post_empty(&url, &serde_json::json!({})).await
     }
 
-    /// Deletes a branch. Used only for the short-lived branches CoderHelm
-    /// makes itself to check a generated test against older code.
+    /// Deletes a branch, whatever is on it: only for the short-lived branches
+    /// CoderHelm makes itself, and those a team asked to have deleted. A run's
+    /// branch goes through [`GitHubClient::delete_own_branch`].
     pub async fn delete_branch(
         &self,
         owner: &str,
@@ -7576,6 +7497,43 @@ impl GitHubClient {
         }
         ok_or_body(self.send_tracked(req).await?).await?;
         Ok(())
+    }
+
+    /// Deletes a run's branch when every commit on it that `base` doesn't have
+    /// is CoderHelm's own; `Err` with why it stays otherwise, also when that
+    /// can't be read or somebody pushed meanwhile. `base` empty: the
+    /// repository's default branch.
+    pub async fn delete_own_branch(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        base: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let base = match base {
+            "" => self.get_default_branch(owner, repo).await?,
+            b => b.to_string(),
+        };
+        let head = self.own_head(owner, repo, branch, &base).await?;
+        if head.is_empty() {
+            return Ok(());
+        }
+        self.delete_branch_at(owner, repo, branch, &head).await
+    }
+
+    /// Deletes a branch while it is still at `sha`: a commit pushed since
+    /// keeps it.
+    pub async fn delete_branch_at(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        sha: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.get_ref(owner, repo, branch).await? != sha {
+            return Err(format!("somebody pushed to `{branch}` since, so it is kept").into());
+        }
+        self.delete_branch(owner, repo, branch).await
     }
 
     /// Files a compare changed, with their status and patch.

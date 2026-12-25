@@ -238,6 +238,27 @@ pub(crate) async fn keeps_branch(
     }
 }
 
+/// Deletes the branch of `owner/name#number`, whose work is given up. It
+/// stays when a person's work may be on it: their commits, or changes put
+/// there for them after they took a run of it over. `Err` says why it stays.
+pub(crate) async fn drop_branch(
+    state: &WorkerState,
+    gh: &crate::clients::github::GitHubClient,
+    team_id: &str,
+    (owner, name, number): (&str, &str, u64),
+    (branch, base): (&str, &str),
+) -> Result<(), String> {
+    let runs = runs_on(state, team_id, &format!("{owner}/{name}"), number).await?;
+    let theirs = |r: &common::local_runs::store::RunRecord| {
+        !r.taken_by.is_empty() || super::local_run::fix_route::has_persons_work(r)
+    };
+    if runs.iter().any(theirs) {
+        return Err("somebody took a run of it over, and their work may be on it".into());
+    }
+    let gone = gh.delete_own_branch(owner, name, branch, base).await;
+    gone.map_err(|e| e.to_string())
+}
+
 /// This run's name on an earlier run's writer slot.
 pub fn holder_name(run_id: &str) -> String {
     format!("ticket_run#{run_id}")

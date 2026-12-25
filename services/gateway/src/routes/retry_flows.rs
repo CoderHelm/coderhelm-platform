@@ -19,6 +19,7 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
+    response::IntoResponse,
     Extension,
 };
 use serde_json::{json, Value};
@@ -27,10 +28,19 @@ use crate::auth::jwt::{self, SignInProof};
 use crate::fake_aws::{self, Fake};
 use crate::middleware::auth::SESSION_TTL_SECS;
 use crate::models::Claims;
+use crate::routes::local_runs::e2e::github;
 use crate::AppState;
 
 const TEAM: &str = "TEAM#acme";
 const RUN: &str = "01HZX3M5Q8R2T4V6W7Y9A1B2C3";
+/// A later run of the same ticket.
+const NEWER: &str = "01HZX3M5Q8R2T4V6W7Y9A1B2D4";
+const BRANCH: &str = "coderhelm/gh-41-card-block";
+/// The branch and pull request of a test that says what GitHub has: a
+/// repository of its own, since the stand-in serves every test.
+const PULL: &str = "/repos/acme/shop/pulls/52";
+const REF: &str = "/repos/acme/shop/git/ref/heads/coderhelm/gh-41-card-block";
+const GONE: &str = "/repos/acme/shop/git/refs/heads/coderhelm/gh-41-card-block";
 
 /// The guard's old sentence, as a run stopped during an outage kept it.
 const OLD_SENTENCE: &str = "CoderHelm stopped this run: 4 continuation(s) in a row finished no \
@@ -47,6 +57,8 @@ impl World {
     /// A team whose one run stopped in `pass`, as the guard's failed ending
     /// left its record.
     async fn with_run_stopped_in(pass: &str) -> World {
+        // GitHub's stand-in: no branch and no pull request, until a test says.
+        github();
         let f = fake_aws::start().await;
         let state = fake_aws::state_all_tables(&f.url);
         f.store.put(
@@ -109,6 +121,44 @@ impl World {
         )
         .await
         .map(|r| r.0.status)
+        .map_err(|no| no.status)
+    }
+
+    /// Start over, as the page presses it: the status and the answer.
+    async fn start_over(&self) -> (StatusCode, Value) {
+        let who = Extension(self.claims());
+        let at = Path(RUN.to_string());
+        let answer = super::api::reset_and_rerun(State(self.state.clone()), who, at).await;
+        said(answer.into_response()).await
+    }
+
+    /// What GitHub has in `acme/shop` on the run's branch, with its pull request open
+    /// (`open`) or without one: `commits` by (author, committer).
+    fn on_github(&self, open: bool, commits: &[(&str, &str)]) {
+        let gh = github();
+        let by = |(author, committer): &(&str, &str)| {
+            json!({"author": {"login": author}, "committer": {"login": committer},
+                "commit": {"message": "Round the total"}})
+        };
+        let listed: Vec<Value> = commits.iter().map(by).collect();
+        let pr = json!({"state": "open", "head": {"ref": BRANCH}, "base": {"ref": "main"}});
+        let pr = if open { (200, pr) } else { (404, json!({})) };
+        gh.says(&format!("GET {PULL}"), vec![pr]);
+        gh.says(
+            "GET /repos/acme/shop",
+            vec![(200, json!({"default_branch": "main"}))],
+        );
+        gh.says(
+            &format!("GET {REF}"),
+            vec![(200, json!({"object": {"sha": "abc1"}}))],
+        );
+        let compared = json!({"total_commits": listed.len(), "commits": listed});
+        gh.says(
+            "GET /repos/acme/shop/compare/main...abc1",
+            vec![(200, compared)],
+        );
+        gh.says(&format!("PATCH {PULL}"), vec![(200, json!({}))]);
+        gh.says(&format!("DELETE {GONE}"), vec![(204, json!({}))]);
     }
 
     /// The one message the Retry queued, as the worker reads it.
@@ -239,6 +289,173 @@ async fn a_run_somebody_took_over_is_not_retried() {
     assert_eq!(w.status().await, "needs_input");
 }
 
+/// An answer as the page gets it.
+async fn said(r: axum::response::Response) -> (StatusCode, Value) {
+    let code = r.status();
+    let body = axum::body::to_bytes(r.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    (code, serde_json::from_slice(&body).unwrap_or_default())
+}
+
+/// A refused Retry and Start over say who has the run, and what to do first.
+#[tokio::test]
+async fn a_refusal_says_why() {
+    let w = World::with_run_stopped_in("implement").await;
+    let has = "Priya took this run over and works on it now. It goes on when they give it back.";
+    let taken = [
+        ("status", json!("needs_input")),
+        ("local_state", json!("taken_over")),
+        ("runner_person_name", json!("Priya")),
+    ];
+    change(&w, &taken);
+    let retried = super::api::retry_run(
+        State(w.state.clone()),
+        Extension(w.claims()),
+        Path(RUN.to_string()),
+        axum::extract::Query(super::api::RetryWhere { run_where: None }),
+    )
+    .await;
+    for (code, answer) in [said(retried.into_response()).await, w.start_over().await] {
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(answer, json!({"error": has, "code": "conflict"}));
+    }
+    change(&w, &[("local_state", json!(""))]);
+    for (status, words) in [("running", "still working"), ("merged", "merged")] {
+        change(&w, &[("status", json!(status))]);
+        let (code, answer) = w.start_over().await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        let why = answer["error"].as_str().unwrap();
+        assert!(why.contains(words), "{why}");
+    }
+    let given = [
+        ("status", json!("needs_input")),
+        ("local_given_branch", json!(BRANCH)),
+    ];
+    change(&w, &given);
+    let (_, answer) = w.start_over().await;
+    let why = answer["error"].as_str().unwrap();
+    assert!(why.starts_with("Somebody gave this run back"), "{why}");
+}
+
+/// Start over deletes the branch only when all that is on it is CoderHelm's:
+/// a person's commits, too many to tell, an earlier run somebody took over,
+/// a push meanwhile or GitHub not answering all leave it as it is, with its
+/// pull request.
+#[tokio::test]
+async fn start_over_leaves_a_branch_with_a_persons_work() {
+    const APP: &str = "coderhelm[bot]";
+    let w = World::with_run_stopped_in("implement").await;
+    change(&w, &[("repo", json!("acme/shop"))]);
+    let gh = github();
+    let asked = |what: &str| gh.was_asked(what);
+    let untouched = || !asked(&format!("PATCH {PULL}")) && !asked(&format!("DELETE {GONE}"));
+    let two = [(APP, APP), ("priya", "priya"), ("sam", "sam")];
+    let many = vec![(APP, APP); 250];
+    let on_their_machine = ("priya", APP);
+    for (open, status, commits, says, instead) in [
+        (
+            true,
+            "failed",
+            &two[..],
+            "holds work by priya and sam",
+            "Retry goes on from it.",
+        ),
+        (
+            true,
+            "completed",
+            &two[..2],
+            "holds work by priya",
+            "Comment on the pull request",
+        ),
+        (
+            false,
+            "failed",
+            &two[..2],
+            "holds work by priya",
+            "Open a pull request from it",
+        ),
+        (
+            true,
+            "failed",
+            &many[..],
+            "has more commits than GitHub lists",
+            "Retry goes on",
+        ),
+    ] {
+        change(&w, &[("status", json!(status))]);
+        w.on_github(open, commits);
+        let (code, answer) = w.start_over().await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        let why = answer["error"].as_str().unwrap();
+        assert!(why.contains(says) && why.contains(instead), "{why}");
+        assert_eq!(w.status().await, status);
+        assert!(untouched(), "{why}");
+    }
+    change(&w, &[("status", json!("failed"))]);
+    // An earlier run was taken over, and its changes landed as CoderHelm's.
+    let earlier = |by: &str| {
+        w.f.store.put(
+            "runs",
+            &[
+                ("team_id", json!(TEAM)),
+                ("run_id", json!("01HZX3M5Q8R2T4V6W7Y9A1B2A1")),
+                ("status", json!("retried")),
+                ("ticket_id", json!("GH-41")),
+                ("ticket_source", json!("github")),
+                ("repo", json!("acme/shop")),
+                ("branch", json!(BRANCH)),
+                ("local_taken_over_by", json!(by)),
+                ("runner_person_name", json!("Ana")),
+            ],
+        );
+    };
+    w.on_github(true, &[(APP, APP), on_their_machine]);
+    earlier("USER#ana");
+    let (_, answer) = w.start_over().await;
+    let why = answer["error"].as_str().unwrap();
+    assert!(why.contains("holds work by Ana"), "{why}");
+    earlier("");
+    // GitHub doesn't answer, or doesn't list every commit.
+    let compare = "GET /repos/acme/shop/compare/main...abc1";
+    for no in [(502, json!({})), (200, json!({"status": "ahead"}))] {
+        gh.says(compare, vec![no]);
+        let (code, answer) = w.start_over().await;
+        assert_eq!(code, StatusCode::BAD_GATEWAY);
+        assert_eq!(answer["code"], "github_unread");
+        assert_eq!(w.status().await, "failed");
+    }
+    // Somebody pushes between the look and the deletion.
+    w.on_github(true, &[(APP, APP)]);
+    let at = |sha: &str| (200, json!({"object": {"sha": sha}}));
+    gh.says(&format!("GET {REF}"), vec![at("abc1"), at("abc2")]);
+    let (code, answer) = w.start_over().await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let why = answer["error"].as_str().unwrap();
+    assert!(why.starts_with("The branch changed on GitHub"), "{why}");
+    assert_eq!(w.status().await, "failed");
+    assert!(untouched());
+    assert!(w.f.store.sent().is_empty());
+    // All CoderHelm's own, what it wrote on a person's machine too.
+    w.on_github(true, &[(APP, APP), on_their_machine]);
+    assert!(w.start_over().await.0.is_success());
+    assert!(asked(&format!("PATCH {PULL}")) && asked(&format!("DELETE {GONE}")));
+    assert_eq!(w.f.store.sent().len(), 1);
+}
+
+/// The run a Retry started isn't recorded yet, and may take the same branch:
+/// nothing starts over until it is.
+#[tokio::test]
+async fn nothing_starts_over_before_the_new_run_is_recorded() {
+    let w = World::with_run_stopped_in("implement").await;
+    assert_eq!(w.retry().await.as_deref(), Ok("retrying"));
+    let (code, answer) = w.start_over().await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let why = answer["error"].as_str().unwrap();
+    assert!(why.starts_with("This ticket was tried again"), "{why}");
+    assert_eq!(w.f.store.sent().len(), 1);
+}
+
 /// A row of the one run as it is now, changed by `with` and put back.
 fn change(w: &World, with: &[(&str, Value)]) {
     let rows = w.f.store.rows("runs");
@@ -313,7 +530,7 @@ async fn retry_starts_nothing_beside_a_persons_run_of_the_ticket() {
             "runs",
             &[
                 ("team_id", json!(TEAM)),
-                ("run_id", json!("01HZX3M5Q8R2T4V6W7Y9A1B2D4")),
+                ("run_id", json!(NEWER)),
                 ("status", json!(status)),
                 ("local_state", json!("taken_over")),
                 ("ticket_id", json!("GH-41")),
@@ -346,16 +563,12 @@ async fn retry_starts_nothing_beside_a_persons_run_of_the_ticket() {
 #[tokio::test]
 async fn an_older_run_is_not_started_over_beside_a_person() {
     let w = World::with_run_stopped_in("implement").await;
-    let start_over = || {
-        let who = Extension(w.claims());
-        super::api::reset_and_rerun(State(w.state.clone()), who, Path(RUN.to_string()))
-    };
     let newer = |status: &str| {
         w.f.store.put(
             "runs",
             &[
                 ("team_id", json!(TEAM)),
-                ("run_id", json!("01HZX3M5Q8R2T4V6W7Y9A1B2D4")),
+                ("run_id", json!(NEWER)),
                 ("status", json!(status)),
                 ("local_state", json!("taken_over")),
                 ("ticket_id", json!("GH-41")),
@@ -366,12 +579,17 @@ async fn an_older_run_is_not_started_over_beside_a_person() {
         );
     };
     newer("needs_input");
-    assert_eq!(start_over().await.err(), Some(StatusCode::CONFLICT));
+    let (code, answer) = w.start_over().await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let why = "Somebody on the team is working on this ticket. Its run goes on when they give it \
+        back.";
+    assert_eq!(answer["error"], why);
+    assert_eq!(answer["run_id"], NEWER);
     assert_eq!(w.status().await, "failed");
     newer("closed");
     w.f.store.fail_index("runs", "ticket-index");
-    let unread = Some(StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(start_over().await.err(), unread);
+    let unread = StatusCode::INTERNAL_SERVER_ERROR;
+    assert_eq!(w.start_over().await.0, unread);
     assert_eq!(w.status().await, "failed");
     w.f.store.works_again();
     let held = w.f.store.stop_update("retried");
@@ -380,12 +598,14 @@ async fn an_older_run_is_not_started_over_beside_a_person() {
         change(&w, &[("local_state", json!("taken_over"))]);
         held.go.notify_one();
     };
-    let (started, ()) = tokio::join!(start_over(), taken);
-    assert_eq!(started.err(), Some(StatusCode::CONFLICT));
+    let (started, ()) = tokio::join!(w.start_over(), taken);
+    assert_eq!(started.0, StatusCode::CONFLICT);
+    let why = started.1["error"].as_str().unwrap();
+    assert!(why.starts_with("This run just changed."), "{why}");
     assert_eq!(w.status().await, "failed");
     assert!(w.f.store.sent().is_empty());
     change(&w, &[("local_state", json!(""))]);
-    assert!(start_over().await.is_ok());
+    assert!(w.start_over().await.0.is_success());
     assert_eq!(w.status().await, "retried");
     assert_eq!(w.f.store.sent().len(), 1);
 }
@@ -399,7 +619,7 @@ async fn an_older_run_is_not_started_over_under_a_newer_one() {
     let newer = |status: &str, more: &[(&str, Value)]| {
         let mut row = vec![
             ("team_id", json!(TEAM)),
-            ("run_id", json!("01HZX3M5Q8R2T4V6W7Y9A1B2D4")),
+            ("run_id", json!(NEWER)),
             ("status", json!(status)),
             ("ticket_id", json!("GH-41")),
             ("ticket_source", json!("github")),
@@ -407,10 +627,6 @@ async fn an_older_run_is_not_started_over_under_a_newer_one() {
         ];
         row.extend(more.iter().cloned());
         w.f.store.put("runs", &row);
-    };
-    let start_over = || {
-        let who = Extension(w.claims());
-        super::api::reset_and_rerun(State(w.state.clone()), who, Path(RUN.to_string()))
     };
     let ana = [("local_taken_over_by", json!("USER#ana"))];
     let given = [("local_given_branch", json!("coderhelm/gh-41-card-block"))];
@@ -434,27 +650,26 @@ async fn an_older_run_is_not_started_over_under_a_newer_one() {
     ];
     for (status, more) in refused {
         newer(status, more);
-        let answer = start_over().await.err();
-        assert_eq!(answer, Some(StatusCode::CONFLICT), "{status} {more:?}");
+        let (code, answer) = w.start_over().await;
+        assert_eq!(code, StatusCode::CONFLICT, "{status} {more:?}");
+        let why = answer["error"].as_str().unwrap();
+        assert!(why.starts_with("The ticket has a newer run"), "{why}");
+        assert_eq!(answer["run_id"], NEWER);
         assert_eq!(w.status().await, "failed", "{status} {more:?}");
     }
     assert!(w.f.store.sent().is_empty());
-    let free: [(&str, &[(&str, Value)]); 4] = [
-        ("failed", &looked),
-        ("cancelled", &[]),
-        ("closed", &[]),
-        ("retried", &[]),
-    ];
+    let free: [(&str, &[(&str, Value)]); 3] =
+        [("failed", &looked), ("cancelled", &[]), ("closed", &[])];
     for (n, (status, more)) in free.into_iter().enumerate() {
         newer(status, more);
         change(&w, &[("status", json!("failed"))]);
-        assert!(start_over().await.is_ok(), "{status} {more:?}");
+        assert!(w.start_over().await.0.is_success(), "{status} {more:?}");
         assert_eq!(w.f.store.sent().len(), n + 1, "{status}");
     }
     // The same number in another repository is another issue.
     newer("running", &[("repo", json!("acme/other"))]);
     change(&w, &[("status", json!("failed"))]);
-    assert!(start_over().await.is_ok());
+    assert!(w.start_over().await.0.is_success());
 }
 
 /// The queue refuses the message: the run is as it was, and Start over works
@@ -462,17 +677,13 @@ async fn an_older_run_is_not_started_over_under_a_newer_one() {
 #[tokio::test]
 async fn a_start_over_the_queue_refused_can_be_pressed_again() {
     let w = World::with_run_stopped_in("implement").await;
-    let start_over = || {
-        let who = Extension(w.claims());
-        super::api::reset_and_rerun(State(w.state.clone()), who, Path(RUN.to_string()))
-    };
     w.f.store.fail_sends();
-    let refused = Some(StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(start_over().await.err(), refused);
+    let refused = StatusCode::INTERNAL_SERVER_ERROR;
+    assert_eq!(w.start_over().await.0, refused);
     assert_eq!(w.status().await, "failed");
     assert!(w.f.store.sent().is_empty());
     w.f.store.works_again();
-    assert!(start_over().await.is_ok());
+    assert!(w.start_over().await.0.is_success());
     assert_eq!(w.status().await, "retried");
     assert_eq!(w.f.store.sent().len(), 1);
 }

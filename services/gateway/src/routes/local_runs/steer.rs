@@ -472,29 +472,35 @@ pub async fn retry(
         Path(run_id),
         Query(crate::routes::api::RetryWhere { run_where }),
     );
-    match done.await {
-        Ok(Json(r)) => ok(RetryAnswer { status: r.status }),
-        Err(StatusCode::FORBIDDEN) => fail(
+    let no = match done.await {
+        Ok(Json(r)) => return ok(RetryAnswer { status: r.status }),
+        Err(no) => no,
+    };
+    if let Some(why) = &no.why {
+        return fail(no.status, ErrorCode::Invalid, why);
+    }
+    match no.status {
+        StatusCode::FORBIDDEN => fail(
             StatusCode::FORBIDDEN,
             ErrorCode::AccessDenied,
             "Your role can't retry runs. A member of your team can.",
         ),
-        Err(StatusCode::TOO_MANY_REQUESTS) => fail(
+        StatusCode::TOO_MANY_REQUESTS => fail(
             StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::RateLimited,
             "The monthly token limit is reached, so no new run can start.",
         ),
-        Err(StatusCode::NOT_FOUND) => fail(
+        StatusCode::NOT_FOUND => fail(
             StatusCode::CONFLICT,
             ErrorCode::Invalid,
             "Your team has no run with this id.",
         ),
-        Err(StatusCode::INTERNAL_SERVER_ERROR) => fail(
+        StatusCode::INTERNAL_SERVER_ERROR => fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Unavailable,
             "The retry couldn't be started. Try again.",
         ),
-        Err(_) => fail(
+        _ => fail(
             StatusCode::CONFLICT,
             ErrorCode::Invalid,
             "This run can't be tried again: it still works, it was tried again already, or its work is done.",
