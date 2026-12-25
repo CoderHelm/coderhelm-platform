@@ -84,7 +84,7 @@ impl Dependency {
         };
         if !self.unresolved.is_empty() {
             out.push_str(&format!(
-                "\n\n### Needs a look\n\n#{n} also changed these files, and the two versions \
+                "\n\n{NEEDS_A_LOOK}\n\n#{n} also changed these files, and the two versions \
                  couldn't be merged. The rebuilt commit keeps #{n}'s version; the commit after it, \
                  labelled \"Follow-up\", puts this change's back. Check that each keeps #{n}'s \
                  work before merging; the pull request stays a draft until then.\n"
@@ -104,6 +104,8 @@ impl Dependency {
 
 pub const SECTION_START: &str = "<!-- coderhelm:stack -->";
 pub const SECTION_END: &str = "<!-- /coderhelm:stack -->";
+/// Heads the files both pull requests changed, in the stack section.
+const NEEDS_A_LOOK: &str = "### Needs a look";
 /// In the stack section when a person has to look before it merges.
 const HOLD: &str = "<!-- coderhelm:stack-hold -->";
 
@@ -1111,12 +1113,116 @@ pub fn put_section(body: &str, section: &str) -> String {
     format!("{}\n\n{section}", body.trim_end())
 }
 
-/// States the dependency in the open pull request.
+/// The pull request whose commits this one repeats, when its stack section
+/// says so.
+fn repeats(body: &str) -> Option<u64> {
+    let (a, b) = (body.find(SECTION_START)?, body.find(SECTION_END)?);
+    let said = body.get(a..b)?.split_once("## Repeats #")?.1;
+    let end = said.find(|c: char| !c.is_ascii_digit());
+    said[..end.unwrap_or(said.len())].parse().ok()
+}
+
+/// The files a held pull request asks a person to look at.
+fn to_look_at(body: &str) -> Vec<String> {
+    let said = match (body.find(SECTION_START), body.find(SECTION_END)) {
+        (Some(a), Some(b)) if b > a && hold(body).is_some() => &body[a..b],
+        _ => return vec![],
+    };
+    let Some((_, list)) = said.split_once(NEEDS_A_LOOK) else {
+        return vec![];
+    };
+    list.lines()
+        .filter_map(|l| l.trim().strip_prefix("- `")?.strip_suffix('`'))
+        .map(String::from)
+        .collect()
+}
+
+/// `body` without its stack section.
+fn without_section(body: &str) -> String {
+    match (body.find(SECTION_START), body.find(SECTION_END)) {
+        (Some(a), Some(b)) if b > a => {
+            let after = body[b + SECTION_END.len()..].trim_start();
+            format!("{}\n\n{after}", body[..a].trim_end())
+                .trim()
+                .to_string()
+        }
+        _ => body.to_string(),
+    }
+}
+
+/// `body`, held because it repeats the commits of the pull request `dep`,
+/// once that one is no longer open: without the hold when it merged, and
+/// with a line instead when it was closed, as its commits are then only
+/// here. `None` while there is something to wait for: `dep` is open, its
+/// branch is still this one's `base`, or a person has files to look at.
+fn after_dep(body: &str, base: &str, dep: &Value) -> Option<String> {
+    let n = repeats(body)?;
+    let on_it = dep["head"]["ref"].as_str() == Some(base);
+    if dep["state"].as_str() != Some("closed") || on_it || !to_look_at(body).is_empty() {
+        return None;
+    }
+    if dep["merged"].as_bool() == Some(true) || dep["merged_at"].is_string() {
+        return Some(without_section(body));
+    }
+    let said = format!(
+        "{SECTION_START}\n#{n} was closed without merging; its commits are still in this pull \
+         request.\n{SECTION_END}"
+    );
+    Some(put_section(body, &said))
+}
+
+/// Lets go of a pull request held because it repeats another one's commits,
+/// once there is nothing left to wait for ([`after_dep`]). Returns the body
+/// as it is now; when the other one can't be read, the hold stays.
+pub async fn let_go(
+    gh: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    (pr, base): (u64, &str),
+    body: String,
+) -> String {
+    let Some(n) = repeats(&body) else {
+        return body;
+    };
+    let dep = match gh.get_pull_request(owner, repo, n).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(pr, dep = n, error = %e, "Couldn't read the pull request this one repeats");
+            return body;
+        }
+    };
+    let Some(now) = after_dep(&body, base, &dep) else {
+        return body;
+    };
+    match crate::passes::description::save(gh, owner, repo, pr, &now).await {
+        Ok(()) => {
+            tracing::info!(
+                pr,
+                dep = n,
+                "The repeated pull request is closed: no longer held"
+            );
+            now
+        }
+        Err(e) => {
+            tracing::warn!(pr, dep = n, error = %e, "Couldn't take the hold out");
+            body
+        }
+    }
+}
+
+/// States the dependency in the open pull request. Files a person was asked
+/// to look at stay named until they take the hold off.
 pub async fn note_pr(github: &GitHubClient, owner: &str, repo: &str, pr: u64, dep: &Dependency) {
     let Ok(p) = github.get_pull_request(owner, repo, pr).await else {
         return;
     };
     let body = p["body"].as_str().unwrap_or("");
+    let mut dep = dep.clone();
+    for f in to_look_at(body) {
+        if !dep.unresolved.contains(&f) {
+            dep.unresolved.push(f);
+        }
+    }
     let updated = put_section(body, &dep.section());
     if updated != body {
         if let Err(e) = crate::passes::description::save(github, owner, repo, pr, &updated).await {
@@ -1128,6 +1234,28 @@ pub async fn note_pr(github: &GitHubClient, owner: &str, repo: &str, pr: u64, de
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_repeated_commits_name_what_to_wait_for() {
+        let mut d = Dependency {
+            number: 42,
+            branch: "abc-12-schema".into(),
+            not_stacked: true,
+            ..Default::default()
+        };
+        let body = put_section("## Summary\n\nOne field.", &d.section());
+        let after = format!("{body}\n\nCloses #7");
+        assert_eq!(repeats(&after), Some(42));
+        let gone = without_section(&after);
+        assert_eq!(gone, "## Summary\n\nOne field.\n\nCloses #7");
+        assert_eq!((repeats(&gone), hold(&gone)), (None, None));
+        // Files somebody has to look at stay held whatever #42 becomes.
+        d.not_stacked = false;
+        d.unresolved = vec!["src/a.ts".into()];
+        let body = put_section("Body", &d.section());
+        assert_eq!(repeats(&body), None);
+        assert!(hold(&body).is_some());
+    }
 
     #[test]
     fn a_ticket_names_what_it_depends_on() {

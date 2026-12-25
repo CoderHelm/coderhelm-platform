@@ -235,7 +235,11 @@ pub async fn resume_in_place(state: &WorkerState, item: &Item, what: &str) -> bo
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
         .update_expression("SET #w = :now")
-        .condition_expression("#s = :waiting AND (attribute_not_exists(#w) OR #w < :stale)")
+        .condition_expression(format!(
+            "#s = :waiting AND (attribute_not_exists(#w) OR #w < :stale) AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#w", tr::FIELD_WOKEN_AT)
         .expression_attribute_values(":now", attr_s(&now.to_rfc3339()))
@@ -259,7 +263,11 @@ pub async fn resume_in_place(state: &WorkerState, item: &Item, what: &str) -> bo
                 .key("team_id", attr_s(team_id))
                 .key("run_id", attr_s(run_id))
                 .update_expression("SET #s = :a, status_run_id = :sri")
-                .condition_expression("#s = :waiting")
+                .condition_expression(format!(
+                    "#s = :waiting AND {}",
+                    common::local_runs::store::NOT_TAKEN
+                ))
+                .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
                 .expression_attribute_names("#s", "status")
                 .expression_attribute_values(":a", attr_s(common::run_status::AWAITING_CI))
                 .expression_attribute_values(

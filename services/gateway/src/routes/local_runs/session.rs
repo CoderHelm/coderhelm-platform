@@ -1007,6 +1007,15 @@ async fn sends(t: &Tables, team: &str, device: &str) -> Result<bool, String> {
     Ok(d.is_some_and(|d| d.state == "active"))
 }
 
+/// What a run its person took over waits for.
+pub(crate) fn taken_wait(who: &str, pr_url: &str) -> Option<common::run_wait::WaitingOn> {
+    common::run_wait::WaitingOn::action(
+        &format!("{who} took over"),
+        &format!("{who} is finishing this in their own session. Hand it back to CoderHelm when you want it to carry on."),
+        pr_url,
+    )
+}
+
 /// The takeover for `claims`: the person's own click or session, or their
 /// machine's `coderhelm takeover` (the runner route answers for the
 /// machine's person).
@@ -1234,11 +1243,7 @@ async fn take_as_read(
     (rec.round, rec.kind) = (number, kind);
     // The run waits on the person who took it over.
     let pr_url = gs("pr_url");
-    let wait = common::run_wait::WaitingOn::action(
-        &format!("{who} took over"),
-        &format!("{who} is finishing this in their own session. Hand it back to CoderHelm when you want it to carry on."),
-        &pr_url,
-    );
+    let wait = taken_wait(&who, &pr_url);
     let why = common::handback::HandBack::new(
         common::handback::HumanOnly::PersonAction,
         &format!("{who} took over"),

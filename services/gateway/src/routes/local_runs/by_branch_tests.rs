@@ -282,6 +282,44 @@ async fn an_ended_run_and_another_branch_are_not_taken() {
     }
 }
 
+/// A run closed while its person has it is theirs again once it's reopened:
+/// nothing starts beside them, and they can give it back.
+#[tokio::test]
+async fn a_run_closed_and_reopened_is_still_its_persons() {
+    use crate::routes::{api, run_close};
+    let o = Own::taken("BYB30").await;
+    let head = super::e2e::github().push(&o.branch, "", "Round the total");
+    let sam = || Extension(claims(SAM, "member", Some("sam-lee")));
+    let at = || (State(o.state.clone()), sam(), Path(o.run.to_string()));
+    let sent = o.f.store.sent().len();
+
+    let (state, who, run) = at();
+    let closed = run_close::close_run(state, who, run, None).await.unwrap();
+    assert_eq!(closed.0, StatusCode::OK, "{:?}", closed.1 .0);
+    let v = o.stays(o.pushed(&head), StatusCode::OK).await;
+    assert!(v.to_string().contains("has ended"), "{v}");
+
+    let (state, who, run) = at();
+    let (status, said) = run_close::reopen_run(state, who, run).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{:?}", said.0);
+    assert!(said.0["message"].as_str().unwrap().contains("still has it"));
+    let item = run_item(&o.state, o.run).await;
+    let text = |k: &str| item[k].as_str().unwrap().to_string();
+    assert_eq!(text("status"), "needs_input");
+    assert_eq!(text("local_state"), "taken_over");
+    assert!(text("waiting_on").contains("took over"), "{item:?}");
+    assert_eq!(o.whose().await["whose"], "yours");
+
+    let (state, who, run) = at();
+    let again = axum::extract::Query(api::RetryWhere { run_where: None });
+    let retried = api::retry_run(state, who, run, again).await;
+    assert_eq!(retried.err(), Some(StatusCode::CONFLICT));
+    assert_eq!(o.f.store.sent().len(), sent, "nothing started");
+
+    o.accepted(o.pushed(&head)).await;
+    assert_eq!(o.started(), 1);
+}
+
 /// A run a person started from their ticket and took over: no machine had a
 /// round of it, and none keeps a copy.
 async fn no_copy(run: &'static str) -> Own {

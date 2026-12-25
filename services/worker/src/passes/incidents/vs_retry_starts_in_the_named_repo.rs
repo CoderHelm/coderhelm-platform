@@ -213,8 +213,10 @@ fn the_tickets_branch_in_the_named_repo_is_the_one_continued() {
     // A branch the ticket already has here, with no pull request, is kept
     // with its commits (never reset to the base and made again), and the
     // coder is told it holds earlier work.
-    assert!(run
-        .contains("let keep_own_branch = (same_run || retry_keeps_branch || retry_started_over)"));
+    let words: Vec<&str> = run.split_whitespace().collect();
+    assert!(words.join(" ").contains(
+        "let keep_own_branch = (same_run || retry_keeps_branch || retry_started_over || on_kept_work)"
+    ));
     let decide = run.find("repo_pick::retry_start(").unwrap();
     assert!(run[decide..decide + 700].contains("retry_started_over = true;"));
     let kept = run.find("} else if keep_own_branch {").unwrap();
