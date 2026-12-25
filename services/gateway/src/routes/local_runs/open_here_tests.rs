@@ -7,13 +7,14 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Extension;
-use common::local_runs::store::Write;
+use common::local_runs::store::{Work, Write};
 use runner_api::handed::CAN_HAND_OVER;
 use runner_api::machines::LocalState;
 use runner_api::open_here::{
     CopyHere, CopyStep, NoWindow, CAN_GIVE_BACK_BY_BRANCH, CAN_OPEN_CLAUDE, OPEN_WITHIN_SECS,
 };
 use runner_api::poll::PollRequest;
+use runner_api::tickets::TicketState;
 use serde_json::{json, Value};
 
 use super::handed_tests::claimed;
@@ -424,16 +425,12 @@ async fn work_that_is_being_checked_is_not_taken_over() {
     assert_ne!(state_of(&state, "RUNO7").await, Some(LocalState::TakenOver));
 }
 
-/// The machine is asked to check what lands, and hasn't taken that round yet:
-/// its finished work is neither on the branch nor in a copy. The run is at
-/// the round before, and only the queue names the one that waits.
-#[tokio::test]
-async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
-    use common::local_runs::{check_again::FIRST_LANDING, store::Tables, Tick, TickMessage};
-    use common::messages::WorkerMessage;
-    let (f, state) = setup().await;
-    let (_, device) = claimed(&f, &state, "RUNO14").await;
-    let t = tables(&state);
+/// `run` as its machine left it: finished work waits for the check of what
+/// lands, and the machine has five minutes to take that round.
+async fn asked_to_check(f: &fake_aws::Fake, state: &State_, run: &str) -> Work {
+    use common::local_runs::{check_again::FIRST_LANDING, store::Tables};
+    let (_, device) = claimed(f, state, run).await;
+    let t = tables(state);
     let text = |v: &str| AttributeValue::S(v.into());
     let sets = [
         ("lease_holder", text("")),
@@ -442,43 +439,60 @@ async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
         // As every write of the worker leaves it: the list goes by it.
         ("updated_at", text(&chrono::Utc::now().to_rfc3339())),
     ];
-    t.set_run(TEAM, "RUNO14", &sets).await.unwrap();
-    let round = t.run_local(TEAM, "RUNO14").await.unwrap().unwrap().round;
-    let mut work = t.work(TEAM, PRIYA, "RUNO14").await.unwrap().unwrap();
+    t.set_run(TEAM, run, &sets).await.unwrap();
+    let round = t.run_local(TEAM, run).await.unwrap().unwrap().round;
+    let mut work = t.work(TEAM, PRIYA, run).await.unwrap().unwrap();
     work.round = round + 1;
     work.state = "queued".into();
     work.device = String::new();
     work.follow_up = true;
-    work.target_device = device.clone();
+    work.target_device = device;
     work.fallback_at = now() + 300;
     t.put_work(&work).await.unwrap();
-    let key = Tables::blob_key(TEAM, "RUNO14", round + 1, FIRST_LANDING);
+    let key = Tables::blob_key(TEAM, run, round + 1, FIRST_LANDING);
     let first = json!({"upload_key": "upload-1"});
     t.put_blob(&key, &first).await.unwrap();
+    work
+}
+
+/// What her list of tickets says about `run`, which stands at `state` there
+/// and by its row alone is hers to take.
+async fn listed(state: &State_, run: &str, stands: TicketState) -> String {
+    let row = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(TEAM.into()))
+        .key("run_id", AttributeValue::S(run.into()))
+        .send()
+        .await;
+    let runs = [row.unwrap().item.unwrap()];
+    let mut at = super::tickets::standing(&runs, PRIYA, chrono::Utc::now());
+    let says = (at.state, at.instead.as_str());
+    assert_eq!(says, (stands, ""), "the row alone offers the takeover");
+    super::tickets::look_closer(state, TEAM, &runs, &mut at).await;
+    at.instead
+}
+
+/// The machine is asked to check what lands, and hasn't taken that round yet:
+/// its finished work is neither on the branch nor in a copy. The run is at
+/// the round before, and only the queue names the one that waits.
+#[tokio::test]
+async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
+    use common::local_runs::{check_again::FIRST_LANDING, store::Tables, Tick, TickMessage};
+    use common::messages::WorkerMessage;
+    let (f, state) = setup().await;
+    let mut work = asked_to_check(&f, &state, "RUNO14").await;
+    let round = work.round - 1;
+    let t = tables(&state);
+    let key = Tables::blob_key(TEAM, "RUNO14", round + 1, FIRST_LANDING);
 
     let hers = claims(PRIYA, "member", None);
     let take = || async {
         let on = super::session::On::default();
         read(super::session::takeover_as(&state, &hers, "RUNO14", on).await).await
     };
-    // What her list of tickets says to do.
-    let listed = || async {
-        let row = state
-            .dynamo
-            .get_item()
-            .table_name(&state.config.runs_table_name)
-            .key("team_id", text(TEAM))
-            .key("run_id", text("RUNO14"))
-            .send()
-            .await;
-        let runs = [row.unwrap().item.unwrap()];
-        let mut at = super::tickets::standing(&runs, PRIYA, chrono::Utc::now());
-        let says = (at.state, at.instead.as_str());
-        let offers = (runner_api::tickets::TicketState::CoderHelm, "");
-        assert_eq!(says, offers, "the row alone offers the takeover");
-        super::tickets::look_closer(&state, TEAM, &runs, &mut at).await;
-        at.instead
-    };
+    let listed = || listed(&state, "RUNO14", TicketState::CoderHelm);
     let moves = || {
         let sent = f.store.sent();
         let ticks = sent.iter().filter_map(|b| match serde_json::from_str(b) {
@@ -538,6 +552,28 @@ async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
     assert_eq!(listed().await, "");
     let (s, v) = take().await;
     assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// The same while the run waits for an answer: the list says what the
+/// takeover would.
+#[tokio::test]
+async fn a_run_that_waits_for_an_answer_is_listed_as_the_takeover_sees_it() {
+    let (f, state) = setup().await;
+    asked_to_check(&f, &state, "RUNO16").await;
+    let asks = common::run_status::NEEDS_INPUT;
+    let sets = [("status", AttributeValue::S(asks.into()))];
+    let t = tables(&state);
+    t.set_run(TEAM, "RUNO16", &sets).await.unwrap();
+
+    let hers = claims(PRIYA, "member", None);
+    let on = super::session::On::default();
+    let took = super::session::takeover_as(&state, &hers, "RUNO16", on).await;
+    let (s, v) = read(took).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let said = v["message"].as_str().unwrap();
+    assert!(said.contains("waits up to 5 minutes"), "{v}");
+    let list = listed(&state, "RUNO16", TicketState::NeedsAnswer).await;
+    assert_eq!(list, said);
 }
 
 /// Both of a waiting follow-up's ways to the cloud ask for the run as it was
