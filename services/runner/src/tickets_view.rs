@@ -104,7 +104,6 @@ fn state_words(t: &TicketRow) -> (Tone, String) {
         TicketState::WithSomeone => (Tone::Dim, format!("with {}", t.who)),
         TicketState::CoderHelm if t.doing.is_empty() => (Tone::Run, "CoderHelm".into()),
         // The whole reason fits the column (`STATE`).
-        TicketState::Waiting => (Tone::Dim, t.doing.clone()),
         TicketState::CoderHelm if t.doing.starts_with("waits, ") => (Tone::Run, t.doing.clone()),
         TicketState::CoderHelm => (Tone::Run, format!("CoderHelm: {}", t.doing)),
         TicketState::NeedsAnswer => (Tone::Need, "CoderHelm asks".into()),
@@ -275,13 +274,16 @@ impl View {
             TicketState::WithYou => {
                 vec![("enter", "open Claude again"), ("x", "let it go")]
             }
-            TicketState::CoderHelm | TicketState::NeedsAnswer => vec![("enter", "take it over")],
+            TicketState::CoderHelm | TicketState::NeedsAnswer if t.instead.is_empty() => {
+                vec![("enter", "take it over")]
+            }
             TicketState::PullRequest if !t.pr_url.is_empty() => {
                 vec![("enter", "open its pull request")]
             }
-            TicketState::PullRequest
+            TicketState::CoderHelm
+            | TicketState::NeedsAnswer
+            | TicketState::PullRequest
             | TicketState::WithSomeone
-            | TicketState::Waiting
             | TicketState::Done => vec![],
             TicketState::Ready | TicketState::Other => vec![
                 ("enter", "work on it with Claude here"),
@@ -456,6 +458,15 @@ impl View {
         };
         match t.state {
             TicketState::WithYou => Act::Work(Box::new(t), String::new()),
+            // The server wouldn't let them take it over: what works.
+            TicketState::CoderHelm | TicketState::NeedsAnswer if !t.instead.is_empty() => {
+                let waits = match t.doing.starts_with("waits, ") {
+                    true => format!("CoderHelm {}. ", t.doing),
+                    false => String::new(),
+                };
+                self.say(Tone::Text, format!("{waits}{}", t.instead));
+                Act::None
+            }
             TicketState::CoderHelm | TicketState::NeedsAnswer => {
                 self.mode = Mode::TakeOver(Box::new(t));
                 Act::None
@@ -475,16 +486,6 @@ impl View {
                     &t.who
                 };
                 self.say(Tone::Text, format!("{who} has {}.", t.key));
-                Act::None
-            }
-            TicketState::Waiting => {
-                self.say(
-                    Tone::Text,
-                    format!(
-                        "CoderHelm {}. Close it on its page to do the ticket yourself.",
-                        t.doing
-                    ),
-                );
                 Act::None
             }
             TicketState::Done => {
@@ -914,29 +915,44 @@ pub(crate) mod tests {
         v.on_key(Key::Enter);
         assert!(matches!(&v.mode, Mode::Where { repos, .. } if repos[0] == "fernway/shop"));
         v.on_key(Key::Esc);
-        // One that waits for the plan is never offered to be taken over.
-        let mut waits = view();
-        waits.key = "FERN-133".into();
-        for why in [
-            "waits, no runs left",
-            "waits, no build minutes left",
-            "waits, token limit reached",
+        // One the server wouldn't let them take over is never offered.
+        let close = "Close it on its page to do the ticket yourself.";
+        let here = format!("This run isn't on your machine. {close}");
+        let answer = "Answer it on its page, or close it there to do the ticket yourself.";
+        let mut no = view();
+        no.key = "FERN-133".into();
+        use TicketState::{CoderHelm, NeedsAnswer};
+        for (state, doing, shows, instead) in [
+            (
+                CoderHelm,
+                "waits, no runs left",
+                "waits, no runs left",
+                close,
+            ),
+            (
+                CoderHelm,
+                "waits, no build minutes left",
+                "waits, no build minutes left",
+                close,
+            ),
+            (CoderHelm, "coding", "CoderHelm: coding", here.as_str()),
+            (NeedsAnswer, "", "CoderHelm asks", answer),
         ] {
-            let l = &mut waits.list.tickets[2];
-            (l.state, l.doing) = (TicketState::Waiting, why.into());
+            let l = &mut no.list.tickets[2];
+            (l.state, l.doing, l.instead) = (state, doing.into(), instead.into());
             for w in [80, 120] {
-                waits.on_key(Key::Esc);
-                let t = text(&waits, w, 16);
-                assert!(t.contains(why) && !t.contains("take it over"), "{t}");
-                assert_eq!(waits.on_key(Key::Enter), Act::None);
-                assert_eq!(waits.on_key(Key::Char('y')), Act::None);
-                waits.on_key(Key::Enter);
-                let t = text(&waits, w, 16);
+                no.on_key(Key::Esc);
+                let t = text(&no, w, 16);
+                assert!(t.contains(shows) && !t.contains("take it over"), "{t}");
+                assert_eq!(no.on_key(Key::Enter), Act::None);
+                assert_eq!(no.on_key(Key::Char('y')), Act::None);
+                no.on_key(Key::Enter);
+                let t = text(&no, w, 16);
                 println!("{t}");
                 let read = t.split_whitespace().collect::<Vec<_>>().join(" ");
-                let says =
-                    format!("CoderHelm {why}. Close it on its page to do the ticket yourself.");
-                assert!(read.contains(&says), "{t}");
+                assert!(read.contains(instead), "{t}");
+                let why = format!("CoderHelm {doing}. ");
+                assert_eq!(read.contains(&why), doing.starts_with("waits"), "{t}");
             }
         }
         // A pull request opens; somebody else's is never started.

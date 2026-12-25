@@ -94,6 +94,8 @@ pub struct Standing {
     pub state: TicketState,
     pub run_id: String,
     pub doing: String,
+    /// What to do when the run can't be taken over ([`instead`]).
+    pub instead: String,
     /// The person's id, when another one has it.
     pub person: String,
     pub who: String,
@@ -143,6 +145,27 @@ fn waits_for(run: &Item) -> Option<String> {
     Some(words.into())
 }
 
+/// What `me` can do about CoderHelm's run when they can't take it over, as
+/// the takeover itself would refuse it. Empty: they can.
+fn instead(run: &Item, me: &str) -> String {
+    let rec = common::local_runs::store::RunRecord::from_item(run);
+    let assignee = st(run, common::local_runs::route::FIELD_ASSIGNEE);
+    match super::session::cant_take(&rec, assignee, me) {
+        None => String::new(),
+        Some(super::session::CantTake::Checked(why)) => why.into(),
+        Some(super::session::CantTake::NotHere) if waits_for(run).is_some() => CLOSE_IT.into(),
+        Some(super::session::CantTake::NotHere) if st(run, "status") == run_status::NEEDS_INPUT => {
+            "Answer it on its page, or close it there to do the ticket yourself.".into()
+        }
+        Some(super::session::CantTake::NotHere) => {
+            format!("This run isn't on your machine. {CLOSE_IT}")
+        }
+    }
+}
+
+/// Closing a run works in every state it can be in while it isn't over.
+const CLOSE_IT: &str = "Close it on its page to do the ticket yourself.";
+
 /// Where the ticket's runs leave it, for `me`. A person's own work comes
 /// first, then a run that works, then one that waits for an answer, then an
 /// open pull request. `Ready`: none of them.
@@ -179,6 +202,7 @@ pub fn standing(runs: &[Item], me: &str, now: chrono::DateTime<chrono::Utc>) -> 
     {
         return Standing {
             doing: doing(r),
+            instead: instead(r, me),
             ..of(r, TicketState::CoderHelm)
         };
     }
@@ -187,17 +211,16 @@ pub fn standing(runs: &[Item], me: &str, now: chrono::DateTime<chrono::Utc>) -> 
     };
     if st(r, "status") == run_status::NEEDS_INPUT {
         if let Some(doing) = waits_for(r) {
-            // Only a run on a machine can be taken over (`session::takeover_as`).
-            let state = match st(r, "executor") {
-                "local" => TicketState::CoderHelm,
-                _ => TicketState::Waiting,
-            };
             return Standing {
                 doing,
-                ..of(r, state)
+                instead: instead(r, me),
+                ..of(r, TicketState::CoderHelm)
             };
         }
-        return of(r, TicketState::NeedsAnswer);
+        return Standing {
+            instead: instead(r, me),
+            ..of(r, TicketState::NeedsAnswer)
+        };
     }
     // Letting a run go, or cancelling it, leaves its pull request open.
     let open = [run_status::COMPLETED, run_status::CANCELLED].contains(&st(r, "status"))
@@ -223,12 +246,12 @@ fn stands_in_the_way(key: &str, at: &Standing) -> Option<String> {
     match at.state {
         TicketState::WithSomeone => Some(format!("{who} is working on {key} already.")),
         TicketState::CoderHelm => Some(format!(
-            "CoderHelm is on {key} already ({}). Take that run over to go on yourself.",
-            at.doing
-        )),
-        TicketState::Waiting => Some(format!(
-            "CoderHelm is on {key} already ({}). Close it on its page to do the ticket yourself.",
-            at.doing
+            "CoderHelm is on {key} already ({}). {}",
+            at.doing,
+            match at.instead.as_str() {
+                "" => "Take that run over to go on yourself.",
+                i => i,
+            }
         )),
         TicketState::NeedsAnswer => Some(format!(
             "CoderHelm started {key} and waits for an answer. Answer it, or close it on its page to do the ticket yourself."
@@ -437,6 +460,7 @@ fn place(row: &mut TicketRow, at: Standing) {
     row.state = at.state;
     row.run_id = at.run_id;
     row.doing = at.doing;
+    row.instead = at.instead;
     row.who = at.who;
     row.pr_number = at.pr_number;
     row.pr_url = safe_url(&at.pr_url);

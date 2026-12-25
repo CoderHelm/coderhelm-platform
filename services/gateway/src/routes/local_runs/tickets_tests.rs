@@ -280,6 +280,68 @@ async fn work_on_the_runs_branch_is_given_back() {
     );
 }
 
+/// The list offers a takeover exactly where the server takes one.
+#[tokio::test]
+async fn a_takeover_is_offered_only_where_the_server_allows_it() {
+    let (f, state) = opened().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let run = |status: &str, executor: &str, local_state: &str, whose: &str| {
+        json!({"status": status, "executor": executor, "local_state": local_state,
+            common::local_runs::route::FIELD_ASSIGNEE: whose})
+    };
+    let mut offered = 0;
+    let cases = [
+        // On her machine: working, asking, waiting to start.
+        run("running", "local", "", PRIYA),
+        run("needs_input", "local", "", PRIYA),
+        run("queued", "local", "", PRIYA),
+        // Its work is being checked.
+        run("running", "local", "pushed", PRIYA),
+        run("running", "local", "checking", PRIYA),
+        // In CoderHelm's cloud, waiting for another change, a teammate's.
+        run("running", "cloud", "", PRIYA),
+        run("running", "", "", PRIYA),
+        run("needs_input", "cloud", "", PRIYA),
+        run("awaiting_change", "local", "", PRIYA),
+        run("running", "local", "", SAM),
+    ];
+    for (n, fields) in cases.iter().enumerate() {
+        let id = format!("RUN{n}");
+        let mut row = vec![
+            ("team_id", json!(TEAM)),
+            ("run_id", json!(id)),
+            ("ticket_id", json!("GH-8")),
+            ("repo", json!(REPO)),
+            ("updated_at", json!(chrono::Utc::now().to_rfc3339())),
+        ];
+        let more = fields.as_object().unwrap().iter();
+        row.extend(more.map(|(k, v)| (k.as_str(), v.clone())));
+        f.store.put("runs", &row);
+        let item = state
+            .dynamo
+            .get_item()
+            .table_name(&state.config.runs_table_name)
+            .key("team_id", AttributeValue::S(TEAM.into()))
+            .key("run_id", AttributeValue::S(id.clone()))
+            .send()
+            .await
+            .unwrap()
+            .item
+            .unwrap();
+        let at = standing(&[item], PRIYA, chrono::Utc::now());
+        assert!(
+            [TicketState::CoderHelm, TicketState::NeedsAnswer].contains(&at.state),
+            "{fields}: {at:?}"
+        );
+        let take =
+            handed::runner_takeover(State(state.clone()), bearer(&tok), Path(id), None).await;
+        let (s, v) = read(take).await;
+        assert_eq!(at.instead.is_empty(), s == StatusCode::OK, "{fields}: {v}");
+        offered += usize::from(at.instead.is_empty());
+    }
+    assert_eq!(offered, 3);
+}
+
 #[tokio::test]
 async fn a_ticket_that_isnt_theirs_or_is_over_starts_nothing() {
     let (f, state) = opened().await;
@@ -348,7 +410,7 @@ async fn somebody_elses_run_of_the_ticket_is_named_and_kept() {
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(
         v["message"],
-        "CoderHelm is on larkspur/checkout#8 already (coding). Take that run over to go on yourself."
+        "CoderHelm is on larkspur/checkout#8 already (coding). This run isn't on your machine. Close it on its page to do the ticket yourself."
     );
     // It waits for the plan: no takeover is offered, as none is allowed,
     // and nothing can be cancelled. Its page can close it.
@@ -372,8 +434,8 @@ async fn somebody_elses_run_of_the_ticket_is_named_and_kept() {
         "CoderHelm is on larkspur/checkout#8 already (waits, no runs left). Close it on its page to do the ticket yourself."
     );
     let run = || Path(runs(&f)[0]["run_id"].as_str().unwrap().to_string());
-    let (on, no_body) = (State(state.clone()), axum::body::Bytes::new());
-    let r = handed::runner_takeover(on, bearer(&tok), run(), no_body).await;
+    let on = State(state.clone());
+    let r = handed::runner_takeover(on, bearer(&tok), run(), None).await;
     let (s, v) = read(r).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     let (s, v) = read(steer::cancel(State(state.clone()), bearer(&tok), run()).await).await;
@@ -803,10 +865,8 @@ fn a_tickets_runs_say_where_it_stands() {
             ("waiting_on", on.as_str()),
         ];
         let at = standing(&[run(&paused)], PRIYA, now);
-        assert_eq!((at.state, at.doing.as_str()), (TicketState::Waiting, says));
-        // One on a machine can be taken over while it waits.
-        let on_a_machine = [paused.as_slice(), &[("executor", "local")]].concat();
-        assert_eq!(state(&on_a_machine), TicketState::CoderHelm);
+        let at = (at.state, at.doing.as_str());
+        assert_eq!(at, (TicketState::CoderHelm, says));
     }
     let pr = [
         ("run_id", "R1"),

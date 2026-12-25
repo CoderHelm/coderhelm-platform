@@ -187,6 +187,7 @@ impl World {
             .env("HOME", &self.home)
             .env("PATH", "/usr/bin:/bin")
             .env("CODERHELM_HOME", self.home.join(".coderhelm"))
+            .env("CODERHELM_LINK_DIRS", "")
             .env("CODERHELM_KEYSTORE", "file")
             .env("CODERHELM_KEYSTORE_KEY", KEY)
             .env("CODERHELM_NO_UNIT", "1")

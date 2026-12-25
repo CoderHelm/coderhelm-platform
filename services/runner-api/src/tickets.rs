@@ -31,9 +31,6 @@ pub enum TicketState {
     WithSomeone,
     /// CoderHelm works on it (`doing`).
     CoderHelm,
-    /// CoderHelm started it and it waits for no person's answer (`doing`
-    /// says for what); its run can't be taken over while it does.
-    Waiting,
     /// CoderHelm started it and waits for an answer.
     NeedsAnswer,
     /// Its pull request is open (`pr_number`).
@@ -64,6 +61,10 @@ pub struct TicketRow {
     /// What CoderHelm does with it, in a word or two.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub doing: String,
+    /// CoderHelm's run of it can't be taken over by the person: what they
+    /// can do instead, in a sentence. Empty when it can.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub instead: String,
     /// Who has it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub who: String,

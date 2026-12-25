@@ -1017,6 +1017,27 @@ pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
     None
 }
 
+/// Why `me` can't take CoderHelm's run over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CantTake {
+    /// It isn't theirs, isn't on a machine, or is over.
+    NotHere,
+    /// Not yet ([`being_checked`]).
+    Checked(&'static str),
+}
+
+/// Whether [`takeover_as`] refuses `me` the run nobody has, for a list that
+/// offers only what works. `None`: it takes it over.
+pub(super) fn cant_take(rec: &RunRecord, assignee: &str, me: &str) -> Option<CantTake> {
+    if !is_theirs(rec, assignee, me)
+        || !TAKEABLE.contains(&rec.status.as_str())
+        || rec.executor != Executor::Local
+    {
+        return Some(CantTake::NotHere);
+    }
+    being_checked(rec).map(CantTake::Checked)
+}
+
 /// Where a takeover was asked for: nowhere for the run page or a session,
 /// else the person's machine, and whether it keeps a copy when no other
 /// does.

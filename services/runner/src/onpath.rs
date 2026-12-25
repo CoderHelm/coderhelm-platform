@@ -49,6 +49,22 @@ const FISH_CONF: &str =
 /// The one line to paste when no PATH folder takes a link.
 pub const PASTE: &str = r#"export PATH="$HOME/.coderhelm/bin:$PATH""#;
 
+/// The shared bin folders a link may go into, outside the home. The
+/// installer has the same list (normal_bin_dir), and the same setting.
+const SHARED: &str = "/opt/homebrew/bin:/usr/local/bin:/home/linuxbrew/.linuxbrew/bin";
+
+/// Names other folders than [`SHARED`], `:` between them; empty: none. Every
+/// test that runs the runner or the installer sets it, since the runner adds
+/// the shared folders that exist to its own PATH (`unknown::widened_path`).
+pub const LINK_DIRS: &str = "CODERHELM_LINK_DIRS";
+
+/// The folders `dirs` names, or [`SHARED`] when nothing is set.
+fn shared(dirs: Option<String>) -> Vec<PathBuf> {
+    let dirs = dirs.unwrap_or_else(|| SHARED.into());
+    let named = dirs.split(':').filter(|d| d.starts_with('/'));
+    named.map(PathBuf::from).collect()
+}
+
 /// Where to look and what to change.
 #[derive(Clone, Debug)]
 pub struct Place {
@@ -58,6 +74,8 @@ pub struct Place {
     /// The PATH of the terminal (or of the agent, which has the PATH
     /// `coderhelm setup` ran with).
     pub path: String,
+    /// The shared folders a link may go into ([`LINK_DIRS`]).
+    pub shared: Vec<PathBuf>,
     pub shell: String,
     pub zdotdir: Option<PathBuf>,
     pub xdg_config: Option<PathBuf>,
@@ -77,6 +95,7 @@ impl Place {
             home: h,
             root,
             path: std::env::var("PATH").unwrap_or_default(),
+            shared: shared(std::env::var(LINK_DIRS).ok()),
             shell: std::env::var("SHELL").unwrap_or_default(),
             zdotdir: var("ZDOTDIR").map(PathBuf::from),
             xdg_config: var("XDG_CONFIG_HOME").map(PathBuf::from),
@@ -103,13 +122,8 @@ impl Place {
     /// The ordinary bin folders that hold a person's own commands (the
     /// installer's normal_bin_dir).
     pub fn normal_bin_dirs(&self) -> Vec<PathBuf> {
-        vec![
-            PathBuf::from("/opt/homebrew/bin"),
-            PathBuf::from("/usr/local/bin"),
-            PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
-            self.home.join(".local/bin"),
-            self.home.join("bin"),
-        ]
+        let own = [self.home.join(".local/bin"), self.home.join("bin")];
+        self.shared.iter().cloned().chain(own).collect()
     }
 
     fn tilde(&self, p: &Path) -> String {
@@ -227,6 +241,34 @@ impl Report {
     }
 }
 
+/// Whether `p` is in one of the machine's folders for temporary files.
+fn temporary(p: &Path) -> bool {
+    let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let inside = |p: &Path| {
+        let known = [
+            "/tmp",
+            "/private/tmp",
+            "/var/folders",
+            "/private/var/folders",
+        ];
+        known.iter().any(|t| p.starts_with(t)) || p.starts_with(std::env::temp_dir())
+    };
+    inside(&real) || inside(p)
+}
+
+/// Stops a development build whose home is temporary, as a test's is, before
+/// it changes `at` outside of the temporary folders: the machine's own
+/// `coderhelm` is there.
+fn keep_to_the_test(place: &Place, at: &Path) {
+    let folder = at.parent().unwrap_or(at);
+    if cfg!(debug_assertions) && temporary(&place.home) && !temporary(folder) {
+        panic!(
+            "a test would change {}, outside its folder: set {LINK_DIRS} and PATH",
+            at.display()
+        );
+    }
+}
+
 fn owned_and_writable(d: &Path) -> bool {
     let Ok(m) = std::fs::metadata(d) else {
         return false;
@@ -270,10 +312,15 @@ fn link(place: &Place) -> Option<(PathBuf, bool)> {
             let replace = m.file_type().is_symlink()
                 && (std::fs::read_link(&l).is_ok_and(|t| t.starts_with(&place.root))
                     || !l.exists());
-            if !replace || std::fs::remove_file(&l).is_err() {
+            if !replace {
+                continue;
+            }
+            keep_to_the_test(place, &l);
+            if std::fs::remove_file(&l).is_err() {
                 continue;
             }
         }
+        keep_to_the_test(place, &l);
         if std::os::unix::fs::symlink(&bin, &l).is_ok() {
             return Some((d.clone(), true));
         }
@@ -513,10 +560,15 @@ pub fn relink_copies(place: &Place) -> Vec<Relinked> {
         // SAFETY: geteuid has no preconditions.
         let me = unsafe { libc::geteuid() };
         let mine = meta.is_ok_and(|m| m.uid() == me) && c.parent().is_some_and(owned_and_writable);
+        if mine {
+            keep_to_the_test(place, &c);
+        }
         // A link made beside it, then moved over it: the copy is never
         // gone without the link in its place.
         let tmp = c.with_file_name(".coderhelm.link");
-        let _ = std::fs::remove_file(&tmp);
+        if mine {
+            let _ = std::fs::remove_file(&tmp);
+        }
         let done = mine
             && std::os::unix::fs::symlink(&bin, &tmp).is_ok()
             && std::fs::rename(&tmp, &c).is_ok();
@@ -599,6 +651,7 @@ mod tests {
                 home,
                 root,
                 path,
+                shared: Vec::new(),
                 shell: "/bin/zsh".into(),
                 zdotdir: None,
                 xdg_config: None,
@@ -639,6 +692,45 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn the_shared_folders_can_be_named_and_are_the_installers() {
+        let named = |d: Option<&str>| shared(d.map(str::to_string));
+        assert_eq!(named(Some("")), Vec::<PathBuf>::new());
+        assert_eq!(named(Some("/a:b:/c")), ["/a", "/c"].map(PathBuf::from));
+        let usual = named(None);
+        assert!(usual.contains(&PathBuf::from("/opt/homebrew/bin")));
+        let sh = include_str!("../../../scripts/runner/install.sh");
+        assert!(
+            sh.contains(&format!("${{{LINK_DIRS}-{SHARED}}}")),
+            "{SHARED}"
+        );
+
+        let t = at("named", "~/shared:~/.local/bin");
+        let mut p = t.place.clone();
+        p.shared = vec![p.home.join("shared")];
+        std::fs::create_dir_all(&p.shared[0]).unwrap();
+        assert_eq!(ensure(&p).link, Some(p.shared[0].clone()));
+    }
+
+    /// The guard itself: a link outside the temporary folders is refused
+    /// before anything is written there.
+    #[test]
+    fn a_test_never_links_outside_its_folder() {
+        let t = at("outside", "~/.local/bin");
+        let real = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+        let there = Path::new("/opt/homebrew/bin/coderhelm");
+        for l in [there, &real.join("bin/coderhelm")] {
+            let place = t.place.clone();
+            let why = std::panic::catch_unwind(|| keep_to_the_test(&place, l));
+            assert_eq!(why.is_err(), !temporary(l.parent().unwrap()), "{l:?}");
+        }
+        keep_to_the_test(&t.place, &t.place.home.join(".local/bin/coderhelm"));
+        // The person's own home is no test's.
+        let mut own = t.place.clone();
+        own.home = "/Users/priya".into();
+        keep_to_the_test(&own, there);
     }
 
     #[test]

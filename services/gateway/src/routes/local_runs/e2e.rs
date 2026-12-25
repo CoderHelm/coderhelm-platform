@@ -1420,6 +1420,7 @@ exit 0
             .env("LOGNAME", "priya")
             .env("LANG", "C.UTF-8")
             .env("TMPDIR", self.scratch.0.join("tmp"))
+            .env("CODERHELM_LINK_DIRS", "")
             .env("CODERHELM_KEYSTORE", "file")
             .env("CODERHELM_KEYSTORE_KEY", keystore_key())
             .env("CODERHELM_CLAUDE_BIN", self.stub())
@@ -3238,6 +3239,7 @@ impl World {
             // The runner talks to this gateway (the address a person types
             // must be https://).
             .env("CODERHELM_SERVER", &self.server)
+            .env("CODERHELM_LINK_DIRS", "")
             .env("CODERHELM_KEYSTORE", "file")
             .env("CODERHELM_KEYSTORE_KEY", keystore_key())
             .env("CODERHELM_CLAUDE_BIN", self.stub())

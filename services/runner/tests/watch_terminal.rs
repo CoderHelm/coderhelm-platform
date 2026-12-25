@@ -184,6 +184,7 @@ impl Machine {
             .env("CODERHELM_NO_UNIT", "1")
             .env("CODERHELM_NO_BROWSER", "1")
             .env("CODERHELM_NOTIFY", "off")
+            .env("CODERHELM_LINK_DIRS", "")
             .env("CODERHELM_KEYSTORE", "file")
             .env("CODERHELM_KEYSTORE_KEY", KEY)
             .env("CODERHELM_CLAUDE_BIN", "/usr/bin/false");
