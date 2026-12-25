@@ -854,7 +854,7 @@ fn a_run_opened_again_is_back_with_the_same_copy() {
 /// when it goes back.
 #[test]
 fn a_round_that_ended_meanwhile_leaves_the_branch() {
-    let f = fern("tk-ended", EDIT);
+    let f = fern("tk-round-ended", EDIT);
     let state = |s: &str| f.m.runs(json!([with(working(), json!({"state": s}))]));
     state("running");
     let mut t = f.open(&["takeover", "FERN-128"]);
