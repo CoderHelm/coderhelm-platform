@@ -8,7 +8,7 @@
 //! wrong (`Brief::check_only`). The cloud's sandbox runs the checks when
 //! the machine can't, at once or after [`WAIT_MINUTES`].
 
-use common::local_runs::api::machines::{Executor, RouteReason, WhereWhy};
+use common::local_runs::api::machines::{Executor, LocalState, RouteReason, WhereWhy};
 use common::local_runs::api::run::{Brief, CheckOnly, CHECK_ONLY_RUNNER};
 use common::local_runs::route::{ready_for, Decision, Machine, ONLINE_SECS};
 use common::local_runs::store::{state_str, RunRecord, Tables, Write};
@@ -200,10 +200,18 @@ pub(crate) async fn first_landing(
     run_id: &str,
     round: u32,
 ) -> Option<LandMessage> {
-    t.blob(&Tables::blob_key(team, run_id, round, FIRST))
-        .await
-        .ok()
-        .flatten()
+    let read = read_first(t, team, run_id, round).await;
+    read.ok().flatten()
+}
+
+/// The same, or that it couldn't be read.
+pub(crate) async fn read_first(
+    t: &Tables,
+    team: &str,
+    run_id: &str,
+    round: u32,
+) -> Result<Option<LandMessage>, String> {
+    t.blob(&Tables::blob_key(team, run_id, round, FIRST)).await
 }
 
 /// The landing is settled: nothing waits for the machine any more.
@@ -226,39 +234,54 @@ fn ended(work: Option<&str>, reason: RouteReason) -> &'static str {
     }
 }
 
+/// Who holds a run while its first landing is taken back.
+const HOLDER: &str = "cloud:check-there";
+
+/// Whether `rec`, read after [`to_cloud`] gave up, is the run as `before`
+/// had it, or as `to_cloud` left it: nobody else moved it meanwhile.
+pub(crate) fn still_ours(rec: &RunRecord, before: &RunRecord) -> bool {
+    let holder = rec.lease.holder.as_str();
+    rec.lease.epoch == before.lease.epoch
+        || (rec.lease.epoch == before.lease.epoch + 1
+            && rec.state == Some(LocalState::Checking)
+            && (holder.is_empty() || holder == HOLDER))
+}
+
 /// The run moves to the cloud while its machine was to check finished
-/// work: the work lands with the cloud's checks, and nothing is written
-/// again. `Ok` when that is on its way (or someone else moved the run),
-/// `Err` when the run moves as any other does, from this landing if any.
+/// work: `first` lands with the cloud's checks, and nothing is written
+/// again. `Ok` when that is on its way, `Err` when the run moves as any
+/// other does, from the landing given back. Then the run may have changed:
+/// it is read again ([`still_ours`]).
 pub(crate) async fn to_cloud(
     state: &WorkerState,
     t: &Tables,
     team: &str,
     rec: &RunRecord,
     work: Option<&common::local_runs::store::Work>,
+    first: LandMessage,
     reason: RouteReason,
-) -> Result<(), Option<LandMessage>> {
+) -> Result<(), LandMessage> {
     let run_id = rec.run_id.as_str();
     let round = work.map_or(rec.round, |w| w.round);
-    let Some(first) = first_landing(t, team, run_id, round).await else {
-        return Err(None);
-    };
-    let checking = state_str(common::local_runs::api::machines::LocalState::Checking);
-    let sets = [("local_state", s(checking))];
-    let holder = super::land::LAND_HOLDER;
+    let sets = [
+        ("local_state", s(state_str(LocalState::Checking))),
+        // The landing goes below; its work stays the run's, whatever fails.
+        ("local_checkpoint", s(&first.upload_key)),
+    ];
     match t
-        .take_over(team, run_id, rec.lease.epoch, holder, now(), &sets)
+        .take_over(team, run_id, rec.lease.epoch, HOLDER, now(), &sets)
         .await
     {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => return Ok(()),
+        // Someone else moved the run, or this very write was sent twice.
+        Ok(Write::Refused) => return Err(first),
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the landing couldn't be taken back");
-            return Err(Some(first));
+            return Err(first);
         }
     }
     let epoch = rec.lease.epoch + 1;
-    let _ = t.release(team, run_id, holder, epoch, &[]).await;
+    let _ = t.release(team, run_id, HOLDER, epoch, &[]).await;
     let _ = t.delete_work(team, &rec.person, run_id).await;
     settled(t, team, run_id, round).await;
     let landing = LandMessage {
@@ -269,7 +292,7 @@ pub(crate) async fn to_cloud(
     let msg = crate::models::WorkerMessage::LocalLand(landing.clone());
     match super::send_later(state, run_id, &msg, 0).await {
         true => Ok(()),
-        false => Err(Some(landing)),
+        false => Err(landing),
     }
 }
 

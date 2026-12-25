@@ -81,6 +81,11 @@ pub struct Store {
     worker_takes: Mutex<Vec<String>>,
     /// The next update that writes this string waits here (`stop_update`).
     stopped: Mutex<Option<(String, Arc<Stopped>)>>,
+    /// The next update that writes this string is done, and answered with an
+    /// error (`lose_answer`).
+    unanswered: Mutex<Option<String>>,
+    /// Messages with one of these in them are refused (`refuse_sends`).
+    refused_sends: Mutex<Vec<String>>,
 }
 
 /// An update held between what its caller read and what it writes.
@@ -141,6 +146,19 @@ impl Store {
         let s = Arc::new(Stopped::default());
         *self.stopped.lock().unwrap() = Some((value.to_string(), s.clone()));
         s
+    }
+
+    /// The next `UpdateItem` that writes the string `value` is done, but its
+    /// caller hears of an error.
+    #[allow(dead_code)]
+    pub fn lose_answer(&self, value: &str) {
+        *self.unanswered.lock().unwrap() = Some(value.to_string());
+    }
+
+    /// The queue refuses every message with `text` in it, from now on.
+    #[allow(dead_code)]
+    pub fn refuse_sends(&self, text: &str) {
+        self.refused_sends.lock().unwrap().push(text.to_string());
     }
 
     /// Items DynamoDB read so far.
@@ -700,11 +718,27 @@ async fn handle(
             held.go.notified().await;
         }
     }
+    let unanswered = op == "UpdateItem"
+        && store
+            .unanswered
+            .lock()
+            .unwrap()
+            .take_if(|v| {
+                req["ExpressionAttributeValues"]
+                    .as_object()
+                    .is_some_and(|o| o.values().any(|x| writes(x, v)))
+            })
+            .is_some();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match service {
         "DynamoDB_20120810" => dynamo(&store, op, &req),
         "AWSCognitoIdentityProviderService" => cognito(&store, op, &req),
         "TrentService" => kms(&store, op, &req),
         "AmazonSQS" if op == "SendMessage" => {
+            let text = req["MessageBody"].as_str().unwrap_or("");
+            let mut refused = store.refused_sends.lock().unwrap().clone().into_iter();
+            if refused.any(|r| text.contains(&r)) {
+                return error("InvalidMessageContents", "stand-in refused the message");
+            }
             let mut sent = store.sent.lock().unwrap();
             sent.push((
                 req["QueueUrl"].as_str().unwrap_or("").to_string(),
@@ -722,6 +756,7 @@ async fn handle(
         other => store.unsupported(format!("service {other}")),
     }));
     match result {
+        Ok(_) if unanswered => error("ValidationException", "stand-in lost the answer"),
         Ok(r) => r,
         Err(p) => {
             let what = p

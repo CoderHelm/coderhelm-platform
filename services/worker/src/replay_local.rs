@@ -2292,6 +2292,189 @@ impl Replay {
     }
 }
 
+impl Replay {
+    fn moves(&self) -> common::local_runs::TickMessage {
+        common::local_runs::TickMessage {
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::RunnerNotReady.as_str().into(),
+            },
+            ..self.given()
+        }
+    }
+
+    /// The first round's work is finished but not landed: Ana's machine has
+    /// the round that checks it again, and went to sleep long ago. The look
+    /// that finds that out.
+    async fn sleeps_over_the_checks(&mut self) -> common::local_runs::TickMessage {
+        use base64::Engine;
+        use common::local_runs::api::run::RoundKind;
+        self.reach_the_code().await;
+        let t = self.tables();
+        let brief = self.brief(1).await.unwrap();
+        let first = self.landing();
+        let work = Accepted {
+            base_sha: brief.base_sha.clone(),
+            repo: "fernway/shop".into(),
+            installation_id: 7,
+            person_id: ANA.into(),
+            commits: vec![AcceptedCommit {
+                message: "Show the gift note in the cart summary".into(),
+                files: vec![FileChange {
+                    path: "src/cart/summary.ts".into(),
+                    mode: crate::clients::git_mode::FILE.into(),
+                    content_b64: Some(base64::engine::general_purpose::STANDARD.encode(NOTED)),
+                }],
+            }],
+            recheck: None,
+            lockfiles: Default::default(),
+        };
+        t.put_blob(&first.upload_key, &work).await.unwrap();
+        let key = Tables::blob_key(TEAM, &self.run, 2, "first-landing");
+        t.put_blob(&key, &first).await.unwrap();
+        let mut waits = t.work(TEAM, ANA, &self.run).await.unwrap().unwrap();
+        (waits.round, waits.state) = (2, "claimed".into());
+        t.put_work(&waits).await.unwrap();
+        let long_ago = chrono::Utc::now().timestamp() - 7200;
+        let kind = RoundKind::Initial;
+        let lease = t
+            .claim_lease(TEAM, &self.run, "device:mbp", 2, kind, long_ago, &[])
+            .await
+            .unwrap()
+            .expect("the machine takes the round");
+        self.taken = self.aws.store.sent().len();
+        common::local_runs::TickMessage {
+            round: 2,
+            tick: common::local_runs::Tick::Check { epoch: lease.epoch },
+            ..self.given()
+        }
+    }
+
+    /// The ticks queued since `taken`.
+    fn ticks_queued(&self) -> Vec<common::local_runs::TickMessage> {
+        self.aws.store.sent()[self.taken..]
+            .iter()
+            .filter_map(|b| match serde_json::from_str(b) {
+                Ok(WorkerMessage::LocalTick(m)) => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// The machine slept over the checks of finished work, and that work can't
+/// be sent to land: the cloud goes on from it, whatever fails on the way.
+#[test]
+fn finished_work_that_could_not_be_sent_to_land_goes_on_in_the_cloud() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        for fails in ["the send", "the answer", "the move"] {
+            let mut r = Replay::new().await;
+            let look = r.sleeps_over_the_checks().await;
+            r.aws.store.refuse_sends("\"LocalLand\"");
+            match fails {
+                "the answer" => r.aws.store.lose_answer("checking"),
+                "the move" => r.aws.store.fail_updates_of("runs", "local_trust"),
+                _ => {}
+            }
+            tick::run(&r.state, look).await.unwrap();
+            if fails == "the move" {
+                r.aws.store.works_again();
+                let again = r.ticks_queued();
+                assert_eq!(again.len(), 1, "{again:?}");
+                assert_eq!(r.row()["executor"], json!("local"));
+                tick::run(&r.state, again[0].clone()).await.unwrap();
+            }
+            let what = format!("{fails}: {}", r.whole_story());
+            assert_eq!(r.row()["executor"], json!("cloud"), "{what}");
+            let landed = r.branch_file("src/cart/summary.ts");
+            assert_eq!(landed.as_deref(), Some(NOTED), "{what}");
+            assert_eq!(r.steps_queued(), 1, "{what}");
+        }
+    });
+}
+
+/// A machine's work didn't land and the move after it fails: when the move
+/// is tried again, the cloud still goes on from that work.
+#[test]
+fn work_that_did_not_land_is_there_when_the_move_is_tried_again() {
+    use crate::passes::local_run::{land, tick};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let look = r.sleeps_over_the_checks().await;
+        let common::local_runs::Tick::Check { epoch } = look.tick else {
+            panic!("{look:?}")
+        };
+        // Its round's brief is gone, so it is refused.
+        let sent = LandMessage {
+            round: look.round,
+            epoch,
+            ..r.landing()
+        };
+        r.aws.store.fail_updates_of("runs", "route_reason");
+        land::run(&r.state, sent).await.unwrap();
+        r.aws.store.works_again();
+        assert_eq!(r.row()["executor"], json!("local"), "{}", r.whole_story());
+        let again = r.ticks_queued();
+        assert_eq!(again.len(), 1, "{again:?} {}", r.whole_story());
+        tick::run(&r.state, again[0].clone()).await.unwrap();
+        assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+        let landed = r.branch_file("src/cart/summary.ts");
+        assert_eq!(landed.as_deref(), Some(NOTED), "{}", r.whole_story());
+        assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
+    });
+}
+
+/// A look at a run that can't be read now comes again as it was, by the
+/// queue it came from when no other takes it.
+#[test]
+fn a_move_that_cannot_read_the_run_comes_again() {
+    use crate::passes::{comes_back, local_run::tick};
+    deep(|| async {
+        for (table, queue) in [("runs", true), ("settings", true), ("runs", false)] {
+            let mut r = Replay::new().await;
+            let check = r.sleeps_over_the_checks().await;
+            for m in [check, r.moves()] {
+                let what = format!("{table}, {queue}: {m:?}");
+                r.taken = r.aws.store.sent().len();
+                r.aws.store.fail_reads(table, TEAM);
+                let url = r.state.config.ticket_queue_url.clone();
+                if !queue {
+                    r.state.config.ticket_queue_url = String::new();
+                }
+                let (done, again) = comes_back::watched(tick::run(&r.state, m.clone())).await;
+                r.state.config.ticket_queue_url = url;
+                r.aws.store.works_again();
+                assert!(done.is_ok(), "{what}");
+                assert_eq!(again, !queue, "{what}");
+                let queued = r.ticks_queued();
+                let once = if queue { vec![m] } else { vec![] };
+                assert_eq!(queued, once, "{what}");
+                assert_eq!(r.row()["executor"], json!("local"), "{what}");
+            }
+        }
+    });
+}
+
+/// Ana took the round over that only checks her machine's work: a move
+/// decided before that leaves it with her.
+#[test]
+fn a_late_move_leaves_the_checks_their_person_took_over() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.sleeps_over_the_checks().await;
+        let taken = [("local_state", text("taken_over"))];
+        r.tables().set_run(TEAM, &r.run, &taken).await.unwrap();
+        let before = r.row();
+        tick::run(&r.state, r.moves()).await.unwrap();
+        assert_eq!(r.row(), before);
+        assert_eq!(r.aws.store.sent().len(), r.taken, "{}", r.whole_story());
+        let key = Tables::blob_key(TEAM, &r.run, 2, "first-landing");
+        let first: Option<LandMessage> = r.tables().blob(&key).await.unwrap();
+        assert!(first.is_some(), "the finished work still waits");
+    });
+}
+
 /// A comment that comes while the machine works on another round waits for
 /// the next one. When it can't be kept there it comes again, by the queue it
 /// came from when no other takes it.
