@@ -368,6 +368,7 @@ fn here(h: &Handed) -> CopyHere {
         step,
         why: k.why.filter(|_| step == CopyStep::NotOpened),
         failed: k.failed,
+        no_copy: String::new(),
         back_asked: page_asked(&h.run_id),
         back_failed: k.back_failed,
         back_again: k.back_again,
@@ -394,7 +395,7 @@ fn without(run_id: &str) -> Option<CopyHere> {
         },
         why: k.why.filter(|_| !comes),
         failed: if comes { String::new() } else { k.failed },
-        no_copy: if !comes && handover::nothing_here(run_id) {
+        no_copy: if !comes && handover::none_on_disk(run_id) {
             k.ask
         } else {
             String::new()
@@ -1429,6 +1430,10 @@ mod tests {
             ),
             (NO_ANSWER.into(), NO_ANSWER),
             (
+                NOT_HERE.into(),
+                "This run isn't with you on that computer any more.",
+            ),
+            (
                 "The window with Claude didn't open.".into(),
                 "The window with Claude didn't open. Open Claude again to try once more.",
             ),
@@ -1443,7 +1448,7 @@ mod tests {
         for why in [NOT_HERE, NO_ANSWER] {
             asked(&ask("run_9"), true);
             wanted("run_9", |_| Err(why.into()));
-            assert_eq!(named("run_9").unwrap().failed, why);
+            assert_eq!(named("run_9").unwrap().failed, for_the_page(why));
             assert!(runs_with("want").is_empty() && runs_with("asked").is_empty());
         }
         // This home reaches no server: neither the background service nor

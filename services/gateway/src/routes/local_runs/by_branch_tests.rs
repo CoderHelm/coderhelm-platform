@@ -626,9 +626,9 @@ async fn an_unchanged_copy_during_an_update_says_so() {
 #[tokio::test]
 async fn a_run_its_machine_has_nothing_of_goes_back_from_its_branch() {
     use runner_api::open_here::*;
-    let o = Own::coding("BYB31").await;
+    let o = Box::pin(Own::coding("BYB31")).await;
     super::e2e::github().push(&o.branch, "", "Add the tax");
-    o.take().await;
+    Box::pin(o.take()).await;
     let mut able = beat();
     able.can = vec![
         runner_api::handed::CAN_HAND_OVER.into(),
@@ -637,16 +637,22 @@ async fn a_run_its_machine_has_nothing_of_goes_back_from_its_branch() {
         CAN_OPEN_WITHOUT_COPY.into(),
     ];
     poll(&o.state, &o.tok, able.clone()).await;
-    let press = || async {
-        let c = claims(PRIYA, "member", None);
-        let r = super::open_here::open(State(o.state.clone()), Extension(c), Path(o.run.into()));
-        assert_eq!(r.await.status(), StatusCode::OK);
+    // Boxed: together they are more than a test's stack holds.
+    let press = || {
+        Box::pin(async {
+            let c = claims(PRIYA, "member", None);
+            let r =
+                super::open_here::open(State(o.state.clone()), Extension(c), Path(o.run.into()));
+            assert_eq!(r.await.status(), StatusCode::OK);
+        })
     };
     // The press reaches the machine, which finds nothing.
-    let told = || async {
-        press().await;
-        let (_, v) = poll(&o.state, &o.tok, able.clone()).await;
-        v["open"][0]["ask"].as_str().unwrap().to_string()
+    let told = || {
+        Box::pin(async {
+            press().await;
+            let (_, v) = poll(&o.state, &o.tok, able.clone()).await;
+            v["open"][0]["ask"].as_str().unwrap().to_string()
+        })
     };
     let says = |step: CopyStep, ask: &str| {
         let mut b = able.clone();
@@ -658,23 +664,28 @@ async fn a_run_its_machine_has_nothing_of_goes_back_from_its_branch() {
             no_copy: ask.into(),
             ..Default::default()
         }];
-        async move { poll(&o.state, &o.tok, b).await }
+        let o = &o;
+        Box::pin(async move { poll(&o.state, &o.tok, b).await })
     };
-    let look = || async {
-        let c = claims(PRIYA, "member", None);
-        let v = super::dash::run_view(&o.state, &c, TEAM, o.run).await;
-        serde_json::to_value(v.ok().unwrap()).unwrap()["claude"].clone()
+    let look = || {
+        Box::pin(async {
+            let c = claims(PRIYA, "member", None);
+            let v = super::dash::run_view(&o.state, &c, TEAM, o.run).await;
+            serde_json::to_value(v.ok().unwrap()).unwrap()["claude"].clone()
+        })
     };
     let offered = || async { look().await["no_copy"] == true };
     // Not offered, and pressed anyway it waits for the machine, as before.
-    let waits = || async {
-        assert!(!offered().await);
-        let (s, v) = o.page().await;
-        assert_ne!((s, &v["waiting_for"]), (StatusCode::OK, &json!("")), "{v}");
-        assert_eq!(o.started(), 0);
-        let run = run_item(&o.state, o.run).await;
-        assert_eq!(run["local_state"], "taken_over", "{run}");
-        set(&o.state, o.run, "local_give_back_at", "").await;
+    let waits = || {
+        Box::pin(async {
+            assert!(!offered().await);
+            let (s, v) = Box::pin(o.page()).await;
+            assert_ne!((s, &v["waiting_for"]), (StatusCode::OK, &json!("")), "{v}");
+            assert_eq!(o.started(), 0);
+            let run = run_item(&o.state, o.run).await;
+            assert_eq!(run["local_state"], "taken_over", "{run}");
+            set(&o.state, o.run, "local_give_back_at", "").await;
+        })
     };
 
     // In no list, or in the list without the press's name, as an older
@@ -707,7 +718,7 @@ async fn a_run_its_machine_has_nothing_of_goes_back_from_its_branch() {
     waits().await;
     let kept = super::open_here::KEPT_WORK;
     assert_eq!(look().await["no_push"]["message"], kept);
-    assert_eq!(o.page().await.1["message"], kept);
+    assert_eq!(Box::pin(o.page()).await.1["message"], kept);
     set(&o.state, o.run, "local_checkpoint", "").await;
     assert!(offered().await);
     // Pressed again: the old answer counts no more, not even for a give-back
@@ -721,7 +732,7 @@ async fn a_run_its_machine_has_nothing_of_goes_back_from_its_branch() {
     let ask = told().await;
     says(CopyStep::NotOpened, &ask).await;
     assert!(offered().await);
-    let (s, v) = o.page().await;
+    let (s, v) = Box::pin(o.page()).await;
     assert_eq!((s, &v["waiting_for"]), (StatusCode::OK, &json!("")), "{v}");
     assert_eq!(o.started(), 1);
     let run = run_item(&o.state, o.run).await;
@@ -732,11 +743,11 @@ async fn a_run_its_machine_has_nothing_of_goes_back_from_its_branch() {
     // before, and answers nothing in this one.
     set(&o.state, o.run, "status", "running").await;
     set(&o.state, o.run, "executor", "local").await;
-    o.take().await;
+    Box::pin(o.take()).await;
     set(&o.state, o.run, "local_handed_device", &o.device).await;
     says(CopyStep::NotOpened, &ask).await;
     assert!(!offered().await);
-    let (_, v) = o.page().await;
+    let (_, v) = Box::pin(o.page()).await;
     assert_eq!(v["waiting_for"], "Priya's MacBook", "{v}");
     assert_eq!(o.started(), 1, "not again");
 }

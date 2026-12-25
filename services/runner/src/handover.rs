@@ -182,7 +182,7 @@ pub fn folder_for(run_id: &str) -> Option<String> {
 /// Whether nothing of `run_id` is on this machine: no copy of anybody's, no
 /// folder, no record, and no round that still works. What can't be looked at
 /// counts as something.
-pub fn nothing_here(run_id: &str) -> bool {
+pub fn none_on_disk(run_id: &str) -> bool {
     let work = home::work_dir();
     let entry = crate::runs::find(&crate::runs::list(), run_id).unwrap_or_default();
     !crate::take_session::works(&entry)
