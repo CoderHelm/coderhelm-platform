@@ -758,7 +758,9 @@ async fn jira_ticket(state: &Arc<AppState>, c: &Caller, key: &str) -> Result<Tic
         )));
     }
     let Some(asked) = read.jira.as_ref() else {
-        return Err(no(&format!("CoderHelm can't find {key} in Jira.")));
+        return Err(no(&format!(
+            "CoderHelm couldn't read {key} in Jira, so nothing was started. It may have moved to another project, or CoderHelm may not have access to it. Try again in a moment."
+        )));
     };
     let raw = read.board.as_ref().unwrap_or(asked);
     let assignee = asked["assignee_id"]

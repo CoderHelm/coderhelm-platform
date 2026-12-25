@@ -776,7 +776,7 @@ async fn a_jira_ticket_is_started_by_the_person_it_is_assigned_to() {
     for (ticket, says) in [
         ("FERN-160", "FERN-160 is assigned to Sam Okoro."),
         ("FERN-9", "FERN-9 is finished in Jira already."),
-        ("FERN-777", "CoderHelm can't find FERN-777 in Jira."),
+        ("FERN-777", "CoderHelm couldn't read FERN-777 in Jira, so nothing was started. It may have moved to another project, or CoderHelm may not have access to it. Try again in a moment."),
     ] {
         let (s, v) = start_in(&state, &tok, ticket, REPO).await;
         assert_eq!((s, &v["message"]), (StatusCode::CONFLICT, &json!(says)));
