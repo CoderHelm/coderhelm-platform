@@ -395,10 +395,19 @@ async fn github_answer(
             if branch.starts_with("unreadable/") {
                 return StatusCode::BAD_GATEWAY.into_response();
             }
-            return match gh.git(
+            // git failing isn't the same as no such branch.
+            let name = format!("refs/heads/{branch}");
+            let found = gh.git(
                 repo,
-                &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-            ) {
+                &["for-each-ref", "--format=%(refname) %(objectname)", &name],
+            );
+            let Some(found) = found else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            let sha = found
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{name} ")));
+            return match sha {
                 Some(sha) => axum::Json(json!({"object": {"sha": sha}})).into_response(),
                 None => StatusCode::NOT_FOUND.into_response(),
             };
