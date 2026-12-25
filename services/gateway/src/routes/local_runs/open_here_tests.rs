@@ -439,6 +439,8 @@ async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
         ("lease_holder", text("")),
         ("local_state", text("queued")),
         (common::local_runs::route::FIELD_ASSIGNEE, text(PRIYA)),
+        // As every write of the worker leaves it: the list goes by it.
+        ("updated_at", text(&chrono::Utc::now().to_rfc3339())),
     ];
     t.set_run(TEAM, "RUNO14", &sets).await.unwrap();
     let round = t.run_local(TEAM, "RUNO14").await.unwrap().unwrap().round;
@@ -471,7 +473,9 @@ async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
             .await;
         let runs = [row.unwrap().item.unwrap()];
         let mut at = super::tickets::standing(&runs, PRIYA, chrono::Utc::now());
-        assert_eq!(at.instead, "", "the row alone doesn't tell");
+        let says = (at.state, at.instead.as_str());
+        let offers = (runner_api::tickets::TicketState::CoderHelm, "");
+        assert_eq!(says, offers, "the row alone offers the takeover");
         super::tickets::look_closer(&state, TEAM, &runs, &mut at).await;
         at.instead
     };

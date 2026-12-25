@@ -166,7 +166,8 @@ fn instead(run: &Item, me: &str) -> String {
 /// [`instead`] for what the run's row doesn't tell: finished work that waits
 /// for its machine's check.
 pub(super) async fn look_closer(state: &AppState, team: &str, runs: &[Item], at: &mut Standing) {
-    if at.state != TicketState::CoderHelm || !at.instead.is_empty() {
+    let offered = matches!(at.state, TicketState::CoderHelm | TicketState::NeedsAnswer);
+    if !offered || !at.instead.is_empty() {
         return;
     }
     let Some(run) = runs.iter().find(|r| st(r, "run_id") == at.run_id) else {
