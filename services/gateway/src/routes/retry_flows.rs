@@ -436,6 +436,27 @@ async fn start_over_leaves_a_branch_with_a_persons_work() {
     assert_eq!(w.status().await, "failed");
     assert!(untouched());
     assert!(w.f.store.sent().is_empty());
+    // GitHub closes or deletes nothing: it ends there, and can be tried again.
+    let (patch, delete) = (format!("PATCH {PULL}"), format!("DELETE {GONE}"));
+    for code in [403, 502] {
+        w.on_github(true, &[(APP, APP)]);
+        gh.says(&patch, vec![(code, json!({}))]);
+        let (_, answer) = w.start_over().await;
+        let why = answer["error"].as_str().unwrap();
+        assert!(why.contains("didn't close pull request #52"), "{why}");
+        assert_eq!(w.status().await, "failed");
+    }
+    assert!(!asked(&delete), "deleted under an open pull request");
+    for code in [403, 502] {
+        w.on_github(true, &[(APP, APP)]);
+        gh.says(&delete, vec![(code, json!({}))]);
+        let (_, answer) = w.start_over().await;
+        let why = answer["error"].as_str().unwrap();
+        assert!(why.contains(&format!("didn't delete `{BRANCH}`")), "{why}");
+        assert!(why.contains("#52 is closed"), "{why}");
+        assert_eq!(w.status().await, "failed");
+        assert!(w.f.store.sent().is_empty());
+    }
     // All CoderHelm's own, what it wrote on a person's machine too.
     w.on_github(true, &[(APP, APP), on_their_machine]);
     assert!(w.start_over().await.0.is_success());
@@ -736,6 +757,42 @@ async fn a_ticket_whose_run_a_person_has_starts_nothing() {
         change(&w, &over);
         assert!(matches!(gate(false).await, TicketGate::Enqueue), "{over:?}");
     }
+}
+
+/// A later run that never started, because this one had the ticket, is in
+/// nobody's way once this one ends: it starts over, or is opened again.
+#[tokio::test]
+async fn a_later_run_that_gave_way_counts_for_nothing() {
+    let w = World::with_run_stopped_in("implement").await;
+    let gave_way = [
+        ("team_id", json!(TEAM)),
+        ("run_id", json!(NEWER)),
+        ("status", json!("retried")),
+        ("retried_as", json!(RUN)),
+        ("ticket_id", json!("GH-41")),
+        ("ticket_source", json!("github")),
+        ("repo", json!("acme/site")),
+    ];
+    w.f.store.put("runs", &gave_way);
+    let closed = [
+        ("status", json!("closed")),
+        ("closed_from", json!("failed")),
+    ];
+    change(&w, &closed);
+    let who = Extension(w.claims());
+    let opened =
+        super::run_close::reopen_run(State(w.state.clone()), who, Path(RUN.to_string())).await;
+    assert_eq!(opened.unwrap().0, StatusCode::OK);
+    // The one that never started names the run to go on with.
+    let (state, who) = (State(w.state.clone()), Extension(w.claims()));
+    let answer = super::api::reset_and_rerun(state, who, Path(NEWER.to_string())).await;
+    let (code, answer) = said(answer.into_response()).await;
+    assert_eq!(
+        (code, &answer["run_id"]),
+        (StatusCode::CONFLICT, &json!(RUN))
+    );
+    assert!(w.start_over().await.0.is_success());
+    assert_eq!(w.f.store.sent().len(), 1);
 }
 
 /// A closed run whose ticket went on in a later one stays closed.

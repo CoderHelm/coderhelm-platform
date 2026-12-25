@@ -136,53 +136,93 @@ impl Work<'_> {
     }
 
     /// Closes the pull request and deletes the branch, only while it is still
-    /// at `at`: `false` when somebody pushed since, and nothing changed.
-    pub(super) async fn drop_it(&self, state: &AppState, at: MayGo) -> bool {
+    /// at `at`. When GitHub does either not, it stops there: the sentence for
+    /// whoever pressed.
+    pub(super) async fn drop_it(&self, state: &AppState, at: MayGo) -> Result<(), String> {
+        const MOVED: &str = "The branch changed on GitHub just now, or couldn't be read, so \
+                             nothing was deleted. Try again.";
         if self.branch.is_empty() && self.pr == 0 {
-            return true;
+            return Ok(());
         }
         let token = match installation_token(state, self.installation_id).await {
             Ok(t) => t,
             Err(e) => {
                 warn!("reset: could not get installation token: {e}");
-                return false;
+                return Err(MOVED.into());
             }
         };
         let (api, repo) = (github_api(), self.repo);
-        if !self.branch.is_empty() {
+        // Where the branch is, `None` when there is none.
+        let look = || async {
             let path = format!("/repos/{repo}/git/ref/heads/{}", self.branch);
-            let now = match gh_get(state, &token, &path, false).await {
-                Ok((200, v)) => v["object"]["sha"].as_str().map(str::to_string),
-                Ok((404, _)) => None,
-                _ => return false,
-            };
-            if now.is_some() && now != at {
-                return false;
+            match gh_get(state, &token, &path, false).await {
+                Ok((200, v)) => Ok(v["object"]["sha"].as_str().map(str::to_string)),
+                Ok((404, _)) => Ok(None),
+                _ => Err(()),
+            }
+        };
+        let mut there = None;
+        if !self.branch.is_empty() {
+            there = look().await.map_err(|()| MOVED)?;
+            if there.is_some() && there != at {
+                return Err(MOVED.into());
             }
         }
+        // What GitHub says to a change.
         let gh = |r: reqwest::RequestBuilder| {
-            r.bearer_auth(&token)
+            let r = r
+                .bearer_auth(&token)
                 .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "Coderhelm-bot")
+                .header("User-Agent", "Coderhelm-bot");
+            async move {
+                match r.send().await {
+                    Ok(r) => Ok(r.status()),
+                    Err(e) => Err(e.without_url().to_string()),
+                }
+            }
         };
         // Closed first, so the fresh run doesn't reuse it.
         if self.pr > 0 {
             let r = state
                 .http
                 .patch(format!("{api}/repos/{repo}/pulls/{}", self.pr));
-            let closed = gh(r).json(&serde_json::json!({ "state": "closed" }));
-            if let Err(e) = closed.send().await {
-                warn!(pr = self.pr, error = %e.without_url(), "reset: the pull request wasn't closed");
+            let closed = gh(r.json(&serde_json::json!({ "state": "closed" }))).await;
+            // None there is as good as closed.
+            if !matches!(closed, Ok(s) if s.is_success() || s.as_u16() == 404) {
+                warn!(
+                    pr = self.pr,
+                    ?closed,
+                    "reset: the pull request wasn't closed"
+                );
+                return Err(format!(
+                    "GitHub didn't close pull request #{}, so nothing was deleted or started. \
+                     Try again, or close it on GitHub first.",
+                    self.pr
+                ));
             }
         }
         // Deleted, so the run starts from a clean base. Gone already is fine.
-        if !self.branch.is_empty() {
+        if there.is_some() {
             let url = format!("{api}/repos/{repo}/git/refs/heads/{}", self.branch);
-            if let Err(e) = gh(state.http.delete(url)).send().await {
-                warn!(branch = self.branch, error = %e.without_url(), "reset: the branch wasn't deleted");
+            let gone = gh(state.http.delete(url)).await;
+            if !matches!(gone, Ok(s) if s.is_success()) && look().await != Ok(None) {
+                warn!(
+                    branch = self.branch,
+                    ?gone,
+                    "reset: the branch wasn't deleted"
+                );
+                let closed = match self.pr {
+                    0 => String::new(),
+                    n => format!("Pull request #{n} is closed, but "),
+                };
+                return Err(format!(
+                    "{closed}GitHub didn't delete `{}`, so no new run started. Try again, or \
+                     delete the branch on GitHub first.",
+                    self.branch
+                ));
             }
         }
-        true
+        Ok(())
     }
 }
 

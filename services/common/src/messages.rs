@@ -1776,6 +1776,10 @@ pub struct TicketMessage {
     /// person did: their own ticket is their choice of their Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<String>,
+    /// Its sender writes the run's queued record itself, right after this
+    /// message: one that arrives first finds none yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recorded: bool,
     /// Where a task's words came from (`start_work`): the dashboard, the
     /// API, a chat message, or a task that started by itself. Kept on the
     /// run record (`start_origin`) for its page.
@@ -1906,6 +1910,7 @@ impl Default for TicketMessage {
             voyage_item: None,
             route_from: None,
             started_by: None,
+            recorded: false,
             origin: None,
         }
     }

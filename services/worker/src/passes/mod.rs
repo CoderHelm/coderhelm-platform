@@ -1909,7 +1909,7 @@ pub async fn orchestrate_ticket(
                 ticket_id = %msg.ticket_id,
                 "Skipping duplicate: another run for this ticket is already active"
             );
-            one_run::end_queued(state, &msg.team_id, &run_id, &live).await;
+            one_run::end_queued(state, &msg, &run_id, &live).await;
             return Ok(());
         }
     }
@@ -1982,7 +1982,7 @@ pub async fn orchestrate_ticket(
                 ticket_id = %msg.ticket_id,
                 "Skipping duplicate: a live run holds this ticket"
             );
-            one_run::end_queued(state, &msg.team_id, &run_id, &live).await;
+            one_run::end_queued(state, &msg, &run_id, &live).await;
             return Ok(());
         }
         // The waits before it could start (`starts_once_read`) aren't the run's.
@@ -14840,6 +14840,10 @@ async fn run_already_on(state: &WorkerState, msg: &TicketMessage, me: &str) -> O
             if id == me {
                 return (status != "queued").then(|| id.clone());
             }
+            // The same number in another repository is another issue.
+            if !one_run::same_ticket(msg, item) {
+                return None;
+            }
             // Same staleness bounds as the gateway trigger gate — a zombie
             // run must not block the ticket forever.
             let age_hours = item
@@ -14849,7 +14853,9 @@ async fn run_already_on(state: &WorkerState, msg: &TicketMessage, me: &str) -> O
                 .map(|t| chrono::Utc::now().signed_duration_since(t).num_hours())
                 .unwrap_or(i64::MAX);
             let on = match status {
-                "running" | "queued" => age_hours < 2,
+                "running" => age_hours < 2,
+                // Of two that haven't started, the later one gives way.
+                "queued" => age_hours < 2 && id.as_str() < me,
                 "awaiting_ci" => age_hours < 26,
                 _ => false,
             };

@@ -3918,6 +3918,74 @@ fn a_queued_run_ends_when_another_has_its_ticket() {
     }
 }
 
+/// Another run in the runs table: `status`, changed just now.
+fn beside(r: &Replay, id: &str, ticket: &str, repo: &str, status: &str) {
+    let at = chrono::Utc::now().to_rfc3339();
+    let row = [
+        ("team_id", json!(TEAM)),
+        ("run_id", json!(id)),
+        ("ticket_id", json!(ticket)),
+        ("ticket_source", json!("github")),
+        ("repo", json!(repo)),
+        ("status", json!(status)),
+        ("updated_at", json!(at)),
+    ];
+    r.aws.store.put_new("runs", &row);
+}
+
+/// The same number in another repository is another issue: its run doesn't
+/// end this one.
+#[test]
+fn an_issue_of_another_repository_is_another_ticket() {
+    for (repo, ends) in [("fernway/mail", false), ("Fernway/Shop", true)] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            beside(&r, "01HZX3M5Q8R2T4V6W7Y9A1B2C3", "GH-7", repo, "running");
+            queued(&r, "Its text");
+            r.step(issue(&r)).await;
+            let ended = r.row()["status"] == json!("retried");
+            assert_eq!(ended, ends, "{repo}: {}", r.whole_story());
+        });
+    }
+}
+
+/// Of two runs of a ticket that haven't started, only the later one gives
+/// way.
+#[test]
+fn two_queued_runs_never_end_each_other() {
+    let (earlier, later) = ("01HZX3M5Q8R2T4V6W7Y9A1B2C3", "7ZZZZZZZZZZZZZZZZZZZZZZZZZ");
+    for (other, ends) in [(earlier, true), (later, false)] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            beside(&r, other, "GH-7", "fernway/shop", "queued");
+            queued(&r, "Its text");
+            r.step(issue(&r)).await;
+            let ended = r.row()["status"] == json!("retried");
+            assert_eq!(ended, ends, "{other}: {}", r.whole_story());
+        });
+    }
+}
+
+/// The message of a run whose sender writes its record arrived before that
+/// record: it comes again, and then the record ends. One without a record is
+/// done with.
+#[test]
+fn a_message_before_its_record_comes_again() {
+    for recorded in [true, false] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            let other = "01HZX3M5Q8R2T4V6W7Y9A1B2C3";
+            beside(&r, other, "GH-7", "fernway/shop", "running");
+            let m = TicketMessage {
+                recorded,
+                ..issue(&r)
+            };
+            let (done, _) = r.delivered(&WorkerMessage::Ticket(m)).await;
+            assert_eq!(done, !recorded);
+        });
+    }
+}
+
 /// The person's run is under another id of the same ticket, so only the
 /// ticket's claim names it: no other run starts.
 #[test]

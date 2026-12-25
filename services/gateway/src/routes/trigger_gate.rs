@@ -366,10 +366,20 @@ fn own_runs(items: Vec<Item>, repo: Option<&str>) -> Vec<Item> {
         .collect()
 }
 
-/// The newest run (ULIDs sort lexicographically by creation time).
+/// The earlier run that had the ticket when `i` was to start: `i` never
+/// started, and the ticket is still that one's.
+pub(super) fn gave_way_to(i: &Item) -> Option<&str> {
+    let to = field(i, "retried_as");
+    let earlier = !to.is_empty() && to < field(i, "run_id");
+    (earlier && field(i, "status") == common::run_status::RETRIED).then_some(to)
+}
+
+/// The newest run that started (ULIDs sort lexicographically by creation
+/// time).
 fn latest_run(items: &[Item]) -> Option<&Item> {
     items
         .iter()
+        .filter(|i| gave_way_to(i).is_none())
         .max_by(|a, b| field(a, "run_id").cmp(field(b, "run_id")))
 }
 

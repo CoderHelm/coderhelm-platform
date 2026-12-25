@@ -604,6 +604,7 @@ async fn start_ticket(
         return Err(internal("A ticket start wasn't kept", "no record"));
     };
     message.new_run_id = Some(rec.run_id.clone());
+    message.recorded = true;
     w.send(&WorkerMessage::Ticket(message.clone()))
         .await
         .map_err(|e| internal("A run wasn't queued", e))?;

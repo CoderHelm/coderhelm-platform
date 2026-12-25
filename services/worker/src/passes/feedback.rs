@@ -3910,6 +3910,7 @@ async fn handle_wrong_repo(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        recorded: false,
         origin: None,
     });
 
@@ -4540,6 +4541,7 @@ fn run_ticket_message(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        recorded: false,
         origin: None,
     }
 }

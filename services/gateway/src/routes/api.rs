@@ -3825,6 +3825,11 @@ pub async fn reset_and_rerun(
             return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
         }
     };
+    if let Some(other) = super::trigger_gate::gave_way_to(item) {
+        let why =
+            "This run never started, because another run had its ticket. Go on with that one.";
+        return Err(NotStarted::because(why).see(other.to_string()));
+    }
     // Tried again a moment ago: the run that goes on may take this branch.
     if super::trigger_gate::next_is_due(&runs, item) {
         return Err(NotStarted::because(
@@ -3893,12 +3898,9 @@ pub async fn reset_and_rerun(
     // Marked first, only while nobody has it: from here it can't be taken
     // over, so nobody starts working on the branch that goes.
     mark_retried(&state, &claims.team_id, &run_id, status).await?;
-    if !work.drop_it(&state, at).await {
+    if let Err(why) = work.drop_it(&state, at).await {
         unmark_retried(&state, &claims.team_id, &run_id, status).await;
-        return Err(NotStarted::because(
-            "The branch changed on GitHub just now, or couldn't be read, so nothing was deleted. \
-             Try again.",
-        ));
+        return Err(NotStarted::because(why));
     }
 
     let ticket_source = item
