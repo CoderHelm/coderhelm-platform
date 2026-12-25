@@ -144,6 +144,12 @@ pub(crate) fn ask(prompt: &str) -> String {
     s.trim().to_string()
 }
 
+/// A question that only a typed yes answers with yes.
+pub(crate) fn yes_to(prompt: &str) -> bool {
+    let a = ask(prompt);
+    a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes")
+}
+
 pub(crate) fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
@@ -761,6 +767,9 @@ pub fn status() -> i32 {
         for l in &s.servers_off {
             say!("{l}");
         }
+    }
+    for l in crate::own_mcp::approval_lines(&crate::own_mcp::approvals()) {
+        say!("{l}");
     }
     if let Some(s) = s {
         for r in &s.runs {
