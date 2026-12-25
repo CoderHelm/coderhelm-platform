@@ -328,6 +328,12 @@ impl Store {
         self.fail_reads(table, &format!("update only {field}"));
     }
 
+    /// Makes the queue refuse every message.
+    #[allow(dead_code)]
+    pub fn fail_sends(&self) {
+        self.fail_reads("sqs", "send");
+    }
+
     fn update_fails(&self, req: &Value) -> bool {
         let table = req["TableName"].as_str().unwrap_or("");
         let names = req["ExpressionAttributeNames"].as_object();
@@ -480,6 +486,10 @@ fn key_names(o: &Obj) -> &'static [&'static str] {
     } else if o.contains_key("event_id") && !o.contains_key("sk") {
         // The Jira events table.
         &["team_id", "event_id"]
+    } else if o.contains_key("sk") {
+        // The teams table: a ticket's claim holds a run's id, which is no
+        // part of its key.
+        &["team_id", "sk"]
     } else {
         // The runs table's sort key is `run_id`: two runs of a team are
         // two items.
@@ -733,6 +743,9 @@ async fn handle(
         "DynamoDB_20120810" => dynamo(&store, op, &req),
         "AWSCognitoIdentityProviderService" => cognito(&store, op, &req),
         "TrentService" => kms(&store, op, &req),
+        "AmazonSQS" if op == "SendMessage" && store.read_fails("sqs", Some("send")) => {
+            error("AccessDenied", "the queue refuses the message")
+        }
         "AmazonSQS" if op == "SendMessage" => {
             let text = req["MessageBody"].as_str().unwrap_or("");
             let mut refused = store.refused_sends.lock().unwrap().clone().into_iter();

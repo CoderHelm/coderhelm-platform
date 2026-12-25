@@ -978,6 +978,30 @@ fn written_by_app(c: &serde_json::Value, app: &str) -> bool {
     }
 }
 
+/// Adds a compare page's commits to `ahead`; whether another page is to be
+/// read ([`LISTED`] are enough to answer). An error when the page doesn't
+/// list the commits it says there are: one left out may be a person's.
+fn more_ahead(
+    ahead: &mut Vec<serde_json::Value>,
+    page: &serde_json::Value,
+) -> Result<bool, String> {
+    let (Some(listed), Some(total)) = (
+        page["commits"].as_array(),
+        page["total_commits"].as_u64().map(|n| n as usize),
+    ) else {
+        return Err("GitHub's answer doesn't list the branch's commits".to_string());
+    };
+    ahead.extend(listed.iter().cloned());
+    if ahead.len() >= total || ahead.len() >= LISTED {
+        return Ok(false);
+    }
+    if listed.is_empty() {
+        let n = ahead.len();
+        return Err(format!("GitHub listed {n} of the branch's {total} commits"));
+    }
+    Ok(true)
+}
+
 /// Why these commits aren't all the app's own; `None` when they are.
 fn not_all_by(ahead: &[serde_json::Value], app: &str) -> Option<&'static str> {
     if !ahead.iter().all(|c| written_by_app(c, app)) {
@@ -3496,7 +3520,7 @@ impl GitHubClient {
     /// Who holds `branch` when it carries commits CoderHelm didn't make and
     /// no open pull request (their names); `None` when it is free: missing,
     /// with an open pull request, or only CoderHelm's own commits.
-    async fn held_by_others(
+    pub(crate) async fn held_by_others(
         &self,
         owner: &str,
         repo: &str,
@@ -4472,7 +4496,7 @@ impl GitHubClient {
 
     /// Why the commits on `head` that `base` doesn't have aren't all
     /// CoderHelm's own ([`NOT_OWN`], [`TOO_MANY`]); `None` when they are.
-    async fn not_own(
+    pub(crate) async fn not_own(
         &self,
         owner: &str,
         repo: &str,
@@ -4482,9 +4506,15 @@ impl GitHubClient {
         if head == base {
             return Ok(None);
         }
-        let ahead = self
-            .compare_commits(owner, repo, base, head, LISTED)
-            .await?;
+        let mut ahead = Vec::new();
+        for page in 1.. {
+            let url = format!(
+                "{API_BASE}/repos/{owner}/{repo}/compare/{base}...{head}?per_page=100&page={page}"
+            );
+            if !more_ahead(&mut ahead, &self.get(&url).await?)? {
+                break;
+            }
+        }
         if ahead.is_empty() {
             return Ok(None);
         }
@@ -8128,6 +8158,29 @@ mod rebase_tests {
         let many = vec![bot; LISTED];
         assert_eq!(not_all_by(&many, APP), Some(TOO_MANY));
         assert_eq!(not_all_by(&many[1..], APP), None);
+    }
+
+    /// Commits GitHub counts but doesn't list are never taken for none.
+    #[test]
+    fn a_compare_that_leaves_commits_out_is_an_error() {
+        let page = |listed: usize, total: u64| json!({"commits": vec![json!({"sha": "a"}); listed], "total_commits": total});
+        let mut ahead = vec![];
+        assert_eq!(more_ahead(&mut ahead, &page(0, 0)), Ok(false));
+        assert_eq!(more_ahead(&mut ahead, &page(100, 130)), Ok(true));
+        assert_eq!(more_ahead(&mut ahead, &page(30, 130)), Ok(false));
+        assert_eq!(ahead.len(), 130);
+        // A short page isn't the end while some are missing.
+        let mut ahead = vec![];
+        assert_eq!(more_ahead(&mut ahead, &page(40, 41)), Ok(true));
+        assert!(more_ahead(&mut ahead, &page(0, 41)).is_err());
+        assert!(more_ahead(&mut vec![], &page(0, 3)).is_err());
+        for without in ["commits", "total_commits"] {
+            let mut p = page(1, 1);
+            p.as_object_mut().unwrap().remove(without);
+            assert!(more_ahead(&mut vec![], &p).is_err(), "{without}");
+        }
+        // Enough to say there are too many.
+        assert_eq!(more_ahead(&mut vec![], &page(LISTED, 900)), Ok(false));
     }
 
     use super::*;

@@ -2922,6 +2922,65 @@ fn a_message_for_a_run_nobody_can_read_comes_again() {
     });
 }
 
+/// A comment that comes while a machine works on a round, and can't be kept
+/// on the run for the next one, is sent again.
+#[test]
+fn a_comment_that_cannot_wait_for_the_next_round_comes_again() {
+    use crate::passes::local_run::fix_route::{route_round, Routed};
+    use common::local_runs::store::Work;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.given_back_by_branch(NOTED).await;
+        let gone_on = [(common::local_runs::given::BRANCH, text(""))];
+        r.tables().set_run(TEAM, &r.run, &gone_on).await.unwrap();
+        let works = Work {
+            team_id: TEAM.into(),
+            person_id: ANA.into(),
+            run_id: r.run.clone(),
+            round: 2,
+            kind: Some(RoundKind::HumanReview),
+            repo: "fernway/shop".into(),
+            state: "claimed".into(),
+            follow_up: true,
+            triggers: vec!["review:1".into()],
+            ..Default::default()
+        };
+        r.tables().put_work(&works).await.unwrap();
+        let sent = r.aws.store.sent().len();
+        r.aws.store.fail_updates_of("runs", "local_follow_next");
+        let github = crate::clients::github::GitHubClient::new(
+            &r.state.secrets.github_app_id,
+            &r.state.secrets.github_private_key,
+            7,
+            &r.state.http,
+        )
+        .unwrap();
+        let src = crate::passes::local_run::fix_brief::FixSource {
+            review_id: 2,
+            ..Default::default()
+        };
+        let (ticket, again) = (
+            r.ticket(Some(ANA)),
+            WorkerMessage::Feedback(comment_on(&r, 2)),
+        );
+        let routed = route_round(
+            &r.state,
+            &github,
+            &ticket,
+            &r.run,
+            &branch,
+            RoundKind::HumanReview,
+            src,
+            Vec::new(),
+            "bo-lindqvist",
+            &again,
+        )
+        .await;
+        assert!(matches!(routed, Routed::Busy), "{}", r.whole_story());
+        assert_eq!(reviews_sent(&r, sent), [2], "{}", r.whole_story());
+    });
+}
+
 /// A look at what waits for a person that can't read the run is queued
 /// again: nobody else would look.
 #[test]
@@ -3174,5 +3233,573 @@ fn cleanups_leave_what_a_person_has() {
         r.aws.store.fail_index("runs", "repo-index");
         assert!(held().await.is_some_and(|w| w.contains("couldn't be read")));
         assert!(keeps().await);
+    });
+}
+
+/// A run whose person left commits on its branch ended, and the ticket
+/// starts again without naming that run: after an answer, or a Retry of a
+/// run whose plan failed. `before` changes what the new run finds.
+async fn starts_again(before: impl FnOnce(&Replay, &str)) -> (Replay, String) {
+    let mut r = Replay::new().await;
+    let branch = r.given_back_by_branch(NOTED).await;
+    let ended = [("status", text("retried")), ("local_state", text(""))];
+    r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
+    before(&r, &branch);
+    r.taken = r.aws.store.sent().len();
+    r.run = ulid::Ulid::new().to_string();
+    (r, branch)
+}
+
+/// What the run did with the person's commits: it works in the cloud, on
+/// their branch and no other, and their commit is still there. A step that
+/// leaves tasks open also keeps its work beside that branch (`wip_branch`).
+fn went_on_from(r: &Replay, branch: &str, commit: &str) {
+    let story = r.whole_story();
+    assert_eq!(r.row()["executor"], json!("cloud"), "{story}");
+    let unfinished = common::run_round::wip_branch(branch);
+    let mut on = r.branches();
+    on.retain(|b| *b != unfinished);
+    assert_eq!(on, [branch], "{story}");
+    let kept = r.git.lock().unwrap().read(branch, "src/cart/summary.ts");
+    assert_eq!(kept.as_deref(), Some(NOTED), "{story}");
+    still_on(r, branch, commit);
+}
+
+/// `commit` is on `branch`, itself or under what came later.
+fn still_on(r: &Replay, branch: &str, commit: &str) {
+    let found = {
+        let g = r.git.lock().unwrap();
+        let mut before = vec![g.refs[&format!("heads/{branch}")].clone()];
+        loop {
+            match before.pop() {
+                Some(at) if at == commit => break true,
+                Some(at) => before.extend(g.parents(&at)),
+                None => break false,
+            }
+        }
+    };
+    let story = r.whole_story();
+    assert!(found, "{commit} isn't on `{branch}` any more\n{story}");
+}
+
+/// The commit `branch` is at.
+fn at(r: &Replay, branch: &str) -> String {
+    r.git.lock().unwrap().refs[&format!("heads/{branch}")].clone()
+}
+
+/// The new run plans with the person's commits in front of it. A machine
+/// starts from the base, so the code goes on in the cloud, on top of them.
+#[test]
+fn a_new_plan_builds_on_the_commits_a_person_left() {
+    deep(|| async {
+        let (mut r, branch) = starts_again(|_, _| {}).await;
+        let commit = at(&r, &branch);
+        r.step(r.ticket(Some(ANA))).await;
+        assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+        let ask = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
+        assert!(
+            ask.contains("## Work already on this run's branch"),
+            "{ask}"
+        );
+        assert!(ask.contains("src/cart/summary.ts"), "{ask}");
+        let next = r
+            .machine_ends_plan(&good_plan(), RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        assert!(r.brief(1).await.is_none(), "{}", r.whole_story());
+        went_on_from(&r, &branch, &commit);
+    });
+}
+
+/// The same when the new plan has work in a second repository: no machine
+/// round is offered on another branch than the one with the commits.
+#[test]
+fn a_plan_across_two_repositories_builds_on_the_commits_too() {
+    deep(|| async {
+        let (mut r, branch) = starts_again(|r, _| {
+            r.git.lock().unwrap().mail = Some(Box::new(Git::named("mail")));
+            r.aws.store.put(
+                "repos",
+                &[
+                    ("pk", json!(TEAM)),
+                    ("sk", json!("REPO#fernway/mail")),
+                    ("repo_name", json!("fernway/mail")),
+                    ("enabled", json!(true)),
+                ],
+            );
+        })
+        .await;
+        let commit = at(&r, &branch);
+        r.step(r.ticket(Some(ANA))).await;
+        let next = r
+            .machine_ends_plan(&plan_of_two(), RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        assert!(r.brief(1).await.is_none(), "{}", r.whole_story());
+        went_on_from(&r, &branch, &commit);
+    });
+}
+
+/// The person still has the earlier run: a new one of the ticket doesn't
+/// start, whatever sent it, and theirs is as it was. It starts once their
+/// run is closed.
+#[test]
+fn a_ticket_whose_run_a_person_has_starts_no_other() {
+    deep(|| async {
+        let (r, branch) = starts_again(|_, _| {}).await;
+        let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+        let earlier = earlier.as_str().unwrap();
+        let theirs = [
+            ("status", text("needs_input")),
+            ("local_state", text("taken_over")),
+        ];
+        r.tables().set_run(TEAM, earlier, &theirs).await.unwrap();
+        r.step(r.ticket(Some(ANA))).await;
+        assert_eq!(r.row(), Value::Null, "a run started beside them");
+        let row = |id: &str| {
+            let rows = r.aws.store.rows("runs");
+            rows.into_iter().find(|x| x["run_id"] == json!(id)).unwrap()
+        };
+        assert_eq!(row(earlier)["status"], json!("needs_input"));
+        assert_eq!(row(earlier)["local_state"], json!("taken_over"));
+        let notes = row(earlier)["progress_notes"].to_string();
+        assert!(notes.contains("no second run was started"), "{notes}");
+
+        let closed = [("status", text("closed"))];
+        r.tables().set_run(TEAM, earlier, &closed).await.unwrap();
+        r.step(r.ticket(Some(ANA))).await;
+        assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+    });
+}
+
+/// Somebody takes the earlier run over while a new one is starting: it is
+/// theirs, and so is the ticket.
+#[test]
+fn a_run_taken_over_while_another_starts_keeps_the_ticket() {
+    deep(|| async {
+        let (r, _) = starts_again(|_, _| {}).await;
+        let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+        let earlier = earlier.as_str().unwrap();
+        let waits = [("status", text("needs_input"))];
+        r.tables().set_run(TEAM, earlier, &waits).await.unwrap();
+        let held = r.aws.store.stop_update(&r.run);
+        let taken = async {
+            held.came.notified().await;
+            let taken = [("local_state", text("taken_over"))];
+            r.tables().set_run(TEAM, earlier, &taken).await.unwrap();
+            held.go.notify_one();
+        };
+        tokio::join!(r.step(r.ticket(Some(ANA))), taken);
+        assert_eq!(r.row(), Value::Null, "a run started beside them");
+        let rows = r.aws.store.rows("runs");
+        assert_eq!(rows[0]["status"], json!("needs_input"), "{:#}", rows[0]);
+        let holds = r.aws.store.rows("teams");
+        let holds = holds.iter().find(|t| t["run_id"] == json!(earlier));
+        assert!(holds.is_some(), "the ticket isn't theirs");
+    });
+}
+
+/// Whether a person has a run of the ticket can't be read: the message comes
+/// again instead of starting one.
+#[test]
+fn a_ticket_whose_runs_cannot_be_read_starts_later() {
+    deep(|| async {
+        let (r, _) = starts_again(|r, _| r.aws.store.fail_index("runs", "ticket-index")).await;
+        let first = r.ticket(Some(ANA));
+        let mut tries = first.model_retries;
+        let mut m = first.clone();
+        // It is sent again while a wait is left, then the ticket is told.
+        while common::model_retry::requeue_delay(tries).is_some() {
+            let before = r.aws.store.sent().len();
+            r.step(m.clone()).await;
+            let sent = r.aws.store.sent();
+            assert_eq!(sent.len(), before + 1, "the message was dropped");
+            let Ok(WorkerMessage::Ticket(next)) = serde_json::from_str(&sent[before]) else {
+                panic!("not the ticket: {}", sent[before]);
+            };
+            tries += 1;
+            assert_eq!(next.model_retries, tries);
+            assert_eq!(next.new_run_id, m.new_run_id);
+            assert_eq!(next.resume_from, m.resume_from);
+            assert_eq!(r.row(), Value::Null, "it started");
+            m = next;
+        }
+        let before = r.aws.store.sent().len();
+        r.step(m.clone()).await;
+        let sent = r.aws.store.sent().split_off(before);
+        let again = sent.iter().any(|s| s.contains("\"type\":\"ticket\""));
+        assert!(!again, "it never ends: {sent:?}");
+        assert_eq!(r.row()["status"], json!("failed"), "{}", r.whole_story());
+        assert_eq!(r.row()["error_message"], json!(crate::passes::RUNS_UNREAD));
+    });
+}
+
+/// The runs are read again before the last try: the same message starts the
+/// run, with every try a passing model error gets.
+#[test]
+fn a_ticket_sent_again_starts_once_its_runs_are_read() {
+    deep(|| async {
+        let (r, branch) = starts_again(|r, _| r.aws.store.fail_index("runs", "ticket-index")).await;
+        let before = r.aws.store.sent().len();
+        r.step(r.ticket(Some(ANA))).await;
+        let sent = r.aws.store.sent();
+        let WorkerMessage::Ticket(m) = serde_json::from_str(&sent[before]).unwrap() else {
+            panic!("not the ticket: {}", sent[before]);
+        };
+        r.aws.store.works_again();
+        r.step(m).await;
+        assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+        let after = r.aws.store.sent().split_off(before + 1);
+        let used = after.iter().any(|s| s.contains("\"model_retries\":1"));
+        assert!(!used, "{after:?}");
+    });
+}
+
+/// The same, with a queue that takes nothing: the message isn't done with.
+#[test]
+fn a_ticket_that_cannot_be_sent_again_comes_again() {
+    deep(|| async {
+        let (r, _) = starts_again(|r, _| {
+            r.aws.store.fail_index("runs", "ticket-index");
+            r.aws.store.fail_sends();
+        })
+        .await;
+        let m = WorkerMessage::Ticket(r.ticket(Some(ANA)));
+        let run = r.run.clone();
+        let (done, aws) = r.delivered(&m).await;
+        assert!(!done, "the message was dropped");
+        let rows = aws.store.rows("runs");
+        assert!(rows.iter().all(|x| x["run_id"] != json!(run)), "it started");
+    });
+}
+
+/// The branch can't be read when the plan starts: the run stops there
+/// instead of planning without the person's commits, and looks again when it
+/// goes on.
+#[test]
+fn a_branch_that_cannot_be_read_stops_the_plan() {
+    deep(|| async {
+        let (mut r, branch) = starts_again(|r, branch| {
+            let compared: &'static str =
+                Box::leak(format!("...{branch}?per_page=100&page=1").into_boxed_str());
+            r.git.lock().unwrap().refuses = Some(compared);
+        })
+        .await;
+        let step = crate::passes::orchestrate_ticket(&r.state, r.ticket(Some(ANA)));
+        let _ = Box::pin(step).await;
+        assert!(r.brief(PLAN_ROUND).await.is_none(), "{}", r.whole_story());
+        assert_eq!(r.row()["kept_branch"], Value::Null, "{}", r.whole_story());
+        r.git.lock().unwrap().refuses = None;
+        let next = r.next();
+        r.step(next).await;
+        assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+    });
+}
+
+/// What the gateway queues for a Retry of a run whose plan failed, and for an
+/// answer (its own test keeps these files): the run it starts finds the
+/// commits.
+#[test]
+fn what_retry_and_an_answer_send_finds_the_commits() {
+    let retry = include_str!("../../common/contract/queued_ticket/retry.json");
+    let answer = include_str!("../../common/contract/queued_ticket/answer.json");
+    for sent in [retry, answer] {
+        let WorkerMessage::Ticket(m) = serde_json::from_str(sent).unwrap() else {
+            panic!("not a ticket: {sent}");
+        };
+        deep(move || async move {
+            let (r, branch) = starts_again(|_, _| {}).await;
+            let mut m = m;
+            m.new_run_id = Some(r.run.clone());
+            r.step(m).await;
+            assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+        });
+    }
+}
+
+/// The kept branch has a copy of a commit from another open pull request:
+/// the change isn't rebuilt on that one, which would replace the commits.
+#[test]
+fn a_kept_branch_is_not_rebuilt_on_another_pull_request() {
+    deep(|| async {
+        let labels = "export const labels = [\"To\", \"From\"];\n";
+        let mut commit = String::new();
+        let (r, branch) = retried(|g, branch| {
+            g.somebody_writes("bo/labels", "src/cart/labels.ts", labels);
+            g.pull = Some(pull("Print the labels", "bo/labels", false));
+            commit = g.somebody_writes(branch, "src/cart/labels.ts", labels);
+        })
+        .await;
+        let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept.as_deref(), Some(NOTED), "{}", r.whole_story());
+        still_on(&r, &branch, &commit);
+    });
+}
+
+/// Finished work gets a person's commit that another open pull request has
+/// too: the run's pull request opens as a draft that says so, and nothing
+/// takes the place of their commit.
+#[test]
+fn a_persons_commit_stays_when_the_pull_request_opens() {
+    deep(|| async {
+        let labels = "export const labels = [\"To\", \"From\"];\n";
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        let commit = {
+            let mut g = r.git.lock().unwrap();
+            g.somebody_writes("bo/labels", "src/cart/labels.ts", labels);
+            g.pull = Some(pull("Print the labels", "bo/labels", false));
+            g.somebody_writes(&branch, "src/cart/labels.ts", labels)
+        };
+        r.go_on().await;
+        let opened = r.git.lock().unwrap().pull.clone().unwrap();
+        assert_eq!(opened.branch, branch, "{}", r.whole_story());
+        assert!(opened.draft, "{}", opened.body);
+        let why = format!("`{branch}` has commits CoderHelm didn't make");
+        assert!(opened.body.contains(&why), "{}", opened.body);
+        still_on(&r, &branch, &commit);
+    });
+}
+
+/// A draft on the ticket's branch that repeats #42's commits, `asks` naming
+/// files a person has to look at, and GitHub as CoderHelm reads it.
+async fn repeats_42(asks: &[&str]) -> (Replay, crate::clients::github::GitHubClient) {
+    use crate::passes::stack;
+    let r = Replay::new().await;
+    let gh = crate::clients::github::GitHubClient::new(
+        &r.state.secrets.github_app_id,
+        &r.state.secrets.github_private_key,
+        7,
+        &r.state.http,
+    )
+    .unwrap();
+    let looks = stack::Dependency {
+        number: 42,
+        branch: "bo/labels".into(),
+        unresolved: asks.iter().map(|f| f.to_string()).collect(),
+        ..Default::default()
+    };
+    let body = "## Summary\n\nThe gift note.".to_string();
+    {
+        let mut g = r.git.lock().unwrap();
+        g.somebody_writes("coderhelm/shop-42", "src/cart/summary.ts", NOTED);
+        g.pull = Some(crate::replay_git::Pull {
+            body: stack::put_section(&body, &looks.section()),
+            draft: true,
+            ..pull("Show the gift note", "coderhelm/shop-42", false)
+        });
+    }
+    // #42 was pushed over and this one couldn't be rebuilt on it.
+    let repeated = stack::Dependency {
+        not_stacked: true,
+        unresolved: vec![],
+        ..looks
+    };
+    stack::note_pr(&gh, "fernway", "shop", 1, &repeated).await;
+    (r, gh)
+}
+
+/// The ready decision on that draft; its description afterwards.
+async fn decided(r: &Replay, gh: &crate::clients::github::GitHubClient) -> String {
+    use crate::passes::{ready, stack};
+    let ctx = ready::Ctx::new(&r.state, gh, TEAM, "fernway", "shop", 1);
+    Box::pin(ready::settle(&ctx)).await;
+    let now = r.git.lock().unwrap().pull.clone().unwrap();
+    let held = stack::hold(&now.body).is_some();
+    assert!(now.draft || !held, "held and marked ready: {}", now.body);
+    now.body
+}
+
+/// #42 as GitHub answers it.
+fn pull_42(state: &str, merged: bool, branch: &str) -> Option<Value> {
+    Some(json!({"number": 42, "state": state, "merged": merged, "head": {"ref": branch}}))
+}
+
+/// A pull request that repeats another one's commits is held while that one
+/// is open, can't be read, or has the branch this one is based on. Then the
+/// hold goes: with no word when the other merged, and with a line when it
+/// was closed, as its commits are then only here.
+#[test]
+fn a_hold_ends_with_the_pull_request_it_waits_for() {
+    use crate::passes::stack;
+    deep(|| async {
+        let line = "#42 was closed without merging; its commits are still in this pull request.";
+        for merged in [true, false] {
+            let (r, gh) = repeats_42(&[]).await;
+            for waits in [
+                None,
+                pull_42("open", false, "bo/labels"),
+                pull_42("closed", merged, "main"),
+            ] {
+                r.git.lock().unwrap().other = waits.clone();
+                let body = decided(&r, &gh).await;
+                assert!(stack::hold(&body).is_some(), "{waits:?}: {body}");
+            }
+            r.git.lock().unwrap().other = pull_42("closed", merged, "bo/labels");
+            let body = decided(&r, &gh).await;
+            assert_eq!(stack::hold(&body), None, "{merged}: {body}");
+            assert!(body.contains("The gift note."), "{body}");
+            assert_eq!(body.contains(line), !merged, "{body}");
+            assert!(!body.contains("## Repeats"), "{body}");
+        }
+    });
+}
+
+/// Files a person has to look at stay named, and hold the pull request,
+/// after the other one was pushed over and after it merged.
+#[test]
+fn files_to_look_at_hold_whatever_the_other_becomes() {
+    use crate::passes::stack;
+    deep(|| async {
+        let (r, gh) = repeats_42(&["src/cart/labels.ts"]).await;
+        for state in ["open", "closed"] {
+            r.git.lock().unwrap().other = pull_42(state, state == "closed", "bo/labels");
+            let body = decided(&r, &gh).await;
+            assert!(stack::hold(&body).is_some(), "{state}: {body}");
+            assert!(body.contains("- `src/cart/labels.ts`"), "{state}: {body}");
+        }
+    });
+}
+
+/// `m` again and again while its ticket's runs can't be read, up to the last
+/// try, which isn't made.
+async fn waited(r: &Replay, mut m: TicketMessage) -> TicketMessage {
+    r.aws.store.fail_index("runs", "ticket-index");
+    while common::model_retry::requeue_delay(m.model_retries).is_some() {
+        let before = r.aws.store.sent().len();
+        r.step(m).await;
+        assert!(r.git.lock().unwrap().said.is_empty(), "told before the end");
+        let sent = r.aws.store.sent();
+        let WorkerMessage::Ticket(next) = serde_json::from_str(&sent[before]).unwrap() else {
+            panic!("not the ticket: {}", sent[before]);
+        };
+        m = next;
+    }
+    m
+}
+
+/// A ticket that can't start hears why once, after the last try.
+#[test]
+fn a_ticket_that_never_starts_is_told_once() {
+    deep(|| async {
+        let r = Replay::new().await;
+        let last = waited(&r, issue(&r)).await;
+        r.step(last).await;
+        let said = r.git.lock().unwrap().said.clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        let why = "couldn't check whether somebody is working on this ticket's run";
+        assert!(said[0].contains(why), "{said:?}");
+    });
+}
+
+/// The ticket as a GitHub issue.
+fn issue(r: &Replay) -> TicketMessage {
+    TicketMessage {
+        source: TicketSource::Github,
+        ticket_id: "GH-7".into(),
+        issue_number: 7,
+        ..r.ticket(None)
+    }
+}
+
+/// The record its start left for a run that hasn't begun.
+fn queued(r: &Replay, body: &str) {
+    let fields = [
+        ("team_id", json!(TEAM)),
+        ("run_id", json!(r.run)),
+        ("status", json!("queued")),
+        ("ticket_body", json!(body)),
+    ];
+    r.aws.store.put_new("runs", &fields);
+}
+
+/// A task in somebody's own words is written nowhere else: its text is still
+/// there when it couldn't start.
+#[test]
+fn a_task_that_never_starts_keeps_its_text() {
+    deep(|| async {
+        let r = Replay::new().await;
+        let m = TicketMessage {
+            source: TicketSource::Task,
+            ..r.ticket(None)
+        };
+        queued(&r, &m.body);
+        let last = waited(&r, m.clone()).await;
+        r.step(last).await;
+        assert_eq!(r.row()["status"], json!("failed"), "{}", r.whole_story());
+        assert_eq!(r.row()["ticket_body"], json!(m.body));
+    });
+}
+
+/// Somebody cancelled it, or it runs already, while it waited: it stays so
+/// and its ticket hears nothing.
+#[test]
+fn a_run_that_went_on_meanwhile_is_not_failed() {
+    for status in ["cancelled", "running"] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            queued(&r, "Its text");
+            let last = waited(&r, issue(&r)).await;
+            let now = [("status", text(status))];
+            r.tables().set_run(TEAM, &r.run, &now).await.unwrap();
+            r.step(last).await;
+            assert_eq!(r.row()["status"], json!(status), "{}", r.whole_story());
+            assert_eq!(r.row()["ticket_body"], json!("Its text"));
+            assert!(r.git.lock().unwrap().said.is_empty(), "the ticket was told");
+        });
+    }
+}
+
+/// The person's run is under another id of the same ticket, so only the
+/// ticket's claim names it: no other run starts.
+#[test]
+fn a_run_under_another_id_of_the_ticket_holds_it_too() {
+    deep(|| async {
+        let (r, _) = starts_again(|_, _| {}).await;
+        let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+        let earlier = earlier.as_str().unwrap();
+        let theirs = [
+            ("ticket_id", text("GH-7")),
+            ("status", text("needs_input")),
+            ("local_state", text("taken_over")),
+        ];
+        r.tables().set_run(TEAM, earlier, &theirs).await.unwrap();
+        r.step(r.ticket(Some(ANA))).await;
+        assert_eq!(r.row(), Value::Null, "a run started beside them");
+        let row = r.aws.store.rows("runs").remove(0);
+        assert_eq!(row["status"], json!("needs_input"));
+        let notes = row["progress_notes"].to_string();
+        assert!(notes.contains("no second run was started"), "{notes}");
+    });
+}
+
+/// A run that can't start after it took the ticket gives it back.
+#[test]
+fn a_run_that_starts_later_keeps_no_claim() {
+    deep(|| async {
+        let (r, _) = starts_again(|_, _| {}).await;
+        let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+        let earlier = earlier.as_str().unwrap().to_string();
+        let waits = [("status", text("needs_input"))];
+        r.tables().set_run(TEAM, &earlier, &waits).await.unwrap();
+        let held = r.aws.store.stop_update(&r.run);
+        let (tables, store) = (r.tables(), r.aws.store.clone());
+        let run = r.run.clone();
+        let taken = async {
+            held.came.notified().await;
+            let taken = [("local_state", text("taken_over"))];
+            tables.set_run(TEAM, &earlier, &taken).await.unwrap();
+            store.fail_reads("runs", TEAM);
+            held.go.notify_one();
+        };
+        let m = WorkerMessage::Ticket(r.ticket(Some(ANA)));
+        let ((done, aws), ()) = tokio::join!(r.delivered(&m), taken);
+        let again = format!("\"new_run_id\":\"{run}\"");
+        let sent = aws.store.sent();
+        assert!(done && sent.iter().any(|m| m.contains(&again)), "{sent:?}");
+        let holds = aws.store.rows("teams");
+        assert!(holds.iter().all(|t| t["run_id"] != json!(run)), "{holds:?}");
     });
 }
