@@ -6240,6 +6240,10 @@
           "message": {
             "type": "string",
             "description": "One sentence for the person."
+          },
+          "question": {
+            "type": "string",
+            "description": "It was refused to ask the person something, said in `notes`. Giving\nit back again with this in [`HandedPost::answers`] is their yes."
           }
         }
       },
@@ -6300,6 +6304,13 @@
           "note": {
             "type": "string",
             "description": "What the person says goes on with the run, in their words."
+          },
+          "answers": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The question this give-back answers ([`HandedAnswer::question`]):\nthe person was asked, and it goes on all the same. Empty when nothing\nwas asked. Absent from an older runner, whose next give-back after a\nquestion is the answer."
           }
         }
       },

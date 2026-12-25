@@ -25,7 +25,7 @@ use runner_api::run::{Brief, RoundKind};
 use runner_api::upload::{GateNote, Verdict};
 use runner_api::ErrorCode;
 
-use super::handed::{not_taken, over, plain_ref, resume, several, NotOn};
+use super::handed::{not_taken, not_taken_yet, over, plain_ref, resume, several, NotOn};
 use super::runner::Caller;
 use super::{fail, ok, tables, unavailable};
 use crate::AppState;
@@ -445,6 +445,7 @@ fn taken(branch: &str) -> Response {
         verdict: Verdict::Accepted,
         notes: Vec::new(),
         message: format!("CoderHelm goes on from your work on `{branch}`."),
+        question: String::new(),
     })
 }
 
@@ -539,14 +540,14 @@ pub(super) async fn give_back(
     }
     match super::kept::ask_first(state, team, rec, item, req, &branch).await {
         Ok(None) => {}
-        Ok(Some(ask)) => {
+        Ok(Some((ask, mark))) => {
             let note = GateNote {
                 code: "kept_work".into(),
                 path: String::new(),
                 line: 0,
                 message: ask.clone(),
             };
-            return not_taken(state, team, rec, &ask, vec![note]).await;
+            return not_taken_yet(state, team, rec, &ask, vec![note], mark).await;
         }
         Err(e) => return unavailable("Kept work not read for a give-back", e),
     }

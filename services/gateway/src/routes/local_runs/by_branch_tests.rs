@@ -964,7 +964,7 @@ async fn half_done_work_a_copy_lacks_is_asked_about_before_it_is_left_out() {
 #[tokio::test]
 async fn a_copy_made_from_the_branch_starts_with_the_half_done_work() {
     let o = Own::coding("BYB41").await;
-    o.f.store.set_puts_kept(true);
+    o.f.store.set_puts_kept(fake_aws::Puts::Yes);
     let key = half_done(&o).await;
     let tok = taken_elsewhere(&o).await;
     let asked = o.f.store.asked_to_put();
@@ -997,7 +997,7 @@ async fn the_rounds_own_copy_has_the_half_done_work() {
     assert_eq!(o.f.store.asked_to_put().len(), 1);
     let head = gh.push(&o.branch, "", "Add the tax");
     // It can be put on a branch of its own by now.
-    o.f.store.set_puts_kept(true);
+    o.f.store.set_puts_kept(fake_aws::Puts::Yes);
     let v = o.stays(o.pushed(&head), StatusCode::OK).await;
     let aside = format!("{}-half-done", o.branch);
     assert!(v.to_string().contains(&aside), "{v}");
@@ -1017,4 +1017,79 @@ async fn a_yes_counts_only_for_its_own_takeover() {
     let run = run_item(&o.state, o.run).await;
     assert_eq!(run[given::KEPT_TOLD], "", "{run}");
     assert_eq!(run[given::KEPT_LEFT_OUT], "", "{run}");
+}
+
+/// An app that knows the question answers it by its mark: an answer that got
+/// lost on its way there isn't a yes.
+#[tokio::test]
+async fn a_question_nobody_saw_is_asked_again() {
+    let o = Own::coding("BYB45").await;
+    half_done(&o).await;
+    let tok = taken_elsewhere(&o).await;
+    let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+    let give = |answers: &str| {
+        let p = HandedPost {
+            answers: Some(answers.into()),
+            ..o.pushed(&head)
+        };
+        send(&o.state, &tok, o.run, p)
+    };
+    let (_, first) = give("").await;
+    let mark = first["question"].as_str().unwrap().to_string();
+    assert!(!mark.is_empty(), "{first}");
+    for not_it in ["", "another"] {
+        let (_, v) = give(not_it).await;
+        assert_eq!(v["verdict"], "refused", "{v}");
+        assert_eq!(v["question"], json!(mark), "the same question: {v}");
+    }
+    let (_, v) = give(&mark).await;
+    assert_eq!(v["verdict"], "accepted", "{v}");
+    assert_eq!(o.started(), 1);
+}
+
+/// The first machine only sleeps: its copy has the work, so nothing is put on
+/// the branch for the other one, and nothing goes back from there.
+#[tokio::test]
+async fn a_machine_that_sleeps_keeps_its_copy_and_the_half_done_work() {
+    let o = Own::coding("BYB46").await;
+    o.f.store.set_puts_kept(fake_aws::Puts::Yes);
+    let key = half_done(&o).await;
+    let past = AttributeValue::N("1".into());
+    let sets = [("lease_until", past)];
+    tables(&o.state).set_run(TEAM, o.run, &sets).await.unwrap();
+    let (tok, _, _) = enrol(&o.state, "Priya's old laptop").await;
+    let v = o.take_making(&tok, Some(true)).await;
+    assert_eq!(v["no_push"]["code"], "other_machine", "{v}");
+    let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+    let (_, v) = send(&o.state, &tok, o.run, o.pushed(&head)).await;
+    assert_eq!(v["verdict"], "refused", "{v}");
+    assert!(o.f.store.asked_to_put().is_empty());
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_handed_device"], json!(o.device), "{run}");
+    assert_eq!(run["local_checkpoint"], json!(key), "{run}");
+    // It woke up, and gives its own copy back.
+    o.accepted(o.pushed(&head)).await;
+}
+
+/// The worker is busy, or ends halfway: the person gets the run and their
+/// copy all the same, soon, and is asked when they give it back.
+#[tokio::test]
+async fn a_worker_that_does_not_come_holds_nobody_up() {
+    for (run, puts) in [
+        ("BYB47", fake_aws::Puts::Late),
+        ("BYB48", fake_aws::Puts::Dies),
+    ] {
+        let o = Own::coding(run).await;
+        o.f.store.set_puts_kept(puts);
+        let key = half_done(&o).await;
+        let from = std::time::Instant::now();
+        let tok = taken_elsewhere(&o).await;
+        assert!(from.elapsed().as_secs() < 10, "{puts:?}");
+        let row = run_item(&o.state, o.run).await;
+        assert_eq!(row["local_checkpoint"], json!(key), "{puts:?}: {row}");
+        let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+        let (_, v) = send(&o.state, &tok, o.run, o.pushed(&head)).await;
+        assert_eq!(v["notes"][0]["code"], "kept_work", "{puts:?}: {v}");
+        assert!(!v.to_string().contains("half-done`"), "not there: {v}");
+    }
 }

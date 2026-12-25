@@ -114,6 +114,7 @@ pub(super) fn post(kind: HandedKind, path: &str, body: &str) -> HandedPost {
         commits,
         pushed: None,
         note: String::new(),
+        answers: None,
     }
 }
 
@@ -599,6 +600,7 @@ pub(super) fn nothing() -> HandedPost {
         commits: Vec::new(),
         pushed: None,
         note: String::new(),
+        answers: None,
     }
 }
 

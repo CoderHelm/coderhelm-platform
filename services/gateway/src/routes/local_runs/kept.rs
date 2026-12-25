@@ -22,8 +22,9 @@ use crate::AppState;
 
 type Item = HashMap<String, AttributeValue>;
 
-/// How long a person waits at most for the work to be put on a branch.
-const PUT_WITHIN: Duration = Duration::from_secs(12);
+/// How long a person waits at most for the work to be put on a branch. A
+/// worker that comes later still puts it there, and their push joins it.
+const PUT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 12 });
 /// The files named in a question.
 const NAMED: usize = 3;
 
@@ -122,8 +123,9 @@ fn in_the_copy(rec: &RunRecord, item: &Item, kept: &str, base: &str, post: &Hand
 }
 
 /// What to ask before the run goes on from `branch`, when something is kept
-/// that the copy was made without. Asked once in a takeover: the give-back
-/// after it is the yes.
+/// that the copy was made without: the question, and its mark. The yes is a
+/// give-back that names the mark; from a runner that knows none, the next one
+/// in the same takeover.
 pub(super) async fn ask_first(
     state: &AppState,
     team: &str,
@@ -131,11 +133,14 @@ pub(super) async fn ask_first(
     item: &Item,
     post: &HandedPost,
     branch: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, String)>, String> {
     let Some(kept) = key(item, team, rec) else {
         return Ok(None);
     };
-    if text(item, KEPT_TOLD) == kept {
+    // The takeover it was asked in, and what about.
+    let what = kept.rsplit('/').next().unwrap_or(kept);
+    let mark = format!("{} {what}", text(item, "local_taken_over_at"));
+    if text(item, KEPT_TOLD) == kept && post.answers.as_ref().is_none_or(|a| *a == mark) {
         return Ok(None);
     }
     let t = tables(state);
@@ -156,7 +161,8 @@ pub(super) async fn ask_first(
     let there = plain_ref(&aside) && put(state, team, &rec.run_id, kept, &aside, false).await;
     t.set_run(team, &rec.run_id, &[(KEPT_TOLD, s(kept))])
         .await?;
-    Ok(Some(question(&files, there.then_some(aside.as_str()))))
+    let ask = question(&files, there.then_some(aside.as_str()));
+    Ok(Some((ask, mark)))
 }
 
 fn question(files: &[&str], aside: Option<&str>) -> String {

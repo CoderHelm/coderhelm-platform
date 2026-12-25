@@ -1803,6 +1803,7 @@ pub fn give(
         commits: Vec::new(),
         pushed,
         note: note.trim().chars().take(NOTE_MAX).collect(),
+        answers: Some(h.question.clone()),
     };
     let there = if bare {
         String::new()
@@ -1833,6 +1834,10 @@ pub fn give(
         }
         // Anything but a yes: the run stays with the person.
         Ok(a) => {
+            if h.question != a.question {
+                h.question.clone_from(&a.question);
+                handover::save(h);
+            }
             let why: Vec<String> = a.notes.iter().map(|n| sentence(&n.message)).collect();
             let why = if why.is_empty() {
                 sentence(&a.message)

@@ -294,6 +294,19 @@ pub(super) async fn not_taken(
     page: &str,
     notes: Vec<GateNote>,
 ) -> Response {
+    not_taken_yet(state, team, rec, page, notes, String::new()).await
+}
+
+/// The same, to ask the person something first: `question` marks it
+/// (`HandedAnswer::question`).
+pub(super) async fn not_taken_yet(
+    state: &AppState,
+    team: &str,
+    rec: &RunRecord,
+    page: &str,
+    notes: Vec<GateNote>,
+    question: String,
+) -> Response {
     let run = &rec.run_id;
     if !field(state, team, run, ASKED).await.is_empty() {
         crate::routes::ticket_comments::note(state, team, run, page).await;
@@ -305,6 +318,7 @@ pub(super) async fn not_taken(
         verdict: Verdict::Refused,
         notes,
         message: "CoderHelm didn't take the copy; nothing changed on the run.".into(),
+        question,
     })
 }
 
@@ -491,6 +505,7 @@ pub async fn handed(
                 verdict: Verdict::Refused,
                 notes: outcome.notes,
                 message: "CoderHelm didn't take the copy; nothing changed on the run.".into(),
+                question: String::new(),
             });
         }
         let name = match req.kind {
@@ -533,6 +548,7 @@ pub async fn handed(
                 verdict: Verdict::Accepted,
                 notes: Vec::new(),
                 message: "CoderHelm has the work so far; the copy is yours.".into(),
+                question: String::new(),
             })
         }
         HandedKind::GiveBack | HandedKind::Stays => {
@@ -600,6 +616,7 @@ async fn give_back_unchanged(
             verdict: Verdict::Accepted,
             notes: Vec::new(),
             message,
+            question: String::new(),
         }),
         Err(NotOn::Updating) => {
             let why = super::by_branch::UPDATING;

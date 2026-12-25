@@ -82,6 +82,10 @@ pub struct Handed {
     /// What is nowhere but in this copy, once that kept it past its time.
     #[serde(default)]
     pub held: String,
+    /// What CoderHelm asked when it was given back, once the person was
+    /// shown that: giving it back again answers it.
+    #[serde(default)]
+    pub question: String,
     /// When it was given back.
     #[serde(default)]
     pub given_at: String,
@@ -662,6 +666,7 @@ pub fn post_for(h: &Handed, kind: HandedKind, message: &str) -> Result<HandedPos
         commits,
         pushed: None,
         note: String::new(),
+        answers: None,
     };
     Ok(p)
 }
@@ -957,6 +962,7 @@ pub(crate) fn give_back_asked(api: &Api, dev: &str, run_id: &str) -> (String, St
         commits: Vec::new(),
         pushed: None,
         note: why.clone(),
+        answers: None,
     };
     let r: Result<HandedAnswer, ApiError> = api.call(dev, &path_of(run_id, "handed"), &post);
     let code = r.err().map_or_else(|| "told".to_string(), |e| e.code());

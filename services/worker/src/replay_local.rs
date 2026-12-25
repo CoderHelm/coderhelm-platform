@@ -2084,12 +2084,39 @@ fn kept_work_goes_on_the_branch_a_copy_is_made_from() {
         };
         let aside = format!("{branch}-half-done");
         let read = |b: &str| r.git.lock().unwrap().read(b, summary);
+        // A teammate pushed another change of the same lines meanwhile: theirs
+        // stays, the work is still kept, and it can go beside it.
+        let clean = r
+            .git
+            .lock()
+            .unwrap()
+            .refs
+            .get(&format!("heads/{branch}"))
+            .cloned();
+        let theirs = "export const summary = () => \"theirs\";\n";
+        r.git
+            .lock()
+            .unwrap()
+            .somebody_writes(&branch, summary, theirs);
+        let clash = tick::put_kept(&r.state, &ask(branch.clone(), true)).await;
+        assert_ne!(clash, Ok(true), "{}", r.story());
+        assert_eq!(read(&branch).as_deref(), Some(theirs));
+        assert_eq!(r.row()["local_checkpoint"], json!(key), "still kept");
         assert_eq!(
             tick::put_kept(&r.state, &ask(aside.clone(), false)).await,
             Ok(true)
         );
         assert_eq!(read(&aside).as_deref(), Some(NOTED));
         assert_eq!(r.row()["local_checkpoint"], json!(key), "still kept");
+        // Without that change it goes on the run's own.
+        {
+            let mut g = r.git.lock().unwrap();
+            let name = format!("heads/{branch}");
+            match clean {
+                Some(at) => g.refs.insert(name, at),
+                None => g.refs.remove(&name),
+            };
+        }
 
         assert_eq!(
             tick::put_kept(&r.state, &ask(branch.clone(), true)).await,

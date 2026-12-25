@@ -41,6 +41,18 @@ pub struct User {
     pub mfa: bool,
 }
 
+/// What the worker does when it is asked to put kept work on a branch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Puts {
+    #[default]
+    No,
+    Yes,
+    /// It is busy, and answers when nobody waits any more.
+    Late,
+    /// It ends before it is done.
+    Dies,
+}
+
 #[derive(Default)]
 pub struct Store {
     tables: Mutex<HashMap<String, Vec<Obj>>>,
@@ -81,7 +93,7 @@ pub struct Store {
     worker_takes: Mutex<Vec<String>>,
     /// Whether the worker puts kept work on a branch, and what it was asked
     /// to put (`set_puts_kept`, `asked_to_put`).
-    puts_kept: Mutex<(bool, Vec<Value>)>,
+    puts_kept: Mutex<(Puts, Vec<Value>)>,
     /// The next update that writes this string waits here (`stop_update`).
     stopped: Mutex<Option<(String, Arc<Stopped>)>>,
     /// The next update that writes this string is done, and answered with an
@@ -137,8 +149,8 @@ impl Store {
         self.hold_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Whether the worker puts kept work on a branch, from now on.
-    pub fn set_puts_kept(&self, puts: bool) {
+    /// What the worker does with kept work, from now on.
+    pub fn set_puts_kept(&self, puts: Puts) {
         self.puts_kept.lock().unwrap().0 = puts;
     }
 
@@ -607,9 +619,24 @@ async fn handle(
     if path.contains("/functions/") && path.ends_with("/invocations") {
         let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if let Some(ask) = req.get(common::local_runs::given::PUT_KEPT) {
-            let mut kept = store.puts_kept.lock().unwrap();
-            kept.1.push(ask.clone());
-            return (StatusCode::OK, json!({ "on": kept.0 }).to_string()).into_response();
+            let puts = {
+                let mut kept = store.puts_kept.lock().unwrap();
+                kept.1.push(ask.clone());
+                kept.0
+            };
+            let on = |on: bool| (StatusCode::OK, json!({ "on": on }).to_string());
+            return match puts {
+                Puts::No => on(false).into_response(),
+                Puts::Yes => on(true).into_response(),
+                Puts::Late => {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    on(true).into_response()
+                }
+                Puts::Dies => {
+                    let died = [("x-amz-function-error", "Unhandled")];
+                    (StatusCode::OK, died, json!({ "on": true }).to_string()).into_response()
+                }
+            };
         }
         let takes = store.worker_takes.lock().unwrap().clone();
         let body = json!({"ok": true, "takes": takes}).to_string();
