@@ -1155,7 +1155,7 @@ async fn take_as_read(
             return Ok(conflict("Someone else took this run over."));
         }
         if super::handed::over(&rec.status) {
-            return Ok(conflict("This run has ended. Its branch is yours to use."));
+            return Ok(conflict(super::handed::over_words(&rec.status)));
         }
         // Theirs since the press was read, without the page's ask in it.
         if on.open.is_some() {

@@ -927,6 +927,19 @@ fn a_tickets_runs_say_where_it_stands() {
         standing(&[newer, run(&mine)], PRIYA, now).state,
         TicketState::WithYou
     );
+    // One that gave way never started: the ticket stands where the run that
+    // had it stands. One that went on in a later run is no such run.
+    let asks = [("run_id", "R1"), ("status", "needs_input")];
+    let gave_way = |to| run(&[("run_id", "R2"), ("status", "retried"), ("retried_as", to)]);
+    for (old, stands) in [
+        (run(&pr), TicketState::PullRequest),
+        (run(&asks), TicketState::NeedsAnswer),
+    ] {
+        let at = standing(&[old.clone(), gave_way("R1")], PRIYA, now);
+        assert_eq!((at.state, at.run_id.as_str()), (stands, "R1"));
+        let at = standing(&[old, gave_way("R3")], PRIYA, now);
+        assert_eq!(at.state, TicketState::Ready);
+    }
 }
 
 #[test]

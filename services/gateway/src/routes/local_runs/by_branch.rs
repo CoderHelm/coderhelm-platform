@@ -25,7 +25,7 @@ use runner_api::run::{Brief, RoundKind};
 use runner_api::upload::{GateNote, Verdict};
 use runner_api::ErrorCode;
 
-use super::handed::{not_taken, over, plain_ref, resume, several, NotOn};
+use super::handed::{not_taken, nothing_to_give, over, plain_ref, resume, several, NotOn};
 use super::runner::Caller;
 use super::{fail, ok, tables, unavailable};
 use crate::AppState;
@@ -523,7 +523,7 @@ pub(super) async fn give_back(
         not_taken(state, team, rec, &why, vec![note]).await
     };
     if over(&rec.status) {
-        return refuse("This run has ended, so there is nothing to give back. Nothing was removed: your work is still in the copy.".into()).await;
+        return refuse(nothing_to_give(&rec.status, &c.device)).await;
     }
     let sha = |v: &str| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit());
     if !req.commits.is_empty() || !sha(&pushed.head) {
