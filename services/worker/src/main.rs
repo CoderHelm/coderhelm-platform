@@ -238,7 +238,7 @@ async fn handle_event(
         // The updater's check before it applies a release: one test call
         // per model, through the install's provider.
         let req: passes::model_check::Request = serde_json::from_value(req.clone())?;
-        let call = passes::model_check::run(&state, req);
+        let call = Box::pin(passes::model_check::run(&state, req));
         Ok(common::usage::with_feature(common::usage::feature::UPKEEP, call).await)
     } else if let Some(req) = payload.get("render_email") {
         // The updater's "What's new" email, written here so it looks like
@@ -264,26 +264,29 @@ async fn handle_event(
         // A knowledge base file the browser finished uploading (called
         // asynchronously by the gateway).
         let req: passes::knowledge::IngestRequest = serde_json::from_value(req.clone())?;
-        let call = passes::knowledge::ingest(&state, req);
+        let call = Box::pin(passes::knowledge::ingest(&state, req));
         Ok(common::usage::with_feature(common::usage::feature::EMBEDDING, call).await)
     } else if let Some(req) = payload.get("knowledge_sync") {
         // One knowledge source to sync now ("Sync now", a new source, a
         // provider's webhook; called asynchronously by the gateway).
         let req: common::knowledge::sources::SyncMessage = serde_json::from_value(req.clone())?;
-        let call = passes::knowledge_sync::sync(&state, &req);
+        let call = Box::pin(passes::knowledge_sync::sync(&state, &req));
         Ok(common::usage::with_feature(common::usage::feature::EMBEDDING, call).await)
     } else if let Some(req) = payload.get("bedrock_sync") {
         // Copy a team's chosen knowledge bases into Bedrock now (saving the
         // settings, "Sync now"; called asynchronously by the gateway).
         let req: common::knowledge::bedrock_sync::SyncMessage =
             serde_json::from_value(req.clone())?;
-        let call = passes::bedrock_sync::sync(&state, &req.team_id);
+        let call = Box::pin(passes::bedrock_sync::sync(&state, &req.team_id));
         Ok(common::usage::with_feature(common::usage::feature::EMBEDDING, call).await)
     } else {
         let sqs: SqsEvent = serde_json::from_value(payload)?;
-        handle_sqs(Arc::clone(&state), LambdaEvent::new(sqs, context))
-            .await
-            .map(|_| serde_json::Value::Null)
+        Box::pin(handle_sqs(
+            Arc::clone(&state),
+            LambdaEvent::new(sqs, context),
+        ))
+        .await
+        .map(|_| serde_json::Value::Null)
     };
     // What this event spent of each installation's GitHub budget, by caller.
     clients::github_budget::flush(&state).await;
@@ -307,6 +310,8 @@ async fn health(
     Ok(serde_json::json!({
         "ok": true,
         "version": std::env::var("CODERHELM_VERSION").ok(),
+        // What a gateway of another version asks before it relies on it.
+        "takes": [common::local_runs::given::TAKES],
     }))
 }
 
@@ -381,7 +386,7 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
         let feature = message.usage_feature();
         let ceiling_ref = serde_json::from_value::<models::WorkerMessage>(raw.clone())?;
         let subject = message.usage_subject();
-        let (_, stopped) = agent::policy::watch_stops(common::usage::with_feature(
+        let handled = Box::pin(agent::policy::watch_stops(common::usage::with_feature(
             feature,
             common::usage::with_subject(
                 subject,
@@ -391,8 +396,8 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
                     Box::pin(handle_message(Arc::clone(&state), message)),
                 ),
             ),
-        ))
-        .await;
+        )));
+        let ((_, stopped), again) = passes::comes_back::watched(handled).await;
         if let Some(step) = &admitted.step {
             passes::github_admission::release(&state, step).await;
         }
@@ -415,6 +420,11 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
                 again["continuation_run_id"] = serde_json::json!(run_id);
             }
             common::agent_policy::pause::keep(&*store, &team, &label, &run_id, &again).await;
+        }
+        // Not handled, and nothing else holds it: a failed event is what
+        // makes SQS deliver it again (`passes::comes_back`).
+        if again {
+            return Err("a message wasn't handled and comes again".into());
         }
     }
 
@@ -525,7 +535,10 @@ async fn handle_kept(state: Arc<WorkerState>, message: models::WorkerMessage) {
         Scope::Over => {}
         // Never run as if the pull request were CoderHelm's own.
         Scope::Unread => {
-            pr_care::queue(&state, &message, 60).await;
+            if !pr_care::queue(&state, &message, 60).await {
+                let e = passes::comes_back::NotKept::new("a round couldn't be kept for later");
+                warn!(error = %e, "The message comes again");
+            }
         }
         Scope::On(kept) => {
             clients::kept::scoped(
@@ -623,6 +636,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // read now, never left for the next event.
             passes::ticket_comments::after_round(&state, &team_id, &run_id).await;
             if let Err(e) = round {
+                if passes::comes_back::asked() {
+                    warn!(run_id, error = %e, "The message comes again");
+                    return;
+                }
                 // The run guard fired: it waits on a person, one way.
                 if passes::run_guard::settle_open_pr(&state, &team_id, &run_id).await {
                     return;
@@ -831,6 +848,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             passes::plan_continue::after_step(&state, &team_id, &started).await;
             passes::ticket_comments::after_round(&state, &team_id, &run_id).await;
             if let Err(e) = resumed {
+                if passes::comes_back::asked() {
+                    warn!(run_id, error = %e, "The message comes again");
+                    return;
+                }
                 // GitHub refusing for a while (its hourly limit, a 5xx, no
                 // answer) is never how a resume ends: the run waits for the
                 // reset as it stands and goes on by itself.

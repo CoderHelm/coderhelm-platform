@@ -572,6 +572,55 @@
       }
     },
     "/api/runner/runs/{run_id}/takeover": {
+      "get": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`GET /api/runner/runs/{run_id}/takeover`.",
+        "operationId": "runner_whose",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "Runner"
@@ -588,6 +637,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TakeoverPost"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "",
@@ -5990,6 +6049,21 @@
               "$ref": "#/components/schemas/UploadCommit"
             },
             "description": "Empty for a give-back with nothing changed: the run goes on from\nits branch as it is."
+          },
+          "pushed": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Pushed",
+                "description": "A give-back whose work is already on the run's branch; `commits` is\nempty then. Only after a takeover answered with `push_to`."
+              }
+            ]
+          },
+          "note": {
+            "type": "string",
+            "description": "What the person says goes on with the run, in their words."
           }
         }
       },
@@ -7946,6 +8020,24 @@
           }
         }
       },
+      "NoPush": {
+        "type": "object",
+        "description": "Why a taken-over run has no branch to give it back by.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`planning`, `several_repositories`, `no_ticket`, `no_branch`,\n`other_machine`, `updating` or `unknown`. With the last two, asking\nagain later can answer a branch. A newer server may send others."
+          },
+          "message": {
+            "type": "string",
+            "description": "The same in a sentence, for the person."
+          }
+        }
+      },
       "Note": {
         "type": "object",
         "description": "One progress line.",
@@ -9788,6 +9880,29 @@
           "label": {
             "type": "string",
             "description": "What the settings page names it (\"iPhone, Safari\")."
+          }
+        }
+      },
+      "Pushed": {
+        "type": "object",
+        "description": "What the person pushed to the run's branch before giving it back.",
+        "required": [
+          "repo",
+          "branch",
+          "head"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "branch": {
+            "type": "string",
+            "description": "The branch [`TakeoverAnswer::push_to`] named."
+          },
+          "head": {
+            "type": "string",
+            "description": "The full id of the last commit pushed, read back from GitHub."
           }
         }
       },
@@ -12712,6 +12827,27 @@
           "base_sha": {
             "type": "string"
           },
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The run's round, for [`HandedPost::round`] of a copy made now.",
+            "minimum": 0
+          },
+          "push_to": {
+            "type": "string",
+            "description": "The branch the person's work goes on before a give-back\n([`HandedPost::pushed`]). Empty: this run can't be given back that\nway ([`Self::no_push`] says why), and with changes it stays with the\nperson."
+          },
+          "no_push": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoPush",
+                "description": "Why `push_to` is empty; absent when it names a branch, and from an\nolder server."
+              }
+            ]
+          },
           "was_writing": {
             "type": "boolean",
             "description": "A round was writing: its machine stops at its next heartbeat."
@@ -12722,6 +12858,49 @@
           },
           "message": {
             "type": "string"
+          }
+        }
+      },
+      "TakeoverPost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/takeover`. Sent without a body it reads\nas this with nothing set.",
+        "properties": {
+          "keeps_copy": {
+            "type": "boolean",
+            "description": "This machine makes a copy for the person when no other keeps one.\nThe run page's give-back then asks this machine for it."
+          }
+        }
+      },
+      "TakeoverStatus": {
+        "type": "object",
+        "description": "`GET /api/runner/runs/{run_id}/takeover`: whose a run is now. Asking\nchanges nothing. A server that has no such route answers 404 or 405.",
+        "required": [
+          "whose",
+          "message"
+        ],
+        "properties": {
+          "whose": {
+            "type": "string",
+            "description": "`yours`: the machine's person has it. `given_back`: they had it, and\nit went on. `someone_else`: another person has it. `ended`: nothing\ngoes on with it. `not_taken`: nobody has it. Read any other word as\nnot yours."
+          },
+          "push_to": {
+            "type": "string",
+            "description": "As [`TakeoverAnswer::push_to`]; only while it is `yours`."
+          },
+          "no_push": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoPush",
+                "description": "As [`TakeoverAnswer::no_push`]; only while it is `yours`."
+              }
+            ]
+          },
+          "message": {
+            "type": "string",
+            "description": "One sentence for the person."
           }
         }
       },

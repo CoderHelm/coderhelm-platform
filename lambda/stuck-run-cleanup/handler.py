@@ -546,6 +546,86 @@ def _epoch(value):
         return 0
 
 
+# A run its person gave back with their work on its branch: the branch is
+# kept on the run (`local_given_branch`, services/common/src/local_runs/given.rs)
+# until the worker went on from it. The message that starts it is sent again
+# when nothing happened for this long; one sent twice starts the run once.
+GIVEN_QUIET_SECONDS = 10 * 60
+GIVEN_MAX_SENDS = 36
+
+
+def _send_given_back(run):
+    _queue().send_message(
+        QueueUrl=TICKET_QUEUE_URL,
+        MessageBody=json.dumps(
+            {
+                "type": "LocalTick",
+                "team_id": run["team_id"],
+                "run_id": run["run_id"],
+                "round": _epoch(run.get("local_round")),
+                "tick": {"what": "given_back"},
+            }
+        ),
+    )
+
+
+def release_waiting(run):
+    """A given-back run was ended here: the worker looks at what was said
+    while its person had it."""
+    if not run.get("local_given_branch") or not TICKET_QUEUE_URL:
+        return
+    try:
+        _send_given_back(run)
+    except Exception as e:
+        logger.error(f"Run {run['run_id']}: what waited for it wasn't sent: {e}")
+
+
+def given_back_again(runs_table, run, now):
+    """True while a given-back run still has to go on from its branch: the
+    sweep sends it again and never ends it. False when there is no such
+    branch, or once it was sent often enough."""
+    branch = run.get("local_given_branch") or ""
+    if not branch or run.get("status") not in SWEPT_STATUSES or run.get("local_state") == "taken_over":
+        return False
+    if step_queued(run, now):
+        # Its next step waits in the queue.
+        return True
+    ts = int(now.timestamp())
+    if ts < _epoch(run.get("local_given_sent_at")) + GIVEN_QUIET_SECONDS:
+        return True
+    if _epoch(run.get("local_given_sends")) >= GIVEN_MAX_SENDS or not TICKET_QUEUE_URL:
+        return False
+    try:
+        runs_table.update_item(
+            Key={"team_id": run["team_id"], "run_id": run["run_id"]},
+            UpdateExpression="SET local_given_sent_at = :now ADD local_given_sends :one",
+            ConditionExpression="local_given_branch = :branch AND #s = :status",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":now": ts, ":one": 1, ":branch": branch, ":status": run["status"],
+            },
+        )
+        _send_given_back(run)
+        logger.info(f"Run {run['run_id']}: given back, and told to go on again")
+    except _db().meta.client.exceptions.ConditionalCheckFailedException:
+        logger.info(f"Run {run['run_id']}: it went on from its branch")
+    except Exception as e:
+        logger.error(f"Given-back run {run['run_id']} not sent again: {e}")
+    return True
+
+
+def given_back_ending(run):
+    """Why a given-back run that never went on ends, with where the work is.
+    Empty for any other run."""
+    branch = run.get("local_given_branch") or ""
+    if not branch or run.get("local_state") == "taken_over":
+        return ""
+    return (
+        f"CoderHelm couldn't go on after you gave this run back. Your work is on `{branch}`; "
+        "nothing was removed."
+    )
+
+
 def local_wait(run, now):
     """True while a run on a person's machine legitimately waits: within its
     fallback time or hold, or under a live lease (plus grace), or waiting
@@ -764,6 +844,7 @@ def _hand_off_over_ceiling(runs_table, run, code, what, now):
             ExpressionAttributeValues=values,
             ConditionExpression="#s = :orig",
         )
+        release_waiting(run)
         return True
     except _db().meta.client.exceptions.ConditionalCheckFailedException:
         logger.info(f"Run {run_id} already resolved (race condition)")
@@ -823,6 +904,7 @@ def handler(event, context):
             "step_queued_at, plan_owed, ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, ceil_day, ceil_day_tokens, ceil_limit_run, ceil_limit_day, "
             "#round, pr_number, pr_url, error_message, #q, #w, #r, #oc, #notes, "
             "executor, local_state, lease_until, local_fallback_at, "
+            "local_round, local_given_branch, local_given_sent_at, local_given_sends, "
             + ", ".join(WAIT_FIELDS)
         ),
     }
@@ -845,6 +927,9 @@ def handler(event, context):
                 if done:
                     waiting[done] += 1
                 continue
+            if item.get("local_state") == "taken_over":
+                # Its person has it, for as long as they need.
+                continue
             cutoff = running_cutoff if status == "running" else awaiting_cutoff
             # First, whatever else is true of the run: its ceiling isn't a
             # question of how long ago it last moved.
@@ -852,6 +937,9 @@ def handler(event, context):
             if over:
                 if _hand_off_over_ceiling(runs_table, item, over[0], over[1], now):
                     over_count += 1
+                continue
+            if given_back_again(runs_table, item, now):
+                # Its person's work is on its branch, and it goes on from there.
                 continue
             if local_wait(item, now):
                 # A person's machine has it, or it waits for one: the
@@ -943,7 +1031,8 @@ def handler(event, context):
                     ":run_ending": run_ending(
                         "done", "pr", "completed", f"pull request {run.get('pr_url') or run.get('pr_number')}"
                     ),
-                    ":err": "CI did not conclude within 26h — finalized for human review (auto-cleanup)",
+                    ":err": given_back_ending(run)
+                    or "CI did not conclude within 26h — finalized for human review (auto-cleanup)",
                 }
             )
         else:
@@ -956,9 +1045,9 @@ def handler(event, context):
                     ":new": "failed",
                     ":sri": f"failed#{run_id}",
                     ":run_ending": run_ending(
-                        "stopped", "error:transient", "failed", failure_message(pass_name)
+                        "stopped", "error:transient", "failed", given_back_ending(run) or failure_message(pass_name)
                     ),
-                    ":err": failure_message(pass_name),
+                    ":err": given_back_ending(run) or failure_message(pass_name),
                     ":pass": pass_name or BEFORE_FIRST_PASS,
                 }
             )
@@ -974,6 +1063,7 @@ def handler(event, context):
                 ConditionExpression="#s = :orig",
             )
             failed_count += 1
+            release_waiting(run)
         except _db().meta.client.exceptions.ConditionalCheckFailedException:
             logger.info(f"Run {run_id} already resolved (race condition)")
         except Exception as e:

@@ -627,8 +627,8 @@ pub async fn branch_missing(github: &GitHubClient, owner: &str, repo: &str, bran
 /// doesn't have.
 pub fn stale_checkpoint_note(branch: &str, owner: &str, repo: &str) -> String {
     format!(
-        "The checkpoint names `{branch}`, a branch that isn't in {owner}/{repo} (another \
-         repository's, or never pushed): the pass starts again from the plan on this \
+        "The checkpoint names `{branch}`, a branch that isn't in {owner}/{repo} (deleted, \
+         another repository's, or never pushed): the pass starts again from the plan on this \
          repository's own branch"
     )
 }

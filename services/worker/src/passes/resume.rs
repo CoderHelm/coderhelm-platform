@@ -1872,6 +1872,15 @@ pub async fn run(
         .unwrap_or(&String::new())
         .clone();
 
+    // The run is its person's: the checks are looked at once it goes on, and
+    // nothing here sets its status meanwhile.
+    if matches!(status.as_str(), "awaiting_ci" | "running") {
+        let again = crate::models::WorkerMessage::Resume(msg.clone());
+        if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await? {
+            return Ok(());
+        }
+    }
+
     // A person's Retry sent the run back to its red check: the fix loop
     // counts its cycles afresh, once. What the earlier fixes learned stays.
     if status == "awaiting_ci" && run_record.contains_key(run_round::RETRY_RED_CI_FIELD) {
@@ -2551,32 +2560,8 @@ pub async fn run(
         }
     }
 
-    // Atomically claim this run: transition awaiting_ci → running.
     // If another Resume Lambda already claimed it, this fails and we exit.
-    let claim_result = state
-        .dynamo
-        .update_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", attr_s(&msg.team_id))
-        .key("run_id", attr_s(&msg.run_id))
-        .update_expression(
-            "SET #s = :new_s, status_run_id = :sri, current_pass = :cp, updated_at = :t",
-        )
-        .condition_expression("#s = :expected")
-        .expression_attribute_names("#s", "status")
-        .expression_attribute_values(":expected", attr_s("awaiting_ci"))
-        .expression_attribute_values(":new_s", attr_s("running"))
-        .expression_attribute_values(
-            ":sri",
-            common::run_ending::working(common::run_ending::Working::Running, &msg.run_id)
-                .sri_attr(),
-        )
-        .expression_attribute_values(":cp", attr_s("test"))
-        .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
-        .send()
-        .await;
-
-    if claim_result.is_err() {
+    if !claim_waiting(state, &msg.team_id, &msg.run_id).await {
         info!(
             run_id = msg.run_id,
             "Could not claim run (already picked up by another Resume), skipping"
@@ -14259,10 +14244,44 @@ mod own_round_tests {
     }
 }
 
-/// Sends a resume again after `delay_seconds`: the cloud runs a fix round
-/// a person's machine didn't take (`local_run::fix_route`).
-pub(crate) async fn resume_again(state: &WorkerState, msg: &ResumeMessage, delay_seconds: i32) {
-    send_delayed_resume(state, msg, delay_seconds).await
+/// Claims a run that waits for CI: `awaiting_ci` to `running`, for one
+/// resume only. A run its person gave back has gone on with it, so nothing
+/// sends that round again.
+pub(crate) async fn claim_waiting(state: &WorkerState, team_id: &str, run_id: &str) -> bool {
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression(
+            "SET #s = :new_s, status_run_id = :sri, current_pass = :cp, updated_at = :t \
+             REMOVE #given",
+        )
+        .condition_expression(format!(
+            "#s = :expected AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#given", common::local_runs::given::BRANCH)
+        .expression_attribute_values(":expected", attr_s("awaiting_ci"))
+        .expression_attribute_values(":new_s", attr_s("running"))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::Running, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":cp", attr_s("test"))
+        .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await
+        .is_ok()
+}
+
+/// Sends a round's own resume, or one that waited (`local_run::fix_route`),
+/// not another check on CI: whether the queue has it.
+pub(crate) async fn resume_round(state: &WorkerState, msg: &ResumeMessage, delay: u64) -> bool {
+    send_resume_message(state, msg, delay).await
 }
 
 #[cfg(test)]

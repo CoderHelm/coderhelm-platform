@@ -705,6 +705,10 @@ pub async fn take_default(state: &WorkerState, team_id: &str, run_id: &str) {
     if text("status") != common::run_status::NEEDS_INPUT || text("ask_default").trim().is_empty() {
         return;
     }
+    // Its person took it over instead of answering.
+    if text("local_state") == "taken_over" {
+        return;
+    }
     let answer = common::run_questions::Answer {
         question_id: "q1".into(),
         question: text("ask_question"),
