@@ -6013,7 +6013,8 @@
         "description": "What a handed post carries.",
         "enum": [
           "copy",
-          "give_back"
+          "give_back",
+          "stays"
         ]
       },
       "HandedPost": {
@@ -12856,6 +12857,10 @@
             "type": "string",
             "description": "The machine that was writing keeps the run's copy for the person."
           },
+          "taken_at": {
+            "type": "string",
+            "description": "Which takeover this is ([`TakeoverStatus::taken_at`])."
+          },
           "message": {
             "type": "string"
           }
@@ -12897,6 +12902,10 @@
                 "description": "As [`TakeoverAnswer::no_push`]; only while it is `yours`."
               }
             ]
+          },
+          "taken_at": {
+            "type": "string",
+            "description": "Which takeover of the person's this is, while it is `yours` or\n`ended`: the same value for as long as it is the same one. Compare\nit only for being equal."
           },
           "message": {
             "type": "string",

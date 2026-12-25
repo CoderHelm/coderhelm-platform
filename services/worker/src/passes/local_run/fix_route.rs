@@ -342,7 +342,10 @@ pub(crate) async fn route_round(
         }
         Merge::Next => {
             if let Err(e) = keep_next(state, team, run_id, &ids, again).await {
-                warn!(run_id, error = %e, "Local runs: the trigger wasn't kept for the next round");
+                warn!(run_id, error = %e, "Local runs: the trigger wasn't kept for the next round; it comes again");
+                if let Err(e) = comes_again(state, again, 300).await {
+                    warn!(run_id, error = %e, "Local runs: this message comes again");
+                }
             }
             return Routed::Busy;
         }
@@ -582,6 +585,13 @@ pub(crate) async fn route_round(
     let _ = t
         .put_blob(&Tables::blob_key(team, run_id, round, "parts"), &parts)
         .await;
+    // Before anybody can see the round: a person who takes it over gives it
+    // back by this branch.
+    let names = [("local_pr_branch", s(pr_branch)), (WHAT_FIELD, s(&what))];
+    if let Err(e) = t.set_run(team, run_id, &names).await {
+        warn!(run_id, error = %e, "Local runs: the round's branch wasn't kept; the cloud runs it");
+        return Routed::Cloud;
+    }
     let follow_work = super::hand_off::FollowWork {
         target_device: target,
         late_reason: late,
@@ -617,15 +627,7 @@ pub(crate) async fn route_round(
         return Routed::Cloud;
     }
     let _ = t
-        .set_run(
-            team,
-            run_id,
-            &[
-                ("local_fix_pending", s("local")),
-                ("local_pr_branch", s(pr_branch)),
-                (WHAT_FIELD, s(&what)),
-            ],
-        )
+        .set_run(team, run_id, &[("local_fix_pending", s("local"))])
         .await;
     count_round(state, team, run_id, &person_id, pr_today).await;
     let label = super::person_label(&person);

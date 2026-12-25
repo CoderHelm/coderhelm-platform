@@ -676,6 +676,7 @@ fn daemon_run(once: bool) -> i32 {
             let busy = projects_busy.clone();
             std::thread::spawn(move || {
                 crate::project::sweep_copies(&held_ids);
+                crate::give::sweep();
                 let found = crate::project::inventory_with(&repos, &look_for, &chosen, false);
                 crate::project::LocalState {
                     found: found.clone(),
@@ -726,11 +727,13 @@ fn daemon_run(once: bool) -> i32 {
             unchecked: crate::unknown::all(),
             suggestions: suggestions.clone(),
             can: can(),
-            handed: crate::handover::waiting()
-                .into_iter()
-                .take(10)
-                .map(|h| h.run_id)
-                .collect(),
+            handed: crate::handover::known_runs(|id| {
+                held.values().any(|h| h.shared.run_id == id)
+                    || crate::run::journal_path(id).exists()
+            })
+            .into_iter()
+            .take(10)
+            .collect(),
             projects: projects.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             notes: notes.clone(),
             folder_access: folder_access.clone(),

@@ -23,8 +23,10 @@ struct Heard {
     answer: Mutex<String>,
     /// The private package, packed.
     package: Mutex<Vec<u8>>,
-    /// A file to save while given back work is on its way.
-    late: Mutex<Option<PathBuf>>,
+    /// The person takes the run over just before a message whose path ends
+    /// with the word, or that has it in it; from then on every message is
+    /// told to try again. `checking`: once the round is that far.
+    taken: Mutex<Option<(&'static str, Arc<Shared>)>>,
     /// Requests for it the registry refused.
     refused: AtomicU64,
 }
@@ -93,20 +95,26 @@ fn reply(mut s: TcpStream, heard: &Heard, at: &str) -> Option<()> {
             }
             "upload" => json!({"verdict": "accepted"}),
             "finish" => json!({"next": ""}),
-            "handed" => {
-                // Something is saved in the copy while the work is sent.
-                if let Some(p) = heard.late.lock().unwrap().take() {
-                    std::fs::write(p, "later\n").unwrap();
-                }
-                json!({"verdict": "accepted", "message": "Taken."})
-            }
             "asks" => ask(&body["kind"], &body["subject"], "pending"),
             "ask_1" => ask(&json!("setup"), &json!("x"), &heard.answer.lock().unwrap()),
+            "takeover" => json!({"whose": "yours", "taken_at": "the first", "message": "Yours"}),
             "mcp" => json!({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}}),
             _ => json!({}),
         };
+        let taken = heard.taken.lock().unwrap().clone();
+        let taken = taken.is_some_and(|(at, shared)| {
+            if path.ends_with(at) || body.to_string().contains(at) {
+                shared.signal(Signal::HandedOver);
+            }
+            matches!(shared.current(), Some(Signal::HandedOver))
+        });
+        let status = if taken && !path.ends_with("/takeover") {
+            503
+        } else {
+            200
+        };
         heard.posts.lock().unwrap().push((path, body));
-        (200, a.to_string().into_bytes())
+        (status, a.to_string().into_bytes())
     };
     write!(
         s,
@@ -252,7 +260,7 @@ impl World {
         self.heard.posts.lock().unwrap().clear();
         *self.heard.answer.lock().unwrap() = answer.into();
 
-        let claimed: Claimed = serde_json::from_value(json!({
+        let mut claimed: Claimed = serde_json::from_value(json!({
             "run_id": run_id, "round": 1, "epoch": 1, "lease_until": "2026-12-22T18:00:00Z",
             "run_token": "rt",
             "clone": {"url": URL, "username": "x-access-token", "token": "t",
@@ -287,24 +295,26 @@ impl World {
                 ..Default::default()
             },
         );
-        let shared = Arc::new(Shared {
-            run_id: run_id.into(),
-            ticket_key: "SHOP-412".into(),
-            repo: REPO.into(),
-            round: 1,
-            epoch: AtomicU64::new(1),
-            token: Arc::new(Mutex::new("rt".into())),
-            signal: Mutex::new(None),
-            alive: AtomicBool::new(false),
-            interrupted: AtomicBool::new(false),
-            done: AtomicBool::new(false),
-            acked_seq: AtomicU64::new(0),
-            started: Instant::now(),
-            task: Mutex::new(String::new()),
-            checkpoint_now: AtomicBool::new(false),
-            inbox: Mutex::new(Vec::new()),
-            heard: Mutex::new(Default::default()),
-        });
+        let shared = Arc::new(shared_of(run_id));
+        if let Some((at, s)) = self.heard.taken.lock().unwrap().as_mut() {
+            *s = shared.clone();
+            ctx.person.local_review = true;
+            if *at == "checking" {
+                claimed.brief.recheck = serde_json::from_value(json!({
+                    "steps": [{"label": "Tests", "command": "sleep 3"}]
+                }))
+                .unwrap();
+                let run = run_id.to_string();
+                std::thread::spawn(move || {
+                    let now = || crate::runs::find(&crate::runs::list(), &run);
+                    while now().is_none_or(|e| e.state != "checking") {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    // Pressed at this machine, before the server says it.
+                    crate::orders::give(&run, &crate::orders::Order::HandOver).unwrap();
+                });
+            }
+        }
         run(ctx, claimed, shared);
         std::env::remove_var("CODERHELM_CLAUDE_BIN");
 
@@ -331,6 +341,27 @@ impl World {
             uploads: to("/upload"),
             asks: to("/asks"),
         }
+    }
+}
+
+fn shared_of(run_id: &str) -> Shared {
+    Shared {
+        run_id: run_id.into(),
+        ticket_key: "SHOP-412".into(),
+        repo: REPO.into(),
+        round: 1,
+        epoch: AtomicU64::new(1),
+        token: Arc::new(Mutex::new("rt".into())),
+        signal: Mutex::new(None),
+        alive: AtomicBool::new(false),
+        interrupted: AtomicBool::new(false),
+        done: AtomicBool::new(false),
+        acked_seq: AtomicU64::new(0),
+        started: Instant::now(),
+        task: Mutex::new(String::new()),
+        checkpoint_now: AtomicBool::new(false),
+        inbox: Mutex::new(Vec::new()),
+        heard: Mutex::new(Default::default()),
     }
 }
 
@@ -399,42 +430,41 @@ fn a_round_after_a_takeover_leaves_the_persons_copy_alone() {
         let on = git_in(&hers, &["rev-parse", "--abbrev-ref", "HEAD"]);
         assert_eq!(on.trim(), own);
         assert!(crate::handover::keeps(&hers));
+        // The run went on without it: no give back sends it any more.
+        assert!(crate::handover::mine(run).is_none());
+        let (log, _) = crate::runlog::read_from(run, 0);
+        let said = log.iter().any(|l| l.text.contains("went on without it"));
+        assert_eq!(said, !damaged, "{log:?}");
         let beside = home::work_dir().join(format!("{run}.2"));
         assert!(!beside.exists(), "the round's own copy stayed");
     }
 }
 
-/// Giving a copy back: what was sent goes, and a file saved while it was on
-/// its way stays with the copy.
+/// The person takes the run over after Claude is done and before the round
+/// is: while its rules for the review come, while the work goes up, at the
+/// finish. The copy is theirs with everything in it, at once.
 #[test]
-fn a_file_saved_while_the_copy_is_given_back_stays() {
-    let _h = home::testenv::home("round-late");
-    home::ensure().unwrap();
-    let heard = Arc::new(Heard::default());
-    let api = Api::signed_in(&serve(heard.clone()));
-    let clone = home::clone_dir(REPO);
-    std::fs::create_dir_all(&clone).unwrap();
-    git_in(&clone, &["init", "-q", "-b", "main"]);
-    put(&clone, "total.txt", "1\n");
-    let base = commit(&clone, "main");
-    let take = |run: &str| {
-        let wt = home::work_dir().join(run);
-        git::add_worktree(&clone, &wt, &format!("coderhelm/{run}"), &base).unwrap();
-        let mine = crate::handover::keep(run, "SHOP-412", REPO, 1, &base, &wt, "", false);
-        put(&wt, "total.txt", "2\n");
-        (wt, mine)
-    };
-    let (sent, mine) = take("run_1");
-    crate::handover::give_back(&api, "dev_maple", &mine).unwrap();
-    assert!(!sent.exists() && !crate::handover::path("run_1").exists());
-
-    let (wt, mine) = take("run_2");
-    *heard.late.lock().unwrap() = Some(wt.join("late.txt"));
-    let said = crate::handover::give_back(&api, "dev_maple", &mine).unwrap();
-    assert!(said.contains(&*wt.to_string_lossy()), "{said}");
-    let late = std::fs::read_to_string(wt.join("late.txt")).unwrap();
-    assert_eq!(late, "later\n");
-    assert!(crate::handover::waiting().is_empty());
+fn a_takeover_while_the_round_finishes_keeps_its_copy() {
+    let w = World::new("round-taken");
+    for (run, at) in [
+        ("run_1", "review_rules"),
+        ("run_2", "checking"),
+        ("run_3", "/upload"),
+        ("run_4", "/finish"),
+    ] {
+        let nobody = Arc::new(shared_of("x"));
+        *w.heard.taken.lock().unwrap() = Some((at, nobody));
+        let began = Instant::now();
+        w.round(run, &w.main, "", json!({}), "");
+        assert!(began.elapsed() < Duration::from_secs(60), "{at}: it waited");
+        let h = crate::handover::mine(run).unwrap_or_else(|| panic!("{at}: no copy is kept"));
+        let wt = PathBuf::from(&h.worktree);
+        let text = std::fs::read_to_string(wt.join("change.txt")).unwrap_or_default();
+        assert_eq!(text, "changed\n", "{at}");
+        assert!(!git::uncommitted(&wt), "{at}: the work isn't committed");
+        assert!(!journal_path(run).exists(), "{at}: it would be sent again");
+        assert_eq!(h.taken_at, "the first", "{at}");
+    }
 }
 
 #[test]

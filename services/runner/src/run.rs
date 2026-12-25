@@ -89,6 +89,28 @@ impl Shared {
         *self.signal.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether the person took the run over: from the lease, or from
+    /// themselves at this machine.
+    fn handed_over(&self) -> bool {
+        if crate::orders::hand_over(&self.run_id) {
+            self.signal(Signal::HandedOver);
+        }
+        self.current() == Some(Signal::HandedOver)
+    }
+
+    /// Whether what the round does now should end.
+    fn stops(&self) -> bool {
+        self.handed_over() || self.current().is_some()
+    }
+
+    /// Waits before a message is tried again; not when the round stops.
+    fn wait_again(&self, secs: u64) {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < until && !self.stops() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     /// Messages from the lease: each new one waits for the round's loop.
     pub fn hear(&self, msgs: &[runner_api::steer::Steer]) {
         if msgs.is_empty() {
@@ -446,7 +468,7 @@ fn send_evidence(
             },
             true,
         );
-        if post_all(ctx, c, ob).is_err() {
+        if post_all(ctx, c, shared, ob).is_err() {
             return false;
         }
     }
@@ -526,7 +548,8 @@ fn finish(ctx: &Ctx, c: &Claimed, shared: &Shared, e: &End) -> bool {
                 log::event("finished", &[("run", &c.run_id), ("next", &f.next)]);
                 return true;
             }
-            Err(err) if err.transient() => std::thread::sleep(Duration::from_secs(5 * (i + 1))),
+            Err(_) if shared.handed_over() => return false,
+            Err(err) if err.transient() => shared.wait_again(5 * (i + 1)),
             Err(err) => {
                 log::event(
                     "finish_failed",
@@ -592,7 +615,7 @@ fn upload_work(
         },
         true,
     );
-    post_all(ctx, c, ob)?;
+    post_all(ctx, c, shared, ob)?;
     let mut last = ApiError::Net("not tried".into());
     for i in 0..4 {
         match ctx.api.upload(&ctx.device_id, &c.run_id, &req) {
@@ -616,9 +639,10 @@ fn upload_work(
                 );
                 return Ok(Some(a.verdict));
             }
+            Err(e) if shared.handed_over() => return Err(e),
             Err(e) if e.transient() => {
                 last = e;
-                std::thread::sleep(Duration::from_secs(5 * (i + 1)));
+                shared.wait_again(5 * (i + 1));
             }
             Err(e) => return Err(e),
         }
@@ -659,12 +683,12 @@ fn upload_parts(
             },
             true,
         );
-        post_all(ctx, c, ob)?;
+        post_all(ctx, c, shared, ob)?;
         let mut answer = Err(ApiError::Net("not tried".into()));
         for i in 0..4 {
             answer = ctx.api.upload(&ctx.device_id, &c.run_id, &req);
             match &answer {
-                Err(e) if e.transient() => std::thread::sleep(Duration::from_secs(5 * (i + 1))),
+                Err(e) if e.transient() && !shared.handed_over() => shared.wait_again(5 * (i + 1)),
                 _ => break,
             }
         }
@@ -687,13 +711,14 @@ fn upload_parts(
     Ok(Some(sent))
 }
 
-fn post_all(ctx: &Ctx, c: &Claimed, ob: &mut Outbox) -> Result<(), ApiError> {
+fn post_all(ctx: &Ctx, c: &Claimed, shared: &Shared, ob: &mut Outbox) -> Result<(), ApiError> {
     let mut last = Ok(());
     for i in 0..4 {
         last = ob.flush(|p| ctx.api.events(&ctx.device_id, &c.run_id, p));
         match &last {
             Ok(()) => return Ok(()),
-            Err(e) if e.transient() => std::thread::sleep(Duration::from_secs(3 * (i + 1))),
+            Err(_) if shared.handed_over() => return last,
+            Err(e) if e.transient() => shared.wait_again(3 * (i + 1)),
             Err(_) => return last,
         }
     }
@@ -712,6 +737,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         finish(ctx, c, shared, &e);
         return e;
     };
+    crate::handover::went_on(&c.run_id);
     let run_root = home::work_dir().join(&folder);
     let mut worktree = run_root.clone();
     // A round across several repositories: one copy each under the run's
@@ -1752,6 +1778,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let mut interrupt_sent: Option<Instant> = None;
     // How the last turn ended, while something sent wasn't echoed yet.
     let mut turn_end = None;
+    // Taken over while the copy was set up: the loop below ends it.
+    shared.handed_over();
     crate::orders::clear(&c.run_id);
 
     loop {
@@ -1910,6 +1938,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // What the person at this machine told it, before the server does.
         let mut at_once: Vec<String> = Vec::new();
         for o in crate::orders::take(&c.run_id) {
+            if o == crate::orders::Order::HandOver {
+                shared.signal(Signal::HandedOver);
+                kill_group(&mut child, STOP_GRACE);
+                stopped = Some(End::new(Outcome::Stopped, "R-HANDED-OVER", None));
+                break;
+            }
             let mut slot = input.lock().unwrap_or_else(|e| e.into_inner());
             let open = !turns.closed && !asked;
             match (o, slot.as_mut()) {
@@ -1949,6 +1983,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 }
                 _ => {}
             }
+        }
+        if stopped.is_some() {
+            break;
         }
         // What people told the run: one more user turn for the session,
         // which Claude reads at its next step.
@@ -2213,8 +2250,10 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // Only Claude reads the copied skills; a round kept to send later
     // leaves none behind.
     home::remove(&home::setup_dir().join(&c.run_id));
-    if stopped.as_ref().is_some_and(|e| e.code == "R-HANDED-OVER") {
-        // The copy and Claude's conversation are the person's now.
+    // The person took the run over, now or while it finishes below: the
+    // copy and Claude's conversation are theirs, with everything in it.
+    let session = parser.session_id.clone();
+    let hand_over = |ob: &mut Outbox| {
         let h = crate::handover::keep(
             &c.run_id,
             &b.ticket_key,
@@ -2222,21 +2261,28 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             c.round,
             &b.base_sha,
             &worktree,
-            &parser.session_id,
+            &session,
             ctx.team.keep_sessions,
         );
         ob.buffer.delete();
         home::remove_run_files(&c.run_id);
         home::remove(&home::runs_state_dir().join(&c.run_id));
         home::remove(&scratch);
+        crate::orders::clear(&c.run_id);
+        crate::handover::note_takeover(&ctx.api, &ctx.device_id, &h);
         crate::handover::send_copy(&ctx.api, &ctx.device_id, &h);
-        crate::handover::open_copy(&worktree);
-        let _ = crate::notify::show(
-            &format!("{} is yours now", b.ticket_key),
-            &format!("Its copy is open. Go on with: {}", h.resume),
-            "",
-        );
-        return End::new(Outcome::Stopped, "R-HANDED-OVER", None);
+        // Taken over in a terminal here, Claude opens there by itself.
+        if crate::take_session::guard(&c.run_id).is_some() {
+            let _ = crate::notify::show(
+                &format!("{} is yours now", b.ticket_key),
+                "Its copy is on this machine. Open CoderHelm in a terminal: it is on top of the list, under With you.",
+                "",
+            );
+        }
+        End::new(Outcome::Stopped, "R-HANDED-OVER", None)
+    };
+    if shared.handed_over() {
+        return hand_over(&mut ob);
     }
     clean_session(&parser.session_id);
 
@@ -2303,7 +2349,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                         &format!("Your team's reviewers read the plan: {}", names.join(", ")),
                     );
                     shared.alive.store(true, Ordering::SeqCst);
-                    let stop = || shared.current().is_some();
+                    let stop = || shared.stops();
                     let rc = review::ReviewCtx {
                         claude: &program,
                         runner_bin: &ctx.runner_bin,
@@ -2327,6 +2373,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     });
                     shared.alive.store(false, Ordering::SeqCst);
                 }
+                if shared.handed_over() {
+                    return hand_over(&mut ob);
+                }
                 let sub = runner_api::plan_here::PlanSubmit {
                     round: c.round,
                     epoch: shared.epoch.load(Ordering::SeqCst),
@@ -2342,13 +2391,14 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 for i in 0..3 {
                     sent = ctx.api.plan(&ctx.device_id, &c.run_id, &sub);
                     match &sent {
-                        Err(e) if e.transient() => {
-                            std::thread::sleep(Duration::from_secs(5 * (i + 1)))
+                        Err(e) if e.transient() && !shared.handed_over() => {
+                            shared.wait_again(5 * (i + 1))
                         }
                         _ => break,
                     }
                 }
                 match sent {
+                    _ if shared.handed_over() => return hand_over(&mut ob),
                     Ok(t) if t.taken => {
                         crate::runlog::write(&c.run_id, "plan", "The plan went back to CoderHelm");
                     }
@@ -2365,7 +2415,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 }
             }
         }
-        if let Err(ApiError::EpochMoved) = post_all(ctx, c, &mut ob) {
+        let posted = post_all(ctx, c, shared, &mut ob);
+        if shared.handed_over() {
+            return hand_over(&mut ob);
+        }
+        if let Err(ApiError::EpochMoved) = posted {
             cleanup(&worktree);
             home::remove(&scratch);
             return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
@@ -2374,6 +2428,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // No network for the finish: the lease lapses and CoderHelm's cloud
         // plans it; nothing is kept here.
         let _ = finish(ctx, c, shared, &end);
+        if shared.handed_over() {
+            return hand_over(&mut ob);
+        }
         ob.buffer.delete();
         cleanup(&worktree);
         return end;
@@ -2393,7 +2450,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let rules = review::fetch_rules(&ctx.api, &token);
-        let stop = || shared.current().is_some();
+        let stop = || shared.stops();
         let rc = review::ReviewCtx {
             claude: &program,
             runner_bin: &ctx.runner_bin,
@@ -2461,6 +2518,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     } else {
         review::ReviewEnd::Skipped("R-REVIEW-OFF")
     };
+    if shared.handed_over() {
+        return hand_over(&mut ob);
+    }
     end.upload = review::upload_after_review(end.upload, &review_end);
     // The same commands CI runs, in a fresh copy of the finished change,
     // with a fix session for what fails (`recheck`). Advisory as well: CI
@@ -2487,7 +2547,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             if multi && !crate::parts::changed(dir, &one.base_sha) {
                 continue;
             }
-            let stop = || shared.current().is_some();
+            let stop = || shared.stops();
             let rc = review::ReviewCtx {
                 claude: &program,
                 runner_bin: &ctx.runner_bin,
@@ -2553,6 +2613,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
         shared.alive.store(false, Ordering::SeqCst);
     }
+    if shared.handed_over() {
+        return hand_over(&mut ob);
+    }
     if own_usage.listed {
         crate::own_mcp::keep_states(&mine.servers, &own_usage.failed);
     }
@@ -2610,6 +2673,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             Err(e) => Err(e),
         };
         match own {
+            _ if shared.handed_over() => return hand_over(&mut ob),
             Ok(Some(Verdict::Refused)) => {
                 end = End::new(Outcome::Failed, "R-UPLOAD-REFUSED", None);
             }
@@ -2663,7 +2727,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             }
         }
     }
-    if let Err(ApiError::EpochMoved) = post_all(ctx, c, &mut ob) {
+    let posted = post_all(ctx, c, shared, &mut ob);
+    if shared.handed_over() {
+        return hand_over(&mut ob);
+    }
+    if let Err(ApiError::EpochMoved) = posted {
         cleanup(&worktree);
         home::remove(&scratch);
         return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
@@ -2684,7 +2752,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         );
     }
     home::remove(&scratch);
-    if !finish(ctx, c, shared, &end) {
+    let finished = finish(ctx, c, shared, &end);
+    if shared.handed_over() {
+        return hand_over(&mut ob);
+    }
+    if !finished {
         // The finish met no network: kept for the daemon to finish.
         keep_pending(&mut journal, UploadKind::Checkpoint, &end);
         return end;

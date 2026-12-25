@@ -1454,6 +1454,7 @@ pub async fn poll(
     let wait = req.wait_secs.min(runner_api::LONG_POLL_SECS);
     let started = std::time::Instant::now();
     let mut first = true;
+    let mut handed = req.handed.clone();
     loop {
         let leases = renew_held(&state, &c, &team, &req).await;
         let offers = make_offers(&state, &c, &team, &req, &person).await;
@@ -1464,12 +1465,9 @@ pub async fn poll(
         let notices =
             take_notices(&state, &c, acks, req.desktop.as_ref(), &req.runner_version).await;
         let command = team.paused().then_some(Command::StopAll);
-        let give_back = if req.handed.is_empty() {
-            Vec::new()
-        } else {
-            super::handed::asked_back(&state, &c.device.team_id, &c.device.device_id, &req.handed)
-                .await
-        };
+        let give_back =
+            super::handed::asked_back(&state, &c.device.team_id, &c.device.device_id, &mut handed)
+                .await;
         let done = !leases.is_empty()
             || !offers.is_empty()
             || !notices.is_empty()

@@ -14,7 +14,7 @@
 //!   cloud has it: the copy goes. No network keeps it for the next try;
 //!   after [`KEEP_DAYS`] it goes too.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use runner_api::progress::Summary;
@@ -215,10 +215,48 @@ pub fn hold_copy(j: &Journal) -> crate::secrets::Held {
     )
 }
 
+/// Whether the person has the run now. Then what the round left is theirs.
+fn taken_over(api: &Api, dev: &str, j: &Journal) -> bool {
+    let said = crate::handover::whose(api, dev, &j.run_id);
+    let Some(said) = said.ok().flatten().filter(|s| s.whose == "yours") else {
+        return false;
+    };
+    let worktree = PathBuf::from(&j.worktree);
+    if !worktree.is_dir() || crate::handover::keeps(&worktree) {
+        return false;
+    }
+    let left = crate::handover::Left {
+        worktree,
+        base: j.base_sha.clone(),
+        round: j.round,
+    };
+    // One they work in already stays the one they give back.
+    let theirs = crate::handover::mine(&j.run_id);
+    if theirs.is_some_and(|mut h| crate::handover::note_whose(&mut h, &said)) {
+        crate::handover::set_aside(&j.run_id, &j.ticket_key, &j.repo, &left);
+    } else {
+        let h = crate::handover::adopt(&j.run_id, &j.ticket_key, &j.repo, &left);
+        crate::handover::save(&crate::handover::Handed {
+            taken_at: said.taken_at,
+            ..h
+        });
+    }
+    log::event("salvage", &[("run", &j.run_id), ("result", "taken_over")]);
+    true
+}
+
 /// Salvages one kept round; answers what became of it.
 pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next {
     let now = chrono::Utc::now().timestamp();
+    let copy = Path::new(&j.worktree);
+    if copy.is_dir() && crate::handover::keeps(copy) {
+        // A person has it: nothing is committed there, sent or removed.
+        return Next::Leave;
+    }
     if too_old(j, now) {
+        if taken_over(api, dev, j) {
+            return Next::Leave;
+        }
         log::event("salvage_expired", &[("run", &j.run_id)]);
         return Next::Delete;
     }
@@ -270,6 +308,11 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
                     ),
                 ],
             );
+            // "Try again" is also what a run its person took over answers.
+            let reached = matches!(uploaded, Err(ApiError::Refused { .. } | ApiError::Bad(_)));
+            if n == Next::Keep && reached && taken_over(api, dev, j) {
+                return Next::Leave;
+            }
             return n;
         }
         AfterUpload::Finish(o, c) => (o, c),
@@ -287,6 +330,10 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
         },
     );
     let mut n = after_finish(&r);
+    let reached = matches!(r, Err(ApiError::Refused { .. } | ApiError::Bad(_)));
+    if n == Next::Keep && reached && taken_over(api, dev, j) {
+        return Next::Leave;
+    }
     if code == SECRET_CODE && n == Next::Delete {
         crate::runlog::write(
             &j.run_id,
