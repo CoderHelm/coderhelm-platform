@@ -610,7 +610,7 @@ fn the_list_has_it_on_top_with_both_ways_out() {
     t.press("t");
     t.shows("Keep it for now");
     answer(&mut t, "\x1b");
-    t.shows("FERN-128 stays yours");
+    t.list_says("FERN-128 stays yours");
     t.press("g");
     has(
         &t.shows("> Give it back"),

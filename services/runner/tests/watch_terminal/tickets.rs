@@ -261,7 +261,7 @@ fn a_copy_that_cant_be_made_leaves_the_ticket_with_the_person() {
     let mut t = m.open(&["tickets"], (80, 24), &env);
     t.shows("FERN-152");
     t.press("\r");
-    let s = t.shows("its copy couldn't be made here").text();
+    let s = t.list_says("its copy couldn't be made here").text();
     println!("{s}");
     assert!(
         s.contains("Nothing is lost") && s.contains("to let it go."),
