@@ -442,11 +442,11 @@ fn http() -> Result<reqwest::blocking::Client, String> {
 }
 
 /// The newest runner release among one page of GitHub's releases list:
-/// `runner-vX.Y.Z` tags only, drafts left out. Pre-releases count: every
-/// runner release is published as one (`--latest=false`, so GitHub's
-/// "latest" stays the self-hosted product's), and what makes a release
-/// trusted is the signed tag and the signature checked after, never
-/// GitHub's labels. A `-rc` suffix is never a runner release
+/// `runner-vX.Y.Z` tags only, drafts left out. GitHub's pre-release label
+/// is not read: 0.1.0 to 0.1.31 carry it, later ones are full releases
+/// (never GitHub's "latest", which stays the self-hosted product's), and
+/// what makes a release trusted is the signed tag and the signature checked
+/// after, never GitHub's labels. A `-rc` suffix is never a runner release
 /// ([`tag_version`]).
 pub fn newest_runner_tag(releases: &serde_json::Value) -> Option<String> {
     let mut best: Option<(String, (u64, u64, u64))> = None;
@@ -691,6 +691,9 @@ pub fn apply(new_bin: &Path, tag: &str, target: &Path) -> Result<(), String> {
     home::private_dir(&home::bin_dir()).map_err(|e| e.to_string())?;
     let prev = home::bin_dir().join("coderhelm.previous");
     if target.is_file() {
+        // The one kept before may be read-only, as Homebrew's programs are:
+        // nothing is written over it.
+        home::remove(&prev);
         std::fs::copy(target, &prev).map_err(|e| e.to_string())?;
     }
     let staged = target.with_extension("new");
@@ -889,6 +892,17 @@ mod tests {
             std::fs::metadata(&install).unwrap().permissions().mode() & 0o777,
             0o755
         );
+
+        // Homebrew makes what it installs read-only: such a one is updated,
+        // and so is the version after it.
+        let cellar = h.dir.join("cellar/coderhelm");
+        std::fs::create_dir_all(cellar.parent().unwrap()).unwrap();
+        std::fs::write(&cellar, b"runner 0.1.2").unwrap();
+        std::fs::set_permissions(&cellar, std::fs::Permissions::from_mode(0o555)).unwrap();
+        for _ in 0..2 {
+            apply(&new, "runner-v0.1.10", &cellar).unwrap();
+        }
+        assert_eq!(std::fs::read(&cellar).unwrap(), b"runner 0.1.10");
 
         // A place it can't be written to: an error, and nothing recorded.
         let locked = h.dir.join("locked");

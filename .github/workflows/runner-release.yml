@@ -580,8 +580,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           pre=false
-          case "$TAG" in *-*) pre=true ;; esac
-          NOTES="CoderHelm runner ${TAG#runner-v}. Install: curl -fsSL https://coderhelm.com/install | sh, or brew install coderhelm/tap/coderhelm. Verify it yourself: docs/local-runs/security.md."
+          # The version, not the whole tag: "runner-v" has a hyphen itself.
+          case "${TAG#runner-v}" in *-*) pre=true ;; esac
+          NOTES="CoderHelm runner ${TAG#runner-v}. Install: curl -fsSL https://coderhelm.com/install | sh, or with Homebrew: brew tap coderhelm/tap && brew trust coderhelm/tap && brew install coderhelm && coderhelm setup. Verify it yourself: docs/local-runs/security.md."
           if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq .id >/dev/null 2>&1; then
             mkdir -p "$RUNNER_TEMP/old"
             gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D "$RUNNER_TEMP/old" || { echo "::error::$TAG exists without a SHA256SUMS; delete that release and run this again"; exit 1; }

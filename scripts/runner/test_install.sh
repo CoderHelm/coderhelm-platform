@@ -556,5 +556,20 @@ RC=$?
 set -e
 if [ "$RC" != 0 ] && grep -q "no coderhelm-linux-x86_64" "$CASE/out"; then ok "a formula with a platform missing is refused"; else bad "a formula with a platform missing is refused"; fi
 
+# ── The release's label ──────────────────────────────────────────────
+# The lines of the release workflow that choose between a full release and a
+# pre-release, run as they are.
+new_case label
+label=$(sed -n '/^ *pre=false$/,/esac$/p' "$HERE/../../.github/workflows/runner-release.yml")
+labelled() {
+  # shellcheck disable=SC2016 # for the script it writes
+  printf '%s\n' "$label" 'echo "$pre"' > "$CASE/label.sh"
+  got=$(TAG="$1" sh "$CASE/label.sh" 2>&1) || true
+  echo "$1: pre-release is $got" > "$CASE/out"
+  if [ "$got" = "$2" ]; then ok "$3"; else bad "$3"; fi
+}
+labelled runner-v0.1.31 false "a plain version is published as a full release"
+labelled runner-v0.1.31-rc.1 true "a version with a suffix is published as a pre-release"
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAILED"
 [ "$FAILED" = 0 ]
