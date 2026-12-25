@@ -1042,6 +1042,11 @@ async fn a_round_offered_while_it_is_taken_over_is_taken() {
 
 /// The round's last save, which isn't on the branch.
 async fn half_done(o: &Own) -> String {
+    keep_half_done(&o.state, o.run).await
+}
+
+/// The same for any run of the team's in its first round.
+pub(super) async fn keep_half_done(state: &AppState, run: &str) -> String {
     let commits = super::tests::commit("src/tax.ts", "half\n");
     let commits = commits
         .into_iter()
@@ -1058,9 +1063,9 @@ async fn half_done(o: &Own) -> String {
         commits,
         ..Default::default()
     };
-    let key = Tables::blob_key(TEAM, o.run, 1, "checkpoint");
-    tables(&o.state).put_blob(&key, &kept).await.unwrap();
-    set(&o.state, o.run, "local_checkpoint", &key).await;
+    let key = Tables::blob_key(TEAM, run, 1, "checkpoint");
+    tables(state).put_blob(&key, &kept).await.unwrap();
+    set(state, run, "local_checkpoint", &key).await;
     key
 }
 

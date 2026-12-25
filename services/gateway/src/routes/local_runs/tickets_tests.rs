@@ -284,6 +284,63 @@ async fn work_on_the_runs_branch_is_given_back() {
     );
 }
 
+/// The person opens their ticket while CoderHelm keeps half-done work of its
+/// run. The machine that holds the copy says so, and asks for nothing on the
+/// branch; what the copy lacks is asked about when it goes back.
+#[tokio::test]
+async fn a_ticket_opened_while_work_is_kept_is_asked_about_when_it_goes_back() {
+    let (f, state) = opened().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let (s, v) = start(&state, &tok, "larkspur/checkout#14").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let run = v["run_id"].as_str().unwrap().to_string();
+    let key = super::by_branch_tests::keep_half_done(&state, &run).await;
+    let body = Some(Json(runner_api::handed::TakeoverPost {
+        keeps_copy: true,
+        from_branch: Some(false),
+    }));
+    let holds = handed::runner_takeover(
+        State(state.clone()),
+        bearer(&tok),
+        axum::extract::Path(run.clone()),
+        body,
+    );
+    let (s, a) = read(holds.await).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert!(
+        f.store.asked_to_put().is_empty(),
+        "the copy is made already"
+    );
+    let base = v["brief"]["base_sha"].as_str().unwrap();
+    let branch = v["branch"].as_str().unwrap();
+    let head = super::e2e::github().push(branch, base, "Keep the postcode");
+    let back = HandedPost {
+        kind: HandedKind::GiveBack,
+        round: 1,
+        base_sha: base.into(),
+        diff_hash: runner_api::upload::diff_hash(&[]),
+        commits: vec![],
+        pushed: Some(runner_api::handed::Pushed {
+            repo: REPO.into(),
+            branch: branch.into(),
+            head,
+        }),
+        note: String::new(),
+        answers: None,
+        from_branch: Some(true),
+    };
+    let sent = handed::handed(
+        State(state.clone()),
+        bearer(&tok),
+        axum::extract::Path(run),
+        Json(back),
+    );
+    let (_, a) = read(sent.await).await;
+    assert_eq!(a["notes"][0]["code"], "kept_work", "{a}");
+    assert!(a.to_string().contains("was made without"), "{a}");
+    assert_eq!(runs(&f)[0]["local_checkpoint"], json!(key));
+}
+
 /// The list offers a takeover exactly where the server takes one.
 #[tokio::test]
 async fn a_takeover_is_offered_only_where_the_server_allows_it() {
