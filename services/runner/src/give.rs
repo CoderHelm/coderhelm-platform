@@ -1804,6 +1804,7 @@ pub fn give(
         pushed,
         note: note.trim().chars().take(NOTE_MAX).collect(),
         answers: Some(h.question.clone()),
+        from_branch: h.from_branch,
     };
     let there = if bare {
         String::new()

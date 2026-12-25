@@ -2039,6 +2039,144 @@ fn a_start_that_stopped_halfway_is_finished_once() {
     });
 }
 
+/// Kept work of a taken-over run, as a round of `kind` saved it: `path` with
+/// `text`, started from main. Answers the branch and the work's key.
+async fn keeps(r: &Replay, kind: &str, path: &str, text: &str) -> (String, String) {
+    use base64::Engine;
+    let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+    let key = Tables::blob_key(TEAM, &r.run, 1, "checkpoint");
+    let work = Accepted {
+        base_sha: r.git.lock().unwrap().refs["heads/main"].clone(),
+        repo: "fernway/shop".into(),
+        installation_id: 7,
+        person_id: ANA.into(),
+        commits: vec![AcceptedCommit {
+            message: "SHOP-42: work so far".into(),
+            files: vec![FileChange {
+                path: path.into(),
+                mode: crate::clients::git_mode::FILE.into(),
+                content_b64: Some(base64::engine::general_purpose::STANDARD.encode(text)),
+            }],
+        }],
+        ..Default::default()
+    };
+    r.tables().put_blob(&key, &work).await.unwrap();
+    let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+    let sets = [
+        ("local_state", text("taken_over")),
+        ("local_round_kind", text(kind)),
+        ("local_checkpoint", text(&key)),
+    ];
+    r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+    (branch, key)
+}
+
+fn put_own(r: &Replay, branch: &str, key: &str) -> common::local_runs::given::PutKept {
+    common::local_runs::given::PutKept {
+        team_id: TEAM.into(),
+        run_id: r.run.clone(),
+        key: key.into(),
+        branch: branch.into(),
+        own: true,
+    }
+}
+
+/// A fix round's kept work goes beside what CoderHelm committed on the pull
+/// request's branch since, never in its place.
+#[test]
+fn kept_work_of_a_fix_round_takes_nothing_off_the_pull_request() {
+    use crate::passes::local_run::{hand_off::OFFERED_HEAD, tick};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let (branch, key) = keeps(&r, "ci_fix", "src/cart/summary.ts", NOTED).await;
+        let newer = ("src/cart/newer.ts", "export const newer = 1;\n");
+        let head = {
+            let mut g = r.git.lock().unwrap();
+            g.coderhelm_writes(&branch, newer, "SHOP-42: Answer the review");
+            g.refs[&format!("heads/{branch}")].clone()
+        };
+        let at = aws_sdk_dynamodb::types::AttributeValue::S(head);
+        let sets = [(OFFERED_HEAD, at)];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let put = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+        assert_eq!(put, Ok(true), "{}", r.story());
+        let read = |p: &str| r.git.lock().unwrap().read(&branch, p);
+        assert_eq!(read(newer.0).as_deref(), Some(newer.1));
+        assert_eq!(read("src/cart/summary.ts").as_deref(), Some(NOTED));
+    });
+}
+
+/// What a person asked for in their review is theirs to decide: nothing of
+/// that round's work is left out, also not where it changes a fix the checks
+/// needed.
+#[test]
+fn kept_work_of_a_persons_review_goes_on_the_branch_whole() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        for (kind, whole) in [("human_review", true), ("review_fix", false)] {
+            let mut r = Replay::new().await;
+            r.reach_the_code().await;
+            let path = "src/cart/limit.ts";
+            let theirs = "export const limit = 60;\nexport const asked = true;\n";
+            let (branch, key) = keeps(&r, kind, path, theirs).await;
+            {
+                let mut g = r.git.lock().unwrap();
+                let fix = "SHOP-42: Fix the failing checks";
+                g.coderhelm_writes(
+                    &branch,
+                    (path, "export const limit = 60;\n"),
+                    "SHOP-42: Cart",
+                );
+                g.coderhelm_writes(&branch, (path, "export const limit = 80;\n"), fix);
+                g.pull = Some(crate::replay_git::Pull {
+                    title: "Cart".into(),
+                    body: String::new(),
+                    branch: branch.clone(),
+                    draft: false,
+                    merged: false,
+                });
+                g.ci = Some("success");
+            }
+            let _ = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+            let said =
+                r.whole_story().contains("export const limit") || r.whole_story().contains(path);
+            assert_eq!(!said, whole, "{kind}: {}", r.whole_story());
+        }
+    });
+}
+
+/// A worker that comes late: the run went back to CoderHelm while the work
+/// was made ready, and nothing is written on its branch any more.
+#[test]
+fn kept_work_that_comes_late_is_not_written() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let path = "src/cart/summary.ts";
+        let (branch, key) = keeps(&r, "initial", path, NOTED).await;
+        let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+        for (state, kept) in [("running", key.as_str()), ("taken_over", "")] {
+            let sets = [
+                ("local_state", text(state)),
+                ("local_checkpoint", text(kept)),
+            ];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            let on = ("fernway", "shop", branch.as_str());
+            let kind = RoundKind::Initial;
+            let put =
+                tick::carry_work(&r.state, &r.tables(), TEAM, 7, &r.run, &key, on, kind, true)
+                    .await;
+            assert_eq!(put, Ok(false), "{state}");
+            assert_ne!(
+                r.git.lock().unwrap().read(&branch, path).as_deref(),
+                Some(NOTED)
+            );
+        }
+    });
+}
+
 /// A run its person took over, with the round's last save kept and not on
 /// the branch: put there for their copy, or on a branch beside it.
 #[test]
@@ -2117,7 +2255,6 @@ fn kept_work_goes_on_the_branch_a_copy_is_made_from() {
                 None => g.refs.remove(&name),
             };
         }
-
         assert_eq!(
             tick::put_kept(&r.state, &ask(branch.clone(), true)).await,
             Ok(true)

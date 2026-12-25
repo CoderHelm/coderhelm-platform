@@ -195,6 +195,16 @@ fn kept_in(kept: &str, team: &str, run: &str, round: u32) -> bool {
         .is_some_and(|dir| kept.starts_with(dir))
 }
 
+/// Whether the server keeps work of this round that isn't on the branch.
+pub(super) fn kept_here(
+    item: &HashMap<String, AttributeValue>,
+    team: &str,
+    rec: &RunRecord,
+) -> bool {
+    let kept = item.get("local_checkpoint").and_then(|v| v.as_s().ok());
+    kept.is_some_and(|k| kept_in(k, team, &rec.run_id, rec.round))
+}
+
 /// Whether the brief's round has a copy of more than one repository.
 pub(super) fn several(brief: &Brief) -> bool {
     brief.kind != RoundKind::Plan && !brief.parts.is_empty()

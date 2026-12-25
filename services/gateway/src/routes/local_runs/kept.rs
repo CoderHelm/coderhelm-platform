@@ -112,14 +112,15 @@ async fn put(state: &AppState, team: &str, run: &str, kept: &str, branch: &str, 
 }
 
 /// Whether the copy given back holds the kept work: the machine of the round
-/// goes on in the copy that work was saved from.
-fn in_the_copy(rec: &RunRecord, item: &Item, kept: &str, base: &str, post: &HandedPost) -> bool {
+/// says that it is the one the round worked in. What it doesn't say isn't
+/// guessed.
+fn in_the_copy(rec: &RunRecord, item: &Item, kept: &str, post: &HandedPost) -> bool {
     let device = text(item, "local_handed_device");
     text(item, KEPT_LEFT_OUT) != kept
         && !device.is_empty()
         && rec.device == device
         && post.round == rec.round
-        && post.base_sha == base
+        && post.from_branch == Some(false)
 }
 
 /// What to ask before the run goes on from `branch`, when something is kept
@@ -147,7 +148,7 @@ pub(super) async fn ask_first(
     let Some(work) = t.blob::<Accepted>(kept).await? else {
         return Ok(None);
     };
-    if work.commits.is_empty() || in_the_copy(rec, item, kept, &work.base_sha, post) {
+    if work.commits.is_empty() || in_the_copy(rec, item, kept, post) {
         return Ok(None);
     }
     let mut files: Vec<&str> = Vec::new();
@@ -161,11 +162,13 @@ pub(super) async fn ask_first(
     let there = plain_ref(&aside) && put(state, team, &rec.run_id, kept, &aside, false).await;
     t.set_run(team, &rec.run_id, &[(KEPT_TOLD, s(kept))])
         .await?;
-    let ask = question(&files, there.then_some(aside.as_str()));
+    let sure = text(item, KEPT_LEFT_OUT) == kept || post.from_branch == Some(true);
+    let ask = question(&files, there.then_some(aside.as_str()), sure);
     Ok(Some((ask, mark)))
 }
 
-fn question(files: &[&str], aside: Option<&str>) -> String {
+/// `sure`: the copy was made without the work; else it may have been.
+fn question(files: &[&str], aside: Option<&str>, sure: bool) -> String {
     let named: Vec<String> = files.iter().take(NAMED).map(|f| format!("`{f}`")).collect();
     let more = match files.len().saturating_sub(NAMED) {
         0 => String::new(),
@@ -176,7 +179,12 @@ fn question(files: &[&str], aside: Option<&str>) -> String {
     let on = aside.map_or(String::new(), |b| {
         format!(" It is on the branch `{b}` on GitHub now: merge it into your copy if you want it.")
     });
-    format!("CoderHelm keeps half-done work of this run that your copy was made without, in {named}{more}.{on} To go on without it, give the run back again.")
+    let made = if sure {
+        "was made without"
+    } else {
+        "may not have"
+    };
+    format!("CoderHelm keeps half-done work of this run that your copy {made}, in {named}{more}.{on} To go on without it, give the run back again.")
 }
 
 #[cfg(test)]
@@ -185,9 +193,9 @@ mod tests {
 
     #[test]
     fn the_question_names_a_few_files_and_the_way_on() {
-        let q = question(&["a.ts"], None);
+        let q = question(&["a.ts"], None, true);
         assert_eq!(q, "CoderHelm keeps half-done work of this run that your copy was made without, in `a.ts`. To go on without it, give the run back again.");
-        let q = question(&["a", "b", "c", "d", "e"], Some("shop-1-half-done"));
-        assert!(q.contains("in `a`, `b`, `c` and 2 more files. It is on the branch `shop-1-half-done` on GitHub now"), "{q}");
+        let q = question(&["a", "b", "c", "d", "e"], Some("shop-1-half-done"), false);
+        assert!(q.contains("your copy may not have, in `a`, `b`, `c` and 2 more files. It is on the branch `shop-1-half-done` on GitHub now"), "{q}");
     }
 }

@@ -588,6 +588,8 @@ async fn continue_run(
             run_id,
             &key,
             on,
+            rec.kind,
+            false,
         )
         .await
         {
@@ -671,7 +673,8 @@ pub(crate) async fn put_kept(state: &WorkerState, m: &PutKept) -> Result<bool, S
         .split_once('/')
         .ok_or("the work names no repository")?;
     let on = (owner, name, m.branch.as_str());
-    if !carry_work(state, &t, team, acc.installation_id, run, &kept, on).await? {
+    let app = acc.installation_id;
+    if !carry_work(state, &t, team, app, run, &kept, on, rec.kind, true).await? {
         return Ok(false);
     }
     if m.own {
@@ -680,10 +683,15 @@ pub(crate) async fn put_kept(state: &WorkerState, m: &PutKept) -> Result<bool, S
     Ok(true)
 }
 
+/// What [`carry_work`] said it left out of the work.
+const LEFT_OUT: &str = "local_carry_left_out";
+
 /// The accepted work at `key` written on the run's branch (from the base
 /// it was made on), with the person as its author. `false` when there was
-/// nothing to carry.
-async fn carry_work(
+/// nothing to carry. `kind`: the round it was made in. `theirs`: only while
+/// the run is still with the person who took it over, and keeps this work.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn carry_work(
     state: &WorkerState,
     t: &Tables,
     team: &str,
@@ -691,6 +699,8 @@ async fn carry_work(
     run_id: &str,
     key: &str,
     on: (&str, &str, &str),
+    kind: RoundKind,
+    theirs: bool,
 ) -> Result<bool, String> {
     let Some(acc) = t.blob::<super::land::Accepted>(key).await? else {
         return Ok(false);
@@ -715,11 +725,11 @@ async fn carry_work(
             let author = super::land::person_identity(&github, &person).await?;
             let committer = super::land::bot_identity(&github).await?;
             let who = (&author, &committer);
-            let (kind, base) = (RoundKind::Continue, &acc.base_sha);
+            let base = &acc.base_sha;
             let made = super::land::rebuild_kept(&github, kind, on, base, &acc.commits, who);
             let (sha, left) = made.await?;
             if !left.is_empty() {
-                crate::passes::add_progress_note(state, team, run_id, &left).await;
+                crate::passes::add_progress_note_once(state, team, run_id, LEFT_OUT, &left).await;
             }
             sha
         }
@@ -727,7 +737,19 @@ async fn carry_work(
     let offered = super::hand_off::OFFERED_HEAD;
     let offered = super::land::rec_text(state, team, run_id, offered).await;
     let paths = super::land::touched(&acc.commits);
-    let earlier = super::land::Earlier::UpTo(&offered);
+    // A fix round's branch is its pull request's: what came there since stays.
+    let earlier = match is_fix(kind) {
+        true => super::land::Earlier::Nothing,
+        false => super::land::Earlier::UpTo(&offered),
+    };
+    // It may have gone back to CoderHelm while this was made.
+    if theirs {
+        let rec = t.run_local(team, run_id).await?.ok_or("no such run")?;
+        let kept = super::land::read_text(state, team, run_id, "local_checkpoint").await?;
+        if rec.state != Some(LocalState::TakenOver) || kept != key {
+            return Ok(false);
+        }
+    }
     super::land::put_on_branch(&github, on, &sha, earlier, &paths).await?;
     Ok(true)
 }

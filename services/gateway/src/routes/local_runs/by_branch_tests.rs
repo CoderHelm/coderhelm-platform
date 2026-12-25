@@ -118,6 +118,7 @@ impl Own {
                 branch: self.branch.clone(),
                 head: head.into(),
             }),
+            from_branch: Some(false),
             ..nothing()
         }
     }
@@ -1091,5 +1092,30 @@ async fn a_worker_that_does_not_come_holds_nobody_up() {
         let (_, v) = send(&o.state, &tok, o.run, o.pushed(&head)).await;
         assert_eq!(v["notes"][0]["code"], "kept_work", "{puts:?}: {v}");
         assert!(!v.to_string().contains("half-done`"), "not there: {v}");
+    }
+}
+
+/// The round ended just as its own machine took the run over, so that made
+/// its copy from the branch: the give-back says so, although machine, round
+/// and start are the same. One that doesn't say is asked too.
+#[tokio::test]
+async fn the_rounds_machine_says_how_its_copy_was_made() {
+    for (run, from_branch, says) in [
+        ("BYB51", Some(true), "was made without"),
+        ("BYB52", None, "may not have"),
+    ] {
+        let o = Own::coding(run).await;
+        let key = half_done(&o).await;
+        o.take_making(&o.tok, Some(false)).await;
+        let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+        let given = HandedPost {
+            from_branch,
+            ..o.pushed(&head)
+        };
+        let v = o.stays(given, StatusCode::OK).await;
+        assert_eq!(v["notes"][0]["code"], "kept_work", "{v}");
+        assert!(v.to_string().contains(says), "{v}");
+        let row = run_item(&o.state, o.run).await;
+        assert_eq!(row["local_checkpoint"], json!(key), "{row}");
     }
 }

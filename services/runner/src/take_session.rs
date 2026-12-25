@@ -362,10 +362,19 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
                 .map_err(|s| format!("{} Nothing was taken over.", s.why))?;
         }
     }
-    // Nothing a round left here: then the branch is all the copy has.
-    let from_branch =
-        !runs_here && !repo.is_empty() && handover::left_behind(run_id, &repo).is_empty();
-    let a = match handover::take(api, dev, run_id, true, from_branch) {
+    // Nothing a round left here: then the branch is all the copy has. What
+    // can't be looked at isn't said to be one or the other.
+    let from_branch = if runs_here {
+        Some(false)
+    } else if repo.is_empty() || std::fs::read_dir(home::work_dir()).is_err() {
+        None
+    } else {
+        Some(handover::left_behind(run_id, &repo).is_empty())
+    };
+    if from_branch != Some(false) {
+        println!("Taking it over. This can take a few seconds...");
+    }
+    let mut a = match handover::take(api, dev, run_id, true, from_branch) {
         Ok(a) => a,
         // An older server says so to the person who has it already: a round
         // that is still stopping leaves its copy here.
@@ -412,6 +421,12 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
                 return Ok(Got::Later);
             }
             // It ended before it heard: there is no copy, its branch is.
+            // Said again, so that what the round saved is on it first.
+            Waited::Ended if handover::left_behind(run_id, &a.repo).is_empty() => {
+                if let Ok(now) = handover::take(api, dev, run_id, true, Some(true)) {
+                    a = now;
+                }
+            }
             Waited::Ended => {}
         }
     } else if !a.copy_on.is_empty() && !copy_here {
@@ -842,7 +857,10 @@ fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
     if aside {
         handover::forget_round(&a.run_id);
     }
-    Ok(mine(h))
+    Ok(mine(Handed {
+        from_branch: Some(true),
+        ..h
+    }))
 }
 
 /// Makes the first of `left` the person's to work in; the older ones are

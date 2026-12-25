@@ -80,6 +80,11 @@ pub struct HandedPost {
     /// question is the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<String>,
+    /// Whether this copy was made from the run's branch. `false`: it is the
+    /// one a round worked in. Absent when that isn't known, and from an
+    /// older runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_branch: Option<bool>,
 }
 
 /// What the person pushed to the run's branch before giving it back.
@@ -132,7 +137,8 @@ pub struct TakeoverPost {
     #[serde(default)]
     pub keeps_copy: bool,
     /// Whether that copy is made from the run's branch, because no round
-    /// left one on this machine. Absent from an older runner.
+    /// left one on this machine. Absent when that can't be told, and from an
+    /// older runner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_branch: Option<bool>,
 }

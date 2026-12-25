@@ -115,6 +115,7 @@ pub(super) fn post(kind: HandedKind, path: &str, body: &str) -> HandedPost {
         pushed: None,
         note: String::new(),
         answers: None,
+        from_branch: None,
     }
 }
 
@@ -601,6 +602,7 @@ pub(super) fn nothing() -> HandedPost {
         pushed: None,
         note: String::new(),
         answers: None,
+        from_branch: None,
     }
 }
 
