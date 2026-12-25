@@ -15,7 +15,7 @@ use common::local_runs::store::{state_str, RunRecord, Tables, Write};
 use common::local_runs::LandMessage;
 use tracing::warn;
 
-use super::{now, s};
+use super::{n, now, s};
 use crate::models::TicketMessage;
 use crate::WorkerState;
 
@@ -281,6 +281,8 @@ pub(crate) async fn to_cloud(
         ("local_state", s(state_str(LocalState::Checking))),
         // Its work stays the run's, whatever fails.
         ("local_checkpoint", s(&first.upload_key)),
+        // The round goes from the queue below: only the run names it then.
+        ("local_round", n(round)),
     ];
     match t
         .take_over(team, run_id, rec.lease.epoch, &holder, now(), &sets)
@@ -303,6 +305,8 @@ pub(crate) async fn to_cloud(
         }
     }
     let epoch = rec.lease.epoch + 1;
+    // Before the landing is queued: once it runs, the next round may wait.
+    let _ = t.delete_work(team, &rec.person, run_id).await;
     let landing = LandMessage {
         epoch,
         cloud: ended(work.map(|w| w.state.as_str()), reason).into(),
@@ -316,7 +320,6 @@ pub(crate) async fn to_cloud(
     // again from the first landing, under a newer epoch, so of two landings
     // sent only the last one lands.
     settled(t, team, run_id, round).await;
-    let _ = t.delete_work(team, &rec.person, run_id).await;
     let _ = t.release(team, run_id, &holder, epoch, &[]).await;
     Ok(())
 }

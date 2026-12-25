@@ -2465,6 +2465,7 @@ fn a_look_that_comes_again_lands_the_work_it_took_back() {
             let t = r.tables();
             let took = t.take_over(TEAM, &r.run, epoch, holder, now, &sets).await;
             assert_eq!(took.unwrap(), Write::Done);
+            t.delete_work(TEAM, ANA, &r.run).await.unwrap();
             for _ in 0..2 {
                 tick::run(&r.state, look.clone()).await.unwrap();
                 r.only_lands(kind).await;
