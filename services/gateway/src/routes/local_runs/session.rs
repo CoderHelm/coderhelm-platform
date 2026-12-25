@@ -957,6 +957,27 @@ pub async fn takeover(
     takeover_as(&state, &claims, &run_id, On::default()).await
 }
 
+/// Why a run on the person's machine can't be taken over yet: CoderHelm
+/// checks the machine's work now.
+pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
+    // The machine finished and gave the run back; its work is on its way to
+    // the branch, and its copy is gone. Taken over now, the person would
+    // have neither. While the machine still holds the run it has the copy.
+    if matches!(
+        rec.state,
+        Some(LocalState::Uploading) | Some(LocalState::Checking)
+    ) && !rec.lease.holder.starts_with("local:")
+    {
+        return Some("Your machine finished this round, and CoderHelm is checking its work before it goes on the branch. Take the run over once that's done.");
+    }
+    // The work is on its branch and a step in the cloud checks it now: two
+    // would work on the run at once.
+    if rec.state == Some(LocalState::Pushed) && rec.status == common::run_status::RUNNING {
+        return Some("Your machine's work is on the run's branch, and CoderHelm is checking it now. Take the run over once that's done.");
+    }
+    None
+}
+
 /// Where a takeover was asked for: nowhere for the run page or a session,
 /// else the person's machine, and whether it keeps a copy when no other
 /// does.
@@ -964,6 +985,10 @@ pub async fn takeover(
 pub struct On<'a> {
     pub device: Option<&'a str>,
     pub keeps_copy: bool,
+    /// The page's "Work on it in Claude Code": only while this device's
+    /// lease holds the run, and it is asked to open Claude in the same
+    /// write.
+    pub open: Option<&'a str>,
 }
 
 impl<'a> On<'a> {
@@ -1060,6 +1085,12 @@ async fn take_as_read(
         if super::handed::over(&rec.status) {
             return Ok(conflict("This run has ended. Its branch is yours to use."));
         }
+        // Theirs since the press was read, without the page's ask in it.
+        if on.open.is_some() {
+            return Ok(conflict(
+                "The run moved on just now. Look at it again and try once more.",
+            ));
+        }
         // Theirs already: the same answer, and nothing changes but that
         // this machine keeps the copy when no other does.
         let mut item = item.clone();
@@ -1121,24 +1152,8 @@ async fn take_as_read(
             "This run is in CoderHelm's cloud. Takeover is for a run on your machine; to finish a cloud run yourself, cancel it on its page, then pull its branch.",
         ));
     }
-    // The machine finished and gave the run back; its work is on its way to
-    // the branch, and its copy is gone. Taken over now, the person would
-    // have neither. While the machine still holds the run it has the copy.
-    if matches!(
-        rec.state,
-        Some(LocalState::Uploading) | Some(LocalState::Checking)
-    ) && !rec.lease.holder.starts_with("local:")
-    {
-        return Ok(conflict(
-            "Your machine finished this round, and CoderHelm is checking its work before it goes on the branch. Take the run over once that's done.",
-        ));
-    }
-    // The work is on its branch and a step in the cloud checks it now: two
-    // would work on the run at once.
-    if rec.state == Some(LocalState::Pushed) && rec.status == common::run_status::RUNNING {
-        return Ok(conflict(
-            "Your machine's work is on the run's branch, and CoderHelm is checking it now. Take the run over once that's done.",
-        ));
+    if let Some(why) = being_checked(&rec) {
+        return Ok(conflict(why));
     }
     let at = now();
     let was_writing = writing_now(&rec, &claims.sub, at);
@@ -1156,6 +1171,11 @@ async fn take_as_read(
         },
         None => (writer.to_string(), !writer.is_empty()),
     };
+    if on.open.is_some_and(|d| d != copy_device) {
+        return Ok(conflict(
+            "The run moved on just now. Look at it again and try once more.",
+        ));
+    }
     let holder = person_holder(&claims.sub);
     // The epoch moves on: nothing more of the machine's round is taken
     // (progress, upload or finish), and its next heartbeat tells it to stop
@@ -1167,6 +1187,10 @@ async fn take_as_read(
         ("local_taken_over_at", s(&rfc(at))),
         ("local_handed_device", s(&copy_device)),
         ("local_give_back_at", s("")),
+        (
+            super::open_here::OPEN_AT,
+            s(&on.open.map(|_| rfc(at)).unwrap_or_default()),
+        ),
         (super::handed::ASKED, s("")),
         // Theirs again before an earlier give-back went on.
         (common::local_runs::given::BRANCH, s("")),

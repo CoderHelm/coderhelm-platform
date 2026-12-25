@@ -886,6 +886,35 @@ impl Tables {
         q.send().await.map(|_| ()).map_err(err)
     }
 
+    /// Sets `field` on a run, only while `person` has it with its copy on
+    /// `device`: refused once it moved on.
+    pub async fn set_while_theirs(
+        &self,
+        team: &str,
+        run: &str,
+        person: &str,
+        device: &str,
+        field: &str,
+        value: &str,
+    ) -> Result<Write, String> {
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression("SET #f = :v")
+            .condition_expression(
+                "local_state = :taken AND local_taken_over_by = :p AND local_handed_device = :d",
+            )
+            .expression_attribute_names("#f", field)
+            .expression_attribute_values(":v", s(value))
+            .expression_attribute_values(":p", s(person))
+            .expression_attribute_values(":d", s(device))
+            .expression_attribute_values(":taken", s(state_str(LocalState::TakenOver)));
+        cond(q.send().await)
+    }
+
     /// `device` keeps the copy of a run `person` took over, in place of
     /// `was` ("" when no machine did).
     pub async fn keep_copy_on(

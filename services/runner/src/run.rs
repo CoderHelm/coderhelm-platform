@@ -2273,11 +2273,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         crate::handover::send_copy(&ctx.api, &ctx.device_id, &h);
         // Taken over in a terminal here, Claude opens there by itself.
         if crate::take_session::guard(&c.run_id).is_some() {
-            let _ = crate::notify::show(
-                &format!("{} is yours now", b.ticket_key),
-                "Its copy is on this machine. Open CoderHelm in a terminal: it is on top of the list, under With you.",
-                "",
-            );
+            crate::window::yours_now(&c.run_id);
         }
         End::new(Outcome::Stopped, "R-HANDED-OVER", None)
     };

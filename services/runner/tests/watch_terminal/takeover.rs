@@ -665,6 +665,62 @@ fn a_push_that_is_refused_says_so_and_nothing_is_given_back() {
     assert_eq!(f.on_branch("cart.ts"), "export const cart = [1];");
 }
 
+#[test]
+fn the_run_pages_window_opens_claude_and_says_what_it_does() {
+    let f = fern("tk-window", EDIT);
+    // A window opens only for the person this machine is connected as.
+    let config = f.m.home.join(".coderhelm/config.json");
+    let mut c: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    c["person_id"] = json!("USER#priya");
+    std::fs::write(&config, c.to_string()).unwrap();
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.shows("Keep it for now");
+    answer(&mut t, "\x1b");
+    t.ends();
+
+    // What the background service leaves for the window it opens. The window
+    // runs this command and is told nothing on its command line.
+    let dir = f.m.state().join("window");
+    let press = || std::fs::write(dir.join("r1.asked"), "").unwrap();
+    let seat = || std::fs::read_to_string(dir.join("r1.seat")).unwrap_or_default();
+    let doing = |step: &str| seat().contains(&format!("\"{step}\""));
+    let free = || {
+        let file = std::fs::File::open(dir.join("r1.seat")).unwrap();
+        // SAFETY: a lock on our own open file.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    };
+    f.does("sleep 2\n");
+    press();
+    let mut t = f.open(&["takeover", "--asked"]);
+    t.shows("Claude is here");
+    assert!(doing("claude") && !free(), "{}", seat());
+    assert!(!dir.join("r1.asked").exists(), "a press opens once");
+    t.shows("> Give it back");
+    assert!(doing("asking") && !free(), "{}", seat());
+    answer(&mut t, "\x1b");
+    has(&t.ends(), "stays yours");
+    assert!(free() && seat().contains("\"ended\":true"), "{}", seat());
+
+    // Closed while Claude is open: the seat is free, and not as answered.
+    f.does("exec sleep 30\n");
+    press();
+    let t = f.open(&["takeover", "--asked"]);
+    t.shows("Claude is here");
+    drop(t);
+    for _ in 0..100 {
+        if free() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(free() && seat().contains("\"ended\":false"), "{}", seat());
+    f.still_theirs();
+
+    // With nothing pressed there is nothing to open.
+    let mut t = f.open(&["takeover", "--asked"]);
+    has(&t.ends(), "Nothing is waiting to open here");
+}
+
 /// The branch got a commit that changes the same line.
 #[test]
 fn a_clash_with_newer_commits_is_settled_in_claude() {

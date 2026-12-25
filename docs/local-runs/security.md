@@ -54,6 +54,21 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
 
 **What is left.** Data can still leave through hosts the profile allows, such as a package registry, and a teammate can still write a harmful comment, the same power they have over CoderHelm's cloud runs. The upload checks and human review apply either way.
 
+## A window opened from the run page
+
+**The risk.** A button on a web page opens a terminal on a person's Mac. Somebody else could try to open one there, or to have it run something.
+
+**What CoderHelm does.**
+
+- Only the person whose machine has the run can press it. The server compares the machine's own person with the signed-in one before it takes anything over; an admin, the ticket's assignee on somebody else's machine and an API key are refused. Presses are limited to 10 a minute, and each is in the audit log.
+- The message to the machine names the run and nothing else. The runner looks the run up in its own record of copies, and opens it only when the copy is there and was taken over by the person the machine is connected as.
+- The window runs one fixed file that starts CoderHelm. No run id, ticket, title or text from the server is in that file or in a command line. Which run it is waits in a private folder that CoderHelm reads once it runs.
+- The terminal is one of a fixed list. Opening uses macOS `open`, which needs no permission to control other apps.
+- Nothing opens over a locked screen, while somebody else is at the Mac, when the lock can't be read, or for a press older than 3 minutes. A notification comes instead.
+- A notification's buttons leave a note in CoderHelm's folder, and the runner checks the run again before it does anything. macOS asks for an unlocked Mac first.
+
+**What is left.** Somebody with the person's own signed-in session can take over that person's runs, make a Claude window open on that person's unlocked Mac, and give a run back. They can't type into the window, choose what it runs, or reach another person's machine.
+
 ## The person's own MCP servers
 
 **The risk.** A person's MCP server holds their own access: a cloud account, a database, a mailbox. An injected instruction could try to make the unattended agent use it to change a live system or to read something out.

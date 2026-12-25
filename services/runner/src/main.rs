@@ -25,6 +25,9 @@ fn main() {
     if wide != path {
         std::env::set_var("PATH", &wide);
     }
+    if !matches!(cmd, "daemon" | "mcp" | "completion" | "__complete") {
+        coderhelm_runner::window::note_terminal();
+    }
     let code = match cmd {
         "" => coderhelm_runner::repos_cli::bare(),
         "setup" => cli::setup(rest),
@@ -41,6 +44,10 @@ fn main() {
         "pause" => cli::pause(true),
         "resume" => cli::pause(false),
         "start" => cli::start(rest),
+        // What a window the run page opened runs.
+        "takeover" if rest.len() == 1 && rest[0] == "--asked" => {
+            coderhelm_runner::window::cmd_asked()
+        }
         "takeover" => coderhelm_runner::handover::cmd_takeover(rest),
         "giveback" | "give-back" => coderhelm_runner::handover::cmd_giveback(rest),
         "move" => coderhelm_runner::moves::cmd_move(rest),

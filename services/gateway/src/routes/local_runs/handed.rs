@@ -113,6 +113,7 @@ pub async fn runner_takeover(
     let on = super::session::On {
         device: Some(&c.device.device_id),
         keeps_copy: post.keeps_copy,
+        ..Default::default()
     };
     super::session::takeover_as(&state, &c.member, &run_id, on).await
 }
@@ -272,6 +273,10 @@ fn push_yourself(brief: &Brief, ticket: &str, run: &str, pr_branch: &str) -> Str
 
 /// When the machine was told of the run page's request.
 pub const ASKED: &str = "local_give_back_asked";
+
+/// When the machine was told of it. What the machine said before that isn't
+/// its answer.
+pub const TOLD: &str = "local_give_back_told";
 
 /// The run page's line: its activity shows one, cut at 240 characters, so
 /// the commands are for the terminal.
@@ -852,7 +857,11 @@ pub async fn asked_back(
         }
         let at = text("local_give_back_at").unwrap_or_default();
         if !at.is_empty() {
-            let told = [("local_give_back_at", s("")), (ASKED, s(&at))];
+            let told = [
+                ("local_give_back_at", s("")),
+                (ASKED, s(&at)),
+                (TOLD, s(&chrono::Utc::now().to_rfc3339())),
+            ];
             match tables(state).set_run(team, &run, &told).await {
                 Ok(()) => out.push(run.clone()),
                 Err(e) => {

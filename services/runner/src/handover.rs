@@ -906,6 +906,10 @@ pub fn forget_brief(h: &Handed) {
 /// The daemon's part of a give-back pressed on the run page: no question
 /// (the page asked), and a notification with the result.
 pub fn give_back_from_dashboard(api: &Api, dev: &str, run_id: &str) {
+    // Claude is open for it: the window asks, and nothing is sent.
+    if crate::window::give_back_waits(run_id) {
+        return;
+    }
     let (title, body) = give_back_asked(api, dev, run_id);
     let _ = notify::show(&title, &body, "");
 }
@@ -920,11 +924,23 @@ pub(crate) fn give_back_asked(api: &Api, dev: &str, run_id: &str) -> (String, St
         .map_or_else(|| "Your run".to_string(), |h| h.ticket.clone());
     let why = match (found, crate::take_session::guard(run_id)) {
         (None, _) => nothing_here(of.as_ref()).to_string(),
-        (_, None) => "It is open in Claude. Leave Claude, then choose Give it back.".to_string(),
+        (_, None) => {
+            let why = "It is open in Claude. Leave Claude, then choose Give it back.";
+            crate::window::back_failed(run_id, why, false);
+            why.to_string()
+        }
         (Some(mut h), Some(_seat)) => {
-            match crate::give::give(api, dev, &mut h, "", false, &|_| {}) {
+            let sent = crate::window::while_sending(run_id, || {
+                crate::give::give(api, dev, &mut h, "", false, &|_| {})
+            });
+            match sent {
                 Ok(m) => return (format!("{ticket} is back with CoderHelm"), m),
-                Err(e) => e.why,
+                Err(e) => {
+                    // Something has to change first, there or in Claude.
+                    let again = !e.closed && !e.who && e.ask.is_empty();
+                    crate::window::back_failed(run_id, &e.why, again);
+                    e.why
+                }
             }
         }
     };
