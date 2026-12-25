@@ -19,6 +19,28 @@ pub const START_AT: &str = "local_given_start_at";
 /// a worker's longest life.
 pub const START_SECS: i64 = 16 * 60;
 
+/// What the worker is asked, by a direct call, to put on a branch: the
+/// half-done work CoderHelm keeps of a run its person took over
+/// (`local_checkpoint`), so that a copy made from the branch has it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PutKept {
+    pub team_id: String,
+    pub run_id: String,
+    /// The kept work, as the run names it.
+    pub key: String,
+    /// The run's own branch, or a new one beside it.
+    pub branch: String,
+    /// It is the run's own: nothing is kept apart once the work is on it.
+    pub own: bool,
+}
+
+/// The call that carries [`PutKept`]. An older worker fails it.
+pub const PUT_KEPT: &str = "put_kept";
+/// The kept work the person was asked about in this takeover, and that a
+/// copy was made without.
+pub const KEPT_TOLD: &str = "local_kept_told";
+pub const KEPT_LEFT_OUT: &str = "local_kept_left_out";
+
 /// The worker's word, in its health answer's `takes`, that it goes on from
 /// a given-back branch.
 pub const TAKES: &str = "given_back";

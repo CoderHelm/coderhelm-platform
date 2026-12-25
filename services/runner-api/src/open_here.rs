@@ -49,6 +49,10 @@ pub struct OpenAsk {
     /// ([`CopyHere::no_copy`]).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ask: String,
+    /// "Give it back" was pressed for a run the machine named no copy of:
+    /// only look for it and say what was found; open nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub look: bool,
 }
 
 /// How a copy the person has is doing on its machine.
@@ -228,6 +232,7 @@ mod tests {
             run_id: "run_1".into(),
             late: false,
             ask: String::new(),
+            look: false,
         };
         assert_eq!(
             serde_json::to_value(&a).unwrap(),

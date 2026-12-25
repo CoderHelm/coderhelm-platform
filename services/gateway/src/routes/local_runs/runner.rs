@@ -1462,6 +1462,15 @@ pub async fn poll(
     let started = std::time::Instant::now();
     let mut first = true;
     let mut handed = req.handed.clone();
+    // What it says to a give-back it was asked to look for.
+    {
+        let mut device = c.device.clone();
+        device.beat = Some(beat.clone());
+        device.last_seen = now();
+        let member = c.member.clone();
+        let c = Caller { device, member };
+        super::handed::back_without_a_copy(&state, &c).await;
+    }
     let mut unnamed = super::open_here::asked_there(&state, &c.device, &req.copies).await;
     loop {
         let leases = renew_held(&state, &c, &team, &req).await;

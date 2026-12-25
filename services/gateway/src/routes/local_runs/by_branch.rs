@@ -25,7 +25,7 @@ use runner_api::run::{Brief, RoundKind};
 use runner_api::upload::{GateNote, Verdict};
 use runner_api::ErrorCode;
 
-use super::handed::{not_taken, over, plain_ref, resume, several, NotOn};
+use super::handed::{not_taken, not_taken_yet, over, plain_ref, resume, several, NotOn};
 use super::runner::Caller;
 use super::{fail, ok, tables, unavailable};
 use crate::AppState;
@@ -44,6 +44,9 @@ pub(super) struct Given<'a> {
     pub branch: &'a str,
     pub head: &'a str,
     pub by: &'a str,
+    /// The kept work the give-back was judged with: the run goes on only
+    /// while it is still that, since nothing is kept after it.
+    pub seen: Option<&'a str>,
 }
 
 type Item = HashMap<String, AttributeValue>;
@@ -253,7 +256,12 @@ pub(super) async fn page_says(
 }
 
 /// The one branch the run's work is on, or goes on first.
-async fn branch_of(t: &Tables, team: &str, rec: &RunRecord, item: &Item) -> Result<Branch, String> {
+pub(super) async fn branch_of(
+    t: &Tables,
+    team: &str,
+    rec: &RunRecord,
+    item: &Item,
+) -> Result<Branch, String> {
     let run = &rec.run_id;
     // One branch says nothing of the others.
     let several_repositories = || {
@@ -351,7 +359,7 @@ pub(super) async fn as_it_is(
     rec: &RunRecord,
     item: &Item,
     person: &str,
-    no_copy: &str,
+    no_copy: Option<&super::open_here::NoCopy>,
 ) -> Result<Option<String>, NotOn> {
     let failed = |e: String| NotOn::Said(unavailable("Branch not read for a give-back", e));
     let branch = match branch_of(&tables(state), team, rec, item).await {
@@ -373,6 +381,7 @@ pub(super) async fn as_it_is(
         branch: &branch,
         head: &at,
         by: person,
+        seen: Some(text(item, "local_checkpoint")),
     };
     resume(state, team, &rec.run_id, &kept, no_copy).await?;
     // Kept on the run: the sweep sends it when this one is lost.
@@ -437,6 +446,7 @@ fn taken(branch: &str) -> Response {
         verdict: Verdict::Accepted,
         notes: Vec::new(),
         message: format!("CoderHelm goes on from your work on `{branch}`."),
+        question: String::new(),
     })
 }
 
@@ -529,12 +539,26 @@ pub(super) async fn give_back(
         }
         Err(e) => return unavailable("Branch not compared for a give-back", e),
     }
+    match super::kept::ask_first(state, team, rec, item, req, &branch).await {
+        Ok(None) => {}
+        Ok(Some((ask, mark))) => {
+            let note = GateNote {
+                code: "kept_work".into(),
+                path: String::new(),
+                line: 0,
+                message: ask.clone(),
+            };
+            return not_taken_yet(state, team, rec, &ask, vec![note], mark).await;
+        }
+        Err(e) => return unavailable("Kept work not read for a give-back", e),
+    }
     let kept = Given {
         branch: &branch,
         head: &pushed.head,
         by: person,
+        seen: Some(text(item, "local_checkpoint")),
     };
-    if let Err(r) = resume(state, team, run, &kept, "").await {
+    if let Err(r) = resume(state, team, run, &kept, None).await {
         return r;
     }
     // Before the run goes on, so whatever writes next reads it.

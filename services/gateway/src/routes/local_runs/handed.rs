@@ -38,6 +38,7 @@ use runner_api::upload::{GateNote, UploadKind, UploadRequest, Verdict};
 use runner_api::{ErrorBody, ErrorCode};
 use serde_json::json;
 
+use super::open_here::NoCopy;
 use super::runner::{caller, to_accepted, Caller};
 use super::{fail, ok, tables, unavailable, Shared};
 use crate::models::Claims;
@@ -113,6 +114,7 @@ pub async fn runner_takeover(
     let on = super::session::On {
         device: Some(&c.device.device_id),
         keeps_copy: post.keeps_copy,
+        from_branch: post.from_branch,
         ..Default::default()
     };
     super::session::takeover_as(&state, &c.member, &run_id, on).await
@@ -303,6 +305,19 @@ pub(super) async fn not_taken(
     page: &str,
     notes: Vec<GateNote>,
 ) -> Response {
+    not_taken_yet(state, team, rec, page, notes, String::new()).await
+}
+
+/// The same, to ask the person something first: `question` marks it
+/// (`HandedAnswer::question`).
+pub(super) async fn not_taken_yet(
+    state: &AppState,
+    team: &str,
+    rec: &RunRecord,
+    page: &str,
+    notes: Vec<GateNote>,
+    question: String,
+) -> Response {
     let run = &rec.run_id;
     if !field(state, team, run, ASKED).await.is_empty() {
         crate::routes::ticket_comments::note(state, team, run, page).await;
@@ -314,6 +329,7 @@ pub(super) async fn not_taken(
         verdict: Verdict::Refused,
         notes,
         message: "CoderHelm didn't take the copy; nothing changed on the run.".into(),
+        question,
     })
 }
 
@@ -500,6 +516,7 @@ pub async fn handed(
                 verdict: Verdict::Refused,
                 notes: outcome.notes,
                 message: "CoderHelm didn't take the copy; nothing changed on the run.".into(),
+                question: String::new(),
             });
         }
         let name = match req.kind {
@@ -542,6 +559,7 @@ pub async fn handed(
                 verdict: Verdict::Accepted,
                 notes: Vec::new(),
                 message: "CoderHelm has the work so far; the copy is yours.".into(),
+                question: String::new(),
             })
         }
         HandedKind::GiveBack | HandedKind::Stays => {
@@ -604,11 +622,12 @@ async fn give_back_unchanged(
         };
         return refuse("push_yourself", yours, page).await;
     }
-    match go_on_as_it_is(state, team, run, rec, &c.member, "").await {
+    match go_on_as_it_is(state, team, run, rec, &c.member, None).await {
         Ok(message) => ok(HandedAnswer {
             verdict: Verdict::Accepted,
             notes: Vec::new(),
             message,
+            question: String::new(),
         }),
         Err(NotOn::Updating) => {
             let why = super::by_branch::UPDATING;
@@ -643,12 +662,17 @@ pub(super) async fn resume(
     team: &str,
     run_id: &str,
     given: &super::by_branch::Given<'_>,
-    no_copy: &str,
+    no_copy: Option<&NoCopy>,
 ) -> Result<(), Response> {
-    let same_press = if no_copy.is_empty() {
-        "attribute_exists(run_id)"
+    let same_press = if no_copy.is_some() {
+        "local_open_told = :told AND local_open_at = :e AND local_handed_device = :dev"
     } else {
-        "local_open_told = :told AND local_open_at = :e"
+        "attribute_exists(run_id)"
+    };
+    let as_seen = if given.seen.is_some() {
+        "(attribute_not_exists(local_checkpoint) OR local_checkpoint = :seen)"
+    } else {
+        "attribute_exists(run_id)"
     };
     // Only while still taken over: a second give-back finds it done.
     let q = state
@@ -661,7 +685,7 @@ pub(super) async fn resume(
             "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
         )
         .condition_expression(format!(
-            "local_state = :taken AND #s <> :merged AND {} AND {same_press}",
+            "local_state = :taken AND #s <> :merged AND {} AND {same_press} AND {as_seen}",
             common::run_status::not_ended("#s")
         ))
         .ended_values()
@@ -681,10 +705,15 @@ pub(super) async fn resume(
         .expression_attribute_values(":gp", s(given.by))
         .expression_attribute_values(":gt", AttributeValue::N(super::now().to_string()))
         .expression_attribute_values(":zero", AttributeValue::N("0".into()));
-    let q = if no_copy.is_empty() {
-        q
-    } else {
-        q.expression_attribute_values(":told", s(no_copy))
+    let q = match no_copy {
+        Some(n) => q
+            .expression_attribute_values(":told", s(&n.told))
+            .expression_attribute_values(":dev", s(&n.device)),
+        None => q,
+    };
+    let q = match given.seen {
+        Some(kept) => q.expression_attribute_values(":seen", s(kept)),
+        None => q,
     };
     if let Err(e) = q.send().await {
         let done = matches!(
@@ -692,7 +721,7 @@ pub(super) async fn resume(
             Some(aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(_))
         );
         return Err(if done {
-            let why = if no_copy.is_empty() {
+            let why = if no_copy.is_none() {
                 "This run was already given back, or it has ended."
             } else {
                 "The run moved on just now. Look at it again and try once more."
@@ -716,7 +745,7 @@ async fn go_on_as_it_is(
     run_id: &str,
     rec: &RunRecord,
     member: &Claims,
-    no_copy: &str,
+    no_copy: Option<&NoCopy>,
 ) -> Result<String, NotOn> {
     let actor = member.email.as_str();
     let stored = item(state, team, run_id)
@@ -811,12 +840,12 @@ pub async fn give_back(
     // so nothing waits for it.
     let no_copy = match &machine {
         Some(d) => match item(&state, &team, &run_id).await {
-            Ok(i) => super::open_here::no_copy_there(&i, d).unwrap_or_default(),
+            Ok(i) => super::open_here::no_copy_there(&i, d),
             Err(e) => return unavailable("Run not read for a give-back", e),
         },
-        None => String::new(),
+        None => None,
     };
-    if !no_copy.is_empty() {
+    if no_copy.is_some() {
         (had_copy, machine) = (false, None);
     }
     match machine.filter(|d| d.state == "active") {
@@ -829,53 +858,104 @@ pub async fn give_back(
             {
                 return unavailable("Give-back not recorded", e);
             }
+            if let Err(e) = super::open_here::look_there(&t, &d, &run_id).await {
+                return unavailable("Give-back not asked of the machine", e);
+            }
             ok(json!({
                 "waiting_for": d.machine_name,
                 "message": format!("{} answers when it's next online. If no code changed in this round, the run goes on. If something did, your work stays there and you get the commands to push it.", d.machine_name),
             }))
         }
         None => {
-            // No machine keeps a copy: the run goes on from its branch,
-            // unless there is work of it that isn't there.
-            let kept = match try_field(&state, &team, &run_id, "local_checkpoint").await {
-                Ok(k) => kept_in(&k, &team, &run_id, rec.round),
-                Err(e) => return unavailable("Kept work not read for a give-back", e),
-            };
-            let brief: Option<Brief> = match t
-                .blob(&Tables::blob_key(&team, &run_id, rec.round, "brief"))
-                .await
-            {
-                Ok(b) => b,
-                Err(e) => return unavailable("Round not read for a give-back", e),
-            };
-            let more = brief.as_ref().is_some_and(several);
-            if had_copy || kept || more {
-                let why = if more {
-                    "No machine can send this run's work now, and it is in several repositories, so CoderHelm can't go on from it. Nothing was removed. Close this run and start the ticket again."
-                } else if !no_copy.is_empty() {
-                    super::open_here::KEPT_WORK
-                } else {
-                    "No machine can send this run's work now, so CoderHelm doesn't go on without it. The run stays yours. Take it over on another machine of yours and give it back from there: it goes on from what is on its branch."
-                };
-                crate::routes::ticket_comments::note(&state, &team, &run_id, why).await;
-                return fail(StatusCode::CONFLICT, ErrorCode::Invalid, why);
+            let no_copy = no_copy.as_ref();
+            match without_a_machine(&state, &run_id, &rec, &claims, had_copy, no_copy).await {
+                Ok(message) => ok(json!({ "waiting_for": "", "message": message })),
+                Err(r) => r,
             }
-            match go_on_as_it_is(&state, &team, &run_id, &rec, &claims, &no_copy).await {
-                Ok(message) => {
-                    let message = if no_copy.is_empty() {
-                        message
-                    } else {
-                        "CoderHelm goes on from the run's branch.".to_string()
-                    };
-                    ok(json!({ "waiting_for": "", "message": message }))
-                }
-                Err(NotOn::Updating) => {
-                    let why = super::by_branch::UPDATING;
-                    crate::routes::ticket_comments::note(&state, &team, &run_id, why).await;
-                    fail(StatusCode::CONFLICT, ErrorCode::Invalid, why)
-                }
-                Err(NotOn::Said(r)) => r,
+        }
+    }
+}
+
+/// No machine keeps a copy: the run goes on from its branch, unless there is
+/// work of it that isn't there. The words for the person.
+async fn without_a_machine(
+    state: &AppState,
+    run_id: &str,
+    rec: &RunRecord,
+    claims: &Claims,
+    had_copy: bool,
+    no_copy: Option<&NoCopy>,
+) -> Result<String, Response> {
+    let (t, team) = (tables(state), claims.team_id.as_str());
+    let kept = match try_field(state, team, run_id, "local_checkpoint").await {
+        Ok(k) => kept_in(&k, team, run_id, rec.round),
+        Err(e) => return Err(unavailable("Kept work not read for a give-back", e)),
+    };
+    let brief: Option<Brief> = match t
+        .blob(&Tables::blob_key(team, run_id, rec.round, "brief"))
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => return Err(unavailable("Round not read for a give-back", e)),
+    };
+    let more = brief.as_ref().is_some_and(several);
+    if had_copy || kept || more {
+        let why = if more {
+            "No machine can send this run's work now, and it is in several repositories, so CoderHelm can't go on from it. Nothing was removed. Close this run and start the ticket again."
+        } else if no_copy.is_some() {
+            super::open_here::KEPT_WORK
+        } else {
+            "No machine can send this run's work now, so CoderHelm doesn't go on without it. The run stays yours. Take it over on another machine of yours and give it back from there: it goes on from what is on its branch."
+        };
+        crate::routes::ticket_comments::note(state, team, run_id, why).await;
+        return Err(fail(StatusCode::CONFLICT, ErrorCode::Invalid, why));
+    }
+    match go_on_as_it_is(state, team, run_id, rec, claims, no_copy).await {
+        Ok(_) if no_copy.is_some() => Ok("CoderHelm goes on from the run's branch.".into()),
+        Ok(message) => Ok(message),
+        Err(NotOn::Updating) => {
+            let why = super::by_branch::UPDATING;
+            crate::routes::ticket_comments::note(state, team, run_id, why).await;
+            Err(fail(StatusCode::CONFLICT, ErrorCode::Invalid, why))
+        }
+        Err(NotOn::Said(r)) => Err(r),
+    }
+}
+
+/// What a machine says to "Give it back" for a run it had named no copy of
+/// ([`super::open_here::look_there`]). Nothing of it is there: the run goes
+/// on by itself. Something that isn't a copy: the page says so, and nothing
+/// goes on. `c` with the poll that brings the answer.
+pub async fn back_without_a_copy(state: &AppState, c: &Caller) {
+    let d = &c.device;
+    let copies = d.beat.as_ref().map_or(&[][..], |b| &b.copies);
+    let there =
+        |c: &&runner_api::open_here::CopyHere| c.step == runner_api::open_here::CopyStep::NotOpened;
+    for run in copies.iter().filter(there).map(|c| c.run_id.as_str()) {
+        let Ok(stored) = item(state, &d.team_id, run).await else {
+            continue;
+        };
+        let pressed = stored.get("local_give_back_at").and_then(|v| v.as_s().ok());
+        if pressed.is_none_or(|p| p.is_empty()) {
+            continue;
+        }
+        let answered = match super::open_here::no_copy_there(&stored, d) {
+            Some(none) => {
+                let rec = RunRecord::from_item(&stored);
+                let went = without_a_machine(state, run, &rec, &c.member, false, Some(&none));
+                // Not read or not written: the next poll says it again.
+                Box::pin(went)
+                    .await
+                    .is_err_and(|r| !r.status().is_server_error())
             }
+            None => super::open_here::cant_send(&stored, d),
+        };
+        if !answered {
+            continue;
+        }
+        let over = [("local_give_back_at", s(""))];
+        if let Err(e) = tables(state).set_run(&d.team_id, run, &over).await {
+            tracing::warn!(run, error = %e, "A give-back's answer wasn't kept");
         }
     }
 }

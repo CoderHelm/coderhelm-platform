@@ -82,6 +82,10 @@ pub struct Handed {
     /// What is nowhere but in this copy, once that kept it past its time.
     #[serde(default)]
     pub held: String,
+    /// What CoderHelm asked when it was given back, once the person was
+    /// shown that: giving it back again answers it.
+    #[serde(default)]
+    pub question: String,
     /// When it was given back.
     #[serde(default)]
     pub given_at: String,
@@ -180,17 +184,14 @@ pub fn folder_for(run_id: &str) -> Option<String> {
 }
 
 /// Whether nothing of `run_id` is on this machine: no copy of anybody's, no
-/// folder, no record, and no round that still works. What can't be looked at
-/// counts as something.
+/// folder, no record, and no round that works or left something to send. What
+/// can't be looked at counts as something, the work folder itself too.
 pub fn none_on_disk(run_id: &str) -> bool {
     let work = home::work_dir();
-    let entry = crate::runs::find(&crate::runs::list(), run_id).unwrap_or_default();
-    !crate::take_session::works(&entry)
-        && names(run_id).all(|f| {
-            !recorded(&f)
-                && matches!(std::fs::symlink_metadata(work.join(f)),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        })
+    let gone = |p: PathBuf| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    std::fs::read_dir(&work).is_ok()
+        && !crate::window::round_here(run_id)
+        && names(run_id).all(|f| !recorded(&f) && gone(work.join(f)))
 }
 
 /// A name for a copy made now for a person: no record has it, and no folder.
@@ -676,6 +677,7 @@ pub fn post_for(h: &Handed, kind: HandedKind, message: &str) -> Result<HandedPos
         commits,
         pushed: None,
         note: String::new(),
+        answers: None,
     };
     Ok(p)
 }
@@ -706,11 +708,15 @@ pub fn take(
     dev: &str,
     run_id: &str,
     keeps_copy: bool,
+    from_branch: bool,
 ) -> Result<TakeoverAnswer, ApiError> {
     let r: Result<TakeoverAnswer, ApiError> = api.call(
         dev,
         &path_of(run_id, "takeover"),
-        &TakeoverPost { keeps_copy },
+        &TakeoverPost {
+            keeps_copy,
+            from_branch: Some(from_branch),
+        },
     );
     // Its words go on a terminal.
     r.map(|mut a| {
@@ -967,6 +973,7 @@ pub(crate) fn give_back_asked(api: &Api, dev: &str, run_id: &str) -> (String, St
         commits: Vec::new(),
         pushed: None,
         note: why.clone(),
+        answers: None,
     };
     let r: Result<HandedAnswer, ApiError> = api.call(dev, &path_of(run_id, "handed"), &post);
     let code = r.err().map_or_else(|| "told".to_string(), |e| e.code());

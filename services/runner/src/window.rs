@@ -287,6 +287,33 @@ pub fn give_back_waits(run_id: &str) -> bool {
     true
 }
 
+// ── Rounds that work here ──────────────────────────────────────────────
+
+static ROUNDS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// The runs whose round this service holds now.
+pub fn rounds(held: impl Iterator<Item = String>) {
+    *ROUNDS.lock().unwrap_or_else(|e| e.into_inner()) = Some(held.collect());
+}
+
+/// Whether a round of the run works here, or left something that still goes
+/// up. The history alone says nothing once a service holds the rounds: it
+/// also names one that a crash ended.
+pub(crate) fn round_here(run_id: &str) -> bool {
+    let left = crate::run::journal_path(run_id);
+    if !matches!(std::fs::symlink_metadata(left), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return true;
+    }
+    match &*ROUNDS.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(held) => held.contains(run_id),
+        None => {
+            let e = crate::runs::find(&crate::runs::list(), run_id).unwrap_or_default();
+            crate::take_session::works(&e)
+        }
+    }
+}
+
 // ── Work on its way with no window ─────────────────────────────────────
 
 static SENDING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
@@ -771,11 +798,14 @@ fn wanted(run_id: &str, yours: impl Fn(&str) -> Result<(), String>) {
         return open_for(&h, why);
     }
     // A round of it still stops here: its copy comes.
-    let entry = crate::runs::find(&crate::runs::list(), run_id).unwrap_or_default();
-    if crate::take_session::works(&entry) {
+    if round_here(run_id) {
         return;
     }
     let said = yours(run_id);
+    if said.is_ok() {
+        // What was said of an earlier press is over before this one is.
+        new_copy_comes(run_id);
+    }
     home::remove(&p);
     match said {
         Ok(()) => open_for(&unkept(run_id), why),
@@ -798,8 +828,39 @@ fn theirs(run_id: &str) -> Option<Handed> {
     (same && Path::new(&h.worktree).is_dir()).then_some(h)
 }
 
+const NOTHING_HERE: &str = "There is no copy of this run on that computer.";
+const NOT_A_COPY: &str = "Something of this run is on that computer, but not a copy that can be given back from here. Open Claude to go on there.";
+
+/// "Give it back" for a run this machine named no copy of: only looked for.
+/// A copy that is here is named from now on, and its give-back is asked for
+/// as any other's. Else the next poll says what was found.
+fn looked(ask: &OpenAsk) {
+    let (run, kept) = (&ask.run_id, theirs(&ask.run_id).is_some());
+    // Its window, or its round, says more in a moment.
+    let comes = file(run, "want").is_some_and(|p| p.exists())
+        || coming(run)
+        || seated(run).is_some()
+        || round_here(run);
+    let found = if handover::none_on_disk(run) {
+        NOTHING_HERE
+    } else {
+        NOT_A_COPY
+    };
+    remember(run, |k| {
+        k.pressed = true;
+        k.ask = ask.ask.clone();
+        if !kept && !comes {
+            k.why = Some(NoWindow::Failed);
+            k.failed = found.into();
+        }
+    });
+}
+
 /// The run page's button: a window, or a notification that says why not.
 pub fn asked(ask: &OpenAsk, windows_on: bool) {
+    if ask.look {
+        return looked(ask);
+    }
     let Some(h) = theirs(&ask.run_id) else {
         if ask.late {
             log::event("window_refused", &[("run", &ask.run_id)]);
@@ -1030,6 +1091,10 @@ pub fn tend() -> Vec<String> {
                     "Your work is safe on this machine.",
                     Buttons::Again,
                 );
+            } else if handover::load(&run).is_none() && known(&run).why.is_none() {
+                // Closed while it got the code. A window that couldn't get it
+                // says why itself.
+                could_not(&run, "The window was closed before the code was there.");
             }
         }
         // Said once, or nothing to say.
@@ -1405,6 +1470,94 @@ mod tests {
         assert_eq!(lines(&said), 2);
         let c = named("run_9").unwrap();
         assert_eq!((c.step, c.failed.as_str()), (CopyStep::Opening, ""));
+        done();
+    }
+
+    fn look(run: &str) -> OpenAsk {
+        OpenAsk {
+            look: true,
+            ..ask(run)
+        }
+    }
+
+    #[test]
+    fn a_run_given_back_is_only_looked_for() {
+        let (_h, said) = at_home("win12");
+        asked(&look("run_9"), true);
+        let c = named("run_9").unwrap();
+        assert_eq!((c.step, c.no_copy), (CopyStep::NotOpened, ask("run_9").ask));
+        assert_eq!(c.failed, NOTHING_HERE);
+        // Something of it is here: said, and never "nothing".
+        let left = home::work_dir().join("run_9.2");
+        std::fs::create_dir_all(&left).unwrap();
+        asked(&look("run_9"), true);
+        let c = named("run_9").unwrap();
+        assert_eq!((c.no_copy.as_str(), c.failed.as_str()), ("", NOT_A_COPY));
+        std::fs::remove_dir(&left).unwrap();
+        // The work folder can't be looked at, or a round left something.
+        let away = home::root().join("away");
+        std::fs::rename(home::work_dir(), &away).unwrap();
+        assert_eq!(named("run_9").unwrap().no_copy, "");
+        std::fs::rename(&away, home::work_dir()).unwrap();
+        assert_ne!(named("run_9").unwrap().no_copy, "");
+        let journal = crate::run::journal_path("run_9");
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        std::fs::write(&journal, b"{}").unwrap();
+        assert_eq!(named("run_9").unwrap().no_copy, "");
+        std::fs::remove_file(&journal).unwrap();
+        // A copy is on its way: no word of an old answer.
+        asked(&ask("run_9"), true);
+        asked(&look("run_9"), true);
+        let c = named("run_9").unwrap();
+        assert_eq!((c.step, c.no_copy.as_str()), (CopyStep::Opening, ""));
+        // Theirs, and here after all: named with the others from now on.
+        keep("run_9", "USER#priya");
+        asked(&look("run_9"), true);
+        assert_eq!(named("run_9").unwrap().no_copy, "");
+        assert_eq!(lines(&said), 0, "nothing opened");
+        done();
+    }
+
+    #[test]
+    fn an_old_answer_is_over_before_the_press_is() {
+        let (_h, _) = at_home("win13");
+        asked(&look("run_9"), true);
+        assert_ne!(named("run_9").unwrap().no_copy, "");
+        asked(&ask("run_9"), true);
+        std::env::set_var("CODERHELM_SCREEN", "locked");
+        wanted("run_9", |_| Ok(()));
+        // The window that makes the copy: nothing old is said beside it.
+        let seat = Seat::take("run_9").unwrap();
+        let c = named("run_9").unwrap();
+        assert_eq!((c.step, c.no_copy.as_str()), (CopyStep::Opening, ""));
+        // It was closed while it got the code.
+        drop(seat);
+        tend();
+        let c = named("run_9").unwrap();
+        assert!(
+            c.failed.contains("closed before the code was there"),
+            "{c:?}"
+        );
+        assert_eq!(c.no_copy, ask("run_9").ask);
+        done();
+    }
+
+    /// The history still says "running" after a crash; the service that runs
+    /// now holds no such round.
+    #[test]
+    fn a_round_a_crash_ended_is_not_waited_for() {
+        let (_h, said) = at_home("win14");
+        let e = serde_json::json!([{"run_id": "run_9", "ticket": "SHOP-9", "state": "running"}]);
+        std::fs::write(home::state_dir().join("runs.json"), e.to_string()).unwrap();
+        rounds(["run_9".to_string()].into_iter());
+        asked(&ask("run_9"), true);
+        wanted("run_9", |_| panic!("its copy comes"));
+        assert!(!handover::none_on_disk("run_9"));
+        rounds(std::iter::empty());
+        assert!(handover::none_on_disk("run_9"));
+        wanted("run_9", |_| Ok(()));
+        assert_eq!(lines(&said), 1);
+        *ROUNDS.lock().unwrap() = None;
         done();
     }
 

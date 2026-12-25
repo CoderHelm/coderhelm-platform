@@ -74,6 +74,12 @@ pub struct HandedPost {
     /// What the person says goes on with the run, in their words.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// The question this give-back answers ([`HandedAnswer::question`]):
+    /// the person was asked, and it goes on all the same. Empty when nothing
+    /// was asked. Absent from an older runner, whose next give-back after a
+    /// question is the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<String>,
 }
 
 /// What the person pushed to the run's branch before giving it back.
@@ -98,6 +104,10 @@ pub struct HandedAnswer {
     pub notes: Vec<GateNote>,
     /// One sentence for the person.
     pub message: String,
+    /// It was refused to ask the person something, said in `notes`. Giving
+    /// it back again with this in [`HandedPost::answers`] is their yes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub question: String,
 }
 
 /// Why a taken-over run has no branch to give it back by.
@@ -121,6 +131,10 @@ pub struct TakeoverPost {
     /// The run page's give-back then asks this machine for it.
     #[serde(default)]
     pub keeps_copy: bool,
+    /// Whether that copy is made from the run's branch, because no round
+    /// left one on this machine. Absent from an older runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_branch: Option<bool>,
 }
 
 /// `GET /api/runner/runs/{run_id}/takeover`: whose a run is now. Asking

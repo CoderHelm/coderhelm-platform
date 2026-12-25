@@ -6256,6 +6256,10 @@
           "message": {
             "type": "string",
             "description": "One sentence for the person."
+          },
+          "question": {
+            "type": "string",
+            "description": "It was refused to ask the person something, said in `notes`. Giving\nit back again with this in [`HandedPost::answers`] is their yes."
           }
         }
       },
@@ -6316,6 +6320,13 @@
           "note": {
             "type": "string",
             "description": "What the person says goes on with the run, in their words."
+          },
+          "answers": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The question this give-back answers ([`HandedAnswer::question`]):\nthe person was asked, and it goes on all the same. Empty when nothing\nwas asked. Absent from an older runner, whose next give-back after a\nquestion is the answer."
           }
         }
       },
@@ -8484,6 +8495,10 @@
           "ask": {
             "type": "string",
             "description": "Names this press. A machine that finds no copy says it back\n([`CopyHere::no_copy`])."
+          },
+          "look": {
+            "type": "boolean",
+            "description": "\"Give it back\" was pressed for a run the machine named no copy of:\nonly look for it and say what was found; open nothing."
           }
         }
       },
@@ -13202,6 +13217,13 @@
         "type": "object",
         "description": "`POST /api/runner/runs/{run_id}/takeover`. Sent without a body it reads\nas this with nothing set.",
         "properties": {
+          "from_branch": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether that copy is made from the run's branch, because no round\nleft one on this machine. Absent from an older runner."
+          },
           "keeps_copy": {
             "type": "boolean",
             "description": "This machine makes a copy for the person when no other keeps one.\nThe run page's give-back then asks this machine for it."

@@ -550,6 +550,7 @@ fn daemon_run(once: bool) -> i32 {
                 let _ = h.handle.join();
             }
         }
+        crate::window::rounds(held.keys().cloned());
         if once && claimed_once && held.is_empty() {
             return 0;
         }
@@ -1110,6 +1111,7 @@ fn daemon_run(once: bool) -> i32 {
                             total_tasks,
                         },
                     );
+                    crate::window::rounds(held.keys().cloned());
                     free_now -= 1;
                     claimed_once = true;
                     if once {

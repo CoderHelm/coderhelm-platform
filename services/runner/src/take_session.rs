@@ -349,20 +349,23 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
             "It stays with CoderHelm, which goes on planning.".into(),
         ));
     }
+    let repo = match entry.repo.as_str() {
+        "" => row.repo,
+        r => r.to_string(),
+    };
     if !runs_here {
         // The code comes from GitHub with the person's own sign-in: that is
         // tried first, so a run nobody can open isn't taken.
-        let repo = match entry.repo.as_str() {
-            "" => row.repo,
-            r => r.to_string(),
-        };
         if !repo.is_empty() {
             println!("Looking for the code of {repo}...");
             give::door(&home::user_home(), &repo, "main", true, false)
                 .map_err(|s| format!("{} Nothing was taken over.", s.why))?;
         }
     }
-    let a = match handover::take(api, dev, run_id, true) {
+    // Nothing a round left here: then the branch is all the copy has.
+    let from_branch =
+        !runs_here && !repo.is_empty() && handover::left_behind(run_id, &repo).is_empty();
+    let a = match handover::take(api, dev, run_id, true, from_branch) {
         Ok(a) => a,
         // An older server says so to the person who has it already: a round
         // that is still stopping leaves its copy here.
