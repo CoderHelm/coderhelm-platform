@@ -927,6 +927,9 @@ pub async fn review_note(
 
 // ── Takeover ──────────────────────────────────────────────────────────
 
+/// How often a takeover is tried while its round is being offered.
+const TAKE_TRIES: usize = 3;
+
 /// Statuses a run can be taken over in: still in flight, or waiting.
 pub const TAKEABLE: [&str; 5] = [
     common::run_status::PENDING,
@@ -1011,7 +1014,7 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'
             )
         }
     };
-    let rec = RunRecord::from_item(&item);
+    let mut rec = RunRecord::from_item(&item);
     let gs = |k: &str| {
         item.get(k)
             .and_then(|v| v.as_s().ok())
@@ -1142,20 +1145,49 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'
         // Theirs again before an earlier give-back went on.
         (common::local_runs::given::BRANCH, s("")),
     ];
-    match t
-        .take_over(&team, &run_id, rec.lease.epoch, &holder, at, &sets)
-        .await
-    {
-        Ok(Write::Done) => {}
-        Ok(Write::Refused) => {
-            return conflict("The run moved on just now. Look at it again and try once more.")
+    // The round goes off the queue in the same write. One no machine claimed
+    // yet is named only there: the run says from here on which round its
+    // person has, so what started it goes on when they give the run back.
+    let mut people = vec![rec.person.as_str(), assignee_of(&rec)];
+    people.retain(|p| !p.is_empty());
+    people.dedup();
+    let mut taken = None;
+    for _ in 0..TAKE_TRIES {
+        let mut works = Vec::new();
+        let mut round = None;
+        for person in &people {
+            match t.work_as_kept(&team, person, &run_id).await {
+                Ok(Some((w, kept))) => {
+                    round = round.or(Some((w.round, w.kind())));
+                    works.push((*person, Some(kept)));
+                }
+                Ok(None) => works.push((*person, None)),
+                Err(e) => return unavailable("Round not read for a takeover", e),
+            }
         }
-        Err(e) => return unavailable("Run not taken over", e),
+        let (number, kind) = round.unwrap_or((rec.round, rec.kind));
+        let mut sets = sets.to_vec();
+        if round.is_some() {
+            sets.push(("local_round", AttributeValue::N(number.to_string())));
+            sets.push(("local_round_kind", s(kind.as_str())));
+        }
+        match t
+            .person_takes(&team, &run_id, rec.lease.epoch, &holder, at, &sets, &works)
+            .await
+        {
+            Ok(Write::Done) => {
+                taken = Some((number, kind));
+                break;
+            }
+            // The round was offered meanwhile, or the run moved on.
+            Ok(Write::Refused) => {}
+            Err(e) => return unavailable("Run not taken over", e),
+        }
     }
-    let _ = t.delete_work(&team, &rec.person, &run_id).await;
-    if assignee_of(&rec) != rec.person {
-        let _ = t.delete_work(&team, assignee_of(&rec), &run_id).await;
-    }
+    let Some((number, kind)) = taken else {
+        return conflict("The run moved on just now. Look at it again and try once more.");
+    };
+    (rec.round, rec.kind) = (number, kind);
     // The run waits on the person who took it over.
     let pr_url = gs("pr_url");
     let wait = common::run_wait::WaitingOn::action(

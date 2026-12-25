@@ -1912,14 +1912,17 @@ impl Replay {
         let given = common::local_runs::given::BRANCH;
         // The step before the machine's round was queued well before.
         let earlier = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        // The takeover says which round it was, and takes it off the queue.
+        let round = aws_sdk_dynamodb::types::AttributeValue::N("1".into());
         let sets = [
             ("local_state", text("running")),
             (given, text(&branch)),
             ("step_queued_at", text(&earlier)),
+            ("local_round", round),
+            ("local_round_kind", text("initial")),
         ];
         let t = self.tables();
         t.set_run(TEAM, &self.run, &sets).await.unwrap();
-        // The takeover took the round off the machine's list.
         t.delete_work(TEAM, ANA, &self.run).await.unwrap();
         self.taken = self.aws.store.sent().len();
         branch
@@ -2167,6 +2170,57 @@ fn a_ci_round_given_back_is_taken_by_one_resume() {
         let before = r.aws.store.sent().len();
         tick::run(&r.state, r.given()).await.unwrap();
         assert_eq!(r.aws.store.sent().len(), before, "sent once only");
+    });
+}
+
+/// A fix round no machine claimed goes to the cloud when its wait ends: the
+/// cloud gets what started that round, once.
+#[test]
+fn a_fix_round_that_waited_goes_to_the_cloud_with_its_message() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        for kind in ["ci_fix", "human_review"] {
+            let mut r = Replay::new().await;
+            r.reach_the_code().await;
+            r.machine_sends(1, NOTED, Some(all_passed())).await;
+            let sets = [("executor", text("local")), ("status", text("awaiting_ci"))];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            let work = common::local_runs::store::Work {
+                team_id: TEAM.into(),
+                person_id: ANA.into(),
+                run_id: r.run.clone(),
+                round: 2,
+                kind: serde_json::from_value(json!(kind)).unwrap(),
+                state: "queued".into(),
+                ..Default::default()
+            };
+            r.tables().put_work(&work).await.unwrap();
+            let message = match kind {
+                "ci_fix" => WorkerMessage::Resume(common::messages::ResumeMessage {
+                    team_id: TEAM.into(),
+                    run_id: r.run.clone(),
+                    installation_id: 7,
+                    ..Default::default()
+                }),
+                _ => WorkerMessage::Feedback(comment_on(&r, 9)),
+            };
+            let key = Tables::blob_key(TEAM, &r.run, 2, "message");
+            r.tables().put_blob(&key, &message).await.unwrap();
+            r.taken = r.aws.store.sent().len();
+            let why = RouteReason::RunnerNotReady;
+            tick::to_cloud(&r.state, TEAM, &r.run, why, None).await;
+            let sent = r.aws.store.sent()[r.taken..]
+                .iter()
+                .filter(|b| match serde_json::from_str(b) {
+                    Ok(WorkerMessage::Resume(_)) => kind == "ci_fix",
+                    Ok(WorkerMessage::Feedback(m)) => m.review_id == 9,
+                    _ => false,
+                })
+                .count();
+            assert_eq!(sent, 1, "{kind}: {}", r.whole_story());
+            assert_eq!(r.steps_queued(), 0, "{kind}: {}", r.whole_story());
+            assert_eq!(r.row()["local_round"], json!(2), "{kind}");
+        }
     });
 }
 
