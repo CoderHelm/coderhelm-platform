@@ -73,6 +73,8 @@ pub(crate) struct Git {
     pub refuses: Option<&'static str>,
     /// The same, for the next such request only.
     pub refuses_once: Option<&'static str>,
+    /// Runs once, when the next commit is written.
+    pub at_commit: Option<Box<dyn FnOnce() + Send>>,
     /// What the public npm registry publishes: `zod/3.0.0` and its hash.
     pub published: BTreeMap<&'static str, &'static str>,
 }
@@ -103,6 +105,7 @@ impl Git {
             unknown: vec![],
             refuses: None,
             refuses_once: None,
+            at_commit: None,
             published: BTreeMap::new(),
         };
         let mut files = Files::new();
@@ -602,6 +605,9 @@ impl Git {
                 Some((200, json!({"sha": sha, "tree": tree, "truncated": false})))
             }
             ("POST", ["git", "commits"]) => {
+                if let Some(then) = self.at_commit.take() {
+                    then();
+                }
                 let sha = self.sha();
                 let parents = sent["parents"]
                     .as_array()
