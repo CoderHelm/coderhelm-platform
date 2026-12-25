@@ -1211,14 +1211,25 @@ async fn take_as_read(
             .filter(|_| !gs(super::open_here::TOLD_AT).is_empty())
         {
             let told = super::open_here::TOLD_AT;
-            if let Err(e) = t
+            match t
                 .set_while_theirs(&team, &run_id, &claims.sub, d, told, "")
                 .await
             {
-                return Ok(unavailable(
-                    "Machine's answer not cleared for a takeover",
-                    e,
-                ));
+                // This machine kept the copy a moment ago: the run went back.
+                Ok(Write::Refused) if gs("local_handed_device") == d => {
+                    return Ok(conflict(
+                        "The run moved on just now. Look at it again and try once more.",
+                    ))
+                }
+                // Refused too when another machine keeps it: the answer is
+                // that one's.
+                Ok(_) => {}
+                Err(e) => {
+                    return Ok(unavailable(
+                        "Machine's answer not cleared for a takeover",
+                        e,
+                    ))
+                }
             }
         }
         // Theirs already: the same answer, and nothing changes but that

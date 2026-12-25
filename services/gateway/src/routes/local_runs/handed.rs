@@ -765,7 +765,9 @@ pub(super) async fn resume(
             Some(aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(_))
         );
         if done && no_copy.is_some() {
-            // The machine answered a press that is no longer the run's.
+            // A newer press, another machine that keeps the copy, newer kept
+            // work, or a run that went back or ended: the machine's answer
+            // is about none of them.
             let why = "The run moved on just now. Look at it again and try once more.";
             return Err(fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, why));
         }

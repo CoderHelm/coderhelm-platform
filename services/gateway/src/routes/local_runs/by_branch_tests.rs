@@ -830,7 +830,7 @@ async fn an_unchanged_copy_during_an_update_says_so() {
 #[tokio::test]
 async fn a_run_its_machine_has_nothing_of_goes_back_from_its_branch() {
     use runner_api::open_here::*;
-    let o = Box::pin(Own::coding("BYB31")).await;
+    let o = Box::pin(Own::coding("BYB53")).await;
     super::e2e::github().push(&o.branch, "", "Add the tax");
     Box::pin(o.take()).await;
     let mut able = beat();
@@ -1141,18 +1141,58 @@ async fn taken_while(
     o: &Own,
     meanwhile: impl std::future::Future<Output = ()>,
 ) -> (StatusCode, Value) {
+    taken_sending_while(o, None, meanwhile).await
+}
+
+/// The same, with what the runner sends along.
+async fn taken_sending_while(
+    o: &Own,
+    body: Option<Json<TakeoverPost>>,
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> (StatusCode, Value) {
     let stop = o.f.store.stop_update("taken_over");
     let taking = {
         let (state, tok) = (State(o.state.clone()), bearer(&o.tok));
         let run = Path(o.run.to_string());
         tokio::spawn(
-            async move { read(handed::runner_takeover(state, tok, run, None).await).await },
+            async move { read(handed::runner_takeover(state, tok, run, body).await).await },
         )
     };
     stop.came.notified().await;
     meanwhile.await;
     stop.go.notify_one();
     taking.await.unwrap()
+}
+
+/// Her machine said it had no copy, and she opens one there just as the run
+/// goes back: she is told, and not that she has it.
+#[tokio::test]
+async fn a_run_that_goes_back_as_its_copy_is_made_is_not_hers() {
+    let keeps = || {
+        Some(Json(TakeoverPost {
+            keeps_copy: true,
+            from_branch: None,
+        }))
+    };
+    let o = Box::pin(Own::taken("BYB54")).await;
+    let answered = super::rfc(super::now());
+    set(&o.state, o.run, "local_handed_device", &o.device).await;
+    set(&o.state, o.run, "local_open_told", &answered).await;
+    let (s, v) = taken_sending_while(&o, keeps(), o.went_on()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let said = v["message"].as_str().unwrap();
+    assert!(said.contains("moved on just now"), "{v}");
+
+    // An answer of the machine that keeps the copy is left to that one.
+    let o = Box::pin(Own::taken("BYB55")).await;
+    set(&o.state, o.run, "local_handed_device", &o.device).await;
+    set(&o.state, o.run, "local_open_told", &answered).await;
+    let (other, _, _) = enrol(&o.state, "Priya's Mac mini").await;
+    let (s, v) = o.take_sending(&other, keeps()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_open_told"], json!(answered), "{run}");
+    assert_eq!(run["local_handed_device"], json!(o.device), "{run}");
 }
 
 /// Her machine finishes at that moment: its work is on its way to the branch
