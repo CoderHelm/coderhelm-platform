@@ -165,7 +165,7 @@ async fn other_runs(
         }
     }
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
-    let issue = msg.source == common::messages::TicketSource::Github;
+    let issue = matches!(msg.source, common::messages::TicketSource::Github);
     out.retain(|i| {
         field(i, "run_id") != run_id && (!issue || field(i, "repo").eq_ignore_ascii_case(&repo))
     });
@@ -215,6 +215,31 @@ async fn write(
     }
 }
 
+/// Gives up the claim `run_id` just took: back to the run that had it, or
+/// free. Only while it is still `run_id`'s.
+async fn let_go(state: &WorkerState, team_id: &str, sk: &str, run_id: &str, had: Option<&str>) {
+    let gone = match had {
+        Some(old) => write(state, team_id, sk, old, Some(run_id))
+            .await
+            .map(|_| ()),
+        None => state
+            .dynamo
+            .delete_item()
+            .table_name(&state.config.teams_table_name)
+            .key("team_id", s(team_id))
+            .key("sk", s(sk))
+            .condition_expression("run_id = :me")
+            .expression_attribute_values(":me", s(run_id))
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(said),
+    };
+    if let Err(e) = gone {
+        warn!(run_id, error = %e, "The ticket's claim wasn't given up");
+    }
+}
+
 /// Takes the ticket's claim for fresh run `run_id`. `Err(run)` when a live
 /// run holds the ticket: this trigger starts nothing, and that run's page
 /// says the ticket arrived again. A run a person has holds its ticket too,
@@ -241,8 +266,14 @@ pub async fn claim(state: &WorkerState, msg: &TicketMessage, run_id: &str) -> Re
         match write(state, &msg.team_id, &sk, run_id, from.as_deref()).await {
             Ok(true) => {
                 info!(run_id, ticket = %key, "The run holds its ticket");
-                let Some(theirs) = end_earlier_waits(state, msg, run_id).await? else {
-                    return Ok(());
+                let theirs = match end_earlier_waits(state, msg, run_id).await {
+                    Ok(None) => return Ok(()),
+                    Ok(Some(theirs)) => theirs,
+                    // It doesn't start now, so the ticket isn't its own.
+                    Err(e) => {
+                        let_go(state, &msg.team_id, &sk, run_id, from.as_deref()).await;
+                        return Err(e);
+                    }
                 };
                 // Somebody took it over just now: the ticket is theirs.
                 if let Err(e) = write(state, &msg.team_id, &sk, &theirs, Some(run_id)).await {

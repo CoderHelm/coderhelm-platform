@@ -1,30 +1,37 @@
 {
-  "type": "ticket",
-  "team_id": "TEAM#fernway",
-  "installation_id": 7,
-  "source": "jira",
-  "ticket_id": "SHOP-42",
-  "title": "Add the gift note to the cart summary",
-  "body": "Show the gift note under the item's name in the cart summary.",
-  "repo_owner": "",
-  "repo_name": "",
-  "issue_number": 0,
-  "sender": "ana-moreau",
+  "answers": [
+    {
+      "answer": "No, leave it out.",
+      "answered_at": "2030-01-01T00:00:00Z",
+      "author": "@ana-moreau",
+      "question": "Should an empty note show?",
+      "question_id": "q1"
+    }
+  ],
+  "assignee_id": "USER#ana",
   "base_branch": "main",
-  "image_attachments": [],
+  "body": "Show the gift note under the item's name in the cart summary.",
   "continuation": 0,
   "continuation_run_id": null,
   "first_attempt_ms": 0,
+  "image_attachments": [],
+  "installation_id": 7,
+  "issue_number": 0,
   "model_retries": 0,
-  "assignee_id": "USER#ana",
   "new_run_id": "01HZX3M5Q8R2T4V6W7Y9A1B2E5",
-  "answers": [
-    {
-      "question_id": "q1",
-      "question": "Should an empty note show?",
-      "answer": "No, leave it out.",
-      "author": "@ana-moreau",
-      "answered_at": "2030-01-01T00:00:00Z"
-    }
-  ]
+  "repo_name": "",
+  "repo_owner": "",
+  "requester": {
+    "email": "ana@fernway.example",
+    "key": "github:ana-moreau"
+  },
+  "route_from": "record",
+  "route_override": "local",
+  "sender": "ana-moreau",
+  "source": "jira",
+  "started_by": "USER#ana",
+  "team_id": "TEAM#fernway",
+  "ticket_id": "SHOP-42",
+  "title": "Add the gift note to the cart summary",
+  "type": "ticket"
 }

@@ -394,9 +394,7 @@ fn with_person(items: &[Item]) -> Option<(&Item, String)> {
 
 /// Why nothing starts on a ticket whose run `who` has.
 fn theirs(who: &str) -> String {
-    format!(
-        "{who} took this ticket's run over and works on it now. It goes on when they give it back."
-    )
+    format!("{who} is working on this ticket. Its run goes on when they give it back.")
 }
 
 /// Whether the run's notes say `line` already.

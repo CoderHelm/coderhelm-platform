@@ -659,17 +659,6 @@ pub async fn at_start(
         copies = ?c.commits,
         "Copies of an open pull request's commits found on the branch"
     );
-    // A rebuild takes the place of what is on the branch: only when all of
-    // it is CoderHelm's own, never when that can't be told.
-    let own = github.only_own(&owner, &repo, &msg.base_branch, branch);
-    if !own.await.unwrap_or(false) {
-        tracing::info!(
-            branch,
-            dep = c.dep.number,
-            "Commits CoderHelm didn't make are on the branch, or that can't be told: nothing rebuilt"
-        );
-        return None;
-    }
     let mut merger = restack::ModelMerger {
         state,
         provider,

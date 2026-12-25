@@ -809,7 +809,11 @@ impl Git {
             ("GET", ["commits"]) => Some((200, json!([]))),
             ("GET", ["commits", at]) => {
                 let sha = self.commit_of(at)?;
-                Some((200, self.commit_json(&sha)))
+                let mut commit = self.commit_json(&sha);
+                if let Some(parent) = self.parents(&sha).first() {
+                    commit["files"] = json!(self.changed(parent, &sha));
+                }
+                Some((200, commit))
             }
             ("GET", ["actions", "runs"]) | ("GET", ["actions", "workflows", _, "runs"]) => {
                 Some((200, json!({"total_count": 0, "workflow_runs": []})))

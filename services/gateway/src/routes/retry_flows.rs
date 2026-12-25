@@ -339,6 +339,57 @@ async fn retry_starts_nothing_beside_a_persons_run_of_the_ticket() {
     assert_eq!(w.f.store.sent().len(), 2);
 }
 
+/// Start over on an older run closes its pull request and deletes its branch,
+/// which a person may be working on in a newer run of the ticket: refused
+/// while they have it, also when that can't be read or they take the pressed
+/// run over meanwhile.
+#[tokio::test]
+async fn an_older_run_is_not_started_over_beside_a_person() {
+    let w = World::with_run_stopped_in("implement").await;
+    let start_over = || {
+        let who = Extension(w.claims());
+        super::api::reset_and_rerun(State(w.state.clone()), who, Path(RUN.to_string()))
+    };
+    let newer = |status: &str| {
+        w.f.store.put(
+            "runs",
+            &[
+                ("team_id", json!(TEAM)),
+                ("run_id", json!("01HZX3M5Q8R2T4V6W7Y9A1B2D4")),
+                ("status", json!(status)),
+                ("local_state", json!("taken_over")),
+                ("ticket_id", json!("GH-41")),
+                ("ticket_source", json!("github")),
+                ("repo", json!("acme/site")),
+                ("branch", json!("coderhelm/gh-41-card-block")),
+            ],
+        );
+    };
+    newer("needs_input");
+    assert_eq!(start_over().await.err(), Some(StatusCode::CONFLICT));
+    assert_eq!(w.status().await, "failed");
+    newer("closed");
+    w.f.store.fail_index("runs", "ticket-index");
+    let unread = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(start_over().await.err(), unread);
+    assert_eq!(w.status().await, "failed");
+    w.f.store.works_again();
+    let held = w.f.store.stop_update("retried");
+    let taken = async {
+        held.came.notified().await;
+        change(&w, &[("local_state", json!("taken_over"))]);
+        held.go.notify_one();
+    };
+    let (started, ()) = tokio::join!(start_over(), taken);
+    assert_eq!(started.err(), Some(StatusCode::CONFLICT));
+    assert_eq!(w.status().await, "failed");
+    assert!(w.f.store.sent().is_empty());
+    change(&w, &[("local_state", json!(""))]);
+    assert!(start_over().await.is_ok());
+    assert_eq!(w.status().await, "retried");
+    assert_eq!(w.f.store.sent().len(), 1);
+}
+
 /// The ticket comes in again (an edit, a person's start) while a person has
 /// its run: nothing starts, their run says so once, and the ticket is free
 /// again when the run is given back, closed or cancelled.
@@ -364,10 +415,7 @@ async fn a_ticket_whose_run_a_person_has_starts_nothing() {
         let TicketGate::WithPerson(why) = gate(explicit).await else {
             panic!("a run may start beside Priya");
         };
-        assert!(
-            why.starts_with("Priya took this ticket's run over"),
-            "{why}"
-        );
+        assert!(why.starts_with("Priya is working on this ticket"), "{why}");
     }
     let run = &w.f.store.rows("runs")[0];
     assert_eq!(

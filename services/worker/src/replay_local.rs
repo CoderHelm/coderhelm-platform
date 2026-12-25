@@ -2770,17 +2770,26 @@ fn went_on_from(r: &Replay, branch: &str, commit: &str) {
     let story = r.whole_story();
     assert_eq!(r.row()["executor"], json!("cloud"), "{story}");
     assert_eq!(r.branches(), [branch], "{story}");
-    let g = r.git.lock().unwrap();
-    let kept = g.read(branch, "src/cart/summary.ts");
+    let kept = r.git.lock().unwrap().read(branch, "src/cart/summary.ts");
     assert_eq!(kept.as_deref(), Some(NOTED), "{story}");
-    let mut before = vec![g.refs[&format!("heads/{branch}")].clone()];
-    while let Some(at) = before.pop() {
-        if at == commit {
-            return;
+    still_on(r, branch, commit);
+}
+
+/// `commit` is on `branch`, itself or under what came later.
+fn still_on(r: &Replay, branch: &str, commit: &str) {
+    let found = {
+        let g = r.git.lock().unwrap();
+        let mut before = vec![g.refs[&format!("heads/{branch}")].clone()];
+        loop {
+            match before.pop() {
+                Some(at) if at == commit => break true,
+                Some(at) => before.extend(g.parents(&at)),
+                None => break false,
+            }
         }
-        before.extend(g.parents(&at));
-    }
-    panic!("the person's commit isn't on `{branch}` any more\n{story}");
+    };
+    let story = r.whole_story();
+    assert!(found, "{commit} isn't on `{branch}` any more\n{story}");
 }
 
 /// The commit `branch` is at.
@@ -2972,18 +2981,85 @@ fn a_kept_branch_is_not_rebuilt_on_another_pull_request() {
             commit = g.somebody_writes(branch, "src/cart/labels.ts", labels);
         })
         .await;
-        let g = r.git.lock().unwrap();
-        assert_eq!(
-            g.read(&branch, "src/cart/summary.ts").as_deref(),
-            Some(NOTED)
-        );
-        let mut before = vec![g.refs[&format!("heads/{branch}")].clone()];
-        while let Some(at) = before.pop() {
-            if at == commit {
-                return;
-            }
-            before.extend(g.parents(&at));
-        }
-        panic!("the branch's commits were replaced");
+        let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept.as_deref(), Some(NOTED), "{}", r.whole_story());
+        still_on(&r, &branch, &commit);
+    });
+}
+
+/// Finished work gets a person's commit that another open pull request has
+/// too: the run's pull request opens as a draft that says so, and nothing
+/// takes the place of their commit.
+#[test]
+fn a_persons_commit_stays_when_the_pull_request_opens() {
+    deep(|| async {
+        let labels = "export const labels = [\"To\", \"From\"];\n";
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        let commit = {
+            let mut g = r.git.lock().unwrap();
+            g.somebody_writes("bo/labels", "src/cart/labels.ts", labels);
+            g.pull = Some(pull("Print the labels", "bo/labels", false));
+            g.somebody_writes(&branch, "src/cart/labels.ts", labels)
+        };
+        r.go_on().await;
+        let opened = r.git.lock().unwrap().pull.clone().unwrap();
+        assert_eq!(opened.branch, branch, "{}", r.whole_story());
+        assert!(opened.draft, "{}", opened.body);
+        let why = format!("`{branch}` has commits CoderHelm didn't make");
+        assert!(opened.body.contains(&why), "{}", opened.body);
+        still_on(&r, &branch, &commit);
+    });
+}
+
+/// The person's run is under another id of the same ticket, so only the
+/// ticket's claim names it: no other run starts.
+#[test]
+fn a_run_under_another_id_of_the_ticket_holds_it_too() {
+    deep(|| async {
+        let (r, _) = starts_again(|_, _| {}).await;
+        let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+        let earlier = earlier.as_str().unwrap();
+        let theirs = [
+            ("ticket_id", text("GH-7")),
+            ("status", text("needs_input")),
+            ("local_state", text("taken_over")),
+        ];
+        r.tables().set_run(TEAM, earlier, &theirs).await.unwrap();
+        r.step(r.ticket(Some(ANA))).await;
+        assert_eq!(r.row(), Value::Null, "a run started beside them");
+        let row = r.aws.store.rows("runs").remove(0);
+        assert_eq!(row["status"], json!("needs_input"));
+        let notes = row["progress_notes"].to_string();
+        assert!(notes.contains("no second run was started"), "{notes}");
+    });
+}
+
+/// A run that can't start after it took the ticket gives it back.
+#[test]
+fn a_run_that_starts_later_keeps_no_claim() {
+    deep(|| async {
+        let (r, _) = starts_again(|_, _| {}).await;
+        let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+        let earlier = earlier.as_str().unwrap().to_string();
+        let waits = [("status", text("needs_input"))];
+        r.tables().set_run(TEAM, &earlier, &waits).await.unwrap();
+        let held = r.aws.store.stop_update(&r.run);
+        let (tables, store) = (r.tables(), r.aws.store.clone());
+        let run = r.run.clone();
+        let taken = async {
+            held.came.notified().await;
+            let taken = [("local_state", text("taken_over"))];
+            tables.set_run(TEAM, &earlier, &taken).await.unwrap();
+            store.fail_reads("runs", TEAM);
+            held.go.notify_one();
+        };
+        let m = WorkerMessage::Ticket(r.ticket(Some(ANA)));
+        let ((done, aws), ()) = tokio::join!(r.delivered(&m), taken);
+        assert!(!done, "the message was dropped");
+        let holds = aws.store.rows("teams");
+        assert!(holds.iter().all(|t| t["run_id"] != json!(run)), "{holds:?}");
     });
 }

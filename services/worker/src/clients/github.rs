@@ -4472,7 +4472,7 @@ impl GitHubClient {
 
     /// Why the commits on `head` that `base` doesn't have aren't all
     /// CoderHelm's own ([`NOT_OWN`], [`TOO_MANY`]); `None` when they are.
-    async fn not_own(
+    pub(crate) async fn not_own(
         &self,
         owner: &str,
         repo: &str,

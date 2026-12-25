@@ -3298,6 +3298,10 @@ async fn mark_retried(
         .key("run_id", attr_s(run_id))
         .update_expression("SET #status = :s, status_run_id = :sri, updated_at = :t")
         .expression_attribute_names("#status", "status")
+        .condition_expression(format!(
+            "#status = :was AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
         .run_status(
             ":s",
             &common::run_ending::gate(
@@ -3305,10 +3309,6 @@ async fn mark_retried(
                 &common::run_ending::superseded("the run a person's Retry started"),
             ),
         )
-        .condition_expression(format!(
-            "#status = :was AND {}",
-            common::local_runs::store::NOT_TAKEN
-        ))
         .expression_attribute_values(":taken", attr_s(common::local_runs::store::taken_in(was)))
         .expression_attribute_values(":was", attr_s(was))
         .expression_attribute_values(":t", attr_s(&now))
@@ -3762,6 +3762,16 @@ pub async fn reset_and_rerun(
     if !reset_allowed(status) || (theirs && !common::run_status::ended_by_person(status)) {
         return Err(StatusCode::CONFLICT);
     }
+    // Nor while a person has another run of the ticket: that one may be on
+    // the same branch and pull request.
+    match super::trigger_gate::person_on_ticket_of(&state, &claims.team_id, item).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(StatusCode::CONFLICT),
+        Err(e) => {
+            error!(run_id, error = %e, "Start over: the ticket's runs weren't read");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
 
     let repo = item
         .get("repo")
@@ -3792,6 +3802,10 @@ pub async fn reset_and_rerun(
         .and_then(|v| v.as_n().ok())
         .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(0);
+
+    // Marked first, only while nobody has it: from here it can't be taken
+    // over, so nobody starts working on the branch that goes.
+    mark_retried(&state, &claims.team_id, &run_id, status).await?;
 
     // Clean the GitHub side: close PR + delete branch.
     github_reset_branch(
@@ -3874,41 +3888,23 @@ pub async fn reset_and_rerun(
     // ready.
     super::local_runs::route_from_record(&state, &claims.sub, &mut ticket, item).await;
     let message = WorkerMessage::Ticket(ticket);
-    let body = serde_json::to_string(&message).map_err(|e| {
-        error!("Failed to serialize reset message: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    state
-        .sqs
-        .send_message()
-        .queue_url(&state.config.ticket_queue_url)
-        .message_body(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            error!("Failed to enqueue reset run: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-    let now = chrono::Utc::now().to_rfc3339();
-    let _ = state
-        .dynamo
-        .update_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", attr_s(&claims.team_id))
-        .key("run_id", attr_s(&run_id))
-        .update_expression("SET #status = :s, status_run_id = :sri, updated_at = :t")
-        .expression_attribute_names("#status", "status")
-        .run_status(
-            ":s",
-            &common::run_ending::gate(
-                &run_id,
-                &common::run_ending::superseded("the run a person's Retry started"),
-            ),
-        )
-        .expression_attribute_values(":t", attr_s(&now))
-        .send()
-        .await;
+    let queued = match serde_json::to_string(&message) {
+        Ok(body) => state
+            .sqs
+            .send_message()
+            .queue_url(&state.config.ticket_queue_url)
+            .message_body(&body)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = queued {
+        error!(run_id, "Failed to enqueue reset run: {e}");
+        unmark_retried(&state, &claims.team_id, &run_id, status).await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     info!(
         run_id,

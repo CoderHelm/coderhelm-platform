@@ -1880,6 +1880,7 @@ mod tests {
             prs: vec![],
             decisions: vec![],
             prior: Default::default(),
+            incomplete: false,
         }
     }
 
@@ -1959,6 +1960,7 @@ mod tests {
             prs: vec![],
             decisions: vec![],
             prior: Default::default(),
+            incomplete: false,
         };
         match h.guard(Some(&override_plan("")), "h1") {
             Guard::Stop {
@@ -2072,6 +2074,7 @@ mod traced_guard_tests {
             prs: vec![],
             decisions: vec![],
             prior: Default::default(),
+            incomplete: false,
         }
     }
 
