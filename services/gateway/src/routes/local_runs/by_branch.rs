@@ -493,8 +493,9 @@ fn taken(branch: &str) -> Response {
     })
 }
 
+/// Not `EpochMoved`: the runner has words of its own for that and drops these.
 fn conflict(why: &str) -> Response {
-    fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, why)
+    fail(StatusCode::CONFLICT, ErrorCode::Invalid, why)
 }
 
 /// `handed` for a give-back that names what was pushed.

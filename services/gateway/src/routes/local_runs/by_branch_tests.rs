@@ -452,6 +452,37 @@ async fn a_ticket_started_again_during_the_give_back_stops_it() {
     }
 }
 
+/// The work CoderHelm keeps changes between what the give-back read and what
+/// it writes: the run is still hers, and the next give-back is taken.
+#[tokio::test]
+async fn kept_work_that_changes_during_the_give_back_asks_for_another() {
+    let o = Own::taken("BYB64").await;
+    let head = super::e2e::github().push(&o.branch, "", "Round the total");
+    let stop = o.f.store.stop_update(&head);
+    let giving = {
+        let (state, tok, p) = (o.state.clone(), o.tok.clone(), o.pushed(&head));
+        let run = o.run;
+        tokio::spawn(async move { send(&state, &tok, run, p).await })
+    };
+    stop.came.notified().await;
+    // An earlier round's, so nothing is asked about it.
+    let key = Tables::blob_key(TEAM, o.run, 0, "handed-copy");
+    set(&o.state, o.run, "local_checkpoint", &key).await;
+    stop.go.notify_one();
+    let (s, v) = giving.await.unwrap();
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["code"], "invalid", "the runner shows the words: {v}");
+    assert_eq!(
+        v["message"], "Something changed just now. Give it back again.",
+        "{v}"
+    );
+    assert_eq!(o.whose().await["whose"], "yours");
+    assert_eq!(o.started(), 0);
+
+    o.accepted(o.pushed(&head)).await;
+    assert_eq!(o.started(), 1);
+}
+
 /// A run a person started from their ticket and took over: no machine had a
 /// round of it, and none keeps a copy.
 async fn no_copy(run: &'static str) -> Own {

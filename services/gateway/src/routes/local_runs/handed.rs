@@ -748,16 +748,27 @@ pub(super) async fn resume(
             Some(aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(_))
         );
         return Err(if done {
-            // What happened since the look: the ticket may have been started
-            // again.
-            let why = match field(state, team, run_id, "status").await {
-                now if started_again(&now) => format!(
-                    "{} Nothing was removed: your copy stays where it is.",
-                    not_back(&now)
-                ),
-                _ => "This run was already given back, or it has ended.".to_string(),
+            // What happened since the look: the ticket was started again, or
+            // the run is still theirs and only the kept work changed.
+            const AGAIN: &str = "Something changed just now. Give it back again.";
+            let why = match item(state, team, run_id).await {
+                Err(_) => AGAIN.to_string(),
+                Ok(now) => {
+                    let now = RunRecord::from_item(&now);
+                    if started_again(&now.status) {
+                        format!(
+                            "{} Nothing was removed: your copy stays where it is.",
+                            not_back(&now.status)
+                        )
+                    } else if now.state == Some(LocalState::TakenOver) && !over(&now.status) {
+                        AGAIN.to_string()
+                    } else {
+                        "This run was already given back, or it has ended.".to_string()
+                    }
+                }
             };
-            fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, &why)
+            // The runner has words of its own for `EpochMoved` and drops these.
+            fail(StatusCode::CONFLICT, ErrorCode::Invalid, &why)
         } else {
             unavailable(
                 "Run not given back",
