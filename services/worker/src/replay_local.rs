@@ -3155,42 +3155,193 @@ fn a_persons_commit_stays_when_the_pull_request_opens() {
     });
 }
 
-/// A pull request that repeats another one's commits is held only while that
-/// one is open: once it is closed, the hold is gone from the description.
+/// A draft on the ticket's branch that repeats #42's commits, `asks` naming
+/// files a person has to look at, and GitHub as CoderHelm reads it.
+async fn repeats_42(asks: &[&str]) -> (Replay, crate::clients::github::GitHubClient) {
+    use crate::passes::stack;
+    let r = Replay::new().await;
+    let gh = crate::clients::github::GitHubClient::new(
+        &r.state.secrets.github_app_id,
+        &r.state.secrets.github_private_key,
+        7,
+        &r.state.http,
+    )
+    .unwrap();
+    let looks = stack::Dependency {
+        number: 42,
+        branch: "bo/labels".into(),
+        unresolved: asks.iter().map(|f| f.to_string()).collect(),
+        ..Default::default()
+    };
+    let body = "## Summary\n\nThe gift note.".to_string();
+    {
+        let mut g = r.git.lock().unwrap();
+        g.somebody_writes("coderhelm/shop-42", "src/cart/summary.ts", NOTED);
+        g.pull = Some(crate::replay_git::Pull {
+            body: stack::put_section(&body, &looks.section()),
+            draft: true,
+            ..pull("Show the gift note", "coderhelm/shop-42", false)
+        });
+    }
+    // #42 was pushed over and this one couldn't be rebuilt on it.
+    let repeated = stack::Dependency {
+        not_stacked: true,
+        unresolved: vec![],
+        ..looks
+    };
+    stack::note_pr(&gh, "fernway", "shop", 1, &repeated).await;
+    (r, gh)
+}
+
+/// The ready decision on that draft; its description afterwards.
+async fn decided(r: &Replay, gh: &crate::clients::github::GitHubClient) -> String {
+    use crate::passes::{ready, stack};
+    let ctx = ready::Ctx::new(&r.state, gh, TEAM, "fernway", "shop", 1);
+    Box::pin(ready::settle(&ctx)).await;
+    let now = r.git.lock().unwrap().pull.clone().unwrap();
+    let held = stack::hold(&now.body).is_some();
+    assert!(now.draft || !held, "held and marked ready: {}", now.body);
+    now.body
+}
+
+/// #42 as GitHub answers it.
+fn other(state: &str, merged: bool, branch: &str) -> Option<Value> {
+    Some(json!({"number": 42, "state": state, "merged": merged, "head": {"ref": branch}}))
+}
+
+/// A pull request that repeats another one's commits is held while that one
+/// is open, can't be read, or has the branch this one is based on. Then the
+/// hold goes: with no word when the other merged, and with a line when it
+/// was closed, as its commits are then only here.
 #[test]
 fn a_hold_ends_with_the_pull_request_it_waits_for() {
     use crate::passes::stack;
     deep(|| async {
-        let r = Replay::new().await;
-        let dep = stack::Dependency {
-            number: 42,
-            branch: "bo/labels".into(),
-            not_stacked: true,
-            ..Default::default()
-        };
-        let body = stack::put_section("## Summary\n\nThe gift note.", &dep.section());
-        r.git.lock().unwrap().pull = Some(crate::replay_git::Pull {
-            body: body.clone(),
-            ..pull("Show the gift note", "coderhelm/shop-42", false)
-        });
-        let gh = crate::clients::github::GitHubClient::new(
-            &r.state.secrets.github_app_id,
-            &r.state.secrets.github_private_key,
-            1,
-            &r.state.http,
-        )
-        .unwrap();
-        // #42 can't be read: it may still be open.
-        let kept = stack::let_go(&gh, "fernway", "shop", 1, body.clone()).await;
-        assert_eq!(kept, body);
-        assert!(stack::hold(&kept).is_some());
-        r.git.lock().unwrap().closed = Some(42);
-        let now = stack::let_go(&gh, "fernway", "shop", 1, body).await;
-        assert_eq!(stack::hold(&now), None, "{now}");
-        let saved = r.git.lock().unwrap().pull.clone().unwrap().body;
-        assert!(!saved.contains("#42"), "{saved}");
-        assert!(saved.contains("The gift note."), "{saved}");
+        let line = "#42 was closed without merging; its commits are still in this pull request.";
+        for merged in [true, false] {
+            let (r, gh) = repeats_42(&[]).await;
+            for waits in [
+                None,
+                other("open", false, "bo/labels"),
+                other("closed", merged, "main"),
+            ] {
+                r.git.lock().unwrap().other = waits.clone();
+                let body = decided(&r, &gh).await;
+                assert!(stack::hold(&body).is_some(), "{waits:?}: {body}");
+            }
+            r.git.lock().unwrap().other = other("closed", merged, "bo/labels");
+            let body = decided(&r, &gh).await;
+            assert_eq!(stack::hold(&body), None, "{merged}: {body}");
+            assert!(body.contains("The gift note."), "{body}");
+            assert_eq!(body.contains(line), !merged, "{body}");
+            assert!(!body.contains("## Repeats"), "{body}");
+        }
     });
+}
+
+/// Files a person has to look at stay named, and hold the pull request,
+/// after the other one was pushed over and after it merged.
+#[test]
+fn files_to_look_at_hold_whatever_the_other_becomes() {
+    use crate::passes::stack;
+    deep(|| async {
+        let (r, gh) = repeats_42(&["src/cart/labels.ts"]).await;
+        for state in ["open", "closed"] {
+            r.git.lock().unwrap().other = other(state, state == "closed", "bo/labels");
+            let body = decided(&r, &gh).await;
+            assert!(stack::hold(&body).is_some(), "{state}: {body}");
+            assert!(body.contains("- `src/cart/labels.ts`"), "{state}: {body}");
+        }
+    });
+}
+
+/// `m` again and again while its ticket's runs can't be read, up to the last
+/// try, which isn't made.
+async fn waited(r: &Replay, mut m: TicketMessage) -> TicketMessage {
+    r.aws.store.fail_index("runs", "ticket-index");
+    while common::model_retry::requeue_delay(m.model_retries).is_some() {
+        let before = r.aws.store.sent().len();
+        r.step(m).await;
+        assert!(r.git.lock().unwrap().said.is_empty(), "told before the end");
+        let sent = r.aws.store.sent();
+        let WorkerMessage::Ticket(next) = serde_json::from_str(&sent[before]).unwrap() else {
+            panic!("not the ticket: {}", sent[before]);
+        };
+        m = next;
+    }
+    m
+}
+
+/// A ticket that can't start hears why once, after the last try.
+#[test]
+fn a_ticket_that_never_starts_is_told_once() {
+    deep(|| async {
+        let r = Replay::new().await;
+        let last = waited(&r, issue(&r)).await;
+        r.step(last).await;
+        let said = r.git.lock().unwrap().said.clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        let why = "couldn't check whether somebody is working on this ticket's run";
+        assert!(said[0].contains(why), "{said:?}");
+    });
+}
+
+/// The ticket as a GitHub issue.
+fn issue(r: &Replay) -> TicketMessage {
+    TicketMessage {
+        source: TicketSource::Github,
+        ticket_id: "GH-7".into(),
+        issue_number: 7,
+        ..r.ticket(None)
+    }
+}
+
+/// The record its start left for a run that hasn't begun.
+fn queued(r: &Replay, body: &str) {
+    let fields = [
+        ("team_id", json!(TEAM)),
+        ("run_id", json!(r.run)),
+        ("status", json!("queued")),
+        ("ticket_body", json!(body)),
+    ];
+    r.aws.store.put_new("runs", &fields);
+}
+
+/// A task in somebody's own words is written nowhere else: its text is still
+/// there when it couldn't start.
+#[test]
+fn a_task_that_never_starts_keeps_its_text() {
+    deep(|| async {
+        let r = Replay::new().await;
+        let m = TicketMessage {
+            source: TicketSource::Task,
+            ..r.ticket(None)
+        };
+        queued(&r, &m.body);
+        let last = waited(&r, m.clone()).await;
+        r.step(last).await;
+        assert_eq!(r.row()["status"], json!("failed"), "{}", r.whole_story());
+        assert_eq!(r.row()["ticket_body"], json!(m.body));
+    });
+}
+
+/// Somebody cancelled it, or it runs already, while it waited: it stays so
+/// and its ticket hears nothing.
+#[test]
+fn a_run_that_went_on_meanwhile_is_not_failed() {
+    for status in ["cancelled", "running"] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            queued(&r, "Its text");
+            let last = waited(&r, issue(&r)).await;
+            let now = [("status", text(status))];
+            r.tables().set_run(TEAM, &r.run, &now).await.unwrap();
+            r.step(last).await;
+            assert_eq!(r.row()["status"], json!(status), "{}", r.whole_story());
+            assert_eq!(r.row()["ticket_body"], json!("Its text"));
+            assert!(r.git.lock().unwrap().said.is_empty(), "the ticket was told");
+        });
+    }
 }
 
 /// The person's run is under another id of the same ticket, so only the
