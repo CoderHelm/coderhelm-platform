@@ -381,6 +381,8 @@ enum Again {
 /// Its person lets the run go, and the ticket is started again.
 async fn let_go_and_start_again(o: &Own, how: Again) {
     use crate::routes::api;
+    // As every run's record has it.
+    set(&o.state, o.run, "repo", REPO).await;
     let (state, run) = (State(o.state.clone()), Path(o.run.to_string()));
     let (s, v) = read(super::steer::cancel(state, bearer(&o.tok), run).await).await;
     assert_eq!(s, StatusCode::OK, "{v}");

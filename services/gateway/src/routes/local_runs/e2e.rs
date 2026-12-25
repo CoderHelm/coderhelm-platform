@@ -5712,6 +5712,8 @@ async fn a_ticket_started_again_during_a_give_back_is_said_in_the_terminal() {
             axum::extract::Path(run.to_string()),
         )
     };
+    // As every run's record has it.
+    set(&w.state, run, "repo", REPO).await;
     // The write that ends the takeover names the branch.
     let stop = w.f.store.stop_update(branch);
     let started_again = async {
