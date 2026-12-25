@@ -1243,7 +1243,7 @@ async fn half_done(o: &Own) -> String {
 }
 
 /// The same for any run of the team's in its first round.
-pub(super) async fn keep_half_done(state: &AppState, run: &str) -> String {
+pub(super) async fn keep_half_done(state: &Arc<AppState>, run: &str) -> String {
     let commits = super::tests::commit("src/tax.ts", "half\n");
     let commits = commits
         .into_iter()
