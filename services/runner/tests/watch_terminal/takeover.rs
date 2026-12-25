@@ -277,6 +277,7 @@ fn taken_over_worked_on_and_given_back() {
     let head = git(&f.hub, &["rev-parse", BRANCH]);
     assert_eq!(back["pushed"]["head"], json!(head));
     assert_eq!(back["note"], "Keep the icon");
+    assert_eq!(back["from_branch"], true, "its copy came from the branch");
     assert_eq!(f.record()["given"], true);
     assert!(f.copy().join("cart.test.ts").is_file(), "the copy stays");
 }
@@ -495,8 +496,14 @@ fn all_text(dir: &Path) -> String {
 /// without it, the branch opens beside it.
 #[test]
 fn a_copy_a_round_left_here_is_never_replaced() {
-    for went_on in [false, true] {
-        let f = fern(if went_on { "tk-left2" } else { "tk-left" }, EDIT);
+    for (name, went_on, round) in [
+        ("tk-left", false, 1),
+        ("tk-left2", true, 1),
+        ("tk-left3", false, 2),
+    ] {
+        let f = fern_with(name, EDIT, json!({"round": round}));
+        let now = json!({"round": round, "state": "stopped", "ended_at": ago(120)});
+        f.m.runs(json!([with(working(), now)]));
         let clone = f.m.home.join(".coderhelm/repos").join(REPO);
         let left = f.copy();
         std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
@@ -551,6 +558,16 @@ fn a_copy_a_round_left_here_is_never_replaced() {
         }
         let text = std::fs::read_to_string(left.join("only-here.ts")).unwrap_or_default();
         assert_eq!(text, "nowhere else\n", "the copy was replaced");
+        if !went_on {
+            // The copy of an earlier round isn't said to have this one's work.
+            let says = if round == 1 {
+                json!(false)
+            } else {
+                Value::Null
+            };
+            assert_eq!(f.asked("/takeover")[0]["from_branch"], says, "{round}");
+            assert_eq!(f.record()["from_branch"], says, "{round}");
+        }
         let c = f.started(0);
         let cwd = c.lines().next().unwrap();
         let folder = if went_on { "work/r1.2" } else { "work/r1" };
@@ -593,7 +610,7 @@ fn the_list_has_it_on_top_with_both_ways_out() {
     t.press("t");
     t.shows("Keep it for now");
     answer(&mut t, "\x1b");
-    t.shows("FERN-128 stays yours");
+    t.list_says("FERN-128 stays yours");
     t.press("g");
     has(
         &t.shows("> Give it back"),
@@ -604,6 +621,28 @@ fn the_list_has_it_on_top_with_both_ways_out() {
     assert!(!s.text().contains("With you"), "{}", s.text());
     t.press("q");
     t.ends();
+    put_back(&f, &t);
+}
+
+/// A key pressed while the work is sent, before the list is there again, is
+/// the list's: here it quits.
+#[test]
+fn a_key_pressed_on_the_way_back_to_the_list_counts() {
+    let f = fern("tk-key", EDIT);
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.shows("Keep it for now");
+    answer(&mut t, "\x1b");
+    t.ends();
+    script(&f.hub.join("hooks/pre-receive"), "#!/bin/sh\nsleep 1\n");
+    let mut t = f.open(&["watch"]);
+    t.shows("2 files changed");
+    t.press("g");
+    t.shows("> Give it back");
+    answer(&mut t, "\r");
+    t.shows("Putting your work on the run's branch");
+    t.press("q");
+    t.ends();
+    assert_eq!(f.on_branch("cart.ts"), "export const cart = [1];");
     put_back(&f, &t);
 }
 
@@ -845,5 +884,78 @@ fn a_run_opened_again_is_back_with_the_same_copy() {
     assert!(!f.m.home.join(".coderhelm/work/r1.2").exists());
     for n in ["cart.test.ts", "more.txt"] {
         assert!(f.copy().join(n).is_file(), "{n}");
+    }
+}
+
+/// The round ends as its own machine takes the run over: the copy is made
+/// from the branch after all, which CoderHelm hears before it is made and
+/// when it goes back.
+#[test]
+fn a_round_that_ended_meanwhile_leaves_the_branch() {
+    let f = fern("tk-round-ended", EDIT);
+    let state = |s: &str| f.m.runs(json!([with(working(), json!({"state": s}))]));
+    state("running");
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.until("the run taken over", |_| f.took() == 1);
+    assert_eq!(f.asked("/takeover")[0]["from_branch"], false);
+    state("stopped");
+    t.shows("esc keep it");
+    let took: Vec<Value> = f
+        .asked("/takeover")
+        .into_iter()
+        .filter(|b| b["keeps_copy"] == true)
+        .collect();
+    assert_eq!(took.len(), 2, "{took:?}");
+    assert_eq!(took[1]["from_branch"], true);
+    answer(&mut t, "\r");
+    t.ends();
+    assert_eq!(f.asked("/handed").last().unwrap()["from_branch"], true);
+}
+
+/// The round ended while it was taken over, and the server answers `no` when
+/// the copy is to be made from the branch.
+fn ended_and_refused(name: &str, code: &str, says: &str) -> (Fern, Tty) {
+    let no = json!({"refuse_from_branch": {"code": code, "message": says}});
+    let f = fern_with(name, EDIT, no);
+    let state = |s: &str| f.m.runs(json!([with(working(), json!({"state": s}))]));
+    state("running");
+    let t = f.open(&["takeover", "FERN-128"]);
+    t.until("the run taken over", |_| f.took() == 1);
+    state("stopped");
+    (f, t)
+}
+
+/// The run went to somebody else meanwhile: the server's words are shown, and
+/// no copy is made.
+#[test]
+fn a_round_that_ended_and_a_run_that_is_gone_makes_no_copy() {
+    let says = "Sam took this run over.";
+    let (f, mut t) = ended_and_refused("tk-round-gone", "invalid", says);
+    let end = t.ends();
+    has(&end, "The round had ended.");
+    has(&end, says);
+    assert_eq!(f.took(), 2);
+    assert!(!f.copy().exists(), "a copy was made");
+}
+
+/// A server that can't answer now, and an older one that says the run is
+/// theirs already, don't take it from them: the copy is made.
+#[test]
+fn a_round_that_ended_opens_from_the_branch_whatever_the_server_can_say() {
+    for (name, code, says) in [
+        ("tk-round-busy", "unavailable", "Try again in a moment."),
+        (
+            "tk-round-older",
+            "invalid",
+            "You already took this run over.",
+        ),
+    ] {
+        let (f, mut t) = ended_and_refused(name, code, says);
+        t.shows("Keep it for now");
+        assert!(f.took() >= 2);
+        assert!(f.copy().join("saved.ts").is_file(), "{name}: no copy");
+        answer(&mut t, "\x1b");
+        t.ends();
+        assert_eq!(f.record()["from_branch"], true, "{name}");
     }
 }

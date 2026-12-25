@@ -326,7 +326,7 @@ pub struct App {
 
 /// How long a question is on the screen before a key answers it, so a key
 /// pressed for something else never does.
-const READ_FIRST: Duration = Duration::from_millis(400);
+pub(crate) const READ_FIRST: Duration = Duration::from_millis(400);
 
 impl App {
     fn index(&self) -> Option<usize> {
@@ -1587,7 +1587,7 @@ pub fn run(run: Option<String>) -> i32 {
                 Effect::Diff(r) => {
                     s.leave();
                     let shown = page_diff(&r);
-                    if !s.enter() {
+                    if !s.enter_anew() {
                         break;
                     }
                     if let Err(why) = shown {
