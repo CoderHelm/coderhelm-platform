@@ -6,7 +6,7 @@
 //! into what to do; only [`on`] touches the terminal.
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use runner_api::tickets::{TicketList, TicketRow, TicketState};
 
@@ -17,7 +17,7 @@ use crate::steer_cli::Remote;
 use crate::style::{cut, width, wrap, Line, Paint, Tone};
 use crate::take_session::{self, From, Outcome};
 use crate::view::{self, Foot, Hint, Page};
-use crate::watch::Typed;
+use crate::watch::{Typed, READ_FIRST};
 use crate::{give, handover};
 
 /// How the person left.
@@ -72,6 +72,8 @@ struct View {
     key: String,
     word: String,
     mode: Mode,
+    /// Since when a question is there.
+    asked: Option<Instant>,
     note: Option<(Tone, String)>,
     now: i64,
 }
@@ -469,6 +471,7 @@ impl View {
             }
             TicketState::CoderHelm | TicketState::NeedsAnswer => {
                 self.mode = Mode::TakeOver(Box::new(t));
+                self.asked = Some(Instant::now());
                 Act::None
             }
             TicketState::PullRequest if !t.pr_url.is_empty() => Act::Browse(t.pr_url),
@@ -513,6 +516,13 @@ impl View {
     }
 
     fn on_key(&mut self, k: Key) -> Act {
+        // A key typed before a question could be read isn't its answer.
+        if matches!(self.mode, Mode::TakeOver(_) | Mode::Release(..))
+            && !matches!(k, Key::Esc | Key::Quit)
+            && self.asked.is_some_and(|t| t.elapsed() < READ_FIRST)
+        {
+            return Act::None;
+        }
         self.note = None;
         if k == Key::Quit {
             return Act::Quit;
@@ -608,6 +618,7 @@ impl View {
                 if let Some(t) = self.row().filter(|t| t.state == TicketState::WithYou) {
                     let work = work_words(&t.run_id);
                     self.mode = Mode::Release(Box::new(t.clone()), work);
+                    self.asked = Some(Instant::now());
                 }
             }
             _ => {}
@@ -839,6 +850,11 @@ pub(crate) mod tests {
         v
     }
 
+    /// The question is there for a while.
+    fn was_read(v: &mut View) {
+        v.asked = Instant::now().checked_sub(READ_FIRST * 2);
+    }
+
     fn text(v: &View, w: usize, h: usize) -> String {
         let p = Paint::PLAIN;
         let l = v.page(w, h, p);
@@ -902,8 +918,13 @@ pub(crate) mod tests {
         // One CoderHelm works on is taken only after a yes.
         v.on_key(Key::Down);
         assert_eq!(v.on_key(Key::Enter), Act::None);
+        let y = Key::Char('y');
+        assert_eq!(v.on_key(y), Act::None, "before it could be read");
+        assert!(matches!(v.mode, Mode::TakeOver(_)), "it still asks");
+        was_read(&mut v);
         assert_eq!(v.on_key(Key::Enter), Act::None, "enter is no yes");
         v.on_key(Key::Enter);
+        was_read(&mut v);
         assert!(matches!(v.on_key(Key::Char('y')), Act::TakeOver(t) if t.run_id == "01CODER"));
         // One without a repository asks, and remembers.
         v.on_key(Key::Down);
@@ -973,8 +994,12 @@ pub(crate) mod tests {
         let t = text(&v, 80, 16);
         println!("{t}");
         assert!(t.contains("Let FERN-128 go?"), "{t}");
+        let y = Key::Char('y');
+        assert_eq!(v.on_key(y), Act::None, "before it could be read");
+        was_read(&mut v);
         assert_eq!(v.on_key(Key::Enter), Act::None, "enter is no yes");
         v.on_key(Key::Char('x'));
+        was_read(&mut v);
         assert!(matches!(v.on_key(Key::Char('y')), Act::Release(t) if t.run_id == "01YOURS"));
         assert_eq!(v.on_key(Key::Tab), Act::Runs);
         assert_eq!(v.on_key(Key::Char('q')), Act::Quit);

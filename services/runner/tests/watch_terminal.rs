@@ -79,6 +79,9 @@ fn serve(answers: Vec<(&'static str, Value)>) -> (String, Seen) {
                 // from the branch.
                 let no = a.as_ref().map(|a| a["refuse_from_branch"].clone());
                 let no = no.filter(|n| n.is_object() && from_branch);
+                // An answer that takes a while.
+                let slow = a.as_ref().and_then(|a| a["slow_ms"].as_u64());
+                std::thread::sleep(Duration::from_millis(slow.unwrap_or(0)));
                 let (code, a) = match a {
                     Some(_) if no.is_some() => {
                         let no = no.unwrap();
