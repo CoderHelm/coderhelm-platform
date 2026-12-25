@@ -799,11 +799,8 @@ async fn a_takeover_keeps_the_work_its_machine_just_sent() {
             cloud: String::new(),
             tries: 0,
         };
-        let kept = serde_json::to_string(&landing).unwrap();
-        let sets = [
-            ("local_landing", text(&kept)),
-            ("local_checkpoint", text("earlier")),
-        ];
+        let mut sets = common::local_runs::landing::keep(&landing, super::now());
+        sets.push(("local_checkpoint", text("earlier")));
         t.set_run(TEAM, run, &sets).await.unwrap();
         let c = claims(PRIYA, "member", Some("priya-raman"));
         let (s, v) = take(&state, c, run).await;
