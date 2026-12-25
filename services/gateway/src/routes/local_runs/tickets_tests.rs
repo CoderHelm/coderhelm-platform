@@ -350,6 +350,34 @@ async fn somebody_elses_run_of_the_ticket_is_named_and_kept() {
         v["message"],
         "CoderHelm is on larkspur/checkout#8 already (coding). Take that run over to go on yourself."
     );
+    // It waits for the plan: no takeover is offered, as none is allowed,
+    // and nothing can be cancelled. Its page can close it.
+    let next = "2027-01-01T00:00:00Z";
+    let mut on = common::run_wait::WaitingOn::fixed("Wait", "", "");
+    on.pause = Some(common::token_room::Pause::plan_limit(
+        common::token_room::PLAN_RUNS,
+        25,
+        25,
+        next,
+    ));
+    put(&[
+        ("status", json!("needs_input")),
+        ("waiting_on", json!(serde_json::to_string(&on).unwrap())),
+        (common::local_runs::route::FIELD_ASSIGNEE, json!(PRIYA)),
+    ]);
+    let (s, v) = start(&state, &tok, "larkspur/checkout#8").await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(
+        v["message"],
+        "CoderHelm is on larkspur/checkout#8 already (waits, no runs left). Close it on its page to do the ticket yourself."
+    );
+    let run = || Path(runs(&f)[0]["run_id"].as_str().unwrap().to_string());
+    let (on, no_body) = (State(state.clone()), axum::body::Bytes::new());
+    let r = handed::runner_takeover(on, bearer(&tok), run(), no_body).await;
+    let (s, v) = read(r).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (s, v) = read(steer::cancel(State(state.clone()), bearer(&tok), run()).await).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
     put(&[
         ("status", json!("completed")),
         ("pr_number", json!(31)),
@@ -775,10 +803,10 @@ fn a_tickets_runs_say_where_it_stands() {
             ("waiting_on", on.as_str()),
         ];
         let at = standing(&[run(&paused)], PRIYA, now);
-        assert_eq!(
-            (at.state, at.doing.as_str()),
-            (TicketState::CoderHelm, says)
-        );
+        assert_eq!((at.state, at.doing.as_str()), (TicketState::Waiting, says));
+        // One on a machine can be taken over while it waits.
+        let on_a_machine = [paused.as_slice(), &[("executor", "local")]].concat();
+        assert_eq!(state(&on_a_machine), TicketState::CoderHelm);
     }
     let pr = [
         ("run_id", "R1"),

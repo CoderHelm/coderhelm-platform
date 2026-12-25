@@ -31,6 +31,9 @@ pub enum TicketState {
     WithSomeone,
     /// CoderHelm works on it (`doing`).
     CoderHelm,
+    /// CoderHelm started it and it waits for no person's answer (`doing`
+    /// says for what); its run can't be taken over while it does.
+    Waiting,
     /// CoderHelm started it and waits for an answer.
     NeedsAnswer,
     /// Its pull request is open (`pr_number`).

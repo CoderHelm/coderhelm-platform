@@ -187,9 +187,14 @@ pub fn standing(runs: &[Item], me: &str, now: chrono::DateTime<chrono::Utc>) -> 
     };
     if st(r, "status") == run_status::NEEDS_INPUT {
         if let Some(doing) = waits_for(r) {
+            // Only a run on a machine can be taken over (`session::takeover_as`).
+            let state = match st(r, "executor") {
+                "local" => TicketState::CoderHelm,
+                _ => TicketState::Waiting,
+            };
             return Standing {
                 doing,
-                ..of(r, TicketState::CoderHelm)
+                ..of(r, state)
             };
         }
         return of(r, TicketState::NeedsAnswer);
@@ -219,6 +224,10 @@ fn stands_in_the_way(key: &str, at: &Standing) -> Option<String> {
         TicketState::WithSomeone => Some(format!("{who} is working on {key} already.")),
         TicketState::CoderHelm => Some(format!(
             "CoderHelm is on {key} already ({}). Take that run over to go on yourself.",
+            at.doing
+        )),
+        TicketState::Waiting => Some(format!(
+            "CoderHelm is on {key} already ({}). Close it on its page to do the ticket yourself.",
             at.doing
         )),
         TicketState::NeedsAnswer => Some(format!(

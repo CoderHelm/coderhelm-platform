@@ -103,6 +103,9 @@ fn state_words(t: &TicketRow) -> (Tone, String) {
         TicketState::WithSomeone if t.who.is_empty() => (Tone::Dim, "with someone else".into()),
         TicketState::WithSomeone => (Tone::Dim, format!("with {}", t.who)),
         TicketState::CoderHelm if t.doing.is_empty() => (Tone::Run, "CoderHelm".into()),
+        // The whole reason fits the column (`STATE`).
+        TicketState::Waiting => (Tone::Dim, t.doing.clone()),
+        TicketState::CoderHelm if t.doing.starts_with("waits, ") => (Tone::Run, t.doing.clone()),
         TicketState::CoderHelm => (Tone::Run, format!("CoderHelm: {}", t.doing)),
         TicketState::NeedsAnswer => (Tone::Need, "CoderHelm asks".into()),
         TicketState::PullRequest if t.pr_number == 0 => (Tone::Good, "pull request".into()),
@@ -160,13 +163,16 @@ fn count(l: &TicketList) -> String {
     }
 }
 
+/// The widest a state gets: "waits, no build minutes left".
+const STATE: usize = 28;
+
 /// The columns' widths for `w`: key, title, repository, state.
 fn columns(rows: &[TicketRow], w: usize) -> (usize, usize, usize, usize) {
     let most = |f: &dyn Fn(&TicketRow) -> usize, cap: usize| {
         rows.iter().map(f).max().unwrap_or(0).min(cap)
     };
     let key = most(&|t| width(&t.key), if w < 100 { 20 } else { 40 });
-    let state = most(&|t| width(&state_words(t).1), 24);
+    let state = most(&|t| width(&state_words(t).1), STATE);
     let repo = if w < 60 {
         0
     } else {
@@ -273,7 +279,10 @@ impl View {
             TicketState::PullRequest if !t.pr_url.is_empty() => {
                 vec![("enter", "open its pull request")]
             }
-            TicketState::PullRequest | TicketState::WithSomeone | TicketState::Done => vec![],
+            TicketState::PullRequest
+            | TicketState::WithSomeone
+            | TicketState::Waiting
+            | TicketState::Done => vec![],
             TicketState::Ready | TicketState::Other => vec![
                 ("enter", "work on it with Claude here"),
                 ("g", "let CoderHelm do it"),
@@ -466,6 +475,16 @@ impl View {
                     &t.who
                 };
                 self.say(Tone::Text, format!("{who} has {}.", t.key));
+                Act::None
+            }
+            TicketState::Waiting => {
+                self.say(
+                    Tone::Text,
+                    format!(
+                        "CoderHelm {}. Close it on its page to do the ticket yourself.",
+                        t.doing
+                    ),
+                );
                 Act::None
             }
             TicketState::Done => {
@@ -895,6 +914,31 @@ pub(crate) mod tests {
         v.on_key(Key::Enter);
         assert!(matches!(&v.mode, Mode::Where { repos, .. } if repos[0] == "fernway/shop"));
         v.on_key(Key::Esc);
+        // One that waits for the plan is never offered to be taken over.
+        let mut waits = view();
+        waits.key = "FERN-133".into();
+        for why in [
+            "waits, no runs left",
+            "waits, no build minutes left",
+            "waits, token limit reached",
+        ] {
+            let l = &mut waits.list.tickets[2];
+            (l.state, l.doing) = (TicketState::Waiting, why.into());
+            for w in [80, 120] {
+                waits.on_key(Key::Esc);
+                let t = text(&waits, w, 16);
+                assert!(t.contains(why) && !t.contains("take it over"), "{t}");
+                assert_eq!(waits.on_key(Key::Enter), Act::None);
+                assert_eq!(waits.on_key(Key::Char('y')), Act::None);
+                waits.on_key(Key::Enter);
+                let t = text(&waits, w, 16);
+                println!("{t}");
+                let read = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                let says =
+                    format!("CoderHelm {why}. Close it on its page to do the ticket yourself.");
+                assert!(read.contains(&says), "{t}");
+            }
+        }
         // A pull request opens; somebody else's is never started.
         v.on_key(Key::Down);
         assert!(matches!(v.on_key(Key::Enter), Act::Browse(u) if u.ends_with("/412")));
