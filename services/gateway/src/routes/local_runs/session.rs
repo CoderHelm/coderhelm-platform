@@ -31,8 +31,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::{Extension, Json};
-use common::local_runs::store::{state_str, RunRecord, Tables, Write, FIRST_LANDING};
-use runner_api::machines::{Executor, LocalState};
+use common::local_runs::check_again::Asked;
+use common::local_runs::store::{state_str, RunRecord, Tables, Write};
+use runner_api::machines::{Executor, LocalState, RouteReason};
 use runner_api::{ErrorBody, ErrorCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -996,6 +997,34 @@ pub async fn takeover(
 
 const BEING_CHECKED: &str = "Your machine finished this round, and CoderHelm is checking its work before it goes on the branch. Take the run over once that's done.";
 
+/// The same while its machine is asked to check that work once more.
+fn asked_words(asked: Asked) -> &'static str {
+    match asked {
+        Asked::Waits => "Your machine finished this round and is asked to check once more what goes on the branch. If it's off, CoderHelm checks it after a few minutes. Take the run over once that's done.",
+        Asked::Late => "Your machine finished this round but didn't check once more what goes on the branch, so CoderHelm checks it now. Take the run over once that's done.",
+    }
+}
+
+/// Why a run that [`cant_take`] allows can't be taken over yet, for a list:
+/// the takeover reads the same.
+pub(super) async fn not_yet(t: &Tables, team: &str, rec: &RunRecord) -> Option<&'static str> {
+    // Its machine has the work.
+    if rec.lease.holder.starts_with("local:") {
+        return None;
+    }
+    let read = async {
+        let waiting = t.work(team, &rec.person, &rec.run_id).await?;
+        t.check_asked(team, rec, waiting.as_ref(), now()).await
+    };
+    match read.await {
+        Ok(asked) => asked.map(asked_words),
+        Err(e) => {
+            tracing::warn!(run_id = %rec.run_id, error = %e, "Finished work not read for a list");
+            None
+        }
+    }
+}
+
 /// Why a run on the person's machine can't be taken over yet: CoderHelm
 /// checks the machine's work now.
 pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
@@ -1223,16 +1252,6 @@ async fn take_as_read(
             CantTake::Over | CantTake::NotTheirs => "This run has ended; there is nothing to take over. Its branch is yours to use.",
         }));
     }
-    // The same while the machine is asked to check what lands, before it takes
-    // that round: its finished work isn't on the branch, nor in a copy.
-    if !rec.lease.holder.starts_with("local:") {
-        let first = Tables::blob_key(&team, &run_id, rec.round, FIRST_LANDING);
-        match t.blob::<serde_json::Value>(&first).await {
-            Ok(None) => {}
-            Ok(Some(_)) => return Ok(conflict(BEING_CHECKED)),
-            Err(e) => return Ok(unavailable("Finished work not read for a takeover", e)),
-        }
-    }
     let at = now();
     let was_writing = writing_now(&rec, &claims.sub, at);
     let who = name_of(&rec, claims);
@@ -1280,18 +1299,36 @@ async fn take_as_read(
     people.retain(|p| !p.is_empty());
     people.dedup();
     let mut works = Vec::new();
-    let mut round = None;
+    let mut waiting = None;
     for person in &people {
         match t.work_as_kept(&team, person, &run_id).await {
             Ok(Some((w, kept))) => {
-                round = round.or(Some((w.round, w.kind())));
+                waiting = waiting.or(Some(w));
                 works.push((*person, Some(kept)));
             }
             Ok(None) => works.push((*person, None)),
             Err(e) => return Ok(unavailable("Round not read for a takeover", e)),
         }
     }
+    let round = waiting.as_ref().map(|w| (w.round, w.kind()));
     let (number, kind) = round.unwrap_or((rec.round, rec.kind));
+    // The machine is asked to check its finished work once more, and hasn't
+    // taken that round: the work isn't on the branch, nor in a copy.
+    match t.check_asked(&team, &rec, waiting.as_ref(), at).await {
+        Ok(None) => {}
+        Ok(Some(asked)) => {
+            // Past its time nothing else may end the wait: its own look can
+            // be lost, or come to nothing once the run's epoch moved.
+            if asked == Asked::Late {
+                let why = RouteReason::AssigneeOfflineWaited.as_str();
+                if let Err(e) = super::send_to_cloud(state, &team, &run_id, number, why).await {
+                    return Ok(unavailable("Finished work not sent to its checks", e));
+                }
+            }
+            return Ok(conflict(asked_words(asked)));
+        }
+        Err(e) => return Ok(unavailable("Finished work not read for a takeover", e)),
+    }
     let mut sets = sets.to_vec();
     if round.is_some() {
         sets.push(("local_round", AttributeValue::N(number.to_string())));

@@ -1426,6 +1426,18 @@ fn the_machine_checks_the_code_that_lands_without_some_of_its_files() {
         assert!(!only.commit.is_empty() && !only.description.is_empty());
         assert_eq!(r.footer(), None, "it landed before anyone checked it");
 
+        // A takeover waits for it, though the run doesn't name that round.
+        use common::local_runs::check_again::Asked;
+        let t = r.tables();
+        let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
+        let waits = t.work(TEAM, ANA, &r.run).await.unwrap().unwrap();
+        assert_eq!((rec.round, waits.round), (1, 2), "{}", r.story());
+        let now = chrono::Utc::now().timestamp();
+        for (at, asked) in [(now, Asked::Waits), (now + 301, Asked::Late)] {
+            let is = t.check_asked(TEAM, &rec, Some(&waits), at).await;
+            assert_eq!(is, Ok(Some(asked)), "{}", r.story());
+        }
+
         let (shade, check) = {
             let g = r.git.lock().unwrap();
             (g.read(BRANCH, HERO).unwrap(), g.read(BRANCH, SPEC).unwrap())
@@ -1436,6 +1448,9 @@ fn the_machine_checks_the_code_that_lands_without_some_of_its_files() {
         assert!(r.footer().is_some(), "the rest is lost\n{}", r.story());
         assert!(!r.says(OTHER_CODE), "the cloud checked it\n{}", r.story());
         assert!(r.brief(3).await.is_none(), "{}", r.story());
+        let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
+        let is = t.check_asked(TEAM, &rec, None, now).await;
+        assert_eq!(is, Ok(None), "it landed\n{}", r.story());
     });
 }
 

@@ -21,6 +21,7 @@
 //! `runner-api` crate, re-exported here as [`api`].
 
 pub mod assignee;
+pub mod check_again;
 pub mod cloud;
 pub mod evidence;
 pub mod fix_router;

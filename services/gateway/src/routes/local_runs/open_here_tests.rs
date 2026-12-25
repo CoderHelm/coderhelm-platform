@@ -425,38 +425,95 @@ async fn work_that_is_being_checked_is_not_taken_over() {
 }
 
 /// The machine is asked to check what lands, and hasn't taken that round yet:
-/// its finished work is neither on the branch nor in a copy.
+/// its finished work is neither on the branch nor in a copy. The run is at
+/// the round before, and only the queue names the one that waits.
 #[tokio::test]
 async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
+    use common::local_runs::{check_again::FIRST_LANDING, store::Tables, Tick, TickMessage};
+    use common::messages::WorkerMessage;
     let (f, state) = setup().await;
     claimed(&f, &state, "RUNO14").await;
     let t = tables(&state);
+    let text = |v: &str| AttributeValue::S(v.into());
+    let sets = [
+        ("lease_holder", text("")),
+        ("local_state", text("queued")),
+        (common::local_runs::route::FIELD_ASSIGNEE, text(PRIYA)),
+    ];
+    t.set_run(TEAM, "RUNO14", &sets).await.unwrap();
     let round = t.run_local(TEAM, "RUNO14").await.unwrap().unwrap().round;
-    let first = common::local_runs::store::FIRST_LANDING;
-    let key = common::local_runs::store::Tables::blob_key(TEAM, "RUNO14", round, first);
-    t.put_blob(&key, &json!({"upload_key": "upload-1"}))
-        .await
-        .unwrap();
+    let mut work = t.work(TEAM, PRIYA, "RUNO14").await.unwrap().unwrap();
+    work.round = round + 1;
+    work.state = "queued".into();
+    work.device = String::new();
+    work.created_at = rfc(now());
+    work.fallback_at = now() + 300;
+    t.put_work(&work).await.unwrap();
+    let key = Tables::blob_key(TEAM, "RUNO14", round + 1, FIRST_LANDING);
+    let first = json!({"upload_key": "upload-1"});
+    t.put_blob(&key, &first).await.unwrap();
+
     let hers = claims(PRIYA, "member", None);
     let take = || async {
         let on = super::session::On::default();
         read(super::session::takeover_as(&state, &hers, "RUNO14", on).await).await
     };
-    let text = |v: &str| AttributeValue::S(v.into());
-    let sets = [("lease_holder", text("")), ("local_state", text("queued"))];
-    t.set_run(TEAM, "RUNO14", &sets).await.unwrap();
+    // What her list of tickets says to do.
+    let listed = || async {
+        let row = state
+            .dynamo
+            .get_item()
+            .table_name(&state.config.runs_table_name)
+            .key("team_id", text(TEAM))
+            .key("run_id", text("RUNO14"))
+            .send()
+            .await;
+        let runs = [row.unwrap().item.unwrap()];
+        let mut at = super::tickets::standing(&runs, PRIYA, chrono::Utc::now());
+        assert_eq!(at.instead, "", "the row alone doesn't tell");
+        super::tickets::look_closer(&state, TEAM, &runs, &mut at).await;
+        at.instead
+    };
+    let moves = || {
+        let sent = f.store.sent();
+        let ticks = sent.iter().filter_map(|b| match serde_json::from_str(b) {
+            Ok(WorkerMessage::LocalTick(m)) => Some(m),
+            _ => None,
+        });
+        ticks.collect::<Vec<TickMessage>>()
+    };
+    let before = moves().len();
     let (s, v) = take().await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert!(
-        v["message"].as_str().unwrap().contains("once that's done"),
+        v["message"].as_str().unwrap().contains("If it's off"),
         "{v}"
     );
-    assert_ne!(
-        state_of(&state, "RUNO14").await,
-        Some(LocalState::TakenOver)
+    assert_eq!(v["message"], json!(listed().await));
+    let at = state_of(&state, "RUNO14").await;
+    assert_ne!(at, Some(LocalState::TakenOver));
+    assert_eq!(moves().len(), before, "the machine has its time");
+
+    // Past that time the cloud is asked for it, however long somebody chose
+    // to wait since: the look that was to do it may be gone.
+    work.created_at = rfc(now() - 360);
+    work.fallback_at = now() + 6 * 3600;
+    t.put_work(&work).await.unwrap();
+    let (s, v) = take().await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("checks it now"),
+        "{v}"
     );
+    let sent = moves();
+    assert_eq!(sent.len(), before + 1, "{sent:?}");
+    let last = sent.last().unwrap();
+    assert_eq!((last.run_id.as_str(), last.round), ("RUNO14", round + 1));
+    assert!(matches!(last.tick, Tick::ToCloud { .. }), "{last:?}");
+
     // Once it is over, the run is theirs to take.
     t.delete_blob(&key).await;
+    assert_eq!(listed().await, "");
     let (s, v) = take().await;
     assert_eq!(s, StatusCode::OK, "{v}");
 }

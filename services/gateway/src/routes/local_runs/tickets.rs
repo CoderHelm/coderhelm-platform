@@ -163,6 +163,21 @@ fn instead(run: &Item, me: &str) -> String {
     }
 }
 
+/// [`instead`] for what the run's row doesn't tell: finished work that waits
+/// for its machine's check.
+pub(super) async fn look_closer(state: &AppState, team: &str, runs: &[Item], at: &mut Standing) {
+    if at.state != TicketState::CoderHelm || !at.instead.is_empty() {
+        return;
+    }
+    let Some(run) = runs.iter().find(|r| st(r, "run_id") == at.run_id) else {
+        return;
+    };
+    let rec = common::local_runs::store::RunRecord::from_item(run);
+    if let Some(why) = super::session::not_yet(&tables(state), team, &rec).await {
+        at.instead = why.into();
+    }
+}
+
 /// Closing a run works in every state it can be in while it isn't over.
 const CLOSE_IT: &str = "Close it on its page to do the ticket yourself.";
 
@@ -659,11 +674,19 @@ async fn list_for(state: &Arc<AppState>, c: &Caller, word: &str) -> TicketList {
     }
     rows.truncate(MAX_TICKETS);
     let now = chrono::Utc::now();
-    let standings =
-        futures::future::join_all(rows.iter().map(|r| runs_of(state, &team, &r.key))).await;
-    for (r, runs) in rows.iter_mut().zip(standings) {
-        match runs {
-            Ok(l) => place(r, standing(&l, &me, now)),
+    let stands = |key: String| {
+        let (team, me) = (&team, &me);
+        async move {
+            let runs = runs_of(state, team, &key).await?;
+            let mut at = standing(&runs, me, now);
+            look_closer(state, team, &runs, &mut at).await;
+            Ok::<_, String>(at)
+        }
+    };
+    let standings = futures::future::join_all(rows.iter().map(|r| stands(r.key.clone()))).await;
+    for (r, at) in rows.iter_mut().zip(standings) {
+        match at {
+            Ok(at) => place(r, at),
             Err(e) => {
                 tracing::warn!(ticket = %r.key, error = %e, "A ticket's runs weren't read for the list");
                 failed = true;
@@ -1026,6 +1049,7 @@ async fn who_has_it(state: &AppState, team: &str, me: &str, key: &str) -> String
     let runs = runs_of(state, team, key).await.unwrap_or_default();
     let mut at = standing(&runs, me, chrono::Utc::now());
     name_them(state, team, &mut at).await;
+    look_closer(state, team, &runs, &mut at).await;
     if at.state == TicketState::WithYou {
         return format!("You started {key} just now in another window or on another machine.");
     }
@@ -1264,6 +1288,7 @@ async fn may_begin(
         return Err(apart(|| already(state, c, &key, &at.run_id)).await);
     }
     name_them(state, team, &mut at).await;
+    look_closer(state, team, &runs, &mut at).await;
     if let Some(why) = stands_in_the_way(&key, &at) {
         return Err(no(&why));
     }
