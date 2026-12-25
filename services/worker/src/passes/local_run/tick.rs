@@ -1067,7 +1067,7 @@ async fn carry_work(
     let github = crate::clients::github::GitHubClient::new(
         &state.secrets.github_app_id,
         &state.secrets.github_private_key,
-        installation_id,
+        ticket.installation_id,
         &state.http,
     )
     .map_err(|e| e.to_string())?;

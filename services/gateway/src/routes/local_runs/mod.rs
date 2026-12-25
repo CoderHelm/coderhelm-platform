@@ -26,7 +26,7 @@ pub mod data;
 #[cfg(test)]
 mod data_tests;
 #[cfg(test)]
-mod e2e;
+pub(super) mod e2e;
 pub mod evidence;
 #[cfg(test)]
 mod evidence_tests;

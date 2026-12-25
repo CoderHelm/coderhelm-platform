@@ -634,7 +634,7 @@ async fn retry(
     }
     match super::trigger_gate::person_on_ticket_of(state, &claims.team_id, item).await {
         Ok(None) => {}
-        Ok(Some(why)) => {
+        Ok(Some((_, why))) => {
             return Err(refuse(
                 StatusCode::CONFLICT,
                 &format!("{why} Your message is kept on the run."),

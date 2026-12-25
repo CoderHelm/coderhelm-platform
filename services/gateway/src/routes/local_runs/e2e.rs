@@ -229,7 +229,7 @@ fn make_part_repo(root: &Path) -> String {
 
 // ── GitHub's stand-in: the REST calls the gateway makes, and git ─────────
 
-pub(super) struct GitHub {
+pub(in crate::routes) struct GitHub {
     url: String,
     /// `GIT_PROJECT_ROOT`.
     projects: PathBuf,
@@ -238,9 +238,20 @@ pub(super) struct GitHub {
     part_sha: String,
     /// What it was asked, in order.
     seen: Mutex<Vec<String>>,
+    /// Answers set by a test, by method and path (`GET /repos/...`); one set
+    /// twice is given in turn, the last one from then on.
+    says: Mutex<std::collections::HashMap<String, Vec<(u16, Value)>>>,
 }
 
 impl GitHub {
+    /// Answers `ask` (`GET /repos/...`, without its query) from now on.
+    pub(in crate::routes) fn says(&self, ask: &str, answers: Vec<(u16, Value)>) {
+        self.says.lock().unwrap().insert(ask.to_string(), answers);
+    }
+    /// Whether it was asked this, of what [`GitHub::says`] answers.
+    pub(in crate::routes) fn was_asked(&self, ask: &str) -> bool {
+        self.seen.lock().unwrap().iter().any(|s| s == ask)
+    }
     fn note(&self, s: String) {
         self.seen.lock().unwrap().push(s);
     }
@@ -290,7 +301,7 @@ static GITHUB: OnceLock<Arc<GitHub>> = OnceLock::new();
 /// The one stand-in for the whole test process (the gateway finds it
 /// through process-wide variables), on its own runtime so it outlives
 /// each test's.
-pub(super) fn github() -> Arc<GitHub> {
+pub(in crate::routes) fn github() -> Arc<GitHub> {
     GITHUB
         .get_or_init(|| {
             let root = PathBuf::from("/tmp").join(format!("che2e-{}-github", std::process::id()));
@@ -314,6 +325,7 @@ pub(super) fn github() -> Arc<GitHub> {
                         base_sha,
                         part_sha,
                         seen: Mutex::new(Vec::new()),
+                        says: Mutex::default(),
                     });
                     tx.send(gh.clone()).unwrap();
                     let app = Router::new().fallback(github_answer).with_state(gh);
@@ -347,6 +359,21 @@ async fn github_answer(
     if auth != format!("Bearer {INSTALLATION_TOKEN}") {
         gh.note(format!("refused {method} {path}"));
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let ask = format!("{method} {path}");
+    let said = gh
+        .says
+        .lock()
+        .unwrap()
+        .get_mut(&ask)
+        .map(|a| match a.len() {
+            0 | 1 => a.first().cloned().unwrap_or((404, Value::Null)),
+            _ => a.remove(0),
+        });
+    if let Some((code, answer)) = said {
+        gh.note(ask);
+        let code = StatusCode::from_u16(code).unwrap();
+        return (code, axum::Json(answer)).into_response();
     }
     // The open issues assigned to somebody: Priya's #7.
     if path == "/search/issues" {
@@ -415,10 +442,19 @@ async fn github_answer(
             if branch.starts_with("unreadable/") {
                 return StatusCode::BAD_GATEWAY.into_response();
             }
-            return match gh.git(
+            // git failing isn't the same as no such branch.
+            let name = format!("refs/heads/{branch}");
+            let found = gh.git(
                 repo,
-                &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-            ) {
+                &["for-each-ref", "--format=%(refname) %(objectname)", &name],
+            );
+            let Some(found) = found else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            let sha = found
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{name} ")));
+            return match sha {
                 Some(sha) => axum::Json(json!({"object": {"sha": sha}})).into_response(),
                 None => StatusCode::NOT_FOUND.into_response(),
             };

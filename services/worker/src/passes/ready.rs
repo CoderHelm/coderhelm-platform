@@ -459,8 +459,7 @@ pub fn body_holds_on(body: &str, ci_green: bool) -> Vec<Reason> {
         out.push(Reason::person(
             common::handback::HumanOnly::HeldByAnother,
             why,
-            "Look at the change it builds on, then remove the hold line from its \"Builds on\" \
-             section.",
+            "Look at the change it builds on, then mark it ready.",
         ));
     }
     out

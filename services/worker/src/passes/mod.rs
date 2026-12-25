@@ -1901,14 +1901,17 @@ pub async fn orchestrate_ticket(
     // duplicate, and a run that is not the pair's named second attempt never
     // passes as one.
     let second_attempt = !is_continuation && msg.attempt.as_ref().is_some_and(|l| l.is_second());
-    if !is_continuation && !second_attempt && is_ticket_already_running(state, &msg, &run_id).await
-    {
-        warn!(
-            run_id,
-            ticket_id = %msg.ticket_id,
-            "Skipping duplicate: another run for this ticket is already active"
-        );
-        return Ok(());
+    if !is_continuation && !second_attempt {
+        if let Some(live) = run_already_on(state, &msg, &run_id).await {
+            warn!(
+                run_id,
+                live = %live,
+                ticket_id = %msg.ticket_id,
+                "Skipping duplicate: another run for this ticket is already active"
+            );
+            one_run::end_queued(state, &msg, &run_id, &live).await;
+            return Ok(());
+        }
     }
     // One ticket, one run, from any source: the claim on the ticket's
     // canonical key (`common::one_run`). A second trigger for a ticket a live
@@ -1931,36 +1934,43 @@ pub async fn orchestrate_ticket(
                     // It ends instead, and its ticket hears why once.
                     local_run::assignee::settle(state, &mut msg).await;
                     let mut wrote =
-                        create_run_record(state, &msg, &run_id, RecordDetail::Unstarted).await;
-                    if let Err(e) = &wrote {
-                        // Cancelled while it waited, or it runs: not this
-                        // message's to end, and nothing to tell.
-                        if record_is_there(&**e) {
-                            info!(
-                                run_id,
-                                "Not started and not ended: its run went on or was ended"
-                            );
-                            return Ok(());
-                        }
+                        create_run_record(state, &msg, &run_id, RecordDetail::Full).await;
+                    if let Some(e) = wrote.as_ref().err().filter(|e| !record_is_there(&***e)) {
                         warn!(run_id, error = %common::run_fail::error_text(&**e), "Run record write failed");
                         wrote =
                             create_run_record(state, &msg, &run_id, RecordDetail::Minimal).await;
                     }
-                    let ours = match &wrote {
-                        Ok(()) => true,
-                        Err(e) => record_is_there(&**e) && still_queued(state, &msg, &run_id).await,
+                    let now = match wrote {
+                        Ok(()) => Ok(common::run_status::QUEUED.to_string()),
+                        Err(e) if record_is_there(&*e) => status_of(state, &msg, &run_id).await,
+                        Err(e) => Err(common::run_fail::error_text(&*e)),
                     };
-                    if ours {
-                        let stop = common::run_ending::Stopped {
-                            reason: common::run_ending::Stop::Guard {
-                                why: RUNS_UNREAD.into(),
-                            },
-                            tried: common::run_ending::Tried::default(),
-                        };
-                        stop_run(state, &msg, &run_id, RUNS_UNREAD, stop, &usage, 0).await;
-                    } else if !run_record_exists(state, &msg.team_id, &run_id).await {
-                        // No record to fail: the ticket still hears why.
-                        notify_ticket_failed(state, &msg, &run_id, RUNS_UNREAD).await;
+                    match now {
+                        Ok(s) if s == common::run_status::QUEUED => {}
+                        // Cancelled while it waited, or it runs: not this
+                        // message's to end, and nothing to tell.
+                        Ok(s) => {
+                            left_as_it_is(state, &msg, &run_id, &s).await;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            let e = comes_back::NotKept::new(e);
+                            warn!(run_id, error = %e, "This run's end wasn't kept: its message comes again");
+                            return Ok(());
+                        }
+                    }
+                    let stop = common::run_ending::Stopped {
+                        reason: common::run_ending::Stop::Guard {
+                            why: RUNS_UNREAD.into(),
+                        },
+                        tried: common::run_ending::Tried::default(),
+                    };
+                    stop_run(state, &msg, &run_id, RUNS_UNREAD, stop, &usage, 0).await;
+                    // Nothing else looks at a queued run.
+                    let now = status_of(state, &msg, &run_id).await;
+                    if now.is_ok_and(|s| s == common::run_status::QUEUED) {
+                        let e = comes_back::NotKept::new("a queued run's end wasn't written");
+                        warn!(run_id, error = %e, "This run's message comes again");
                     }
                     release_ticket_lock(state, &msg.team_id, &msg.ticket_id).await;
                     return Ok(());
@@ -1972,6 +1982,7 @@ pub async fn orchestrate_ticket(
                 ticket_id = %msg.ticket_id,
                 "Skipping duplicate: a live run holds this ticket"
             );
+            one_run::end_queued(state, &msg, &run_id, &live).await;
             return Ok(());
         }
         // The waits before it could start (`starts_once_read`) aren't the run's.
@@ -1999,6 +2010,12 @@ pub async fn orchestrate_ticket(
         }
         local_run::land::step_began(state, &msg.team_id, &run_id).await;
     } else if let Err(e) = create_run_record(state, &msg, &run_id, RecordDetail::Full).await {
+        // Cancelled while its message waited: it doesn't start.
+        if record_is_there(&*e) {
+            let now = status_of(state, &msg, &run_id).await.unwrap_or_default();
+            left_as_it_is(state, &msg, &run_id, &now).await;
+            return Ok(());
+        }
         // Left alone, a record that was written would sit in "running" with
         // no pass until the stuck-run sweep called it a timeout "during
         // unknown pass", and a record that wasn't would leave the ticket with
@@ -11315,10 +11332,9 @@ fn panic_reason(p: &(dyn std::any::Any + Send)) -> String {
 /// How much of the ticket a new run record carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecordDetail {
+    /// Written only while there is no record, or the one its start left is
+    /// still queued: never over a run that was cancelled or went on.
     Full,
-    /// The same for a run that ends before it starts: written only while
-    /// there is no record, or the one its start left is still queued.
-    Unstarted,
     /// No ticket body or images: written when the full record was refused,
     /// so a run that can't start still has a record that says why. Never
     /// over a record that is there: that one has the ticket's text.
@@ -11326,15 +11342,19 @@ enum RecordDetail {
 }
 
 /// Whether a run's record wasn't written because one it may not replace is
-/// there ([`RecordDetail::Unstarted`], [`RecordDetail::Minimal`]).
+/// there ([`RecordDetail`]).
 fn record_is_there(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     use aws_sdk_dynamodb::{error::SdkError, operation::put_item::PutItemError};
     e.downcast_ref::<SdkError<PutItemError>>()
         .is_some_and(common::run_fail::is_condition_failed)
 }
 
-/// Whether the run's record is still the one its start left.
-async fn still_queued(state: &WorkerState, msg: &TicketMessage, run_id: &str) -> bool {
+/// The run's status as it stands now; `""` when it has no record.
+async fn status_of(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+) -> Result<String, String> {
     let read = state
         .dynamo
         .get_item()
@@ -11345,10 +11365,25 @@ async fn still_queued(state: &WorkerState, msg: &TicketMessage, run_id: &str) ->
         .expression_attribute_names("#s", "status")
         .consistent_read(true)
         .send()
-        .await;
-    let item = read.ok().and_then(|o| o.item);
-    item.and_then(|i| i.get("status")?.as_s().ok().cloned())
-        .is_some_and(|s| s == common::run_status::QUEUED)
+        .await
+        .map_err(|e| common::run_fail::error_text(&e))?;
+    let status = read
+        .item
+        .and_then(|i| i.get("status")?.as_s().ok().cloned());
+    Ok(status.unwrap_or_default())
+}
+
+/// A run that ended or went on (`status`) while a message to start it
+/// waited: nothing is written on it. An ended one's ticket is free again.
+async fn left_as_it_is(state: &WorkerState, msg: &TicketMessage, run_id: &str, status: &str) {
+    info!(
+        run_id,
+        status, "Not started: its run was ended or went on meanwhile"
+    );
+    use common::run_status::{ended_by_person, FAILED, OVER};
+    if ended_by_person(status) || status == FAILED || OVER.contains(&status) {
+        release_ticket_lock(state, &msg.team_id, &msg.ticket_id).await;
+    }
 }
 
 /// The reason a run that could not start gives, in plain words, with the
@@ -11383,7 +11418,7 @@ async fn create_run_record(
     run_id: &str,
     detail: RecordDetail,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let full = detail != RecordDetail::Minimal;
+    let full = detail == RecordDetail::Full;
     let now = chrono::Utc::now().to_rfc3339();
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
     let mut put = state
@@ -11439,11 +11474,15 @@ async fn create_run_record(
         .item("created_at", attr_s(&now))
         .item("updated_at", attr_s(&now));
     put = match detail {
-        RecordDetail::Full => put,
-        RecordDetail::Unstarted => put
-            .condition_expression("attribute_not_exists(run_id) OR #s = :queued")
+        // Or this very write, sent twice because its answer was lost.
+        RecordDetail::Full => put
+            .condition_expression(
+                "attribute_not_exists(run_id) OR #s = :queued OR (#s = :running AND created_at = :now)",
+            )
             .expression_attribute_names("#s", "status")
-            .expression_attribute_values(":queued", attr_s(common::run_status::QUEUED)),
+            .expression_attribute_values(":queued", attr_s(common::run_status::QUEUED))
+            .expression_attribute_values(":running", attr_s(common::run_status::RUNNING))
+            .expression_attribute_values(":now", attr_s(&now)),
         RecordDetail::Minimal => put.condition_expression("attribute_not_exists(run_id)"),
     };
     for (k, v) in common::start_work::run_fields(msg) {
@@ -14782,7 +14821,7 @@ fn clarification_questions(
 /// Uses the ticket-index GSI. The old status-index version applied Limit(1)
 /// before its ticket filter, so any OTHER ticket's running run made this
 /// ticket look idle — the guard silently never worked for busy teams.
-async fn is_ticket_already_running(state: &WorkerState, msg: &TicketMessage, me: &str) -> bool {
+async fn run_already_on(state: &WorkerState, msg: &TicketMessage, me: &str) -> Option<String> {
     let result = state
         .dynamo
         .query()
@@ -14795,7 +14834,8 @@ async fn is_ticket_already_running(state: &WorkerState, msg: &TicketMessage, me:
         .await;
 
     match result {
-        Ok(out) => out.items().iter().any(|item| {
+        Ok(out) => out.items().iter().find_map(|item| {
+            let id = item.get("run_id").and_then(|v| v.as_s().ok())?;
             let status = item
                 .get("status")
                 .and_then(|v| v.as_s().ok())
@@ -14804,13 +14844,12 @@ async fn is_ticket_already_running(state: &WorkerState, msg: &TicketMessage, me:
             // The run's own record, written when the task was queued
             // (`common::start_work`). Past "queued" it was already worked, or
             // cancelled before it began: this message starts nothing.
-            if item
-                .get("run_id")
-                .and_then(|v| v.as_s().ok())
-                .map(String::as_str)
-                == Some(me)
-            {
-                return status != "queued";
+            if id == me {
+                return (status != "queued").then(|| id.clone());
+            }
+            // The same number in another repository is another issue.
+            if !one_run::same_ticket(msg, item) {
+                return None;
             }
             // Same staleness bounds as the gateway trigger gate — a zombie
             // run must not block the ticket forever.
@@ -14820,15 +14859,18 @@ async fn is_ticket_already_running(state: &WorkerState, msg: &TicketMessage, me:
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|t| chrono::Utc::now().signed_duration_since(t).num_hours())
                 .unwrap_or(i64::MAX);
-            match status {
-                "running" | "queued" => age_hours < 2,
+            let on = match status {
+                "running" => age_hours < 2,
+                // Of two that haven't started, the later one gives way.
+                "queued" => age_hours < 2 && id.as_str() < me,
                 "awaiting_ci" => age_hours < 26,
                 _ => false,
-            }
+            };
+            on.then(|| id.clone())
         }),
         Err(e) => {
             warn!("Dedup check failed, proceeding: {e}");
-            false
+            None
         }
     }
 }

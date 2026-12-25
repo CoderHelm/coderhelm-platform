@@ -94,6 +94,14 @@ fn field(i: &Item, k: &str) -> String {
     v.cloned().unwrap_or_default()
 }
 
+/// Whether the run `i` is of the ticket of `msg`: a GitHub issue's number is
+/// unique only in its repository.
+pub fn same_ticket(msg: &TicketMessage, i: &Item) -> bool {
+    let issue = matches!(msg.source, common::messages::TicketSource::Github);
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    !issue || field(i, "repo").eq_ignore_ascii_case(&repo)
+}
+
 /// The ticket's other runs: for a GitHub issue, whose number is unique only
 /// in its repository, those of its repository.
 async fn other_runs(
@@ -124,11 +132,7 @@ async fn other_runs(
             break;
         }
     }
-    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
-    let issue = matches!(msg.source, common::messages::TicketSource::Github);
-    out.retain(|i| {
-        field(i, "run_id") != run_id && (!issue || field(i, "repo").eq_ignore_ascii_case(&repo))
-    });
+    out.retain(|i| field(i, "run_id") != run_id && same_ticket(msg, i));
     Ok(out)
 }
 
@@ -287,6 +291,78 @@ async fn end_earlier_waits(
         }
     }
     Ok(None)
+}
+
+/// Ends the record its start left for `run_id`, still queued, when it
+/// doesn't start because the run `live` has its ticket: `retried`, with a
+/// note that links the other. When that can't be written, the message comes
+/// again, and so it does when its sender hasn't written the record yet.
+pub async fn end_queued(state: &WorkerState, msg: &TicketMessage, run_id: &str, live: &str) {
+    if live == run_id {
+        return;
+    }
+    let mut waits = RECORD_SOON_MS.into_iter();
+    let why = loop {
+        let e = match end_once(state, &msg.team_id, run_id, live).await {
+            Ok(()) => return,
+            Err(e) => e,
+        };
+        if !common::run_fail::is_condition_failed(&e) {
+            break said(e);
+        }
+        // None was to be written: nothing to end.
+        if !msg.recorded {
+            return;
+        }
+        let why = match super::status_of(state, msg, run_id).await {
+            Ok(now) if now.is_empty() => "its record isn't there yet".to_string(),
+            Ok(now) if now == common::run_status::QUEUED => "it was recorded just now".into(),
+            // It isn't queued any more.
+            Ok(_) => return,
+            Err(e) => break e,
+        };
+        let Some(ms) = waits.next() else { break why };
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    };
+    let e = super::comes_back::NotKept::new(why);
+    warn!(run_id, live, error = %e, "A run that doesn't start wasn't ended: its message comes again");
+}
+
+/// How long to wait for a record its sender writes right after the message.
+const RECORD_SOON_MS: [u64; 2] = [300, 600];
+
+type EndError =
+    aws_sdk_dynamodb::error::SdkError<aws_sdk_dynamodb::operation::update_item::UpdateItemError>;
+
+/// The write of [`end_queued`], and its note.
+async fn end_once(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    live: &str,
+) -> Result<(), EndError> {
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", s(team_id))
+        .key("run_id", s(run_id))
+        .update_expression("SET #s = :r, status_run_id = :sri, retried_as = :n, updated_at = :t")
+        .condition_expression("#s = :queued")
+        .expression_attribute_names("#s", "status")
+        .run_status(
+            ":r",
+            &common::run_ending::gate(run_id, &common::run_ending::superseded(live)),
+        )
+        .expression_attribute_values(":n", s(live))
+        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
+        .expression_attribute_values(":queued", s(common::run_status::QUEUED))
+        .send()
+        .await?;
+    let at = common::public_urls::app_url(&state.config.stage);
+    let note = one_run::not_started_note(&format!("{at}/runs/detail?id={live}"));
+    super::add_progress_note(state, team_id, run_id, &note).await;
+    Ok(())
 }
 
 /// Whether the ticket of `run_id` went on to a later run

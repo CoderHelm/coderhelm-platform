@@ -1165,8 +1165,8 @@ fn after_dep(body: &str, base: &str, dep: &Value) -> Option<String> {
         return Some(without_section(body));
     }
     let said = format!(
-        "{SECTION_START}\n#{n} was closed without merging; its commits are still in this pull \
-         request.\n{SECTION_END}"
+        "{SECTION_START}\nPull request #{n} was closed without merging; its commits are still in \
+         this one.\n{SECTION_END}"
     );
     Some(put_section(body, &said))
 }

@@ -95,7 +95,7 @@ pub(super) async fn team_installation(state: &AppState, team: &str) -> Option<u6
 
 /// GitHub's answer to a GET: its status and body (JSON when it is JSON,
 /// else the text as a string).
-pub(super) async fn gh_get(
+pub(in crate::routes) async fn gh_get(
     state: &AppState,
     token: &str,
     path: &str,
