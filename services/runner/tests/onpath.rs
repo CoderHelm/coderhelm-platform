@@ -52,6 +52,7 @@ impl Home {
             .env("PATH", self.path())
             .env("SHELL", "/bin/sh")
             .env("TERM", "dumb")
+            .env("CODERHELM_LINK_DIRS", "")
             .env("CODERHELM_KEYSTORE", "file")
             .env("CODERHELM_KEYSTORE_KEY", "onpath-test-key")
             .env("CODERHELM_NO_UNIT", "1")
@@ -202,4 +203,39 @@ fn status_says_when_a_second_runner_copy_is_on_path() {
             || doctor.contains("two different coderhelm copies"),
         "{doctor}\n{report}"
     );
+}
+
+/// The runner adds this machine's shared bin folders to its own PATH and
+/// links itself into them. So every test that starts it, or the installer,
+/// names other ones; a development build also stops before it links outside
+/// of a test's folder (src/onpath.rs).
+#[test]
+fn every_test_that_starts_the_runner_keeps_out_of_the_shared_folders() {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = vec![here.join("../gateway/src/routes/local_runs/e2e.rs")];
+    for d in ["tests", "tests/watch_terminal"] {
+        let d = std::fs::read_dir(here.join(d)).unwrap();
+        files.extend(d.map(|f| f.unwrap().path()));
+    }
+    // Each environment a test gives the runner names the test key store.
+    let (gives, names) = (
+        concat!(".env(\"CODERHELM_", "KEYSTORE\", "),
+        concat!(".env(\"CODERHELM_", "LINK_DIRS\", "),
+    );
+    let mut seen = 0;
+    for f in files
+        .iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "rs"))
+    {
+        let text = std::fs::read_to_string(f).unwrap();
+        let n = text.matches(gives).count();
+        assert_eq!(n, text.matches(names).count(), "{}", f.display());
+        let starts = concat!("CARGO_BIN_EXE_", "coderhelm");
+        assert!(n > 0 || !text.contains(starts), "{}", f.display());
+        seen += n;
+    }
+    assert!(seen >= 11, "only {seen} found");
+    let sh = include_str!("../../../scripts/runner/test_install.sh");
+    let runs = sh.matches("FAKE=\"$FAKE\"").count();
+    assert!(runs >= 2 && runs == sh.matches("CODERHELM_LINK_DIRS=\"\"").count());
 }

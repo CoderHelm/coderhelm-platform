@@ -54,6 +54,7 @@ Runs
   coderhelm asks                what runs are asking you to allow
   coderhelm allow <ask> once|always|deny   answer one
   coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
+  coderhelm tickets [word] [--json]   your own tickets: Enter works on one here with your own Claude Code
   coderhelm takeover <ticket>   take your run over: it opens in your own Claude Code, in this terminal
   coderhelm giveback <ticket> [--note \"...\"]   give it back: your work goes on its branch and CoderHelm goes on
   coderhelm move <ticket> [--to here|mine|cloud|<machine>]   move a run before its coding starts
@@ -67,6 +68,7 @@ Help
   coderhelm claude-login        sign in Claude for CoderHelm runs again
   coderhelm update [--rollback] check and apply a verified update now
   coderhelm notifications [test | fix]   whether macOS shows CoderHelm's notifications; send one; turn them on
+  coderhelm claude-tools [on | off]   your tickets inside your own Claude Code; it asks before it hands one back
   coderhelm notify test         show one notification of each kind here
   coderhelm completion zsh | bash | fish | --install   tab completion
   coderhelm uninstall           take CoderHelm off this machine
@@ -503,6 +505,12 @@ pub fn setup(args: &[String]) -> i32 {
         println!("Couldn't check: {l}");
     }
     crate::completion::install();
+
+    // Only once CoderHelm answered: the tools need it.
+    if done.is_some() {
+        show::say(&step("Your own Claude Code"));
+        crate::my_mcp::setup_step(interactive, crate::repos_cli::plain_flag(args));
+    }
 
     let bin = service_bin();
     let since = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -1300,6 +1308,17 @@ pub fn uninstall(args: &[String]) -> i32 {
     }
     remove_path_lines();
     crate::completion::uninstall();
+    // Its command goes with CoderHelm; an entry of the person's stays.
+    let claude = home::PersonClaude::current().json;
+    if crate::my_mcp::there(&claude) == Some(crate::my_mcp::There::Ours) {
+        match crate::my_mcp::disconnect() {
+            Ok(t) => println!("{t}"),
+            Err(t) => println!(
+                "{t} Take them out yourself: claude mcp remove {}",
+                crate::my_mcp::NAME
+            ),
+        }
+    }
     let cfg = home::Config::load();
     // Tell CoderHelm the machine is gone, so no work waits for it: tried
     // again a few times while the network or server is briefly away. When
