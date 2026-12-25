@@ -1598,6 +1598,9 @@ async fn gather(ctx: &Ctx<'_>) -> Result<Facts, Refused> {
     f.draft = pr["draft"].as_bool().unwrap_or(f.draft);
     f.body = pr["body"].as_str().unwrap_or("").to_string();
     f.title = pr["title"].as_str().unwrap_or("").to_string();
+    if f.draft && !f.closed {
+        f.body = super::stack::let_go(gh, ctx.owner, ctx.repo, ctx.pr, f.body).await;
+    }
     // Before it is called ready: each criterion of the linked tickets, and
     // each address a pull request closed in favor of this one moved, is
     // checked where it can be or listed as not covered with why.

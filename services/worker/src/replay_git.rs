@@ -60,6 +60,8 @@ pub(crate) struct Git {
     pub refs: BTreeMap<String, String>,
     made: u64,
     pub pull: Option<Pull>,
+    /// The number of another pull request, closed.
+    pub closed: Option<u64>,
     /// The `tests` check on the pull request's head: `None` while it runs.
     pub ci: Option<&'static str>,
     /// Who approved the head.
@@ -92,6 +94,7 @@ impl Git {
             refs: BTreeMap::new(),
             made: 0,
             pull: None,
+            closed: None,
             ci: None,
             approved_by: vec![],
             unknown: vec![],
@@ -760,6 +763,9 @@ impl Git {
             ("GET", ["pulls", "1"]) => {
                 self.pull.as_ref()?;
                 Some((200, self.pull_json()))
+            }
+            ("GET", ["pulls", n]) if self.closed.is_some_and(|c| c.to_string() == *n) => {
+                Some((200, json!({"number": self.closed, "state": "closed"})))
             }
             ("GET", ["pulls", "1", "files"]) => {
                 let head = self.head();

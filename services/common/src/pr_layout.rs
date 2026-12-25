@@ -34,8 +34,11 @@ const FOLD_OPEN: &str = "<details><!-- fold -->";
 const FOLD_CLOSE: &str = "</details><!-- fold -->";
 
 /// The blocks of CoderHelm's that stay in sight: each exists only when
-/// something is wrong.
+/// something is wrong, or (`stack`) when another pull request goes first. A
+/// stack block can also hold the pull request as a draft
+/// (`worker::passes::stack::hold`), so it is never left out.
 const VISIBLE_BLOCKS: &[&str] = &[
+    "stack",
     "elsewhere",
     "draft-status",
     "objections",
@@ -687,6 +690,16 @@ mod tests {
                 assert_eq!(out.lines().nth(i + 1), Some(""), "{out}");
             }
         }
+    }
+
+    #[test]
+    fn what_a_pull_request_builds_on_stays_with_its_hold() {
+        let stack = "<!-- coderhelm:stack -->\n## Repeats #42\n\nMerge order: #42 first, then \
+                     this one.\n<!-- coderhelm:stack-hold -->\n<!-- /coderhelm:stack -->";
+        let out = layout(&format!("{}\n\n{stack}", body()));
+        assert!(out.contains(stack), "{out}");
+        assert!(visible(&out).contains("#42 first, then this one."), "{out}");
+        assert_eq!(layout(&out), out);
     }
 
     #[test]

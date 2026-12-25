@@ -144,6 +144,35 @@ async fn send_ticket_after(state: &WorkerState, msg: &TicketMessage, delay: u64)
     }
 }
 
+/// Said on a ticket whose runs couldn't be read, time after time.
+pub(crate) const RUNS_UNREAD: &str = "CoderHelm couldn't check whether somebody is working on this \
+    ticket's run, so it didn't start a new one. Nothing was changed. Start it again in a few minutes.";
+
+/// Whether a person has a run of this ticket couldn't be read, so none
+/// starts now: the message is sent again a few times
+/// ([`common::model_retry::requeue_delay`]). False once the last one was
+/// tried: the run ends then ([`RUNS_UNREAD`]).
+async fn starts_once_read(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    why: &str,
+) -> bool {
+    let Some(delay) = common::model_retry::requeue_delay(msg.model_retries) else {
+        error!(run_id, ticket_id = %msg.ticket_id, why, "Not started: who has the ticket's runs was never read");
+        return false;
+    };
+    let mut next = msg.clone();
+    next.model_retries += 1;
+    if send_ticket_after(state, &next, delay).await {
+        warn!(run_id, ticket_id = %msg.ticket_id, why, delay, "Who has the ticket's runs wasn't read: it starts later");
+        return true;
+    }
+    let e = comes_back::NotKept::new(format!("who has the ticket's runs wasn't read ({why})"));
+    warn!(run_id, error = %e, "This ticket's message comes again");
+    true
+}
+
 /// The GitHub wait a run's error calls for, if any: the error is GitHub
 /// refusing for a while (its rate limit, a 5xx, no answer), or GitHub is
 /// refusing this installation right now and the error came from a read or
@@ -1894,10 +1923,30 @@ pub async fn orchestrate_ticket(
         if let Err(why) = one_run::claim(state, &msg, &run_id).await {
             let live = match why {
                 one_run::Refused::HeldBy(live) => live,
-                // It may be somebody's now: the message comes again.
+                // It may be somebody's now: it starts when that can be read.
                 one_run::Refused::Unread(e) => {
-                    let why = format!("who has the ticket's runs wasn't read ({e})");
-                    return Err(comes_back::NotKept::new(why).into());
+                    if starts_once_read(state, &msg, &run_id, &e).await {
+                        return Ok(());
+                    }
+                    // It ends instead, and its ticket hears why once.
+                    local_run::assignee::settle(state, &mut msg).await;
+                    match create_run_record(state, &msg, &run_id, RecordDetail::Minimal).await {
+                        Ok(()) => {
+                            let stop = common::run_ending::Stopped {
+                                reason: common::run_ending::Stop::Guard {
+                                    why: RUNS_UNREAD.into(),
+                                },
+                                tried: common::run_ending::Tried::default(),
+                            };
+                            stop_run(state, &msg, &run_id, RUNS_UNREAD, stop, &usage, 0).await;
+                        }
+                        Err(e) => {
+                            warn!(run_id, error = %common::run_fail::error_text(&*e), "Run record write failed");
+                            notify_ticket_failed(state, &msg, &run_id, RUNS_UNREAD).await;
+                        }
+                    }
+                    release_ticket_lock(state, &msg.team_id, &msg.ticket_id).await;
+                    return Ok(());
                 }
             };
             info!(
@@ -1908,6 +1957,8 @@ pub async fn orchestrate_ticket(
             );
             return Ok(());
         }
+        // The waits before it could start (`starts_once_read`) aren't the run's.
+        msg.model_retries = 0;
     }
 
     // Who the run is for, settled once by the one step every new run of a

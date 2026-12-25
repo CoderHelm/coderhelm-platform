@@ -2843,11 +2843,15 @@ async fn starts_again(before: impl FnOnce(&Replay, &str)) -> (Replay, String) {
 }
 
 /// What the run did with the person's commits: it works in the cloud, on
-/// their branch and no other, and their commit is still there.
+/// their branch and no other, and their commit is still there. A step that
+/// leaves tasks open also keeps its work beside that branch (`wip_branch`).
 fn went_on_from(r: &Replay, branch: &str, commit: &str) {
     let story = r.whole_story();
     assert_eq!(r.row()["executor"], json!("cloud"), "{story}");
-    assert_eq!(r.branches(), [branch], "{story}");
+    let unfinished = common::run_round::wip_branch(branch);
+    let mut on = r.branches();
+    on.retain(|b| *b != unfinished);
+    assert_eq!(on, [branch], "{story}");
     let kept = r.git.lock().unwrap().read(branch, "src/cart/summary.ts");
     assert_eq!(kept.as_deref(), Some(NOTED), "{story}");
     still_on(r, branch, commit);
@@ -2993,6 +2997,65 @@ fn a_run_taken_over_while_another_starts_keeps_the_ticket() {
 fn a_ticket_whose_runs_cannot_be_read_starts_later() {
     deep(|| async {
         let (r, _) = starts_again(|r, _| r.aws.store.fail_index("runs", "ticket-index")).await;
+        let first = r.ticket(Some(ANA));
+        let mut tries = first.model_retries;
+        let mut m = first.clone();
+        // It is sent again while a wait is left, then the ticket is told.
+        while common::model_retry::requeue_delay(tries).is_some() {
+            let before = r.aws.store.sent().len();
+            r.step(m.clone()).await;
+            let sent = r.aws.store.sent();
+            assert_eq!(sent.len(), before + 1, "the message was dropped");
+            let Ok(WorkerMessage::Ticket(next)) = serde_json::from_str(&sent[before]) else {
+                panic!("not the ticket: {}", sent[before]);
+            };
+            tries += 1;
+            assert_eq!(next.model_retries, tries);
+            assert_eq!(next.new_run_id, m.new_run_id);
+            assert_eq!(next.resume_from, m.resume_from);
+            assert_eq!(r.row(), Value::Null, "it started");
+            m = next;
+        }
+        let before = r.aws.store.sent().len();
+        r.step(m.clone()).await;
+        let sent = r.aws.store.sent().split_off(before);
+        let again = sent.iter().any(|s| s.contains("\"type\":\"ticket\""));
+        assert!(!again, "it never ends: {sent:?}");
+        assert_eq!(r.row()["status"], json!("failed"), "{}", r.whole_story());
+        assert_eq!(r.row()["error_message"], json!(crate::passes::RUNS_UNREAD));
+    });
+}
+
+/// The runs are read again before the last try: the same message starts the
+/// run, with every try a passing model error gets.
+#[test]
+fn a_ticket_sent_again_starts_once_its_runs_are_read() {
+    deep(|| async {
+        let (r, branch) = starts_again(|r, _| r.aws.store.fail_index("runs", "ticket-index")).await;
+        let before = r.aws.store.sent().len();
+        r.step(r.ticket(Some(ANA))).await;
+        let sent = r.aws.store.sent();
+        let WorkerMessage::Ticket(m) = serde_json::from_str(&sent[before]).unwrap() else {
+            panic!("not the ticket: {}", sent[before]);
+        };
+        r.aws.store.works_again();
+        r.step(m).await;
+        assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+        let after = r.aws.store.sent().split_off(before + 1);
+        let used = after.iter().any(|s| s.contains("\"model_retries\":1"));
+        assert!(!used, "{after:?}");
+    });
+}
+
+/// The same, with a queue that takes nothing: the message isn't done with.
+#[test]
+fn a_ticket_that_cannot_be_sent_again_comes_again() {
+    deep(|| async {
+        let (r, _) = starts_again(|r, _| {
+            r.aws.store.fail_index("runs", "ticket-index");
+            r.aws.store.fail_sends();
+        })
+        .await;
         let m = WorkerMessage::Ticket(r.ticket(Some(ANA)));
         let run = r.run.clone();
         let (done, aws) = r.delivered(&m).await;
@@ -3092,6 +3155,44 @@ fn a_persons_commit_stays_when_the_pull_request_opens() {
     });
 }
 
+/// A pull request that repeats another one's commits is held only while that
+/// one is open: once it is closed, the hold is gone from the description.
+#[test]
+fn a_hold_ends_with_the_pull_request_it_waits_for() {
+    use crate::passes::stack;
+    deep(|| async {
+        let r = Replay::new().await;
+        let dep = stack::Dependency {
+            number: 42,
+            branch: "bo/labels".into(),
+            not_stacked: true,
+            ..Default::default()
+        };
+        let body = stack::put_section("## Summary\n\nThe gift note.", &dep.section());
+        r.git.lock().unwrap().pull = Some(crate::replay_git::Pull {
+            body: body.clone(),
+            ..pull("Show the gift note", "coderhelm/shop-42", false)
+        });
+        let gh = crate::clients::github::GitHubClient::new(
+            &r.state.secrets.github_app_id,
+            &r.state.secrets.github_private_key,
+            1,
+            &r.state.http,
+        )
+        .unwrap();
+        // #42 can't be read: it may still be open.
+        let kept = stack::let_go(&gh, "fernway", "shop", 1, body.clone()).await;
+        assert_eq!(kept, body);
+        assert!(stack::hold(&kept).is_some());
+        r.git.lock().unwrap().closed = Some(42);
+        let now = stack::let_go(&gh, "fernway", "shop", 1, body).await;
+        assert_eq!(stack::hold(&now), None, "{now}");
+        let saved = r.git.lock().unwrap().pull.clone().unwrap().body;
+        assert!(!saved.contains("#42"), "{saved}");
+        assert!(saved.contains("The gift note."), "{saved}");
+    });
+}
+
 /// The person's run is under another id of the same ticket, so only the
 /// ticket's claim names it: no other run starts.
 #[test]
@@ -3136,7 +3237,9 @@ fn a_run_that_starts_later_keeps_no_claim() {
         };
         let m = WorkerMessage::Ticket(r.ticket(Some(ANA)));
         let ((done, aws), ()) = tokio::join!(r.delivered(&m), taken);
-        assert!(!done, "the message was dropped");
+        let again = format!("\"new_run_id\":\"{run}\"");
+        let sent = aws.store.sent();
+        assert!(done && sent.iter().any(|m| m.contains(&again)), "{sent:?}");
         let holds = aws.store.rows("teams");
         assert!(holds.iter().all(|t| t["run_id"] != json!(run)), "{holds:?}");
     });
