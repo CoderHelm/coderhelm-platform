@@ -121,6 +121,10 @@ pub struct TakeoverPost {
     /// The run page's give-back then asks this machine for it.
     #[serde(default)]
     pub keeps_copy: bool,
+    /// Whether that copy is made from the run's branch, because no round
+    /// left one on this machine. Absent from an older runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_branch: Option<bool>,
 }
 
 /// `GET /api/runner/runs/{run_id}/takeover`: whose a run is now. Asking

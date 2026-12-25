@@ -1,0 +1,187 @@
+//! The half-done work CoderHelm keeps of a run its person took over (the
+//! run's `local_checkpoint`): a round's last save, sent by its machine and
+//! not on the branch yet.
+//!
+//! The machine that worked the round has it in its copy. A copy made
+//! anywhere else is made from the run's branch, so the work goes on that
+//! branch first ([`before_a_copy`]). Where that couldn't be, a give-back by
+//! branch asks before it goes on without the work ([`ask_first`]).
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use common::local_runs::given::{PutKept, KEPT_LEFT_OUT, KEPT_TOLD, PUT_KEPT};
+use common::local_runs::store::{Accepted, RunRecord};
+use runner_api::handed::HandedPost;
+
+use super::handed::{kept_here, plain_ref};
+use super::session::On;
+use super::{s, tables};
+use crate::AppState;
+
+type Item = HashMap<String, AttributeValue>;
+
+/// How long a person waits at most for the work to be put on a branch.
+const PUT_WITHIN: Duration = Duration::from_secs(12);
+/// The files named in a question.
+const NAMED: usize = 3;
+
+fn text<'a>(item: &'a Item, k: &str) -> &'a str {
+    item.get(k)
+        .and_then(|v| v.as_s().ok())
+        .map_or("", |v| v.as_str())
+}
+
+/// What is kept of this round, as the run names it.
+fn key<'a>(item: &'a Item, team: &str, rec: &RunRecord) -> Option<&'a str> {
+    kept_here(item, team, rec).then(|| text(item, "local_checkpoint"))
+}
+
+/// Puts what is kept on the run's branch when the machine that asks makes
+/// its copy from there. Whatever fails leaves the work kept, and the run
+/// says that this copy was made without it.
+pub(super) async fn before_a_copy(
+    state: &AppState,
+    team: &str,
+    rec: &RunRecord,
+    item: &Item,
+    on: On<'_>,
+) {
+    let (Some(device), Some(kept)) = (on.copy(), key(item, team, rec)) else {
+        return;
+    };
+    // An older runner doesn't say: another machine than the round's has
+    // nothing of it.
+    let another = !rec.device.is_empty() && rec.device != device;
+    if text(item, "local_handed_device") != device || !on.from_branch.unwrap_or(another) {
+        return;
+    }
+    let run = rec.run_id.as_str();
+    let t = tables(state);
+    let branch = super::by_branch::branch_of(&t, team, rec, item).await;
+    let there = match &branch {
+        Ok(Ok(b)) => put(state, team, run, kept, b, true).await,
+        _ => false,
+    };
+    let wrote = if there {
+        t.kept_is_on_branch(team, run, kept).await.map(|_| ())
+    } else {
+        t.set_run(team, run, &[(KEPT_LEFT_OUT, s(kept))]).await
+    };
+    if let Err(e) = wrote {
+        tracing::warn!(run, there, error = %e, "What became of a run's kept work wasn't written");
+    }
+}
+
+/// Asks the worker to put the kept work on `branch`: whether it is there.
+async fn put(state: &AppState, team: &str, run: &str, kept: &str, branch: &str, own: bool) -> bool {
+    let name = &state.config.worker_function_name;
+    if name.is_empty() {
+        return false;
+    }
+    let ask = serde_json::json!({ PUT_KEPT: PutKept {
+        team_id: team.into(),
+        run_id: run.into(),
+        key: kept.into(),
+        branch: branch.into(),
+        own,
+    }});
+    let asked = state
+        .lambda
+        .invoke()
+        .function_name(name)
+        .payload(aws_sdk_lambda::primitives::Blob::new(ask.to_string()))
+        .send();
+    match tokio::time::timeout(PUT_WITHIN, asked).await {
+        Ok(Ok(a)) if a.function_error().is_none() => a
+            .payload()
+            .and_then(|p| serde_json::from_slice::<serde_json::Value>(p.as_ref()).ok())
+            .is_some_and(|v| v["on"] == true),
+        Ok(Ok(_)) => false,
+        Ok(Err(e)) => {
+            tracing::warn!(run, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Kept work wasn't put on a branch");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(run, "Kept work wasn't put on a branch in time");
+            false
+        }
+    }
+}
+
+/// Whether the copy given back holds the kept work: the machine of the round
+/// goes on in the copy that work was saved from.
+fn in_the_copy(rec: &RunRecord, item: &Item, kept: &str, base: &str, post: &HandedPost) -> bool {
+    let device = text(item, "local_handed_device");
+    text(item, KEPT_LEFT_OUT) != kept
+        && !device.is_empty()
+        && rec.device == device
+        && post.round == rec.round
+        && post.base_sha == base
+}
+
+/// What to ask before the run goes on from `branch`, when something is kept
+/// that the copy was made without. Asked once in a takeover: the give-back
+/// after it is the yes.
+pub(super) async fn ask_first(
+    state: &AppState,
+    team: &str,
+    rec: &RunRecord,
+    item: &Item,
+    post: &HandedPost,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    let Some(kept) = key(item, team, rec) else {
+        return Ok(None);
+    };
+    if text(item, KEPT_TOLD) == kept {
+        return Ok(None);
+    }
+    let t = tables(state);
+    let Some(work) = t.blob::<Accepted>(kept).await? else {
+        return Ok(None);
+    };
+    if work.commits.is_empty() || in_the_copy(rec, item, kept, &work.base_sha, post) {
+        return Ok(None);
+    }
+    let mut files: Vec<&str> = Vec::new();
+    for f in work.commits.iter().flat_map(|c| &c.files) {
+        if !files.contains(&f.path.as_str()) {
+            files.push(&f.path);
+        }
+    }
+    // A branch of its own, so it is there to read and to merge.
+    let aside = format!("{branch}-half-done");
+    let there = plain_ref(&aside) && put(state, team, &rec.run_id, kept, &aside, false).await;
+    t.set_run(team, &rec.run_id, &[(KEPT_TOLD, s(kept))])
+        .await?;
+    Ok(Some(question(&files, there.then_some(aside.as_str()))))
+}
+
+fn question(files: &[&str], aside: Option<&str>) -> String {
+    let named: Vec<String> = files.iter().take(NAMED).map(|f| format!("`{f}`")).collect();
+    let more = match files.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        1 => " and 1 more file".into(),
+        n => format!(" and {n} more files"),
+    };
+    let named = named.join(", ");
+    let on = aside.map_or(String::new(), |b| {
+        format!(" It is on the branch `{b}` on GitHub now: merge it into your copy if you want it.")
+    });
+    format!("CoderHelm keeps half-done work of this run that your copy was made without, in {named}{more}.{on} To go on without it, give the run back again.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_question_names_a_few_files_and_the_way_on() {
+        let q = question(&["a.ts"], None);
+        assert_eq!(q, "CoderHelm keeps half-done work of this run that your copy was made without, in `a.ts`. To go on without it, give the run back again.");
+        let q = question(&["a", "b", "c", "d", "e"], Some("shop-1-half-done"));
+        assert!(q.contains("in `a`, `b`, `c` and 2 more files. It is on the branch `shop-1-half-done` on GitHub now"), "{q}");
+    }
+}

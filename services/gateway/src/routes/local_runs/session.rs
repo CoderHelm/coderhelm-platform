@@ -985,6 +985,8 @@ pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
 pub struct On<'a> {
     pub device: Option<&'a str>,
     pub keeps_copy: bool,
+    /// That copy is made from the run's branch, when its machine says.
+    pub from_branch: Option<bool>,
     /// The page's "Work on it in Claude Code": only while this device's
     /// lease holds the run, and it is asked to open Claude in the same
     /// write.
@@ -992,7 +994,7 @@ pub struct On<'a> {
 }
 
 impl<'a> On<'a> {
-    fn copy(&self) -> Option<&'a str> {
+    pub(super) fn copy(&self) -> Option<&'a str> {
         self.device.filter(|_| self.keeps_copy)
     }
 }
@@ -1134,6 +1136,7 @@ async fn take_as_read(
                 Err(e) => return Ok(unavailable("Machine not read for a takeover", e)),
             },
         };
+        super::kept::before_a_copy(state, &team, &rec, &item, on).await;
         let (push_to, no_push) = super::by_branch::named(state, &team, &rec, &item, device).await;
         return Ok(ok(json!({
             "run_id": run_id,
@@ -1201,6 +1204,8 @@ async fn take_as_read(
             s(&on.open.map(|_| rfc(at)).unwrap_or_default()),
         ),
         (super::handed::ASKED, s("")),
+        (common::local_runs::given::KEPT_TOLD, s("")),
+        (common::local_runs::given::KEPT_LEFT_OUT, s("")),
         // Theirs again before an earlier give-back went on.
         (common::local_runs::given::BRANCH, s("")),
     ];
@@ -1280,6 +1285,7 @@ async fn take_as_read(
     // The machine that keeps the copy now, not the one of an earlier round.
     let mut item = item.clone();
     item.insert("local_handed_device".into(), s(&copy_device));
+    super::kept::before_a_copy(state, &team, &rec, &item, on).await;
     let (push_to, no_push) = super::by_branch::named(state, &team, &rec, &item, device).await;
     Ok(ok(json!({
         "run_id": run_id,

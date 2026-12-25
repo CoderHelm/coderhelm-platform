@@ -234,6 +234,14 @@ async fn handle_event(
             Box::pin(passes::plan_chat::handle(&state, req)),
         );
         Ok(common::usage::with_feature(feature, call).await)
+    } else if let Some(req) = payload.get(common::local_runs::given::PUT_KEPT) {
+        // The gateway, while a person takes their run over or gives it back.
+        let req: common::local_runs::given::PutKept = serde_json::from_value(req.clone())?;
+        let on = Box::pin(passes::local_run::tick::put_kept(&state, &req)).await;
+        if let Err(e) = &on {
+            tracing::warn!(run_id = %req.run_id, error = %e, "Kept work wasn't put on a branch");
+        }
+        Ok(serde_json::json!({ "on": on.unwrap_or(false) }))
     } else if let Some(req) = payload.get("model_check") {
         // The updater's check before it applies a release: one test call
         // per model, through the install's provider.

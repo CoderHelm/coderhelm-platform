@@ -79,6 +79,9 @@ pub struct Store {
     most_waiting: std::sync::atomic::AtomicUsize,
     /// What the worker's health answer says it takes (`set_worker_takes`).
     worker_takes: Mutex<Vec<String>>,
+    /// Whether the worker puts kept work on a branch, and what it was asked
+    /// to put (`set_puts_kept`, `asked_to_put`).
+    puts_kept: Mutex<(bool, Vec<Value>)>,
     /// The next update that writes this string waits here (`stop_update`).
     stopped: Mutex<Option<(String, Arc<Stopped>)>>,
     /// The next update that writes this string is done, and answered with an
@@ -132,6 +135,15 @@ impl Store {
     /// Holds every call for `ms` before answering it, from now on.
     pub fn hold_calls(&self, ms: u64) {
         self.hold_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the worker puts kept work on a branch, from now on.
+    pub fn set_puts_kept(&self, puts: bool) {
+        self.puts_kept.lock().unwrap().0 = puts;
+    }
+
+    pub fn asked_to_put(&self) -> Vec<Value> {
+        self.puts_kept.lock().unwrap().1.clone()
     }
 
     /// What the worker says it takes, from now on.
@@ -593,6 +605,12 @@ async fn handle(
     }
     // Lambda: the worker's health answer, once a test says what it takes.
     if path.contains("/functions/") && path.ends_with("/invocations") {
+        let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if let Some(ask) = req.get(common::local_runs::given::PUT_KEPT) {
+            let mut kept = store.puts_kept.lock().unwrap();
+            kept.1.push(ask.clone());
+            return (StatusCode::OK, json!({ "on": kept.0 }).to_string()).into_response();
+        }
         let takes = store.worker_takes.lock().unwrap().clone();
         let body = json!({"ok": true, "takes": takes}).to_string();
         return (StatusCode::OK, body).into_response();

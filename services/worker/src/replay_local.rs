@@ -2039,6 +2039,83 @@ fn a_start_that_stopped_halfway_is_finished_once() {
     });
 }
 
+/// A run its person took over, with the round's last save kept and not on
+/// the branch: put there for their copy, or on a branch beside it.
+#[test]
+fn kept_work_goes_on_the_branch_a_copy_is_made_from() {
+    use crate::passes::local_run::tick;
+    use base64::Engine;
+    use common::local_runs::given::PutKept;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        let t = r.tables();
+        let key = Tables::blob_key(TEAM, &r.run, 1, "checkpoint");
+        let summary = "src/cart/summary.ts";
+        let work = Accepted {
+            base_sha: r.git.lock().unwrap().refs["heads/main"].clone(),
+            repo: "fernway/shop".into(),
+            installation_id: 7,
+            person_id: ANA.into(),
+            commits: vec![AcceptedCommit {
+                message: "SHOP-42: work so far".into(),
+                files: vec![FileChange {
+                    path: summary.into(),
+                    mode: crate::clients::git_mode::FILE.into(),
+                    content_b64: Some(base64::engine::general_purpose::STANDARD.encode(NOTED)),
+                }],
+            }],
+            ..Default::default()
+        };
+        t.put_blob(&key, &work).await.unwrap();
+        let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+        let sets = [
+            ("local_state", text("taken_over")),
+            ("local_checkpoint", text(&key)),
+        ];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        let ask = |branch: String, own: bool| PutKept {
+            team_id: TEAM.into(),
+            run_id: r.run.clone(),
+            key: key.clone(),
+            branch,
+            own,
+        };
+        let aside = format!("{branch}-half-done");
+        let read = |b: &str| r.git.lock().unwrap().read(b, summary);
+        assert_eq!(
+            tick::put_kept(&r.state, &ask(aside.clone(), false)).await,
+            Ok(true)
+        );
+        assert_eq!(read(&aside).as_deref(), Some(NOTED));
+        assert_eq!(r.row()["local_checkpoint"], json!(key), "still kept");
+
+        assert_eq!(
+            tick::put_kept(&r.state, &ask(branch.clone(), true)).await,
+            Ok(true)
+        );
+        assert_eq!(read(&branch).as_deref(), Some(NOTED));
+        assert_eq!(r.row()["local_checkpoint"], json!(""), "{}", r.story());
+        assert_eq!(r.row()["local_state"], json!("taken_over"));
+
+        // Nothing is kept any more, or the run went on: nothing is written.
+        assert_eq!(
+            tick::put_kept(&r.state, &ask(branch.clone(), true)).await,
+            Ok(false)
+        );
+        let sets = [
+            ("local_state", text("running")),
+            ("local_checkpoint", text(&key)),
+        ];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        assert_eq!(
+            tick::put_kept(&r.state, &ask(branch.clone(), true)).await,
+            Ok(false)
+        );
+    });
+}
+
 /// Taken over again before the message came: the run stays with its person.
 #[test]
 fn a_run_taken_over_again_is_not_started() {

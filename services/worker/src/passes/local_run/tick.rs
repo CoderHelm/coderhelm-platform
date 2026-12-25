@@ -15,6 +15,7 @@
 
 use common::local_runs::api::machines::{Executor, LocalState, Moment, RouteReason};
 use common::local_runs::api::run::RoundKind;
+use common::local_runs::given::PutKept;
 use common::local_runs::lease::cloud_holder;
 use common::local_runs::store::{action, state_str, RunRecord, Tables, Work, Write};
 use common::local_runs::{LandMessage, Tick, TickMessage};
@@ -577,7 +578,19 @@ async fn continue_run(
     let branch = super::land::rec_text(state, team, run_id, "local_branch").await;
     let mut resumed = false;
     if !key.is_empty() && !branch.is_empty() {
-        match carry_work(state, t, &ticket, run_id, &key, &branch).await {
+        let (owner, name) = (&ticket.repo_owner, &ticket.repo_name);
+        let on = (owner.as_str(), name.as_str(), branch.as_str());
+        match carry_work(
+            state,
+            t,
+            &ticket.team_id,
+            ticket.installation_id,
+            run_id,
+            &key,
+            on,
+        )
+        .await
+        {
             Ok(true) => {
                 crate::passes::save_checkpoint(
                     state,
@@ -638,16 +651,46 @@ async fn continue_run(
     }
 }
 
+/// Puts the work CoderHelm keeps of a run its person took over on a branch
+/// (`given::PutKept`), while they wait for their copy or their answer. The
+/// answer: `on`, whether it is there now. Nothing kept is let go of unless it
+/// is on the run's own branch.
+pub(crate) async fn put_kept(state: &WorkerState, m: &PutKept) -> Result<bool, String> {
+    let t = tables(state);
+    let (team, run) = (m.team_id.as_str(), m.run_id.as_str());
+    let rec = t.run_local(team, run).await?.ok_or("no such run")?;
+    let kept = super::land::read_text(state, team, run, "local_checkpoint").await?;
+    if rec.state != Some(LocalState::TakenOver) || kept.is_empty() || kept != m.key {
+        return Ok(false);
+    }
+    let Some(acc) = t.blob::<super::land::Accepted>(&kept).await? else {
+        return Ok(false);
+    };
+    let (owner, name) = acc
+        .repo
+        .split_once('/')
+        .ok_or("the work names no repository")?;
+    let on = (owner, name, m.branch.as_str());
+    if !carry_work(state, &t, team, acc.installation_id, run, &kept, on).await? {
+        return Ok(false);
+    }
+    if m.own {
+        t.kept_is_on_branch(team, run, &kept).await?;
+    }
+    Ok(true)
+}
+
 /// The accepted work at `key` written on the run's branch (from the base
 /// it was made on), with the person as its author. `false` when there was
 /// nothing to carry.
 async fn carry_work(
     state: &WorkerState,
     t: &Tables,
-    ticket: &TicketMessage,
+    team: &str,
+    installation_id: u64,
     run_id: &str,
     key: &str,
-    branch: &str,
+    on: (&str, &str, &str),
 ) -> Result<bool, String> {
     let Some(acc) = t.blob::<super::land::Accepted>(key).await? else {
         return Ok(false);
@@ -658,17 +701,15 @@ async fn carry_work(
     let github = crate::clients::github::GitHubClient::new(
         &state.secrets.github_app_id,
         &state.secrets.github_private_key,
-        ticket.installation_id,
+        installation_id,
         &state.http,
     )
     .map_err(|e| e.to_string())?;
-    let (owner, name) = (&ticket.repo_owner, &ticket.repo_name);
-    let on = (owner.as_str(), name.as_str(), branch);
     // Its landing wrote it already, lockfiles and all.
-    let sha = match super::land::written(state, &ticket.team_id, run_id, key).await {
+    let sha = match super::land::written(state, team, run_id, key).await {
         Some(sha) => sha,
         None => {
-            let person = super::member(state, &ticket.team_id, &acc.person_id)
+            let person = super::member(state, team, &acc.person_id)
                 .await
                 .ok_or("the person is no longer a member")?;
             let author = super::land::person_identity(&github, &person).await?;
@@ -678,13 +719,13 @@ async fn carry_work(
             let made = super::land::rebuild_kept(&github, kind, on, base, &acc.commits, who);
             let (sha, left) = made.await?;
             if !left.is_empty() {
-                crate::passes::add_progress_note(state, &ticket.team_id, run_id, &left).await;
+                crate::passes::add_progress_note(state, team, run_id, &left).await;
             }
             sha
         }
     };
     let offered = super::hand_off::OFFERED_HEAD;
-    let offered = super::land::rec_text(state, &ticket.team_id, run_id, offered).await;
+    let offered = super::land::rec_text(state, team, run_id, offered).await;
     let paths = super::land::touched(&acc.commits);
     let earlier = super::land::Earlier::UpTo(&offered);
     super::land::put_on_branch(&github, on, &sha, earlier, &paths).await?;

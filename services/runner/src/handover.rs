@@ -692,11 +692,15 @@ pub fn take(
     dev: &str,
     run_id: &str,
     keeps_copy: bool,
+    from_branch: bool,
 ) -> Result<TakeoverAnswer, ApiError> {
     let r: Result<TakeoverAnswer, ApiError> = api.call(
         dev,
         &path_of(run_id, "takeover"),
-        &TakeoverPost { keeps_copy },
+        &TakeoverPost {
+            keeps_copy,
+            from_branch: Some(from_branch),
+        },
     );
     // Its words go on a terminal.
     r.map(|mut a| {

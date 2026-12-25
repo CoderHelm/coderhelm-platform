@@ -113,6 +113,7 @@ pub async fn runner_takeover(
     let on = super::session::On {
         device: Some(&c.device.device_id),
         keeps_copy: post.keeps_copy,
+        from_branch: post.from_branch,
         ..Default::default()
     };
     super::session::takeover_as(&state, &c.member, &run_id, on).await
@@ -630,8 +631,13 @@ pub(super) async fn resume(
     run_id: &str,
     given: &super::by_branch::Given<'_>,
 ) -> Result<(), Response> {
+    let as_seen = if given.seen.is_some() {
+        "(attribute_not_exists(local_checkpoint) OR local_checkpoint = :seen)"
+    } else {
+        "attribute_exists(run_id)"
+    };
     // Only while still taken over: a second give-back finds it done.
-    let r = state
+    let q = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -641,7 +647,7 @@ pub(super) async fn resume(
             "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
         )
         .condition_expression(format!(
-            "local_state = :taken AND #s <> :merged AND {}",
+            "local_state = :taken AND #s <> :merged AND {} AND {as_seen}",
             common::run_status::not_ended("#s")
         ))
         .ended_values()
@@ -660,10 +666,12 @@ pub(super) async fn resume(
         .expression_attribute_values(":gh", s(given.head))
         .expression_attribute_values(":gp", s(given.by))
         .expression_attribute_values(":gt", AttributeValue::N(super::now().to_string()))
-        .expression_attribute_values(":zero", AttributeValue::N("0".into()))
-        .send()
-        .await;
-    if let Err(e) = r {
+        .expression_attribute_values(":zero", AttributeValue::N("0".into()));
+    let q = match given.seen {
+        Some(kept) => q.expression_attribute_values(":seen", s(kept)),
+        None => q,
+    };
+    if let Err(e) = q.send().await {
         let done = matches!(
             e.as_service_error(),
             Some(aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(_))
