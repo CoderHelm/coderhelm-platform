@@ -2728,11 +2728,17 @@ fn a_look_that_comes_again_lands_the_work_it_took_back() {
                 panic!("{look:?}")
             };
             let now = chrono::Utc::now().timestamp();
-            let holder = "cloud:check-there:gone";
             let sets = [("local_state", text("checking"))];
             let t = r.tables();
-            let took = t.take_over(TEAM, &r.run, epoch, holder, now, &sets).await;
-            assert_eq!(took.unwrap(), Write::Done);
+            // Twice: the first one that came again went away there too.
+            for (n, holder) in ["cloud:check-there:one", "cloud:check-there:two"]
+                .into_iter()
+                .enumerate()
+            {
+                let seen = epoch + n as u64;
+                let took = t.take_over(TEAM, &r.run, seen, holder, now, &sets).await;
+                assert_eq!(took.unwrap(), Write::Done);
+            }
             t.delete_work(TEAM, ANA, &r.run).await.unwrap();
             for _ in 0..2 {
                 tick::run(&r.state, look.clone()).await.unwrap();

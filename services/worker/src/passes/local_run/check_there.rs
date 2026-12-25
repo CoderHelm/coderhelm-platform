@@ -251,11 +251,11 @@ pub(crate) fn still_ours(rec: &RunRecord, before: &RunRecord, back: &Back) -> bo
         || (begun(rec, before.lease.epoch) && rec.lease.holder == back.holder)
 }
 
-/// Whether a try took the first landing back from the machine's `epoch` and
-/// got no further.
+/// Whether a try took the first landing back from the machine's `epoch`, or
+/// from an earlier try's, and got no further.
 pub(crate) fn begun(rec: &RunRecord, epoch: u64) -> bool {
     rec.executor == Executor::Local
-        && rec.lease.epoch == epoch + 1
+        && rec.lease.epoch > epoch
         && rec.state == Some(LocalState::Checking)
         && rec.lease.holder.starts_with(HOLDER)
 }

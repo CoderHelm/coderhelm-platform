@@ -536,6 +536,53 @@ async fn work_that_waits_for_its_machines_check_is_not_taken_over() {
     assert_eq!(s, StatusCode::OK, "{v}");
 }
 
+/// Both of a waiting follow-up's ways to the cloud ask for the run as it was
+/// read, so the second of two presses moves nothing more (the worker's
+/// `a_move_asked_for_twice_lands_finished_work_once`).
+#[tokio::test]
+async fn a_follow_up_is_sent_to_the_cloud_as_the_run_was_read() {
+    use common::local_runs::Tick;
+    use common::messages::WorkerMessage;
+    use runner_api::machines::{FollowAction, FollowRequest};
+    let (f, state) = setup().await;
+    claimed(&f, &state, "RUNO15").await;
+    let t = tables(&state);
+    let free = [("lease_holder", AttributeValue::S(String::new()))];
+    t.set_run(TEAM, "RUNO15", &free).await.unwrap();
+    let mut work = t.work(TEAM, PRIYA, "RUNO15").await.unwrap().unwrap();
+    work.state = "queued".into();
+    work.follow_up = true;
+    t.put_work(&work).await.unwrap();
+    let rec = t.run_local(TEAM, "RUNO15").await.unwrap().unwrap();
+    let before = f.store.sent().len();
+    for action in [
+        FollowAction::CloudNow,
+        FollowAction::FollowUpsToCloud,
+        FollowAction::FollowUpsToCloud,
+    ] {
+        let sent = super::follow::run_follow_up(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", None)),
+            Path("RUNO15".into()),
+            axum::Json(FollowRequest { action }),
+        );
+        let (s, v) = read(sent.await).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let sent = f.store.sent();
+    let epochs = sent[before..]
+        .iter()
+        .filter_map(|b| match serde_json::from_str(b) {
+            Ok(WorkerMessage::LocalTick(m)) => match m.tick {
+                Tick::ToCloud { epoch, .. } => Some(epoch),
+                _ => None,
+            },
+            _ => None,
+        });
+    let epochs: Vec<_> = epochs.collect();
+    assert_eq!(epochs, [Some(rec.lease.epoch); 3], "{sent:?}");
+}
+
 #[tokio::test]
 async fn give_it_back_on_the_page_always_comes_to_an_end() {
     let (f, state) = setup().await;
