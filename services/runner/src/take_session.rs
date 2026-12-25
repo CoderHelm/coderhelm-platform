@@ -429,7 +429,12 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
                 println!("The round had ended. Getting what it saved can take a few seconds...");
                 match handover::take(api, dev, run_id, true, Some(true)) {
                     Ok(now) => a = now,
-                    Err(ApiError::Refused { body, .. }) => return Err(style::clean(&body.message)),
+                    // An older server's word for "it is yours".
+                    Err(ApiError::Refused { body, .. })
+                        if !body.message.contains("already took") =>
+                    {
+                        return Err(style::clean(&body.message))
+                    }
                     // The run is theirs already, and the branch is there.
                     Err(_) => {}
                 }
