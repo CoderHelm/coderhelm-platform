@@ -3591,6 +3591,33 @@ fn a_run_taken_over_while_another_starts_keeps_the_ticket() {
     });
 }
 
+/// The same a moment earlier: nobody had it when the new run looked, and
+/// they take it over before that run has written that it holds the ticket.
+#[test]
+fn a_run_taken_over_just_before_another_holds_the_ticket_keeps_it() {
+    deep(|| async {
+        let (r, _) = starts_again(|_, _| {}).await;
+        let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+        let earlier = earlier.as_str().unwrap();
+        let waits = [("status", text("needs_input"))];
+        r.tables().set_run(TEAM, earlier, &waits).await.unwrap();
+        let held = r.aws.store.stop_put(&r.run);
+        let taken = async {
+            held.came.notified().await;
+            let taken = [("local_state", text("taken_over"))];
+            r.tables().set_run(TEAM, earlier, &taken).await.unwrap();
+            held.go.notify_one();
+        };
+        tokio::join!(r.step(r.ticket(Some(ANA))), taken);
+        assert_eq!(r.row(), Value::Null, "a run started beside them");
+        let rows = r.aws.store.rows("runs");
+        assert_eq!(rows[0]["status"], json!("needs_input"), "{:#}", rows[0]);
+        let holds = r.aws.store.rows("teams");
+        let holds = holds.iter().find(|t| t["run_id"] == json!(earlier));
+        assert!(holds.is_some(), "the ticket isn't theirs");
+    });
+}
+
 /// Whether a person has a run of the ticket can't be read: the message comes
 /// again instead of starting one.
 #[test]
