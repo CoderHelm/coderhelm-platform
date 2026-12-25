@@ -939,6 +939,43 @@ pub const TAKEABLE: [&str; 5] = [
     common::run_status::NEEDS_INPUT,
 ];
 
+/// The run waits on the person who has it, as `wait` says and `head` in a few
+/// words. Only while the run hasn't ended.
+pub(super) async fn person_has_it(
+    state: &AppState,
+    team: &str,
+    run_id: &str,
+    head: &str,
+    wait: Option<common::run_wait::WaitingOn>,
+) -> Result<(), String> {
+    use common::run_wait::NeedsInput;
+    let wait = wait.ok_or("no words for what the run waits for")?;
+    let why = common::handback::HandBack::new(common::handback::HumanOnly::PersonAction, head)
+        .unwrap_or_else(|| {
+            common::handback::HandBack::of(common::handback::HumanOnly::PersonAction)
+        });
+    let q = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", s(team))
+        .key("run_id", s(run_id))
+        .update_expression("SET #s = :s, status_run_id = :sri, waiting_on = :wo, updated_at = :t")
+        .condition_expression("(#s = :p0 OR #s = :p1 OR #s = :p2 OR #s = :p3 OR #s = :p4)")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
+        .expression_attribute_values(":p0", s(TAKEABLE[0]))
+        .expression_attribute_values(":p1", s(TAKEABLE[1]))
+        .expression_attribute_values(":p2", s(TAKEABLE[2]))
+        .expression_attribute_values(":p3", s(TAKEABLE[3]))
+        .expression_attribute_values(":p4", s(TAKEABLE[4]));
+    q.needs_input(run_id, &wait, &why)
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())
+}
+
 /// `POST /api/runs/{run_id}/local/takeover`.
 #[utoipa::path(post, path = "/api/runs/{run_id}/local/takeover", tag = "Local runs",
     params(("run_id" = String, Path)),
@@ -976,6 +1013,34 @@ pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
         return Some("Your machine's work is on the run's branch, and CoderHelm is checking it now. Take the run over once that's done.");
     }
     None
+}
+
+/// Why `me` can't take CoderHelm's run over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CantTake {
+    /// It is somebody else's.
+    NotTheirs,
+    /// It is over, or waits for something no person can do for it.
+    Over,
+    /// It is in CoderHelm's cloud.
+    Cloud,
+    /// Not yet ([`being_checked`]).
+    Checked(&'static str),
+}
+
+/// The one rule for taking over a run nobody has: [`takeover_as`] decides by
+/// it, and a list offers only what it allows. `None`: `me` can.
+pub(super) fn cant_take(rec: &RunRecord, assignee: &str, me: &str) -> Option<CantTake> {
+    if !is_theirs(rec, assignee, me) {
+        return Some(CantTake::NotTheirs);
+    }
+    if !TAKEABLE.contains(&rec.status.as_str()) {
+        return Some(CantTake::Over);
+    }
+    if rec.executor != Executor::Local {
+        return Some(CantTake::Cloud);
+    }
+    being_checked(rec).map(CantTake::Checked)
 }
 
 /// Where a takeover was asked for: nowhere for the run page or a session,
@@ -1078,11 +1143,9 @@ async fn take_as_read(
             .cloned()
             .unwrap_or_default()
     };
-    if !is_theirs(
-        &rec,
-        &gs(common::local_runs::route::FIELD_ASSIGNEE),
-        &claims.sub,
-    ) {
+    let assignee = gs(common::local_runs::route::FIELD_ASSIGNEE);
+    let cant = cant_take(&rec, &assignee, &claims.sub);
+    if cant == Some(CantTake::NotTheirs) {
         return Ok(forbidden(
             "Only the person the run is assigned to can take it over.",
         ));
@@ -1151,18 +1214,12 @@ async fn take_as_read(
             "message": "You already have this run.",
         })));
     }
-    if !TAKEABLE.contains(&rec.status.as_str()) {
-        return Ok(conflict(
-            "This run has ended; there is nothing to take over. Its branch is yours to use.",
-        ));
-    }
-    if rec.executor != Executor::Local {
-        return Ok(conflict(
-            "This run is in CoderHelm's cloud. Takeover is for a run on your machine; to finish a cloud run yourself, cancel it on its page, then pull its branch.",
-        ));
-    }
-    if let Some(why) = being_checked(&rec) {
-        return Ok(conflict(why));
+    if let Some(cant) = cant {
+        return Ok(conflict(match cant {
+            CantTake::Cloud => "This run is in CoderHelm's cloud. Takeover is for a run on your machine; to finish a cloud run yourself, cancel it on its page, then pull its branch.",
+            CantTake::Checked(why) => why,
+            CantTake::Over | CantTake::NotTheirs => "This run has ended; there is nothing to take over. Its branch is yours to use.",
+        }));
     }
     let at = now();
     let was_writing = writing_now(&rec, &claims.sub, at);
@@ -1240,34 +1297,16 @@ async fn take_as_read(
     (rec.round, rec.kind) = (number, kind);
     // The run waits on the person who took it over.
     let pr_url = gs("pr_url");
-    let wait = taken_wait(&who, &pr_url);
-    let why = common::handback::HandBack::new(
-        common::handback::HumanOnly::PersonAction,
+    let waits = person_has_it(
+        state,
+        &team,
+        &run_id,
         &format!("{who} took over"),
+        taken_wait(&who, &pr_url),
     )
-    .unwrap_or_else(|| common::handback::HandBack::of(common::handback::HumanOnly::PersonAction));
-    if let Some(wait) = wait {
-        use common::run_wait::NeedsInput;
-        let q = state
-            .dynamo
-            .update_item()
-            .table_name(&state.config.runs_table_name)
-            .key("team_id", s(&team))
-            .key("run_id", s(&run_id))
-            .update_expression(
-                "SET #s = :s, status_run_id = :sri, waiting_on = :wo, updated_at = :t",
-            )
-            .condition_expression("(#s = :p0 OR #s = :p1 OR #s = :p2 OR #s = :p3 OR #s = :p4)")
-            .expression_attribute_names("#s", "status")
-            .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
-            .expression_attribute_values(":p0", s(TAKEABLE[0]))
-            .expression_attribute_values(":p1", s(TAKEABLE[1]))
-            .expression_attribute_values(":p2", s(TAKEABLE[2]))
-            .expression_attribute_values(":p3", s(TAKEABLE[3]))
-            .expression_attribute_values(":p4", s(TAKEABLE[4]));
-        if let Err(e) = q.needs_input(&run_id, &wait, &why).send().await {
-            tracing::warn!(run_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "A taken-over run's wait wasn't written");
-        }
+    .await;
+    if let Err(e) = waits {
+        tracing::warn!(run_id, error = %e, "A taken-over run's wait wasn't written");
     }
     t.audit(
         &team,

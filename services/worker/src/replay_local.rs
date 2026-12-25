@@ -2039,6 +2039,212 @@ fn a_start_that_stopped_halfway_is_finished_once() {
     });
 }
 
+impl Replay {
+    /// The run as if its person had started it from their tickets, given
+    /// back by its branch: nothing was planned, here or on a machine.
+    async fn persons_own_given_back(&mut self) -> String {
+        let branch = self.given_back_by_branch(NOTED).await;
+        let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+        let started = common::local_runs::route::FIELD_PERSON_STARTED;
+        let sets = [(started, text("USER#ana")), ("plan_on", text(""))];
+        self.tables().set_run(TEAM, &self.run, &sets).await.unwrap();
+        branch
+    }
+
+    /// When the run its person started counted, if it did.
+    fn counted(&self) -> Option<String> {
+        self.row()[common::local_runs::route::FIELD_PERSON_COUNTED]
+            .as_str()
+            .map(str::to_string)
+    }
+}
+
+/// A run its person started counts for the team's plan when CoderHelm goes
+/// on with it, once; one CoderHelm started counted then already.
+#[test]
+fn a_persons_own_run_counts_once_when_it_is_given_back() {
+    use crate::passes::{local_run::tick, plan_wake};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.persons_own_given_back().await;
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(r.counted(), None, "nothing of CoderHelm's ran yet");
+        let next = r.next();
+        assert!(plan_wake::uncounted(&r.state, TEAM, &r.run).await);
+        r.step(next).await;
+        let at = r.counted();
+        assert!(at.is_some(), "{}", r.whole_story());
+        // No step after it asks for a place in the plan again.
+        assert!(!plan_wake::uncounted(&r.state, TEAM, &r.run).await);
+        r.go_on().await;
+        assert_eq!(r.counted(), at, "{}", r.whole_story());
+    });
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.given_back_by_branch(NOTED).await;
+        tick::run(&r.state, r.given()).await.unwrap();
+        let next = r.next();
+        r.step(next).await;
+        assert_eq!(r.counted(), None, "it counted when it started");
+    });
+}
+
+impl Replay {
+    /// The hosted deployment with billing enforced, as the worker's start
+    /// sets it up, for the rest of this process (each test has its own).
+    async fn hosted(&self) {
+        use aws_sdk_secretsmanager::config::{retry::RetryConfig, Builder};
+        use aws_sdk_secretsmanager::config::{BehaviorVersion, Region};
+        std::env::set_var("DEPLOYMENT_KIND", "hosted");
+        std::env::set_var("BILLING_TABLE_NAME", "billing");
+        // Nothing answers there: no Stripe config, which no gate reads.
+        let secrets = Builder::new()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .endpoint_url("http://127.0.0.1:9")
+            .retry_config(RetryConfig::disabled())
+            .build();
+        common::billing::init(
+            self.state.dynamo.clone(),
+            self.state.sqs.clone(),
+            &aws_sdk_secretsmanager::Client::from_conf(secrets),
+            "none",
+            &self.state.config.analytics_table_name,
+            &self.state.config.ticket_queue_url,
+            reqwest::Client::new(),
+        )
+        .await;
+        common::billing::counter::install(
+            self.state.dynamo.clone(),
+            &self.state.config.analytics_table_name,
+        );
+        assert!(common::billing::gate::hosted());
+    }
+
+    /// How many runs a month the Free plan allows.
+    fn free_runs(&self, n: u64) {
+        use common::billing::types::{FLAGS_PK, FLAGS_SK};
+        self.aws.store.put(
+            "billing",
+            &[
+                ("pk", json!(FLAGS_PK)),
+                ("sk", json!(FLAGS_SK)),
+                ("enforced", json!(true)),
+                ("free_runs", json!(n)),
+            ],
+        );
+    }
+
+    /// The runs counted for the team this month.
+    fn runs_counted(&self) -> Value {
+        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        let rows = self.aws.store.rows("analytics");
+        let row = rows
+            .iter()
+            .find(|r| r["team_id"] == json!(TEAM) && r["period"] == json!(month));
+        row.map(|r| r[common::billing::usage::RUNS_FIELD].clone())
+            .unwrap_or(Value::Null)
+    }
+}
+
+/// Given back when the plan has no runs left: it waits, uncounted, with the
+/// person's work on its branch. Once the plan has room it is woken, goes on
+/// and has counted once.
+#[test]
+fn a_run_given_back_waits_for_the_plan_and_counts_once() {
+    use crate::passes::{local_run::tick, plan_wake};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.persons_own_given_back().await;
+        r.free_runs(1);
+        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        r.aws.store.put(
+            "analytics",
+            &[
+                ("team_id", json!(TEAM)),
+                ("period", json!(month)),
+                (common::billing::usage::RUNS_FIELD, json!(1)),
+            ],
+        );
+        r.hosted().await;
+        let asked = r.steps().len();
+        tick::run(&r.state, r.given()).await.unwrap();
+        r.go_on().await;
+        let row = r.row();
+        assert_eq!(row["status"], json!("needs_input"), "{}", r.whole_story());
+        let waits = row["waiting_on"].to_string();
+        assert!(waits.contains("plan_limit"), "{waits}");
+        assert_eq!(r.steps().len(), asked, "{}", r.whole_story());
+        assert_eq!((r.runs_counted(), r.counted()), (json!(1), None));
+        // Still no room: a wake leaves it as it is.
+        assert_eq!(plan_wake::wake_team(&r.state, TEAM, None).await, 0);
+        assert_eq!(r.runs_counted(), json!(1));
+
+        r.free_runs(5);
+        assert_eq!(plan_wake::wake_team(&r.state, TEAM, None).await, 1);
+        let next = r.next();
+        r.step(next).await;
+        assert!(r.steps().len() > asked, "{}", r.whole_story());
+        assert!(r.counted().is_some(), "{}", r.whole_story());
+        assert_eq!(r.runs_counted(), json!(2), "{}", r.whole_story());
+        let text = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(text.as_deref(), Some(NOTED), "{}", r.whole_story());
+    });
+}
+
+/// Given back while the team's tokens are used up: the run is the cloud's
+/// again, so no model is asked, it says why, and the person's work stays on
+/// its branch. Once there is room, the same message goes on from there.
+#[test]
+fn a_run_given_back_at_the_token_limit_spends_nothing() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.persons_own_given_back().await;
+        let limit = |r: &Replay, max: u64| {
+            let row = [
+                ("pk", json!(TEAM)),
+                ("sk", json!(common::token_limits::SETTINGS_SK)),
+                (common::token_limits::MAX_NEW_TOKENS, json!(max)),
+            ];
+            r.aws.store.put("settings", &row);
+        };
+        limit(&r, 1000);
+        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        r.aws.store.put(
+            "analytics",
+            &[
+                ("team_id", json!(TEAM)),
+                ("period", json!(month)),
+                ("total_tokens_in", json!(5000)),
+            ],
+        );
+        let (asked, jobs) = (r.steps().len(), r.sandbox_jobs());
+        // The message comes again until the run goes on.
+        let e = tick::run(&r.state, r.given()).await.unwrap_err();
+        assert!(e.to_string().contains("limit exceeded"), "{e}");
+        r.go_on().await;
+        assert_eq!(r.steps().len(), asked, "{}", r.whole_story());
+        assert_eq!(r.sandbox_jobs(), jobs, "{}", r.whole_story());
+        let story = r.whole_story();
+        assert!(story.contains("It tries again by itself"), "{story}");
+        let kept = |r: &Replay| r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept(&r).as_deref(), Some(NOTED), "{story}");
+        assert_eq!(r.row()["local_given_branch"], json!(branch), "{story}");
+
+        limit(&r, 1_000_000);
+        // As when the last try is long over.
+        let over = aws_sdk_dynamodb::types::AttributeValue::N("0".into());
+        let sets = [(common::local_runs::given::START_AT, over)];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        tick::run(&r.state, r.given()).await.unwrap();
+        let next = r.next();
+        r.step(next).await;
+        assert!(r.steps().len() > asked, "{}", r.whole_story());
+        assert_eq!(kept(&r).as_deref(), Some(NOTED), "{}", r.whole_story());
+    });
+}
+
 /// Taken over again before the message came: the run stays with its person.
 #[test]
 fn a_run_taken_over_again_is_not_started() {
@@ -3383,6 +3589,33 @@ fn a_run_taken_over_while_another_starts_keeps_the_ticket() {
         let waits = [("status", text("needs_input"))];
         r.tables().set_run(TEAM, earlier, &waits).await.unwrap();
         let held = r.aws.store.stop_update(&r.run);
+        let taken = async {
+            held.came.notified().await;
+            let taken = [("local_state", text("taken_over"))];
+            r.tables().set_run(TEAM, earlier, &taken).await.unwrap();
+            held.go.notify_one();
+        };
+        tokio::join!(r.step(r.ticket(Some(ANA))), taken);
+        assert_eq!(r.row(), Value::Null, "a run started beside them");
+        let rows = r.aws.store.rows("runs");
+        assert_eq!(rows[0]["status"], json!("needs_input"), "{:#}", rows[0]);
+        let holds = r.aws.store.rows("teams");
+        let holds = holds.iter().find(|t| t["run_id"] == json!(earlier));
+        assert!(holds.is_some(), "the ticket isn't theirs");
+    });
+}
+
+/// The same a moment earlier: nobody had it when the new run looked, and
+/// they take it over before that run has written that it holds the ticket.
+#[test]
+fn a_run_taken_over_just_before_another_holds_the_ticket_keeps_it() {
+    deep(|| async {
+        let (r, _) = starts_again(|_, _| {}).await;
+        let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+        let earlier = earlier.as_str().unwrap();
+        let waits = [("status", text("needs_input"))];
+        r.tables().set_run(TEAM, earlier, &waits).await.unwrap();
+        let held = r.aws.store.stop_put(&r.run);
         let taken = async {
             held.came.notified().await;
             let taken = [("local_state", text("taken_over"))];

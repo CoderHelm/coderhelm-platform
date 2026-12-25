@@ -24,7 +24,8 @@ const KEY: &str = "watch-terminal-test-key";
 
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
-/// Answers each path that starts with a known one; keeps what was asked.
+/// Answers each path that starts with a known one, with `refused` as a
+/// refusal; keeps what was asked.
 fn serve(answers: Vec<(&'static str, Value)>) -> (String, Seen) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
@@ -74,6 +75,7 @@ fn serve(answers: Vec<(&'static str, Value)>) -> (String, Seen) {
                         .map(|(_, v)| v.clone())
                 };
                 let (code, a) = match a {
+                    Some(a) if a["refused"].is_object() => ("409 Conflict", a["refused"].clone()),
                     Some(a) => ("200 OK", a),
                     None => (
                         "404 Not Found",
@@ -182,6 +184,7 @@ impl Machine {
             .env("CODERHELM_NO_UNIT", "1")
             .env("CODERHELM_NO_BROWSER", "1")
             .env("CODERHELM_NOTIFY", "off")
+            .env("CODERHELM_LINK_DIRS", "")
             .env("CODERHELM_KEYSTORE", "file")
             .env("CODERHELM_KEYSTORE_KEY", KEY)
             .env("CODERHELM_CLAUDE_BIN", "/usr/bin/false");
@@ -1546,3 +1549,6 @@ fn shots() {
 
 #[path = "watch_terminal/takeover.rs"]
 mod takeover;
+
+#[path = "watch_terminal/tickets.rs"]
+mod tickets;
