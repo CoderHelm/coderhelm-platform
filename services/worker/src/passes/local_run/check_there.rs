@@ -24,7 +24,7 @@ use crate::WorkerState;
 const WAIT_MINUTES: u32 = 5;
 pub(crate) const WAIT_SECS: i64 = WAIT_MINUTES as i64 * 60;
 /// The landing a round that only checks came from, kept beside its brief.
-const FIRST: &str = "first-landing";
+const FIRST: &str = common::local_runs::check_again::FIRST_LANDING;
 
 /// The code that lands and that nobody has checked yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,11 +251,11 @@ pub(crate) fn still_ours(rec: &RunRecord, before: &RunRecord, back: &Back) -> bo
         || (begun(rec, before.lease.epoch) && rec.lease.holder == back.holder)
 }
 
-/// Whether a try took the first landing back from the machine's `epoch` and
-/// got no further.
+/// Whether a try took the first landing back from the machine's `epoch`, or
+/// from an earlier try's, and got no further.
 pub(crate) fn begun(rec: &RunRecord, epoch: u64) -> bool {
     rec.executor == Executor::Local
-        && rec.lease.epoch == epoch + 1
+        && rec.lease.epoch > epoch
         && rec.state == Some(LocalState::Checking)
         && rec.lease.holder.starts_with(HOLDER)
 }

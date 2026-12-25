@@ -161,7 +161,7 @@ async fn a_claim_after_the_owner_turned_the_kind_off_goes_to_the_cloud() {
         matches!(
             serde_json::from_str::<WorkerMessage>(b),
             Ok(WorkerMessage::LocalTick(m)) if m.run_id == "RUN_SEC"
-                && matches!(&m.tick, common::local_runs::Tick::ToCloud { reason } if reason == "team_machine_no_consent")
+                && matches!(&m.tick, common::local_runs::Tick::ToCloud { reason, .. } if reason == "team_machine_no_consent")
         )
     });
     assert!(to_cloud, "the run is sent to the cloud with its reason");
