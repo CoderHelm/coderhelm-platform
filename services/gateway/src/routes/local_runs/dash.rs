@@ -1888,12 +1888,13 @@ pub(crate) async fn where_as(
             {
                 return conflict("It already runs in CoderHelm's cloud.");
             }
-            if let Err(e) = super::send_to_cloud(
+            if let Err(e) = super::send_to_cloud_at(
                 state,
                 &team,
                 &run_id,
                 rec.round,
                 RouteReason::OverrideCloud.as_str(),
+                Some(rec.lease.epoch),
             )
             .await
             {

@@ -634,6 +634,7 @@ impl Ports for Live<'_> {
                         round: super::local_run::hand_off::FIRST_ROUND,
                         tick: common::local_runs::Tick::ToCloud {
                             reason: "override_cloud".into(),
+                            epoch: None,
                         },
                     },
                 ))
@@ -798,6 +799,7 @@ impl Ports for Live<'_> {
                     round: super::local_run::hand_off::FIRST_ROUND,
                     tick: common::local_runs::Tick::ToCloud {
                         reason: "voyage_abandoned".into(),
+                        epoch: None,
                     },
                 },
             ))

@@ -117,11 +117,7 @@ pub(crate) fn wait_until(d: &Decision, max_hold_hours: u32, now: i64) -> (i64, i
 
 /// The moment the round's wait for a machine ends.
 pub(crate) fn due_at(w: &Work) -> i64 {
-    if w.fallback_at > 0 {
-        w.fallback_at
-    } else {
-        w.hold_until
-    }
+    w.due_at()
 }
 
 /// What else the hand-off knows about the run.

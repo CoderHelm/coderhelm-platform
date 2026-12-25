@@ -8,7 +8,7 @@
 //! its wait is checked again later. A check for an epoch that moved on is
 //! dropped: the claim that moved it scheduled its own.
 //!
-//! `ToCloud { reason }` moves the run at once. The cloud takes the lease
+//! `ToCloud` moves the run at once. The cloud takes the lease
 //! (the epoch moves on, so the machine is fenced out), picks up the
 //! round's last accepted checkpoint if there is one, and goes on as the
 //! same run from its plan, or runs the fix round itself.
@@ -144,9 +144,9 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
         Tick::GivenBack => {
             super::fix_route::release_or_later(state, &m.team_id, &m.run_id, rec.round).await;
         }
-        Tick::ToCloud { reason } => {
+        Tick::ToCloud { reason, epoch } => {
             if rec.executor == Executor::Local {
-                move_or_later(state, &m, reason_of(reason)).await;
+                move_or_later(state, &m, reason_of(reason), *epoch).await;
             }
         }
         Tick::Move => {
@@ -178,7 +178,7 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
             };
             // A move of it that stopped halfway goes on.
             if only_checks.is_some() && super::check_there::begun(&rec, *epoch) {
-                move_or_later(state, &m, RouteReason::AssigneeOfflineWaited).await;
+                move_or_later(state, &m, RouteReason::AssigneeOfflineWaited, None).await;
                 return Ok(());
             }
             let lapse = match only_checks {
@@ -191,7 +191,7 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
                     super::send_tick(state, &m, secs).await;
                 }
                 Due::Cloud(reason) => {
-                    move_or_later(state, &m, reason).await;
+                    move_or_later(state, &m, reason, None).await;
                 }
             }
         }
@@ -220,13 +220,19 @@ fn moves(team: &str, run_id: &str, round: u32, reason: RouteReason) -> TickMessa
         round,
         tick: Tick::ToCloud {
             reason: reason.as_str().into(),
+            epoch: None,
         },
     }
 }
 
 /// Moves the run, or has this tick come again when it couldn't be now.
-async fn move_or_later(state: &WorkerState, m: &TickMessage, reason: RouteReason) {
-    let moved = to_cloud(state, &m.team_id, &m.run_id, reason, None).await;
+async fn move_or_later(
+    state: &WorkerState,
+    m: &TickMessage,
+    reason: RouteReason,
+    epoch: Option<u64>,
+) {
+    let moved = to_cloud_at(state, &m.team_id, &m.run_id, reason, None, epoch).await;
     if let Went::Later { why, begun } = moved {
         let again = match begun {
             true => moves(&m.team_id, &m.run_id, m.round, reason),
@@ -347,6 +353,7 @@ async fn given_back(
 }
 
 const TAKEN: &str = "a person has the run";
+const WENT_ON: &str = "the run went on since";
 const NOT_SENT: &str = "the round couldn't be sent";
 
 /// A round on an open pull request.
@@ -373,6 +380,18 @@ pub(crate) async fn to_cloud(
     run_id: &str,
     reason: RouteReason,
     landing: Option<&LandMessage>,
+) -> Went {
+    to_cloud_at(state, team, run_id, reason, landing, None).await
+}
+
+/// The same. With `epoch`, only while the run is as it was read then.
+async fn to_cloud_at(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    reason: RouteReason,
+    landing: Option<&LandMessage>,
+    epoch: Option<u64>,
 ) -> Went {
     let t = tables(state);
     let not_now = |why: &str, begun: bool| Went::Later {
@@ -409,6 +428,15 @@ pub(crate) async fn to_cloud(
     // Finished work its machine was to check again only lands.
     let mut back = None;
     let round = work.as_ref().map_or(rec.round, |w| w.round);
+    let moved_on = epoch.is_some_and(|e| rec.lease.epoch != e);
+    let begun = epoch.is_some_and(|e| super::check_there::begun(&rec, e));
+    if moved_on && !begun {
+        info!(
+            run_id,
+            "Local runs: the run went on since this move was asked for"
+        );
+        return stopped(WENT_ON);
+    }
     if landing.is_none() {
         use super::check_there;
         let first = match check_there::read_first(&t, team, run_id, round).await {
@@ -418,6 +446,10 @@ pub(crate) async fn to_cloud(
                 return not_now("the round's finished work couldn't be read", false);
             }
         };
+        // This move took it back before, and its landing is on its way.
+        if moved_on && first.is_none() {
+            return stopped(WENT_ON);
+        }
         if let Some(first) = first {
             let work = work.as_ref();
             let b = match check_there::to_cloud(state, &t, team, &rec, work, first, reason).await {
