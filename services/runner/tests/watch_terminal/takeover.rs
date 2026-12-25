@@ -624,6 +624,28 @@ fn the_list_has_it_on_top_with_both_ways_out() {
     put_back(&f, &t);
 }
 
+/// A key pressed while the work is sent, before the list is there again, is
+/// the list's: here it quits.
+#[test]
+fn a_key_pressed_on_the_way_back_to_the_list_counts() {
+    let f = fern("tk-key", EDIT);
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.shows("Keep it for now");
+    answer(&mut t, "\x1b");
+    t.ends();
+    script(&f.hub.join("hooks/pre-receive"), "#!/bin/sh\nsleep 1\n");
+    let mut t = f.open(&["watch"]);
+    t.shows("2 files changed");
+    t.press("g");
+    t.shows("> Give it back");
+    answer(&mut t, "\r");
+    t.shows("Putting your work on the run's branch");
+    t.press("q");
+    t.ends();
+    assert_eq!(f.on_branch("cart.ts"), "export const cart = [1];");
+    put_back(&f, &t);
+}
+
 #[test]
 fn it_reads_without_colour_without_unicode_and_in_any_width() {
     let f = fern("tk-plain", EDIT);

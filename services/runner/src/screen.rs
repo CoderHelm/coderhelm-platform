@@ -141,15 +141,22 @@ impl Screen {
             pipe: p[0],
             waker: Waker(Arc::new(AtomicI32::new(p[1]))),
         };
-        s.enter().then_some(s)
+        // What was typed before a question was there isn't its answer.
+        s.take(libc::TCSAFLUSH).then_some(s)
     }
 
     pub fn waker(&self) -> Waker {
         self.waker.clone()
     }
 
-    /// Takes the terminal (again).
+    /// Takes the terminal again after [`Screen::leave`]. A key pressed on
+    /// the way back counts: the person saw what came of it and goes on.
     pub fn enter(&mut self) -> bool {
+        self.take(libc::TCSADRAIN)
+    }
+
+    /// `when`: whether what is typed already is kept or dropped.
+    fn take(&mut self, when: libc::c_int) -> bool {
         // SAFETY: tcgetattr fills a zeroed termios from our terminal;
         // tcsetattr sets a changed copy, `restore` the saved one.
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
@@ -158,7 +165,7 @@ impl Screen {
         }
         *UP.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.fd, t));
         let raw = raw_of(t);
-        unsafe { libc::tcsetattr(self.fd, libc::TCSAFLUSH, &raw) };
+        unsafe { libc::tcsetattr(self.fd, when, &raw) };
         self.shown.clear();
         self.size = (0, 0);
         self.titled.clear();

@@ -159,10 +159,11 @@ fn asked(seen: &Seen, part: &str) -> usize {
         .count()
 }
 
-fn took(seen: &Seen) -> Vec<String> {
+fn took(seen: &Seen) -> Vec<Value> {
     let seen = seen.lock().unwrap();
     let took = seen.iter().filter(|(p, _)| p.ends_with("/takeover"));
-    took.map(|(_, b)| b.clone()).collect()
+    took.map(|(_, b)| serde_json::from_str(b).unwrap_or_default())
+        .collect()
 }
 
 /// Tab, Enter, Claude: the run is written down as the person's before
@@ -212,7 +213,10 @@ fn a_ticket_is_worked_on_with_claude_here() {
     // Known here, with its branch, by the time Claude opened.
     assert!(log.contains("coderhelm/fern-140"), "{log}");
     // This machine said that it has the copy, and nothing else was taken.
-    assert_eq!(took(&seen), [r#"{"keeps_copy":true,"from_branch":false}"#]);
+    assert_eq!(
+        took(&seen),
+        [json!({"keeps_copy": true, "from_branch": false})]
+    );
     let start = seen
         .lock()
         .unwrap()
@@ -291,7 +295,10 @@ fn a_ticket_another_machine_keeps_opens_nothing_here() {
     assert!(words.join(" ").contains("Nothing was opened here."), "{s}");
     t.resize((120, 24));
     println!("{}", t.shows("Fern-Studio").text());
-    assert_eq!(took(&seen), [r#"{"keeps_copy":true,"from_branch":false}"#]);
+    assert_eq!(
+        took(&seen),
+        [json!({"keeps_copy": true, "from_branch": false})]
+    );
     assert!(!m.home.join("claude.log").exists());
     let at = m.home.join(".coderhelm");
     assert!(!at.join("work").join(RUN).exists());
