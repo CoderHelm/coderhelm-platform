@@ -345,6 +345,7 @@ fn a_window_opens_only_while_the_server_says_the_run_is_theirs() {
     assert!(r.unwrap_err().contains("went on without"));
     assert!(handover::waiting().is_empty());
     // Given back while the server was asked: that stays written down.
+    drop(w); // one home at a time
     let w = world("give-window-given");
     let mut given = w.h.clone();
     given.given = true;
