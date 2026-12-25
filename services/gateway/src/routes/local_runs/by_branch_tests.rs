@@ -752,17 +752,21 @@ async fn a_round_nobody_claimed_stays_the_runs_when_it_is_taken_over() {
                 }
             };
             assert_eq!(v["round"], json!(round), "{run}: {v}");
-            let named = |r: Value| (r["local_round"].clone(), r["local_round_kind"].clone());
-            let is = (json!(round), json!(kind.as_str()));
-            assert_eq!(named(run_item(&o.state, run).await), is, "{run}");
-            let work = tables(&o.state).work(TEAM, PRIYA, run).await.unwrap();
+            // As everything that goes on with the run reads it.
+            let t = tables(&o.state);
+            let named = || async {
+                let rec = t.run_local(TEAM, run).await.unwrap().unwrap();
+                (rec.round, rec.kind)
+            };
+            assert_eq!(named().await, (round, kind), "{run}");
+            let work = t.work(TEAM, PRIYA, run).await.unwrap();
             assert!(work.is_none(), "{run}: off the queue");
             super::e2e::github().push(&o.branch, "", "Add the tax");
             let (s, v) = o.page_or_untouched(on_the_page, round).await;
             assert_eq!(s, StatusCode::OK, "{run}: {v}");
             let after = run_item(&o.state, run).await;
             assert_eq!(after[given::BRANCH], json!(o.branch), "{run}: {after}");
-            assert_eq!(named(after), is, "{run}");
+            assert_eq!(named().await, (round, kind), "{run}");
             assert_eq!(o.started(), 1, "{run}: told once");
         }
     }
