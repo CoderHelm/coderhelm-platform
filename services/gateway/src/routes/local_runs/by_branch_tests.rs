@@ -208,10 +208,11 @@ async fn a_first_round_given_back_by_branch_keeps_its_branch_to_go_on_from() {
 async fn a_newer_commit_on_the_branch_is_kept_and_a_missing_one_is_said() {
     let o = Own::taken("BYB2").await;
     let gh = super::e2e::github();
-    let (repo_missing, other) = (o.pushed(&"a".repeat(40)), "The branch isn't there yet");
-    let v = o.stays(repo_missing, StatusCode::OK).await;
-    let why = v["notes"][0]["message"].as_str().unwrap().to_string();
-    assert!(why.contains("isn't on"), "{other}: {why}");
+    // No such branch yet.
+    let missing = o.pushed(&"a".repeat(40));
+    let v = o.stays(missing, StatusCode::OK).await;
+    let why = v["notes"][0]["message"].as_str().unwrap();
+    assert!(why.contains("doesn't show your last commit"), "{why}");
     let head = gh.push(&o.branch, "", "Round the total");
     // The branch moved to something that doesn't hold her commit.
     gh.push(&o.branch, "", "Start over");
@@ -289,7 +290,7 @@ async fn a_commit_github_shows_a_moment_later_is_taken() {
     let gh = super::e2e::github();
     let at = |sha: &str| (200, json!({"object": {"sha": sha}}));
     // The branch as it was before the push, then no such branch.
-    for (run, early) in [("BYB40", true), ("BYB41", false)] {
+    for (run, early) in [("BYB60", true), ("BYB61", false)] {
         let o = Own::taken(run).await;
         let before = gh.push(&o.branch, "", "Round the total");
         let head = gh.push(&o.branch, &before, "Round the tax too");
@@ -309,7 +310,7 @@ async fn a_commit_github_shows_a_moment_later_is_taken() {
 #[tokio::test]
 async fn a_commit_github_never_shows_is_not_taken() {
     let gh = super::e2e::github();
-    let o = Own::taken("BYB42").await;
+    let o = Own::taken("BYB62").await;
     let before = gh.push(&o.branch, "", "Round the total");
     let head = gh.push("shop-500-elsewhere", &before, "Round the tax too");
     let v = o.stays(o.pushed(&head), StatusCode::OK).await;
@@ -325,7 +326,7 @@ async fn a_commit_github_never_shows_is_not_taken() {
 #[tokio::test]
 async fn a_run_closed_and_reopened_is_still_its_persons() {
     use crate::routes::{api, run_close};
-    let o = Own::taken("BYB30").await;
+    let o = Own::taken("BYB63").await;
     let head = super::e2e::github().push(&o.branch, "", "Round the total");
     let sam = || Extension(claims(SAM, "member", Some("sam-lee")));
     let at = || (State(o.state.clone()), sam(), Path(o.run.to_string()));
