@@ -13411,16 +13411,16 @@
         "type": "object",
         "description": "`POST /api/runner/runs/{run_id}/takeover`. Sent without a body it reads\nas this with nothing set.",
         "properties": {
+          "keeps_copy": {
+            "type": "boolean",
+            "description": "This machine makes a copy for the person when no other keeps one.\nThe run page's give-back then asks this machine for it."
+          },
           "from_branch": {
             "type": [
               "boolean",
               "null"
             ],
             "description": "Whether that copy is made from the run's branch, because no round\nleft one on this machine. Absent when that can't be told, and from an\nolder runner."
-          },
-          "keeps_copy": {
-            "type": "boolean",
-            "description": "This machine makes a copy for the person when no other keeps one.\nThe run page's give-back then asks this machine for it."
           }
         }
       },
