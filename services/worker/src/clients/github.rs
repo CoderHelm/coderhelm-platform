@@ -8113,7 +8113,7 @@ mod rebase_tests {
         );
         // More than GitHub lists: that is what is said, not that somebody
         // else's are there.
-        let many = vec![bot; LISTED];
+        let many = vec![bot; common::branch_commits::LISTED];
         assert_eq!(not_all_by(&many, APP), Some(TOO_MANY));
         assert_eq!(not_all_by(&many[1..], APP), None);
     }
@@ -8138,7 +8138,10 @@ mod rebase_tests {
             assert!(more_ahead(&mut vec![], &p).is_err(), "{without}");
         }
         // Enough to say there are too many.
-        assert_eq!(more_ahead(&mut vec![], &page(LISTED, 900)), Ok(false));
+        assert_eq!(
+            more_ahead(&mut vec![], &page(common::branch_commits::LISTED, 900)),
+            Ok(false)
+        );
     }
 
     use super::*;

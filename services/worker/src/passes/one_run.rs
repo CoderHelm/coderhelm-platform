@@ -371,6 +371,47 @@ async fn end_earlier_waits(
     Ok(None)
 }
 
+/// Ends the record its start left for `run_id`, still queued, when it
+/// doesn't start because the run `live` has its ticket: `retried`, with a
+/// note that links the other. When that can't be written, the message comes
+/// again.
+pub async fn end_queued(state: &WorkerState, team_id: &str, run_id: &str, live: &str) {
+    if live == run_id {
+        return;
+    }
+    let ended = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", s(team_id))
+        .key("run_id", s(run_id))
+        .update_expression("SET #s = :r, status_run_id = :sri, retried_as = :n, updated_at = :t")
+        .condition_expression("#s = :queued")
+        .expression_attribute_names("#s", "status")
+        .run_status(
+            ":r",
+            &common::run_ending::gate(run_id, &common::run_ending::superseded(live)),
+        )
+        .expression_attribute_values(":n", s(live))
+        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
+        .expression_attribute_values(":queued", s(common::run_status::QUEUED))
+        .send()
+        .await;
+    match ended {
+        Ok(_) => {
+            let at = common::public_urls::app_url(&state.config.stage);
+            let note = one_run::not_started_note(&format!("{at}/runs/detail?id={live}"));
+            super::add_progress_note(state, team_id, run_id, &note).await;
+        }
+        // No record, or it isn't queued any more: nothing to end.
+        Err(e) if common::run_fail::is_condition_failed(&e) => {}
+        Err(e) => {
+            let e = super::comes_back::NotKept::new(said(e));
+            warn!(run_id, live, error = %e, "A run that doesn't start wasn't ended: its message comes again");
+        }
+    }
+}
+
 /// Whether the ticket of `run_id` went on to a later run
 /// (`one_run::passed_on`).
 pub async fn passed_on(state: &WorkerState, msg: &TicketMessage, run_id: &str) -> bool {

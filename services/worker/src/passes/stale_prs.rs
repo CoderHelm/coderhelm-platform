@@ -615,7 +615,7 @@ impl Env for Live<'_> {
         }
         let base = pr["base"]["ref"].as_str().unwrap_or("");
         let at = (self.owner, self.name, pr["number"].as_u64().unwrap_or(0));
-        super::pr_holder::drop_branch(self.state, self.github, self.team_id, at, (branch, base))
+        super::pr_holder::drop_branch(self.state, &self.github, self.team_id, at, (branch, base))
             .await
             .map_err(Into::into)
     }

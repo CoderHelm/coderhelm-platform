@@ -3641,7 +3641,11 @@ async fn repeats_42(asks: &[&str]) -> (Replay, crate::clients::github::GitHubCli
         unresolved: asks.iter().map(|f| f.to_string()).collect(),
         ..Default::default()
     };
-    let body = "## Summary\n\nThe gift note.".to_string();
+    // With a lead, the description is laid out when it is saved.
+    let (start, end) = (common::pr_facts::LEAD_START, common::pr_facts::LEAD_END);
+    let body = format!(
+        "{start}\nThe gift note in the cart.\n{end}\n\n## Notes\n\nIt is kept with the order."
+    );
     {
         let mut g = r.git.lock().unwrap();
         g.somebody_writes("coderhelm/shop-42", "src/cart/summary.ts", NOTED);
@@ -3685,7 +3689,8 @@ fn pull_42(state: &str, merged: bool, branch: &str) -> Option<Value> {
 fn a_hold_ends_with_the_pull_request_it_waits_for() {
     use crate::passes::stack;
     deep(|| async {
-        let line = "#42 was closed without merging; its commits are still in this pull request.";
+        let line =
+            "Pull request #42 was closed without merging; its commits are still in this one.";
         for merged in [true, false] {
             let (r, gh) = repeats_42(&[]).await;
             for waits in [
@@ -3700,7 +3705,7 @@ fn a_hold_ends_with_the_pull_request_it_waits_for() {
             r.git.lock().unwrap().other = pull_42("closed", merged, "bo/labels");
             let body = decided(&r, &gh).await;
             assert_eq!(stack::hold(&body), None, "{merged}: {body}");
-            assert!(body.contains("The gift note."), "{body}");
+            assert!(body.contains("It is kept with the order."), "{body}");
             assert_eq!(body.contains(line), !merged, "{body}");
             assert!(!body.contains("## Repeats"), "{body}");
         }
@@ -3808,6 +3813,109 @@ fn a_run_that_went_on_meanwhile_is_not_failed() {
             assert_eq!(r.row()["status"], json!(status), "{}", r.whole_story());
             assert_eq!(r.row()["ticket_body"], json!("Its text"));
             assert!(r.git.lock().unwrap().said.is_empty(), "the ticket was told");
+        });
+    }
+}
+
+/// Cancelled between the look at the ticket's runs and the write that starts
+/// it: it stays cancelled.
+#[test]
+fn a_run_cancelled_while_it_starts_stays_cancelled() {
+    deep(|| async {
+        let (r, _) = starts_again(|_, _| {}).await;
+        let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+        let waits = [("status", text("needs_input"))];
+        let set = r.tables();
+        set.set_run(TEAM, earlier.as_str().unwrap(), &waits)
+            .await
+            .unwrap();
+        queued(&r, "Its text");
+        let held = r.aws.store.stop_update(&r.run);
+        let cancelled = async {
+            held.came.notified().await;
+            let now = [("status", text("cancelled"))];
+            r.tables().set_run(TEAM, &r.run, &now).await.unwrap();
+            held.go.notify_one();
+        };
+        tokio::join!(r.step(r.ticket(None)), cancelled);
+        assert_eq!(r.row()["status"], json!("cancelled"), "{}", r.whole_story());
+        assert_eq!(r.row()["ticket_body"], json!("Its text"));
+        assert!(r.steps().is_empty(), "it worked: {}", r.whole_story());
+    });
+}
+
+/// The write that starts a run is done but its answer is lost, so it is sent
+/// again: the run goes on.
+#[test]
+fn a_start_whose_answer_was_lost_goes_on() {
+    deep(|| async {
+        let (r, branch) = starts_again(|_, _| {}).await;
+        queued(&r, "Its text");
+        r.aws.store.lose_answer("running");
+        r.step(r.ticket(Some(ANA))).await;
+        assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+    });
+}
+
+/// A run that can't start and whose end can't be kept stays as it is, and
+/// its message comes again: nothing else looks at a queued run.
+#[test]
+fn an_end_that_cannot_be_kept_comes_again() {
+    for read in [false, true] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            queued(&r, "Its text");
+            let last = waited(&r, issue(&r)).await;
+            let mut was = "queued";
+            if read {
+                // Its record isn't queued any more, and can't be read.
+                was = "cancelled";
+                let now = [("status", text(was))];
+                r.tables().set_run(TEAM, &r.run, &now).await.unwrap();
+                r.aws.store.fail_reads("runs", TEAM);
+            } else {
+                r.aws.store.fail_items("runs");
+            }
+            let (run, git) = (r.run.clone(), r.git.clone());
+            let (done, aws) = r.delivered(&WorkerMessage::Ticket(last)).await;
+            assert!(!done, "{was}: the message was dropped");
+            let rows = aws.store.rows("runs");
+            let row = rows.iter().find(|x| x["run_id"] == json!(run)).unwrap();
+            assert_eq!(row["status"], json!(was));
+            assert!(git.lock().unwrap().said.is_empty(), "the ticket was told");
+        });
+    }
+}
+
+/// A queued run whose ticket another run has ends with a sentence and a link
+/// to that one, whether CoderHelm or a person works there.
+#[test]
+fn a_queued_run_ends_when_another_has_its_ticket() {
+    for (status, local) in [("running", ""), ("needs_input", "taken_over")] {
+        deep(move || async move {
+            let (r, _) = starts_again(|_, _| {}).await;
+            let other = r.aws.store.rows("runs")[0]["run_id"].clone();
+            let other = other.as_str().unwrap();
+            let at = chrono::Utc::now().to_rfc3339();
+            let on = [
+                ("status", text(status)),
+                ("local_state", text(local)),
+                ("updated_at", text(&at)),
+            ];
+            r.tables().set_run(TEAM, other, &on).await.unwrap();
+            queued(&r, "Its text");
+            let fields = [("ticket_id", text("SHOP-42"))];
+            r.tables().set_run(TEAM, &r.run, &fields).await.unwrap();
+            r.step(r.ticket(None)).await;
+            let row = r.row();
+            assert_eq!(row["status"], json!("retried"), "{}", r.whole_story());
+            assert_eq!(row["retried_as"], json!(other));
+            let notes = row["progress_notes"].to_string();
+            assert!(notes.contains("This run didn't start"), "{notes}");
+            assert!(
+                notes.contains(&format!("/runs/detail?id={other}\"")),
+                "{notes}"
+            );
         });
     }
 }
