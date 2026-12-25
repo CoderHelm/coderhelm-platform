@@ -139,6 +139,10 @@ pub struct Device {
     /// Epoch seconds the person last opened its page.
     #[serde(default)]
     pub looked_at: i64,
+    /// Runs its person asked to open that it named no copy of, as the
+    /// gateway writes them ([`Tables::swap_open_asks`]).
+    #[serde(default)]
+    pub open_asks: String,
     pub refresh_hash: String,
     /// Epoch seconds the refresh token lasts to (7 days from last use).
     pub refresh_until: i64,
@@ -187,6 +191,7 @@ impl Device {
             .copied()
             .unwrap_or(false);
         d.looked_at = gn(i, "looked_at");
+        d.open_asks = gs(i, "open_asks");
         d.refresh_hash = gs(i, "refresh_hash");
         d.refresh_until = gn(i, "refresh_until");
         d.refresh_used = gs(i, "refresh_used");
@@ -434,6 +439,36 @@ impl Tables {
             .condition_expression("#st = :active")
             .expression_attribute_names("#st", "state")
             .expression_attribute_values(":at", n(at))
+            .expression_attribute_values(":active", s("active"))
+            .send()
+            .await;
+        cond(r)
+    }
+
+    /// Replaces the machine's open asks only while they are still `was`: two
+    /// presses at once keep both, and each is told once.
+    pub async fn swap_open_asks(
+        &self,
+        team: &str,
+        device: &str,
+        was: &str,
+        now: &str,
+    ) -> Result<Write, String> {
+        let is = match was {
+            "" => "#st = :active AND (attribute_not_exists(open_asks) OR open_asks = :was)",
+            _ => "#st = :active AND open_asks = :was",
+        };
+        let r = self
+            .dynamo
+            .update_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{RUNNER_PREFIX}{device}")))
+            .update_expression("SET open_asks = :now")
+            .condition_expression(is)
+            .expression_attribute_names("#st", "state")
+            .expression_attribute_values(":was", s(was))
+            .expression_attribute_values(":now", s(now))
             .expression_attribute_values(":active", s("active"))
             .send()
             .await;

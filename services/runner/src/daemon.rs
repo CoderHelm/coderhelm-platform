@@ -327,6 +327,7 @@ pub fn can() -> Vec<String> {
         runner_api::handed::CAN_HAND_OVER.to_string(),
         runner_api::steer::CAN_STEER.to_string(),
         runner_api::open_here::CAN_OPEN_CLAUDE.to_string(),
+        runner_api::open_here::CAN_OPEN_WITHOUT_COPY.to_string(),
         runner_api::open_here::CAN_GIVE_BACK_BY_BRANCH.to_string(),
     ];
     if cfg!(target_os = "macos") || std::env::var_os("CODERHELM_SETTINGS_OPENER").is_some() {
@@ -705,9 +706,7 @@ fn daemon_run(once: bool) -> i32 {
                 busy.store(false, Ordering::SeqCst);
             });
         }
-        let mut kept = crate::handover::waiting();
-        kept.truncate(10);
-        let copies = crate::window::copies(&kept);
+        let copies = crate::window::copies(&crate::handover::waiting());
         let req = PollRequest {
             protocol: PROTOCOL,
             runner_version: home::VERSION.into(),
@@ -928,6 +927,7 @@ fn daemon_run(once: bool) -> i32 {
                 LeaseVerdict::HandedOver => {
                     let link = links.get(&l.run_id).map_or("", |s| s);
                     crate::window::remember_link(&l.run_id, link);
+                    crate::window::new_copy_comes(&l.run_id);
                     h.shared.signal(Signal::HandedOver)
                 }
             }

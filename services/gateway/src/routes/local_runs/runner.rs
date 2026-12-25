@@ -1343,6 +1343,7 @@ pub async fn poll(
     beat.copies.truncate(10);
     for c in &mut beat.copies {
         c.back_failed = c.back_failed.chars().take(500).collect();
+        c.failed = c.failed.chars().take(500).collect();
     }
     beat.suggestions.truncate(100);
     for sug in beat.suggestions.iter_mut() {
@@ -1460,6 +1461,7 @@ pub async fn poll(
     let started = std::time::Instant::now();
     let mut first = true;
     let mut handed = req.handed.clone();
+    let mut unnamed = super::open_here::asked_there(&state, &c.device, &req.copies).await;
     loop {
         let leases = renew_held(&state, &c, &team, &req).await;
         let offers = make_offers(&state, &c, &team, &req, &person).await;
@@ -1473,7 +1475,7 @@ pub async fn poll(
         let give_back =
             super::handed::asked_back(&state, &c.device.team_id, &c.device.device_id, &mut handed)
                 .await;
-        let open = if req
+        let mut open = if req
             .can
             .iter()
             .any(|c| c == runner_api::open_here::CAN_OPEN_CLAUDE)
@@ -1482,6 +1484,7 @@ pub async fn poll(
         } else {
             Vec::new()
         };
+        open.append(&mut unnamed);
         let done = !leases.is_empty()
             || !offers.is_empty()
             || !notices.is_empty()

@@ -308,7 +308,7 @@ fn kept(h: &Handed) -> Outcome {
 }
 
 /// A round of it works on this machine, as far as the history says.
-fn works(e: &runs::Entry) -> bool {
+pub(crate) fn works(e: &runs::Entry) -> bool {
     matches!(
         e.state.as_str(),
         "running" | "setting up" | "asking" | "checking" | "uploading" | "interrupted"

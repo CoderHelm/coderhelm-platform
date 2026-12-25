@@ -21,6 +21,11 @@ pub const CAN_OPEN_CLAUDE: &str = "open_claude";
 /// the run's branch ([`crate::handed::HandedPost`]).
 pub const CAN_GIVE_BACK_BY_BRANCH: &str = "give_back_by_branch";
 
+/// The word a runner puts in the poll's `can` when it can be asked to open a
+/// run of the person's it named no copy of: it looks on its disk, and gets
+/// the code from the run's branch when there is none.
+pub const CAN_OPEN_WITHOUT_COPY: &str = "open_without_copy";
+
 /// How long after the press a window may still open. A machine that wakes
 /// later is told, and opens nothing by itself.
 pub const OPEN_WITHIN_SECS: i64 = 180;
@@ -101,6 +106,10 @@ pub struct CopyHere {
     /// With `not_opened`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<NoWindow>,
+    /// With `not_opened`, for a run with no copy on the machine: why it
+    /// couldn't get one, in words for the person.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub failed: String,
     /// "Give it back" was pressed on the page while Claude was open: the
     /// answer is waited for in that window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -157,6 +166,10 @@ pub struct ClaudeHere {
     /// With `not_opened`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<NoWindow>,
+    /// With `not_opened`: the machine has no copy, and why it couldn't get
+    /// one, in words for the person.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub failed: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub back_asked: bool,
     /// Why the last "Give it back" from the page didn't go through, in words
