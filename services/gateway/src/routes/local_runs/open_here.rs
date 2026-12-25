@@ -18,7 +18,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Extension;
-use common::local_runs::store::{Device, RunRecord};
+use common::local_runs::store::{Device, RunRecord, Write};
 use runner_api::handed::CAN_HAND_OVER;
 use runner_api::machines::{Executor, LocalState};
 use runner_api::open_here::{
@@ -37,6 +37,9 @@ type Item = HashMap<String, AttributeValue>;
 /// When the person last asked their machine to open Claude for the run;
 /// empty once the machine was told.
 pub const OPEN_AT: &str = "local_open_at";
+
+/// When the person took the run over.
+const TAKEN_AT: &str = "local_taken_over_at";
 
 /// What the worker keeps for the run's next round
 /// (`passes::local_run::fix_route`).
@@ -182,11 +185,15 @@ pub async fn open(
         if super::handed::over(&rec.status) {
             return conflict("This run has ended. Your copy stays on the machine.");
         }
-        if let Err(e) = t
-            .set_run(&team, &run_id, &[(OPEN_AT, s(&rfc(now())))])
+        match t
+            .set_while_theirs(&team, &run_id, &claims.sub, &id, OPEN_AT, &rfc(now()))
             .await
         {
-            return unavailable("Opening Claude not recorded", e);
+            Ok(Write::Done) => {}
+            Ok(Write::Refused) => {
+                return conflict("The run moved on just now. Look at it again and try once more.")
+            }
+            Err(e) => return unavailable("Opening Claude not recorded", e),
         }
     } else {
         // Taken over and asked in one write, only while this machine's
@@ -230,7 +237,9 @@ pub async fn asked_open(state: &AppState, d: &Device, copies: &[CopyHere]) -> Ve
         let Some(age) = age(&text(&item, OPEN_AT)) else {
             continue;
         };
-        let theirs = RunRecord::from_item(&item).state == Some(LocalState::TakenOver)
+        let rec = RunRecord::from_item(&item);
+        let theirs = rec.state == Some(LocalState::TakenOver)
+            && !super::handed::over(&rec.status)
             && !d.person_id.is_empty()
             && text(&item, "local_taken_over_by") == d.person_id
             && text(&item, "local_handed_device") == d.device_id;
@@ -382,6 +391,11 @@ pub async fn view(
         (Some(_), None) => (CopyStep::Stopping, None),
         (Some(_), _) => (CopyStep::Opening, None),
         (None, Some(c)) => (c.step, c.why),
+        // A copy that comes at all is there by now: the person goes on from
+        // here, whatever became of it.
+        (None, None) if age(&text(item, TAKEN_AT)).is_none_or(|a| a > OPEN_WITHIN_SECS) => {
+            (CopyStep::NotOpened, Some(NoWindow::Failed))
+        }
         (None, None) => (CopyStep::Stopping, None),
     };
     v.step = Some(step);

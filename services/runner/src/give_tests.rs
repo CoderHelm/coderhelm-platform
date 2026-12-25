@@ -344,6 +344,13 @@ fn a_window_opens_only_while_the_server_says_the_run_is_theirs() {
     let r = crate::window::went_back(&w.api, "dev_maple", &w.h);
     assert!(r.unwrap_err().contains("went on without"));
     assert!(handover::waiting().is_empty());
+    // Given back while the server was asked: that stays written down.
+    let w = world("give-window-given");
+    let mut given = w.h.clone();
+    given.given = true;
+    handover::save(&given);
+    assert!(crate::window::went_back(&w.api, "dev_maple", &w.h).is_err());
+    assert!(handover::load("run_1").unwrap().given);
 }
 
 #[test]

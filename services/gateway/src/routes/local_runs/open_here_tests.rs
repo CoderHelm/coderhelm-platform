@@ -7,10 +7,11 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Extension;
+use common::local_runs::store::Write;
 use runner_api::handed::CAN_HAND_OVER;
 use runner_api::machines::LocalState;
 use runner_api::open_here::{
-    CopyHere, CopyStep, NoWindow, CAN_GIVE_BACK_BY_BRANCH, CAN_OPEN_CLAUDE,
+    CopyHere, CopyStep, NoWindow, CAN_GIVE_BACK_BY_BRANCH, CAN_OPEN_CLAUDE, OPEN_WITHIN_SECS,
 };
 use runner_api::poll::PollRequest;
 use serde_json::{json, Value};
@@ -254,6 +255,77 @@ async fn a_late_press_is_said_and_never_opens() {
     assert_eq!(v["claude"]["why"], "late", "{v}");
     let (_, v) = poll(&state, &tok, keeping("RUNO4")).await;
     assert_eq!(v["open"], json!([{"run_id": "RUNO4", "late": true}]));
+}
+
+/// Theirs, nothing asked to open, and the machine names no copy: the page
+/// says so after a while, with what the person can do.
+#[tokio::test]
+async fn a_copy_that_never_comes_leaves_a_way_on() {
+    let (f, state) = setup().await;
+    let (tok, _) = claimed(&f, &state, "RUNO9").await;
+    poll(&state, &tok, able()).await;
+    let hers = claims(PRIYA, "member", None);
+    let on = super::session::On::default();
+    let r = super::session::takeover_as(&state, &hers, "RUNO9", on).await;
+    assert_eq!(read(r).await.0, StatusCode::OK);
+    let v = page(&state, PRIYA, "RUNO9").await;
+    assert_eq!(v["claude"]["step"], "stopping", "{v}");
+    let before = AttributeValue::S(rfc(now() - OPEN_WITHIN_SECS - 5));
+    tables(&state)
+        .set_run(TEAM, "RUNO9", &[("local_taken_over_at", before)])
+        .await
+        .unwrap();
+    let v = page(&state, PRIYA, "RUNO9").await;
+    assert_eq!(v["claude"]["step"], "not_opened", "{v}");
+    assert_eq!(v["claude"]["why"], "failed", "{v}");
+    assert_eq!(v["claude"]["can_open"], true, "{v}");
+    // Once it is there after all, the page says how it is.
+    poll(&state, &tok, keeping("RUNO9")).await;
+    let v = page(&state, PRIYA, "RUNO9").await;
+    assert_eq!(v["claude"]["step"], "kept", "{v}");
+}
+
+#[tokio::test]
+async fn a_run_that_ended_after_the_press_opens_no_window() {
+    let (f, state) = setup().await;
+    let (tok, _) = claimed(&f, &state, "RUNO10").await;
+    poll(&state, &tok, able()).await;
+    assert_eq!(press(&state, "RUNO10").await.0, StatusCode::OK);
+    let ended = AttributeValue::S(common::run_status::CANCELLED.into());
+    tables(&state)
+        .set_run(TEAM, "RUNO10", &[("status", ended)])
+        .await
+        .unwrap();
+    let (_, v) = poll(&state, &tok, keeping("RUNO10")).await;
+    assert!(v.get("open").is_none(), "{v}");
+}
+
+/// The ask is written only on a run that is still theirs, on that machine.
+#[tokio::test]
+async fn a_press_is_kept_only_while_the_run_is_theirs() {
+    let (f, state) = setup().await;
+    let (tok, device) = claimed(&f, &state, "RUNO11").await;
+    poll(&state, &tok, able()).await;
+    let t = tables(&state);
+    let ask = |who: &'static str, on: String| {
+        let t = tables(&state);
+        async move {
+            t.set_while_theirs(TEAM, "RUNO11", who, &on, open_here::OPEN_AT, "asked")
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(ask(PRIYA, device.clone()).await, Write::Refused, "not yet");
+    assert_eq!(press(&state, "RUNO11").await.0, StatusCode::OK);
+    assert_eq!(ask(SAM, device.clone()).await, Write::Refused);
+    assert_eq!(ask(PRIYA, "dev_other".into()).await, Write::Refused);
+    assert_eq!(ask(PRIYA, device.clone()).await, Write::Done);
+    // Given back meanwhile.
+    let queued = AttributeValue::S("queued".into());
+    t.set_run(TEAM, "RUNO11", &[("local_state", queued)])
+        .await
+        .unwrap();
+    assert_eq!(ask(PRIYA, device).await, Write::Refused);
 }
 
 #[tokio::test]

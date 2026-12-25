@@ -551,10 +551,12 @@ pub fn cmd_asked() -> i32 {
     }
 }
 
+const NOT_HERE: &str = "This run isn't with you on this machine any more.";
+
 /// The run may have gone back between the press and the window: opening it
 /// would take it over again. Not being able to ask keeps nobody out.
 fn still_theirs(run_id: &str) -> Result<(), String> {
-    let h = theirs(run_id).ok_or("This run isn't with you on this machine any more.")?;
+    let h = theirs(run_id).ok_or(NOT_HERE)?;
     match handover::api() {
         Ok((api, dev)) => went_back(&api, &dev, &h),
         Err(_) => Ok(()),
@@ -569,11 +571,22 @@ pub(crate) fn went_back(api: &Api, dev: &str, h: &Handed) -> Result<(), String> 
             notify::key(&h.ticket),
             crate::style::clean(&s.message)
         )),
-        // Theirs by a later takeover than this copy's.
-        Ok(Some(s)) if !handover::note_whose(&mut h.clone(), &s) => Err(format!(
-            "{} went on without the copy on this machine.",
-            notify::key(&h.ticket)
-        )),
+        Ok(Some(s)) => {
+            // Open somewhere else: that is said when this window asks for it.
+            let Some(_seat) = crate::take_session::guard_soon(&h.run_id) else {
+                return Ok(());
+            };
+            // As it is now, not as it was before the question.
+            let mut now = handover::again(h).filter(|h| !h.given).ok_or(NOT_HERE)?;
+            if handover::note_whose(&mut now, &s) {
+                return Ok(());
+            }
+            // Theirs by a later takeover than this copy's.
+            Err(format!(
+                "{} went on without the copy on this machine.",
+                notify::key(&h.ticket)
+            ))
+        }
         _ => Ok(()),
     }
 }
