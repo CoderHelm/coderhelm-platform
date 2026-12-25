@@ -781,3 +781,63 @@ async fn a_takeover_that_loses_its_write_leaves_the_round_waiting() {
     let work = tables(&o.state).work(TEAM, PRIYA, o.run).await.unwrap();
     assert_eq!(work.map(|w| w.round), Some(2));
 }
+
+/// Something changes between what a takeover read and what it writes: it is
+/// refused once, and the run is looked at again as it is then.
+async fn taken_while(
+    o: &Own,
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> (StatusCode, Value) {
+    let stop = o.f.store.stop_update("taken_over");
+    let taking = {
+        let (state, tok) = (State(o.state.clone()), bearer(&o.tok));
+        let run = Path(o.run.to_string());
+        tokio::spawn(
+            async move { read(handed::runner_takeover(state, tok, run, None).await).await },
+        )
+    };
+    stop.came.notified().await;
+    meanwhile.await;
+    stop.go.notify_one();
+    taking.await.unwrap()
+}
+
+/// Her machine finishes at that moment: its work is on its way to the branch
+/// under the same epoch, and the takeover would have it refused.
+#[tokio::test]
+async fn a_round_that_finishes_while_it_is_taken_over_lands() {
+    let o = Own::coding("BYB34").await;
+    let t = tables(&o.state);
+    let (s, v) = taken_while(&o, async {
+        let text = |v: &str| AttributeValue::S(v.into());
+        let sets = [
+            ("lease_holder", text("")),
+            ("local_state", text("checking")),
+        ];
+        t.set_run(TEAM, o.run, &sets).await.unwrap();
+        t.delete_work(TEAM, PRIYA, o.run).await.unwrap();
+    })
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v.to_string().contains("finished this round"), "{v}");
+    let rec = t.run_local(TEAM, o.run).await.unwrap().unwrap();
+    assert_eq!(rec.state, Some(LocalState::Checking));
+}
+
+/// The round is offered at that moment: it is taken all the same.
+#[tokio::test]
+async fn a_round_offered_while_it_is_taken_over_is_taken() {
+    let o = Own::coding("BYB35").await;
+    waiting(&o, 2, RoundKind::CiFix, (1, "initial")).await;
+    let t = tables(&o.state);
+    let (s, v) = taken_while(&o, async {
+        let mut w = t.work(TEAM, PRIYA, o.run).await.unwrap().unwrap();
+        (w.state, w.offer_id) = ("offered".into(), "offer-2".into());
+        t.put_work(&w).await.unwrap();
+    })
+    .await;
+    assert_eq!((s, &v["round"]), (StatusCode::OK, &json!(2)), "{v}");
+    assert!(t.work(TEAM, PRIYA, o.run).await.unwrap().is_none());
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_round_kind"], json!("ci_fix"), "{run}");
+}

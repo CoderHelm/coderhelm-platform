@@ -685,11 +685,15 @@ async fn handle(
     }
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let (service, op) = target.split_once('.').unwrap_or(("", ""));
-    if op == "UpdateItem" {
+    if op == "UpdateItem" || op == "TransactWriteItems" {
         let held = store.stopped.lock().unwrap().take_if(|(v, _)| {
-            req["ExpressionAttributeValues"]
-                .as_object()
-                .is_some_and(|o| o.values().any(|x| writes(x, v)))
+            let given = |w: &Value| {
+                w["ExpressionAttributeValues"]
+                    .as_object()
+                    .is_some_and(|o| o.values().any(|x| writes(x, v)))
+            };
+            let mut writes = req["TransactItems"].as_array().into_iter().flatten();
+            given(&req) || writes.any(|w| given(&w["Update"]))
         });
         if let Some((_, held)) = held {
             held.came.notify_one();

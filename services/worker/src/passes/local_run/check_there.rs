@@ -234,14 +234,12 @@ pub(crate) async fn to_cloud(
     state: &WorkerState,
     t: &Tables,
     team: &str,
-    run_id: &str,
+    rec: &RunRecord,
+    work: Option<&common::local_runs::store::Work>,
     reason: RouteReason,
 ) -> Result<(), Option<LandMessage>> {
-    let Ok(Some(rec)) = t.run_local(team, run_id).await else {
-        return Err(None);
-    };
-    let work = t.work(team, &rec.person, run_id).await.ok().flatten();
-    let round = work.as_ref().map_or(rec.round, |w| w.round);
+    let run_id = rec.run_id.as_str();
+    let round = work.map_or(rec.round, |w| w.round);
     let Some(first) = first_landing(t, team, run_id, round).await else {
         return Err(None);
     };
@@ -265,7 +263,7 @@ pub(crate) async fn to_cloud(
     settled(t, team, run_id, round).await;
     let landing = LandMessage {
         epoch,
-        cloud: ended(work.as_ref().map(|w| w.state.as_str()), reason).into(),
+        cloud: ended(work.map(|w| w.state.as_str()), reason).into(),
         ..first
     };
     let msg = crate::models::WorkerMessage::LocalLand(landing.clone());

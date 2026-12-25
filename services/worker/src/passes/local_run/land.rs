@@ -800,7 +800,7 @@ pub(crate) async fn run(state: &WorkerState, mut m: LandMessage) -> Result<(), B
                 crate::passes::add_progress_note(state, team, run_id, &line).await;
             }
         }
-        super::tick::to_cloud(state, team, run_id, RouteReason::RunnerNotReady, Some(&m)).await;
+        super::tick::to_cloud_after(state, &m).await;
     }
     Ok(())
 }

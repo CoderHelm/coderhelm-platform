@@ -139,7 +139,7 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
         }
         Tick::ToCloud { reason } => {
             if rec.executor == Executor::Local {
-                to_cloud(state, &m.team_id, &m.run_id, reason_of(reason), None).await;
+                move_or_later(state, &m, reason_of(reason)).await;
             }
         }
         Tick::Move => {
@@ -164,7 +164,7 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
                     super::send_tick(state, &m, secs).await;
                 }
                 Due::Cloud(reason) => {
-                    to_cloud(state, &m.team_id, &m.run_id, reason, None).await;
+                    move_or_later(state, &m, reason).await;
                 }
             }
         }
@@ -176,6 +176,44 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
 pub(crate) enum Went {
     On,
     Stopped(String),
+    /// Nothing was moved, because something couldn't be read or written
+    /// just now: the same move is asked for again.
+    Later(String),
+}
+
+/// Moves the run, or has this tick come again when it couldn't be now.
+async fn move_or_later(state: &WorkerState, m: &TickMessage, reason: RouteReason) {
+    let moved = to_cloud(state, &m.team_id, &m.run_id, reason, None).await;
+    if let Went::Later(why) = moved {
+        later(state, m, &why).await;
+    }
+}
+
+/// Looks again in a minute; when that can't be queued either, the message
+/// being handled comes again (`comes_back`).
+async fn later(state: &WorkerState, m: &TickMessage, why: &str) {
+    warn!(run_id = %m.run_id, why, "Local runs: the move to the cloud is tried again");
+    if !super::send_tick(state, m, 60).await {
+        let e = crate::passes::comes_back::NotKept::new("the next look couldn't be queued");
+        warn!(run_id = %m.run_id, error = %e, "Local runs: this message comes again");
+    }
+}
+
+/// The run moves to the cloud after a landing that failed its checks, or is
+/// moved by a tick of its own when it couldn't be now.
+pub(crate) async fn to_cloud_after(state: &WorkerState, m: &LandMessage) {
+    let reason = RouteReason::RunnerNotReady;
+    if let Went::Later(why) = to_cloud(state, &m.team_id, &m.run_id, reason, Some(m)).await {
+        let tick = TickMessage {
+            team_id: m.team_id.clone(),
+            run_id: m.run_id.clone(),
+            round: m.round,
+            tick: Tick::ToCloud {
+                reason: reason.as_str().into(),
+            },
+        };
+        later(state, &tick, &why).await;
+    }
 }
 
 fn stopped(why: &str) -> Went {
@@ -252,7 +290,7 @@ async fn given_back(
         } else {
             continue_run(state, t, team, run_id, rec, None, why).await
         };
-        if let Went::Stopped(why) = went_on {
+        if let Went::Stopped(why) | Went::Later(why) = went_on {
             // Said at the first try only: the later ones are the same.
             if rec.given_start_at == 0 && why != TAKEN {
                 let line = format!("CoderHelm couldn't go on with this run yet: {why}. It tries again by itself. The work you gave back is on `{branch}`.");
@@ -296,20 +334,36 @@ pub(crate) async fn to_cloud(
     landing: Option<&LandMessage>,
 ) -> Went {
     let t = tables(state);
+    let rec = match t.run_local(team, run_id).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => return stopped("the run is gone"),
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: the run couldn't be read to move it");
+            return Went::Later("the run couldn't be read".into());
+        }
+    };
+    // The round that waits: taken for none, what started it would be lost.
+    let work = match t.work(team, &rec.person, run_id).await {
+        Ok(work) => work,
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: the run's round couldn't be read to move it");
+            return Went::Later("the run's round couldn't be read".into());
+        }
+    };
     // Finished work its machine was to check again only lands.
     let first;
     let landing = match landing {
         Some(l) => Some(l),
-        None => match super::check_there::to_cloud(state, &t, team, run_id, reason).await {
-            Ok(()) => return Went::On,
-            Err(l) => {
-                first = l;
-                first.as_ref()
+        None => {
+            let work = work.as_ref();
+            match super::check_there::to_cloud(state, &t, team, &rec, work, reason).await {
+                Ok(()) => return Went::On,
+                Err(l) => {
+                    first = l;
+                    first.as_ref()
+                }
             }
-        },
-    };
-    let Ok(Some(rec)) = t.run_local(team, run_id).await else {
-        return stopped("the run couldn't be read");
+        }
     };
     if !may_move(&rec, reason) {
         info!(
@@ -318,7 +372,6 @@ pub(crate) async fn to_cloud(
         );
         return stopped(TAKEN);
     }
-    let work = t.work(team, &rec.person, run_id).await.ok().flatten();
     let kind = work.as_ref().map(Work::kind).unwrap_or(rec.kind);
     let holder = cloud_holder("worker");
     let mut sets = vec![
@@ -349,7 +402,7 @@ pub(crate) async fn to_cloud(
         }
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the run couldn't be moved to the cloud");
-            return stopped("the run couldn't be moved to the cloud");
+            return Went::Later("the run couldn't be moved to the cloud".into());
         }
     }
     let _ = t

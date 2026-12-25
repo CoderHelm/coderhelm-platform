@@ -1189,14 +1189,15 @@ impl Tables {
     /// [`Self::take_over`] by the run's person: their rounds of the run go in
     /// the same write, so a machine that claims one at that moment leaves
     /// neither half. A round no machine claimed is named nowhere else, so
-    /// `sets` says which it was. `works`: each person whose round goes, with
-    /// how it was kept when it was read (`None`: there was none).
+    /// `sets` says which it was. `read`: the run as it was read; the write is
+    /// held to its lease and its state, which a machine that finishes changes
+    /// without a new epoch. `works`: each person whose round goes, with how
+    /// it was kept when it was read (`None`: there was none).
     #[allow(clippy::too_many_arguments)]
     pub async fn person_takes(
         &self,
         team: &str,
-        run: &str,
-        seen: u64,
+        read: &RunRecord,
         holder: &str,
         now: i64,
         sets: &[(&str, AttributeValue)],
@@ -1204,11 +1205,18 @@ impl Tables {
     ) -> Result<Write, String> {
         use aws_sdk_dynamodb::types::{Delete, TransactWriteItem, Update};
         let (expr, names, values) = set_parts(sets);
-        let first = if seen == 0 {
-            "attribute_exists(run_id) AND (attribute_not_exists(lease_epoch) OR lease_epoch = :seen)"
-        } else {
-            "lease_epoch = :seen"
+        let (run, seen) = (read.run_id.as_str(), read.lease.epoch);
+        let state = read.state.map(state_str).unwrap_or("");
+        // Unset reads as nothing (0, or "").
+        let as_read = |k: &str, v: &str, unset: bool| match unset {
+            true => format!("(attribute_not_exists({k}) OR {k} = {v})"),
+            false => format!("{k} = {v}"),
         };
+        let as_read = [
+            as_read("lease_epoch", ":seen", seen == 0),
+            as_read("lease_holder", ":was", read.lease.holder.is_empty()),
+            as_read("local_state", ":state", state.is_empty()),
+        ];
         let mut run_write = Update::builder()
             .table_name(&self.runs)
             .key("team_id", s(team))
@@ -1216,7 +1224,12 @@ impl Tables {
             .update_expression(format!(
                 "{expr}, lease_holder = :h, lease_until = :u ADD lease_epoch :one"
             ))
-            .condition_expression(first)
+            .condition_expression(format!(
+                "attribute_exists(run_id) AND {}",
+                as_read.join(" AND ")
+            ))
+            .expression_attribute_values(":was", s(&read.lease.holder))
+            .expression_attribute_values(":state", s(state))
             .expression_attribute_values(":h", s(holder))
             .expression_attribute_values(":u", n(now + runner_api::LEASE_SECS))
             .expression_attribute_values(":one", n(1))
