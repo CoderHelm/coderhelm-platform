@@ -21,6 +21,7 @@
 //! `runner-api` crate, re-exported here as [`api`].
 
 pub mod assignee;
+pub mod check_again;
 pub mod cloud;
 pub mod evidence;
 pub mod fix_router;
@@ -87,8 +88,14 @@ fn is_zero(n: &u32) -> bool {
 #[serde(tag = "what", rename_all = "snake_case")]
 pub enum Tick {
     /// Move the run to the cloud now (from its last checkpoint), for
-    /// `reason` (a route reason's string).
-    ToCloud { reason: String },
+    /// `reason` (a route reason's string). With `epoch`, only the run as it
+    /// was read then: once a machine took it, or another move did, this one
+    /// does nothing.
+    ToCloud {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u64>,
+    },
     /// The person who took the run over gave it back with their work on its
     /// branch, which the run keeps ([`given`]): the run goes on from there.
     GivenBack,

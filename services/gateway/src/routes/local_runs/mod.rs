@@ -487,6 +487,19 @@ pub async fn send_to_cloud(
     round: u32,
     reason: &str,
 ) -> Result<(), String> {
+    send_to_cloud_at(state, team, run, round, reason, None).await
+}
+
+/// The same for the run as it was read at `epoch`: asked for twice, or after
+/// a machine took it, it moves nothing more.
+pub async fn send_to_cloud_at(
+    state: &AppState,
+    team: &str,
+    run: &str,
+    round: u32,
+    reason: &str,
+    epoch: Option<u64>,
+) -> Result<(), String> {
     to_worker(
         state,
         &common::messages::WorkerMessage::LocalTick(common::local_runs::TickMessage {
@@ -495,6 +508,7 @@ pub async fn send_to_cloud(
             round,
             tick: common::local_runs::Tick::ToCloud {
                 reason: reason.to_string(),
+                epoch,
             },
         }),
     )

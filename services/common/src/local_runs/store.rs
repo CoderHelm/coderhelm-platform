@@ -1831,6 +1831,14 @@ pub struct Work {
 }
 
 impl Work {
+    /// When its wait for a machine is over; 0 when nobody said.
+    pub fn due_at(&self) -> i64 {
+        match self.fallback_at {
+            0 => self.hold_until,
+            at => at,
+        }
+    }
+
     pub fn key(&self) -> String {
         format!("{WORK_PREFIX}{}#{}", self.person_id, self.run_id)
     }
