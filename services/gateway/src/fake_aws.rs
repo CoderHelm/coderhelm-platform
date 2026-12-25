@@ -81,6 +81,8 @@ pub struct Store {
     worker_takes: Mutex<Vec<String>>,
     /// The next update that writes this string waits here (`stop_update`).
     stopped: Mutex<Option<(String, Arc<Stopped>)>>,
+    /// The next `PutItem` that writes this string waits here (`stop_put`).
+    stopped_put: Mutex<Option<(String, Arc<Stopped>)>>,
     /// The next update that writes this string is done, and answered with an
     /// error (`lose_answer`).
     unanswered: Mutex<Option<String>>,
@@ -145,6 +147,14 @@ impl Store {
     pub fn stop_update(&self, value: &str) -> Arc<Stopped> {
         let s = Arc::new(Stopped::default());
         *self.stopped.lock().unwrap() = Some((value.to_string(), s.clone()));
+        s
+    }
+
+    /// The same for the next `PutItem`.
+    #[allow(dead_code)] // the worker's replays ask
+    pub fn stop_put(&self, value: &str) -> Arc<Stopped> {
+        let s = Arc::new(Stopped::default());
+        *self.stopped_put.lock().unwrap() = Some((value.to_string(), s.clone()));
         s
     }
 
@@ -493,6 +503,9 @@ fn key_names(o: &Obj) -> &'static [&'static str] {
     } else if o.contains_key("event_id") && !o.contains_key("sk") {
         // The Jira events table.
         &["team_id", "event_id"]
+    } else if o.contains_key("period") && !o.contains_key("sk") {
+        // The analytics table: a team's months, and its counting markers.
+        &["team_id", "period"]
     } else if o.contains_key("sk") {
         // The teams table: a ticket's claim holds a run's id, which is no
         // part of its key.
@@ -729,6 +742,16 @@ async fn handle(
             };
             let mut writes = req["TransactItems"].as_array().into_iter().flatten();
             given(&req) || writes.any(|w| given(&w["Update"]))
+        });
+        if let Some((_, held)) = held {
+            held.came.notify_one();
+            held.go.notified().await;
+        }
+    }
+    if op == "PutItem" {
+        let held = store.stopped_put.lock().unwrap().take_if(|(v, _)| {
+            let item = req["Item"].as_object();
+            item.is_some_and(|i| i.values().any(|x| writes(x, v)))
         });
         if let Some((_, held)) = held {
             held.came.notify_one();
@@ -1418,18 +1441,37 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                 }
                 seen.push((t.clone(), key));
             }
-            let failed = store
+            let kind = "com.amazonaws.dynamodb.v20120810#TransactionCanceledException";
+            let message = "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]";
+            if store
                 .cancel_transactions
                 .load(std::sync::atomic::Ordering::SeqCst)
-                || writes.iter().any(|(t, kind, w)| {
+            {
+                return error(kind, message);
+            }
+            // Which of the writes didn't hold, in their order.
+            let holds: Vec<bool> = writes
+                .iter()
+                .map(|(t, kind, w)| {
                     let rows = tables.get(t).cloned().unwrap_or_default();
-                    !write_holds(&rows, w, kind)
-                });
-            if failed {
-                return error(
-                    "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
-                    "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]",
-                );
+                    write_holds(&rows, w, kind)
+                })
+                .collect();
+            if holds.contains(&false) {
+                let reasons: Vec<Value> = holds
+                    .iter()
+                    .map(|h| match h {
+                        true => json!({ "Code": "None" }),
+                        false => json!({ "Code": "ConditionalCheckFailed" }),
+                    })
+                    .collect();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [("content-type", "application/x-amz-json-1.0")],
+                    json!({ "__type": kind, "message": message, "CancellationReasons": reasons })
+                        .to_string(),
+                )
+                    .into_response();
             }
             for (t, kind, w) in &writes {
                 apply(tables.entry(t.clone()).or_default(), w, kind);

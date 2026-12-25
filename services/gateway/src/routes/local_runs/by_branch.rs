@@ -300,6 +300,12 @@ async fn branch_of(t: &Tables, team: &str, rec: &RunRecord, item: &Item) -> Resu
 /// Whether the worker that runs now goes on from a given-back branch. It
 /// says so itself: during an update the two can be of different versions.
 async fn worker_takes_it(state: &AppState) -> bool {
+    worker_says(state, given::TAKES).await
+}
+
+/// Whether `word` is in what the worker that runs now says it takes. No
+/// answer is a no.
+pub(super) async fn worker_says(state: &AppState, word: &str) -> bool {
     let name = &state.config.worker_function_name;
     if name.is_empty() {
         return false;
@@ -330,7 +336,7 @@ async fn worker_takes_it(state: &AppState) -> bool {
         .unwrap_or_default();
     v["takes"]
         .as_array()
-        .is_some_and(|t| t.iter().any(|w| w == given::TAKES))
+        .is_some_and(|t| t.iter().any(|w| w == word))
 }
 
 async fn token(state: &AppState, team: &str) -> Result<String, String> {

@@ -2758,14 +2758,19 @@ async fn run_passes(
     // The hosted plan's gate (only while billing is enforced): a new run
     // waits, its continuation kept, when the team has no model key, or its
     // Free plan's build minutes or runs are used up. It goes on by itself
-    // (`plan_wake`). The run is counted here, once, when it starts.
-    if !msg.same_run() {
+    // (`plan_wake`). The run is counted here, once, when it starts; one its
+    // person started, when CoderHelm goes on with it.
+    let given = plan_wake::uncounted(state, &msg.team_id, run_id).await;
+    if !msg.same_run() || given {
         if let Some(p) = plan_wake::start_gate(state, msg, run_id).await {
             info!(run_id, team_id = %msg.team_id, line = %p.line, "Run waits on the plan");
             let duration = start.elapsed().as_secs();
             let needs = common::run_recovery::paused(p);
             token_room::pause(state, msg, run_id, &needs, usage, duration).await;
             return Ok(());
+        }
+        if given {
+            plan_wake::counted(state, &msg.team_id, run_id).await;
         }
     }
 
