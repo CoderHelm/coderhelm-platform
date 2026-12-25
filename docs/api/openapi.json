@@ -9627,6 +9627,16 @@
             },
             "type": "array"
           },
+          "questions_closed": {
+            "description": "Why its questions can't be answered now: somebody took the run over.",
+            "examples": [
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "questions_url": {
             "description": "The comment with the questions on the ticket or issue, when known.",
             "examples": [
@@ -19106,7 +19116,7 @@
     },
     "/api/runs/{run_id}/answer": {
       "post": {
-        "description": "Answers the questions a `needs_input` run asked (its `questions`) and continues the work: the answers are posted on the ticket or issue as a reply from you, kept on the run, and the ticket starts again as a new run whose plan reads them word for word. The old run becomes `retried` with `continued_run_id` set. A run that isn't `needs_input` any more (answered, retried or closed meanwhile) is refused with `409`.",
+        "description": "Answers the questions a `needs_input` run asked (its `questions`) and continues the work: the answers are posted on the ticket or issue as a reply from you, kept on the run, and the ticket starts again as a new run whose plan reads them word for word. The old run becomes `retried` with `continued_run_id` set. A run that isn't `needs_input` any more (answered, retried or closed meanwhile), or that somebody took over, is refused with `409`.",
         "operationId": "answerRun",
         "parameters": [
           {
@@ -19820,6 +19830,16 @@
               }
             },
             "description": "No run with this id in the team."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Somebody took the run over and hasn't given it back."
           },
           "429": {
             "content": {

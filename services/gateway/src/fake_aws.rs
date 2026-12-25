@@ -81,6 +81,8 @@ pub struct Store {
     worker_takes: Mutex<Vec<String>>,
     /// The next update that writes this string waits here (`stop_update`).
     stopped: Mutex<Option<(String, Arc<Stopped>)>>,
+    /// The next `PutItem` that writes this string waits here (`stop_put`).
+    stopped_put: Mutex<Option<(String, Arc<Stopped>)>>,
     /// The next update that writes this string is done, and answered with an
     /// error (`lose_answer`).
     unanswered: Mutex<Option<String>>,
@@ -145,6 +147,14 @@ impl Store {
     pub fn stop_update(&self, value: &str) -> Arc<Stopped> {
         let s = Arc::new(Stopped::default());
         *self.stopped.lock().unwrap() = Some((value.to_string(), s.clone()));
+        s
+    }
+
+    /// The same for the next `PutItem`.
+    #[allow(dead_code)] // the worker's replays ask
+    pub fn stop_put(&self, value: &str) -> Arc<Stopped> {
+        let s = Arc::new(Stopped::default());
+        *self.stopped_put.lock().unwrap() = Some((value.to_string(), s.clone()));
         s
     }
 
@@ -326,6 +336,12 @@ impl Store {
     #[allow(dead_code)]
     pub fn fail_updates_of_only(&self, table: &str, field: &str) {
         self.fail_reads(table, &format!("update only {field}"));
+    }
+
+    /// Makes the queue refuse every message.
+    #[allow(dead_code)]
+    pub fn fail_sends(&self) {
+        self.fail_reads("sqs", "send");
     }
 
     fn update_fails(&self, req: &Value) -> bool {
@@ -725,6 +741,16 @@ async fn handle(
             held.go.notified().await;
         }
     }
+    if op == "PutItem" {
+        let held = store.stopped_put.lock().unwrap().take_if(|(v, _)| {
+            let item = req["Item"].as_object();
+            item.is_some_and(|i| i.values().any(|x| writes(x, v)))
+        });
+        if let Some((_, held)) = held {
+            held.came.notify_one();
+            held.go.notified().await;
+        }
+    }
     let unanswered = op == "UpdateItem"
         && store
             .unanswered
@@ -740,6 +766,9 @@ async fn handle(
         "DynamoDB_20120810" => dynamo(&store, op, &req),
         "AWSCognitoIdentityProviderService" => cognito(&store, op, &req),
         "TrentService" => kms(&store, op, &req),
+        "AmazonSQS" if op == "SendMessage" && store.read_fails("sqs", Some("send")) => {
+            error("AccessDenied", "the queue refuses the message")
+        }
         "AmazonSQS" if op == "SendMessage" => {
             let text = req["MessageBody"].as_str().unwrap_or("");
             let mut refused = store.refused_sends.lock().unwrap().clone().into_iter();

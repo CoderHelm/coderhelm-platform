@@ -939,19 +939,17 @@ pub const TAKEABLE: [&str; 5] = [
     common::run_status::NEEDS_INPUT,
 ];
 
-/// The run waits on the person who has it: `head` in a few words, `more` in
-/// a sentence. Only while the run hasn't ended.
+/// The run waits on the person who has it, as `wait` says and `head` in a few
+/// words. Only while the run hasn't ended.
 pub(super) async fn person_has_it(
     state: &AppState,
     team: &str,
     run_id: &str,
     head: &str,
-    more: &str,
-    pr_url: &str,
+    wait: Option<common::run_wait::WaitingOn>,
 ) -> Result<(), String> {
     use common::run_wait::NeedsInput;
-    let wait = common::run_wait::WaitingOn::action(head, more, pr_url)
-        .ok_or("no words for what the run waits for")?;
+    let wait = wait.ok_or("no words for what the run waits for")?;
     let why = common::handback::HandBack::new(common::handback::HumanOnly::PersonAction, head)
         .unwrap_or_else(|| {
             common::handback::HandBack::of(common::handback::HumanOnly::PersonAction)
@@ -1065,6 +1063,15 @@ async fn sends(t: &Tables, team: &str, device: &str) -> Result<bool, String> {
     }
     let d = t.device(team, device).await?;
     Ok(d.is_some_and(|d| d.state == "active"))
+}
+
+/// What a run its person took over waits for.
+pub(crate) fn taken_wait(who: &str, pr_url: &str) -> Option<common::run_wait::WaitingOn> {
+    common::run_wait::WaitingOn::action(
+        &format!("{who} took over"),
+        &format!("{who} is finishing this in their own session. Hand it back to CoderHelm when you want it to carry on."),
+        pr_url,
+    )
 }
 
 /// The takeover for `claims`: the person's own click or session, or their
@@ -1296,8 +1303,7 @@ async fn take_as_read(
         &team,
         &run_id,
         &format!("{who} took over"),
-        &format!("{who} is finishing this in their own session. Hand it back to CoderHelm when you want it to carry on."),
-        &pr_url,
+        taken_wait(&who, &pr_url),
     )
     .await;
     if let Err(e) = waits {

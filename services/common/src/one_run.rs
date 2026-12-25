@@ -199,6 +199,14 @@ pub fn held_note(ticket_id: &str, source: &TicketSource) -> String {
     )
 }
 
+/// The note on a run its person has when its ticket comes in again.
+pub fn taken_note(who: &str) -> String {
+    format!(
+        "The ticket came in again while {who} has this run, so no second run was started. Read \
+         the ticket again before giving the run back."
+    )
+}
+
 /// The ticket's earlier runs that still wait on a person (`needs_input`)
 /// when fresh run `me` of it starts in `repo` (`owner/name`): `runs` is the
 /// ticket's runs as `(run_id, status, repo)`. A waiting run is not live, so a
@@ -296,6 +304,14 @@ mod tests {
             person: None,
         };
         assert_eq!(decide("R2", None), Claim::Take);
+        // A run its person has is held however long they take.
+        let mut theirs = h(Some("needs_input"), 500, 1_000_000);
+        assert_eq!(
+            decide("R2", Some(&theirs)),
+            Claim::TakeOver("R1".to_string())
+        );
+        theirs.person = Some("Priya".into());
+        assert_eq!(decide("R2", Some(&theirs)), Claim::Held("R1".to_string()));
         assert_eq!(decide("R1", Some(&h(Some("running"), 0, 9))), Claim::Take);
         for live in [
             h(Some("running"), 1, 9),

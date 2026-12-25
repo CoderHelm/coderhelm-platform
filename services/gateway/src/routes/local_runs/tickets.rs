@@ -1549,13 +1549,14 @@ async fn write_run(
         tracing::warn!(run_id = %run, error = %e, "Could not count the run");
     }
     let who = super::display_name(&c.member);
+    let head = format!("{who} is working on this");
+    let more = format!("{who} started this ticket themselves, in their own session. They hand it to CoderHelm when they want it to go on.");
     person_has_it(
         state,
         team,
         run,
-        &format!("{who} is working on this"),
-        &format!("{who} started this ticket themselves, in their own session. They hand it to CoderHelm when they want it to go on."),
-        "",
+        &head,
+        common::run_wait::WaitingOn::action(&head, &more, ""),
     )
     .await
 }

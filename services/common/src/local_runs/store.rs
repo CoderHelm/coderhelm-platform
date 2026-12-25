@@ -95,6 +95,16 @@ pub fn with_person(status: &str, local_state: &str) -> bool {
     local_state == TAKEN && ![CANCELLED, CLOSED, MERGED, RETRIED, ARCHIVED].contains(&status)
 }
 
+/// The `:taken` of [`NOT_TAKEN`] for a write that starts a run in `status`
+/// again: its person's run is theirs, and one that was closed or cancelled
+/// while they had it is nobody's.
+pub fn taken_in(status: &str) -> &'static str {
+    match with_person(status, TAKEN) {
+        true => TAKEN,
+        false => "-",
+    }
+}
+
 /// The person who has the run `item` now, as a page names them.
 pub fn person_of(item: &HashMap<String, AttributeValue>) -> Option<String> {
     let text = |k: &str| {
