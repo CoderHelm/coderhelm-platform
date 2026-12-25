@@ -457,6 +457,19 @@ async fn start_over_leaves_a_branch_with_a_persons_work() {
         assert_eq!(w.status().await, "failed");
         assert!(w.f.store.sent().is_empty());
     }
+    // Closed by hand meanwhile: it isn't closed again, and the rest goes on.
+    let mut pr = json!({"state": "open", "head": {"ref": BRANCH}, "base": {"ref": "main"}});
+    for state in ["closed", "open"] {
+        w.on_github(true, &[(APP, APP)]);
+        gh.says(&patch, vec![(403, json!({}))]);
+        gh.says(&delete, vec![(403, json!({}))]);
+        pr["state"] = json!(state);
+        gh.says(&format!("GET {PULL}"), vec![(200, pr.clone())]);
+        let (_, answer) = w.start_over().await;
+        let why = answer["error"].as_str().unwrap();
+        let closes = why.contains("didn't close pull request");
+        assert_eq!(closes, state == "open", "{why}");
+    }
     // All CoderHelm's own, what it wrote on a person's machine too.
     w.on_github(true, &[(APP, APP), on_their_machine]);
     assert!(w.start_over().await.0.is_success());

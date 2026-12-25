@@ -3986,6 +3986,41 @@ fn a_message_before_its_record_comes_again() {
     }
 }
 
+/// Its record is there a moment after the message: it ends at once.
+#[test]
+fn a_record_that_comes_a_moment_later_ends_at_once() {
+    deep(|| async {
+        let r = Replay::new().await;
+        let other = "01HZX3M5Q8R2T4V6W7Y9A1B2C3";
+        beside(&r, other, "GH-7", "fernway/shop", "running");
+        let m = TicketMessage {
+            recorded: true,
+            ..issue(&r)
+        };
+        let run = r.run.clone();
+        let held = r.aws.store.stop_update("retried");
+        let store = r.aws.store.clone();
+        let written = async {
+            // The first try finds no record; it is written right after.
+            held.came.notified().await;
+            held.go.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let row = [
+                ("team_id", json!(TEAM)),
+                ("run_id", json!(run)),
+                ("status", json!("queued")),
+            ];
+            store.put_new("runs", &row);
+        };
+        let m = WorkerMessage::Ticket(m);
+        let ((done, aws), ()) = tokio::join!(r.delivered(&m), written);
+        assert!(done, "it waits for the queue");
+        let rows = aws.store.rows("runs");
+        let row = rows.iter().find(|x| x["run_id"] == json!(run)).unwrap();
+        assert_eq!(row["status"], json!("retried"), "{row}");
+    });
+}
+
 /// The person's run is under another id of the same ticket, so only the
 /// ticket's claim names it: no other run starts.
 #[test]

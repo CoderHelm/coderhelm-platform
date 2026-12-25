@@ -181,8 +181,18 @@ impl Work<'_> {
                 }
             }
         };
-        // Closed first, so the fresh run doesn't reuse it.
-        if self.pr > 0 {
+        // Closed first, so the fresh run doesn't reuse it; one somebody
+        // closed or merged is left as it is.
+        let mut open = self.pr > 0;
+        if open {
+            let path = format!("/repos/{repo}/pulls/{}", self.pr);
+            open = match gh_get(state, &token, &path, false).await {
+                Ok((200, v)) => v["state"] != "closed",
+                Ok((404, _)) => false,
+                _ => true,
+            };
+        }
+        if open {
             let r = state
                 .http
                 .patch(format!("{api}/repos/{repo}/pulls/{}", self.pr));

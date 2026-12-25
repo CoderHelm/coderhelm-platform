@@ -380,11 +380,50 @@ async fn end_earlier_waits(
 /// note that links the other. When that can't be written, the message comes
 /// again, and so it does when its sender hasn't written the record yet.
 pub async fn end_queued(state: &WorkerState, msg: &TicketMessage, run_id: &str, live: &str) {
-    let team_id = msg.team_id.as_str();
     if live == run_id {
         return;
     }
-    let ended = state
+    let mut waits = RECORD_SOON_MS.into_iter();
+    let why = loop {
+        let e = match end_once(state, &msg.team_id, run_id, live).await {
+            Ok(()) => return,
+            Err(e) => e,
+        };
+        if !common::run_fail::is_condition_failed(&e) {
+            break said(e);
+        }
+        // None was to be written: nothing to end.
+        if !msg.recorded {
+            return;
+        }
+        let why = match super::status_of(state, msg, run_id).await {
+            Ok(now) if now.is_empty() => "its record isn't there yet".to_string(),
+            Ok(now) if now == common::run_status::QUEUED => "it was recorded just now".into(),
+            // It isn't queued any more.
+            Ok(_) => return,
+            Err(e) => break e,
+        };
+        let Some(ms) = waits.next() else { break why };
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    };
+    let e = super::comes_back::NotKept::new(why);
+    warn!(run_id, live, error = %e, "A run that doesn't start wasn't ended: its message comes again");
+}
+
+/// How long to wait for a record its sender writes right after the message.
+const RECORD_SOON_MS: [u64; 2] = [300, 600];
+
+type EndError =
+    aws_sdk_dynamodb::error::SdkError<aws_sdk_dynamodb::operation::update_item::UpdateItemError>;
+
+/// The write of [`end_queued`], and its note.
+async fn end_once(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    live: &str,
+) -> Result<(), EndError> {
+    state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -401,32 +440,11 @@ pub async fn end_queued(state: &WorkerState, msg: &TicketMessage, run_id: &str, 
         .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
         .expression_attribute_values(":queued", s(common::run_status::QUEUED))
         .send()
-        .await;
-    match ended {
-        Ok(_) => {
-            let at = common::public_urls::app_url(&state.config.stage);
-            let note = one_run::not_started_note(&format!("{at}/runs/detail?id={live}"));
-            super::add_progress_note(state, team_id, run_id, &note).await;
-        }
-        // It isn't queued any more, or none was to be written: nothing to end.
-        Err(e) if common::run_fail::is_condition_failed(&e) => {
-            if !msg.recorded {
-                return;
-            }
-            let why = match super::status_of(state, msg, run_id).await {
-                Ok(now) if now.is_empty() => "its record isn't there yet".to_string(),
-                Ok(now) if now == common::run_status::QUEUED => "it was recorded just now".into(),
-                Ok(_) => return,
-                Err(e) => e,
-            };
-            let e = super::comes_back::NotKept::new(why);
-            warn!(run_id, live, error = %e, "A run that doesn't start wasn't ended: its message comes again");
-        }
-        Err(e) => {
-            let e = super::comes_back::NotKept::new(said(e));
-            warn!(run_id, live, error = %e, "A run that doesn't start wasn't ended: its message comes again");
-        }
-    }
+        .await?;
+    let at = common::public_urls::app_url(&state.config.stage);
+    let note = one_run::not_started_note(&format!("{at}/runs/detail?id={live}"));
+    super::add_progress_note(state, team_id, run_id, &note).await;
+    Ok(())
 }
 
 /// Whether the ticket of `run_id` went on to a later run
