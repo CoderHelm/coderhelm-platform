@@ -169,7 +169,7 @@ impl Env for Repo {
         self.writes.lock().unwrap().push(format!("close #{pr}"));
         Ok(())
     }
-    async fn delete_branch(&self, _branch: &str) -> Result<(), Error> {
+    async fn delete_branch(&self, _pr: &Value) -> Result<(), Error> {
         Ok(())
     }
     async fn end_run(&self, _pr: u64, _reason: &str) -> Option<String> {

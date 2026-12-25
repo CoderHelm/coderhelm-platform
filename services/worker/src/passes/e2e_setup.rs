@@ -103,7 +103,7 @@ async fn open(
         .ok()
         .flatten();
     if existing.is_none() {
-        let _ = gh.delete_branch(owner, name, SETUP_BRANCH).await;
+        let _ = gh.delete_own_branch(owner, name, SETUP_BRANCH, base).await;
     }
     if existing.is_none() || gh.get_ref(owner, name, SETUP_BRANCH).await.is_err() {
         gh.create_branch(owner, name, SETUP_BRANCH, base).await?;

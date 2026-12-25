@@ -239,6 +239,12 @@ pub fn ended_wait_note(new_run: &str) -> String {
     )
 }
 
+/// The note on a run that didn't start because another has its ticket, whose
+/// page is `url`. The page links an address a note ends with.
+pub fn not_started_note(url: &str) -> String {
+    format!("This run didn't start: another run of the same ticket is already on it. {url}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

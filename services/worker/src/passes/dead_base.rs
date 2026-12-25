@@ -360,7 +360,9 @@ pub trait Repo: Send + Sync {
     async fn bring_base_in(&self, pr: &Value, base: &str) -> BaseIn;
     /// CoderHelm reviews the pull request again (at `head`, on its new base).
     async fn review(&self, pr: &Value, head: &str);
-    async fn delete_branch(&self, branch: &str) -> Result<(), Error>;
+    /// Deletes `branch`, only while it is still at `at` (`None`: a branch
+    /// CoderHelm made itself a moment ago).
+    async fn delete_branch(&self, branch: &str, at: Option<&str>) -> Result<(), Error>;
     /// `l`'s change (its head past the point it last shared with the
     /// branch it was stacked on) picked onto `l.target`, on `branch`.
     async fn pick(&self, l: &Lost, branch: &str, message: &str) -> Result<Picked, Error>;
@@ -447,7 +449,9 @@ pub async fn on_merged<R: Repo + ?Sized>(r: &R, merged: &Value) -> Result<AfterM
     // Read again: only a branch nothing is based on any more goes.
     let open = r.open_pulls().await?;
     if may_delete(merged, &default, release.as_deref(), &open) {
-        match r.delete_branch(&branch).await {
+        // At the merged head only: a commit pushed after the merge is nowhere
+        // else.
+        match r.delete_branch(&branch, Some(s(merged, "/head/sha"))).await {
             Ok(()) => out.deleted = true,
             Err(e) => warn!(%branch, error = %e, "Could not delete a merged branch"),
         }
@@ -567,7 +571,7 @@ async fn land<R: Repo + ?Sized>(r: &R, l: &Lost) -> Result<Landing, Error> {
         {
             Ok(n) => Ok(Landing::Opened(n)),
             Err(e) => {
-                if let Err(d) = r.delete_branch(&b).await {
+                if let Err(d) = r.delete_branch(&b, None).await {
                     warn!(branch = %b, error = %d, "Lost merge: could not delete the landing branch left without a pull request");
                 }
                 Err(e)
@@ -793,13 +797,15 @@ impl Repo for GhRepo<'_> {
         .await;
     }
 
-    async fn delete_branch(&self, branch: &str) -> Result<(), Error> {
+    async fn delete_branch(&self, branch: &str, at: Option<&str>) -> Result<(), Error> {
         if branch == self.keep {
             return Err("a person had its run, so it is kept".into());
         }
-        self.github
-            .delete_branch(self.owner, self.repo, branch)
-            .await
+        let (gh, owner, repo) = (self.github, self.owner, self.repo);
+        match at {
+            None => gh.delete_branch(owner, repo, branch).await,
+            Some(at) => gh.delete_branch_at(owner, repo, branch, at).await,
+        }
     }
 
     async fn pick(&self, l: &Lost, branch: &str, message: &str) -> Result<Picked, Error> {
