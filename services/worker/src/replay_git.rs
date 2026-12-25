@@ -73,6 +73,8 @@ pub(crate) struct Git {
     pub refuses: Option<&'static str>,
     /// The same, for the next such request only.
     pub refuses_once: Option<&'static str>,
+    /// Runs once, when the next commit is written.
+    pub at_commit: Option<Box<dyn FnOnce() + Send>>,
     /// What the public npm registry publishes: `zod/3.0.0` and its hash.
     pub published: BTreeMap<&'static str, &'static str>,
 }
@@ -103,6 +105,7 @@ impl Git {
             unknown: vec![],
             refuses: None,
             refuses_once: None,
+            at_commit: None,
             published: BTreeMap::new(),
         };
         let mut files = Files::new();
@@ -326,6 +329,18 @@ impl Git {
             },
         );
         sha
+    }
+
+    /// CoderHelm commits one file on `branch`.
+    pub fn coderhelm_writes(&mut self, branch: &str, (path, text): (&str, &str), said: &str) {
+        let name = format!("heads/{branch}");
+        let at = self.refs.get(&name).unwrap_or(&self.refs["heads/main"]);
+        let at = at.clone();
+        let mut files = self.files(&at).cloned().unwrap_or_default();
+        let blob = self.blob(text.as_bytes().to_vec());
+        files.insert(path.into(), (crate::clients::git_mode::FILE.into(), blob));
+        let sha = self.commit_files(files, vec![at], said, "coderhelm[bot]");
+        self.refs.insert(name, sha);
     }
 
     /// Somebody commits one file on `branch`, or makes it with that commit.
@@ -590,6 +605,9 @@ impl Git {
                 Some((200, json!({"sha": sha, "tree": tree, "truncated": false})))
             }
             ("POST", ["git", "commits"]) => {
+                if let Some(then) = self.at_commit.take() {
+                    then();
+                }
                 let sha = self.sha();
                 let parents = sent["parents"]
                     .as_array()
