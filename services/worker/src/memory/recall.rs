@@ -17,7 +17,7 @@
 //! is flagged, not followed). [`record`] counts what each agent was handed,
 //! per memory and per agent, so the dashboard says truthfully who uses them.
 
-use super::{select, PickKind, Picked};
+use super::{later_wins, select, PickKind, Picked};
 use crate::WorkerState;
 use aws_sdk_dynamodb::types::AttributeValue;
 use tracing::{info, warn};
@@ -147,6 +147,7 @@ pub fn block(agent: Agent, picked: &[Picked]) -> Block {
             if text.is_empty() {
                 continue;
             }
+            let text = p.dated(&text);
             let label = format!("M{}", out.labels.len() + 1);
             let tag = match kind {
                 PickKind::Pinned => " (pinned by the team: always applies)",
@@ -163,7 +164,7 @@ pub fn block(agent: Agent, picked: &[Picked]) -> Block {
         }
     }
     if !out.labels.is_empty() && !heading.is_empty() {
-        out.text = format!("{heading}{body}");
+        out.text = format!("{heading}{body}{}", later_wins(picked));
     }
     out
 }
@@ -182,30 +183,16 @@ pub async fn read(
         return Vec::new();
     }
     let dir = std::path::PathBuf::from(format!("/tmp/mentedb-read/{}", uuid::Uuid::new_v4()));
-    let dir = match super::s3_sync::download_memory_to(
-        &state.s3,
-        &state.config.bucket_name,
-        team_id,
-        owner,
-        name,
-        dir.clone(),
-    )
-    .await
-    {
-        Ok(d) => d,
+    let place = super::s3_sync::place(state, team_id, owner, name);
+    let db = match place.read(&dir).await {
+        Ok(Some(db)) => db,
+        Ok(None) => return Vec::new(),
         Err(e) => {
             warn!(error = %e, "Could not read the repository's memories");
             super::s3_sync::cleanup_local(&dir);
             return Vec::new();
         }
     };
-    let empty = std::fs::read_dir(&dir)
-        .map(|mut d| d.next().is_none())
-        .unwrap_or(true);
-    if empty {
-        super::s3_sync::cleanup_local(&dir);
-        return Vec::new();
-    }
     let meter = common::usage::UsageMeter::dynamo(
         state.dynamo.clone(),
         &state.config.analytics_table_name,
@@ -217,24 +204,15 @@ pub async fn read(
             Vec::new()
         }
         Ok(embedding) => {
-            let embedder = super::embedder::BedrockEmbedder::new(state.bedrock.clone(), meter);
-            match super::open_db(&dir, Box::new(embedder)) {
-                Ok(db) => {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_micros() as u64;
-                    let picked = select(&db, &embedding, query, READ_K, now);
-                    let _ = db.close();
-                    picked
-                }
-                Err(e) => {
-                    warn!(error = %e, "Could not open the repository's memories");
-                    Vec::new()
-                }
-            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u64;
+            select(&db, &embedding, query, READ_K, now)
         }
     };
+    let _ = db.close();
+    drop(db);
     super::s3_sync::cleanup_local(&dir);
     picked
 }
@@ -414,6 +392,7 @@ mod tests {
             kind,
             memory_type: MemoryType::Semantic,
             score: 0.05,
+            learned: String::new(),
         }
     }
 

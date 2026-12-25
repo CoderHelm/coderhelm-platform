@@ -33,6 +33,7 @@ mod live_claude;
 pub mod log;
 pub mod mainline;
 pub mod mcp;
+pub mod mcp_kept;
 pub mod models;
 pub mod moves;
 pub mod my_mcp;
@@ -87,6 +88,7 @@ pub mod update;
 pub mod upload;
 pub mod view;
 pub mod watch;
+pub mod window;
 pub mod wipe;
 pub mod work;
 

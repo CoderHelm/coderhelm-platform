@@ -503,6 +503,7 @@ pub fn apply(p: &ChoicesPatch, c: &mut Choices) {
     };
     set(p.on, &mut c.on);
     set(p.keep_awake, &mut c.keep_awake);
+    set(p.open_window, &mut c.open_window);
     set(p.low_priority, &mut c.low_priority);
     set(p.accept_voyage_items, &mut c.accept_voyage_items);
     set(p.ask_before_start, &mut c.ask_before_start);
@@ -1094,7 +1095,7 @@ mod tests {
             "What runs on this Mac get:\n\
              From your Claude account: Notion, Google Drive on; Gmail off\n\
              On this Mac: none\n\
-             From this repository: none"
+             From your repositories: none"
         );
         let mut script = Script::keys(&[Enter]);
         let mut out = Vec::new();
@@ -1202,7 +1203,7 @@ mod tests {
             "larkspur/checkout's .mcp.json: ",
             "What runs on this Mac get:",
             "From your Claude account: none",
-            "From this repository: design-tokens on; preview off",
+            "From your repositories: design-tokens on; preview off",
         ] {
             assert!(out.contains(line), "{line} isn't shown:\n{out}");
         }

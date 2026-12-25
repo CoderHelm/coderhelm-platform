@@ -7,7 +7,6 @@
 //! data only.
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -148,7 +147,7 @@ async fn a_takeover_from_the_terminal_keeps_the_copy_on_the_machine() {
             State(state.clone()),
             bearer(&tok),
             Path("RUNH1".into()),
-            Bytes::new(),
+            None,
         )
         .await,
     )
@@ -282,13 +281,8 @@ async fn a_heartbeat_read_before_the_takeover_leaves_it_alone() {
         };
         stop.came.notified().await;
         let (s, v) = read(
-            handed::runner_takeover(
-                State(state.clone()),
-                bearer(&tok),
-                Path(run.into()),
-                Bytes::new(),
-            )
-            .await,
+            handed::runner_takeover(State(state.clone()), bearer(&tok), Path(run.into()), None)
+                .await,
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{what}: {v}");
@@ -540,7 +534,7 @@ async fn the_commands_name_every_copy_and_a_fix_rounds_pull_request() {
             State(state.clone()),
             bearer(&tok),
             Path("RUNH4".into()),
-            Bytes::new(),
+            None,
         )
         .await,
     )
@@ -731,4 +725,34 @@ async fn a_machine_that_slept_through_the_takeover_still_has_the_copy() {
     assert_eq!(s, StatusCode::OK, "{v}");
     let change = post(HandedKind::GiveBack, "src/cart.ts", "b\n");
     refused(&state, &tok, "RUNH5", change).await;
+}
+
+/// The page asked the machine for a give-back that didn't happen: the page
+/// says why, once, and the run stays with its person.
+#[tokio::test]
+async fn the_page_hears_why_a_machine_gave_nothing_back() {
+    let (f, state) = setup().await;
+    let (tok, _) = claimed(&f, &state, "RUNH6").await;
+    let priya = claims(PRIYA, "member", Some("priya-raman"));
+    let (s, v) = read(
+        super::session::takeover(State(state.clone()), Extension(priya), Path("RUNH6".into()))
+            .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let why = "The run went on without the copy on this computer.";
+    let mut p = nothing();
+    p.kind = HandedKind::Stays;
+    p.note = format!("{why}\n");
+    let said = |all: Vec<String>| all.iter().filter(|n| n.contains(why)).count();
+    // Nobody asked on the page: it says nothing.
+    send(&state, &tok, "RUNH6", p.clone()).await;
+    assert_eq!(said(notes(&state, "RUNH6").await), 0);
+    set(&state, "RUNH6", handed::ASKED, "2026-12-24T15:00:00Z").await;
+    for _ in 0..2 {
+        let (s, v) = send(&state, &tok, "RUNH6", p.clone()).await;
+        assert_eq!((s, &v["verdict"]), (StatusCode::OK, &json!("refused")));
+        assert_eq!(said(notes(&state, "RUNH6").await), 1);
+        stays_hers(&state, "RUNH6").await;
+    }
 }

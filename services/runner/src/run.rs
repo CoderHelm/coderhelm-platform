@@ -737,6 +737,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         finish(ctx, c, shared, &e);
         return e;
     };
+    crate::handover::went_on(&c.run_id);
     let run_root = home::work_dir().join(&folder);
     let mut worktree = run_root.clone();
     // A round across several repositories: one copy each under the run's
@@ -2268,14 +2269,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         home::remove(&home::runs_state_dir().join(&c.run_id));
         home::remove(&scratch);
         crate::orders::clear(&c.run_id);
+        crate::handover::note_takeover(&ctx.api, &ctx.device_id, &h);
         crate::handover::send_copy(&ctx.api, &ctx.device_id, &h);
         // Taken over in a terminal here, Claude opens there by itself.
         if crate::take_session::guard(&c.run_id).is_some() {
-            let _ = crate::notify::show(
-                &format!("{} is yours now", b.ticket_key),
-                "Its copy is on this machine. Open CoderHelm in a terminal: it is on top of the list, under With you.",
-                "",
-            );
+            crate::window::yours_now(&c.run_id);
         }
         End::new(Outcome::Stopped, "R-HANDED-OVER", None)
     };

@@ -3717,6 +3717,77 @@
           }
         }
       }
+    },
+    "/api/runs/{run_id}/local/open": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/open`.",
+        "operationId": "open",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The machine was asked; the run is the person's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Opening"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3812,6 +3883,15 @@
             "type": "string"
           }
         }
+      },
+      "ApprovedFrom": {
+        "type": "string",
+        "description": "Where a yes came from.",
+        "enum": [
+          "page",
+          "terminal",
+          "claude_code"
+        ]
       },
       "Ask": {
         "type": "object",
@@ -4280,6 +4360,15 @@
           }
         }
       },
+      "CantOpen": {
+        "type": "string",
+        "description": "Why the page can't open Claude on the machine now.",
+        "enum": [
+          "offline",
+          "old_runner",
+          "no_copy"
+        ]
+      },
       "Capability": {
         "type": "string",
         "description": "A switch that lets runs do more. On unless an admin turns it off.",
@@ -4432,6 +4521,10 @@
           "keep_awake": {
             "type": "boolean"
           },
+          "open_window": {
+            "type": "boolean",
+            "description": "The run page's button opens a window with Claude on this machine."
+          },
           "low_priority": {
             "type": "boolean"
           },
@@ -4496,6 +4589,12 @@
             "minimum": 0
           },
           "keep_awake": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "open_window": {
             "type": [
               "boolean",
               "null"
@@ -4675,6 +4774,89 @@
           "owners_ticket": {
             "type": "boolean",
             "description": "The machine's owner is the ticket's assignee and nobody else routed\nit here. Absent (an older server): no."
+          }
+        }
+      },
+      "ClaudeHere": {
+        "type": "object",
+        "description": "The run page's \"in Claude Code\" part, for the run's own person only.",
+        "required": [
+          "can_open",
+          "give_back"
+        ],
+        "properties": {
+          "machine": {
+            "type": "string",
+            "description": "The person's machine that has the run, or will keep its copy."
+          },
+          "can_open": {
+            "type": "boolean",
+            "description": "The button works now; otherwise `cant_open` says why."
+          },
+          "cant_open": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CantOpen"
+              }
+            ]
+          },
+          "step": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CopyStep",
+                "description": "How the copy is doing, once the run is with the person."
+              }
+            ]
+          },
+          "why": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoWindow",
+                "description": "With `not_opened`."
+              }
+            ]
+          },
+          "back_asked": {
+            "type": "boolean"
+          },
+          "back_failed": {
+            "type": "string",
+            "description": "Why the last \"Give it back\" from the page didn't go through, in words\nfor the person. The run and its work are still theirs."
+          },
+          "back_again": {
+            "type": "boolean",
+            "description": "Trying that again can help."
+          },
+          "give_back": {
+            "$ref": "#/components/schemas/GiveBackWay"
+          },
+          "planning": {
+            "type": "boolean",
+            "description": "It has no plan yet, so code written now can't go back. The page asks\nbefore it takes such a run over."
+          },
+          "no_push": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoPush",
+                "description": "Why it can't go back by its branch, when the server can say."
+              }
+            ]
+          },
+          "waiting": {
+            "type": "boolean",
+            "description": "Somebody wrote to the run since; it takes that up once it goes on."
           }
         }
       },
@@ -4986,6 +5168,59 @@
         "enum": [
           "your_clone",
           "own_copy"
+        ]
+      },
+      "CopyHere": {
+        "type": "object",
+        "description": "One copy the machine keeps for the person.",
+        "required": [
+          "run_id"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "step": {
+            "$ref": "#/components/schemas/CopyStep"
+          },
+          "why": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoWindow",
+                "description": "With `not_opened`."
+              }
+            ]
+          },
+          "back_asked": {
+            "type": "boolean",
+            "description": "\"Give it back\" was pressed on the page while Claude was open: the\nanswer is waited for in that window."
+          },
+          "back_failed": {
+            "type": "string",
+            "description": "Why the last \"Give it back\" from the page didn't go through, in words\nfor the person. The run and its work are still theirs."
+          },
+          "back_again": {
+            "type": "boolean",
+            "description": "Trying that again can help."
+          }
+        }
+      },
+      "CopyStep": {
+        "type": "string",
+        "description": "How a copy the person has is doing on its machine.",
+        "enum": [
+          "stopping",
+          "opening",
+          "open",
+          "asking",
+          "sending",
+          "not_opened",
+          "back_pressed",
+          "no_answer",
+          "kept"
         ]
       },
       "DataPolicy": {
@@ -6023,6 +6258,15 @@
           }
         }
       },
+      "GiveBackWay": {
+        "type": "string",
+        "description": "How \"Give it back\" goes for this run.",
+        "enum": [
+          "branch",
+          "older",
+          "not"
+        ]
+      },
       "Grant": {
         "type": "object",
         "description": "What the runner follows for one repository: the team's block and the\nperson's choice, the person's numbers clamped to the team's. Sent on\nevery poll (`PersonState::services`); absent when either side is off.",
@@ -6117,7 +6361,8 @@
         "description": "What a handed post carries.",
         "enum": [
           "copy",
-          "give_back"
+          "give_back",
+          "stays"
         ]
       },
       "HandedPost": {
@@ -7597,6 +7842,55 @@
         ],
         "description": "A run's tokens on the person's Claude plan: every round, and their sum."
       },
+      "McpApproval": {
+        "type": "object",
+        "description": "A yes this machine took.",
+        "required": [
+          "server",
+          "repo",
+          "at"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Epoch milliseconds."
+          },
+          "from": {
+            "$ref": "#/components/schemas/ApprovedFrom"
+          }
+        }
+      },
+      "McpChange": {
+        "type": "object",
+        "description": "One difference from the last approved one.",
+        "required": [
+          "part",
+          "how"
+        ],
+        "properties": {
+          "part": {
+            "$ref": "#/components/schemas/McpPart"
+          },
+          "how": {
+            "$ref": "#/components/schemas/McpHow"
+          },
+          "name": {
+            "type": "string",
+            "description": "The variable, header or file."
+          },
+          "unseen": {
+            "type": "boolean",
+            "description": "It differs only in what is hidden or cut."
+          }
+        }
+      },
       "McpChoice": {
         "type": "object",
         "description": "The person's choice for one server on one machine. No choice: the\ndefault. One without `repo` turns on only the person's own server or\nconnector of that name, and turns off every server of that name.",
@@ -7620,6 +7914,28 @@
             "description": "What the person was looking at when they turned it on\n([`OwnServer::look`]). Empty when they did on the machine itself."
           }
         }
+      },
+      "McpHow": {
+        "type": "string",
+        "description": "How that part differs.",
+        "enum": [
+          "added",
+          "removed",
+          "changed"
+        ]
+      },
+      "McpPart": {
+        "type": "string",
+        "description": "Which part of a server differs.",
+        "enum": [
+          "command",
+          "arguments",
+          "address",
+          "env",
+          "header",
+          "file",
+          "other"
+        ]
       },
       "McpPick": {
         "type": "object",
@@ -7658,6 +7974,54 @@
           "account"
         ]
       },
+      "McpShown": {
+        "type": "object",
+        "description": "A server that waits for its person's yes ([`crate::own_mcp::OwnServer::shown`]).",
+        "required": [
+          "look",
+          "now"
+        ],
+        "properties": {
+          "look": {
+            "type": "string",
+            "description": "The word a yes to this carries back\n([`crate::own_mcp::McpChoice::look`]). Only the machine knows what\nit stands for, and it works once."
+          },
+          "now": {
+            "$ref": "#/components/schemas/McpView"
+          },
+          "was": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/McpView",
+                "description": "The last one approved, when the machine kept it."
+              }
+            ]
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpChange"
+            }
+          },
+          "more": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many more changes there are than `changes` has.",
+            "minimum": 0
+          },
+          "was_unknown": {
+            "type": "boolean",
+            "description": "One was approved, by a runner that didn't keep what it was."
+          },
+          "other_clone": {
+            "type": "boolean",
+            "description": "Another clone here has it another way; the yes is for this one."
+          }
+        }
+      },
       "McpState": {
         "type": "string",
         "description": "What keeps a server from working in runs just now.",
@@ -7695,6 +8059,60 @@
           "http",
           "sse"
         ]
+      },
+      "McpView": {
+        "type": "object",
+        "description": "One server as it would start.",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "address": {
+            "type": "string",
+            "description": "A remote server's address."
+          },
+          "env": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names only."
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names only."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The repository's files it names."
+          },
+          "hidden": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many places are [`HIDDEN`].",
+            "minimum": 0
+          },
+          "cut": {
+            "type": "boolean",
+            "description": "Some of it was too long to show."
+          },
+          "downloads": {
+            "type": "boolean",
+            "description": "It starts a program that downloads what it runs (`npx`, `uvx`)."
+          }
+        }
       },
       "Me": {
         "type": "object",
@@ -7969,6 +8387,17 @@
           }
         }
       },
+      "NoWindow": {
+        "type": "string",
+        "description": "Why no window came.",
+        "enum": [
+          "locked",
+          "turned_off",
+          "no_windows",
+          "late",
+          "failed"
+        ]
+      },
       "Note": {
         "type": "object",
         "description": "One progress line.",
@@ -8135,6 +8564,22 @@
           }
         }
       },
+      "OpenAsk": {
+        "type": "object",
+        "description": "One press of the button, for the machine that has the copy.",
+        "required": [
+          "run_id"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "late": {
+            "type": "boolean",
+            "description": "The press is older than [`OPEN_WITHIN_SECS`]: say it, open nothing."
+          }
+        }
+      },
       "OpenSettingsRequest": {
         "type": "object",
         "description": "`POST /api/local-runs/notifications/open-settings`: asks a Mac to open\nSystem Settings at CoderHelm's notifications. Followed like a desktop\ntest (`GET /api/local-runs/notifications/test/{id}`).",
@@ -8142,6 +8587,23 @@
           "device_id": {
             "type": "string",
             "description": "The Mac ([`MacOff::device_id`]); empty: the person's one Mac with\nnotifications off."
+          }
+        }
+      },
+      "Opening": {
+        "type": "object",
+        "description": "The answer to a press.",
+        "required": [
+          "run_id",
+          "machine"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "machine": {
+            "type": "string",
+            "description": "The machine Claude opens on."
           }
         }
       },
@@ -8176,6 +8638,13 @@
             "items": {
               "$ref": "#/components/schemas/OwnServer"
             }
+          },
+          "approved": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpApproval"
+            },
+            "description": "The last servers approved on this machine, newest first."
           }
         }
       },
@@ -8260,6 +8729,17 @@
           "look": {
             "type": "string",
             "description": "A repository's server as this listing has it, in a word only the\nmachine can read. A choice made from the listing carries it back\n([`McpChoice::look`])."
+          },
+          "shown": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/McpShown",
+                "description": "A repository's server that waits for the person's yes: what it would\nstart, for them to see first ([`crate::poll::PersonState::shows_mcp`])."
+              }
+            ]
           }
         }
       },
@@ -8526,6 +9006,10 @@
             "type": "boolean",
             "description": "\"Keep this Mac awake while a run is going\" (plugged in only)."
           },
+          "open_window": {
+            "type": "boolean",
+            "description": "\"Open Claude on this Mac from a run's page\": \"Work on it in\nClaude Code\" on the run page opens a terminal window with Claude.\nOff: a notification instead."
+          },
           "low_priority": {
             "type": "boolean",
             "description": "\"Run Claude at lower priority\": runs start a little behind the\nperson's own apps. Off unless they turn it on: runs go at normal\npriority."
@@ -8673,6 +9157,10 @@
             "type": "boolean",
             "description": "Only the machine's owner answers what a run asks. Absent (an older\nserver): not promised, and live systems stay off by default\n([`crate::own_mcp::with_older_server`])."
           },
+          "shows_mcp": {
+            "type": "boolean",
+            "description": "The page shows what a repository's server would start before the\nperson says yes. Absent (an older server): the runner lists one as\nbefore ([`crate::own_mcp::OwnServer::look`])."
+          },
           "mcp_were_on": {
             "type": "array",
             "items": {
@@ -8707,6 +9195,10 @@
           "keep_awake": {
             "type": "boolean",
             "description": "Keep the machine awake while a run goes (on power)."
+          },
+          "open_window": {
+            "type": "boolean",
+            "description": "\"Open Claude on this Mac from a run's page\". Absent (an\nolder server): off, and such a server never asks for one."
           },
           "low_priority": {
             "type": "boolean",
@@ -9252,6 +9744,13 @@
             },
             "description": "Runs whose copy this machine keeps for the person after a takeover\n(`crate::handed`), so the server can say which were given back."
           },
+          "copies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CopyHere"
+            },
+            "description": "How each of those copies is doing here, for the run page\n(`crate::open_here`). At most ten."
+          },
           "projects": {
             "oneOf": [
               {
@@ -9343,6 +9842,13 @@
               "type": "string"
             },
             "description": "Runs the person gave back on the dashboard whose copy this machine\nkeeps (`crate::handed`): send each copy as a give-back."
+          },
+          "open": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpenAsk"
+            },
+            "description": "Runs the person pressed \"Work on it in Claude Code\" or \"Open Claude\"\nfor, whose copy this machine keeps. Sent only to a runner that named\n[`crate::open_here::CAN_OPEN_CLAUDE`]."
           },
           "verdict": {
             "oneOf": [
@@ -10885,6 +11391,17 @@
                 "description": "Team work an admin routed (\"Where work runs\"): its kind, and the\nline \"Team work: Security fix for ..., routed by Alex Kim\"."
               }
             ]
+          },
+          "claude": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ClaudeHere",
+                "description": "\"Work on it in Claude Code\", for the run's own person only."
+              }
+            ]
           }
         }
       },
@@ -11259,6 +11776,10 @@
           "owner_answers": {
             "type": "boolean",
             "description": "Only the machine's owner answers what a run asks. Absent (an older\nserver): not promised, and live systems stay off by default\n([`crate::own_mcp::with_older_server`])."
+          },
+          "shows_mcp": {
+            "type": "boolean",
+            "description": "The page shows what a repository's server would start before the\nperson says yes. Absent (an older server): the runner lists one as\nbefore ([`crate::own_mcp::OwnServer::look`])."
           },
           "mcp_were_on": {
             "type": "array",
@@ -12835,6 +13356,10 @@
             "type": "string",
             "description": "The machine that was writing keeps the run's copy for the person."
           },
+          "taken_at": {
+            "type": "string",
+            "description": "Which takeover this is ([`TakeoverStatus::taken_at`])."
+          },
           "message": {
             "type": "string"
           }
@@ -12876,6 +13401,10 @@
                 "description": "As [`TakeoverAnswer::no_push`]; only while it is `yours`."
               }
             ]
+          },
+          "taken_at": {
+            "type": "string",
+            "description": "Which takeover of the person's this is, while it is `yours` or\n`ended`: the same value for as long as it is the same one. Compare\nit only for being equal."
           },
           "message": {
             "type": "string",

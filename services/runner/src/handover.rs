@@ -74,6 +74,11 @@ pub struct Handed {
     /// somewhere else, or ended), in its own word. The copy stays.
     #[serde(default)]
     pub over: String,
+    /// Which takeover the copy is of, as the server named it when the copy
+    /// was kept (`TakeoverStatus::taken_at`). Never written down later: by
+    /// then it may be another one. Empty: not known.
+    #[serde(default)]
+    pub taken_at: String,
     /// What is nowhere but in this copy, once that kept it past its time.
     #[serde(default)]
     pub held: String,
@@ -277,15 +282,36 @@ pub fn set_aside(run_id: &str, ticket: &str, repo: &str, left: &Left) {
         over: EARLIER.into(),
         ..h
     });
+    say_aside(run_id, &left.worktree);
+}
+
+fn say_aside(run_id: &str, copy: &Path) {
     crate::runlog::write(
         run_id,
         "kept",
         &format!(
             "Its copy stays at {}: the run went on without it. Remove the folder when you don't need it.",
-            left.worktree.display()
+            copy.display()
         ),
     );
     log::event("set_aside", &[("run", run_id)]);
+}
+
+/// Whether the run went on without this copy.
+pub fn aside(h: &Handed) -> bool {
+    !h.given && h.over == EARLIER
+}
+
+/// A new round of the run begins here, so the run isn't with the person: the
+/// copies they had of it stay theirs, aside, and are never sent for it.
+pub fn went_on(run_id: &str) {
+    for mut h in all() {
+        if h.run_id == run_id && !h.given && (h.over.is_empty() || h.over == ENDED) {
+            h.over = EARLIER.into();
+            save(&h);
+            say_aside(run_id, Path::new(&h.worktree));
+        }
+    }
 }
 
 /// Nothing of the run's last round waits to be sent any more.
@@ -695,10 +721,18 @@ pub fn whose(api: &Api, dev: &str, run_id: &str) -> Result<Option<TakeoverStatus
 }
 
 /// Writes down in `h` what the server says about whose it is, when it isn't
-/// the person's any more. Answers whether it is theirs.
+/// the person's any more, or is by a later takeover than this copy's: then
+/// the run went on without it. Answers whether it is theirs.
 pub fn note_whose(h: &mut Handed, s: &TakeoverStatus) -> bool {
     if s.whose == "yours" {
-        return true;
+        let known = !h.taken_at.is_empty() && !s.taken_at.is_empty();
+        let same = !known || h.taken_at == s.taken_at;
+        if !same && !h.given && h.over != EARLIER {
+            h.over = EARLIER.into();
+            save(h);
+            say_aside(&h.run_id, Path::new(&h.worktree));
+        }
+        return same;
     }
     if matches!(
         s.whose.as_str(),
@@ -713,22 +747,107 @@ pub fn note_whose(h: &mut Handed, s: &TakeoverStatus) -> bool {
 
 /// Asks about each run that is with the person here, so one that was merged,
 /// closed or given back somewhere else doesn't wait here for ever.
-pub fn refresh() {
-    if waiting().is_empty() {
+/// `first`: the list just opened, so runs that had ended are asked about too.
+pub fn refresh(first: bool) {
+    let ended: Vec<String> = all()
+        .into_iter()
+        .filter(|h| first && h.over == ENDED)
+        .map(|h| h.run_id)
+        .collect();
+    if waiting().is_empty() && ended.is_empty() {
         return;
     }
     let cfg = home::Config::load();
     let Ok(api) = Api::new(&cfg) else {
         return;
     };
-    refresh_from(&api, &cfg.device_id);
+    refresh_all(&api, &cfg.device_id, &ended);
 }
 
-pub(crate) fn refresh_from(api: &Api, dev: &str) {
+/// [`refresh`] with `ended`, the ended runs to ask about. Stops at the first
+/// question that doesn't reach CoderHelm: the others wouldn't either.
+pub(crate) fn refresh_all(api: &Api, dev: &str, ended: &[String]) {
+    if refresh_from(api, dev).is_err() {
+        return;
+    }
+    for run_id in ended {
+        if let Err(ApiError::Net(_)) = opened_again(api, dev, run_id) {
+            return;
+        }
+    }
+}
+
+/// `over` of a copy whose run ended.
+const ENDED: &str = "ended";
+
+/// The run's copy that is with the person: also one whose run had ended and
+/// was opened again ([`opened_again`]).
+pub fn with_me(api: &Api, dev: &str, run_id: &str) -> Option<Handed> {
+    mine(run_id).or_else(|| opened_again(api, dev, run_id).ok().flatten())
+}
+
+/// The copy of a run that had ended, when the server says the run is the
+/// person's again by the same takeover. By another one, the run went on
+/// without this copy, which stays aside; so it does when an older server
+/// can't say which it is.
+fn opened_again(api: &Api, dev: &str, run_id: &str) -> Result<Option<Handed>, ApiError> {
+    let ended = all()
+        .into_iter()
+        .find(|h| h.run_id == run_id && h.over != EARLIER)
+        .filter(|h| !h.given && h.over == ENDED && Path::new(&h.worktree).is_dir());
+    let Some(mut h) = ended else {
+        return Ok(None);
+    };
+    let Some(said) = whose(api, dev, run_id)? else {
+        return Ok(None);
+    };
+    if !note_whose(&mut h, &said) || said.taken_at.is_empty() || h.taken_at.is_empty() {
+        return Ok(None);
+    }
+    h.over.clear();
+    save(&h);
+    Ok(Some(h))
+}
+
+/// Writes down which takeover a copy that was kept just now is of. The
+/// terminal that has the run was told it with its own takeover.
+pub fn note_takeover(api: &Api, dev: &str, h: &Handed) {
+    let Ok(Some(s)) = whose(api, dev, &h.run_id) else {
+        return;
+    };
+    let Some(_seat) = crate::take_session::guard(&h.run_id) else {
+        return;
+    };
+    if let Some(mut h) = again(h).filter(|h| s.whose == "yours" && h.taken_at.is_empty()) {
+        h.taken_at = s.taken_at;
+        save(&h);
+    }
+}
+
+/// The runs a give-back on the run page can ask this machine about: those
+/// with the person first, then every other it kept a copy of, so the page
+/// hears why there is nothing to send. Not one a round `works` on or is
+/// still stopping: its request waits until that round's copy is kept.
+pub fn known_runs(works: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    let others = all().into_iter().filter(|h| !works(&h.run_id));
+    for h in waiting().into_iter().chain(others) {
+        if !v.contains(&h.run_id) {
+            v.push(h.run_id);
+        }
+    }
+    v
+}
+
+/// Asks about the runs that are with the person. `Err`: CoderHelm can't be
+/// reached, and the rest weren't asked about.
+pub(crate) fn refresh_from(api: &Api, dev: &str) -> Result<(), ApiError> {
     for h in waiting() {
         // Asked without its seat: a key pressed meanwhile opens the run.
-        let Ok(Some(s)) = whose(api, dev, &h.run_id) else {
-            continue;
+        let s = match whose(api, dev, &h.run_id) {
+            Ok(Some(s)) => s,
+            Err(e @ ApiError::Net(_)) => return Err(e),
+            _ => continue,
         };
         // One that is open is asked about when it closes.
         let Some(_seat) = crate::take_session::guard(&h.run_id) else {
@@ -739,6 +858,7 @@ pub(crate) fn refresh_from(api: &Api, dev: &str) {
             note_whose(&mut h, &s);
         }
     }
+    Ok(())
 }
 
 /// Sends the copy's work, unless it holds a value from the copy's local
@@ -786,21 +906,78 @@ pub fn forget_brief(h: &Handed) {
 /// The daemon's part of a give-back pressed on the run page: no question
 /// (the page asked), and a notification with the result.
 pub fn give_back_from_dashboard(api: &Api, dev: &str, run_id: &str) {
-    let Some(mut h) = mine(run_id) else {
+    // Claude is open for it: the window asks, and nothing is sent.
+    if crate::window::give_back_waits(run_id) {
         return;
-    };
-    let no = format!("{} is still yours", h.ticket);
-    let (title, body) = match crate::take_session::guard(run_id) {
-        None => (
-            no,
-            "It is open in Claude. Leave Claude, then choose Give it back.".to_string(),
-        ),
-        Some(_seat) => match crate::give::give(api, dev, &mut h, "", false, &|_| {}) {
-            Ok(m) => (format!("{} is back with CoderHelm", h.ticket), m),
-            Err(e) => (no, e.why),
-        },
-    };
+    }
+    let (title, body) = give_back_asked(api, dev, run_id);
     let _ = notify::show(&title, &body, "");
+}
+
+/// Gives back what the page asked for; answers what to tell the person.
+/// When it stays with them, the page hears why.
+pub(crate) fn give_back_asked(api: &Api, dev: &str, run_id: &str) -> (String, String) {
+    let found = with_me(api, dev, run_id);
+    let of = found.clone().or_else(|| load(run_id));
+    let ticket = of
+        .as_ref()
+        .map_or_else(|| "Your run".to_string(), |h| h.ticket.clone());
+    let why = match (found, crate::take_session::guard(run_id)) {
+        (None, _) => nothing_here(of.as_ref()).to_string(),
+        (_, None) => {
+            let why = "It is open in Claude. Leave Claude, then choose Give it back.";
+            crate::window::back_failed(run_id, why, false);
+            why.to_string()
+        }
+        (Some(mut h), Some(_seat)) => {
+            let sent = crate::window::while_sending(run_id, || {
+                crate::give::give(api, dev, &mut h, "", false, &|_| {})
+            });
+            match sent {
+                Ok(m) => return (format!("{ticket} is back with CoderHelm"), m),
+                Err(e) => {
+                    // Something has to change first, there or in Claude.
+                    let again = !e.closed && !e.who && e.ask.is_empty();
+                    crate::window::back_failed(run_id, &e.why, again);
+                    e.why
+                }
+            }
+        }
+    };
+    // An older server doesn't know the word and changes nothing.
+    let post = HandedPost {
+        kind: HandedKind::Stays,
+        round: 0,
+        base_sha: String::new(),
+        diff_hash: String::new(),
+        commits: Vec::new(),
+        pushed: None,
+        note: why.clone(),
+    };
+    let r: Result<HandedAnswer, ApiError> = api.call(dev, &path_of(run_id, "handed"), &post);
+    let code = r.err().map_or_else(|| "told".to_string(), |e| e.code());
+    log::event("give_back_stays", &[("run", run_id), ("result", &code)]);
+    (format!("{ticket} is still yours"), why)
+}
+
+/// Why a machine asked for a run has nothing of it to send. `h`: its newest
+/// copy here.
+fn nothing_here(h: Option<&Handed>) -> &'static str {
+    match h {
+        Some(h) if !Path::new(&h.worktree).is_dir() => {
+            "Its copy isn't on this computer any more. Take the run over again to get one from its branch."
+        }
+        Some(h) if h.over == ENDED => {
+            "CoderHelm couldn't say that the copy on this computer is still the one it needs. Try again in a minute, or take the run over again."
+        }
+        Some(h) if h.given => {
+            "The copy on this computer was given back before. Take the run over again to go on with it here."
+        }
+        Some(_) => {
+            "The run went on without the copy on this computer, which stays there. Take the run over again to go on with it here."
+        }
+        None => "This computer has no copy of the run. Take it over again to get one from its branch.",
+    }
 }
 
 // ── Continue from my current work ──────────────────────────────────────
@@ -1000,6 +1177,10 @@ fn take_words(run_id: &str) -> i32 {
         Ok(x) => x,
         Err(c) => return c,
     };
+    if let Some(h) = with_me(&api, &dev, run_id) {
+        println!("{}", words(&h));
+        return 0;
+    }
     // An earlier takeover's copy isn't the one to wait for.
     let before: Vec<String> = all().into_iter().map(|h| h.worktree).collect();
     let a = match take(&api, &dev, run_id, false) {
@@ -1029,6 +1210,7 @@ fn take_words(run_id: &str) -> i32 {
     while std::time::Instant::now() < until {
         if let Some(mut h) = mine(&a.run_id).filter(|h| !before.contains(&h.worktree)) {
             h.push_to = a.push_to;
+            h.taken_at = a.taken_at;
             save(&h);
             println!("{}", words(&h));
             return 0;
@@ -1067,10 +1249,13 @@ pub fn cmd_giveback(args: &[String]) -> i32 {
         return 0;
     };
     let k = key.trim();
-    let Some(mut h) = waiting()
-        .into_iter()
-        .find(|h| h.run_id == k || h.ticket.eq_ignore_ascii_case(k))
-    else {
+    let of = |h: &Handed| h.run_id == k || h.ticket.eq_ignore_ascii_case(k);
+    let again = || {
+        let h = all().into_iter().find(|h| of(h) && h.over == ENDED)?;
+        let (api, dev) = api().ok()?;
+        with_me(&api, &dev, &h.run_id)
+    };
+    let Some(mut h) = waiting().into_iter().find(|h| of(h)).or_else(again) else {
         eprintln!("{key} isn't with you on this machine. coderhelm giveback lists what is.");
         return 1;
     };

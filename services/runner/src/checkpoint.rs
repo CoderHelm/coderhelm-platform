@@ -217,10 +217,12 @@ pub fn hold_copy(j: &Journal) -> crate::secrets::Held {
 
 /// Whether the person has the run now. Then what the round left is theirs.
 fn taken_over(api: &Api, dev: &str, j: &Journal) -> bool {
-    let theirs = crate::handover::whose(api, dev, &j.run_id)
-        .is_ok_and(|s| s.is_some_and(|s| s.whose == "yours"));
+    let said = crate::handover::whose(api, dev, &j.run_id);
+    let Some(said) = said.ok().flatten().filter(|s| s.whose == "yours") else {
+        return false;
+    };
     let worktree = PathBuf::from(&j.worktree);
-    if !theirs || !worktree.is_dir() || crate::handover::keeps(&worktree) {
+    if !worktree.is_dir() || crate::handover::keeps(&worktree) {
         return false;
     }
     let left = crate::handover::Left {
@@ -229,10 +231,15 @@ fn taken_over(api: &Api, dev: &str, j: &Journal) -> bool {
         round: j.round,
     };
     // One they work in already stays the one they give back.
-    if crate::handover::mine(&j.run_id).is_some() {
+    let theirs = crate::handover::mine(&j.run_id);
+    if theirs.is_some_and(|mut h| crate::handover::note_whose(&mut h, &said)) {
         crate::handover::set_aside(&j.run_id, &j.ticket_key, &j.repo, &left);
     } else {
-        crate::handover::adopt(&j.run_id, &j.ticket_key, &j.repo, &left);
+        let h = crate::handover::adopt(&j.run_id, &j.ticket_key, &j.repo, &left);
+        crate::handover::save(&crate::handover::Handed {
+            taken_at: said.taken_at,
+            ..h
+        });
     }
     log::event("salvage", &[("run", &j.run_id), ("result", "taken_over")]);
     true

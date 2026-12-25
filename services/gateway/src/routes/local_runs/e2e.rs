@@ -2977,7 +2977,7 @@ async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() 
     for group in [
         "From your Claude account",
         "On this machine",
-        "From this repository",
+        "From your repositories",
     ] {
         assert!(out.stdout.contains(group), "{group}: {}", out.stdout);
     }

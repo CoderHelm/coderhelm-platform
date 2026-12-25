@@ -64,7 +64,7 @@ fn fern(name: &str, does: &str) -> Fern {
 fn fern_with(name: &str, does: &str, more: Value) -> Fern {
     // The answer to taking it over, and to asking whose it is.
     let takeover = json!({
-        "whose": "yours", "round": 1,
+        "whose": "yours", "round": 1, "taken_at": "2026-12-24T15:00:00Z",
         "run_id": "r1", "ticket": "FERN-128", "repo": REPO, "branch": BRANCH,
         "push_to": BRANCH, "was_writing": false, "copy_on": "", "message": "Priya took over."
     });
@@ -665,6 +665,62 @@ fn a_push_that_is_refused_says_so_and_nothing_is_given_back() {
     assert_eq!(f.on_branch("cart.ts"), "export const cart = [1];");
 }
 
+#[test]
+fn the_run_pages_window_opens_claude_and_says_what_it_does() {
+    let f = fern("tk-window", EDIT);
+    // A window opens only for the person this machine is connected as.
+    let config = f.m.home.join(".coderhelm/config.json");
+    let mut c: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    c["person_id"] = json!("USER#priya");
+    std::fs::write(&config, c.to_string()).unwrap();
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.shows("Keep it for now");
+    answer(&mut t, "\x1b");
+    t.ends();
+
+    // What the background service leaves for the window it opens. The window
+    // runs this command and is told nothing on its command line.
+    let dir = f.m.state().join("window");
+    let press = || std::fs::write(dir.join("r1.asked"), "").unwrap();
+    let seat = || std::fs::read_to_string(dir.join("r1.seat")).unwrap_or_default();
+    let doing = |step: &str| seat().contains(&format!("\"{step}\""));
+    let free = || {
+        let file = std::fs::File::open(dir.join("r1.seat")).unwrap();
+        // SAFETY: a lock on our own open file.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    };
+    f.does("sleep 2\n");
+    press();
+    let mut t = f.open(&["takeover", "--asked"]);
+    t.shows("Claude is here");
+    assert!(doing("claude") && !free(), "{}", seat());
+    assert!(!dir.join("r1.asked").exists(), "a press opens once");
+    t.shows("> Give it back");
+    assert!(doing("asking") && !free(), "{}", seat());
+    answer(&mut t, "\x1b");
+    has(&t.ends(), "stays yours");
+    assert!(free() && seat().contains("\"ended\":true"), "{}", seat());
+
+    // Closed while Claude is open: the seat is free, and not as answered.
+    f.does("exec sleep 30\n");
+    press();
+    let t = f.open(&["takeover", "--asked"]);
+    t.shows("Claude is here");
+    drop(t);
+    for _ in 0..100 {
+        if free() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(free() && seat().contains("\"ended\":false"), "{}", seat());
+    f.still_theirs();
+
+    // With nothing pressed there is nothing to open.
+    let mut t = f.open(&["takeover", "--asked"]);
+    has(&t.ends(), "Nothing is waiting to open here");
+}
+
 /// The branch got a commit that changes the same line.
 #[test]
 fn a_clash_with_newer_commits_is_settled_in_claude() {
@@ -752,4 +808,42 @@ fn a_run_that_ended_meanwhile_is_not_theirs_any_more() {
     assert!(f.copy().join("cart.test.ts").is_file());
     let mut t = f.open(&["giveback"]);
     has(&t.ends(), "No run is with you");
+}
+
+/// Its run ended, and was opened again on its page: the list has it again
+/// when it opens, and `t` opens the same copy.
+#[test]
+fn a_run_opened_again_is_back_with_the_same_copy() {
+    let f = fern("tk-again", EDIT);
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.shows("Keep it for now");
+    answer(&mut t, "\x1b");
+    t.ends();
+    let ended = || {
+        let r = with(f.record(), json!({"over": "ended"}));
+        std::fs::write(f.m.state().join("handed/r1.json"), r.to_string()).unwrap();
+    };
+    ended();
+    f.does("echo one more > more.txt\n");
+    let mut t = f.open(&["watch"]);
+    t.shows("With you");
+    t.press("t");
+    t.shows("Keep it for now");
+    answer(&mut t, "\x1b");
+    t.shows("FERN-128 stays yours");
+    t.press("q");
+    t.ends();
+    ended();
+    let mut t = f.open(&["takeover", "FERN-128", "--no-open"]);
+    has(&t.ends(), "FERN-128 is yours. Its copy is at");
+    ended();
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.shows("> Give it back");
+    answer(&mut t, "\x1b");
+    t.ends();
+    assert_eq!(f.took(), 1, "it was theirs all the time");
+    assert!(!f.m.home.join(".coderhelm/work/r1.2").exists());
+    for n in ["cart.test.ts", "more.txt"] {
+        assert!(f.copy().join(n).is_file(), "{n}");
+    }
 }

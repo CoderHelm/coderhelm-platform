@@ -238,7 +238,7 @@ async fn handle_event(
         // The updater's check before it applies a release: one test call
         // per model, through the install's provider.
         let req: passes::model_check::Request = serde_json::from_value(req.clone())?;
-        let call = passes::model_check::run(&state, req);
+        let call = Box::pin(passes::model_check::run(&state, req));
         Ok(common::usage::with_feature(common::usage::feature::UPKEEP, call).await)
     } else if let Some(req) = payload.get("render_email") {
         // The updater's "What's new" email, written here so it looks like
@@ -264,26 +264,29 @@ async fn handle_event(
         // A knowledge base file the browser finished uploading (called
         // asynchronously by the gateway).
         let req: passes::knowledge::IngestRequest = serde_json::from_value(req.clone())?;
-        let call = passes::knowledge::ingest(&state, req);
+        let call = Box::pin(passes::knowledge::ingest(&state, req));
         Ok(common::usage::with_feature(common::usage::feature::EMBEDDING, call).await)
     } else if let Some(req) = payload.get("knowledge_sync") {
         // One knowledge source to sync now ("Sync now", a new source, a
         // provider's webhook; called asynchronously by the gateway).
         let req: common::knowledge::sources::SyncMessage = serde_json::from_value(req.clone())?;
-        let call = passes::knowledge_sync::sync(&state, &req);
+        let call = Box::pin(passes::knowledge_sync::sync(&state, &req));
         Ok(common::usage::with_feature(common::usage::feature::EMBEDDING, call).await)
     } else if let Some(req) = payload.get("bedrock_sync") {
         // Copy a team's chosen knowledge bases into Bedrock now (saving the
         // settings, "Sync now"; called asynchronously by the gateway).
         let req: common::knowledge::bedrock_sync::SyncMessage =
             serde_json::from_value(req.clone())?;
-        let call = passes::bedrock_sync::sync(&state, &req.team_id);
+        let call = Box::pin(passes::bedrock_sync::sync(&state, &req.team_id));
         Ok(common::usage::with_feature(common::usage::feature::EMBEDDING, call).await)
     } else {
         let sqs: SqsEvent = serde_json::from_value(payload)?;
-        handle_sqs(Arc::clone(&state), LambdaEvent::new(sqs, context))
-            .await
-            .map(|_| serde_json::Value::Null)
+        Box::pin(handle_sqs(
+            Arc::clone(&state),
+            LambdaEvent::new(sqs, context),
+        ))
+        .await
+        .map(|_| serde_json::Value::Null)
     };
     // What this event spent of each installation's GitHub budget, by caller.
     clients::github_budget::flush(&state).await;
@@ -386,7 +389,7 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
         let feature = message.usage_feature();
         let ceiling_ref = serde_json::from_value::<models::WorkerMessage>(raw.clone())?;
         let subject = message.usage_subject();
-        let handled = agent::policy::watch_stops(common::usage::with_feature(
+        let handled = Box::pin(agent::policy::watch_stops(common::usage::with_feature(
             feature,
             common::usage::with_subject(
                 subject,
@@ -396,7 +399,7 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
                     Box::pin(handle_message(Arc::clone(&state), message)),
                 ),
             ),
-        ));
+        )));
         let ((_, stopped), again) = passes::comes_back::watched(handled).await;
         if let Some(step) = &admitted.step {
             passes::github_admission::release(&state, step).await;
@@ -597,7 +600,9 @@ fn github_caller(message: &models::WorkerMessage) -> &'static str {
         M::KnowledgeSyncSweep | M::KnowledgeSync(_) | M::BedrockSync(_) => who::SWEEP_KNOWLEDGE,
         M::LogAutofix => who::SWEEP_LOG_AUTOFIX,
         M::GraphIndex(_) | M::AppMap(_) => who::SWEEP_GRAPH,
-        M::Lesson(_) | M::RewardOutcome(_) | M::ReviewLesson(_) => who::SWEEP_LEARNING,
+        M::Lesson(_) | M::RewardOutcome(_) | M::ReviewLesson(_) | M::MemoryMove(_) => {
+            who::SWEEP_LEARNING
+        }
         M::WeeklySummary | M::WeeklySummaryTest(_) => who::SWEEP_WEEKLY,
         M::DeployStatsBackfill(_) | M::DeployRun(_) => who::SWEEP_DEPLOYS,
         _ => who::OTHER,
@@ -717,6 +722,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // GitHub holding the lesson's requests is a wait: the job goes
             // on after the reset (`learning_wait`).
             passes::learning_wait::on_lesson(&state, msg).await;
+        }
+        models::WorkerMessage::MemoryMove(msg) => {
+            memory::moving::run(&state, &msg).await;
         }
         models::WorkerMessage::RewardOutcome(msg) => {
             info!(team_id = %msg.team_id, run_id = %msg.run_id, pr = msg.pr_number, "Scoring a closed pull request");
@@ -1045,6 +1053,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // Lessons kept from before placeholders were refused when
             // learned: removed once per install.
             passes::lesson_cleanup::run_once(&state).await;
+            // Team memory still in an older release's file: one small job
+            // for each repository, a few a tick.
+            memory::moving::sweep(&state).await;
             if let Err(e) = as_sweep(who::SWEEP_SKILLS, passes::skills::sweep(&state)).await {
                 error!("Skill repository sweep failed: {e:?}");
             }

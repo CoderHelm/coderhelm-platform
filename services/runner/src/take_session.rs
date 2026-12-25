@@ -36,7 +36,7 @@ use crate::handover::{self, Handed};
 use crate::screen::{Event, Screen};
 use crate::steer_cli::Talk;
 use crate::style::{self, Line, Paint, Tone};
-use crate::{claude, git, home, log, runs, view};
+use crate::{claude, git, home, log, runs, view, window};
 
 /// Where the person came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +145,7 @@ pub fn give_back(run_id: &str) -> Outcome {
 const NO_CLAUDE: &str =
     "Claude Code isn't installed on this computer. Get it at https://claude.com/claude-code.";
 
-fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
+fn session(run_id: &str, claude_first: bool, from: From) -> Outcome {
     let bin = claude::bin();
     if claude_first && bin.is_none() {
         return no(format!("{NO_CLAUDE} Nothing was taken over."));
@@ -154,11 +154,45 @@ fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
     let Some(_seat) = guard_soon(run_id) else {
         return no("This run is open in another terminal on this machine already.");
     };
+    // The run page and the notifications follow this window.
+    let mut shown = window::Seat::take(run_id);
+    let mut gone = false;
+    let out = seated(
+        run_id,
+        bin.as_deref(),
+        claude_first,
+        from,
+        &mut shown,
+        &mut gone,
+    );
+    // A window that was closed says nothing here: the background service
+    // tells the person that the run is still theirs.
+    if let Some(s) = shown.filter(|_| !gone) {
+        s.leave();
+    }
+    out
+}
+
+/// [`session`] with the run held. `gone`: the window went away before the
+/// person answered.
+fn seated(
+    run_id: &str,
+    bin: Option<&Path>,
+    mut claude_first: bool,
+    from: From,
+    shown: &mut Option<window::Seat>,
+    gone: &mut bool,
+) -> Outcome {
+    let mut show = |step: window::Step| {
+        if let Some(s) = shown.as_mut() {
+            s.step(step);
+        }
+    };
     let Ok((api, dev)) = handover::api() else {
         return Outcome::NotOpened("This machine isn't set up for CoderHelm.".into());
     };
     let entry = runs::find(&runs::list(), run_id).unwrap_or_default();
-    let here = handover::mine(run_id).filter(|h| {
+    let here = handover::with_me(&api, &dev, run_id).filter(|h| {
         // A round that began after it is what the person means now.
         Path::new(&h.worktree).is_dir() && !(works(&entry) && entry.started_at > h.at)
     });
@@ -193,7 +227,8 @@ fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
     loop {
         let mut unable = None;
         let ended = if std::mem::replace(&mut claude_first, true) {
-            let bin = bin.as_deref().ok_or_else(|| NO_CLAUDE.to_string());
+            show(window::Step::Claude);
+            let bin = bin.ok_or_else(|| NO_CLAUDE.to_string());
             bin.and_then(|b| attend(b, &mut h, &ask, from))
                 .unwrap_or_else(|why| {
                     unable = Some(Stuck::new(why));
@@ -211,6 +246,7 @@ fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
             return Outcome::GivenBack;
         }
         ask.clear();
+        show(window::Step::Asking);
         // Whose it is, and whether it can go back: asked, never taken again.
         let look = give::look(&h);
         let known = if look.files > 0 && look.stuck.is_none() {
@@ -225,6 +261,7 @@ fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
                 Choice::GiveBack => {
                     // While it is sent.
                     let say = |s: give::Step| println!("{}...", s.words());
+                    show(window::Step::Sending);
                     let done = loop {
                         let r = give::give(&api, &dev, &mut h, &sum.note(), true, &say);
                         match r {
@@ -237,7 +274,10 @@ fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
                             println!("{m}");
                             return Outcome::GivenBack;
                         }
-                        Err(s) => sum.failed(give::look(&h), s),
+                        Err(s) => {
+                            show(window::Step::Asking);
+                            sum.failed(give::look(&h), s);
+                        }
                     }
                 }
                 c => break c,
@@ -245,7 +285,10 @@ fn session(run_id: &str, mut claude_first: bool, from: From) -> Outcome {
         };
         match choice {
             Choice::Again => ask.clone_from(&sum.ask()),
-            _ => return kept(&h),
+            _ => {
+                *gone = sum.gone;
+                return kept(&h);
+            }
         }
     }
 }
@@ -354,6 +397,7 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
         match wait_copy(run_id, entry, &before) {
             Waited::Copy(mut h) => {
                 h.push_to = a.push_to;
+                h.taken_at = a.taken_at;
                 handover::save(&h);
                 return Ok(Got::Copy(h, news));
             }
@@ -748,6 +792,7 @@ fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
     let mine = |h: Handed| {
         let h = Handed {
             push_to: a.push_to.clone(),
+            taken_at: a.taken_at.clone(),
             round: if a.round == 0 { h.round } else { a.round },
             ..h
         };
@@ -1282,6 +1327,8 @@ struct Sum {
     at: usize,
     note: String,
     full: bool,
+    /// The window went away before an answer.
+    gone: bool,
 }
 
 fn count(n: usize, one: &str, many: &str) -> String {
@@ -1495,10 +1542,14 @@ fn summary(sum: &mut Sum) -> Choice {
         let over = lines.len().saturating_sub(h);
         lines.drain(..over);
         if !s.draw(&lines) {
+            sum.gone = true;
             return Choice::Keep;
         }
         let k = match s.wait(Duration::from_secs(60)) {
-            Event::Gone => return Choice::Keep,
+            Event::Gone => {
+                sum.gone = true;
+                return Choice::Keep;
+            }
             Event::Tick => continue,
             Event::Paste(t) => {
                 if sum.can {

@@ -326,6 +326,8 @@ pub fn can() -> Vec<String> {
     let mut v = vec![
         runner_api::handed::CAN_HAND_OVER.to_string(),
         runner_api::steer::CAN_STEER.to_string(),
+        runner_api::open_here::CAN_OPEN_CLAUDE.to_string(),
+        runner_api::open_here::CAN_GIVE_BACK_BY_BRANCH.to_string(),
     ];
     if cfg!(target_os = "macos") || std::env::var_os("CODERHELM_SETTINGS_OPENER").is_some() {
         v.push(runner_api::notify::CAN_OPEN_NOTIFY_SETTINGS.to_string());
@@ -409,6 +411,21 @@ fn daemon_run(once: bool) -> i32 {
         Ok(a) => Arc::new(a),
         Err(_) => return 1,
     };
+    // Windows with Claude, and the buttons on their notifications: looked
+    // after beside the poll, which may wait.
+    {
+        let (api, dev) = (api.clone(), cfg.device_id.clone());
+        crate::window::forget_gone();
+        std::thread::spawn(move || loop {
+            for run_id in crate::window::tend() {
+                let (api, dev) = (api.clone(), dev.clone());
+                std::thread::spawn(move || {
+                    crate::handover::give_back_from_dashboard(&api, &dev, &run_id)
+                });
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        });
+    }
     let runner_bin = std::env::current_exe().unwrap_or_else(|_| "coderhelm".into());
     // Rounds a crash or reboot left: their work goes up first, then they
     // finish (`checkpoint::salvage_all`).
@@ -457,7 +474,7 @@ fn daemon_run(once: bool) -> i32 {
     // When the person last opened this machine's page, as listed for, and
     // whether that listing is still to be made.
     let mut listed_for: i64 = 0;
-    let mut listed_answers = person.owner_answers;
+    let mut listed_answers = (person.owner_answers, person.shows_mcp);
     let mut look_now = false;
     let own_mcp_busy = std::sync::Arc::new(AtomicBool::new(false));
     // Nothing is listed before the server's first answer: until then the
@@ -586,6 +603,13 @@ fn daemon_run(once: bool) -> i32 {
             }
             notified_ready = Some(readiness.clone());
         }
+        // A yes to a server that came from the page is said here, once.
+        if !person.notify.quiet_now {
+            crate::own_mcp::tell_approvals(&|a| {
+                let (title, body) = crate::own_mcp::approval_words(a);
+                let _ = notify::show(&title, &body, "");
+            });
+        }
         let paused_here = home::pause_flag().exists();
         let low = person.pause_on_low_battery && battery_low();
         let paused = paused_here || person.paused || team.paused || low;
@@ -609,8 +633,9 @@ fn daemon_run(once: bool) -> i32 {
             own_mcp_at = None;
         }
         // Their defaults depend on what the server promises.
-        if person.owner_answers != listed_answers {
-            listed_answers = person.owner_answers;
+        let promised = (person.owner_answers, person.shows_mcp);
+        if promised != listed_answers {
+            listed_answers = promised;
             own_mcp_at = None;
         }
         if !team.own_setup.on {
@@ -632,20 +657,21 @@ fn daemon_run(once: bool) -> i32 {
             let safe = cfg.safe_env.clone();
             let policy = team.own_mcp.clone();
             let now = std::mem::take(&mut look_now);
-            let answers = person.owner_answers;
+            let (answers, shows) = (person.owner_answers, person.shows_mcp);
             let (choices, asked) = (person.mcp.clone(), fresh);
             let slot = own_mcp.clone();
             let busy = own_mcp_busy.clone();
             std::thread::spawn(move || {
                 let pc = home::PersonClaude::current();
                 if let Some(at) = asked {
-                    if let Err(e) = crate::own_mcp::record_unapproved(&pc, &clones, &choices, at) {
+                    if let Err(e) = crate::own_mcp::record_listed(&pc, &clones, &choices, at, shows)
+                    {
                         log::event("mcp_record_failed", &[("error", &e.to_string())]);
                     }
                 }
                 let mut inv = crate::own_mcp::inventory(&clones, &safe, &policy, now, answers);
                 let out = crate::own_mcp::left_out(&pc, &clones, &choices);
-                crate::own_mcp::mark(&mut inv, &out);
+                crate::own_mcp::mark(&mut inv, &out, shows);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(inv);
                 busy.store(false, Ordering::SeqCst);
             });
@@ -679,6 +705,9 @@ fn daemon_run(once: bool) -> i32 {
                 busy.store(false, Ordering::SeqCst);
             });
         }
+        let mut kept = crate::handover::waiting();
+        kept.truncate(10);
+        let copies = crate::window::copies(&kept);
         let req = PollRequest {
             protocol: PROTOCOL,
             runner_version: home::VERSION.into(),
@@ -704,7 +733,11 @@ fn daemon_run(once: bool) -> i32 {
                     interrupted: h.shared.interrupted.load(Ordering::SeqCst),
                 })
                 .collect(),
-            wait_secs: if held.is_empty() { LONG_POLL_SECS } else { 0 },
+            wait_secs: if held.is_empty() {
+                crate::window::poll_wait(&copies, LONG_POLL_SECS)
+            } else {
+                0
+            },
             acks: std::mem::take(&mut acks),
             desktop: {
                 // What macOS says now, read again every few minutes (and
@@ -718,11 +751,14 @@ fn daemon_run(once: bool) -> i32 {
             unchecked: crate::unknown::all(),
             suggestions: suggestions.clone(),
             can: can(),
-            handed: crate::handover::waiting()
-                .into_iter()
-                .take(10)
-                .map(|h| h.run_id)
-                .collect(),
+            handed: crate::handover::known_runs(|id| {
+                held.values().any(|h| h.shared.run_id == id)
+                    || crate::run::journal_path(id).exists()
+            })
+            .into_iter()
+            .take(10)
+            .collect(),
+            copies,
             projects: projects.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             notes: notes.clone(),
             folder_access: folder_access.clone(),
@@ -889,14 +925,24 @@ fn daemon_run(once: bool) -> i32 {
                     }
                 }
                 LeaseVerdict::Stop => h.shared.signal(Signal::Stop),
-                LeaseVerdict::HandedOver => h.shared.signal(Signal::HandedOver),
+                LeaseVerdict::HandedOver => {
+                    let link = links.get(&l.run_id).map_or("", |s| s);
+                    crate::window::remember_link(&l.run_id, link);
+                    h.shared.signal(Signal::HandedOver)
+                }
             }
+        }
+        // "Work on it in Claude Code" on the run page.
+        for ask in resp.open.iter().take(5) {
+            crate::window::asked(ask, person.open_window);
         }
         // Copies the person gave back on the run page.
         for run_id in resp.give_back.iter().take(5) {
             let (api, dev, run_id) = (api.clone(), cfg.device_id.clone(), run_id.clone());
+            crate::window::back_heard(&run_id);
             std::thread::spawn(move || {
-                crate::handover::give_back_from_dashboard(&api, &dev, &run_id)
+                crate::handover::give_back_from_dashboard(&api, &dev, &run_id);
+                crate::window::back_done(&run_id);
             });
         }
         // The first run may come with the first answer: what the person
@@ -905,11 +951,11 @@ fn daemon_run(once: bool) -> i32 {
         if !recorded && !resp.offers.is_empty() && team.own_mcp.on {
             recorded = true;
             let clones = crate::own_mcp::known_clones(&person.projects);
-            let choices = person.mcp.clone();
+            let (choices, shows) = (person.mcp.clone(), person.shows_mcp);
             let (done, wait) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let pc = home::PersonClaude::current();
-                let r = crate::own_mcp::record_unapproved(&pc, &clones, &choices, asked);
+                let r = crate::own_mcp::record_listed(&pc, &clones, &choices, asked, shows);
                 if let Err(e) = r {
                     log::event("mcp_record_failed", &[("error", &e.to_string())]);
                 }

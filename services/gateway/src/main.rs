@@ -2486,6 +2486,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::handed::give_back),
         )
         .route(
+            "/runs/:run_id/local/open",
+            post(routes::local_runs::open_here::open),
+        )
+        .route(
             "/pulls/review-brief",
             get(routes::local_runs::session::review_brief),
         )
