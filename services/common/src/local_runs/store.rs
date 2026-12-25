@@ -1164,6 +1164,96 @@ impl Tables {
         cond(q.send().await)
     }
 
+    /// The round that waits for `person` or is worked on their machine, and
+    /// how it is kept, for a write held to it ([`Self::person_takes`]).
+    pub async fn work_as_kept(
+        &self,
+        team: &str,
+        person: &str,
+        run: &str,
+    ) -> Result<Option<(Work, String)>, String> {
+        let r = self
+            .dynamo
+            .get_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{WORK_PREFIX}{person}#{run}")))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(err)?;
+        let kept = |i: &Item| Work::from_item(i).map(|w| (w, gs(i, "data")));
+        Ok(r.item().and_then(kept))
+    }
+
+    /// [`Self::take_over`] by the run's person: their rounds of the run go in
+    /// the same write, so a machine that claims one at that moment leaves
+    /// neither half. A round no machine claimed is named nowhere else, so
+    /// `sets` says which it was. `works`: each person whose round goes, with
+    /// how it was kept when it was read (`None`: there was none).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn person_takes(
+        &self,
+        team: &str,
+        run: &str,
+        seen: u64,
+        holder: &str,
+        now: i64,
+        sets: &[(&str, AttributeValue)],
+        works: &[(&str, Option<String>)],
+    ) -> Result<Write, String> {
+        use aws_sdk_dynamodb::types::{Delete, TransactWriteItem, Update};
+        let (expr, names, values) = set_parts(sets);
+        let first = if seen == 0 {
+            "attribute_exists(run_id) AND (attribute_not_exists(lease_epoch) OR lease_epoch = :seen)"
+        } else {
+            "lease_epoch = :seen"
+        };
+        let mut run_write = Update::builder()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression(format!(
+                "{expr}, lease_holder = :h, lease_until = :u ADD lease_epoch :one"
+            ))
+            .condition_expression(first)
+            .expression_attribute_values(":h", s(holder))
+            .expression_attribute_values(":u", n(now + runner_api::LEASE_SECS))
+            .expression_attribute_values(":one", n(1))
+            .expression_attribute_values(":seen", n(seen));
+        for (k, v) in names {
+            run_write = run_write.expression_attribute_names(k, v);
+        }
+        for (k, v) in values {
+            run_write = run_write.expression_attribute_values(k, v);
+        }
+        let run_write = run_write.build().map_err(err)?;
+        let mut q = self
+            .dynamo
+            .transact_write_items()
+            .transact_items(TransactWriteItem::builder().update(run_write).build());
+        for (person, kept) in works {
+            let gone = Delete::builder()
+                .table_name(&self.settings)
+                .key("pk", s(team))
+                .key("sk", s(&format!("{WORK_PREFIX}{person}#{run}")));
+            let gone = match kept {
+                Some(d) => gone
+                    .condition_expression("#d = :d")
+                    .expression_attribute_names("#d", "data")
+                    .expression_attribute_values(":d", s(d)),
+                None => gone.condition_expression("attribute_not_exists(pk)"),
+            };
+            let gone = gone.build().map_err(err)?;
+            q = q.transact_items(TransactWriteItem::builder().delete(gone).build());
+        }
+        match q.send().await {
+            // Another write had one of them at this moment.
+            Err(e) if format!("{e:?}").contains("TransactionConflict") => Ok(Write::Refused),
+            r => cond(r),
+        }
+    }
+
     // ── Progress ────────────────────────────────────────────────────────
 
     pub async fn put_event(

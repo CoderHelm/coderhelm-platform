@@ -39,6 +39,14 @@ const WORKING: [&str; 4] = [
     run_status::AWAITING_CI,
 ];
 
+/// Run statuses a person can have a run in: theirs after they took it over,
+/// or on its way back to CoderHelm.
+const WITH_PERSON: [&str; 3] = [
+    run_status::NEEDS_INPUT,
+    run_status::RUNNING,
+    run_status::AWAITING_CI,
+];
+
 /// An earlier run that opened the pull request, as its record says now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Holder {
@@ -172,11 +180,7 @@ async fn open_in_several(
 ) -> Result<Vec<common::local_runs::store::RunRecord>, String> {
     let url = format!("https://github.com/{repo}/pull/{number}");
     let mut runs = Vec::new();
-    for status in [
-        run_status::NEEDS_INPUT,
-        run_status::RUNNING,
-        run_status::AWAITING_CI,
-    ] {
+    for status in WITH_PERSON {
         let (url, team) = (url.as_str(), team_id);
         let items = super::team_runs::read_all(|start| async move {
             state

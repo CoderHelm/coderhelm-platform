@@ -604,7 +604,12 @@ pub(crate) async fn route_round(
     )
     .await
     {
-        // The person took the run over while the round was made.
+        // The person took the run over while the round was made. Taken with
+        // this round, the run has its message already.
+        let rec = t.run_local(team, run_id).await.ok().flatten();
+        if rec.is_some_and(|r| r.state == Some(LocalState::TakenOver) && r.round == round) {
+            return Routed::Busy;
+        }
         if held(state, team, run_id, again).await {
             return Routed::Busy;
         }
@@ -888,7 +893,21 @@ async fn tell_waiting(
         let text = "Somebody on the team is working on this themselves right now. CoderHelm looks at your comment when they give it back.";
         let say = common::conversation::Say::reply("taken-over", text, Vec::new());
         let (owner, repo) = (&m.repo_owner, &m.repo_name);
-        crate::passes::conversation::github(&github, owner, repo, m.pr_number, say).await
+        let replier = crate::passes::conversation::Replier::new(state, team);
+        let facts = common::reply_compose::Facts::default()
+            .github_pr(&format!("{owner}/{repo}"), m.pr_number, "", "open")
+            .decision(text)
+            .as_written();
+        Box::pin(crate::passes::conversation::reply_github(
+            &replier,
+            &github,
+            owner,
+            repo,
+            m.pr_number,
+            say,
+            &facts,
+        ))
+        .await
     };
     if let Err(e) = said.await {
         warn!(run_id, error = %e, "Local runs: the commenter wasn't told who has the run");

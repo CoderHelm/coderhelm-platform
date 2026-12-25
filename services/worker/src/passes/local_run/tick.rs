@@ -20,7 +20,7 @@ use common::local_runs::store::{action, state_str, RunRecord, Tables, Work, Writ
 use common::local_runs::{LandMessage, Tick, TickMessage};
 use tracing::{info, warn};
 
-use super::{now, s, tables};
+use super::{n, now, s, tables};
 use crate::models::TicketMessage;
 use crate::WorkerState;
 
@@ -331,6 +331,12 @@ pub(crate) async fn to_cloud(
     // with it.
     if kind != RoundKind::Plan && !is_fix(kind) {
         sets.push(("local_trust", s("")));
+    }
+    // A round no machine claimed is named only where it waits: the run says
+    // which one the cloud has, or its message would not be found.
+    if let Some(w) = &work {
+        sets.push(("local_round", n(w.round)));
+        sets.push(("local_round_kind", s(kind.as_str())));
     }
     match t
         .take_over(team, run_id, rec.lease.epoch, &holder, now(), &sets)
