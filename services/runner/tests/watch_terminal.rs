@@ -465,6 +465,12 @@ impl Tty {
         self.until(words, |t| t.text().contains(words))
     }
 
+    /// The same on the list, which takes keys then. The words can be on the
+    /// plain screen a moment before.
+    fn list_says(&self, words: &str) -> Term {
+        self.until(words, |t| t.alternate && t.text().contains(words))
+    }
+
     fn press(&mut self, keys: &str) {
         self.at.write_all(keys.as_bytes()).unwrap();
         // Escape alone is told from an arrow by what follows it.

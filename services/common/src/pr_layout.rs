@@ -701,11 +701,15 @@ mod tests {
                      this one.\n<!-- coderhelm:stack-hold -->\n<!-- /coderhelm:stack -->";
         let out = layout(&format!("{}\n\n{stack}", body()));
         assert!(out.contains(stack), "{out}");
-        // One line that begins with a number is text too.
+        assert!(visible(&out).contains("#42 first, then this one."), "{out}");
+        assert_eq!(layout(&out), out);
+    }
+
+    #[test]
+    fn one_line_that_begins_with_a_number_is_text() {
         let stack = "<!-- coderhelm:stack -->\n#42 goes first.\n<!-- /coderhelm:stack -->";
         let out = layout(&format!("{}\n\n{stack}", body()));
         assert!(out.contains(stack), "{out}");
-        assert!(visible(&out).contains("#42 first, then this one."), "{out}");
         assert_eq!(layout(&out), out);
     }
 
