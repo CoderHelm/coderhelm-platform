@@ -769,6 +769,26 @@ impl Hold {
     }
 }
 
+impl Hold {
+    /// Just before a push: the landing is still this worker's. A person who
+    /// took the run over meanwhile has its branch.
+    async fn still_here(&self, t: &Tables, m: &LandMessage) -> Result<(), String> {
+        let ask = || t.renew(&m.team_id, &m.run_id, LAND_HOLDER, self.epoch, now());
+        let mut mine = ask().await;
+        for secs in TRY_AGAIN_SECS {
+            if mine.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            mine = ask().await;
+        }
+        match mine? {
+            Write::Done => Ok(()),
+            Write::Refused => Err("the landing moved on".into()),
+        }
+    }
+}
+
 /// Runs the checks on `at` in `ticket`'s repository, or takes what they found
 /// before. Red is an error, and is never kept.
 #[allow(clippy::too_many_arguments)]
@@ -1008,6 +1028,13 @@ pub(crate) async fn run(state: &WorkerState, mut m: LandMessage) -> Result<(), B
     }
     if first.is_some() {
         check_there::settled(&t, team, run_id, m.round).await;
+    }
+    if landed.is_ok() {
+        // What came while the work was on its way.
+        if let Err(e) = t.landed_after_all(team, run_id).await {
+            warn!(run_id, error = %e, "Local runs: the run still says its round didn't finish");
+        }
+        super::fix_route::release_or_later(state, team, run_id, m.round).await;
     }
     if let Err(why) = landed {
         warn!(run_id, why = %why, "Local runs: the round didn't land; the cloud goes on");
@@ -1250,6 +1277,7 @@ async fn land(
             let there = hold.again
                 && same_there(&github, (&owner, &repo, &pr_branch), &sha, &changed).await;
             if !there {
+                hold.still_here(t, m).await?;
                 let on = (owner.as_str(), repo.as_str(), wip.as_str());
                 put_on_branch(&github, on, &sha, Earlier::All, &changed).await?;
             }
@@ -1269,6 +1297,7 @@ async fn land(
                     files: changed.len(),
                 }
             } else {
+                hold.still_here(t, m).await?;
                 crate::passes::round::land(&pr, &wip, &brief.base_sha, &message).await
             };
             match landed {
@@ -1340,6 +1369,7 @@ async fn land(
             let offered = read_text(state, team, run_id, super::hand_off::OFFERED_HEAD).await?;
             let on = (owner.as_str(), repo.as_str(), branch.as_str());
             let earlier = Earlier::UpTo(&offered);
+            hold.still_here(t, m).await?;
             let put = put_on_branch(&github, on, &sha, earlier, &changed).await?;
             if let Some(at) = put.unchecked(&sha) {
                 kept = None;
@@ -1489,6 +1519,7 @@ async fn land_merge(
         false => false,
     };
     if !merged {
+        hold.still_here(t, m).await?;
         settle_merge(
             state,
             ticket,
@@ -1680,6 +1711,7 @@ async fn land_parts(
                     .map_err(|why| format!("{}: {why}", l.repo))?
             }
         };
+        hold.still_here(t, m).await?;
         let put = put_on_branch(github, on, &sha, Earlier::UpTo(&l.head), &changed)
             .await
             .map_err(|e| format!("in {}, {e}", l.repo))?;

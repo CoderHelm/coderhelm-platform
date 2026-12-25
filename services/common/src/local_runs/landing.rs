@@ -73,6 +73,21 @@ pub fn done() -> Vec<(&'static str, AttributeValue)> {
     ]
 }
 
+/// How often the sweep sends one, and how long it waits after each
+/// (`LANDING_MAX_SENDS`, `LANDING_QUIET_SECONDS` there).
+pub const MOST_SENDS: u32 = 5;
+pub const QUIET_SECS: i64 = 10 * 60;
+/// How often the sweep sends it after that while a comment waits for it: an
+/// hour later, then a day apart (`LANDING_SLOW_SECONDS` there).
+pub const SLOW_SENDS: u32 = 4;
+
+/// Whether a machine's finished work is still on its way to its branch, so
+/// that a new round would take its place.
+pub fn on_its_way(rec: &RunRecord) -> bool {
+    let ours = |m: &LandMessage| of_this_round(rec, m);
+    rec.executor == Executor::Local && !over(&rec.status) && rec.landing.as_ref().is_some_and(ours)
+}
+
 /// What to do with a landing that arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pickup {
@@ -160,6 +175,16 @@ mod tests {
             landing: Some(message()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_sweep_has_the_same_limits() {
+        let sweep = include_str!("../../../../lambda/stuck-run-cleanup/handler.py");
+        assert!(sweep.contains(&format!("LANDING_MAX_SENDS = {MOST_SENDS}\n")));
+        assert!(sweep.contains("LANDING_QUIET_SECONDS = 10 * 60\n"));
+        assert_eq!(QUIET_SECS, 600);
+        assert!(sweep.contains("LANDING_SLOW_SECONDS = [3600, 86400, 86400, 86400]\n"));
+        assert_eq!(SLOW_SENDS, 4);
     }
 
     #[test]

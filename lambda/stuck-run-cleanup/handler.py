@@ -553,6 +553,9 @@ def _epoch(value):
 # renews its lease, and one sent twice lands once (`local_runs::landing`).
 LANDING_QUIET_SECONDS = 10 * 60
 LANDING_MAX_SENDS = 5
+# While somebody's comment waits for it, it is sent some more after that: this
+# long after the one before.
+LANDING_SLOW_SECONDS = [3600, 86400, 86400, 86400]
 
 
 def pending_landing(run):
@@ -584,7 +587,8 @@ def pending_landing(run):
 def land_again(runs_table, run, now):
     """True while the run's finished work is still being landed; sends the
     landing again when it went quiet. False once that was tried enough: the
-    run then ends as any stuck one, and its Retry lands the work."""
+    run then ends as any stuck one, and its Retry lands the work. While a
+    comment waits for it, it is still sent now and then."""
     landing = pending_landing(run)
     if landing is None:
         return False
@@ -597,7 +601,13 @@ def land_again(runs_table, run, now):
     if ts < last + LANDING_QUIET_SECONDS:
         return True
     if _epoch(run.get("local_landing_sends")) >= LANDING_MAX_SENDS or not TICKET_QUEUE_URL:
+        keep_trying(runs_table, run, landing, ts, last)
         return False
+    send_landing(runs_table, run, landing, ts)
+    return True
+
+
+def send_landing(runs_table, run, landing, ts):
     try:
         runs_table.update_item(
             Key={"team_id": run["team_id"], "run_id": run["run_id"]},
@@ -619,12 +629,50 @@ def land_again(runs_table, run, now):
         logger.info(f"Run {run['run_id']}: its landing moved on")
     except Exception as e:
         logger.error(f"Landing of {run['run_id']} not sent again: {e}")
-    return True
+
+
+def keep_trying(runs_table, run, landing, ts, last):
+    """Comments wait for work that isn't on its branch: it is sent again after
+    an hour, then a day apart, and the worker tells who wrote them
+    (`fix_route::tell_not_landed`). After that it needs a person."""
+    waits = run.get("local_follow_next") or "[]"
+    if waits == "[]" or not TICKET_QUEUE_URL:
+        return
+    slow = _epoch(run.get("local_landing_sends")) - LANDING_MAX_SENDS
+    over = slow >= len(LANDING_SLOW_SECONDS)
+    if not over and ts >= last + LANDING_SLOW_SECONDS[slow]:
+        send_landing(runs_table, run, landing, ts)
+        return
+    key = landing["upload_key"]
+    told = run.get("local_told_landing") or ""
+    if told == f"{key}#over" or (told == key and not over):
+        return
+    # A run that still counts as working has no button to name yet; and what
+    # nobody could be told in a day isn't asked for any more.
+    if run.get("status") == SWEPT_STATUSES[0] or ts >= last + 86400:
+        return
+    if not a_person_waits(waits):
+        return
+    try:
+        _send_given_back(run)
+    except Exception as e:
+        logger.error(f"Run {run['run_id']}: who waits for its work wasn't told: {e}")
+
+
+def a_person_waits(waits):
+    """Whether one of the kept messages is a person's comment: only they are
+    answered."""
+    try:
+        by = [(n.get("message") or {}).get("trigger_author") for n in json.loads(waits)]
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return any(b and not b.endswith("[bot]") for b in by)
 
 
 def leave_to_retry(runs_table, run, now):
-    """A completed run whose finished fix round never landed says so: its
-    page then offers Retry, which lands the work."""
+    """A run that is completed or waits for a person, and whose finished
+    round never landed, says so: its page then offers Retry, which lands the
+    work."""
     if run.get(INCOMPLETE_FIELD):
         return
     try:
@@ -635,7 +683,7 @@ def leave_to_retry(runs_table, run, now):
             ExpressionAttributeNames={"#s": "status", "#inc": INCOMPLETE_FIELD},
             ExpressionAttributeValues={
                 ":inc": incomplete_record(run, last_known_pass(run), now.isoformat()),
-                ":status": COMPLETED,
+                ":status": run["status"],
                 ":landing": run["local_landing"],
             },
         )
@@ -1010,6 +1058,7 @@ def handler(event, context):
             "executor, local_state, lease_until, local_fallback_at, "
             "local_round, local_landing, local_landing_sends, local_landing_sent_at, "
             "local_landing_epoch, lease_epoch, round_incomplete, "
+            "local_follow_next, local_told_landing, "
             "local_given_branch, local_given_sent_at, local_given_sends, "
             + ", ".join(WAIT_FIELDS)
         ),
@@ -1032,6 +1081,13 @@ def handler(event, context):
                 if pending_landing(item) and not land_again(runs_table, item, now):
                     leave_to_retry(runs_table, item, now)
                 continue
+            if status == NEEDS_INPUT and pending_landing(item):
+                if land_again(runs_table, item, now):
+                    continue
+                leave_to_retry(runs_table, item, now)
+                # Its person is still reminded, but a question's default
+                # would start work in the place of the finished work.
+                item = {k: v for k, v in item.items() if k != "ask_deadline"}
             if status == NEEDS_INPUT:
                 # Waiting on a person: never failed or completed here, only
                 # named when it names nothing, and reminded once.

@@ -420,6 +420,69 @@ class Landing(unittest.TestCase):
         self.sweep_one(status="completed", local_landing="")
         self.assertEqual(self.updates, [])
 
+    def test_a_run_that_waits_for_a_person_is_landed_or_left_to_retry(self):
+        waits = {"status": "needs_input", "pr_number": 7, "waiting_on": '{"action": "Answer"}'}
+        sent, _ = self.sweep_one(**waits)
+        self.assertEqual(sent, [{**self.LANDING, "type": "LocalLand"}])
+        sent, failed = self.sweep_one(
+            **waits, local_landing_sent_at=self.ago(60),
+            local_landing_sends=sweep.LANDING_MAX_SENDS,
+        )
+        self.assertEqual(failed, [])
+        self.assertNotIn("LocalLand", [m["type"] for m in sent])
+        values = self.updates[0]["ExpressionAttributeValues"]
+        self.assertEqual((":inc" in values, values[":status"]), (True, "needs_input"))
+        # Its person has it: nothing lands.
+        sent, _ = self.sweep_one(**waits, local_state="taken_over", lease_epoch=5)
+        self.assertEqual(sent, [])
+
+    def waits(self, by="sam", **more):
+        import json
+
+        said = [{"ids": ["4"], "message": {"type": "feedback", "trigger_author": by}}]
+        return {
+            "status": "completed", "pr_number": 7, "round_incomplete": {"kind": "ci_fix"},
+            "local_landing_sent_at": self.ago(30),
+            "local_landing_sends": sweep.LANDING_MAX_SENDS,
+            "local_follow_next": json.dumps(said), **more,
+        }
+
+    def test_who_waits_for_work_that_never_landed_is_told_once(self):
+        key = self.LANDING["upload_key"]
+        over = sweep.LANDING_MAX_SENDS + len(sweep.LANDING_SLOW_SECONDS)
+        for tells, more in (
+            (True, {}),
+            (False, {"local_told_landing": key}),
+            (False, {"local_follow_next": "[]"}),
+            (False, {"by": "checks[bot]"}),
+            # It ends as completed first, and is told then.
+            (False, {"status": "running"}),
+            # Nothing is left to try: once more.
+            (True, {"local_landing_sends": over, "local_told_landing": key}),
+            (False, {"local_landing_sends": over, "local_told_landing": f"{key}#over"}),
+            (False, {"local_landing_sends": over, "local_landing_sent_at": self.ago(2000)}),
+        ):
+            sent, _ = self.sweep_one(**self.waits(**more))
+            told = [{"what": "given_back"}] if tells else []
+            self.assertEqual([m.get("tick") for m in sent], told, more)
+
+    def test_finished_work_a_comment_waits_for_is_sent_for_days(self):
+        sends = sweep.LANDING_MAX_SENDS
+        for minutes in (60, 1440, 1440, 1440):
+            for ago, goes in ((minutes - 5, False), (minutes + 1, True)):
+                sent, _ = self.sweep_one(**self.waits(
+                    local_landing_sends=sends, local_landing_sent_at=self.ago(ago),
+                    local_told_landing=self.LANDING["upload_key"],
+                ))
+                land = [{**self.LANDING, "type": "LocalLand"}] if goes else []
+                self.assertEqual(sent, land, (sends, ago))
+            sends += 1
+        # After about three days it needs a person; and with nobody waiting
+        # it is left to Retry at once.
+        for more in ({"local_landing_sends": sends}, {"local_follow_next": ""}):
+            sent, _ = self.sweep_one(**self.waits(**{"local_landing_sent_at": self.ago(9000), **more}))
+            self.assertEqual(sent, [], more)
+
     def test_a_run_that_waited_for_ci_offers_retry_for_its_landing(self):
         import datetime as dt
 

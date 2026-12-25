@@ -753,11 +753,19 @@ async fn retry_lands_the_machines_finished_work() {
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["type"], "LocalLand", "it starts over: {sent:?}");
 
-    // A fix round of a run that is done otherwise.
-    let sets = [("status", s("completed")), ("executor", s("local"))];
-    t.set_run(TEAM, "RUNL1", &sets).await.unwrap();
-    let again = press().await;
-    assert!(again.is_ok(), "{:?}", again.err());
+    // A fix round of a run that is done otherwise, or that waits for a person.
+    for status in ["completed", "needs_input"] {
+        let sets = [("status", s(status)), ("executor", s("local"))];
+        t.set_run(TEAM, "RUNL1", &sets).await.unwrap();
+        let before = f.store.sent().len();
+        let again = press().await;
+        assert!(again.is_ok(), "{status}: {:?}", again.err());
+        let sent = f.store.sent()[before..].to_vec();
+        assert!(
+            sent.len() == 1 && sent[0].contains("LocalLand"),
+            "{status}: {sent:?}"
+        );
+    }
 
     // Never while a person has the run, or once it moved on without it.
     let sent = f.store.sent().len();

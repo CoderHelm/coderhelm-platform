@@ -73,6 +73,8 @@ pub(crate) struct Git {
     pub refuses: Option<&'static str>,
     /// The same, for the next such request only.
     pub refuses_once: Option<&'static str>,
+    /// Done once, before the next change to a path that ends so.
+    pub meanwhile: Option<(String, Box<dyn FnOnce() + Send>)>,
     /// What the public npm registry publishes: `zod/3.0.0` and its hash.
     pub published: BTreeMap<&'static str, &'static str>,
 }
@@ -103,6 +105,7 @@ impl Git {
             unknown: vec![],
             refuses: None,
             refuses_once: None,
+            meanwhile: None,
             published: BTreeMap::new(),
         };
         let mut files = Files::new();
@@ -440,6 +443,10 @@ impl Git {
             if path.starts_with("/repos/fernway/mail") {
                 return mail.answer(method, path, body);
             }
+        }
+        let now = |(p, _): &mut (String, _)| method != "GET" && path.ends_with(p.as_str());
+        if let Some((_, happens)) = self.meanwhile.take_if(now) {
+            happens();
         }
         let once = self.refuses_once.take_if(|r| path.ends_with(*r));
         if once.is_some() || self.refuses.is_some_and(|r| path.ends_with(r)) {

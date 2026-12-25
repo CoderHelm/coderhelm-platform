@@ -3173,8 +3173,10 @@ fn landing_to_retry(
     status: &str,
 ) -> Option<common::local_runs::LandMessage> {
     let rec = common::local_runs::store::RunRecord::from_item(item);
-    // A fix round lands on a run that is done otherwise.
-    let ended = [common::run_status::FAILED, common::run_status::COMPLETED].contains(&status);
+    // A fix round lands on a run that is done otherwise, or that waits for
+    // a person.
+    use common::run_status::{COMPLETED, FAILED, NEEDS_INPUT};
+    let ended = [FAILED, COMPLETED, NEEDS_INPUT].contains(&status);
     let theirs = rec.state == Some(common::local_runs::api::machines::LocalState::TakenOver);
     // On its way to its branch, or to the cloud with the run.
     let moving = rec.executor == common::local_runs::api::machines::Executor::Cloud;
