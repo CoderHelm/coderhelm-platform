@@ -13694,6 +13694,11 @@
             "description": "What CoderHelm does with it, in a word or two.",
             "default": ""
           },
+          "instead": {
+            "type": "string",
+            "description": "CoderHelm's run of it can't be taken over by the person: what they\ncan do instead, in a sentence. Empty when it can.",
+            "default": ""
+          },
           "who": {
             "type": "string",
             "description": "Who has it.",
@@ -13736,7 +13741,6 @@
           "with_you",
           "with_someone",
           "coder_helm",
-          "waiting",
           "needs_answer",
           "pull_request",
           "done",
