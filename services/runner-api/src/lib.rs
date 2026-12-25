@@ -59,6 +59,7 @@ pub mod enrol;
 pub mod evidence;
 pub mod handed;
 pub mod machines;
+pub mod mcp_shown;
 pub mod notify;
 pub mod open_here;
 pub mod own_mcp;

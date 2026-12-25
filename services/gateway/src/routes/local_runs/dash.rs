@@ -291,6 +291,15 @@ pub fn verdict_of(
     })
 }
 
+/// What a server would start is for the machine's own person, signed in as
+/// themselves.
+fn hide_shown(machines: &mut [Machine]) {
+    for inv in machines.iter_mut().filter_map(|m| m.own_mcp.as_mut()) {
+        inv.approved.clear();
+        inv.servers.iter_mut().for_each(|s| s.shown = None);
+    }
+}
+
 async fn machines_of(
     state: &AppState,
     team: &str,
@@ -662,10 +671,13 @@ pub async fn me(State(state): State<Shared>, Extension(claims): Extension<Claims
         Ok(s) => s,
         Err(e) => return unavailable("Person settings not read", e),
     };
-    let machines = match machines_of(&state, &claims.team_id, Some(&claims.sub)).await {
+    let mut machines = match machines_of(&state, &claims.team_id, Some(&claims.sub)).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if claims.api_key.is_some() || claims.support_view.is_some() {
+        hide_shown(&mut machines);
+    }
     let works = t
         .works(&claims.team_id, &claims.sub)
         .await
@@ -950,6 +962,7 @@ pub async fn save_settings(
         || !set.projects.is_empty()
         || !set.plan_folder.is_empty()
         || !set.team_work.is_empty()
+        || !set.mcp.is_empty()
     {
         // A failed read would clear every machine's choices on save.
         let devices = match tables(&state).devices(&claims.team_id).await {
@@ -969,6 +982,7 @@ pub async fn save_settings(
         set.projects.retain(|k, _| mine.contains(k));
         set.plan_folder.retain(|k, _| mine.contains(k));
         set.team_work.retain(|k, _| mine.contains(k));
+        set.mcp.retain(|k, _| mine.contains(k));
     }
     let expect = if_match(&headers).unwrap_or(set.version);
     let t = tables(&state);

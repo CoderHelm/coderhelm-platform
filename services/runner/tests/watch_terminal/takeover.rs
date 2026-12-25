@@ -64,7 +64,7 @@ fn fern(name: &str, does: &str) -> Fern {
 fn fern_with(name: &str, does: &str, more: Value) -> Fern {
     // The answer to taking it over, and to asking whose it is.
     let takeover = json!({
-        "whose": "yours", "round": 1,
+        "whose": "yours", "round": 1, "taken_at": "2026-12-24T15:00:00Z",
         "run_id": "r1", "ticket": "FERN-128", "repo": REPO, "branch": BRANCH,
         "push_to": BRANCH, "was_writing": false, "copy_on": "", "message": "Priya took over."
     });
@@ -833,6 +833,9 @@ fn a_run_opened_again_is_back_with_the_same_copy() {
     t.shows("FERN-128 stays yours");
     t.press("q");
     t.ends();
+    ended();
+    let mut t = f.open(&["takeover", "FERN-128", "--no-open"]);
+    has(&t.ends(), "FERN-128 is yours. Its copy is at");
     ended();
     let mut t = f.open(&["takeover", "FERN-128"]);
     t.shows("> Give it back");

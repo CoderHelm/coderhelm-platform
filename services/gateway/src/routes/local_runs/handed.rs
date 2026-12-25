@@ -24,7 +24,6 @@
 use std::collections::{BTreeSet, HashMap};
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -102,14 +101,14 @@ pub async fn runner_takeover(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path(run_id): Path<String>,
-    body: Bytes,
+    body: Option<Json<TakeoverPost>>,
 ) -> Response {
     let c = match caller(&state, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
     // Runners from before the body send none.
-    let post: TakeoverPost = serde_json::from_slice(&body).unwrap_or_default();
+    let post = body.map(|Json(b)| b).unwrap_or_default();
     super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     let on = super::session::On {
         device: Some(&c.device.device_id),
@@ -146,10 +145,11 @@ pub async fn runner_whose(
         Err(e) => return unavailable("Run not read", e),
     };
     let rec = RunRecord::from_item(&item);
-    let by = item
-        .get("local_taken_over_by")
-        .and_then(|v| v.as_s().ok())
-        .map_or("", |v| v.as_str());
+    let text = |k: &str| {
+        let v = item.get(k).and_then(|v| v.as_s().ok());
+        v.map_or("", |v| v.as_str())
+    };
+    let by = text("local_taken_over_by");
     let mine = by == c.device.person_id;
     let taken = rec.state == Some(LocalState::TakenOver);
     let (whose, message) = if over(&rec.status) {
@@ -171,6 +171,9 @@ pub async fn runner_whose(
         message: message.into(),
         ..Default::default()
     };
+    if mine && matches!(whose, "yours" | "ended") {
+        answer.taken_at = text("local_taken_over_at").into();
+    }
     if whose == "yours" {
         let device = Some(c.device.device_id.as_str());
         (answer.push_to, answer.no_push) =
@@ -832,28 +835,45 @@ pub async fn give_back(
 
 /// The runs among `handed` (the copies a machine keeps) the person gave
 /// back on the run page: the poll's `give_back`. Each request is told once,
-/// so a machine that can't answer it isn't asked at every poll.
+/// so a machine that can't answer it isn't asked at every poll. Leaves in
+/// `handed` the runs that can still be given back to this machine: the poll
+/// looks at the others only once.
 pub async fn asked_back(
     state: &AppState,
     team: &str,
     device: &str,
-    handed: &[String],
+    handed: &mut Vec<String>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    for run in handed.iter().take(10) {
-        let at = field(state, team, run, "local_give_back_at").await;
-        if at.is_empty() || field(state, team, run, "local_handed_device").await != device {
+    let mut left = Vec::new();
+    for run in handed.drain(..).take(10) {
+        let Ok(item) = item(state, team, &run).await else {
+            left.push(run);
+            continue;
+        };
+        let text = |k: &str| item.get(k).and_then(|v| v.as_s().ok().cloned());
+        if text("local_handed_device").as_deref() != Some(device) {
             continue;
         }
-        let told = [
-            ("local_give_back_at", s("")),
-            (ASKED, s(&at)),
-            (TOLD, s(&chrono::Utc::now().to_rfc3339())),
-        ];
-        match tables(state).set_run(team, run, &told).await {
-            Ok(()) => out.push(run.clone()),
-            Err(e) => tracing::warn!(run, error = %e, "A give-back's request wasn't kept as told"),
+        let at = text("local_give_back_at").unwrap_or_default();
+        if !at.is_empty() {
+            let told = [
+                ("local_give_back_at", s("")),
+                (ASKED, s(&at)),
+                (TOLD, s(&chrono::Utc::now().to_rfc3339())),
+            ];
+            match tables(state).set_run(team, &run, &told).await {
+                Ok(()) => out.push(run.clone()),
+                Err(e) => {
+                    tracing::warn!(run, error = %e, "A give-back's request wasn't kept as told")
+                }
+            }
+        }
+        let rec = RunRecord::from_item(&item);
+        if rec.state == Some(LocalState::TakenOver) && !over(&rec.status) {
+            left.push(run);
         }
     }
+    *handed = left;
     out
 }

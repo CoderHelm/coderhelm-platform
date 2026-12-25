@@ -391,8 +391,9 @@ fn the_sweep_never_reviews_another_builds_held_merge_after_a_deploy() {
     let records = incident_records();
     // Nothing failed: it is the build that makes it due, at once.
     assert_eq!(review_sweep::stuck(&records, None, MERGED, now), None);
-    assert_eq!(review_sweep::again(&records, None, MERGED, now), None);
-    let claim = review_sweep::sweep_claim("acme/console", 42, MERGED, review_sweep::OLDER_BUILD);
+    assert_eq!(review_sweep::again(&records, None, MERGED, now, true), None);
+    let claim =
+        review_sweep::sweep_claim("acme/console", 42, MERGED, review_sweep::OLDER_BUILD, "");
     assert!(
         claim.ends_with(&format!("#build{REVIEWER_BUILD}")),
         "{claim}"
@@ -409,7 +410,7 @@ fn the_sweep_never_reviews_another_builds_held_merge_after_a_deploy() {
             REVIEWER_BUILD,
         ),
     );
-    assert_eq!(review_sweep::again(&fresh, None, MERGED, now), None);
+    assert_eq!(review_sweep::again(&fresh, None, MERGED, now, true), None);
     // An approval by an other build holds nothing: not swept.
     // A few per team per sweep; a review that didn't finish is never held back.
     assert!((0..review_sweep::STALE_PER_TEAM)
@@ -423,7 +424,7 @@ fn the_sweep_never_reviews_another_builds_held_merge_after_a_deploy() {
         99
     ));
     let approved = vec![rec(FULL, "APPROVE", "APPROVE", "2026-03-02T23:06:52Z", "")];
-    assert_eq!(review_sweep::again(&approved, None, FULL, now), None);
+    assert_eq!(review_sweep::again(&approved, None, FULL, now, true), None);
 }
 
 #[test]
@@ -439,7 +440,7 @@ fn the_pipeline_calls_each_rule_where_it_decides() {
     assert!(review.contains("Changed::Reviewer"));
     assert!(review.contains("super::review_build::carried_build(&carry.origin.build)"));
     let sweep = include_str!("../review_sweep.rs");
-    assert!(sweep.contains("again(&records, note.as_ref(), head, now)"));
+    assert!(sweep.contains("again(&records, note.as_ref(), head, now, room)"));
     assert!(sweep.contains("msg.full_review = true"));
     assert!(sweep.contains("if !may_send(why, *stale_sent)"));
     // The stamp is made at build time from the reviewer's sources.

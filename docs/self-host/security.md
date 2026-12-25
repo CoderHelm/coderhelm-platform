@@ -231,6 +231,16 @@ Run it again if it stops part way. Afterwards `selfhost/check-access.mjs` should
 
 A hardened install can roll back only to releases that know the boundary. A release from before hardening would remove the boundary from CoderHelm's roles, which the boundary forbids. **Roll back** refuses such a release, and an automatic rollback after an unhealthy update stops instead of trying. Going back that far needs an admin: deploy the older release with administrator credentials, knowing it puts back the old way of deploying.
 
+### Rolling back and team memory
+
+Each repository's team memory is one file in the data bucket, `<team>/teams/<owner>/<repo>/memory-v2.tar.gz`. Older releases read and write `memory.tar.gz` beside it. CoderHelm moves each one over by itself after the update, checks that every learning is the same, and leaves the older file as it was. If one can't be moved, runs and the Memory page still read it, but it can't be changed and what runs learn isn't kept. CoderHelm tries it again every day.
+
+- **Rolling back within 30 days:** the older release has every learning from before the move, and what you deleted or edited since stays deleted or edited. What was learned since the move waits in the new file.
+- **Updating again:** what the older release learned, edited or deleted is taken over into the new file.
+- **After 30 days** the older file is deleted, and the bucket keeps that version for another 30 days. An older release then starts with an empty memory. The new file isn't touched, and both are joined when you update again.
+
+To delete a team's memory by hand, delete both files.
+
 ## Supply chain
 
 Releases are built by GitHub Actions from a tag on `main` and signed keylessly (Sigstore) with build provenance attestations. The updater's release check, and the command line, check two things. The release's tag must be on `main`, and signed with a CoderHelm maintainer key pinned in the code or attested by CoderHelm's automatic release workflow on `main` for that exact tag and commit. The signature must be made by exactly CoderHelm's release workflow, on that tag and from the commit the tag points to. Anything else is refused, including older releases you never ran. For Launch Stack you check `coderhelm.json` yourself, and the install checks every other file against it ([How a release is verified](#how-a-release-is-verified)). [How updates are kept safe](./updates-security.md) has the details and the commands. You can also deploy from source (`--source`) after reviewing the code.
@@ -369,6 +379,7 @@ API Gateway authorizes nothing on these routes (Security Hub APIGateway.8 still 
 | `POST /integrations/jira/forge-register` | The Jira app registers its links; its secret is in the body and the gateway checks it against the team's Jira setup. |
 | `POST /webhooks/jira/{proxy+}` | Jira's webhooks: the secret token in the address is the credential, and a signature is sent only when the team set a webhook secret, so no header can be required. |
 | `POST /webhooks/jira` | The Jira app's events: what identifies the team is in the body, checked against the team's Jira setup. |
+| `POST /webhooks/jira-link` | A person linking their Jira account from the Jira app: the site's secret and the person's one-time code are in the body, and the gateway checks both. |
 | `POST /webhooks/knowledge/{proxy+}` | Knowledge sources: the secret token in the address is the credential; Notion's first verification request carries no signature, so no header can be required. |
 | `GET /webhooks/relay/proof` | CoderHelm's hosted side asks the install to prove it holds its relay key; the answer is the proof, so the question needs no credential. |
 | `GET, POST, PUT, DELETE /hybrid/{proxy+}` | What self-hosted installs call, each request signed with the install's registration secret (checked over the full path and body by the gateway), and the fallback page for unclaimed names. Hosted deployment only. |

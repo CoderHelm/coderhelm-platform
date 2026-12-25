@@ -89,6 +89,15 @@ async fn a_press_takes_the_run_and_asks_that_machine_once() {
     assert_eq!(v["machine"], "Priya's MacBook");
     assert_eq!(state_of(&state, "RUNO1").await, Some(LocalState::TakenOver));
 
+    // A press read before the run was hers says so: its ask isn't in there.
+    let on = super::session::On {
+        open: Some(&device),
+        ..Default::default()
+    };
+    let hers = claims(PRIYA, "member", None);
+    let r = super::session::takeover_as(&state, &hers, "RUNO1", on).await;
+    assert_eq!(read(r).await.0, StatusCode::CONFLICT);
+
     // The round is still stopping: nothing is asked until the copy is kept.
     let (_, v) = poll(&state, &tok, able()).await;
     assert!(v.get("open").is_none(), "{v}");

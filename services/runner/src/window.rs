@@ -569,6 +569,11 @@ pub(crate) fn went_back(api: &Api, dev: &str, h: &Handed) -> Result<(), String> 
             notify::key(&h.ticket),
             crate::style::clean(&s.message)
         )),
+        // Theirs by a later takeover than this copy's.
+        Ok(Some(s)) if !handover::note_whose(&mut h.clone(), &s) => Err(format!(
+            "{} went on without the copy on this machine.",
+            notify::key(&h.ticket)
+        )),
         _ => Ok(()),
     }
 }

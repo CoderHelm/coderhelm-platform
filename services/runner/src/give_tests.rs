@@ -25,6 +25,8 @@ struct Heard {
     push_to: Mutex<String>,
     /// Whose the run is, when not the person's; `older` can't say.
     whose: Mutex<String>,
+    /// Which takeover it is; `none` doesn't say.
+    taken_at: Mutex<String>,
     /// Why there is no branch, from a server that says so.
     no_push: Mutex<Option<Value>>,
     /// Somebody asked whose it is.
@@ -62,9 +64,14 @@ fn serve(heard: Arc<Heard>) -> String {
                 heard.asked.store(true, std::sync::atomic::Ordering::SeqCst);
                 let to = heard.push_to.lock().unwrap().clone();
                 let why = heard.no_push.lock().unwrap().clone();
+                let at = match heard.taken_at.lock().unwrap().as_str() {
+                    "" => "the first".to_string(),
+                    "none" => String::new(),
+                    at => at.to_string(),
+                };
                 (
                     200,
-                    json!({"whose": if whose.is_empty() { "yours" } else { &whose }, "push_to": to,
+                    json!({"taken_at": at, "whose": if whose.is_empty() { "yours" } else { &whose }, "push_to": to,
                         "no_push": why, "message": "What the server says"}),
                 )
             } else {
@@ -124,7 +131,9 @@ fn world(name: &str) -> World {
     let wt = home::work_dir().join("run_1");
     git::add_worktree(&clone, &wt, "coderhelm/run_1", &base).unwrap();
     put(&wt, "saved.txt", "CoderHelm\n");
-    let h = handover::keep("run_1", "SHOP-412", REPO, 1, &base, &wt, "", false);
+    let mut h = handover::keep("run_1", "SHOP-412", REPO, 1, &base, &wt, "", false);
+    h.taken_at = "the first".into();
+    handover::save(&h);
     World {
         _h,
         heard,
@@ -328,6 +337,13 @@ fn a_window_opens_only_while_the_server_says_the_run_is_theirs() {
         // Asking takes nothing over.
         assert!(w.told().is_empty());
     }
+    // A later takeover of theirs: the run went on without this copy, and it
+    // isn't what a window opens.
+    w.heard.whose.lock().unwrap().clear();
+    *w.heard.taken_at.lock().unwrap() = "the second".into();
+    let r = crate::window::went_back(&w.api, "dev_maple", &w.h);
+    assert!(r.unwrap_err().contains("went on without"));
+    assert!(handover::waiting().is_empty());
 }
 
 #[test]
@@ -851,7 +867,68 @@ fn a_kept_round_of_a_run_its_person_has_becomes_theirs() {
         let mine = handover::mine("run_1").unwrap();
         assert_eq!(Path::new(&mine.worktree), theirs);
         assert_eq!(handover::waiting().len(), 1);
+        assert_eq!(mine.taken_at, "the first");
     }
+}
+
+/// Never noted as ended: the run was started over on another machine and
+/// taken over again there. The copy is put aside when that is heard, by the
+/// list or by a give back, and nothing of it is sent.
+#[test]
+fn a_copy_of_an_earlier_takeover_is_never_sent() {
+    for by_the_list in [true, false] {
+        let mut w = world("give-earlier");
+        put(&w.wt, "total.txt", MINE);
+        *w.heard.taken_at.lock().unwrap() = "the second".into();
+        if by_the_list {
+            handover::refresh_from(&w.api, "dev_maple").unwrap();
+        } else {
+            let s = w.give().unwrap_err();
+            assert!(s.closed && s.why.contains("went on without"), "{}", s.why);
+        }
+        assert!(handover::waiting().is_empty());
+        assert_eq!((w.branch().as_str(), w.told().len()), ("", 0));
+        let text = std::fs::read_to_string(w.wt.join("total.txt")).unwrap();
+        assert_eq!(text, MINE);
+    }
+}
+
+/// A new round began here while Claude was open in the copy: nothing offers
+/// to give that copy back any more, also when its record was read before.
+#[test]
+fn a_copy_put_aside_while_it_is_open_cant_be_given_back() {
+    let mut w = world("give-open-aside");
+    put(&w.wt, "total.txt", MINE);
+    handover::went_on("run_1");
+    let s = w.give().unwrap_err();
+    assert!(s.closed && s.why.contains("went on without"), "{}", s.why);
+    let l = look(&w.h);
+    assert_eq!(l.files, 1);
+    assert!(l.stuck.is_some_and(|s| s.closed));
+    assert_eq!((w.branch().as_str(), w.told().len()), ("", 0));
+    let text = std::fs::read_to_string(w.wt.join("total.txt")).unwrap();
+    assert_eq!(text, MINE);
+}
+
+/// A copy that wasn't told its takeover when it was kept takes none later:
+/// that may be another one's. It stays aside once its run had ended.
+#[test]
+fn a_takeover_heard_later_is_not_taken_for_the_copys_own() {
+    let mut w = world("give-late");
+    w.h.taken_at.clear();
+    handover::save(&w.h);
+    let says = |s: &str| *w.heard.whose.lock().unwrap() = s.into();
+    for word in ["", "ended", ""] {
+        says(word);
+        handover::refresh_all(&w.api, "dev_maple", &["run_1".into()]);
+        assert_eq!(handover::load("run_1").unwrap().taken_at, "");
+    }
+    assert!(handover::waiting().is_empty());
+    // Just kept, it is told.
+    w.h.over.clear();
+    handover::save(&w.h);
+    handover::note_takeover(&w.api, "dev_maple", &w.h);
+    assert_eq!(handover::mine("run_1").unwrap().taken_at, "the first");
 }
 
 /// Closed on its page, noted as ended here, and opened again: the same copy
@@ -862,10 +939,14 @@ fn a_run_opened_again_comes_back_with_the_same_copy() {
     put(&w.wt, "total.txt", MINE);
     let says = |s: &str| *w.heard.whose.lock().unwrap() = s.into();
     says("ended");
-    handover::refresh_from(&w.api, "dev_maple");
+    handover::refresh_from(&w.api, "dev_maple").unwrap();
     assert!(handover::mine("run_1").is_none());
     assert!(handover::with_me(&w.api, "dev_maple", "run_1").is_none());
-    assert_eq!(handover::known_runs(), ["run_1"], "the page can still ask");
+    assert_eq!(
+        handover::known_runs(|_| false),
+        ["run_1"],
+        "the page can still ask"
+    );
     says("");
     let (title, body) = handover::give_back_asked(&w.api, "dev_maple", "run_1");
     assert_eq!(title, "SHOP-412 is back with CoderHelm", "{body}");
@@ -873,6 +954,111 @@ fn a_run_opened_again_comes_back_with_the_same_copy() {
     let told = w.told();
     assert_eq!(told.len(), 1);
     assert_eq!(told[0]["pushed"]["head"], json!(w.branch()));
+}
+
+/// Closed, then started over: that round is another takeover's. The copy
+/// that had ended stays aside for good, and so it does while a server can't
+/// say which takeover it is.
+#[test]
+fn an_ended_copy_stays_aside_once_the_run_started_over() {
+    for at in ["none", "the second"] {
+        let w = world("give-over");
+        put(&w.wt, "total.txt", MINE);
+        *w.heard.whose.lock().unwrap() = "ended".into();
+        handover::refresh_from(&w.api, "dev_maple").unwrap();
+        w.heard.whose.lock().unwrap().clear();
+        *w.heard.taken_at.lock().unwrap() = at.into();
+        handover::refresh_all(&w.api, "dev_maple", &["run_1".into()]);
+        assert!(handover::waiting().is_empty(), "{at}");
+        let (title, _) = handover::give_back_asked(&w.api, "dev_maple", "run_1");
+        assert_eq!(title, "SHOP-412 is still yours", "{at}");
+        assert_eq!(w.branch(), "", "{at}: nothing was pushed");
+        let text = std::fs::read_to_string(w.wt.join("total.txt")).unwrap();
+        assert_eq!(text, MINE, "{at}");
+        // Known to be another one's, it isn't asked about again.
+        if at == "the second" {
+            w.heard.taken_at.lock().unwrap().clear();
+            assert!(handover::with_me(&w.api, "dev_maple", "run_1").is_none());
+        }
+    }
+}
+
+/// Given back somewhere else, with somebody else, with nobody: written down
+/// when a copy whose run had ended hears it, and never theirs after that.
+#[test]
+fn an_ended_copy_that_hears_it_went_on_stays_aside() {
+    for word in ["given_back", "someone_else", "not_taken"] {
+        let mut w = world("give-heard");
+        w.h.over = "ended".into();
+        w.h.taken_at = "the first".into();
+        handover::save(&w.h);
+        *w.heard.whose.lock().unwrap() = word.into();
+        assert!(handover::with_me(&w.api, "dev_maple", "run_1").is_none());
+        assert_eq!(handover::load("run_1").unwrap().over, word);
+        w.heard.whose.lock().unwrap().clear();
+        assert!(handover::with_me(&w.api, "dev_maple", "run_1").is_none());
+    }
+}
+
+/// Started over, taken over again and given back on the page while the new
+/// round still stops: the machine isn't asked before that round's copy is
+/// kept, and that copy is the one it sends.
+#[test]
+fn a_give_back_asked_while_a_round_stops_waits_for_its_copy() {
+    let mut w = world("give-stopping");
+    put(&w.wt, "total.txt", "the older copy\n");
+    w.h.over = "ended".into();
+    w.h.taken_at = "the first".into();
+    handover::save(&w.h);
+    let journal = crate::run::journal_path("run_1");
+    let known = || handover::known_runs(|id| crate::run::journal_path(id).exists());
+    assert_eq!(known(), ["run_1"]);
+    handover::went_on("run_1");
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    std::fs::write(&journal, "{}").unwrap();
+    assert!(known().is_empty(), "the round still stops");
+    assert_eq!(handover::known_runs(|id| id == "run_1").len(), 0, "held");
+
+    let wt = home::work_dir().join("run_1.2");
+    let clone = home::clone_dir(REPO);
+    git::add_worktree(&clone, &wt, "coderhelm/run_1.2", &w.h.base_sha).unwrap();
+    put(&wt, "total.txt", MINE);
+    let mut now = handover::keep("run_1", "SHOP-412", REPO, 2, &w.h.base_sha, &wt, "", false);
+    now.push_to = BRANCH.into();
+    handover::save(&now);
+    assert_eq!(known(), ["run_1"], "its copy is kept");
+    handover::forget_round("run_1");
+    let (title, body) = handover::give_back_asked(&w.api, "dev_maple", "run_1");
+    assert_eq!(title, "SHOP-412 is back with CoderHelm", "{body}");
+    assert_eq!(w.file("total.txt"), MINE.trim());
+    let older = std::fs::read_to_string(w.wt.join("total.txt")).unwrap();
+    assert_eq!(older, "the older copy\n");
+}
+
+/// Offline, the list asks once and not about every run.
+#[test]
+fn the_list_stops_asking_when_coderhelm_cant_be_reached() {
+    let mut w = world("give-offline");
+    w.h.run_id = "run_2".into();
+    w.h.worktree = home::work_dir().join("run_2").to_string_lossy().into();
+    std::fs::create_dir_all(&w.h.worktree).unwrap();
+    handover::save(&w.h);
+    // Takes the question and closes without an answer.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = Api::signed_in(&format!("http://{}", l.local_addr().unwrap()));
+    let asked = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+    let seen = asked.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut first = String::new();
+            let _ = BufReader::new(s).read_line(&mut first);
+            let run = first.split('/').nth(4).unwrap_or("").to_string();
+            seen.lock().unwrap().insert(run);
+        }
+    });
+    handover::refresh_all(&api, "dev_maple", &["run_3".into()]);
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    assert_eq!(handover::waiting().len(), 2, "both stay theirs");
 }
 
 /// The page asks for a run, never for a copy: with one they work in, the
@@ -892,7 +1078,7 @@ fn an_ended_copy_is_never_sent_while_they_work_in_another() {
     w.h.over = "ended".into();
     w.h.at = "2999-01-01T00:00:00+00:00".into();
     handover::save(&w.h);
-    assert_eq!(handover::known_runs(), ["run_1"]);
+    assert_eq!(handover::known_runs(|_| false), ["run_1"]);
     let (title, body) = handover::give_back_asked(&w.api, "dev_maple", "run_1");
     assert_eq!(title, "SHOP-412 is back with CoderHelm", "{body}");
     assert_eq!(w.file("total.txt"), MINE.trim());
@@ -922,7 +1108,7 @@ fn a_copy_the_run_went_on_without_stays_aside_and_the_page_hears_it() {
     let w = world("give-aside");
     put(&w.wt, "total.txt", MINE);
     *w.heard.whose.lock().unwrap() = "someone_else".into();
-    handover::refresh_from(&w.api, "dev_maple");
+    handover::refresh_from(&w.api, "dev_maple").unwrap();
     w.heard.whose.lock().unwrap().clear();
     let (title, body) = handover::give_back_asked(&w.api, "dev_maple", "run_1");
     assert_eq!(title, "SHOP-412 is still yours");
@@ -954,7 +1140,7 @@ fn asking_whose_it_is_never_keeps_the_person_out() {
         assert!(!asks.is_finished());
         assert!(crate::take_session::guard("run_1").is_some());
         drop(slow);
-        asks.join().unwrap();
+        asks.join().unwrap().unwrap();
     });
     assert!(handover::mine("run_1").is_none(), "it ended");
     assert!(w.wt.exists());
