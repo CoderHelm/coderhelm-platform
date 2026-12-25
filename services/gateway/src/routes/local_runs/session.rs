@@ -1239,6 +1239,13 @@ async fn take_as_read(
     }
     let (number, kind) = round.unwrap_or((rec.round, rec.kind));
     let mut sets = sets.to_vec();
+    // The machine sent its finished work a moment ago. Its landing ends with
+    // this takeover, so the work is kept as the round's own for their copy.
+    let sent =
+        |l: &&common::local_runs::LandMessage| l.round == rec.round && l.epoch == rec.lease.epoch;
+    if let Some(l) = rec.landing.as_ref().filter(sent) {
+        sets.push(("local_checkpoint", s(&l.upload_key)));
+    }
     if round.is_some() {
         sets.push(("local_round", AttributeValue::N(number.to_string())));
         sets.push(("local_round_kind", s(kind.as_str())));

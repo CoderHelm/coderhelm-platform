@@ -63,6 +63,7 @@ SWEPT_STATUSES = ("running", "awaiting_ci")
 # there reads these lines).
 NEEDS_INPUT = "needs_input"
 COMPLETED = "completed"
+FAILED = "failed"
 WAITING_ON_FIELD = "waiting_on"
 REMINDED_FIELD = "wait_reminded_at"
 WAIT_REMIND_AFTER_HOURS = 24
@@ -1040,15 +1041,17 @@ def handler(event, context):
     over_count = 0
     waiting = {"named": 0, "explained": 0, "reminded": 0, "defaulted": 0}
     scan_kwargs = {
-        # A fix round lands on a run that is completed otherwise.
+        # A fix round lands on a run that is completed otherwise, and a
+        # comment can wait for the finished work of one that failed.
         "FilterExpression": "#s = :running OR #s = :awaiting OR #s = :ni "
-        "OR (#s = :done AND local_landing > :none)",
+        "OR ((#s = :done OR #s = :failed) AND local_landing > :none)",
         "ExpressionAttributeNames": {"#s": "status"},
         "ExpressionAttributeValues": {
             ":running": SWEPT_STATUSES[0],
             ":awaiting": SWEPT_STATUSES[1],
             ":ni": NEEDS_INPUT,
             ":done": COMPLETED,
+            ":failed": FAILED,
             ":none": "",
         },
         "ProjectionExpression": (
@@ -1080,6 +1083,12 @@ def handler(event, context):
                 # lands it.
                 if pending_landing(item) and not land_again(runs_table, item, now):
                     leave_to_retry(runs_table, item, now)
+                continue
+            if status == FAILED:
+                # Its page offers Retry, which lands the work. While somebody's
+                # comment waits for that work, it is still sent.
+                if (item.get("local_follow_next") or "[]") != "[]":
+                    land_again(runs_table, item, now)
                 continue
             if status == NEEDS_INPUT and pending_landing(item):
                 if land_again(runs_table, item, now):

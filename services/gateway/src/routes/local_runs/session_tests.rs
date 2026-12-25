@@ -779,6 +779,46 @@ async fn retry_lands_the_machines_finished_work() {
     assert!(!lands(sent), "it lands over the person's work");
 }
 
+/// Taken over right after its machine sent the finished work: the landing
+/// ends with it, and the work is kept as the round's own. An earlier round's
+/// landing changes nothing about it.
+#[tokio::test]
+async fn a_takeover_keeps_the_work_its_machine_just_sent() {
+    let (f, state) = setup().await;
+    let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+    for (run, epoch, keeps) in [("RUNK1", 1, true), ("RUNK2", 0, false)] {
+        let t = seed_claimed(&f, &state, run).await;
+        let landing = common::local_runs::LandMessage {
+            team_id: TEAM.into(),
+            run_id: run.into(),
+            round: 1,
+            epoch,
+            upload_key: format!("local-runs/larkspur/{run}/1/upload-1.json"),
+            regenerate: vec![],
+            flags: vec![],
+            cloud: String::new(),
+            tries: 0,
+        };
+        let kept = serde_json::to_string(&landing).unwrap();
+        let sets = [
+            ("local_landing", text(&kept)),
+            ("local_checkpoint", text("earlier")),
+        ];
+        t.set_run(TEAM, run, &sets).await.unwrap();
+        let c = claims(PRIYA, "member", Some("priya-raman"));
+        let (s, v) = take(&state, c, run).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let rows = f.store.rows("runs");
+        let row = rows.iter().find(|r| r["run_id"] == run).unwrap();
+        let want = if keeps {
+            landing.upload_key.as_str()
+        } else {
+            "earlier"
+        };
+        assert_eq!(row["local_checkpoint"], want, "{run}");
+    }
+}
+
 /// The machine finished, and its work waits to land: the person's proof
 /// never takes the run from it. Once it landed, the proof is kept and the
 /// run is free again.

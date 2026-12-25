@@ -455,6 +455,7 @@ class Landing(unittest.TestCase):
             (False, {"local_told_landing": key}),
             (False, {"local_follow_next": "[]"}),
             (False, {"by": "checks[bot]"}),
+            (True, {"status": "failed"}),
             # It ends as completed first, and is told then.
             (False, {"status": "running"}),
             # Nothing is left to try: once more.
@@ -477,6 +478,11 @@ class Landing(unittest.TestCase):
                 land = [{**self.LANDING, "type": "LocalLand"}] if goes else []
                 self.assertEqual(sent, land, (sends, ago))
             sends += 1
+        # The same on a run that failed; without a comment only Retry lands it.
+        late = {"status": "failed", "local_landing_sent_at": self.ago(61)}
+        for waits, lands in ((self.waits(**late), 1), ({**self.waits(**late), "local_follow_next": ""}, 0)):
+            sent, failed = self.sweep_one(**waits)
+            self.assertEqual(([m["type"] for m in sent], failed), (["LocalLand"] * lands, []))
         # After about three days it needs a person; and with nobody waiting
         # it is left to Retry at once.
         for more in ({"local_landing_sends": sends}, {"local_follow_next": ""}):
