@@ -369,6 +369,15 @@ impl Replay {
                 ("api_key", json!(key)),
             ],
         );
+        // The installation the team's messages name.
+        aws.store.put(
+            "teams",
+            &[
+                ("team_id", json!(TEAM)),
+                ("sk", json!("META")),
+                ("github_installation_id", json!(7)),
+            ],
+        );
         aws.store.put(
             "users",
             &[
@@ -1901,8 +1910,17 @@ impl Replay {
             .somebody_writes(&branch, summary, text);
         let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
         let given = common::local_runs::given::BRANCH;
-        let sets = [("local_state", text("running")), (given, text(&branch))];
-        self.tables().set_run(TEAM, &self.run, &sets).await.unwrap();
+        // The step before the machine's round was queued well before.
+        let earlier = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let sets = [
+            ("local_state", text("running")),
+            (given, text(&branch)),
+            ("step_queued_at", text(&earlier)),
+        ];
+        let t = self.tables();
+        t.set_run(TEAM, &self.run, &sets).await.unwrap();
+        // The takeover took the round off the machine's list.
+        t.delete_work(TEAM, ANA, &self.run).await.unwrap();
         self.taken = self.aws.store.sent().len();
         branch
     }
@@ -2644,9 +2662,15 @@ fn cleanups_leave_what_a_person_has() {
         r.tables().set_run(TEAM, &r.run, &on).await.unwrap();
         let held = || stale_prs::held_by_coderhelm(&r.state, TEAM, "fernway", "shop", 1);
         let keeps = || pr_holder::keeps_branch(&r.state, TEAM, "fernway/shop", 1);
-        for (state, given_on) in [("taken_over", ""), ("running", branch.as_str())] {
+        // Taken over, the run waits on its person; given back, it runs.
+        let theirs = [
+            ("taken_over", "", "needs_input"),
+            ("running", branch.as_str(), "running"),
+        ];
+        for (state, given_on, status) in theirs {
             let sets = [
                 ("local_state", text(state)),
+                ("status", text(status)),
                 (given::BRANCH, text(given_on)),
             ];
             r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
@@ -2656,9 +2680,9 @@ fn cleanups_leave_what_a_person_has() {
             let ended = [("status", text("merged"))];
             r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
             assert!(keeps().await, "{state}, merged");
-            let open = [("status", text("needs_input"))];
-            r.tables().set_run(TEAM, &r.run, &open).await.unwrap();
         }
+        let open = [("status", text("needs_input"))];
+        r.tables().set_run(TEAM, &r.run, &open).await.unwrap();
         // Also the pull request in the run's second repository.
         let list = |urls: &[&str]| {
             let urls = urls.iter().map(|u| text(u)).collect();

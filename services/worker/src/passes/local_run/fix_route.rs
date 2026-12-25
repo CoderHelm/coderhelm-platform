@@ -888,7 +888,20 @@ async fn tell_waiting(
         let text = "Somebody on the team is working on this themselves right now. CoderHelm looks at your comment when they give it back.";
         let say = common::conversation::Say::reply("taken-over", text, Vec::new());
         let (owner, repo) = (&m.repo_owner, &m.repo_name);
-        crate::passes::conversation::github(&github, owner, repo, m.pr_number, say).await
+        let replier = crate::passes::conversation::Replier::new(state, team);
+        let facts = common::reply_compose::Facts::default()
+            .github_pr(&format!("{owner}/{repo}"), m.pr_number, "", "open")
+            .decision(text);
+        Box::pin(crate::passes::conversation::reply_github(
+            &replier,
+            &github,
+            owner,
+            repo,
+            m.pr_number,
+            say,
+            &facts,
+        ))
+        .await
     };
     if let Err(e) = said.await {
         warn!(run_id, error = %e, "Local runs: the commenter wasn't told who has the run");
