@@ -342,7 +342,10 @@ pub(crate) async fn route_round(
         }
         Merge::Next => {
             if let Err(e) = keep_next(state, team, run_id, &ids, again).await {
-                warn!(run_id, error = %e, "Local runs: the trigger wasn't kept for the next round");
+                warn!(run_id, error = %e, "Local runs: the trigger wasn't kept for the next round; it comes again");
+                if let Err(e) = comes_again(state, again, 300).await {
+                    warn!(run_id, error = %e, "Local runs: this message comes again");
+                }
             }
             return Routed::Busy;
         }
@@ -582,6 +585,13 @@ pub(crate) async fn route_round(
     let _ = t
         .put_blob(&Tables::blob_key(team, run_id, round, "parts"), &parts)
         .await;
+    // Before anybody can see the round: a person who takes it over gives it
+    // back by this branch.
+    let names = [("local_pr_branch", s(pr_branch)), (WHAT_FIELD, s(&what))];
+    if let Err(e) = t.set_run(team, run_id, &names).await {
+        warn!(run_id, error = %e, "Local runs: the round's branch wasn't kept; the cloud runs it");
+        return Routed::Cloud;
+    }
     let follow_work = super::hand_off::FollowWork {
         target_device: target,
         late_reason: late,
@@ -604,7 +614,12 @@ pub(crate) async fn route_round(
     )
     .await
     {
-        // The person took the run over while the round was made.
+        // The person took the run over while the round was made. Taken with
+        // this round, the run has its message already.
+        let rec = t.run_local(team, run_id).await.ok().flatten();
+        if rec.is_some_and(|r| r.state == Some(LocalState::TakenOver) && r.round == round) {
+            return Routed::Busy;
+        }
         if held(state, team, run_id, again).await {
             return Routed::Busy;
         }
@@ -612,15 +627,7 @@ pub(crate) async fn route_round(
         return Routed::Cloud;
     }
     let _ = t
-        .set_run(
-            team,
-            run_id,
-            &[
-                ("local_fix_pending", s("local")),
-                ("local_pr_branch", s(pr_branch)),
-                (WHAT_FIELD, s(&what)),
-            ],
-        )
+        .set_run(team, run_id, &[("local_fix_pending", s("local"))])
         .await;
     count_round(state, team, run_id, &person_id, pr_today).await;
     let label = super::person_label(&person);
@@ -888,7 +895,21 @@ async fn tell_waiting(
         let text = "Somebody on the team is working on this themselves right now. CoderHelm looks at your comment when they give it back.";
         let say = common::conversation::Say::reply("taken-over", text, Vec::new());
         let (owner, repo) = (&m.repo_owner, &m.repo_name);
-        crate::passes::conversation::github(&github, owner, repo, m.pr_number, say).await
+        let replier = crate::passes::conversation::Replier::new(state, team);
+        let facts = common::reply_compose::Facts::default()
+            .github_pr(&format!("{owner}/{repo}"), m.pr_number, "", "open")
+            .decision(text)
+            .as_written();
+        Box::pin(crate::passes::conversation::reply_github(
+            &replier,
+            &github,
+            owner,
+            repo,
+            m.pr_number,
+            say,
+            &facts,
+        ))
+        .await
     };
     if let Err(e) = said.await {
         warn!(run_id, error = %e, "Local runs: the commenter wasn't told who has the run");

@@ -396,3 +396,37 @@ fn the_mcp_tools_read_and_steer_a_run_with_the_right_scope_and_role() {
         .description
         .contains("never changes the run's permissions"));
 }
+
+/// A person took the run over while a message was on its way to its pull
+/// request: no round starts beside them, and the message is kept.
+#[tokio::test]
+async fn no_round_starts_on_a_run_a_person_has() {
+    let open = [
+        ("status", json!("completed")),
+        ("pr_number", json!(18)),
+        (
+            "pr_url",
+            json!("https://github.com/larkspur/checkout/pull/18"),
+        ),
+    ];
+    let w = World::with_run(&open).await;
+    let held = w.f.store.stop_update("feedback");
+    let theirs = async {
+        held.came.notified().await;
+        let mut run = w.f.store.rows("runs")[0].clone();
+        run["local_state"] = json!("taken_over");
+        let fields = run.as_object().unwrap().iter();
+        let fields: Vec<(&str, Value)> = fields.map(|(k, v)| (k.as_str(), v.clone())).collect();
+        w.f.store.put("runs", &fields);
+        held.go.notify_one();
+    };
+    let (said, ()) = tokio::join!(w.say("member", SAID), theirs);
+    assert_eq!(said.err(), Some(StatusCode::CONFLICT));
+    assert_eq!(
+        w.say("member", SAID).await.err(),
+        Some(StatusCode::CONFLICT)
+    );
+    assert!(w.sent().is_empty(), "no round");
+    assert_eq!(w.field(RUN, "status").await, "completed");
+    assert_eq!(w.messages(RUN).await.len(), 2, "both are kept");
+}

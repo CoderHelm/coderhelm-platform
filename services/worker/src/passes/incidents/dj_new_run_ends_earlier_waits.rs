@@ -69,6 +69,7 @@ fn the_claim_ends_them_once_the_run_holds_the_ticket() {
     let f = &src[src.find("async fn end_earlier_waits(").unwrap()..];
     assert!(f.contains("one_run::earlier_waits("));
     // Only while it still waits: an answer or a Retry that came first wins.
-    assert!(f.contains(".condition_expression(\"#s = :ni\")"));
+    // Never one a person took over.
+    assert!(f.contains("format!(\"#s = :ni AND {}\", store::NOT_TAKEN)"));
     assert!(f.contains("retried_as = :n"));
 }

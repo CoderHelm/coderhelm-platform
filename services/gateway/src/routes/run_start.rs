@@ -174,6 +174,7 @@ pub struct StartRunResult {
 fn gate_refusal(gate: &TicketGate) -> Option<ApiError> {
     match gate {
         TicketGate::Enqueue | TicketGate::SkipInFlight | TicketGate::OpenPr(_) => None,
+        TicketGate::WithPerson(why) => Some(fail(StatusCode::CONFLICT, why)),
         TicketGate::SkipUnchanged => Some(fail(
             StatusCode::CONFLICT,
             "CoderHelm already finished this ticket and it hasn't changed since.",

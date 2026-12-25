@@ -1614,6 +1614,9 @@ pub struct Run {
     /// each. Answer them with `POST /api/runs/{run_id}/answer`. Empty when
     /// it asked nothing it can take answers for here.
     pub questions: Vec<RunQuestion>,
+    /// Why its questions can't be answered now: somebody took the run over.
+    #[schema(example = json!(null))]
+    pub questions_closed: Option<String>,
     /// The comment with the questions on the ticket or issue, when known.
     #[schema(example = "https://github.com/acme/web/issues/42#issuecomment-2210")]
     pub questions_url: Option<String>,
@@ -2523,6 +2526,9 @@ pub(crate) fn run_of(
                     .collect()
             })
             .unwrap_or_default(),
+        questions_closed: asked
+            .as_ref()
+            .and_then(|_| super::run_answer::person_has(item)),
         questions_url: asked.and_then(|a| a.comment_url),
         answers: run_answers(item)
             .into_iter()
@@ -2935,6 +2941,7 @@ pub(crate) const RETRIED_FROM: [&str; 7] = [
         (status = 200, description = "The ticket is queued again (`retrying`), or the unfinished round is resumed on the same run (`resuming`).", body = RunActionResult,
             example = json!({ "status": "retrying" })),
         (status = 400, description = "The run is not in a state that can be retried.", body = crate::openapi::ErrorBody),
+        (status = 409, description = "Somebody took the run over and hasn't given it back.", body = crate::openapi::ErrorBody),
         (status = 404, description = "No run with this id in the team.", body = crate::openapi::ErrorBody),
     ),
     security(("api_key" = ["runs"])),
@@ -2969,6 +2976,11 @@ pub async fn retry_run(
         })?;
 
     let item = result.item().ok_or(StatusCode::NOT_FOUND)?;
+
+    // Its person has it: a new run beside them would leave their work out.
+    if super::run_answer::person_has(item).is_some() {
+        return Err(StatusCode::CONFLICT);
+    }
 
     let status = item
         .get("status")
@@ -3038,6 +3050,16 @@ pub async fn retry_run(
         return Err(StatusCode::BAD_REQUEST);
     }
 
+    // Nor beside a person who has another run of the ticket.
+    match super::trigger_gate::person_on_ticket_of(&state, &claims.team_id, item).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(StatusCode::CONFLICT),
+        Err(e) => {
+            error!(run_id, error = %e, "Retry: the ticket's runs weren't read");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
     // A security fix run whose pull request is gone (a person closed it,
     // or the run ended without one): the retry is a new request for the
     // unit's findings as they stand now, so the new run plans from today's
@@ -3051,13 +3073,12 @@ pub async fn retry_run(
     if let Some(event) =
         super::security::retry_event(&state, &claims.team_id, ticket_id, &claims.email).await
     {
-        super::security::queue_retry(&state, event)
-            .await
-            .map_err(|_| {
-                error!(run_id, "Failed to enqueue the security retry");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-        mark_retried(&state, &claims.team_id, &run_id).await;
+        mark_retried(&state, &claims.team_id, &run_id, status).await?;
+        if super::security::queue_retry(&state, event).await.is_err() {
+            error!(run_id, "Failed to enqueue the security retry");
+            unmark_retried(&state, &claims.team_id, &run_id, status).await;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
         info!(
             run_id,
             ticket_id, "Security fix run retried as a new request for its findings"
@@ -3103,8 +3124,7 @@ pub async fn retry_run(
     ) {
         ticket.resume_from = Some(run_id.clone());
     }
-    // Dashboard retry: force-delete existing lock so re-enqueue always succeeds
-    delete_ticket_lock(&state, &claims.team_id, &ticket.ticket_id).await;
+    let ticket_id = ticket.ticket_id.clone();
     let message = WorkerMessage::Ticket(ticket);
 
     let body = serde_json::to_string(&message).map_err(|e| {
@@ -3112,19 +3132,23 @@ pub async fn retry_run(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    state
+    // Marked before anything is sent: two presses queue one run, and a run
+    // somebody took over meanwhile stays theirs.
+    mark_retried(&state, &claims.team_id, &run_id, status).await?;
+    // Dashboard retry: force-delete existing lock so re-enqueue always succeeds
+    delete_ticket_lock(&state, &claims.team_id, &ticket_id).await;
+    let sent = state
         .sqs
         .send_message()
         .queue_url(&state.config.ticket_queue_url)
         .message_body(&body)
         .send()
-        .await
-        .map_err(|e| {
-            error!("Failed to enqueue retry: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-    mark_retried(&state, &claims.team_id, &run_id).await;
+        .await;
+    if let Err(e) = sent {
+        error!("Failed to enqueue retry: {e}");
+        unmark_retried(&state, &claims.team_id, &run_id, status).await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     info!(run_id, "Run retried — dispatched to SQS");
     // A retry as it was says the stop wasn't needed (the outcome log).
@@ -3238,7 +3262,11 @@ async fn retry_red_ci(
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(&claims.team_id))
         .key("run_id", attr_s(run_id))
-        .condition_expression("#s = :from")
+        .condition_expression(format!(
+            "#s = :from AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
         .update_expression(common::run_round::retry_red_ci_update())
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#fresh", common::run_round::RETRY_RED_CI_FIELD)
@@ -3347,10 +3375,16 @@ pub(crate) async fn retry_route(
     Ok(())
 }
 
-/// Marks a run as retried, so it can't be retried again.
-async fn mark_retried(state: &AppState, team_id: &str, run_id: &str) {
+/// Marks a run as retried, so it can't be retried again: only while it is
+/// still `was` and nobody has it.
+async fn mark_retried(
+    state: &AppState,
+    team_id: &str,
+    run_id: &str,
+    was: &str,
+) -> Result<(), StatusCode> {
     let now = chrono::Utc::now().to_rfc3339();
-    let _ = state
+    let marked = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -3358,6 +3392,10 @@ async fn mark_retried(state: &AppState, team_id: &str, run_id: &str) {
         .key("run_id", attr_s(run_id))
         .update_expression("SET #status = :s, status_run_id = :sri, updated_at = :t")
         .expression_attribute_names("#status", "status")
+        .condition_expression(format!(
+            "#status = :was AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
         .run_status(
             ":s",
             &common::run_ending::gate(
@@ -3365,9 +3403,40 @@ async fn mark_retried(state: &AppState, team_id: &str, run_id: &str) {
                 &common::run_ending::superseded("the run a person's Retry started"),
             ),
         )
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::taken_in(was)))
+        .expression_attribute_values(":was", attr_s(was))
         .expression_attribute_values(":t", attr_s(&now))
         .send()
         .await;
+    marked.map(|_| ()).map_err(|e| {
+        if common::run_fail::is_condition_failed(&e) {
+            return StatusCode::CONFLICT;
+        }
+        error!(run_id, error = %common::run_fail::error_text(&e), "Retry: the run wasn't marked");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
+/// Puts a run marked as retried back to `was` when nothing could be queued,
+/// so Retry still works.
+async fn unmark_retried(state: &AppState, team_id: &str, run_id: &str, was: &str) {
+    let back = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("SET #status = :was, status_run_id = :sri")
+        .condition_expression("#status = :retried")
+        .expression_attribute_names("#status", "status")
+        .expression_attribute_values(":was", attr_s(was))
+        .expression_attribute_values(":sri", common::run_ending::restored_sri(was, run_id))
+        .expression_attribute_values(":retried", attr_s(common::run_status::RETRIED))
+        .send()
+        .await;
+    if let Err(e) = back {
+        error!(run_id, error = %common::run_fail::error_text(&e), "Retry: the run wasn't put back");
+    }
 }
 
 /// The message that starts a run's ticket again, from the run's record:
@@ -3582,7 +3651,11 @@ async fn resume_round(
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(&claims.team_id))
         .key("run_id", attr_s(run_id))
-        .condition_expression("#s = :from")
+        .condition_expression(format!(
+            "#s = :from AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD)
         .expression_attribute_names("#round", common::run_round::FIELD)
@@ -3783,6 +3856,32 @@ pub async fn reset_and_rerun(
     if !reset_allowed(status) || (theirs && !common::run_status::ended_by_person(status)) {
         return Err(StatusCode::CONFLICT);
     }
+    // Nor while a person has another run of the ticket: that one may be on
+    // the same branch and pull request.
+    match super::trigger_gate::person_on_ticket_of(&state, &claims.team_id, item).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(StatusCode::CONFLICT),
+        Err(e) => {
+            error!(run_id, error = %e, "Start over: the ticket's runs weren't read");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+    // Nor when the ticket went on in a later run, whoever works on it: the
+    // branch may be that one's now, or hold a person's commits.
+    match super::trigger_gate::later_run_counts(&state, &claims.team_id, item).await {
+        Ok(None) => {}
+        Ok(Some(later)) => {
+            info!(
+                run_id,
+                later, "Start over refused: the ticket has a newer run"
+            );
+            return Err(StatusCode::CONFLICT);
+        }
+        Err(e) => {
+            error!(run_id, error = %e, "Start over: the ticket's runs weren't read");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
 
     let repo = item
         .get("repo")
@@ -3813,6 +3912,10 @@ pub async fn reset_and_rerun(
         .and_then(|v| v.as_n().ok())
         .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(0);
+
+    // Marked first, only while nobody has it: from here it can't be taken
+    // over, so nobody starts working on the branch that goes.
+    mark_retried(&state, &claims.team_id, &run_id, status).await?;
 
     // Clean the GitHub side: close PR + delete branch.
     github_reset_branch(
@@ -3895,41 +3998,23 @@ pub async fn reset_and_rerun(
     // ready.
     super::local_runs::route_from_record(&state, &claims.sub, &mut ticket, item).await;
     let message = WorkerMessage::Ticket(ticket);
-    let body = serde_json::to_string(&message).map_err(|e| {
-        error!("Failed to serialize reset message: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    state
-        .sqs
-        .send_message()
-        .queue_url(&state.config.ticket_queue_url)
-        .message_body(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            error!("Failed to enqueue reset run: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-    let now = chrono::Utc::now().to_rfc3339();
-    let _ = state
-        .dynamo
-        .update_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", attr_s(&claims.team_id))
-        .key("run_id", attr_s(&run_id))
-        .update_expression("SET #status = :s, status_run_id = :sri, updated_at = :t")
-        .expression_attribute_names("#status", "status")
-        .run_status(
-            ":s",
-            &common::run_ending::gate(
-                &run_id,
-                &common::run_ending::superseded("the run a person's Retry started"),
-            ),
-        )
-        .expression_attribute_values(":t", attr_s(&now))
-        .send()
-        .await;
+    let queued = match serde_json::to_string(&message) {
+        Ok(body) => state
+            .sqs
+            .send_message()
+            .queue_url(&state.config.ticket_queue_url)
+            .message_body(&body)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = queued {
+        error!(run_id, "Failed to enqueue reset run: {e}");
+        unmark_retried(&state, &claims.team_id, &run_id, status).await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     info!(
         run_id,

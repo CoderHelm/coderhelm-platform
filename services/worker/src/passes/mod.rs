@@ -144,6 +144,35 @@ async fn send_ticket_after(state: &WorkerState, msg: &TicketMessage, delay: u64)
     }
 }
 
+/// Said on a ticket whose runs couldn't be read, time after time.
+pub(crate) const RUNS_UNREAD: &str = "CoderHelm couldn't check whether somebody is working on this \
+    ticket's run, so it didn't start a new one. Nothing was changed. Start it again in a few minutes.";
+
+/// Whether a person has a run of this ticket couldn't be read, so none
+/// starts now: the message is sent again a few times
+/// ([`common::model_retry::requeue_delay`]). False once the last one was
+/// tried: the run ends then ([`RUNS_UNREAD`]).
+async fn starts_once_read(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    why: &str,
+) -> bool {
+    let Some(delay) = common::model_retry::requeue_delay(msg.model_retries) else {
+        error!(run_id, ticket_id = %msg.ticket_id, why, "Not started: who has the ticket's runs was never read");
+        return false;
+    };
+    let mut next = msg.clone();
+    next.model_retries += 1;
+    if send_ticket_after(state, &next, delay).await {
+        warn!(run_id, ticket_id = %msg.ticket_id, why, delay, "Who has the ticket's runs wasn't read: it starts later");
+        return true;
+    }
+    let e = comes_back::NotKept::new(format!("who has the ticket's runs wasn't read ({why})"));
+    warn!(run_id, error = %e, "This ticket's message comes again");
+    true
+}
+
 /// The GitHub wait a run's error calls for, if any: the error is GitHub
 /// refusing for a while (its rate limit, a 5xx, no answer), or GitHub is
 /// refusing this installation right now and the error came from a read or
@@ -1516,6 +1545,7 @@ pub mod infra_findings;
 pub mod infra_inventory;
 mod infra_repo;
 pub mod jira_comment;
+mod kept_work;
 pub mod knowledge;
 pub mod knowledge_sync;
 pub mod learning_wait;
@@ -1785,8 +1815,11 @@ pub async fn orchestrate_ticket(
                 if send_ticket_after(state, &msg, 60).await {
                     return Ok(());
                 }
-                let why = "a run's step couldn't be sent again";
-                return Err(comes_back::NotKept::new(why).into());
+                // The queue delivers this message again (`comes_back`): the
+                // run hasn't failed, so this isn't one of its errors.
+                let e = comes_back::NotKept::new("a run's step couldn't be sent again");
+                warn!(run_id, error = %e, "This step's message comes again");
+                return Ok(());
             }
         }
         let now = chrono::Utc::now().timestamp().max(0) as u64;
@@ -1887,7 +1920,52 @@ pub async fn orchestrate_ticket(
             return Ok(());
         }
     } else if !is_continuation {
-        if let Err(live) = one_run::claim(state, &msg, &run_id).await {
+        if let Err(why) = one_run::claim(state, &msg, &run_id).await {
+            let live = match why {
+                one_run::Refused::HeldBy(live) => live,
+                // It may be somebody's now: it starts when that can be read.
+                one_run::Refused::Unread(e) => {
+                    if starts_once_read(state, &msg, &run_id, &e).await {
+                        return Ok(());
+                    }
+                    // It ends instead, and its ticket hears why once.
+                    local_run::assignee::settle(state, &mut msg).await;
+                    let mut wrote =
+                        create_run_record(state, &msg, &run_id, RecordDetail::Unstarted).await;
+                    if let Err(e) = &wrote {
+                        // Cancelled while it waited, or it runs: not this
+                        // message's to end, and nothing to tell.
+                        if record_is_there(&**e) {
+                            info!(
+                                run_id,
+                                "Not started and not ended: its run went on or was ended"
+                            );
+                            return Ok(());
+                        }
+                        warn!(run_id, error = %common::run_fail::error_text(&**e), "Run record write failed");
+                        wrote =
+                            create_run_record(state, &msg, &run_id, RecordDetail::Minimal).await;
+                    }
+                    let ours = match &wrote {
+                        Ok(()) => true,
+                        Err(e) => record_is_there(&**e) && still_queued(state, &msg, &run_id).await,
+                    };
+                    if ours {
+                        let stop = common::run_ending::Stopped {
+                            reason: common::run_ending::Stop::Guard {
+                                why: RUNS_UNREAD.into(),
+                            },
+                            tried: common::run_ending::Tried::default(),
+                        };
+                        stop_run(state, &msg, &run_id, RUNS_UNREAD, stop, &usage, 0).await;
+                    } else if !run_record_exists(state, &msg.team_id, &run_id).await {
+                        // No record to fail: the ticket still hears why.
+                        notify_ticket_failed(state, &msg, &run_id, RUNS_UNREAD).await;
+                    }
+                    release_ticket_lock(state, &msg.team_id, &msg.ticket_id).await;
+                    return Ok(());
+                }
+            };
             info!(
                 run_id,
                 live = %live,
@@ -1896,6 +1974,8 @@ pub async fn orchestrate_ticket(
             );
             return Ok(());
         }
+        // The waits before it could start (`starts_once_read`) aren't the run's.
+        msg.model_retries = 0;
     }
 
     // Who the run is for, settled once by the one step every new run of a
@@ -3914,6 +3994,20 @@ async fn run_passes(
             "Ticket has history — the planner gets it"
         );
     }
+    // Commits somebody made on an earlier run's branch: the plan builds on
+    // them and the code goes on top of them (`kept_work`). Work this run
+    // has on a branch already is found by its checkpoint.
+    let coding_on = checkpoint.as_ref().is_some_and(|(_, b, _)| !b.is_empty());
+    let kept_work =
+        if coding_on || dep_run.is_some() || common::security_fixes::is_ticket(&msg.ticket_id) {
+            None
+        } else {
+            kept_work::find(state, msg, run_id, &github, &history).await?
+        };
+    if let Some(k) = &kept_work {
+        let note = msg.ticket_history_note.get_or_insert_default();
+        note.push_str(&k.note());
+    }
     // The cached plan is reused only when nothing that can change it has
     // changed: the ticket, what memory recalled (lessons), the history, and
     // the planner itself, and the team agents that review plans.
@@ -3924,9 +4018,10 @@ async fn run_passes(
         &context_hash,
         &memory_context,
         &format!(
-            "{}{}{approach_key}",
+            "{}{}{approach_key}{}",
             history.digest(),
-            common::run_questions::digest(&msg.answers)
+            common::run_questions::digest(&msg.answers),
+            kept_work.as_ref().map_or("", |k| k.head.as_str())
         ),
         &msg.team_instructions,
         &review_key,
@@ -3968,6 +4063,7 @@ async fn run_passes(
         && !msg.same_run()
         && !context_changed
         && dep_run.is_none()
+        && kept_work.is_none()
         && lookup
             .plan
             .as_ref()
@@ -5232,7 +5328,12 @@ async fn run_passes(
         .filter(|(pass, branch, _)| {
             can_skip_implement || (pass == "implement_started" && !branch.is_empty())
         })
-        .map(|(_, branch, _)| branch.clone());
+        .map(|(_, branch, _)| branch.clone())
+        .or_else(|| {
+            let here = kept_work.as_ref();
+            here.filter(|k| k.is_in(&msg.repo_owner, &msg.repo_name))
+                .map(|k| k.branch.clone())
+        });
     // A Retry still asks about a pull request somebody else opened for the
     // ticket since; a later step of the same run was told already.
     let ask_open_pr = kept_branch.is_none() || (!can_skip_implement && !msg.same_run());
@@ -5355,18 +5456,27 @@ async fn run_passes(
     if across.len() > 1 {
         let mut parts = Vec::new();
         for rt in &across {
-            let (branch, _) = resolve_run_branch(
-                &github,
-                &rt.owner,
-                &rt.name,
-                &msg.ticket_id,
-                &conventions,
-                &tokens,
-                &rt.name.to_lowercase(),
-                "",
-                msg.attempt.as_ref(),
-            )
-            .await;
+            // The part whose branch holds somebody's commits is offered with
+            // that branch, never beside it.
+            let kept = kept_work.as_ref().filter(|k| k.is_in(&rt.owner, &rt.name));
+            let branch = match kept {
+                Some(k) => k.branch.clone(),
+                None => {
+                    resolve_run_branch(
+                        &github,
+                        &rt.owner,
+                        &rt.name,
+                        &msg.ticket_id,
+                        &conventions,
+                        &tokens,
+                        &rt.name.to_lowercase(),
+                        "",
+                        msg.attempt.as_ref(),
+                    )
+                    .await
+                    .0
+                }
+            };
             parts.push(local_run::multi::Planned {
                 owner: rt.owner.clone(),
                 name: rt.name.clone(),
@@ -6219,13 +6329,17 @@ false,
         // A retry that started over here (the earlier run worked in another
         // repo) keeps the ticket's branch already in this repo: commits an
         // earlier attempt made here are picked up, never reset or made twice.
-        let keep_own_branch = (same_run || retry_keeps_branch || retry_started_over)
-            && !skip_branch_reset
-            && ticket_update_pr.is_none()
-            && github
-                .get_ref(&msg.repo_owner, &msg.repo_name, &branch_name)
-                .await
-                .is_ok();
+        let on_kept_work = kept_work
+            .as_ref()
+            .is_some_and(|k| k.is_in(&msg.repo_owner, &msg.repo_name) && k.branch == branch_name);
+        let keep_own_branch =
+            (same_run || retry_keeps_branch || retry_started_over || on_kept_work)
+                && !skip_branch_reset
+                && ticket_update_pr.is_none()
+                && github
+                    .get_ref(&msg.repo_owner, &msg.repo_name, &branch_name)
+                    .await
+                    .is_ok();
         if ticket_update_pr.is_some() {
             // Progress note already posted; the branch keeps the PR's head.
         } else if keep_own_branch {
@@ -6644,6 +6758,26 @@ false,
                     repo_branches.push(b);
                     continue;
                 }
+                // The part whose branch holds somebody's commits goes on
+                // from them, as a later step goes on from this run's own.
+                if let Some(k) = kept_work
+                    .as_ref()
+                    .filter(|k| k.is_in(&repo_task.owner, &repo_task.name))
+                {
+                    save_repo_checkpoint(
+                        state,
+                        &msg.team_id,
+                        run_id,
+                        &repo_task.owner,
+                        &repo_task.name,
+                        "implement_started",
+                        &k.branch,
+                        usage,
+                    )
+                    .await;
+                    repo_branches.push(k.branch.clone());
+                    continue;
+                }
                 let (b, left) = resolve_run_branch(
                     &github,
                     &repo_task.owner,
@@ -6806,6 +6940,9 @@ false,
                 }
                 // Override msg repo for this iteration
                 let mut repo_msg = msg.clone();
+                repo_msg.retry_of_run |= kept_work
+                    .as_ref()
+                    .is_some_and(|k| k.is_in(&repo_task.owner, &repo_task.name));
                 repo_msg.repo_owner = repo_task.owner.clone();
                 repo_msg.repo_name = repo_task.name.clone();
 
@@ -10212,11 +10349,13 @@ async fn run_repo_pipeline(
     // an earlier run.
     // Only GitHub saying the branch isn't there counts as gone: a lookup
     // that fails for a while never resets the branch it protects.
-    let branch_there = own.is_some()
-        && msg.same_run()
-        && !recover::branch_missing(github, repo_owner, repo_name, branch_name).await;
+    // In the run's first step only `kept_work` has saved one: somebody's
+    // commits this run goes on from.
+    let later = msg.same_run() || own.is_some();
+    let branch_there =
+        own.is_some() && !recover::branch_missing(github, repo_owner, repo_name, branch_name).await;
     let kept_own = keeps_repo_branch(
-        msg.same_run(),
+        later,
         own.as_ref().map(|(p, _, _)| p.as_str()),
         branch_there,
     );
@@ -11172,9 +11311,39 @@ fn panic_reason(p: &(dyn std::any::Any + Send)) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecordDetail {
     Full,
+    /// The same for a run that ends before it starts: written only while
+    /// there is no record, or the one its start left is still queued.
+    Unstarted,
     /// No ticket body or images: written when the full record was refused,
-    /// so a run that can't start still has a record that says why.
+    /// so a run that can't start still has a record that says why. Never
+    /// over a record that is there: that one has the ticket's text.
     Minimal,
+}
+
+/// Whether a run's record wasn't written because one it may not replace is
+/// there ([`RecordDetail::Unstarted`], [`RecordDetail::Minimal`]).
+fn record_is_there(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    use aws_sdk_dynamodb::{error::SdkError, operation::put_item::PutItemError};
+    e.downcast_ref::<SdkError<PutItemError>>()
+        .is_some_and(common::run_fail::is_condition_failed)
+}
+
+/// Whether the run's record is still the one its start left.
+async fn still_queued(state: &WorkerState, msg: &TicketMessage, run_id: &str) -> bool {
+    let read = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(run_id))
+        .projection_expression("#s")
+        .expression_attribute_names("#s", "status")
+        .consistent_read(true)
+        .send()
+        .await;
+    let item = read.ok().and_then(|o| o.item);
+    item.and_then(|i| i.get("status")?.as_s().ok().cloned())
+        .is_some_and(|s| s == common::run_status::QUEUED)
 }
 
 /// The reason a run that could not start gives, in plain words, with the
@@ -11209,7 +11378,7 @@ async fn create_run_record(
     run_id: &str,
     detail: RecordDetail,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let full = detail == RecordDetail::Full;
+    let full = detail != RecordDetail::Minimal;
     let now = chrono::Utc::now().to_rfc3339();
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
     let mut put = state
@@ -11264,6 +11433,14 @@ async fn create_run_record(
         )
         .item("created_at", attr_s(&now))
         .item("updated_at", attr_s(&now));
+    put = match detail {
+        RecordDetail::Full => put,
+        RecordDetail::Unstarted => put
+            .condition_expression("attribute_not_exists(run_id) OR #s = :queued")
+            .expression_attribute_names("#s", "status")
+            .expression_attribute_values(":queued", attr_s(common::run_status::QUEUED)),
+        RecordDetail::Minimal => put.condition_expression("attribute_not_exists(run_id)"),
+    };
     for (k, v) in common::start_work::run_fields(msg) {
         put = put.item(k, attr_s(&v));
     }
@@ -16332,10 +16509,27 @@ async fn load_checkpoint_at(
     team_id: &str,
     sk: &str,
 ) -> Option<(String, String, u8)> {
+    read_checkpoint_at(state, team_id, sk).await.ok().flatten()
+}
+
+/// A run's checkpoint, told apart from one that couldn't be read.
+pub(crate) async fn read_checkpoint(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Result<Option<(String, String, u8)>, String> {
+    read_checkpoint_at(state, team_id, &run_checkpoint_key(run_id)).await
+}
+
+async fn read_checkpoint_at(
+    state: &WorkerState,
+    team_id: &str,
+    sk: &str,
+) -> Result<Option<(String, String, u8)>, String> {
     if state.config.checkpoints_table_name.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let result = state
+    let read = state
         .dynamo
         .get_item()
         .table_name(&state.config.checkpoints_table_name)
@@ -16343,16 +16537,21 @@ async fn load_checkpoint_at(
         .key("sk", AttributeValue::S(sk.to_string()))
         .send()
         .await
-        .ok()?;
-    let item = result.item()?;
-    let last_pass = item.get("last_pass")?.as_s().ok()?.clone();
-    let branch = item.get("branch")?.as_s().ok()?.clone();
-    let review_cycle = item
-        .get("review_cycle")
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+    let text = |k: &str| {
+        let v = read.item().and_then(|i| i.get(k));
+        v.and_then(|v| v.as_s().ok()).cloned()
+    };
+    let (Some(last_pass), Some(branch)) = (text("last_pass"), text("branch")) else {
+        return Ok(None);
+    };
+    let review_cycle = read
+        .item()
+        .and_then(|i| i.get("review_cycle"))
         .and_then(|v| v.as_n().ok())
         .and_then(|n| n.parse::<u8>().ok())
         .unwrap_or(0);
-    Some((last_pass, branch, review_cycle))
+    Ok(Some((last_pass, branch, review_cycle)))
 }
 
 /// Build the progress comment body for the GitHub issue.

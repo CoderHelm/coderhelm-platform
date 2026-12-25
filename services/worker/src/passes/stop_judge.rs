@@ -734,7 +734,11 @@ pub async fn take_default(state: &WorkerState, team_id: &str, run_id: &str) {
         .key("team_id", super::attr_s(team_id))
         .key("run_id", super::attr_s(run_id))
         .update_expression("SET #s = :r, status_run_id = :sri, retried_as = :n, updated_at = :t")
-        .condition_expression("#s = :ni")
+        .condition_expression(format!(
+            "#s = :ni AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", super::attr_s(common::local_runs::store::TAKEN))
         .expression_attribute_names("#s", "status")
         .run_status(
             ":r",

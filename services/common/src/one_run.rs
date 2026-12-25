@@ -123,13 +123,19 @@ pub struct Holder {
     pub idle_hours: i64,
     /// Seconds since the claim was taken.
     pub claim_secs: i64,
+    /// The person who took the holder run over and has it now.
+    pub person: Option<String>,
 }
 
 impl Holder {
     /// Whether the holder is still working the ticket: the same bounds as
     /// the run start's duplicate check, so a run that died can't hold a
-    /// ticket forever.
+    /// ticket forever. A run its person has is theirs until they give it
+    /// back, however long they take.
     pub fn live(&self) -> bool {
+        if self.person.is_some() {
+            return true;
+        }
         match self.status.as_deref() {
             None => self.claim_secs < STARTING_SECS,
             Some("running" | "queued") => self.idle_hours < 2,
@@ -182,6 +188,14 @@ pub fn held_note(ticket_id: &str, source: &TicketSource) -> String {
     format!(
         "The same ticket arrived again from {from} (`{ticket_id}`): this run is its one run, so no \
          second run or pull request was started."
+    )
+}
+
+/// The note on a run its person has when its ticket comes in again.
+pub fn taken_note(who: &str) -> String {
+    format!(
+        "The ticket came in again while {who} has this run, so no second run was started. Read \
+         the ticket again before giving the run back."
     )
 }
 
@@ -279,8 +293,17 @@ mod tests {
             status: status.map(str::to_string),
             idle_hours,
             claim_secs,
+            person: None,
         };
         assert_eq!(decide("R2", None), Claim::Take);
+        // A run its person has is held however long they take.
+        let mut theirs = h(Some("needs_input"), 500, 1_000_000);
+        assert_eq!(
+            decide("R2", Some(&theirs)),
+            Claim::TakeOver("R1".to_string())
+        );
+        theirs.person = Some("Priya".into());
+        assert_eq!(decide("R2", Some(&theirs)), Claim::Held("R1".to_string()));
         assert_eq!(decide("R1", Some(&h(Some("running"), 0, 9))), Claim::Take);
         for live in [
             h(Some("running"), 1, 9),

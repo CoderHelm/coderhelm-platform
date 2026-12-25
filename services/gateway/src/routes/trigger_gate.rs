@@ -9,6 +9,9 @@
 //!   run would force-reset the branch out from under the active one
 //! - a run waiting for the install's "AWS role reads" item
 //!   (`awaiting_setup`) blocks too: it goes on by itself once the role reads
+//! - a run its person took over blocks until they give it back or it ends
+//!   ([`TicketGate::WithPerson`]): another run would work on their branch
+//!   beside them. It holds back explicit starts too
 //! - a completed latest run whose PR is still open (auto-merge armed
 //!   included) has handled the ticket: no new run starts. An edit that
 //!   changes the ticket's CONTENT goes to that PR's feedback path
@@ -66,6 +69,10 @@ use crate::AppState;
 pub enum TicketGate {
     Enqueue,
     SkipInFlight,
+    /// A person took the ticket's run over and has it now: nothing starts
+    /// beside them. Why, in words for whoever asked; their run says that the
+    /// ticket came in again.
+    WithPerson(String),
     SkipUnchanged,
     /// The ticket's PR is open and its content changed: the change goes to
     /// that PR's feedback path, never a new run. The gate has already
@@ -290,18 +297,32 @@ pub(super) async fn ticket_runs(
     team_id: &str,
     ticket_id: &str,
 ) -> Result<Vec<Item>, String> {
-    state
-        .dynamo
-        .query()
-        .table_name(&state.config.runs_table_name)
-        .index_name("ticket-index")
-        .key_condition_expression("team_id = :tid AND ticket_id = :ticket")
-        .expression_attribute_values(":tid", attr_s(team_id))
-        .expression_attribute_values(":ticket", attr_s(ticket_id))
-        .send()
-        .await
-        .map(|out| out.items.unwrap_or_default())
-        .map_err(|e| e.to_string())
+    // A run without a ticket shares it with no other, and an index has no
+    // empty key to ask for.
+    if ticket_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut start = None;
+    loop {
+        let page = state
+            .dynamo
+            .query()
+            .table_name(&state.config.runs_table_name)
+            .index_name("ticket-index")
+            .key_condition_expression("team_id = :tid AND ticket_id = :ticket")
+            .expression_attribute_values(":tid", attr_s(team_id))
+            .expression_attribute_values(":ticket", attr_s(ticket_id))
+            .set_exclusive_start_key(start)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        out.extend(page.items.unwrap_or_default());
+        start = page.last_evaluated_key.filter(|k| !k.is_empty());
+        if start.is_none() {
+            return Ok(out);
+        }
+    }
 }
 
 type Item = std::collections::HashMap<String, AttributeValue>;
@@ -368,6 +389,81 @@ pub async fn github_issue_ended_on_merge(
             false
         }
     }
+}
+
+/// The run among `items` a person has now, and who.
+fn with_person(items: &[Item]) -> Option<(&Item, String)> {
+    let person = common::local_runs::store::person_of;
+    items.iter().find_map(|i| person(i).map(|who| (i, who)))
+}
+
+/// Why nothing starts on a ticket whose run `who` has.
+fn theirs(who: &str) -> String {
+    format!("{who} is working on this ticket. Its run goes on when they give it back.")
+}
+
+/// Whether the run's notes say `line` already.
+fn noted(run: &Item, line: &str) -> bool {
+    let notes = run.get("progress_notes").and_then(|v| v.as_l().ok());
+    notes.into_iter().flatten().any(|n| {
+        let said = n.as_m().ok().and_then(|m| m.get("message"));
+        said.and_then(|v| v.as_s().ok()).is_some_and(|s| s == line)
+    })
+}
+
+/// Why the run `item` isn't retried: a person has a run of its ticket.
+pub(crate) async fn person_on_ticket_of(
+    state: &AppState,
+    team_id: &str,
+    item: &Item,
+) -> Result<Option<String>, String> {
+    let runs = ticket_runs(state, team_id, field(item, "ticket_id")).await?;
+    let issue = field(item, "ticket_source") == "github";
+    let runs = own_runs(runs, issue.then(|| field(item, "repo")));
+    Ok(with_person(&runs).map(|(_, who)| theirs(&who)))
+}
+
+/// A run of `item`'s ticket later than `item` that its branch may matter to
+/// ([`branch_counts`]): `item` isn't started over then.
+pub(crate) async fn later_run_counts(
+    state: &AppState,
+    team_id: &str,
+    item: &Item,
+) -> Result<Option<String>, String> {
+    let runs = ticket_runs(state, team_id, field(item, "ticket_id")).await?;
+    let issue = field(item, "ticket_source") == "github";
+    let runs = own_runs(runs, issue.then(|| field(item, "repo")));
+    let mine = field(item, "run_id");
+    let mut later = runs.iter().filter(|r| field(r, "run_id") > mine);
+    Ok(later
+        .find(|r| branch_counts(r))
+        .map(|r| field(r, "run_id").to_string()))
+}
+
+/// Whether the branch of the run `i` still matters: always, until the run
+/// failed, was cancelled, closed or archived, or went on in another run, and
+/// after that while a person's commits may be on it.
+fn branch_counts(i: &Item) -> bool {
+    use common::run_status::{ARCHIVED, CANCELLED, CLOSED, FAILED, RETRIED};
+    let over = [FAILED, CANCELLED, CLOSED, RETRIED, ARCHIVED].contains(&field(i, "status"));
+    let persons = !field(i, "local_taken_over_by").is_empty()
+        || !field(i, common::local_runs::given::BRANCH).is_empty()
+        // The worker writes "-" when it looked and found none.
+        || !["", "-"].contains(&field(i, "kept_branch"));
+    !over || persons
+}
+
+/// The newest run of `item`'s ticket when that is a later one than `item`.
+pub(crate) async fn later_run(
+    state: &AppState,
+    team_id: &str,
+    item: &Item,
+) -> Result<Option<String>, String> {
+    let runs = ticket_runs(state, team_id, field(item, "ticket_id")).await?;
+    let issue = field(item, "ticket_source") == "github";
+    let runs = own_runs(runs, issue.then(|| field(item, "repo")));
+    let newest = latest_run(&runs).map(|r| field(r, "run_id").to_string());
+    Ok(newest.filter(|id| id.as_str() > field(item, "run_id")))
 }
 
 /// Whether a run with this status, last changed `h` hours ago, is still
@@ -444,6 +540,18 @@ pub async fn gate_ticket_trigger(
     if items.iter().any(|i| in_flight(&status_of(i), age_hours(i))) {
         info!(team_id, ticket_id, "Trigger gate: run in flight — skipping");
         return TicketGate::SkipInFlight;
+    }
+
+    if let Some((run, who)) = with_person(&items) {
+        let line = common::one_run::taken_note(&who);
+        if !noted(run, &line) {
+            super::ticket_comments::note(state, team_id, field(run, "run_id"), &line).await;
+        }
+        info!(
+            team_id,
+            ticket_id, "Trigger gate: a person has the ticket's run, skipping"
+        );
+        return TicketGate::WithPerson(theirs(&who));
     }
 
     if explicit {

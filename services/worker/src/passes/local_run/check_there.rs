@@ -8,15 +8,14 @@
 //! wrong (`Brief::check_only`). The cloud's sandbox runs the checks when
 //! the machine can't, at once or after [`WAIT_MINUTES`].
 
-use common::local_runs::api::machines::{Executor, RouteReason, WhereWhy};
+use common::local_runs::api::machines::{Executor, LocalState, RouteReason, WhereWhy};
 use common::local_runs::api::run::{Brief, CheckOnly, CHECK_ONLY_RUNNER};
 use common::local_runs::route::{ready_for, Decision, Machine, ONLINE_SECS};
 use common::local_runs::store::{state_str, RunRecord, Tables, Write};
 use common::local_runs::LandMessage;
 use tracing::warn;
 
-use super::tick::{stopped, Went, MOVED_FIRST, TAKEN};
-use super::{now, s};
+use super::{n, now, s};
 use crate::models::TicketMessage;
 use crate::WorkerState;
 
@@ -201,10 +200,18 @@ pub(crate) async fn first_landing(
     run_id: &str,
     round: u32,
 ) -> Option<LandMessage> {
-    t.blob(&Tables::blob_key(team, run_id, round, FIRST))
-        .await
-        .ok()
-        .flatten()
+    let read = read_first(t, team, run_id, round).await;
+    read.ok().flatten()
+}
+
+/// The same, or that it couldn't be read.
+pub(crate) async fn read_first(
+    t: &Tables,
+    team: &str,
+    run_id: &str,
+    round: u32,
+) -> Result<Option<LandMessage>, String> {
+    t.blob(&Tables::blob_key(team, run_id, round, FIRST)).await
 }
 
 /// The landing is settled: nothing waits for the machine any more.
@@ -227,56 +234,90 @@ fn ended(work: Option<&str>, reason: RouteReason) -> &'static str {
     }
 }
 
+/// Who holds a run while its first landing is taken back; each try adds a
+/// name of its own.
+const HOLDER: &str = "cloud:check-there:";
+
+/// The landing of a try that didn't get it queued, and the try's holder.
+pub(crate) struct Back {
+    pub landing: LandMessage,
+    holder: String,
+}
+
+/// Whether `rec`, read after the try `back` gave up, is the run as `before`
+/// had it, or as that very try left it: nobody else moved it meanwhile.
+pub(crate) fn still_ours(rec: &RunRecord, before: &RunRecord, back: &Back) -> bool {
+    rec.lease.epoch == before.lease.epoch
+        || (begun(rec, before.lease.epoch) && rec.lease.holder == back.holder)
+}
+
+/// Whether a try took the first landing back from the machine's `epoch` and
+/// got no further.
+pub(crate) fn begun(rec: &RunRecord, epoch: u64) -> bool {
+    rec.executor == Executor::Local
+        && rec.lease.epoch == epoch + 1
+        && rec.state == Some(LocalState::Checking)
+        && rec.lease.holder.starts_with(HOLDER)
+}
+
 /// The run moves to the cloud while its machine was to check finished
-/// work: the work lands with the cloud's checks, and nothing is written
-/// again. `Ok` when that is on its way, or why it isn't; `Err` when the run
-/// moves as any other does, from this landing if any.
+/// work: `first` lands with the cloud's checks, and nothing is written
+/// again. `Ok` when that is on its way, `Err` when the run moves as any
+/// other does, from the landing given back. Then the run may have changed:
+/// it is read again ([`still_ours`]).
 pub(crate) async fn to_cloud(
     state: &WorkerState,
     t: &Tables,
     team: &str,
-    run_id: &str,
+    rec: &RunRecord,
+    work: Option<&common::local_runs::store::Work>,
+    first: LandMessage,
     reason: RouteReason,
-) -> Result<Went, Option<LandMessage>> {
-    let Ok(Some(rec)) = t.run_local(team, run_id).await else {
-        return Err(None);
-    };
-    if !super::tick::may_move(&rec, reason) {
-        return Ok(stopped(TAKEN));
-    }
-    let work = t.work(team, &rec.person, run_id).await.ok().flatten();
-    let round = work.as_ref().map_or(rec.round, |w| w.round);
-    let Some(first) = first_landing(t, team, run_id, round).await else {
-        return Err(None);
-    };
+) -> Result<(), Back> {
+    let run_id = rec.run_id.as_str();
+    let holder = format!("{HOLDER}{}", ulid::Ulid::new());
+    let round = work.map_or(rec.round, |w| w.round);
     let epoch = rec.lease.epoch + 1;
     let landing = LandMessage {
         epoch,
-        cloud: ended(work.as_ref().map(|w| w.state.as_str()), reason).into(),
+        cloud: ended(work.map(|w| w.state.as_str()), reason).into(),
         ..first.clone()
     };
-    let checking = state_str(common::local_runs::api::machines::LocalState::Checking);
-    let mut sets = vec![("local_state", s(checking))];
+    let mut sets = vec![
+        ("local_state", s(state_str(LocalState::Checking))),
+        // Its work stays the run's, whatever fails.
+        ("local_checkpoint", s(&first.upload_key)),
+        // The round goes from the queue below: only the run names it then.
+        ("local_round", n(round)),
+    ];
     sets.extend(common::local_runs::landing::keep(&landing, now()));
-    let holder = super::land::LAND_HOLDER;
     match t
-        .take_over(team, run_id, rec.lease.epoch, holder, now(), &sets)
+        .take_over(team, run_id, rec.lease.epoch, &holder, now(), &sets)
         .await
     {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => return Ok(stopped(MOVED_FIRST)),
+        // Someone else moved the run, or this very write was sent twice.
+        Ok(Write::Refused) => {
+            return Err(Back {
+                landing: first,
+                holder,
+            })
+        }
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the landing couldn't be taken back");
-            return Err(Some(first));
+            return Err(Back {
+                landing: first,
+                holder,
+            });
         }
     }
-    let _ = t.release(team, run_id, holder, epoch, &[]).await;
     let _ = t.delete_work(team, &rec.person, run_id).await;
-    settled(t, team, run_id, round).await;
     // Not queued: the work is kept on the run, and the sweep sends it.
     let msg = crate::models::WorkerMessage::LocalLand(landing);
     super::send_later(state, run_id, &msg, 0).await;
-    Ok(Went::On)
+    settled(t, team, run_id, round).await;
+    let _ = t.release(team, run_id, &holder, epoch, &[]).await;
+    Ok(())
 }
 
 #[cfg(test)]

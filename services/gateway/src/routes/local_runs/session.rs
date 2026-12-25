@@ -940,6 +940,9 @@ pub async fn review_note(
 
 // ── Takeover ──────────────────────────────────────────────────────────
 
+/// How often a takeover is tried while its round is being offered.
+const TAKE_TRIES: usize = 3;
+
 /// Statuses a run can be taken over in: still in flight, or waiting.
 pub const TAKEABLE: [&str; 5] = [
     common::run_status::PENDING,
@@ -967,6 +970,29 @@ pub async fn takeover(
     takeover_as(&state, &claims, &run_id, On::default()).await
 }
 
+/// Why a run on the person's machine can't be taken over yet: CoderHelm
+/// checks the machine's work now.
+pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
+    // The machine finished and gave the run back; its work is on its way to
+    // the branch, and its copy is gone. Taken over now, the person would
+    // have neither. While the machine still holds the run it has the copy.
+    if (rec.landing.is_some()
+        || matches!(
+            rec.state,
+            Some(LocalState::Uploading) | Some(LocalState::Checking)
+        ))
+        && !rec.lease.holder.starts_with("local:")
+    {
+        return Some("Your machine finished this round, and CoderHelm is checking its work before it goes on the branch. Take the run over once that's done.");
+    }
+    // The work is on its branch and a step in the cloud checks it now: two
+    // would work on the run at once.
+    if rec.state == Some(LocalState::Pushed) && rec.status == common::run_status::RUNNING {
+        return Some("Your machine's work is on the run's branch, and CoderHelm is checking it now. Take the run over once that's done.");
+    }
+    None
+}
+
 /// Where a takeover was asked for: nowhere for the run page or a session,
 /// else the person's machine, and whether it keeps a copy when no other
 /// does.
@@ -974,6 +1000,10 @@ pub async fn takeover(
 pub struct On<'a> {
     pub device: Option<&'a str>,
     pub keeps_copy: bool,
+    /// The page's "Work on it in Claude Code": only while this device's
+    /// lease holds the run, and it is asked to open Claude in the same
+    /// write.
+    pub open: Option<&'a str>,
 }
 
 impl<'a> On<'a> {
@@ -992,14 +1022,46 @@ async fn sends(t: &Tables, team: &str, device: &str) -> Result<bool, String> {
     Ok(d.is_some_and(|d| d.state == "active"))
 }
 
+/// What a run its person took over waits for.
+pub(crate) fn taken_wait(who: &str, pr_url: &str) -> Option<common::run_wait::WaitingOn> {
+    common::run_wait::WaitingOn::action(
+        &format!("{who} took over"),
+        &format!("{who} is finishing this in their own session. Hand it back to CoderHelm when you want it to carry on."),
+        pr_url,
+    )
+}
+
 /// The takeover for `claims`: the person's own click or session, or their
 /// machine's `coderhelm takeover` (the runner route answers for the
 /// machine's person).
 pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'_>) -> Response {
+    // A run that changed between the read and the write is read and judged
+    // again: it may be one nobody can take over now.
+    for _ in 1..TAKE_TRIES {
+        if let Ok(r) = take_as_read(state, claims, run_id, on).await {
+            return r;
+        }
+    }
+    match take_as_read(state, claims, run_id, on).await {
+        Ok(r) => r,
+        Err(Moved) => conflict("The run moved on just now. Look at it again and try once more."),
+    }
+}
+
+/// The run changed after it was read; nothing was written.
+struct Moved;
+
+/// One try at the takeover, held to the run as it is read here.
+async fn take_as_read(
+    state: &Shared,
+    claims: &Claims,
+    run_id: &str,
+    on: On<'_>,
+) -> Result<Response, Moved> {
     let device = on.device;
     let run_id = run_id.to_string();
     if claims.require_role(1).is_err() {
-        return forbidden("Your role can't do that.");
+        return Ok(forbidden("Your role can't do that."));
     }
     let team = claims.team_id.clone();
     let t = tables(state);
@@ -1015,16 +1077,16 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'
     {
         Ok(o) => match o.item().cloned() {
             Some(i) => i,
-            None => return not_found("There's no such run on your team."),
+            None => return Ok(not_found("There's no such run on your team.")),
         },
         Err(e) => {
-            return unavailable(
+            return Ok(unavailable(
                 "Run not read",
                 aws_sdk_dynamodb::error::DisplayErrorContext(&e),
-            )
+            ))
         }
     };
-    let rec = RunRecord::from_item(&item);
+    let mut rec = RunRecord::from_item(&item);
     let gs = |k: &str| {
         item.get(k)
             .and_then(|v| v.as_s().ok())
@@ -1036,14 +1098,22 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'
         &gs(common::local_runs::route::FIELD_ASSIGNEE),
         &claims.sub,
     ) {
-        return forbidden("Only the person the run is assigned to can take it over.");
+        return Ok(forbidden(
+            "Only the person the run is assigned to can take it over.",
+        ));
     }
     if rec.state == Some(LocalState::TakenOver) {
         if gs("local_taken_over_by") != claims.sub {
-            return conflict("Someone else took this run over.");
+            return Ok(conflict("Someone else took this run over."));
         }
         if super::handed::over(&rec.status) {
-            return conflict("This run has ended. Its branch is yours to use.");
+            return Ok(conflict("This run has ended. Its branch is yours to use."));
+        }
+        // Theirs since the press was read, without the page's ask in it.
+        if on.open.is_some() {
+            return Ok(conflict(
+                "The run moved on just now. Look at it again and try once more.",
+            ));
         }
         // Theirs already: the same answer, and nothing changes but that
         // this machine keeps the copy when no other does.
@@ -1057,13 +1127,13 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'
                         item.insert("local_handed_device".into(), s(d));
                     }
                     Ok(Write::Refused) => {
-                        return conflict(
+                        return Ok(conflict(
                             "The run moved on just now. Look at it again and try once more.",
-                        )
+                        ))
                     }
-                    Err(e) => return unavailable("Machine not kept for a takeover", e),
+                    Err(e) => return Ok(unavailable("Machine not kept for a takeover", e)),
                 },
-                Err(e) => return unavailable("Machine not read for a takeover", e),
+                Err(e) => return Ok(unavailable("Machine not read for a takeover", e)),
             }
         }
         let copy_on = match item
@@ -1076,11 +1146,11 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'
             d => match t.device(&team, &d).await {
                 Ok(Some(d)) if !d.machine_name.is_empty() => d.machine_name,
                 Ok(_) => "your machine".to_string(),
-                Err(e) => return unavailable("Machine not read for a takeover", e),
+                Err(e) => return Ok(unavailable("Machine not read for a takeover", e)),
             },
         };
         let (push_to, no_push) = super::by_branch::named(state, &team, &rec, &item, device).await;
-        return ok(json!({
+        return Ok(ok(json!({
             "run_id": run_id,
             "ticket": rec.ticket_key,
             "repo": rec.repo,
@@ -1092,39 +1162,22 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'
             "no_push": no_push,
             "was_writing": false,
             "copy_on": copy_on,
+            "taken_at": gs("local_taken_over_at"),
             "message": "You already have this run.",
-        }));
+        })));
     }
     if !TAKEABLE.contains(&rec.status.as_str()) {
-        return conflict(
+        return Ok(conflict(
             "This run has ended; there is nothing to take over. Its branch is yours to use.",
-        );
+        ));
     }
     if rec.executor != Executor::Local {
-        return conflict(
+        return Ok(conflict(
             "This run is in CoderHelm's cloud. Takeover is for a run on your machine; to finish a cloud run yourself, cancel it on its page, then pull its branch.",
-        );
+        ));
     }
-    // The machine finished and gave the run back; its work is on its way to
-    // the branch, and its copy is gone. Taken over now, the person would
-    // have neither. While the machine still holds the run it has the copy.
-    if (rec.landing.is_some()
-        || matches!(
-            rec.state,
-            Some(LocalState::Uploading) | Some(LocalState::Checking)
-        ))
-        && !rec.lease.holder.starts_with("local:")
-    {
-        return conflict(
-            "Your machine finished this round, and CoderHelm is checking its work before it goes on the branch. Take the run over once that's done.",
-        );
-    }
-    // The work is on its branch and a step in the cloud checks it now: two
-    // would work on the run at once.
-    if rec.state == Some(LocalState::Pushed) && rec.status == common::run_status::RUNNING {
-        return conflict(
-            "Your machine's work is on the run's branch, and CoderHelm is checking it now. Take the run over once that's done.",
-        );
+    if let Some(why) = being_checked(&rec) {
+        return Ok(conflict(why));
     }
     let at = now();
     let was_writing = writing_now(&rec, &claims.sub, at);
@@ -1138,10 +1191,15 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'
         Some(d) => match sends(&t, &team, writer).await {
             Ok(true) => (writer.to_string(), true),
             Ok(false) => (d.to_string(), false),
-            Err(e) => return unavailable("Machine not read for a takeover", e),
+            Err(e) => return Ok(unavailable("Machine not read for a takeover", e)),
         },
         None => (writer.to_string(), !writer.is_empty()),
     };
+    if on.open.is_some_and(|d| d != copy_device) {
+        return Ok(conflict(
+            "The run moved on just now. Look at it again and try once more.",
+        ));
+    }
     let holder = person_holder(&claims.sub);
     // The epoch moves on: nothing more of the machine's round is taken
     // (progress, upload or finish), and its next heartbeat tells it to stop
@@ -1153,31 +1211,51 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'
         ("local_taken_over_at", s(&rfc(at))),
         ("local_handed_device", s(&copy_device)),
         ("local_give_back_at", s("")),
+        (
+            super::open_here::OPEN_AT,
+            s(&on.open.map(|_| rfc(at)).unwrap_or_default()),
+        ),
         (super::handed::ASKED, s("")),
         // Theirs again before an earlier give-back went on.
         (common::local_runs::given::BRANCH, s("")),
     ];
+    // The round goes off the queue in the same write. One no machine claimed
+    // yet is named only there: the run says from here on which round its
+    // person has, so what started it goes on when they give the run back.
+    let mut people = vec![rec.person.as_str(), assignee_of(&rec)];
+    people.retain(|p| !p.is_empty());
+    people.dedup();
+    let mut works = Vec::new();
+    let mut round = None;
+    for person in &people {
+        match t.work_as_kept(&team, person, &run_id).await {
+            Ok(Some((w, kept))) => {
+                round = round.or(Some((w.round, w.kind())));
+                works.push((*person, Some(kept)));
+            }
+            Ok(None) => works.push((*person, None)),
+            Err(e) => return Ok(unavailable("Round not read for a takeover", e)),
+        }
+    }
+    let (number, kind) = round.unwrap_or((rec.round, rec.kind));
+    let mut sets = sets.to_vec();
+    if round.is_some() {
+        sets.push(("local_round", AttributeValue::N(number.to_string())));
+        sets.push(("local_round_kind", s(kind.as_str())));
+    }
     match t
-        .take_over(&team, &run_id, rec.lease.epoch, &holder, at, &sets)
+        .person_takes(&team, &rec, &holder, at, &sets, &works)
         .await
     {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => {
-            return conflict("The run moved on just now. Look at it again and try once more.")
-        }
-        Err(e) => return unavailable("Run not taken over", e),
+        // The round was offered meanwhile, or the run moved on.
+        Ok(Write::Refused) => return Err(Moved),
+        Err(e) => return Ok(unavailable("Run not taken over", e)),
     }
-    let _ = t.delete_work(&team, &rec.person, &run_id).await;
-    if assignee_of(&rec) != rec.person {
-        let _ = t.delete_work(&team, assignee_of(&rec), &run_id).await;
-    }
+    (rec.round, rec.kind) = (number, kind);
     // The run waits on the person who took it over.
     let pr_url = gs("pr_url");
-    let wait = common::run_wait::WaitingOn::action(
-        &format!("{who} took over"),
-        &format!("{who} is finishing this in their own session. Hand it back to CoderHelm when you want it to carry on."),
-        &pr_url,
-    );
+    let wait = taken_wait(&who, &pr_url);
     let why = common::handback::HandBack::new(
         common::handback::HumanOnly::PersonAction,
         &format!("{who} took over"),
@@ -1218,7 +1296,7 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'
     let mut item = item.clone();
     item.insert("local_handed_device".into(), s(&copy_device));
     let (push_to, no_push) = super::by_branch::named(state, &team, &rec, &item, device).await;
-    ok(json!({
+    Ok(ok(json!({
         "run_id": run_id,
         "ticket": rec.ticket_key,
         "repo": rec.repo,
@@ -1230,12 +1308,13 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str, on: On<'
         "no_push": no_push,
         "was_writing": was_writing,
         "copy_on": if !had_writer { String::new() } else if rec.machine_name.is_empty() { "your machine".to_string() } else { rec.machine_name.clone() },
+        "taken_at": rfc(at),
         "message": if was_writing {
             format!("{who} took over. The round on {} stops at its next checkpoint; nothing it already pushed is lost.", if rec.machine_name.is_empty() { "the machine" } else { &rec.machine_name })
         } else {
             format!("{who} took over. Nothing was writing for the run.")
         },
-    }))
+    })))
 }
 
 #[cfg(test)]

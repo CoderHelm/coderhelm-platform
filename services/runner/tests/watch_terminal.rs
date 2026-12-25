@@ -369,6 +369,9 @@ impl Term {
                     Some(']') => {
                         // A link: up to ESC \.
                         while let Some(e) = c.next() {
+                            if e == '\u{7}' {
+                                break;
+                            }
                             if e == '\u{1b}' {
                                 c.next();
                                 break;
@@ -1231,14 +1234,9 @@ fn the_arrows_work_everywhere_and_after_everything() {
         arrows_work(&mut t, "inside, after the log");
         // Taking over is refused here; the screen comes back all the same.
         t.press("t");
-        t.shows("Take over FERN-128?");
-        read();
-        t.press("y");
-        t.until("what the command says", |s| {
-            !s.alternate && s.text().contains("Press Enter to go back")
+        t.until("back, with why not", |s| {
+            s.alternate && s.text().contains("Nothing was taken over.")
         });
-        t.press("\r");
-        t.until("back", |s| s.alternate && s.text().contains("up down pick"));
         arrows_work(&mut t, "after taking over");
         t.press("q");
         t.ends();
@@ -1545,3 +1543,6 @@ fn shots() {
     t.shows("No tickets have run here yet");
     keep("empty", &t);
 }
+
+#[path = "watch_terminal/takeover.rs"]
+mod takeover;

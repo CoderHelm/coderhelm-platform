@@ -60,6 +60,10 @@ pub(crate) struct Git {
     pub refs: BTreeMap<String, String>,
     made: u64,
     pub pull: Option<Pull>,
+    /// Another pull request, as GitHub answers it.
+    pub other: Option<Value>,
+    /// What was said on issue 7.
+    pub said: Vec<String>,
     /// The `tests` check on the pull request's head: `None` while it runs.
     pub ci: Option<&'static str>,
     /// Who approved the head.
@@ -92,6 +96,8 @@ impl Git {
             refs: BTreeMap::new(),
             made: 0,
             pull: None,
+            other: None,
+            said: vec![],
             ci: None,
             approved_by: vec![],
             unknown: vec![],
@@ -761,6 +767,18 @@ impl Git {
                 self.pull.as_ref()?;
                 Some((200, self.pull_json()))
             }
+            ("GET", ["pulls", n])
+                if self
+                    .other
+                    .as_ref()
+                    .is_some_and(|o| o["number"].as_u64() == n.parse().ok()) =>
+            {
+                Some((200, self.other.clone()?))
+            }
+            ("POST", ["issues", "7", "comments"]) => {
+                self.said.push(s("body"));
+                Some((201, json!({"id": self.said.len(), "body": s("body")})))
+            }
             ("GET", ["pulls", "1", "files"]) => {
                 let head = self.head();
                 Some((200, json!(self.changed(BASE, &head))))
@@ -809,7 +827,11 @@ impl Git {
             ("GET", ["commits"]) => Some((200, json!([]))),
             ("GET", ["commits", at]) => {
                 let sha = self.commit_of(at)?;
-                Some((200, self.commit_json(&sha)))
+                let mut commit = self.commit_json(&sha);
+                if let Some(parent) = self.parents(&sha).first() {
+                    commit["files"] = json!(self.changed(parent, &sha));
+                }
+                Some((200, commit))
             }
             ("GET", ["actions", "runs"]) | ("GET", ["actions", "workflows", _, "runs"]) => {
                 Some((200, json!({"total_count": 0, "workflow_runs": []})))
