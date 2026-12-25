@@ -19839,7 +19839,7 @@
                 }
               }
             },
-            "description": "Somebody took the run over and hasn't given it back."
+            "description": "Somebody has this run or another run of its ticket. `error` says who, and `run_id` is that other run."
           },
           "429": {
             "content": {

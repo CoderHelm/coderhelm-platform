@@ -325,7 +325,7 @@ pub(super) async fn ticket_runs(
     }
 }
 
-type Item = std::collections::HashMap<String, AttributeValue>;
+pub(super) type Item = std::collections::HashMap<String, AttributeValue>;
 
 /// Whether the newest of a GitHub issue's runs in `repo` (`owner/name`; an
 /// issue number names an issue only within its repository) ended on a
@@ -350,7 +350,7 @@ pub fn retry_note(i: &Item) -> Option<String> {
     common::merged_ticket::carried_note(i)
 }
 
-fn field<'a>(i: &'a Item, k: &str) -> &'a str {
+pub(super) fn field<'a>(i: &'a Item, k: &str) -> &'a str {
     i.get(k)
         .and_then(|v| v.as_s().ok())
         .map(|v| v.as_str())
@@ -366,10 +366,20 @@ fn own_runs(items: Vec<Item>, repo: Option<&str>) -> Vec<Item> {
         .collect()
 }
 
-/// The newest run (ULIDs sort lexicographically by creation time).
+/// The earlier run that had the ticket when `i` was to start: `i` never
+/// started, and the ticket is still that one's.
+pub(super) fn gave_way_to(i: &Item) -> Option<&str> {
+    let to = field(i, "retried_as");
+    let earlier = !to.is_empty() && to < field(i, "run_id");
+    (earlier && field(i, "status") == common::run_status::RETRIED).then_some(to)
+}
+
+/// The newest run that started (ULIDs sort lexicographically by creation
+/// time).
 fn latest_run(items: &[Item]) -> Option<&Item> {
     items
         .iter()
+        .filter(|i| gave_way_to(i).is_none())
         .max_by(|a, b| field(a, "run_id").cmp(field(b, "run_id")))
 }
 
@@ -411,16 +421,32 @@ fn noted(run: &Item, line: &str) -> bool {
     })
 }
 
-/// Why the run `item` isn't retried: a person has a run of its ticket.
+/// The runs of `item`'s ticket: a GitHub issue's in its own repository.
+pub(super) async fn runs_of(
+    state: &AppState,
+    team_id: &str,
+    item: &Item,
+) -> Result<Vec<Item>, String> {
+    let runs = ticket_runs(state, team_id, field(item, "ticket_id")).await?;
+    let issue = field(item, "ticket_source") == "github";
+    Ok(own_runs(runs, issue.then(|| field(item, "repo"))))
+}
+
+/// Whether the newest run of `item`'s ticket went on in one that isn't
+/// recorded yet. `item` is as its record says now, `runs` may lag behind.
+pub(super) fn next_is_due(runs: &[Item], item: &Item) -> bool {
+    let newest = latest_run(runs).filter(|r| field(r, "run_id") > field(item, "run_id"));
+    field(newest.unwrap_or(item), "status") == common::run_status::RETRIED
+}
+
+/// The run of `item`'s ticket a person has, and why nothing starts beside it.
 pub(crate) async fn person_on_ticket_of(
     state: &AppState,
     team_id: &str,
     item: &Item,
-) -> Result<Option<String>, String> {
-    let runs = ticket_runs(state, team_id, field(item, "ticket_id")).await?;
-    let issue = field(item, "ticket_source") == "github";
-    let runs = own_runs(runs, issue.then(|| field(item, "repo")));
-    Ok(with_person(&runs).map(|(_, who)| theirs(&who)))
+) -> Result<Option<(String, String)>, String> {
+    let runs = runs_of(state, team_id, item).await?;
+    Ok(with_person(&runs).map(|(run, who)| (field(run, "run_id").to_string(), theirs(&who))))
 }
 
 /// A run of `item`'s ticket later than `item` that its branch may matter to
@@ -430,9 +456,7 @@ pub(crate) async fn later_run_counts(
     team_id: &str,
     item: &Item,
 ) -> Result<Option<String>, String> {
-    let runs = ticket_runs(state, team_id, field(item, "ticket_id")).await?;
-    let issue = field(item, "ticket_source") == "github";
-    let runs = own_runs(runs, issue.then(|| field(item, "repo")));
+    let runs = runs_of(state, team_id, item).await?;
     let mine = field(item, "run_id");
     let mut later = runs.iter().filter(|r| field(r, "run_id") > mine);
     Ok(later
@@ -453,15 +477,18 @@ fn branch_counts(i: &Item) -> bool {
     !over || persons
 }
 
+/// Why an older run isn't reopened or started over.
+pub(crate) fn has_newer(later: &str) -> String {
+    format!("The ticket has a newer run ({later}). Go on with that one.")
+}
+
 /// The newest run of `item`'s ticket when that is a later one than `item`.
 pub(crate) async fn later_run(
     state: &AppState,
     team_id: &str,
     item: &Item,
 ) -> Result<Option<String>, String> {
-    let runs = ticket_runs(state, team_id, field(item, "ticket_id")).await?;
-    let issue = field(item, "ticket_source") == "github";
-    let runs = own_runs(runs, issue.then(|| field(item, "repo")));
+    let runs = runs_of(state, team_id, item).await?;
     let newest = latest_run(&runs).map(|r| field(r, "run_id").to_string());
     Ok(newest.filter(|id| id.as_str() > field(item, "run_id")))
 }

@@ -151,6 +151,7 @@ pub mod base_images;
 /// Billing on the hosted deployment: plans, the Stripe state machine, the
 /// reconciler and its outbox, entitlements. Never limits a self-hosted install.
 pub mod billing;
+pub mod branch_commits;
 pub mod browser_suite;
 pub mod connected_access;
 pub mod data_writer;

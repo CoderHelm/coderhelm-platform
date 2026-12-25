@@ -155,8 +155,11 @@ impl Part {
     fn has_content(&self) -> bool {
         self.lines.iter().any(|l| {
             let t = l.trim();
+            // `#42 was closed` is a pull request, not a heading.
+            let after = t.trim_start_matches('#');
+            let heading = after.len() < t.len() && (after.is_empty() || after.starts_with(' '));
             !(t.is_empty()
-                || t.starts_with('#')
+                || heading
                 || (t.starts_with("<!--") && t.ends_with("-->"))
                 || t.starts_with("<a name="))
         })
@@ -699,6 +702,14 @@ mod tests {
         let out = layout(&format!("{}\n\n{stack}", body()));
         assert!(out.contains(stack), "{out}");
         assert!(visible(&out).contains("#42 first, then this one."), "{out}");
+        assert_eq!(layout(&out), out);
+    }
+
+    #[test]
+    fn one_line_that_begins_with_a_number_is_text() {
+        let stack = "<!-- coderhelm:stack -->\n#42 goes first.\n<!-- /coderhelm:stack -->";
+        let out = layout(&format!("{}\n\n{stack}", body()));
+        assert!(out.contains(stack), "{out}");
         assert_eq!(layout(&out), out);
     }
 

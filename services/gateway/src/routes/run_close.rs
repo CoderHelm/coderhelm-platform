@@ -1066,7 +1066,7 @@ pub async fn reopen_run(
                 Json(json!({
                     "status": run_status::CLOSED,
                     "run_id": later,
-                    "message": format!("The ticket has a newer run ({later}). Go on with that one."),
+                    "message": super::trigger_gate::has_newer(&later),
                 })),
             ));
         }
