@@ -297,6 +297,11 @@ pub(super) async fn ticket_runs(
     team_id: &str,
     ticket_id: &str,
 ) -> Result<Vec<Item>, String> {
+    // A run without a ticket shares it with no other, and an index has no
+    // empty key to ask for.
+    if ticket_id.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     let mut start = None;
     loop {
