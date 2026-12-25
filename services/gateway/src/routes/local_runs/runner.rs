@@ -682,6 +682,7 @@ pub fn person_state(
         }),
         list_again: device.looked_at,
         owner_answers: true,
+        shows_mcp: true,
         mcp_were_on: set
             .mcp_were_on
             .get(&device.device_id)
@@ -1453,6 +1454,7 @@ pub async fn poll(
     let wait = req.wait_secs.min(runner_api::LONG_POLL_SECS);
     let started = std::time::Instant::now();
     let mut first = true;
+    let mut handed = req.handed.clone();
     loop {
         let leases = renew_held(&state, &c, &team, &req).await;
         let offers = make_offers(&state, &c, &team, &req, &person).await;
@@ -1463,12 +1465,9 @@ pub async fn poll(
         let notices =
             take_notices(&state, &c, acks, req.desktop.as_ref(), &req.runner_version).await;
         let command = team.paused().then_some(Command::StopAll);
-        let give_back = if req.handed.is_empty() {
-            Vec::new()
-        } else {
-            super::handed::asked_back(&state, &c.device.team_id, &c.device.device_id, &req.handed)
-                .await
-        };
+        let give_back =
+            super::handed::asked_back(&state, &c.device.team_id, &c.device.device_id, &mut handed)
+                .await;
         let done = !leases.is_empty()
             || !offers.is_empty()
             || !notices.is_empty()
@@ -2919,6 +2918,7 @@ pub async fn settings(
             .cloned()
             .unwrap_or_default(),
         owner_answers: true,
+        shows_mcp: true,
         mcp_were_on: set
             .mcp_were_on
             .get(&c.device.device_id)
@@ -3170,7 +3170,7 @@ mod services_tests {
         assert_eq!(p.setup["acme/api"].skills, ["user:release-notes"]);
         assert_eq!(p.setup_off, Some(off));
         // The runner may turn live systems on: only the owner answers.
-        assert!(p.owner_answers);
+        assert!(p.owner_answers && p.shows_mcp);
         // An admin turned people's own setup off: no default at all.
         team.policy.local_runs.own_setup.on = false;
         let p = person_state(&set, &device, &team);

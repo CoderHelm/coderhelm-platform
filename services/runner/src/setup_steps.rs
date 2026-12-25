@@ -1094,7 +1094,7 @@ mod tests {
             "What runs on this Mac get:\n\
              From your Claude account: Notion, Google Drive on; Gmail off\n\
              On this Mac: none\n\
-             From this repository: none"
+             From your repositories: none"
         );
         let mut script = Script::keys(&[Enter]);
         let mut out = Vec::new();
@@ -1202,7 +1202,7 @@ mod tests {
             "larkspur/checkout's .mcp.json: ",
             "What runs on this Mac get:",
             "From your Claude account: none",
-            "From this repository: design-tokens on; preview off",
+            "From your repositories: design-tokens on; preview off",
         ] {
             assert!(out.contains(line), "{line} isn't shown:\n{out}");
         }

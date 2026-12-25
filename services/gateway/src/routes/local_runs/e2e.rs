@@ -55,6 +55,8 @@ use crate::fake_aws::{self, Fake};
 use crate::middleware::auth::SESSION_TTL_SECS;
 use crate::AppState;
 
+use super::handed_tests::set;
+
 const TEAM: &str = "TEAM#larkspur";
 const USER: &str = "USER#priya";
 const EMAIL: &str = "priya.raman@larkspur.example";
@@ -670,7 +672,7 @@ async fn record(State(w): State<Arc<Mutex<Wire>>>, req: Request, next: Next) -> 
     r
 }
 
-/// The editors a takeover looks for, each a stand-in on the test's PATH.
+/// Editors a person has, each a stand-in on the test's PATH.
 const EDITORS: [&str; 2] = ["cursor", "code"];
 
 /// The runner's file keystore passphrase: made once per test process,
@@ -788,21 +790,9 @@ impl World {
         super::tables(&self.state)
     }
 
-    /// The folders the machine's editor was asked to open.
-    async fn opened(&self) -> Vec<String> {
-        let at = self.out().join("opened.txt");
-        // The runner doesn't wait for the editor it starts.
-        for _ in 0..50 {
-            if at.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        std::fs::read_to_string(at)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect()
+    /// The folders an editor was asked to open: a takeover opens none.
+    fn opened(&self) -> String {
+        std::fs::read_to_string(self.out().join("opened.txt")).unwrap_or_default()
     }
 
     /// The team, Priya, the policy, her settings, and a round
@@ -1039,9 +1029,9 @@ impl World {
                 &format!("#!/bin/sh\necho '{says}'\n"),
             );
         }
-        // A takeover opens the copy in an editor. This machine's writes down
-        // the folder and opens nothing: the person at the Mac the tests run
-        // on sees no window.
+        // Nothing here opens an editor. If it did, this machine's would
+        // write that down and open nothing: the person at the Mac the tests
+        // run on sees no window.
         for editor in EDITORS {
             write_exec(
                 &self.bin_dir().join(editor),
@@ -1317,6 +1307,10 @@ exit 0
 
     /// The real gateway router with a recorder in front, on a local port.
     async fn serve(mut self) -> World {
+        // Asked what it takes; `set_worker_takes` says the answer.
+        if let Some(st) = Arc::get_mut(&mut self.state) {
+            st.config.worker_function_name = "worker".into();
+        }
         let app = crate::build_app(self.state.clone()).layer(axum::middleware::from_fn_with_state(
             self.wire.clone(),
             record,
@@ -1355,7 +1349,7 @@ exit 0
                 "the runner's HOME is the real one"
             );
         }
-        // Without them a takeover opens a window on this very machine.
+        // Without them a mistake could open a window on this very machine.
         for editor in EDITORS {
             assert!(
                 self.bin_dir().join(editor).is_file(),
@@ -2936,7 +2930,7 @@ async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() 
     for group in [
         "From your Claude account",
         "On this machine",
-        "From this repository",
+        "From your repositories",
     ] {
         assert!(out.stdout.contains(group), "{group}: {}", out.stdout);
     }
@@ -5386,170 +5380,286 @@ async fn commands_at_the_same_moment_keep_the_machine_connected() {
     assert!(w.home().join(".coderhelm/claude").is_dir());
 }
 
-/// The commands a refused give-back prints, run as printed from the copies
-/// a real takeover leaves, with GitHub's address leading to the stand-in's
-/// repositories. Answers whether the shell ended well, and what it said.
-fn run_as_printed(w: &World, copy: &Path, said: &str) -> (bool, String) {
-    let lines: Vec<&str> = said
-        .lines()
-        .take_while(|l| !l.starts_with("If you use"))
-        .filter(|l| l.starts_with("  "))
-        .collect();
-    let o = Command::new("sh")
-        .args(["-c", &lines.join("\n")])
-        .current_dir(copy)
-        .env("HOME", w.home())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_COUNT", "2")
+/// Priya's machine codes the run, she takes it over while Claude works, and
+/// the round leaves its copy. Answers the copies: one, or one for each of
+/// two repositories.
+async fn with_priya(name: &str, run: &str, branch: &str, two: bool) -> (World, Vec<PathBuf>) {
+    require_runner();
+    let edit = if two { Edit::Parts } else { Edit::Plan };
+    let w = World::new(name, run, edit).await;
+    w.f.store
+        .set_worker_takes(&[common::local_runs::given::TAKES]);
+    let t = w.tables();
+    // As the worker's hand-off leaves them.
+    set(&w.state, run, "local_branch", branch).await;
+    set(&w.state, run, "base_branch", "main").await;
+    let ticket = Tables::blob_key(TEAM, run, 0, "ticket");
+    t.put_blob(&ticket, &json!({"ticket_id": TICKET}))
+        .await
+        .unwrap();
+    if two {
+        let mut settings = t.settings_of(TEAM, USER).await.unwrap();
+        settings.repos.push(PART.into());
+        let at = settings.version;
+        t.save_settings(TEAM, USER, &settings, at).await.unwrap();
+        let key = Tables::blob_key(TEAM, run, 1, "brief");
+        let mut brief: Brief = t.blob(&key).await.unwrap().unwrap();
+        brief.parts = vec![runner_api::run::RepoPart {
+            repo: PART.into(),
+            base_branch: "main".into(),
+            base_sha: w.gh.part_sha.clone(),
+            plan: Vec::new(),
+            scope: Vec::new(),
+            commands: Vec::new(),
+            recheck: None,
+        }];
+        t.put_blob(&key, &brief).await.unwrap();
+    }
+    w.setup().await;
+    std::fs::create_dir_all(w.out()).unwrap();
+    std::fs::write(w.out().join("steer.mode"), "").unwrap();
+    std::fs::write(w.out().join("draft.mode"), "").unwrap();
+    let out = w.out();
+    let mut take = w.runner(&["takeover", run]);
+    let taker = tokio::task::spawn_blocking(move || {
+        let until = Instant::now() + Duration::from_secs(120);
+        while !out.join("waiting").exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        take.output().unwrap()
+    });
+    w.daemon_once().await;
+    let o = taker.await.unwrap();
+    assert!(
+        o.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stderr),
+        w.dump()
+    );
+    assert_eq!(w.opened(), "", "a window by itself");
+    let folder = w.home().join(".coderhelm/work").join(run);
+    let copies = if two {
+        vec![folder.join("checkout"), folder.join("payments")]
+    } else {
+        vec![folder]
+    };
+    (w, copies)
+}
+
+/// `coderhelm giveback` as Priya, whose own git signs in to GitHub: its
+/// address leads to the stand-in's repositories. Answers whether the run
+/// went back, and what she read.
+async fn gives_back(w: &World, note: &str) -> (bool, String) {
+    let mut c = w.runner(&["giveback", &w.run_id, "--yes", "--note", note]);
+    // Who she is to git.
+    std::fs::write(
+        w.home().join(".gitconfig"),
+        format!("[user]\n name = Priya Raman\n email = {EMAIL}\n"),
+    )
+    .unwrap();
+    c.env("GIT_CONFIG_COUNT", "2")
         .env(
             "GIT_CONFIG_KEY_0",
-            format!("url.file://{}/.insteadOf", w.gh.projects.display()),
+            format!("url.file://{}/larkspur/.insteadOf", w.gh.projects.display()),
         )
-        .env("GIT_CONFIG_VALUE_0", "https://github.com/")
+        .env("GIT_CONFIG_VALUE_0", "https://github.com/larkspur/")
         // A copy takes no folder as an address; the stand-in is one.
         .env("GIT_CONFIG_KEY_1", "protocol.file.allow")
-        .env("GIT_CONFIG_VALUE_1", "always")
-        .stdin(Stdio::null())
-        .output()
+        .env("GIT_CONFIG_VALUE_1", "always");
+    let o = tokio::task::spawn_blocking(move || c.output().unwrap())
+        .await
         .unwrap();
     let text = [o.stdout, o.stderr].concat();
     (o.status.success(), String::from_utf8_lossy(&text).into())
 }
 
-/// Priya takes over while Claude works, changes the code and gives it back:
-/// it isn't taken, both copies stay with everything in them, and the
-/// commands she reads put it on GitHub from there, in one repository and in
-/// two. A push GitHub refuses changes nothing in the copy.
+/// The run went on: the worker was told, once at least.
+fn went_on(w: &World) -> bool {
+    use common::local_runs::Tick;
+    w.sent()
+        .iter()
+        .any(|m| matches!(m, WorkerMessage::LocalTick(t) if t.tick == Tick::GivenBack))
+}
+
+/// Priya commits, leaves a change uncommitted and gives the run back. The
+/// push fails, then GitHub doesn't show it, then CoderHelm refuses: each
+/// time everything is in her copy and the run is still hers. Then it goes
+/// on from the branch, which holds CoderHelm's work and both of hers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refused_give_back_prints_commands_that_push_the_work() {
-    require_runner();
-    for two in [false, true] {
-        let (name, run, edit) = if two {
-            ("backtwo", "run_651", Edit::Parts)
-        } else {
-            ("backone", "run_650", Edit::Plan)
-        };
-        let w = World::new(name, run, edit).await;
-        let t = w.tables();
-        if two {
-            let mut settings = t.settings_of(TEAM, USER).await.unwrap();
-            settings.repos.push(PART.into());
-            let at = settings.version;
-            t.save_settings(TEAM, USER, &settings, at).await.unwrap();
-            let key = Tables::blob_key(TEAM, run, 1, "brief");
-            let mut brief: Brief = t.blob(&key).await.unwrap().unwrap();
-            brief.parts = vec![runner_api::run::RepoPart {
-                repo: PART.into(),
-                base_branch: "main".into(),
-                base_sha: w.gh.part_sha.clone(),
-                plan: Vec::new(),
-                scope: Vec::new(),
-                commands: Vec::new(),
-                recheck: None,
-            }];
-            t.put_blob(&key, &brief).await.unwrap();
-        }
-        w.setup().await;
-        std::fs::create_dir_all(w.out()).unwrap();
-        std::fs::write(w.out().join("steer.mode"), "").unwrap();
-        let out = w.out();
-        let mut take = w.runner(&["takeover", run]);
-        let taker = tokio::task::spawn_blocking(move || {
-            let until = Instant::now() + Duration::from_secs(120);
-            while !out.join("waiting").exists() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            take.output().unwrap()
-        });
-        w.daemon_once().await;
-        let o = taker.await.unwrap();
-        assert!(
-            o.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&o.stderr),
-            w.dump()
-        );
-        let folder = w.home().join(".coderhelm/work").join(run);
-        let copy = if two {
-            folder.join("checkout")
-        } else {
-            folder.clone()
-        };
-        // The editor opens the copy she took, once.
-        assert_eq!(w.opened().await, [copy.to_string_lossy()]);
-        let mut files = vec![(REPO, copy.join("src/note.ts"), "export const note = 1;\n")];
-        if two {
-            files.push((PART, folder.join("payments/src/refund.ts"), "// mine\n"));
-        }
-        for (_, at, text) in &files {
-            std::fs::write(at, text).unwrap_or_else(|e| panic!("{at:?}: {e}\n{}", w.dump()));
-        }
+async fn a_run_given_back_goes_on_from_its_branch_and_no_step_loses_work() {
+    let (run, branch) = ("run_650", "coderhelm/shop-412-650");
+    let (w, copies) = with_priya("backone", run, branch, false).await;
+    let copy = &copies[0];
+    std::fs::write(copy.join("src/note.ts"), "export const note = 1;\n").unwrap();
+    git(copy, &["add", "src/note.ts"]);
+    git(copy, &["commit", "-q", "-m", "My own commit"]);
+    let mine = git(copy, &["rev-parse", "HEAD"]);
+    std::fs::write(copy.join("src/late.ts"), "export const late = 2;\n").unwrap();
 
-        let mut back = w.runner(&["giveback", run, "--yes"]);
-        let o = tokio::task::spawn_blocking(move || back.output().unwrap())
-            .await
-            .unwrap();
-        let said = String::from_utf8_lossy(&o.stderr).to_string();
-        assert_eq!(o.status.code(), Some(1), "{said}\n{}", w.dump());
-        let whole = |when: &str| {
-            for (_, at, text) in &files {
-                assert_eq!(
-                    std::fs::read_to_string(at).unwrap(),
-                    *text,
-                    "{when}: {said}"
-                );
-            }
-        };
-        whole("refused");
-        assert_eq!(w.record().await.state, Some(LocalState::TakenOver));
+    let bare = w.gh.projects.join(format!("{REPO}.git"));
+    let name = format!("refs/heads/{branch}");
+    let there = || git(&bare, &["for-each-ref", "--format=%(objectname)", &name]);
+    let still_hers = |step: &str, said: &str| {
+        for (f, text) in [
+            ("src/note.ts", "export const note = 1;\n"),
+            ("src/late.ts", "export const late = 2;\n"),
+            ("draft.txt", "half a thought\n"),
+        ] {
+            let now = std::fs::read_to_string(copy.join(f)).unwrap_or_default();
+            assert_eq!(now, text, "{step}: {f}\n{said}\n{}", w.dump());
+        }
+        git(copy, &["merge-base", "--is-ancestor", &mine, "HEAD"]);
+        assert!(!went_on(&w), "{step}: the run went on\n{said}");
+    };
 
-        // `git push` alone goes nowhere from a copy, so the words say more.
-        // GitHub refuses the first time: nothing in the copies changes.
-        let hooks: Vec<PathBuf> = files
-            .iter()
-            .map(|(r, ..)| w.gh.projects.join(format!("{r}.git/hooks/pre-receive")))
-            .collect();
-        for h in &hooks {
-            std::fs::create_dir_all(h.parent().unwrap()).unwrap();
-            write_exec(h, "#!/bin/sh\nexit 1\n");
-        }
-        let (went, text) = run_as_printed(&w, &copy, &said);
-        assert!(!went, "{text}");
-        whole("push refused");
-        for h in &hooks {
-            std::fs::remove_file(h).unwrap();
-        }
-        let (went, text) = run_as_printed(&w, &copy, &said);
-        assert!(went, "{said}\n{text}");
-        whole("pushed");
-        let tail = run.replace('_', "-");
-        let branch = format!(
-            "{}-my-changes-{}",
-            TICKET.to_lowercase(),
-            &tail[tail.len() - 6..]
-        );
-        for (repo, at, text) in &files {
-            let file = at.file_name().unwrap().to_str().unwrap();
-            let bare = w.gh.projects.join(format!("{repo}.git"));
-            let there = git(&bare, &["show", &format!("{branch}:src/{file}")]);
-            assert_eq!(there, text.trim(), "{repo}");
-        }
+    // The push. Only this branch: other tests use the same repository.
+    let hooks = bare.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let refuse = hooks.join("pre-receive");
+    write_exec(
+        &refuse,
+        &format!(
+            "#!/bin/sh\nwhile read -r a b ref; do [ \"$ref\" = {name} ] && exit 1; done\nexit 0\n"
+        ),
+    );
+    let (went, said) = gives_back(&w, "Keep the note").await;
+    assert!(!went, "{said}\n{}", w.dump());
+    still_hers("the push", &said);
+    assert_eq!(there(), "", "{said}");
+    assert_eq!(w.record().await.state, Some(LocalState::TakenOver));
+    std::fs::remove_file(&refuse).unwrap();
 
-        // Somebody's newer commit is on that branch by now: the same
-        // command is refused, and neither side loses anything.
-        let bare = w.gh.projects.join(format!("{REPO}.git"));
-        let tree = format!("{branch}^{{tree}}");
-        let newer = git(&bare, &["commit-tree", &tree, "-p", &branch, "-m", "Newer"]);
-        git(
-            &bare,
-            &["update-ref", &format!("refs/heads/{branch}"), &newer],
-        );
-        git(&copy, &["commit", "-q", "--allow-empty", "-m", "Mine"]);
-        let (_, text) = run_as_printed(&w, &copy, &said);
-        assert!(text.contains("[rejected]"), "{text}");
-        assert_eq!(git(&bare, &["rev-parse", &branch]), newer);
-        whole("refused for newer commits");
+    // Reading it back.
+    let lose = hooks.join("post-receive");
+    write_exec(
+        &lose,
+        &format!("#!/bin/sh\nwhile read -r a b ref; do [ \"$ref\" = {name} ] && git update-ref -d {name}; done\nexit 0\n"),
+    );
+    let (went, said) = gives_back(&w, "Keep the note").await;
+    assert!(!went, "{said}\n{}", w.dump());
+    still_hers("reading it back", &said);
+    assert_eq!(w.record().await.state, Some(LocalState::TakenOver));
+    std::fs::remove_file(&lose).unwrap();
+
+    // The give back: the server can't take it at that moment.
+    w.f.store.set_worker_takes(&[]);
+    let (went, said) = gives_back(&w, "Keep the note").await;
+    assert!(!went, "{said}\n{}", w.dump());
+    assert!(said.contains("Try again in a few minutes"), "{said}");
+    still_hers("the give back", &said);
+    assert_eq!(w.record().await.state, Some(LocalState::TakenOver));
+    w.f.store
+        .set_worker_takes(&[common::local_runs::given::TAKES]);
+
+    let (went, said) = gives_back(&w, "Keep the note").await;
+    assert!(went, "{said}\n{}", w.dump());
+    assert!(went_on(&w), "{said}\n{}", w.dump());
+    assert_ne!(w.record().await.state, Some(LocalState::TakenOver));
+    // Runs are kept by their id, not under a sort key.
+    let rows = w.f.store.rows("runs");
+    let row = rows.iter().find(|r| r["run_id"] == run).unwrap();
+    let on = &row[common::local_runs::given::BRANCH];
+    assert_eq!(on, &json!(branch), "{row}");
+    let head = there();
+    assert_eq!(head, git(copy, &["rev-parse", "HEAD"]));
+    git(&bare, &["merge-base", "--is-ancestor", &mine, &head]);
+    for (f, text) in [
+        ("src/note.ts", "export const note = 1;"),
+        ("src/late.ts", "export const late = 2;"),
+        ("draft.txt", "half a thought"),
+    ] {
+        assert_eq!(git(&bare, &["show", &format!("{branch}:{f}")]), text);
     }
+    let by = git(&bare, &["log", "-1", "--format=%ae", branch]);
+    assert_eq!(by, EMAIL, "her own name is on her work");
+    // The copy stays a while, and isn't hers to give back any more.
+    assert!(copy.join("src/late.ts").is_file());
+    let (went, said) = gives_back(&w, "").await;
+    assert!(!went && said.contains("isn't with you"), "{said}");
+}
+
+/// A copy made from the run's branch, given back with nothing changed: it
+/// isn't the round's own start, and the run goes on all the same, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_fetched_from_its_branch_goes_back_unchanged() {
+    let (run, branch) = ("run_653", "coderhelm/shop-412-653");
+    let (w, copies) = with_priya("backsame", run, branch, false).await;
+    let copy = &copies[0];
+    // The branch has what the round did, and the copy starts there.
+    let tip = git(copy, &["rev-parse", "HEAD"]);
+    let bare = w.gh.projects.join(format!("{REPO}.git"));
+    let name = format!("refs/heads/{branch}");
+    let to = bare.to_string_lossy().to_string();
+    // A copy takes no folder as an address by itself.
+    let allow = ["-c", "protocol.file.allow=always", "push", "-q"];
+    git(
+        copy,
+        &[&allow[..], &[&to, &format!("{tip}:{name}")]].concat(),
+    );
+    let at = w.home().join(format!(".coderhelm/state/handed/{run}.json"));
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+    record["base_sha"] = json!(tip);
+    record["tip"] = json!(tip);
+    std::fs::write(&at, record.to_string()).unwrap();
+
+    let (went, said) = gives_back(&w, "").await;
+    assert!(went, "{said}\n{}", w.dump());
+    assert!(said.contains("Nothing had changed"), "{said}");
+    assert!(went_on(&w), "{said}\n{}", w.dump());
+    let there = git(&bare, &["for-each-ref", "--format=%(objectname)", &name]);
+    assert_eq!(there, tip, "nothing was pushed");
+    assert_ne!(w.record().await.state, Some(LocalState::TakenOver));
+}
+
+/// GitHub can't be read when CoderHelm checks the branch: the answer is to
+/// try again, and the run stays with its person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_coderhelm_cant_read_leaves_the_run_with_its_person() {
+    let (w, copies) = with_priya("backread", "run_652", "unreadable/shop-412-652", false).await;
+    let at = copies[0].join("src/note.ts");
+    std::fs::write(&at, "export const note = 1;\n").unwrap();
+    for _ in 0..2 {
+        let (went, said) = gives_back(&w, "").await;
+        assert!(!went, "{said}\n{}", w.dump());
+        assert!(said.contains("still here"), "{said}");
+        assert!(!went_on(&w), "{said}");
+        assert_eq!(w.record().await.state, Some(LocalState::TakenOver));
+        let now = std::fs::read_to_string(&at).unwrap();
+        assert_eq!(now, "export const note = 1;\n");
+    }
+}
+
+/// A run across two repositories can't go back with changes yet: nothing is
+/// pushed or committed, and both copies stay as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_in_two_repositories_stays_with_its_person() {
+    let (run, branch) = ("run_651", "coderhelm/shop-412-651");
+    let (w, copies) = with_priya("backtwo", run, branch, true).await;
+    let files = [
+        (copies[0].join("src/note.ts"), "export const note = 1;\n"),
+        (copies[1].join("src/refund.ts"), "// mine\n"),
+    ];
+    for (at, text) in &files {
+        std::fs::write(at, text).unwrap_or_else(|e| panic!("{at:?}: {e}\n{}", w.dump()));
+    }
+    let heads = || -> Vec<String> {
+        copies
+            .iter()
+            .map(|c| git(c, &["rev-parse", "HEAD"]))
+            .collect()
+    };
+    let before = heads();
+    let (went, said) = gives_back(&w, "").await;
+    assert!(!went, "{said}\n{}", w.dump());
+    assert_eq!(before, heads());
+    for (at, text) in &files {
+        assert_eq!(std::fs::read_to_string(at).unwrap(), *text, "{said}");
+    }
+    assert!(!went_on(&w), "{said}");
+    assert_eq!(w.record().await.state, Some(LocalState::TakenOver));
+    let name = format!("refs/heads/{branch}");
+    let bare = w.gh.projects.join(format!("{REPO}.git"));
+    assert_eq!(git(&bare, &["for-each-ref", &name]), "");
 }
 
 /// Priya takes the run over just before one of her machine's messages
@@ -5628,7 +5738,7 @@ async fn taken_over_just_before(
         );
     }
     if working {
-        assert_eq!(w.opened().await, [copy.to_string_lossy()], "{beat:?}");
+        assert_eq!(w.opened(), "", "{beat:?}: a window by itself");
         // And `coderhelm giveback` finds it.
         let mut list = w.runner(&["giveback"]);
         let o = tokio::task::spawn_blocking(move || list.output().unwrap())

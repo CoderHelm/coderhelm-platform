@@ -54,8 +54,8 @@ Runs
   coderhelm asks                what runs are asking you to allow
   coderhelm allow <ask> once|always|deny   answer one
   coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
-  coderhelm takeover <ticket>   take your run over: its copy opens here, Claude resumes there
-  coderhelm giveback <ticket>   give it back: your changes go back and CoderHelm goes on
+  coderhelm takeover <ticket>   take your run over: it opens in your own Claude Code, in this terminal
+  coderhelm giveback <ticket> [--note \"...\"]   give it back: your work goes on its branch and CoderHelm goes on
   coderhelm move <ticket> [--to here|mine|cloud|<machine>]   move a run before its coding starts
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
   coderhelm                     every run of yours, live, on one screen; ? lists the keys (coderhelm watch too)
@@ -142,6 +142,12 @@ pub(crate) fn ask(prompt: &str) -> String {
         let _ = std::io::BufReader::new(t).read_line(&mut s);
     }
     s.trim().to_string()
+}
+
+/// A question that only a typed yes answers with yes.
+pub(crate) fn yes_to(prompt: &str) -> bool {
+    let a = ask(prompt);
+    a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes")
 }
 
 pub(crate) fn flag(args: &[String], name: &str) -> Option<String> {
@@ -761,6 +767,9 @@ pub fn status() -> i32 {
         for l in &s.servers_off {
             say!("{l}");
         }
+    }
+    for l in crate::own_mcp::approval_lines(&crate::own_mcp::approvals()) {
+        say!("{l}");
     }
     if let Some(s) = s {
         for r in &s.runs {

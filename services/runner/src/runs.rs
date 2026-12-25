@@ -21,6 +21,7 @@ use runner_api::steer::RunRow;
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::{read_status, Status};
+use crate::handover::Handed;
 use crate::style::{self, Line, Paint, Tone};
 use crate::{home, runlog};
 
@@ -218,6 +219,7 @@ impl Live {
 
 /// A round starts on this machine.
 pub fn started(run_id: &str, b: &runner_api::run::Brief) {
+    crate::take_session::remember(b);
     let plan: Vec<Task> = b
         .plan
         .iter()
@@ -415,6 +417,8 @@ pub fn link(server: &str, run_id: &str) -> String {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Group {
+    /// The person took it over: its copy here is theirs.
+    WithYou,
     /// Waits until the person answers.
     NeedsYou,
     /// Working now.
@@ -949,12 +953,95 @@ pub fn rows(
     }));
     // What waits longest is first, what ended last is first; runs that work
     // keep their places.
-    out.sort_by_key(|r| match r.group {
-        Group::NeedsYou => (r.group, r.at),
+    in_order(&mut out);
+    out
+}
+
+fn in_order(rows: &mut [Row]) {
+    rows.sort_by_key(|r| match r.group {
+        Group::WithYou | Group::NeedsYou => (r.group, r.at),
         Group::Working => (r.group, i64::from(r.queued)),
         Group::Recent => (r.group, -r.at),
     });
-    out
+}
+
+/// The runs that are with the person here, on top, each with what changed
+/// in its copy (`files`, by run). A round that began after the takeover is
+/// CoderHelm's again.
+fn with_you(
+    rows: &mut Vec<Row>,
+    mine: &[Handed],
+    server: &str,
+    files: &dyn Fn(&Handed) -> Option<usize>,
+) {
+    for (i, h) in mine.iter().enumerate() {
+        if mine[..i].iter().any(|x| x.run_id == h.run_id) {
+            continue;
+        }
+        let at = unix(&h.at).unwrap_or(0);
+        let i = match rows.iter().position(|r| r.run_id == h.run_id) {
+            Some(i) if rows[i].since > at => continue,
+            Some(i) => i,
+            None => {
+                rows.push(Row {
+                    run_id: h.run_id.clone(),
+                    ticket: h.ticket.clone(),
+                    repo: h.repo.clone(),
+                    round: h.round,
+                    link: link(server, &h.run_id),
+                    runs: 1,
+                    ..Default::default()
+                });
+                rows.len() - 1
+            }
+        };
+        let r = &mut rows[i];
+        r.said = match files(h) {
+            Some(0) => say(Tone::Text, "nothing changed yet", ""),
+            Some(1) => say(Tone::Text, "1 file changed", ""),
+            Some(n) => say(Tone::Text, format!("{n} files changed"), ""),
+            None => say(Tone::Text, "yours now", ""),
+        };
+        r.group = Group::WithYou;
+        r.state = "with_you".into();
+        r.outcome = r.said.words.clone();
+        r.action.clear();
+        r.reason.clear();
+        r.place = "here".into();
+        r.at = at;
+        r.since = 0;
+        (r.can_move, r.can_retry, r.queued) = (false, false, false);
+    }
+    in_order(rows);
+}
+
+/// How many files the person changed in a copy. Read once, then again in
+/// the background every few seconds: a screen that redraws waits for no
+/// large repository.
+fn changed_in(h: &Handed) -> Option<usize> {
+    type Seen = HashMap<String, (Instant, Option<usize>)>;
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let put = |h: &Handed, n: Option<usize>| {
+        let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(HashMap::new)
+            .insert(h.worktree.clone(), (Instant::now(), n));
+    };
+    let known = {
+        let g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().and_then(|m| m.get(&h.worktree).copied())
+    };
+    let Some((at, n)) = known else {
+        let n = crate::give::count(h);
+        put(h, n);
+        return n;
+    };
+    if at.elapsed() > Duration::from_secs(4) {
+        // Its time now, so one look goes on at a time.
+        put(h, n);
+        let h = h.clone();
+        std::thread::spawn(move || put(&h, crate::give::count(&h)));
+    }
+    n
 }
 
 /// One row for each ticket: the runs that work or wait, else the newest one
@@ -1188,6 +1275,8 @@ pub fn rows_with(known: &Known) -> Vec<Row> {
     for r in &mut out {
         r.logged = r.logged && runlog::path(&r.run_id).exists();
     }
+    let mine = crate::handover::waiting();
+    with_you(&mut out, &mine, &cfg.server(), &changed_in);
     out
 }
 
@@ -1331,10 +1420,10 @@ pub fn watch_lines(rows: &[Row]) -> Vec<String> {
         .filter(|r| r.group != Group::Recent)
         .chain(rows.iter().filter(|r| r.group == Group::Recent).take(5))
         .map(|r| {
-            let mut parts = vec![if r.group == Group::NeedsYou {
-                format!("needs you: {}", r.said.words)
-            } else {
-                r.said.words.clone()
+            let mut parts = vec![match r.group {
+                Group::NeedsYou => format!("needs you: {}", r.said.words),
+                Group::WithYou => "with you".to_string(),
+                _ => r.said.words.clone(),
             }];
             if r.group == Group::Working && !r.progress.is_empty() {
                 parts.push(r.progress.clone());
