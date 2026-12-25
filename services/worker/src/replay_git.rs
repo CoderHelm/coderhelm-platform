@@ -59,6 +59,8 @@ pub(crate) struct Git {
     blobs: HashMap<String, Vec<u8>>,
     pub refs: BTreeMap<String, String>,
     made: u64,
+    /// Which stand-in of this process it is.
+    nth: u64,
     pub pull: Option<Pull>,
     /// Another pull request, as GitHub answers it.
     pub other: Option<Value>,
@@ -91,8 +93,10 @@ impl Git {
     }
 
     pub fn named(name: &'static str) -> Git {
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut g = Git {
             name,
+            nth: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             mail: None,
             commits: HashMap::new(),
             trees: HashMap::new(),
@@ -133,8 +137,15 @@ impl Git {
 
     fn sha(&mut self) -> String {
         self.made += 1;
-        // The first seven characters tell two apart, as GitHub's do.
-        format!("{:07x}{:033x}", self.made * 0x10_35, self.made)
+        // The first seven characters tell two apart, as GitHub's do. No other
+        // stand-in gives the same id: the client keeps what it read by id
+        // (`clients::github_cache`) for every test of the process.
+        format!(
+            "{:07x}{:09x}{:024x}",
+            self.made * 0x10_35,
+            self.nth,
+            self.made
+        )
     }
 
     fn blob(&mut self, bytes: Vec<u8>) -> String {
@@ -877,4 +888,11 @@ impl Git {
 
 fn missing() -> (u16, Value) {
     (404, json!({"message": "Not Found"}))
+}
+
+#[test]
+fn two_stand_ins_never_give_the_same_id() {
+    let ids = |mut g: Git| -> Vec<String> { (0..20).map(|_| g.sha()).collect() };
+    let (one, other) = (ids(Git::new()), ids(Git::new()));
+    assert!(one.iter().all(|id| id.len() == 40 && !other.contains(id)));
 }
