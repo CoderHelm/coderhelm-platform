@@ -200,6 +200,8 @@ async fn given_back_untouched_the_run_goes_to_coderhelm() {
         commits: vec![],
         pushed: None,
         note: String::new(),
+        answers: None,
+        from_branch: Some(true),
     };
     let sent = f.store.sent().len();
     let (s, a) = read(
@@ -261,6 +263,8 @@ async fn work_on_the_runs_branch_is_given_back() {
             head,
         }),
         note: "The form is done; the test is left.".into(),
+        answers: None,
+        from_branch: Some(true),
     };
     let sent = handed::handed(
         State(state.clone()),

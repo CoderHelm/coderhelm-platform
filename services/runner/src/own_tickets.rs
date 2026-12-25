@@ -336,7 +336,8 @@ pub fn let_go(r: &Remote, ticket: &str, run_id: &str) -> Result<String, String> 
 /// nothing. Answers why the run isn't worked on here, when another machine
 /// keeps its copy or it isn't the person's any more.
 fn not_here(r: &Remote, s: &StartedWithMe) -> Option<String> {
-    let say = || handover::take(&r.api, &r.dev, &s.run_id, true);
+    // The copy is here already: nothing is made from the branch now.
+    let say = || handover::take(&r.api, &r.dev, &s.run_id, true, Some(false));
     let mut a = say();
     if matches!(a, Err(ApiError::Refused { status: 409, .. })) {
         // Another machine said the same in this moment: now it is known.
@@ -460,7 +461,9 @@ fn make_copy(a: &StartedWithMe, b: &Brief, c: &CloneGrant) -> Result<Handed, Str
             to
         }
     };
-    let h = handover::keep(
+    // No round worked in it.
+    let h = handover::keep_made(
+        Some(true),
         &a.run_id,
         &a.ticket,
         &b.repo,

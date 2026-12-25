@@ -60,6 +60,7 @@ fn serve(answers: Vec<(&'static str, Value)>) -> (String, Seen) {
                         return;
                     }
                 };
+                let from_branch = body.contains("\"from_branch\":true");
                 kept.lock().unwrap().push((path.clone(), body));
                 let token = json!({
                     "access_token": "at", "expires_in": 900, "refresh_token": "rt2",
@@ -74,7 +75,22 @@ fn serve(answers: Vec<(&'static str, Value)>) -> (String, Seen) {
                         .find(|(p, _)| path.starts_with(p))
                         .map(|(_, v)| v.clone())
                 };
+                // A takeover the server refuses once the copy is to be made
+                // from the branch.
+                let no = a.as_ref().map(|a| a["refuse_from_branch"].clone());
+                let no = no.filter(|n| n.is_object() && from_branch);
+                // An answer that takes a while.
+                let slow = a.as_ref().and_then(|a| a["slow_ms"].as_u64());
+                std::thread::sleep(Duration::from_millis(slow.unwrap_or(0)));
                 let (code, a) = match a {
+                    Some(_) if no.is_some() => {
+                        let no = no.unwrap();
+                        let code = match no["code"].as_str() {
+                            Some("unavailable") => "503 Service Unavailable",
+                            _ => "409 Conflict",
+                        };
+                        (code, no)
+                    }
                     Some(a) if a["refused"].is_object() => ("409 Conflict", a["refused"].clone()),
                     Some(a) => ("200 OK", a),
                     None => (

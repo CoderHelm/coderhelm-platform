@@ -2039,6 +2039,254 @@ fn a_start_that_stopped_halfway_is_finished_once() {
     });
 }
 
+/// Kept work of a taken-over run, as a round of `kind` saved it: `path` with
+/// `text`, started from its branch, or from main without one. Answers the branch and the work's key.
+async fn keeps(r: &Replay, kind: &str, path: &str, text: &str) -> (String, String) {
+    use base64::Engine;
+    let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+    let key = Tables::blob_key(TEAM, &r.run, 1, "checkpoint");
+    let base = {
+        let refs = &r.git.lock().unwrap().refs;
+        let of = refs.get(&format!("heads/{branch}"));
+        of.unwrap_or(&refs["heads/main"]).clone()
+    };
+    let work = Accepted {
+        base_sha: base,
+        repo: "fernway/shop".into(),
+        installation_id: 7,
+        person_id: ANA.into(),
+        commits: vec![AcceptedCommit {
+            message: "SHOP-42: work so far".into(),
+            files: vec![FileChange {
+                path: path.into(),
+                mode: crate::clients::git_mode::FILE.into(),
+                content_b64: Some(base64::engine::general_purpose::STANDARD.encode(text)),
+            }],
+        }],
+        ..Default::default()
+    };
+    r.tables().put_blob(&key, &work).await.unwrap();
+    let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+    let sets = [
+        ("local_state", text("taken_over")),
+        ("local_round_kind", text(kind)),
+        ("local_checkpoint", text(&key)),
+    ];
+    r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+    (branch, key)
+}
+
+fn put_own(r: &Replay, branch: &str, key: &str) -> common::local_runs::given::PutKept {
+    common::local_runs::given::PutKept {
+        team_id: TEAM.into(),
+        run_id: r.run.clone(),
+        key: key.into(),
+        branch: branch.into(),
+        own: true,
+    }
+}
+
+/// A fix round's kept work goes beside what CoderHelm committed on the pull
+/// request's branch since, never in its place.
+#[test]
+fn kept_work_of_a_fix_round_takes_nothing_off_the_pull_request() {
+    use crate::passes::local_run::{hand_off::OFFERED_HEAD, tick};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let (branch, key) = keeps(&r, "ci_fix", "src/cart/summary.ts", NOTED).await;
+        let newer = ("src/cart/newer.ts", "export const newer = 1;\n");
+        let head = {
+            let mut g = r.git.lock().unwrap();
+            g.coderhelm_writes(&branch, newer, "SHOP-42: Answer the review");
+            g.refs[&format!("heads/{branch}")].clone()
+        };
+        let at = aws_sdk_dynamodb::types::AttributeValue::S(head);
+        let sets = [(OFFERED_HEAD, at)];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let put = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+        assert_eq!(put, Ok(true), "{}", r.story());
+        let read = |p: &str| r.git.lock().unwrap().read(&branch, p);
+        assert_eq!(read(newer.0).as_deref(), Some(newer.1));
+        assert_eq!(read("src/cart/summary.ts").as_deref(), Some(NOTED));
+    });
+}
+
+/// What a person asked for in their review is theirs to decide: nothing of
+/// that round's work is left out, also not where it changes a fix the checks
+/// needed.
+#[test]
+fn kept_work_of_a_persons_review_goes_on_the_branch_whole() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        for (kind, whole) in [("human_review", true), ("review_fix", false)] {
+            let mut r = Replay::new().await;
+            r.reach_the_code().await;
+            let path = "src/cart/limit.ts";
+            let theirs = "export const limit = 60;\nexport const asked = true;\n";
+            let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+            {
+                let mut g = r.git.lock().unwrap();
+                let fix = "SHOP-42: Fix the failing checks";
+                g.coderhelm_writes(
+                    &branch,
+                    (path, "export const limit = 60;\n"),
+                    "SHOP-42: Cart",
+                );
+                g.coderhelm_writes(&branch, (path, "export const limit = 80;\n"), fix);
+                g.pull = Some(crate::replay_git::Pull {
+                    title: "Cart".into(),
+                    body: String::new(),
+                    branch: branch.clone(),
+                    draft: false,
+                    merged: false,
+                });
+                g.ci = Some("success");
+            }
+            let (_, key) = keeps(&r, kind, path, theirs).await;
+            let put = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+            assert_eq!(put, Ok(true), "{kind}: {}", r.story());
+            let there = r.git.lock().unwrap().read(&branch, path);
+            let fixed = "export const limit = 80;\n";
+            assert_eq!(there.as_deref(), Some(if whole { theirs } else { fixed }));
+            let said = r.row()["local_carry_left_out"].clone();
+            let said = said.as_str().unwrap_or("");
+            assert_eq!(said.is_empty(), whole, "{kind}: {said}");
+        }
+    });
+}
+
+/// A worker that comes late: the run went back to CoderHelm, or its kept work
+/// was let go of, while that was made ready. Nothing is written on its branch
+/// any more.
+#[test]
+fn kept_work_that_comes_late_is_not_written() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        for (field, value) in [("local_state", "running"), ("local_checkpoint", "")] {
+            let mut r = Replay::new().await;
+            r.reach_the_code().await;
+            let path = "src/cart/summary.ts";
+            let (branch, key) = keeps(&r, "initial", path, NOTED).await;
+            let (store, row) = (r.aws.store.clone(), r.row());
+            r.git.lock().unwrap().at_commit = Some(Box::new(move || {
+                let mut row = row.as_object().unwrap().clone();
+                row.insert(field.into(), json!(value));
+                let row: Vec<_> = row.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                store.put("runs", &row);
+            }));
+            let put = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+            assert_eq!(r.row()[field], json!(value), "it changed on the way");
+            assert_eq!(put, Ok(false), "{field}");
+            let there = r.git.lock().unwrap().read(&branch, path);
+            assert_ne!(there.as_deref(), Some(NOTED), "{field}");
+        }
+    });
+}
+
+/// A run its person took over, with the round's last save kept and not on
+/// the branch: put there for their copy, or on a branch beside it.
+#[test]
+fn kept_work_goes_on_the_branch_a_copy_is_made_from() {
+    use crate::passes::local_run::tick;
+    use base64::Engine;
+    use common::local_runs::given::PutKept;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        let t = r.tables();
+        let key = Tables::blob_key(TEAM, &r.run, 1, "checkpoint");
+        let summary = "src/cart/summary.ts";
+        let work = Accepted {
+            base_sha: r.git.lock().unwrap().refs["heads/main"].clone(),
+            repo: "fernway/shop".into(),
+            installation_id: 7,
+            person_id: ANA.into(),
+            commits: vec![AcceptedCommit {
+                message: "SHOP-42: work so far".into(),
+                files: vec![FileChange {
+                    path: summary.into(),
+                    mode: crate::clients::git_mode::FILE.into(),
+                    content_b64: Some(base64::engine::general_purpose::STANDARD.encode(NOTED)),
+                }],
+            }],
+            ..Default::default()
+        };
+        t.put_blob(&key, &work).await.unwrap();
+        let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+        let sets = [
+            ("local_state", text("taken_over")),
+            ("local_checkpoint", text(&key)),
+        ];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        let ask = |branch: String, own: bool| PutKept {
+            team_id: TEAM.into(),
+            run_id: r.run.clone(),
+            key: key.clone(),
+            branch,
+            own,
+        };
+        let aside = format!("{branch}-half-done");
+        let read = |b: &str| r.git.lock().unwrap().read(b, summary);
+        // A teammate pushed another change of the same lines meanwhile: theirs
+        // stays, the work is still kept, and it can go beside it.
+        let clean = r
+            .git
+            .lock()
+            .unwrap()
+            .refs
+            .get(&format!("heads/{branch}"))
+            .cloned();
+        let theirs = "export const summary = () => \"theirs\";\n";
+        r.git
+            .lock()
+            .unwrap()
+            .somebody_writes(&branch, summary, theirs);
+        let clash = tick::put_kept(&r.state, &ask(branch.clone(), true)).await;
+        assert_ne!(clash, Ok(true), "{}", r.story());
+        assert_eq!(read(&branch).as_deref(), Some(theirs));
+        assert_eq!(r.row()["local_checkpoint"], json!(key), "still kept");
+        assert_eq!(
+            tick::put_kept(&r.state, &ask(aside.clone(), false)).await,
+            Ok(true)
+        );
+        assert_eq!(read(&aside).as_deref(), Some(NOTED));
+        assert_eq!(r.row()["local_checkpoint"], json!(key), "still kept");
+        // Without that change it goes on the run's own.
+        {
+            let mut g = r.git.lock().unwrap();
+            let name = format!("heads/{branch}");
+            match clean {
+                Some(at) => g.refs.insert(name, at),
+                None => g.refs.remove(&name),
+            };
+        }
+        assert_eq!(
+            tick::put_kept(&r.state, &ask(branch.clone(), true)).await,
+            Ok(true)
+        );
+        assert_eq!(read(&branch).as_deref(), Some(NOTED));
+        assert_eq!(r.row()["local_checkpoint"], json!(""), "{}", r.story());
+        assert_eq!(r.row()["local_state"], json!("taken_over"));
+
+        // Nothing is kept any more, or the run went on: nothing is written.
+        assert_eq!(
+            tick::put_kept(&r.state, &ask(branch.clone(), true)).await,
+            Ok(false)
+        );
+        let sets = [
+            ("local_state", text("running")),
+            ("local_checkpoint", text(&key)),
+        ];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        assert_eq!(
+            tick::put_kept(&r.state, &ask(branch.clone(), true)).await,
+            Ok(false)
+        );
+    });
+}
+
 impl Replay {
     /// The run as if its person had started it from their tickets, given
     /// back by its branch: nothing was planned, here or on a machine.

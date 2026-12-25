@@ -120,6 +120,7 @@ fn with_keeper(
         "message": "",
     });
     let handed = format!("/api/runner/runs/{RUN}/handed");
+    let slow = list["slow_handed"].clone();
     let mut answers: Vec<(&'static str, Value)> = vec![
         ("/api/runner/tickets/start", answer.unwrap_or(started)),
         ("/api/runner/tickets", list),
@@ -127,7 +128,7 @@ fn with_keeper(
         ("/api/runner/asks", json!({"asks": []})),
         (
             Box::leak(handed.into_boxed_str()),
-            json!({"verdict": "accepted", "message": ""}),
+            json!({"verdict": "accepted", "message": "", "slow_ms": slow}),
         ),
         (
             Box::leak(format!("/api/runner/runs/{RUN}/cancel").into_boxed_str()),
@@ -160,12 +161,13 @@ fn asked(seen: &Seen, part: &str) -> usize {
 }
 
 /// What was posted to take a run over. Asking whose it is sends nothing.
-fn took(seen: &Seen) -> Vec<String> {
+fn took(seen: &Seen) -> Vec<Value> {
     let seen = seen.lock().unwrap();
     let took = seen
         .iter()
         .filter(|(p, b)| p.ends_with("/takeover") && !b.is_empty());
-    took.map(|(_, b)| b.clone()).collect()
+    took.map(|(_, b)| serde_json::from_str(b).unwrap_or_default())
+        .collect()
 }
 
 /// Tab, Enter, Claude: the run is written down as the person's before
@@ -215,7 +217,10 @@ fn a_ticket_is_worked_on_with_claude_here() {
     // Known here, with its branch, by the time Claude opened.
     assert!(log.contains("coderhelm/fern-140"), "{log}");
     // This machine said that it has the copy, and nothing else was taken.
-    assert_eq!(took(&seen), [r#"{"keeps_copy":true}"#]);
+    assert_eq!(
+        took(&seen),
+        [json!({"keeps_copy": true, "from_branch": false})]
+    );
     let start = seen
         .lock()
         .unwrap()
@@ -294,7 +299,10 @@ fn a_ticket_another_machine_keeps_opens_nothing_here() {
     assert!(words.join(" ").contains("Nothing was opened here."), "{s}");
     t.resize((120, 24));
     println!("{}", t.shows("Fern-Studio").text());
-    assert_eq!(took(&seen), [r#"{"keeps_copy":true}"#]);
+    assert_eq!(
+        took(&seen),
+        [json!({"keeps_copy": true, "from_branch": false})]
+    );
     assert!(!m.home.join("claude.log").exists());
     let at = m.home.join(".coderhelm");
     assert!(!at.join("work").join(RUN).exists());
@@ -401,9 +409,11 @@ fn a_ticket_that_is_let_go_keeps_its_copy() {
     t.shows("FERN-140 stays yours.");
     let copy = m.home.join(".coderhelm/work").join(RUN);
     std::fs::write(copy.join("cart.ts"), "export const cart = [1];\n").unwrap();
-    t.press("x");
+    // A y typed right behind isn't an answer: nobody read the question yet.
+    t.press("xy");
     let s = t.shows("Let FERN-140 go?").text();
     println!("{s}");
+    read();
     assert!(s.contains("The file you changed isn't sent"), "{s}");
     assert_eq!(asked(&seen, "/cancel"), 0, "only after a yes");
     t.press("y");
@@ -419,6 +429,48 @@ fn a_ticket_that_is_let_go_keeps_its_copy() {
     let kept = std::fs::read_dir(kept).unwrap().flatten().next().unwrap();
     let kept = std::fs::read_to_string(kept.path()).unwrap();
     assert!(kept.contains("ended"), "{kept}");
+    t.press("q");
+    t.ends();
+}
+
+/// Typed while the run goes back, before the list is there: it lets nothing
+/// go and answers nothing.
+#[test]
+fn keys_typed_while_a_run_goes_back_do_nothing_to_the_list() {
+    let mut list = ticket_list();
+    list["tickets"][0]["state"] = json!("with_you");
+    list["tickets"][0]["run_id"] = json!(RUN);
+    list["slow_handed"] = json!(1000);
+    let (m, seen) = with_list("typed", SHOP, list, None);
+    let claude = m.home.join("claude");
+    // GitHub is the clone on this disk, which has no branch of the run's.
+    let hub = m.home.join(".coderhelm/repos/fernway/shop");
+    let hub = format!("url.file://{}.insteadOf", hub.display());
+    let env = [
+        ("CODERHELM_CLAUDE_BIN", claude.to_str().unwrap()),
+        ("GIT_CONFIG_COUNT", "2"),
+        ("GIT_CONFIG_KEY_0", hub.as_str()),
+        ("GIT_CONFIG_VALUE_0", SHOP),
+        ("GIT_CONFIG_KEY_1", "protocol.file.allow"),
+        ("GIT_CONFIG_VALUE_1", "always"),
+    ];
+    let mut t = m.open(&["tickets"], (100, 24), &env);
+    t.shows("FERN-152");
+    t.press("\r");
+    t.shows("> Give it back");
+    read();
+    t.press("\r");
+    t.shows("Giving it back to CoderHelm");
+    t.press("xy");
+    let s = t.until("the list again", |t| {
+        t.alternate && t.text().contains("FERN-140 is back with CoderHelm")
+    });
+    println!("{}", s.text());
+    read();
+    let s = t.screen().text();
+    assert!(!s.contains("Let FERN-140 go?"), "{s}");
+    assert_eq!(asked(&seen, "/cancel"), 0);
+    assert_eq!(asked(&seen, "/handed"), 1);
     t.press("q");
     t.ends();
 }
