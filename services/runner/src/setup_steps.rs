@@ -503,6 +503,7 @@ pub fn apply(p: &ChoicesPatch, c: &mut Choices) {
     };
     set(p.on, &mut c.on);
     set(p.keep_awake, &mut c.keep_awake);
+    set(p.open_window, &mut c.open_window);
     set(p.low_priority, &mut c.low_priority);
     set(p.accept_voyage_items, &mut c.accept_voyage_items);
     set(p.ask_before_start, &mut c.ask_before_start);

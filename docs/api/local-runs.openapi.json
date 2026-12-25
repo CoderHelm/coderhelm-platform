@@ -3604,6 +3604,77 @@
           }
         }
       }
+    },
+    "/api/runs/{run_id}/local/open": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/open`.",
+        "operationId": "open",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The machine was asked; the run is the person's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Opening"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4176,6 +4247,15 @@
           }
         }
       },
+      "CantOpen": {
+        "type": "string",
+        "description": "Why the page can't open Claude on the machine now.",
+        "enum": [
+          "offline",
+          "old_runner",
+          "no_copy"
+        ]
+      },
       "Capability": {
         "type": "string",
         "description": "A switch that lets runs do more. On unless an admin turns it off.",
@@ -4328,6 +4408,10 @@
           "keep_awake": {
             "type": "boolean"
           },
+          "open_window": {
+            "type": "boolean",
+            "description": "The run page's button opens a window with Claude on this machine."
+          },
           "low_priority": {
             "type": "boolean"
           },
@@ -4392,6 +4476,12 @@
             "minimum": 0
           },
           "keep_awake": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "open_window": {
             "type": [
               "boolean",
               "null"
@@ -4571,6 +4661,89 @@
           "owners_ticket": {
             "type": "boolean",
             "description": "The machine's owner is the ticket's assignee and nobody else routed\nit here. Absent (an older server): no."
+          }
+        }
+      },
+      "ClaudeHere": {
+        "type": "object",
+        "description": "The run page's \"in Claude Code\" part, for the run's own person only.",
+        "required": [
+          "can_open",
+          "give_back"
+        ],
+        "properties": {
+          "machine": {
+            "type": "string",
+            "description": "The person's machine that has the run, or will keep its copy."
+          },
+          "can_open": {
+            "type": "boolean",
+            "description": "The button works now; otherwise `cant_open` says why."
+          },
+          "cant_open": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CantOpen"
+              }
+            ]
+          },
+          "step": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CopyStep",
+                "description": "How the copy is doing, once the run is with the person."
+              }
+            ]
+          },
+          "why": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoWindow",
+                "description": "With `not_opened`."
+              }
+            ]
+          },
+          "back_asked": {
+            "type": "boolean"
+          },
+          "back_failed": {
+            "type": "string",
+            "description": "Why the last \"Give it back\" from the page didn't go through, in words\nfor the person. The run and its work are still theirs."
+          },
+          "back_again": {
+            "type": "boolean",
+            "description": "Trying that again can help."
+          },
+          "give_back": {
+            "$ref": "#/components/schemas/GiveBackWay"
+          },
+          "planning": {
+            "type": "boolean",
+            "description": "It has no plan yet, so code written now can't go back. The page asks\nbefore it takes such a run over."
+          },
+          "no_push": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoPush",
+                "description": "Why it can't go back by its branch, when the server can say."
+              }
+            ]
+          },
+          "waiting": {
+            "type": "boolean",
+            "description": "Somebody wrote to the run since; it takes that up once it goes on."
           }
         }
       },
@@ -4882,6 +5055,59 @@
         "enum": [
           "your_clone",
           "own_copy"
+        ]
+      },
+      "CopyHere": {
+        "type": "object",
+        "description": "One copy the machine keeps for the person.",
+        "required": [
+          "run_id"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "step": {
+            "$ref": "#/components/schemas/CopyStep"
+          },
+          "why": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoWindow",
+                "description": "With `not_opened`."
+              }
+            ]
+          },
+          "back_asked": {
+            "type": "boolean",
+            "description": "\"Give it back\" was pressed on the page while Claude was open: the\nanswer is waited for in that window."
+          },
+          "back_failed": {
+            "type": "string",
+            "description": "Why the last \"Give it back\" from the page didn't go through, in words\nfor the person. The run and its work are still theirs."
+          },
+          "back_again": {
+            "type": "boolean",
+            "description": "Trying that again can help."
+          }
+        }
+      },
+      "CopyStep": {
+        "type": "string",
+        "description": "How a copy the person has is doing on its machine.",
+        "enum": [
+          "stopping",
+          "opening",
+          "open",
+          "asking",
+          "sending",
+          "not_opened",
+          "back_pressed",
+          "no_answer",
+          "kept"
         ]
       },
       "DataPolicy": {
@@ -5918,6 +6144,15 @@
             "description": "One sentence for a person."
           }
         }
+      },
+      "GiveBackWay": {
+        "type": "string",
+        "description": "How \"Give it back\" goes for this run.",
+        "enum": [
+          "branch",
+          "older",
+          "not"
+        ]
       },
       "Grant": {
         "type": "object",
@@ -8039,6 +8274,17 @@
           }
         }
       },
+      "NoWindow": {
+        "type": "string",
+        "description": "Why no window came.",
+        "enum": [
+          "locked",
+          "turned_off",
+          "no_windows",
+          "late",
+          "failed"
+        ]
+      },
       "Note": {
         "type": "object",
         "description": "One progress line.",
@@ -8205,6 +8451,22 @@
           }
         }
       },
+      "OpenAsk": {
+        "type": "object",
+        "description": "One press of the button, for the machine that has the copy.",
+        "required": [
+          "run_id"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "late": {
+            "type": "boolean",
+            "description": "The press is older than [`OPEN_WITHIN_SECS`]: say it, open nothing."
+          }
+        }
+      },
       "OpenSettingsRequest": {
         "type": "object",
         "description": "`POST /api/local-runs/notifications/open-settings`: asks a Mac to open\nSystem Settings at CoderHelm's notifications. Followed like a desktop\ntest (`GET /api/local-runs/notifications/test/{id}`).",
@@ -8212,6 +8474,23 @@
           "device_id": {
             "type": "string",
             "description": "The Mac ([`MacOff::device_id`]); empty: the person's one Mac with\nnotifications off."
+          }
+        }
+      },
+      "Opening": {
+        "type": "object",
+        "description": "The answer to a press.",
+        "required": [
+          "run_id",
+          "machine"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "machine": {
+            "type": "string",
+            "description": "The machine Claude opens on."
           }
         }
       },
@@ -8614,6 +8893,10 @@
             "type": "boolean",
             "description": "\"Keep this Mac awake while a run is going\" (plugged in only)."
           },
+          "open_window": {
+            "type": "boolean",
+            "description": "\"Open Claude on this Mac from a run's page\": \"Work on it in\nClaude Code\" on the run page opens a terminal window with Claude.\nOff: a notification instead."
+          },
           "low_priority": {
             "type": "boolean",
             "description": "\"Run Claude at lower priority\": runs start a little behind the\nperson's own apps. Off unless they turn it on: runs go at normal\npriority."
@@ -8799,6 +9082,10 @@
           "keep_awake": {
             "type": "boolean",
             "description": "Keep the machine awake while a run goes (on power)."
+          },
+          "open_window": {
+            "type": "boolean",
+            "description": "\"Open Claude on this Mac from a run's page\". Absent (an\nolder server): off, and such a server never asks for one."
           },
           "low_priority": {
             "type": "boolean",
@@ -9344,6 +9631,13 @@
             },
             "description": "Runs whose copy this machine keeps for the person after a takeover\n(`crate::handed`), so the server can say which were given back."
           },
+          "copies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CopyHere"
+            },
+            "description": "How each of those copies is doing here, for the run page\n(`crate::open_here`). At most ten."
+          },
           "projects": {
             "oneOf": [
               {
@@ -9435,6 +9729,13 @@
               "type": "string"
             },
             "description": "Runs the person gave back on the dashboard whose copy this machine\nkeeps (`crate::handed`): send each copy as a give-back."
+          },
+          "open": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpenAsk"
+            },
+            "description": "Runs the person pressed \"Work on it in Claude Code\" or \"Open Claude\"\nfor, whose copy this machine keeps. Sent only to a runner that named\n[`crate::open_here::CAN_OPEN_CLAUDE`]."
           },
           "verdict": {
             "oneOf": [
@@ -10975,6 +11276,17 @@
               {
                 "$ref": "#/components/schemas/TeamRun",
                 "description": "Team work an admin routed (\"Where work runs\"): its kind, and the\nline \"Team work: Security fix for ..., routed by Alex Kim\"."
+              }
+            ]
+          },
+          "claude": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ClaudeHere",
+                "description": "\"Work on it in Claude Code\", for the run's own person only."
               }
             ]
           }

@@ -188,6 +188,8 @@ Changes can't be given back yet while a run is still planning (you're told befor
 
 `coderhelm giveback <ticket>` opens the same choices, also without Claude Code installed. In a script, `coderhelm giveback <ticket> --yes --note "..."` gives it back without asking, and `coderhelm takeover <ticket> --no-open` only says where the copy is. One terminal at a time has a run open.
 
+**Work on it in Claude Code**, on the page of a run that works on your machine, does this without a command: CoderHelm stops at its next check-in, and a terminal window opens on that machine with Claude and the work so far. It opens in the terminal you last used CoderHelm from (Terminal or iTerm2), else Terminal. The page then says **With you, on** and the machine's name, whether Claude is open there, and has **Open Claude** and **Give it back**. One window opens per run; pressing again tells you it's open already. Pressed while Claude is open, **Give it back** waits for your answer in that window. With the screen locked, on Linux, or with **Open Claude on this Mac from a run's page** off (Your machine, or `coderhelm settings set open-window off`), a notification comes instead. Close the window and the run stays yours: a notification says so, with **Open again** and **Give it back**. A machine that is offline or has an older CoderHelm is named before anything is taken over.
+
 Already started on a ticket yourself? `coderhelm start <ticket> --from-here`, inside your clone, starts the run from your branch and uncommitted changes after a yes. Your branch and files are never touched.
 
 ## Notifications

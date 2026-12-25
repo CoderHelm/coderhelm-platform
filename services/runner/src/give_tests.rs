@@ -172,6 +172,12 @@ impl World {
             .map(|(_, b)| b.clone())
             .collect()
     }
+    /// What was given back: not the word that a press on the page did nothing.
+    fn given(&self) -> Vec<Value> {
+        let mut told = self.told();
+        told.retain(|b| b["kind"] != "stays");
+        told
+    }
     /// The run is still theirs and `total.txt` says what they wrote.
     fn still_theirs(&self, says: &str) {
         let kept = handover::mine("run_1").expect("the run is still with them");
@@ -271,6 +277,92 @@ fn a_push_that_fails_leaves_everything_and_works_the_second_time() {
     w.give().unwrap();
     assert_eq!(w.file("total.txt"), MINE.trim());
     assert_eq!(w.told().len(), 1);
+}
+
+#[test]
+fn a_press_on_the_page_that_fails_says_why_there_and_the_next_one_works() {
+    use runner_api::open_here::CopyStep;
+    let w = world("give-page");
+    put(&w.wt, "total.txt", MINE);
+    // As the background service does it when the page's press arrives.
+    let press = || {
+        crate::window::back_heard("run_1");
+        handover::give_back_from_dashboard(&w.api, "dev_maple", "run_1");
+        crate::window::back_done("run_1");
+    };
+    let page = || crate::window::copies(&handover::waiting());
+    let mut hook = PathBuf::new();
+    for (github, says, again) in [
+        (
+            "GH013: Repository rule violations found",
+            "a rule of the repository",
+            true,
+        ),
+        (
+            "GH006: Protected branch update failed",
+            "the branch is protected",
+            false,
+        ),
+    ] {
+        hook = w.hook("pre-receive", &format!("echo '{github}' >&2; exit 1"));
+        press();
+        let c = page().remove(0);
+        assert_eq!(c.step, CopyStep::Kept);
+        assert!(c.back_failed.contains(says), "{}", c.back_failed);
+        assert_eq!(c.back_again, again, "{github}");
+        w.still_theirs(MINE);
+        assert!(w.given().is_empty() && w.branch().is_empty());
+    }
+
+    std::fs::remove_file(&hook).unwrap();
+    press();
+    assert!(page().is_empty(), "it went back");
+    assert_eq!(w.file("total.txt"), MINE.trim());
+    assert_eq!(w.given().len(), 1);
+}
+
+#[test]
+fn a_window_opens_only_while_the_server_says_the_run_is_theirs() {
+    let w = world("give-window");
+    for (whose, opens) in [
+        ("", true),
+        ("older", true),
+        ("given_back", false),
+        ("someone_else", false),
+        ("ended", false),
+    ] {
+        *w.heard.whose.lock().unwrap() = whose.into();
+        let r = crate::window::went_back(&w.api, "dev_maple", &w.h);
+        assert_eq!(r.is_ok(), opens, "{whose}: {r:?}");
+        // Asking takes nothing over.
+        assert!(w.told().is_empty());
+    }
+    // A later takeover of theirs: the run went on without this copy, and it
+    // isn't what a window opens.
+    w.heard.whose.lock().unwrap().clear();
+    *w.heard.taken_at.lock().unwrap() = "the second".into();
+    let r = crate::window::went_back(&w.api, "dev_maple", &w.h);
+    assert!(r.unwrap_err().contains("went on without"));
+    assert!(handover::waiting().is_empty());
+    // Given back while the server was asked: that stays written down.
+    drop(w); // one home at a time
+    let w = world("give-window-given");
+    let mut given = w.h.clone();
+    given.given = true;
+    handover::save(&given);
+    assert!(crate::window::went_back(&w.api, "dev_maple", &w.h).is_err());
+    assert!(handover::load("run_1").unwrap().given);
+}
+
+#[test]
+fn a_press_on_the_page_for_a_run_somebody_else_has_sends_nothing() {
+    let w = world("give-page-other");
+    put(&w.wt, "total.txt", MINE);
+    *w.heard.whose.lock().unwrap() = "someone_else".into();
+    handover::give_back_from_dashboard(&w.api, "dev_maple", "run_1");
+    assert!(w.given().is_empty() && w.branch().is_empty());
+    let now = std::fs::read_to_string(w.wt.join("total.txt")).unwrap();
+    assert_eq!(now, MINE);
 }
 
 #[test]

@@ -85,6 +85,7 @@ pub mod update;
 pub mod upload;
 pub mod view;
 pub mod watch;
+pub mod window;
 pub mod wipe;
 pub mod work;
 

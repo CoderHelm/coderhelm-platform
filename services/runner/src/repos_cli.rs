@@ -369,6 +369,7 @@ pub fn screen_value(c: &Choices, key: &str) -> String {
                 "no".into()
             }
         }
+        "open-window" => yes(c.open_window).into(),
         "low-priority" => yes(c.low_priority).into(),
         "teammate-items" => {
             if c.accept_voyage_items {
