@@ -1786,8 +1786,11 @@ pub async fn orchestrate_ticket(
                 if send_ticket_after(state, &msg, 60).await {
                     return Ok(());
                 }
-                let why = "a run's step couldn't be sent again";
-                return Err(comes_back::NotKept::new(why).into());
+                // The queue delivers this message again (`comes_back`): the
+                // run hasn't failed, so this isn't one of its errors.
+                let e = comes_back::NotKept::new("a run's step couldn't be sent again");
+                warn!(run_id, error = %e, "This step's message comes again");
+                return Ok(());
             }
         }
         let now = chrono::Utc::now().timestamp().max(0) as u64;
