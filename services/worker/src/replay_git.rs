@@ -771,7 +771,7 @@ impl Git {
                 if self
                     .other
                     .as_ref()
-                    .is_some_and(|o| o["number"].to_string() == *n) =>
+                    .is_some_and(|o| o["number"].as_u64() == n.parse().ok()) =>
             {
                 Some((200, self.other.clone()?))
             }
