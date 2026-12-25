@@ -58,7 +58,12 @@ async fn field(state: &AppState, team: &str, run: &str, k: &str) -> String {
 
 /// A run's own text field, empty when unset, or the read's error (a failed
 /// read is never "no machine keeps a copy" or "nothing kept").
-async fn try_field(state: &AppState, team: &str, run: &str, k: &str) -> Result<String, String> {
+pub(super) async fn try_field(
+    state: &AppState,
+    team: &str,
+    run: &str,
+    k: &str,
+) -> Result<String, String> {
     let item = item(state, team, run).await?;
     Ok(item
         .get(k)
@@ -113,6 +118,7 @@ pub async fn runner_takeover(
     let on = super::session::On {
         device: Some(&c.device.device_id),
         keeps_copy: post.keeps_copy,
+        from_branch: post.from_branch,
         ..Default::default()
     };
     super::session::takeover_as(&state, &c.member, &run_id, on).await
@@ -192,6 +198,16 @@ fn kept_in(kept: &str, team: &str, run: &str, round: u32) -> bool {
     Tables::blob_key(team, run, round, "")
         .strip_suffix(".json")
         .is_some_and(|dir| kept.starts_with(dir))
+}
+
+/// Whether the server keeps work of this round that isn't on the branch.
+pub(super) fn kept_here(
+    item: &HashMap<String, AttributeValue>,
+    team: &str,
+    rec: &RunRecord,
+) -> bool {
+    let kept = item.get("local_checkpoint").and_then(|v| v.as_s().ok());
+    kept.is_some_and(|k| kept_in(k, team, &rec.run_id, rec.round))
 }
 
 /// Whether the brief's round has a copy of more than one repository.
@@ -293,6 +309,19 @@ pub(super) async fn not_taken(
     page: &str,
     notes: Vec<GateNote>,
 ) -> Response {
+    not_taken_yet(state, team, rec, page, notes, String::new()).await
+}
+
+/// The same, to ask the person something first: `question` marks it
+/// (`HandedAnswer::question`).
+pub(super) async fn not_taken_yet(
+    state: &AppState,
+    team: &str,
+    rec: &RunRecord,
+    page: &str,
+    notes: Vec<GateNote>,
+    question: String,
+) -> Response {
     let run = &rec.run_id;
     if !field(state, team, run, ASKED).await.is_empty() {
         crate::routes::ticket_comments::note(state, team, run, page).await;
@@ -304,6 +333,7 @@ pub(super) async fn not_taken(
         verdict: Verdict::Refused,
         notes,
         message: "CoderHelm didn't take the copy; nothing changed on the run.".into(),
+        question,
     })
 }
 
@@ -490,6 +520,7 @@ pub async fn handed(
                 verdict: Verdict::Refused,
                 notes: outcome.notes,
                 message: "CoderHelm didn't take the copy; nothing changed on the run.".into(),
+                question: String::new(),
             });
         }
         let name = match req.kind {
@@ -532,6 +563,7 @@ pub async fn handed(
                 verdict: Verdict::Accepted,
                 notes: Vec::new(),
                 message: "CoderHelm has the work so far; the copy is yours.".into(),
+                question: String::new(),
             })
         }
         HandedKind::GiveBack | HandedKind::Stays => {
@@ -599,6 +631,7 @@ async fn give_back_unchanged(
             verdict: Verdict::Accepted,
             notes: Vec::new(),
             message,
+            question: String::new(),
         }),
         Err(NotOn::Updating) => {
             let why = super::by_branch::UPDATING;
@@ -630,8 +663,13 @@ pub(super) async fn resume(
     run_id: &str,
     given: &super::by_branch::Given<'_>,
 ) -> Result<(), Response> {
+    let as_seen = if given.seen.is_some() {
+        "(attribute_not_exists(local_checkpoint) OR local_checkpoint = :seen)"
+    } else {
+        "attribute_exists(run_id)"
+    };
     // Only while still taken over: a second give-back finds it done.
-    let r = state
+    let q = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -641,7 +679,7 @@ pub(super) async fn resume(
             "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, local_landing = :e, local_landing_built = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
         )
         .condition_expression(format!(
-            "local_state = :taken AND #s <> :merged AND {}",
+            "local_state = :taken AND #s <> :merged AND {} AND {as_seen}",
             common::run_status::not_ended("#s")
         ))
         .ended_values()
@@ -660,10 +698,12 @@ pub(super) async fn resume(
         .expression_attribute_values(":gh", s(given.head))
         .expression_attribute_values(":gp", s(given.by))
         .expression_attribute_values(":gt", AttributeValue::N(super::now().to_string()))
-        .expression_attribute_values(":zero", AttributeValue::N("0".into()))
-        .send()
-        .await;
-    if let Err(e) = r {
+        .expression_attribute_values(":zero", AttributeValue::N("0".into()));
+    let q = match given.seen {
+        Some(kept) => q.expression_attribute_values(":seen", s(kept)),
+        None => q,
+    };
+    if let Err(e) = q.send().await {
         let done = matches!(
             e.as_service_error(),
             Some(aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(_))

@@ -1931,6 +1931,8 @@ pub(crate) enum Earlier<'a> {
     UpTo(&'a str),
     /// All of them: the branch is the round's own.
     All,
+    /// None: whatever is there stays.
+    Nothing,
 }
 
 /// How [`put_on_branch`] left the branch, with the commit it is at.
@@ -2033,6 +2035,7 @@ async fn put(
             .await
             .map_err(unread)?,
         Earlier::UpTo(offered) => head == offered,
+        Earlier::Nothing => false,
     };
     if ours {
         let made = github.in_place_of(owner, repo, &head, sha, INSTEAD).await;

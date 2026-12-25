@@ -132,6 +132,7 @@ impl Case {
             .env("LANG", "C.UTF-8")
             .env("TERM", "xterm")
             .env("TMPDIR", &self.root)
+            .env("CODERHELM_LINK_DIRS", "")
             .env("CODERHELM_KEYSTORE", "file")
             .env("CODERHELM_KEYSTORE_KEY", KEY)
             .env("CODERHELM_CLAUDE_BIN", self.root.join("claude"))

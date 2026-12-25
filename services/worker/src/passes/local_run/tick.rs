@@ -15,6 +15,7 @@
 
 use common::local_runs::api::machines::{Executor, LocalState, Moment, RouteReason};
 use common::local_runs::api::run::RoundKind;
+use common::local_runs::given::PutKept;
 use common::local_runs::landing;
 use common::local_runs::store::{action, state_str, RunRecord, Tables, Work, Write};
 use common::local_runs::{LandMessage, Tick, TickMessage};
@@ -770,6 +771,108 @@ async fn next_step(state: &WorkerState, t: &Tables, mv: &Moving<'_>) -> Result<(
     }
 }
 
+/// Puts the work CoderHelm keeps of a run its person took over on a branch
+/// (`given::PutKept`), while they wait for their copy or their answer. The
+/// answer: `on`, whether it is there now. Nothing kept is let go of unless it
+/// is on the run's own branch.
+pub(crate) async fn put_kept(state: &WorkerState, m: &PutKept) -> Result<bool, String> {
+    let t = tables(state);
+    let (team, run) = (m.team_id.as_str(), m.run_id.as_str());
+    let rec = t.run_local(team, run).await?.ok_or("no such run")?;
+    let kept = super::land::read_text(state, team, run, "local_checkpoint").await?;
+    if rec.state != Some(LocalState::TakenOver) || kept.is_empty() || kept != m.key {
+        return Ok(false);
+    }
+    let Some(acc) = t.blob::<super::land::Accepted>(&kept).await? else {
+        return Ok(false);
+    };
+    let (owner, name) = acc
+        .repo
+        .split_once('/')
+        .ok_or("the work names no repository")?;
+    let on = (owner, name, m.branch.as_str());
+    if !write_kept(state, &t, &rec, team, &kept, &acc, on).await? {
+        return Ok(false);
+    }
+    if m.own {
+        t.kept_is_on_branch(team, run, &kept).await?;
+    }
+    Ok(true)
+}
+
+/// The accepted work `acc`, kept at `key`, written on the run's branch
+/// (from the base it was made on), with the person as its author. `false`
+/// when there is nothing to write, or when the run isn't with the person who
+/// took it over any more. The run's lease is theirs, so nothing about the
+/// commit is kept on the run.
+async fn write_kept(
+    state: &WorkerState,
+    t: &Tables,
+    rec: &RunRecord,
+    team: &str,
+    key: &str,
+    acc: &super::land::Accepted,
+    on: (&str, &str, &str),
+) -> Result<bool, String> {
+    use super::land;
+    let run_id = rec.run_id.as_str();
+    if acc.commits.is_empty() || acc.base_sha.is_empty() {
+        return Ok(false);
+    }
+    let github = crate::clients::github::GitHubClient::new(
+        &state.secrets.github_app_id,
+        &state.secrets.github_private_key,
+        acc.installation_id,
+        &state.http,
+    )
+    .map_err(|e| e.to_string())?;
+    // The landing of this very work may have written it, lockfiles and all.
+    let landed = rec.landing.as_ref().is_some_and(|l| l.upload_key == key);
+    let written = match landed {
+        true => land::built(state, team, run_id).await?.remove(&acc.repo),
+        false => None,
+    };
+    let sha = match written {
+        Some(b) => b.sha,
+        None => {
+            let person = super::member(state, team, &acc.person_id)
+                .await
+                .ok_or("the person is no longer a member")?;
+            let author = land::person_identity(&github, &person).await?;
+            let committer = land::bot_identity(&github).await?;
+            let who = (&author, &committer);
+            let made = land::rebuild_kept(&github, rec.kind, on, &acc.base_sha, &acc.commits, who);
+            let (sha, left) = made.await?;
+            if !left.is_empty() {
+                crate::passes::add_progress_note_once(state, team, run_id, LEFT_OUT, &left).await;
+            }
+            sha
+        }
+    };
+    let offered = land::read_text(state, team, run_id, super::hand_off::OFFERED_HEAD).await?;
+    let paths = land::touched(&acc.commits);
+    // It may have gone back to CoderHelm while this was made.
+    let now = t.run_local(team, run_id).await?.ok_or("no such run")?;
+    let kept = land::read_text(state, team, run_id, "local_checkpoint").await?;
+    if now.state != Some(LocalState::TakenOver) || kept != key {
+        return Ok(false);
+    }
+    land::put_on_branch(&github, on, &sha, earlier(rec.kind, &offered), &paths).await?;
+    Ok(true)
+}
+
+/// Which commits on its branch the kept work of a round takes the place of.
+/// A fix round's branch is its pull request's: what came there stays.
+fn earlier(kind: RoundKind, offered: &str) -> super::land::Earlier<'_> {
+    match is_fix(kind) {
+        true => super::land::Earlier::Nothing,
+        false => super::land::Earlier::UpTo(offered),
+    }
+}
+
+/// What [`write_kept`] said it left out of the work.
+const LEFT_OUT: &str = "local_carry_left_out";
+
 /// What became of a machine's work in one repository when its run moved.
 enum Carried {
     /// `there`: it was on the branch before.
@@ -964,7 +1067,7 @@ async fn carry_work(
     let github = crate::clients::github::GitHubClient::new(
         &state.secrets.github_app_id,
         &state.secrets.github_private_key,
-        ticket.installation_id,
+        installation_id,
         &state.http,
     )
     .map_err(|e| e.to_string())?;
@@ -993,7 +1096,7 @@ async fn carry_work(
             let author = land::person_identity(&github, &person).await?;
             let committer = land::bot_identity(&github).await?;
             let who = (&author, &committer);
-            let (kind, base) = (RoundKind::Continue, &acc.base_sha);
+            let (kind, base) = (mv.kind, &acc.base_sha);
             let made = land::rebuild_kept(&github, kind, on, base, &acc.commits, who).await;
             let (sha, left) = match made {
                 Ok(x) => x,
@@ -1027,15 +1130,7 @@ async fn carry_work(
         }
     };
     let paths = land::touched(&acc.commits);
-    match land::put_on_branch(
-        &github,
-        on,
-        &sha,
-        land::Earlier::UpTo(&part.offered),
-        &paths,
-    )
-    .await
-    {
+    match land::put_on_branch(&github, on, &sha, earlier(mv.kind, &part.offered), &paths).await {
         Err(why) if land::clashed(&why) => {
             let aside = format!("{branch}-machine-{}", l.round);
             // Refused when an earlier try made it.

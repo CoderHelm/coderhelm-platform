@@ -36,6 +36,7 @@ pub mod handed;
 mod handed_tests;
 #[cfg(test)]
 mod jira_rows_tests;
+mod kept;
 pub mod mcp;
 pub mod move_run;
 #[cfg(test)]
@@ -65,6 +66,9 @@ mod steer_tests;
 mod team_work_tests;
 #[cfg(test)]
 mod tests;
+pub mod tickets;
+#[cfg(test)]
+mod tickets_tests;
 pub mod token;
 #[cfg(test)]
 mod voyage_context_tests;
@@ -117,6 +121,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/runner/runs/:run_id/cancel", "steer::cancel"),
     ("POST", "/runner/runs/:run_id/retry", "steer::retry"),
     ("POST", "/runner/start", "steer::start"),
+    ("GET", "/runner/tickets", "tickets::list"),
+    ("POST", "/runner/tickets/start", "tickets::start"),
     (
         "GET",
         "/runner/runs/:run_id/conversation",

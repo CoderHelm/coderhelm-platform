@@ -995,6 +995,28 @@ impl Tables {
         cond(q.send().await)
     }
 
+    /// The kept work `key` of a run somebody took over is on the run's branch
+    /// now: nothing is kept apart any more.
+    pub async fn kept_is_on_branch(
+        &self,
+        team: &str,
+        run: &str,
+        key: &str,
+    ) -> Result<Write, String> {
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression("SET local_checkpoint = :e")
+            .condition_expression("local_state = :taken AND local_checkpoint = :key")
+            .expression_attribute_values(":e", s(""))
+            .expression_attribute_values(":key", s(key))
+            .expression_attribute_values(":taken", s(state_str(LocalState::TakenOver)));
+        cond(q.send().await)
+    }
+
     /// `device` keeps the copy of a run `person` took over, in place of
     /// `was` ("" when no machine did).
     pub async fn keep_copy_on(

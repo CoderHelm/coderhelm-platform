@@ -113,6 +113,12 @@ pub fn claim_sk(canonical: &str) -> String {
 /// holds for this long.
 pub const STARTING_SECS: i64 = 300;
 
+/// The worker's word, in its health answer's `takes`, that it leaves a
+/// ticket to the person whose run holds it. One from before would start a
+/// second run of the ticket and end the person's, so nobody is given a
+/// ticket until the worker says it.
+pub const LEAVES_TO_PERSON: &str = "leaves_to_person";
+
 /// Who holds a ticket's claim, as the run table shows them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder {
@@ -123,7 +129,8 @@ pub struct Holder {
     pub idle_hours: i64,
     /// Seconds since the claim was taken.
     pub claim_secs: i64,
-    /// The person who took the holder run over and has it now.
+    /// The person who took the holder run over, or started it as theirs, and
+    /// has it now ([`crate::local_runs::store::person_of`]).
     pub person: Option<String>,
 }
 
@@ -131,7 +138,8 @@ impl Holder {
     /// Whether the holder is still working the ticket: the same bounds as
     /// the run start's duplicate check, so a run that died can't hold a
     /// ticket forever. A run its person has is theirs until they give it
-    /// back, however long they take.
+    /// back or let it go, however long they take: a second run would write
+    /// the same change beside theirs.
     pub fn live(&self) -> bool {
         if self.person.is_some() {
             return true;
@@ -330,5 +338,40 @@ mod tests {
                 "{ended:?}"
             );
         }
+    }
+
+    /// The holder as it is read from the run's record.
+    #[test]
+    fn a_ticket_a_person_works_on_is_held_until_they_are_done() {
+        use crate::local_runs::store::person_of;
+        use aws_sdk_dynamodb::types::AttributeValue::S;
+        let h = |status: &str, local_state: &str| {
+            let run = [("status", status), ("local_state", local_state)];
+            let run = run.map(|(k, v)| (k.to_string(), S(v.into()))).into();
+            Holder {
+                run_id: "R1".into(),
+                status: Some(status.into()),
+                idle_hours: 400,
+                claim_secs: 2_000_000,
+                person: person_of(&run),
+            }
+        };
+        // However long it takes them.
+        assert_eq!(
+            decide("R2", Some(&h("needs_input", "taken_over"))),
+            Claim::Held("R1".into())
+        );
+        for over in ["cancelled", "closed", "merged", "retried", "archived"] {
+            assert_eq!(
+                decide("R2", Some(&h(over, "taken_over"))),
+                Claim::TakeOver("R1".into()),
+                "{over}"
+            );
+        }
+        // Given back, and a question nobody answered, hold nothing.
+        assert_eq!(
+            decide("R2", Some(&h("needs_input", "running"))),
+            Claim::TakeOver("R1".into())
+        );
     }
 }

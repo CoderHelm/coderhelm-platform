@@ -24,7 +24,8 @@ const KEY: &str = "watch-terminal-test-key";
 
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
-/// Answers each path that starts with a known one; keeps what was asked.
+/// Answers each path that starts with a known one, with `refused` as a
+/// refusal; keeps what was asked.
 fn serve(answers: Vec<(&'static str, Value)>) -> (String, Seen) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
@@ -59,6 +60,7 @@ fn serve(answers: Vec<(&'static str, Value)>) -> (String, Seen) {
                         return;
                     }
                 };
+                let from_branch = body.contains("\"from_branch\":true");
                 kept.lock().unwrap().push((path.clone(), body));
                 let token = json!({
                     "access_token": "at", "expires_in": 900, "refresh_token": "rt2",
@@ -73,7 +75,23 @@ fn serve(answers: Vec<(&'static str, Value)>) -> (String, Seen) {
                         .find(|(p, _)| path.starts_with(p))
                         .map(|(_, v)| v.clone())
                 };
+                // A takeover the server refuses once the copy is to be made
+                // from the branch.
+                let no = a.as_ref().map(|a| a["refuse_from_branch"].clone());
+                let no = no.filter(|n| n.is_object() && from_branch);
+                // An answer that takes a while.
+                let slow = a.as_ref().and_then(|a| a["slow_ms"].as_u64());
+                std::thread::sleep(Duration::from_millis(slow.unwrap_or(0)));
                 let (code, a) = match a {
+                    Some(_) if no.is_some() => {
+                        let no = no.unwrap();
+                        let code = match no["code"].as_str() {
+                            Some("unavailable") => "503 Service Unavailable",
+                            _ => "409 Conflict",
+                        };
+                        (code, no)
+                    }
+                    Some(a) if a["refused"].is_object() => ("409 Conflict", a["refused"].clone()),
                     Some(a) => ("200 OK", a),
                     None => (
                         "404 Not Found",
@@ -182,6 +200,7 @@ impl Machine {
             .env("CODERHELM_NO_UNIT", "1")
             .env("CODERHELM_NO_BROWSER", "1")
             .env("CODERHELM_NOTIFY", "off")
+            .env("CODERHELM_LINK_DIRS", "")
             .env("CODERHELM_KEYSTORE", "file")
             .env("CODERHELM_KEYSTORE_KEY", KEY)
             .env("CODERHELM_CLAUDE_BIN", "/usr/bin/false");
@@ -1546,3 +1565,6 @@ fn shots() {
 
 #[path = "watch_terminal/takeover.rs"]
 mod takeover;
+
+#[path = "watch_terminal/tickets.rs"]
+mod tickets;
