@@ -261,6 +261,27 @@ pub(crate) async fn github(answers: GitHubAnswer) -> reqwest::Client {
         .unwrap()
 }
 
+/// For a test of this file that sets something up for its whole process:
+/// `true` in the one started for it, where it goes on. Else it was run there,
+/// and passed.
+fn alone(test: &str) -> bool {
+    const FOR: &str = "REPLAY_ALONE";
+    if std::env::var(FOR).is_ok_and(|t| t == test) {
+        return true;
+    }
+    let here = module_path!().split_once("::").unwrap().1;
+    let ran = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{here}::{test}"), "--nocapture"])
+        .env(FOR, test)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    let wrong = String::from_utf8_lossy(&ran.stderr);
+    let passed = ran.status.success() && said.contains("1 passed");
+    assert!(passed, "{test} in its own process:\n{said}\n{wrong}");
+    false
+}
+
 /// Runs a replay on a thread with a deep stack: a whole step is one future,
 /// too deep unoptimised for a test's own thread.
 pub(crate) fn deep<F: std::future::Future<Output = ()>>(
@@ -2488,7 +2509,7 @@ fn a_persons_own_run_counts_once_when_it_is_given_back() {
 
 impl Replay {
     /// The hosted deployment with billing enforced, as the worker's start
-    /// sets it up, for the rest of this process (each test has its own).
+    /// sets it up, for the rest of this process ([`alone`]).
     async fn hosted(&self) {
         use aws_sdk_secretsmanager::config::{retry::RetryConfig, Builder};
         use aws_sdk_secretsmanager::config::{BehaviorVersion, Region};
@@ -2550,6 +2571,10 @@ impl Replay {
 #[test]
 fn a_run_given_back_waits_for_the_plan_and_counts_once() {
     use crate::passes::{local_run::tick, plan_wake};
+    let name = "a_run_given_back_waits_for_the_plan_and_counts_once";
+    if !alone(name) {
+        return;
+    }
     deep(|| async {
         let mut r = Replay::new().await;
         let branch = r.persons_own_given_back().await;

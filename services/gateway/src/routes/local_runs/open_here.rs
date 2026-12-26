@@ -18,15 +18,17 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Extension;
-use common::local_runs::store::{Device, RunRecord, Write};
-use runner_api::handed::CAN_HAND_OVER;
+use common::local_runs::store::{Device, RunRecord, Tables, Write};
+use runner_api::handed::{NoPush, CAN_HAND_OVER};
 use runner_api::machines::{Executor, LocalState};
 use runner_api::open_here::{
     CantOpen, ClaudeHere, CopyHere, CopyStep, GiveBackWay, NoWindow, OpenAsk, ANSWERS_WITHIN_SECS,
-    CAN_GIVE_BACK_BY_BRANCH, CAN_OPEN_CLAUDE, OFFLINE_SECS, OPEN_WITHIN_SECS,
+    CAN_GIVE_BACK_BY_BRANCH, CAN_OPEN_CLAUDE, CAN_OPEN_WITHOUT_COPY, OFFLINE_SECS,
+    OPEN_WITHIN_SECS,
 };
+use runner_api::poll::PollRequest;
 use runner_api::{ErrorBody, ErrorCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{fail, now, ok, rfc, tables, unavailable, Shared};
 use crate::models::Claims;
@@ -38,6 +40,12 @@ type Item = HashMap<String, AttributeValue>;
 /// empty once the machine was told.
 pub const OPEN_AT: &str = "local_open_at";
 
+/// When a machine was told of a press, in this takeover: the name of that
+/// press ([`OpenAsk::ask`]). And how long the page waits for what a machine
+/// that named no copy says to it.
+pub const TOLD_AT: &str = "local_open_told";
+const SAYS_WITHIN_SECS: i64 = 30;
+
 /// When the person took the run over.
 const TAKEN_AT: &str = "local_taken_over_at";
 
@@ -47,6 +55,16 @@ const NEXT_FIELD: &str = "local_follow_next";
 
 /// The audit line for a window asked for.
 pub const ASKED_TO_OPEN: &str = "local_run_open_asked";
+
+/// A machine's "nothing of the run is here": which press it answers, and
+/// which machine says it.
+pub(super) struct NoCopy {
+    pub told: String,
+    pub device: String,
+}
+
+/// Why a run its machine has nothing of doesn't go back.
+pub(super) const KEPT_WORK: &str = "You can't give it back from here: CoderHelm keeps work of this run that isn't on its branch yet. Take the run over in the terminal on that machine: your copy starts with that work, and you can give it back from there.";
 
 /// Presses a minute, per person.
 const PER_MINUTE: u64 = 10;
@@ -195,6 +213,16 @@ pub async fn open(
             }
             Err(e) => return unavailable("Opening Claude not recorded", e),
         }
+        // The last press counts: a "Give it back" that got no answer is over.
+        let over = [("local_give_back_at", s("")), (super::handed::TOLD, s(""))];
+        if let Err(e) = t.set_run(&team, &run_id, &over).await {
+            return unavailable("Give-back not taken off a run to open", e);
+        }
+        if can(&d, CAN_OPEN_WITHOUT_COPY) {
+            if let Err(e) = ask_there(&t, &d, &run_id, false).await {
+                return unavailable("Opening Claude not asked of the machine", e);
+            }
+        }
     } else {
         // Taken over and asked in one write, only while this machine's
         // lease still holds the run.
@@ -217,6 +245,176 @@ pub async fn open(
     })
 }
 
+/// One press, on the machine's own record: a poll is told of a run by what
+/// it names, and what this one named may not be in the next.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Ask {
+    run: String,
+    /// Epoch seconds.
+    at: i64,
+    /// "Give it back" ([`OpenAsk::look`]).
+    #[serde(default)]
+    look: bool,
+}
+
+/// The asks on `d` that still count: a window opens only for a while, and a
+/// give-back waits until the machine is on again.
+fn asks(d: &Device) -> Vec<Ask> {
+    let mut v: Vec<Ask> = serde_json::from_str(&d.open_asks).unwrap_or_default();
+    v.retain(|a| a.look || now() - a.at <= OPEN_WITHIN_SECS);
+    v
+}
+
+/// Asks `d` whether anything of a run is there that its person gives back,
+/// unless it keeps a copy then. The answer comes with its next polls
+/// ([`super::handed::back_without_a_copy`]).
+pub(super) async fn look_there(t: &Tables, d: &Device, run: &str) -> Result<(), String> {
+    if !can(d, CAN_OPEN_WITHOUT_COPY) {
+        return Ok(());
+    }
+    // The last press counts: no window opens for an earlier one.
+    t.set_run(&d.team_id, run, &[(OPEN_AT, s(""))]).await?;
+    ask_there(t, d, run, true).await
+}
+
+/// Writes the press down on the machine's record.
+async fn ask_there(t: &Tables, d: &Device, run: &str, look: bool) -> Result<(), String> {
+    let mut d = d.clone();
+    for _ in 0..4 {
+        let mut v = asks(&d);
+        v.retain(|a| a.run != run);
+        v.push(Ask {
+            run: run.into(),
+            at: now(),
+            look,
+        });
+        let to = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+        let done = t.swap_open_asks(&d.team_id, &d.device_id, &d.open_asks, &to);
+        if done.await? == Write::Done {
+            return Ok(());
+        }
+        // Another press, or the machine was told just now.
+        d = t
+            .device(&d.team_id, &d.device_id)
+            .await?
+            .ok_or("the machine is gone")?;
+    }
+    Err("the machine's asks changed four times".into())
+}
+
+/// The runs its person asked to open or to give back that nothing else in
+/// this poll tells `d` of: each is told once, and no window opens after
+/// [`OPEN_WITHIN_SECS`].
+pub async fn asked_there(state: &AppState, d: &Device, req: &PollRequest) -> Vec<OpenAsk> {
+    let mut out = Vec::new();
+    if d.open_asks.is_empty() {
+        return out;
+    }
+    let t = tables(state);
+    match t
+        .swap_open_asks(&d.team_id, &d.device_id, &d.open_asks, "")
+        .await
+    {
+        Ok(Write::Done) => {}
+        // Another press came: the next poll reads both.
+        Ok(Write::Refused) => return out,
+        Err(e) => {
+            tracing::warn!(error = %e, "A machine's asks to open Claude weren't taken");
+            return out;
+        }
+    }
+    for Ask { run, look, .. } in asks(d) {
+        // Told with the others: a window for any run it names
+        // ([`asked_open`]), a give-back only for a copy it keeps
+        // ([`super::handed::asked_back`]). It names a run it has nothing of
+        // too, to say so.
+        let told = if look {
+            req.handed.contains(&run)
+        } else {
+            req.copies.iter().any(|c| c.run_id == run)
+        };
+        if told {
+            continue;
+        }
+        let Ok(item) = super::dash::run_item(state, &d.team_id, &run).await else {
+            continue;
+        };
+        let pressed = if look { "local_give_back_at" } else { OPEN_AT };
+        // Given back, ended or on another machine meanwhile: dropped, since
+        // the press is off the machine's record by now.
+        if !theirs(&item, d) || text(&item, pressed).is_empty() {
+            continue;
+        }
+        let ask = chrono::Utc::now().to_rfc3339();
+        let told = [(OPEN_AT, s("")), (TOLD_AT, s(&ask))];
+        match t.set_run(&d.team_id, &run, &told).await {
+            Ok(()) => out.push(OpenAsk {
+                run_id: run,
+                late: false,
+                ask,
+                look,
+            }),
+            Err(e) => tracing::warn!(run, error = %e, "A press to open Claude wasn't kept as told"),
+        }
+    }
+    out
+}
+
+/// Whether the run is with the person of `d`, with its copy there, and goes
+/// on.
+fn theirs(item: &Item, d: &Device) -> bool {
+    let rec = RunRecord::from_item(item);
+    rec.state == Some(LocalState::TakenOver)
+        && !super::handed::over(&rec.status)
+        && !d.person_id.is_empty()
+        && text(item, "local_taken_over_by") == d.person_id
+        && text(item, "local_handed_device") == d.device_id
+}
+
+/// The press `d` answered with "nothing of the run is here", when that is
+/// what it says now, to the last press of this takeover. Not being in its
+/// list says nothing: that names ten, and a copy can be on its way.
+pub(super) fn no_copy_there(item: &Item, d: &Device) -> Option<NoCopy> {
+    let run = text(item, "run_id");
+    let told = text(item, TOLD_AT);
+    if !theirs(item, d)
+        || told.is_empty()
+        || cant(d, now()).is_some()
+        || !text(item, OPEN_AT).is_empty()
+        || asks(d).iter().any(|a| a.run == run)
+    {
+        return None;
+    }
+    let c = d.beat.as_ref()?.copies.iter().find(|c| c.run_id == run)?;
+    (c.step == CopyStep::NotOpened && c.no_copy == told).then(|| NoCopy {
+        told,
+        device: d.device_id.clone(),
+    })
+}
+
+/// `d` looked for a run its person gives back, and what it found isn't a
+/// copy it can send. Said in its own words ([`CopyHere::failed`]).
+pub(super) fn cant_send(item: &Item, d: &Device) -> bool {
+    let run = text(item, "run_id");
+    let at = |k: &str| {
+        let t = chrono::DateTime::parse_from_rfc3339(&text(item, k));
+        t.ok().map(|t| t.timestamp_millis())
+    };
+    // Told after that press, so what it says now is the answer.
+    let answered = matches!((at("local_give_back_at"), at(TOLD_AT)), (Some(p), Some(t)) if t >= p);
+    let copies = d.beat.as_ref().map_or(&[][..], |b| &b.copies);
+    answered
+        && theirs(item, d)
+        && text(item, OPEN_AT).is_empty()
+        && !asks(d).iter().any(|a| a.run == run)
+        && copies.iter().any(|c| {
+            c.run_id == run
+                && c.step == CopyStep::NotOpened
+                && c.no_copy.is_empty()
+                && !c.failed.is_empty()
+        })
+}
+
 /// How long ago `at` was, in seconds; `None` when nothing was asked.
 fn age(at: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(at)
@@ -237,22 +435,17 @@ pub async fn asked_open(state: &AppState, d: &Device, copies: &[CopyHere]) -> Ve
         let Some(age) = age(&text(&item, OPEN_AT)) else {
             continue;
         };
-        let rec = RunRecord::from_item(&item);
-        let theirs = rec.state == Some(LocalState::TakenOver)
-            && !super::handed::over(&rec.status)
-            && !d.person_id.is_empty()
-            && text(&item, "local_taken_over_by") == d.person_id
-            && text(&item, "local_handed_device") == d.device_id;
-        if !theirs {
+        if !theirs(&item, d) {
             continue;
         }
-        match tables(state)
-            .set_run(&d.team_id, run, &[(OPEN_AT, s(""))])
-            .await
-        {
+        let ask = chrono::Utc::now().to_rfc3339();
+        let told = [(OPEN_AT, s("")), (TOLD_AT, s(&ask))];
+        match tables(state).set_run(&d.team_id, run, &told).await {
             Ok(()) => out.push(OpenAsk {
                 run_id: run.clone(),
                 late: age > OPEN_WITHIN_SECS,
+                ask,
+                look: false,
             }),
             Err(e) => tracing::warn!(run, error = %e, "A press to open Claude wasn't kept as told"),
         }
@@ -337,6 +530,8 @@ pub async fn view(
             cant_open: Some(CantOpen::NoCopy),
             step: None,
             why: None,
+            failed: String::new(),
+            no_copy: false,
             back_asked: false,
             back_failed: String::new(),
             back_again: false,
@@ -359,12 +554,24 @@ pub async fn view(
             .await
             .err()
     };
+    // What the give-back itself refuses isn't offered.
+    let nothing_there = taken && no_copy_there(item, &d).is_some();
+    let no_push = match no_push {
+        None if nothing_there && super::handed::kept_here(item, team, rec) => Some(NoPush {
+            code: "kept_work".into(),
+            message: KEPT_WORK.into(),
+        }),
+        p => p,
+    };
+    let no_copy = nothing_there && no_push.as_ref().is_none_or(|w| w.code == "planning");
     let mut v = ClaudeHere {
         machine: d.machine_name.clone(),
         can_open: why_not.is_none(),
         cant_open: why_not,
         step: None,
         why: None,
+        failed: copy.as_ref().map(|c| c.failed.clone()).unwrap_or_default(),
+        no_copy,
         back_asked: copy.as_ref().is_some_and(|c| c.back_asked),
         back_failed: copy
             .as_ref()
@@ -388,9 +595,15 @@ pub async fn view(
     let (step, why) = match (age(&text(item, OPEN_AT)), copy) {
         // The machine never heard of the press in time.
         (Some(a), _) if a > OPEN_WITHIN_SECS => (CopyStep::NotOpened, Some(NoWindow::Late)),
+        (Some(_), None) if asks(&d).iter().any(|a| a.run == rec.run_id) => {
+            (CopyStep::Opening, None)
+        }
         (Some(_), None) => (CopyStep::Stopping, None),
         (Some(_), _) => (CopyStep::Opening, None),
         (None, Some(c)) => (c.step, c.why),
+        (None, None) if age(&text(item, TOLD_AT)).is_some_and(|a| a <= SAYS_WITHIN_SECS) => {
+            (CopyStep::Opening, None)
+        }
         // A copy that comes at all is there by now: the person goes on from
         // here, whatever became of it.
         (None, None) if age(&text(item, TAKEN_AT)).is_none_or(|a| a > OPEN_WITHIN_SECS) => {
@@ -400,6 +613,9 @@ pub async fn view(
     };
     v.step = Some(step);
     v.why = why;
+    if v.why != Some(NoWindow::Failed) {
+        v.failed.clear();
+    }
     v.waiting = said_since(item);
     if let Some(step) = back_pressed(item, d.last_seen).filter(|_| can(&d, CAN_OPEN_CLAUDE)) {
         v.step = Some(step);

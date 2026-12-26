@@ -18,7 +18,7 @@ use runner_api::run::RoundKind;
 use serde_json::{json, Value};
 
 use super::handed_tests::{claimed, nothing, post, run_item, send, set};
-use super::tests::{bearer, claims, enrol, read, setup, PRIYA, REPO, SAM, TEAM};
+use super::tests::{bearer, beat, claims, enrol, poll, read, setup, PRIYA, REPO, SAM, TEAM};
 use super::{handed, tables};
 use crate::{fake_aws, AppState};
 
@@ -824,6 +824,152 @@ async fn an_unchanged_copy_during_an_update_says_so() {
     assert_eq!(said, [why]);
 }
 
+/// Her machine says that nothing of the run is on its disk: only then, and
+/// only as the answer to the last press, "Give it back" on the page goes on
+/// from the branch without asking that machine.
+#[tokio::test]
+async fn a_run_its_machine_has_nothing_of_goes_back_from_its_branch() {
+    use runner_api::open_here::*;
+    let o = Box::pin(Own::coding("BYB53")).await;
+    super::e2e::github().push(&o.branch, "", "Add the tax");
+    Box::pin(o.take()).await;
+    let mut able = beat();
+    able.can = vec![
+        runner_api::handed::CAN_HAND_OVER.into(),
+        CAN_OPEN_CLAUDE.into(),
+        CAN_GIVE_BACK_BY_BRANCH.into(),
+        CAN_OPEN_WITHOUT_COPY.into(),
+    ];
+    poll(&o.state, &o.tok, able.clone()).await;
+    // Boxed: together they are more than a test's stack holds.
+    let press = || {
+        Box::pin(async {
+            let c = claims(PRIYA, "member", None);
+            let r =
+                super::open_here::open(State(o.state.clone()), Extension(c), Path(o.run.into()));
+            assert_eq!(r.await.status(), StatusCode::OK);
+        })
+    };
+    // The press reaches the machine, which finds nothing.
+    let told = || {
+        Box::pin(async {
+            press().await;
+            let (_, v) = poll(&o.state, &o.tok, able.clone()).await;
+            let ask = v["open"][0]["ask"].as_str();
+            ask.unwrap_or_else(|| panic!("not told: {v}")).to_string()
+        })
+    };
+    let says = |step: CopyStep, ask: &str| {
+        let mut b = able.clone();
+        b.copies = vec![CopyHere {
+            run_id: o.run.into(),
+            step,
+            why: Some(NoWindow::Failed),
+            failed: "GitHub can't be reached from there now.".into(),
+            no_copy: ask.into(),
+            ..Default::default()
+        }];
+        let o = &o;
+        Box::pin(async move { poll(&o.state, &o.tok, b).await })
+    };
+    let look = || {
+        Box::pin(async {
+            let c = claims(PRIYA, "member", None);
+            let v = super::dash::run_view(&o.state, &c, TEAM, o.run).await;
+            serde_json::to_value(v.ok().unwrap()).unwrap()["claude"].clone()
+        })
+    };
+    let offered = || async { look().await["no_copy"] == true };
+    // Not offered, and pressed anyway it waits for the machine, as before.
+    let waits = || {
+        Box::pin(async {
+            assert!(!offered().await);
+            let (s, v) = Box::pin(o.page()).await;
+            assert_ne!((s, &v["waiting_for"]), (StatusCode::OK, &json!("")), "{v}");
+            assert_eq!(o.started(), 0);
+            let run = run_item(&o.state, o.run).await;
+            assert_eq!(run["local_state"], "taken_over", "{run}");
+            set(&o.state, o.run, "local_give_back_at", "").await;
+        })
+    };
+
+    // In no list, or in the list without the press's name, as an older
+    // runner says it.
+    let first = told().await;
+    waits().await;
+    says(CopyStep::NotOpened, "").await;
+    waits().await;
+    // Another machine of hers says it: this run's copy was never there.
+    let (other, _, _) = enrol(&o.state, "Priya's Mac mini").await;
+    let mut b = able.clone();
+    b.copies = vec![CopyHere {
+        run_id: o.run.into(),
+        step: CopyStep::NotOpened,
+        no_copy: first.clone(),
+        ..Default::default()
+    }];
+    poll(&o.state, &other, b).await;
+    waits().await;
+    // An answer to another press, or while a window makes a copy.
+    says(CopyStep::NotOpened, "2026-01-02T03:04:05Z").await;
+    waits().await;
+    says(CopyStep::Opening, &first).await;
+    waits().await;
+    says(CopyStep::NotOpened, &first).await;
+    assert!(offered().await);
+    // Work of the round that only the server has.
+    let key = Tables::blob_key(TEAM, o.run, 1, "checkpoint");
+    set(&o.state, o.run, "local_checkpoint", &key).await;
+    waits().await;
+    let kept = super::open_here::KEPT_WORK;
+    assert_eq!(look().await["no_push"]["message"], kept);
+    assert_eq!(Box::pin(o.page()).await.1["message"], kept);
+    set(&o.state, o.run, "local_checkpoint", "").await;
+    assert!(offered().await);
+    // Pressed again: the old answer counts no more, not even for a give-back
+    // that had read it already.
+    press().await;
+    let given = super::by_branch::Given::default();
+    let on = |device: &str| super::open_here::NoCopy {
+        told: first.clone(),
+        device: device.into(),
+    };
+    let old = Some(on(&o.device));
+    let r = handed::resume(&o.state, TEAM, o.run, &given, old.as_ref()).await;
+    assert_eq!(r.unwrap_err().status(), StatusCode::CONFLICT);
+    waits().await;
+    // Nor the answer of a machine that keeps this run's copy no more.
+    let ask = told().await;
+    let other = Some(super::open_here::NoCopy {
+        told: ask,
+        device: "another".into(),
+    });
+    let r = handed::resume(&o.state, TEAM, o.run, &given, other.as_ref()).await;
+    assert_eq!(r.unwrap_err().status(), StatusCode::CONFLICT);
+
+    let ask = told().await;
+    says(CopyStep::NotOpened, &ask).await;
+    assert!(offered().await);
+    let (s, v) = Box::pin(o.page()).await;
+    assert_eq!((s, &v["waiting_for"]), (StatusCode::OK, &json!("")), "{v}");
+    assert_eq!(o.started(), 1);
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_state"], "running", "{run}");
+    assert_eq!(run[given::BRANCH], json!(o.branch), "{run}");
+
+    // Taken over again: what the machine still says was about the takeover
+    // before, and answers nothing in this one.
+    set(&o.state, o.run, "status", "running").await;
+    set(&o.state, o.run, "executor", "local").await;
+    Box::pin(o.take()).await;
+    set(&o.state, o.run, "local_handed_device", &o.device).await;
+    says(CopyStep::NotOpened, &ask).await;
+    assert!(!offered().await);
+    let (_, v) = Box::pin(o.page()).await;
+    assert_eq!(v["waiting_for"], "Priya's MacBook", "{v}");
+    assert_eq!(o.started(), 1, "not again");
+}
+
 /// What the run page reads: the machine that keeps the copy by its name, and
 /// nothing for a run that isn't taken over.
 #[tokio::test]
@@ -996,18 +1142,58 @@ async fn taken_while(
     o: &Own,
     meanwhile: impl std::future::Future<Output = ()>,
 ) -> (StatusCode, Value) {
+    taken_sending_while(o, None, meanwhile).await
+}
+
+/// The same, with what the runner sends along.
+async fn taken_sending_while(
+    o: &Own,
+    body: Option<Json<TakeoverPost>>,
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> (StatusCode, Value) {
     let stop = o.f.store.stop_update("taken_over");
     let taking = {
         let (state, tok) = (State(o.state.clone()), bearer(&o.tok));
         let run = Path(o.run.to_string());
         tokio::spawn(
-            async move { read(handed::runner_takeover(state, tok, run, None).await).await },
+            async move { read(handed::runner_takeover(state, tok, run, body).await).await },
         )
     };
     stop.came.notified().await;
     meanwhile.await;
     stop.go.notify_one();
     taking.await.unwrap()
+}
+
+/// Her machine said it had no copy, and she opens one there just as the run
+/// goes back: she is told, and not that she has it.
+#[tokio::test]
+async fn a_run_that_goes_back_as_its_copy_is_made_is_not_hers() {
+    let keeps = || {
+        Some(Json(TakeoverPost {
+            keeps_copy: true,
+            from_branch: None,
+        }))
+    };
+    let o = Box::pin(Own::taken("BYB54")).await;
+    let answered = super::rfc(super::now());
+    set(&o.state, o.run, "local_handed_device", &o.device).await;
+    set(&o.state, o.run, "local_open_told", &answered).await;
+    let (s, v) = taken_sending_while(&o, keeps(), o.went_on()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let said = v["message"].as_str().unwrap();
+    assert!(said.contains("moved on just now"), "{v}");
+
+    // An answer of the machine that keeps the copy is left to that one.
+    let o = Box::pin(Own::taken("BYB55")).await;
+    set(&o.state, o.run, "local_handed_device", &o.device).await;
+    set(&o.state, o.run, "local_open_told", &answered).await;
+    let (other, _, _) = enrol(&o.state, "Priya's Mac mini").await;
+    let (s, v) = o.take_sending(&other, keeps()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_open_told"], json!(answered), "{run}");
+    assert_eq!(run["local_handed_device"], json!(o.device), "{run}");
 }
 
 /// Her machine finishes at that moment: its work is on its way to the branch
@@ -1054,6 +1240,11 @@ async fn a_round_offered_while_it_is_taken_over_is_taken() {
 
 /// The round's last save, which isn't on the branch.
 async fn half_done(o: &Own) -> String {
+    keep_half_done(&o.state, o.run).await
+}
+
+/// The same for any run of the team's in its first round.
+pub(super) async fn keep_half_done(state: &Arc<AppState>, run: &str) -> String {
     let commits = super::tests::commit("src/tax.ts", "half\n");
     let commits = commits
         .into_iter()
@@ -1070,9 +1261,9 @@ async fn half_done(o: &Own) -> String {
         commits,
         ..Default::default()
     };
-    let key = Tables::blob_key(TEAM, o.run, 1, "checkpoint");
-    tables(&o.state).put_blob(&key, &kept).await.unwrap();
-    set(&o.state, o.run, "local_checkpoint", &key).await;
+    let key = Tables::blob_key(TEAM, run, 1, "checkpoint");
+    tables(state).put_blob(&key, &kept).await.unwrap();
+    set(state, run, "local_checkpoint", &key).await;
     key
 }
 
@@ -1087,6 +1278,96 @@ async fn taken_elsewhere(o: &Own) -> String {
     let run = run_item(&o.state, o.run).await;
     assert_eq!(run["local_handed_device"], json!(laptop), "{run}");
     tok
+}
+
+/// The machine's finished work is on its way to the branch. "Open Claude"
+/// waits for it. Once she took the run over, "Give it back" from a machine
+/// with no copy keeps the work and says so, and a copy made there starts with
+/// it.
+#[tokio::test]
+async fn finished_work_on_its_way_stays_through_open_and_give_back() {
+    use runner_api::open_here::*;
+    let o = Box::pin(Own::coding("BYB93")).await;
+    let key = half_done(&o).await;
+    let t = tables(&o.state);
+    let rec = t.run_local(TEAM, o.run).await.unwrap().unwrap();
+    let landing = common::local_runs::LandMessage {
+        team_id: TEAM.into(),
+        run_id: o.run.into(),
+        round: rec.round,
+        epoch: rec.lease.epoch,
+        upload_key: key.clone(),
+        regenerate: vec![],
+        flags: vec![],
+        cloud: String::new(),
+        tries: 0,
+    };
+    let sets = common::local_runs::landing::keep(&landing, super::now());
+    t.set_run(TEAM, o.run, &sets).await.unwrap();
+    set(&o.state, o.run, "local_checkpoint", "").await;
+    let mut able = beat();
+    able.can = vec![
+        runner_api::handed::CAN_HAND_OVER.into(),
+        CAN_OPEN_CLAUDE.into(),
+        CAN_GIVE_BACK_BY_BRANCH.into(),
+        CAN_OPEN_WITHOUT_COPY.into(),
+    ];
+    let polls = |b: runner_api::poll::PollRequest| Box::pin(poll(&o.state, &o.tok, b));
+    polls(able.clone()).await;
+    let press = || {
+        let c = claims(PRIYA, "member", None);
+        let r = super::open_here::open(State(o.state.clone()), Extension(c), Path(o.run.into()));
+        Box::pin(async { r.await.status() })
+    };
+    // The machine sent it and let the run go.
+    set(&o.state, o.run, "local_state", "uploading").await;
+    set(&o.state, o.run, "lease_holder", "").await;
+    assert_eq!(press().await, StatusCode::CONFLICT);
+    let now = t.run_local(TEAM, o.run).await.unwrap().unwrap();
+    assert_eq!(now.landing.as_ref(), Some(&landing), "it still lands");
+
+    // It holds the run still: she can take it over, with that work kept.
+    set(&o.state, o.run, "local_state", "running").await;
+    set(&o.state, o.run, "lease_holder", &rec.lease.holder).await;
+    Box::pin(o.take()).await;
+    set(&o.state, o.run, "local_handed_device", &o.device).await;
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_checkpoint"], json!(key), "{run}");
+    assert_eq!(press().await, StatusCode::OK);
+    let (_, v) = polls(able.clone()).await;
+    let ask = v["open"][0]["ask"]
+        .as_str()
+        .expect("it is told")
+        .to_string();
+    let mut none = able.clone();
+    none.copies = vec![CopyHere {
+        run_id: o.run.into(),
+        step: CopyStep::NotOpened,
+        why: Some(NoWindow::Failed),
+        no_copy: ask,
+        ..Default::default()
+    }];
+    polls(none).await;
+    let (s, v) = Box::pin(o.page()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["message"], super::open_here::KEPT_WORK);
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_checkpoint"], json!(key), "{run}");
+    assert_eq!(run["local_state"], "taken_over", "{run}");
+    assert_eq!(o.started(), 0);
+
+    // Her machine makes a copy from the branch: the work is on it first.
+    o.f.store.set_puts_kept(fake_aws::Puts::Yes);
+    Box::pin(o.take_making(&o.tok, Some(true))).await;
+    let asked = o.f.store.asked_to_put();
+    assert_eq!(asked.last().map(|a| &a["key"]), Some(&json!(key)));
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_checkpoint"], "", "it is on the branch: {run}");
+    let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+    Box::pin(o.accepted(o.pushed(&head))).await;
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_landing"], "", "{run}");
+    assert_eq!(o.started(), 1);
 }
 
 /// A copy made without the work CoderHelm keeps: it is never dropped without
@@ -1250,6 +1531,103 @@ async fn a_worker_that_does_not_come_holds_nobody_up() {
         assert_eq!(v["notes"][0]["code"], "kept_work", "{puts:?}: {v}");
         assert!(!v.to_string().contains("half-done`"), "not there: {v}");
     }
+}
+
+/// "Give it back" for a run its machine never named: the machine is asked to
+/// look, and on a clear "nothing here" the run goes on by itself, however
+/// long that machine slept.
+#[tokio::test]
+async fn a_run_nobody_has_a_copy_of_goes_back_by_itself() {
+    use runner_api::open_here::*;
+    let o = Box::pin(Own::coding("BYB49")).await;
+    super::e2e::github().push(&o.branch, "", "Add the tax");
+    Box::pin(o.take()).await;
+    set(&o.state, o.run, "local_handed_device", &o.device).await;
+    let mut able = beat();
+    able.can = vec![
+        runner_api::handed::CAN_HAND_OVER.into(),
+        CAN_OPEN_CLAUDE.into(),
+        CAN_GIVE_BACK_BY_BRANCH.into(),
+        CAN_OPEN_WITHOUT_COPY.into(),
+    ];
+    let polls = |b: runner_api::poll::PollRequest| Box::pin(poll(&o.state, &o.tok, b));
+    let answers = |failed: &str, none: &str| {
+        let mut b = able.clone();
+        b.copies = vec![CopyHere {
+            run_id: o.run.into(),
+            step: CopyStep::NotOpened,
+            why: Some(NoWindow::Failed),
+            failed: failed.into(),
+            no_copy: none.into(),
+            ..Default::default()
+        }];
+        b
+    };
+    let told = |v: &Value| {
+        assert_eq!(v["open"][0]["look"], true, "it opens nothing: {v}");
+        v["open"][0]["ask"].as_str().unwrap().to_string()
+    };
+    polls(able.clone()).await;
+    let (_, v) = Box::pin(o.page()).await;
+    assert_eq!(v["waiting_for"], "Priya's MacBook", "{v}");
+    // It slept for an hour.
+    let t = tables(&o.state);
+    let d = t.device(TEAM, &o.device).await.unwrap().unwrap();
+    let old = json!([{"run": o.run, "at": super::now() - 3600, "look": true}]).to_string();
+    let w = t.swap_open_asks(TEAM, &o.device, &d.open_asks, &old).await;
+    assert_eq!(w.unwrap(), common::local_runs::store::Write::Done);
+    told(&polls(able.clone()).await.1);
+
+    // Something is there that it can't send: said, and nothing goes on.
+    polls(answers("Something of this run is on that computer.", "")).await;
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_state"], "taken_over", "{run}");
+    assert_eq!(run["local_give_back_at"], "", "answered: {run}");
+    assert_eq!(o.started(), 0);
+    let look = || {
+        Box::pin(async {
+            let c = claims(PRIYA, "member", None);
+            let v = super::dash::run_view(&o.state, &c, TEAM, o.run).await;
+            serde_json::to_value(v.ok().unwrap()).unwrap()["claude"].clone()
+        })
+    };
+    let v = look().await;
+    assert_eq!(v["step"], "not_opened", "{v}");
+    assert_eq!(v["failed"], "Something of this run is on that computer.");
+
+    // Pressed again while it still says so: it looks again.
+    let there = answers("Something of this run is on that computer.", "");
+    Box::pin(o.page()).await;
+    told(&polls(there.clone()).await.1);
+    let (_, v) = polls(there).await;
+    assert!(v.get("open").is_none(), "once: {v}");
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_give_back_at"], "", "answered: {run}");
+
+    // "Open Claude" takes a give-back that got no answer off the run.
+    polls(able.clone()).await;
+    Box::pin(o.page()).await;
+    let c = claims(PRIYA, "member", None);
+    let r = super::open_here::open(State(o.state.clone()), Extension(c), Path(o.run.into()));
+    assert_eq!(Box::pin(r).await.status(), StatusCode::OK);
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_give_back_at"], "", "{run}");
+    let (_, v) = polls(able.clone()).await;
+    assert!(v["open"][0].get("look").is_none(), "{v}");
+
+    // Nothing of it is there.
+    Box::pin(o.page()).await;
+    let ask = told(&polls(able.clone()).await.1);
+    polls(answers(
+        "There is no copy of this run on that computer.",
+        &ask,
+    ))
+    .await;
+    assert_eq!(o.started(), 1);
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_state"], "running", "{run}");
+    polls(answers("", &ask)).await;
+    assert_eq!(o.started(), 1, "once");
 }
 
 /// The round ended just as its own machine took the run over, so that made

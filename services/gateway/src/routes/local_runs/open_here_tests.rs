@@ -12,7 +12,8 @@ use common::local_runs::store::{Work, Write};
 use runner_api::handed::CAN_HAND_OVER;
 use runner_api::machines::LocalState;
 use runner_api::open_here::{
-    CopyHere, CopyStep, NoWindow, CAN_GIVE_BACK_BY_BRANCH, CAN_OPEN_CLAUDE, OPEN_WITHIN_SECS,
+    CopyHere, CopyStep, NoWindow, CAN_GIVE_BACK_BY_BRANCH, CAN_OPEN_CLAUDE, CAN_OPEN_WITHOUT_COPY,
+    OPEN_WITHIN_SECS,
 };
 use runner_api::poll::PollRequest;
 use runner_api::tickets::TicketState;
@@ -46,6 +47,17 @@ fn keeping(run: &str) -> PollRequest {
         ..Default::default()
     }];
     b
+}
+
+/// The poll's `open`, each press named, without its name.
+fn opens(v: &Value) -> Value {
+    let mut v = v["open"].clone();
+    for o in v.as_array_mut().unwrap() {
+        let o = o.as_object_mut().unwrap();
+        let ask = o.remove("ask").unwrap();
+        assert!(!ask.as_str().unwrap().is_empty());
+    }
+    v
 }
 
 async fn press_as(state: &State_, who: &str, role: &str, run: &str) -> (StatusCode, Value) {
@@ -125,7 +137,7 @@ async fn a_press_takes_the_run_and_asks_that_machine_once() {
     assert!(v.get("open").is_none(), "{v}");
 
     let (_, v) = poll(&state, &tok, keeping("RUNO1")).await;
-    assert_eq!(v["open"], json!([{"run_id": "RUNO1"}]), "the run only");
+    assert_eq!(opens(&v), json!([{"run_id": "RUNO1"}]), "the run only");
     let (_, v) = poll(&state, &tok, keeping("RUNO1")).await;
     assert!(v.get("open").is_none(), "told once: {v}");
 
@@ -135,9 +147,9 @@ async fn a_press_takes_the_run_and_asks_that_machine_once() {
         run_id: "RUNO1".into(),
         step: CopyStep::NotOpened,
         why: Some(NoWindow::Locked),
-        back_asked: false,
         back_failed: "CoderHelm is being updated.".into(),
         back_again: true,
+        ..Default::default()
     }];
     poll(&state, &tok, b.clone()).await;
     let v = page(&state, PRIYA, "RUNO1").await;
@@ -154,7 +166,7 @@ async fn a_press_takes_the_run_and_asks_that_machine_once() {
     let v = page(&state, PRIYA, "RUNO1").await;
     assert_eq!(v["claude"]["step"], "opening", "{v}");
     let (_, v) = poll(&state, &tok, b).await;
-    assert_eq!(v["open"], json!([{"run_id": "RUNO1"}]));
+    assert_eq!(opens(&v), json!([{"run_id": "RUNO1"}]));
 
     let audit = f.store.items("settings", TEAM);
     assert!(
@@ -256,7 +268,167 @@ async fn a_late_press_is_said_and_never_opens() {
     assert_eq!(v["claude"]["step"], "not_opened", "{v}");
     assert_eq!(v["claude"]["why"], "late", "{v}");
     let (_, v) = poll(&state, &tok, keeping("RUNO4")).await;
-    assert_eq!(v["open"], json!([{"run_id": "RUNO4", "late": true}]));
+    assert_eq!(opens(&v), json!([{"run_id": "RUNO4", "late": true}]));
+}
+
+/// A run with no copy on its machine: the press waits on the machine's own
+/// record, and is told once.
+#[tokio::test]
+async fn a_machine_with_no_copy_is_asked_once_and_says_why_it_couldnt() {
+    let (f, state) = setup().await;
+    let (tok, device) = claimed(&f, &state, "RUNO12").await;
+    let mut b = able();
+    b.can.push(CAN_OPEN_WITHOUT_COPY.into());
+    poll(&state, &tok, b.clone()).await;
+    assert_eq!(press(&state, "RUNO12").await.0, StatusCode::OK);
+    // Taken over just now: its copy comes by itself.
+    let (_, v) = poll(&state, &tok, b.clone()).await;
+    assert!(v.get("open").is_none(), "{v}");
+
+    let step = || async {
+        let v = page(&state, PRIYA, "RUNO12").await["claude"].clone();
+        (v["step"].as_str().unwrap_or("").to_string(), v)
+    };
+    let put = |k: &'static str, v: String| {
+        let t = tables(&state);
+        async move {
+            let v = AttributeValue::S(v);
+            t.set_run(TEAM, "RUNO12", &[(k, v)]).await.unwrap()
+        }
+    };
+    put("local_taken_over_at", rfc(now() - 3600)).await;
+    assert_eq!(press(&state, "RUNO12").await.0, StatusCode::OK);
+    assert_eq!(press(&state, "RUNO12").await.0, StatusCode::OK);
+    assert_eq!(step().await.0, "opening");
+    // Another machine of hers hears nothing of it.
+    let (other, _, _) = enrol(&state, "Priya's Mac mini").await;
+    let (_, v) = poll(&state, &other, b.clone()).await;
+    assert!(v.get("open").is_none(), "{v}");
+    let (_, v) = poll(&state, &tok, b.clone()).await;
+    assert_eq!(opens(&v), json!([{"run_id": "RUNO12"}]));
+    let (_, v) = poll(&state, &tok, b.clone()).await;
+    assert!(v.get("open").is_none(), "told once: {v}");
+    assert_eq!(step().await.0, "opening", "until the machine says more");
+    put("local_open_told", rfc(now() - 60)).await;
+    assert_eq!(step().await.0, "not_opened");
+
+    // Why, in the machine's words.
+    let mut failed = b.clone();
+    failed.copies = vec![CopyHere {
+        run_id: "RUNO12".into(),
+        step: CopyStep::NotOpened,
+        why: Some(NoWindow::Failed),
+        failed: "GitHub didn't let you in.".into(),
+        ..Default::default()
+    }];
+    poll(&state, &tok, failed.clone()).await;
+    let (s, v) = step().await;
+    assert_eq!(s, "not_opened");
+    assert_eq!(v["failed"], "GitHub didn't let you in.");
+
+    // Pressed while it named the run, which its next poll doesn't.
+    assert_eq!(press(&state, "RUNO12").await.0, StatusCode::OK);
+    let (_, v) = poll(&state, &tok, b.clone()).await;
+    assert_eq!(opens(&v), json!([{"run_id": "RUNO12"}]));
+    // Named in both: told once, not by the name and by the press.
+    poll(&state, &tok, failed.clone()).await;
+    assert_eq!(press(&state, "RUNO12").await.0, StatusCode::OK);
+    let (_, v) = poll(&state, &tok, failed.clone()).await;
+    assert_eq!(opens(&v), json!([{"run_id": "RUNO12"}]));
+    for next in [failed, b.clone()] {
+        let (_, v) = poll(&state, &tok, next).await;
+        assert!(v.get("open").is_none(), "told once: {v}");
+    }
+
+    // The machine slept past the press: it is dropped, and nothing opens.
+    let asks = |secs: i64| json!([{"run": "RUNO12", "at": now() - secs}]).to_string();
+    let t = tables(&state);
+    let write = |to: String| {
+        let (t, device) = (tables(&state), device.clone());
+        async move {
+            let was = t.device(TEAM, &device).await.unwrap().unwrap().open_asks;
+            t.swap_open_asks(TEAM, &device, &was, &to).await.unwrap()
+        }
+    };
+    poll(&state, &tok, b.clone()).await;
+    put(open_here::OPEN_AT, rfc(now() - OPEN_WITHIN_SECS - 5)).await;
+    assert_eq!(write(asks(OPEN_WITHIN_SECS + 5)).await, Write::Done);
+    let (_, v) = poll(&state, &tok, b.clone()).await;
+    assert!(v.get("open").is_none(), "{v}");
+    let left = t.device(TEAM, &device).await.unwrap().unwrap().open_asks;
+    assert_eq!(left, "");
+    assert_eq!(step().await.1["why"], "late");
+}
+
+/// Given back, ended, a teammate's or on another machine before the next
+/// poll: the press is dropped for good, so no window opens then, nor when
+/// the run is hers there again.
+#[tokio::test]
+async fn a_press_is_dropped_once_the_run_isnt_hers_there() {
+    let (f, state) = setup().await;
+    let (tok, device) = claimed(&f, &state, "RUNO17").await;
+    let mut b = able();
+    b.can.push(CAN_OPEN_WITHOUT_COPY.into());
+    poll(&state, &tok, b.clone()).await;
+    assert_eq!(press(&state, "RUNO17").await.0, StatusCode::OK);
+    let t = tables(&state);
+    let put = |k: &'static str, v: &str| {
+        let (t, v) = (tables(&state), AttributeValue::S(v.into()));
+        async move { t.set_run(TEAM, "RUNO17", &[(k, v)]).await.unwrap() }
+    };
+    let run = super::handed_tests::run_item(&state, "RUNO17").await;
+    for (field, now_is) in [
+        ("local_state", "queued"),
+        ("status", common::run_status::CANCELLED),
+        ("local_taken_over_by", SAM),
+        ("local_handed_device", "dev_other"),
+    ] {
+        let was = run[field].as_str().unwrap();
+        for look in [false, true] {
+            let at = rfc(now());
+            put(open_here::OPEN_AT, if look { "" } else { &at }).await;
+            put("local_give_back_at", if look { &at } else { "" }).await;
+            let ask = json!([{"run": "RUNO17", "at": now(), "look": look}]).to_string();
+            let w = t.swap_open_asks(TEAM, &device, "", &ask).await.unwrap();
+            assert_eq!(w, Write::Done);
+            put(field, now_is).await;
+            let (_, v) = poll(&state, &tok, b.clone()).await;
+            assert!(v.get("open").is_none(), "{field}, {look}: {v}");
+            put(field, was).await;
+            let (_, v) = poll(&state, &tok, b.clone()).await;
+            assert!(v.get("open").is_none(), "{field}, {look}, again: {v}");
+        }
+    }
+}
+
+/// Two runs pressed at once are both asked for, and a runner that doesn't
+/// know it is asked for neither.
+#[tokio::test]
+async fn presses_for_runs_without_a_copy_keep_each_other() {
+    let (f, state) = setup().await;
+    let (tok, device) = claimed(&f, &state, "RUNO13").await;
+    let mut b = able();
+    b.can.push(CAN_OPEN_WITHOUT_COPY.into());
+    poll(&state, &tok, able()).await;
+    assert_eq!(press(&state, "RUNO13").await.0, StatusCode::OK);
+    assert_eq!(press(&state, "RUNO13").await.0, StatusCode::OK);
+    let t = tables(&state);
+    let asks = || async {
+        let d = tables(&state).device(TEAM, &device).await.unwrap();
+        d.unwrap().open_asks
+    };
+    let d = t.device(TEAM, &device).await.unwrap().unwrap();
+    open_here::look_there(&t, &d, "RUNO13").await.unwrap();
+    assert_eq!(asks().await, "", "it couldn't do anything with it");
+    poll(&state, &tok, b).await;
+    let other = json!([{"run": "RUNO99", "at": now()}]).to_string();
+    let r = t.swap_open_asks(TEAM, &device, "", &other).await.unwrap();
+    assert_eq!(r, Write::Done);
+    let r = t.swap_open_asks(TEAM, &device, "", "[]").await.unwrap();
+    assert_eq!(r, Write::Refused, "somebody else's press is never lost");
+    assert_eq!(press(&state, "RUNO13").await.0, StatusCode::OK);
+    let now = asks().await;
+    assert!(now.contains("RUNO99") && now.contains("RUNO13"), "{now}");
 }
 
 /// Theirs, nothing asked to open, and the machine names no copy: the page

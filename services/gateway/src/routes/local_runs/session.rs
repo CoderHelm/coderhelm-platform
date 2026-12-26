@@ -1220,6 +1220,33 @@ async fn take_as_read(
                 "The run moved on just now. Look at it again and try once more.",
             ));
         }
+        // Its machine makes a copy now: that it had none is an old answer.
+        if let Some(d) = on
+            .copy()
+            .filter(|_| !gs(super::open_here::TOLD_AT).is_empty())
+        {
+            let told = super::open_here::TOLD_AT;
+            match t
+                .set_while_theirs(&team, &run_id, &claims.sub, d, told, "")
+                .await
+            {
+                // This machine kept the copy a moment ago: the run went back.
+                Ok(Write::Refused) if gs("local_handed_device") == d => {
+                    return Ok(conflict(
+                        "The run moved on just now. Look at it again and try once more.",
+                    ))
+                }
+                // Refused too when another machine keeps it: the answer is
+                // that one's.
+                Ok(_) => {}
+                Err(e) => {
+                    return Ok(unavailable(
+                        "Machine's answer not cleared for a takeover",
+                        e,
+                    ))
+                }
+            }
+        }
         // Theirs already: the same answer, and nothing changes but that
         // this machine keeps the copy when no other does.
         let mut item = item.clone();
@@ -1315,7 +1342,11 @@ async fn take_as_read(
             super::open_here::OPEN_AT,
             s(&on.open.map(|_| rfc(at)).unwrap_or_default()),
         ),
+        // What a machine said of an earlier takeover's press isn't an answer
+        // in this one.
+        (super::open_here::TOLD_AT, s("")),
         (super::handed::ASKED, s("")),
+        (super::handed::TOLD, s("")),
         (common::local_runs::given::KEPT_TOLD, s("")),
         (common::local_runs::given::KEPT_LEFT_OUT, s("")),
         // Theirs again before an earlier give-back went on.
