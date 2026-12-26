@@ -2096,6 +2096,9 @@ pub async fn run_held(
     if assignee_of(&rec) != claims.sub && rec.person != claims.sub {
         return forbidden("Only the person whose machine did the work, or the one the run is assigned to, says which of its files to keep and which to drop.");
     }
+    if common::local_runs::landing::over(&rec.status) {
+        return conflict("This run is over, so its files aren't waiting for you any more.");
+    }
     if rec.state != Some(LocalState::HeldFiles) {
         return conflict("No files are waiting for you on this run.");
     }

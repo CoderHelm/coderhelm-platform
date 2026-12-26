@@ -1880,6 +1880,28 @@ async fn files_wait_again_when_the_move_was_not_sent() {
     }
 }
 
+/// The ticket went on in another run, or the pull request merged, while the
+/// files waited: a word on them, or a second press, starts nothing.
+#[tokio::test]
+async fn a_word_on_files_of_a_run_that_is_over_starts_nothing() {
+    let o = Own::coding("BYB104").await;
+    let key = files_wait(&o).await;
+    let sent = o.f.store.sent().len();
+    for status in ["retried", "merged", "archived"] {
+        set(&o.state, o.run, "status", status).await;
+        for upload in [key.as_str(), ""] {
+            set(&o.state, o.run, "local_held_upload", upload).await;
+            let before = run_item(&o.state, o.run).await;
+            let (s, v) = decide(&o.state, o.run, true).await;
+            assert_eq!(s, StatusCode::CONFLICT, "{status}: {v}");
+            let said = v["message"].as_str().unwrap();
+            assert!(said.contains("This run is over"), "{status}: {v}");
+            assert_eq!(run_item(&o.state, o.run).await, before);
+            assert_eq!(o.f.store.sent().len(), sent, "{status}");
+        }
+    }
+}
+
 /// The held work can't be read any more: whatever she says, the run goes to
 /// the cloud, and she is told. Another press on a run that is still there
 /// sends it once more, unless its work is landing.
