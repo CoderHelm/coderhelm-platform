@@ -117,6 +117,12 @@ const LATE_MOVE_SECS: i64 = 10 * 60;
 /// Whether the run `item` waits for a machine to start on it, and the time
 /// it may wait isn't over.
 pub fn waits_for_machine(item: &HashMap<String, AttributeValue>, now: i64) -> bool {
+    waits_until(item) > now
+}
+
+/// Until when the run `item` counts as waiting for a machine to start on it
+/// (Unix seconds). 0 for one that doesn't wait for one.
+pub fn waits_until(item: &HashMap<String, AttributeValue>) -> i64 {
     let state = gs(item, "local_state");
     let waits = [
         LocalState::Queued,
@@ -124,8 +130,10 @@ pub fn waits_for_machine(item: &HashMap<String, AttributeValue>, now: i64) -> bo
         LocalState::Offered,
         LocalState::WaitingForMachine,
     ];
-    waits.iter().any(|s| state == state_str(*s))
-        && gn(item, "local_fallback_at") + LATE_MOVE_SECS > now
+    match waits.iter().any(|s| state == state_str(*s)) {
+        true => gn(item, "local_fallback_at") + LATE_MOVE_SECS,
+        false => 0,
+    }
 }
 
 /// Hours since the run `item` last changed, to tell a run that died from one
@@ -135,10 +143,16 @@ pub fn idle_hours(
     item: &HashMap<String, AttributeValue>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> i64 {
-    if waits_for_machine(item, now.timestamp()) {
+    idle_since(&gs(item, "updated_at"), waits_until(item), now)
+}
+
+/// [`idle_hours`] of a run that changed at `updated_at` and waits for a
+/// machine until `waits_until`.
+pub fn idle_since(updated_at: &str, waits_until: i64, now: chrono::DateTime<chrono::Utc>) -> i64 {
+    if waits_until > now.timestamp() {
         return 0;
     }
-    chrono::DateTime::parse_from_rfc3339(&gs(item, "updated_at"))
+    chrono::DateTime::parse_from_rfc3339(updated_at)
         .map_or(i64::MAX, |t| now.signed_duration_since(t).num_hours())
 }
 

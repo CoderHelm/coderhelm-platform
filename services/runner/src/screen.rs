@@ -297,11 +297,21 @@ impl Screen {
 
     /// The next byte, waiting a moment for one that belongs to a key.
     fn next(&mut self) -> Option<u8> {
-        if self.keys.is_empty() {
-            match self.ready(Duration::from_millis(60), false) {
+        self.next_within(Duration::from_millis(60))
+    }
+
+    /// The next byte if one comes within `d`, also when the window changes
+    /// its size meanwhile.
+    fn next_within(&mut self, d: Duration) -> Option<u8> {
+        let until = Instant::now() + d;
+        while self.keys.is_empty() {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.ready(left, false) {
                 Some((true, _)) => {
                     self.fill();
+                    break;
                 }
+                None if !STOP.load(Ordering::SeqCst) => {}
                 _ => return None,
             }
         }
@@ -353,7 +363,7 @@ impl Screen {
             return Event::Tick;
         }
         if first == 0x1b {
-            let Some(b) = self.next() else {
+            let Some(b) = self.next_within(AFTER_ESC) else {
                 return Event::Key(Key::Esc);
             };
             self.keys.push_front(b);
@@ -412,6 +422,10 @@ impl Drop for Screen {
         }
     }
 }
+
+/// How long after Esc the rest of an arrow may take to come, over a slow
+/// line.
+const AFTER_ESC: Duration = Duration::from_millis(120);
 
 /// Whether `b` right after Esc is a key of its own, typed fast, and not one
 /// pressed with Alt: a second Esc, q or Ctrl-C.
@@ -554,6 +568,38 @@ mod tests {
         assert_eq!(keys(b"\x1b\x1b[D"), [Key::Esc, Key::Left]);
         // The rest stays as it was.
         assert_eq!(keys(b"\x1b[A\x1bx"), [Key::Up, Key::Other]);
+    }
+
+    #[test]
+    fn an_arrow_that_comes_in_two_parts_is_an_arrow() {
+        handle(libc::SIGWINCH, on_resize);
+        // SAFETY: names this thread, which outlives the one that signals it.
+        let me = unsafe { libc::pthread_self() } as usize;
+        for resized in [false, true] {
+            // A busy machine can send the rest too late: that try says
+            // nothing.
+            let key = (0..50).find_map(|_| {
+                let (mut s, w) = piped();
+                let from = Instant::now();
+                let rest = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(45));
+                    if resized {
+                        // SAFETY: a signal whose handler does nothing.
+                        unsafe { libc::pthread_kill(me as libc::pthread_t, libc::SIGWINCH) };
+                    }
+                    std::thread::sleep(Duration::from_millis(45));
+                    send(w, b"[A");
+                    from.elapsed()
+                });
+                let key = s.key(0x1b);
+                let took = rest.join().unwrap();
+                (took < AFTER_ESC).then_some(key)
+            });
+            assert!(
+                matches!(key, Some(Event::Key(Key::Up))),
+                "resized: {resized}"
+            );
+        }
     }
 
     #[test]
