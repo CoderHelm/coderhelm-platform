@@ -611,11 +611,15 @@ pub(crate) async fn write_round(
     } else {
         LocalState::Queued
     };
-    if let Err(e) = t
-        .set_route(team, run_id, Executor::Local, d.reason, Some(st))
-        .await
-    {
-        // Nobody's to offer: its person has the run.
+    let offered = match brief.check_only {
+        Some(_) => t.set_route_to_check(team, run_id, d.reason, st).await,
+        None => {
+            t.set_route(team, run_id, Executor::Local, d.reason, Some(st))
+                .await
+        }
+    };
+    if let Err(e) = offered {
+        // Nobody's to offer: its person has the run, or its work lands.
         let _ = t.delete_work(team, &person.user_id, run_id).await;
         return Err(e);
     }

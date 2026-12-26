@@ -664,7 +664,8 @@ async fn give_back_unchanged(
         };
         return refuse("push_yourself", yours, page).await;
     }
-    match go_on_as_it_is(state, team, run, rec, &c.member, None).await {
+    let checked = text("local_checkpoint");
+    match go_on_as_it_is(state, team, run, rec, &c.member, checked, None).await {
         Ok(message) => ok(HandedAnswer {
             verdict: Verdict::Accepted,
             notes: Vec::new(),
@@ -692,6 +693,9 @@ impl From<Response> for NotOn {
     }
 }
 
+/// Finished work whose files nobody had decided on when the run was taken over.
+const LEFT_OUT: &str = "This run was taken over while finished work still waited for a word on files outside the plan. CoderHelm didn't put that work on the branch itself. If something is missing in the end, ask for it on the pull request.";
+
 /// Ends the takeover, with the branch the work was pushed to kept on the run
 /// in the same write (none of it for a run that goes on as it is). What goes
 /// on with the run is the caller's to send.
@@ -702,10 +706,11 @@ impl From<Response> for NotOn {
 pub(super) async fn resume(
     state: &AppState,
     team: &str,
-    run_id: &str,
+    rec: &RunRecord,
     given: &super::by_branch::Given<'_>,
     no_copy: Option<&NoCopy>,
 ) -> Result<(), Response> {
+    let run_id = rec.run_id.as_str();
     let same_press = if no_copy.is_some() {
         "local_open_told = :told AND local_open_at = :e AND local_handed_device = :dev"
     } else {
@@ -724,7 +729,7 @@ pub(super) async fn resume(
         .key("team_id", s(team))
         .key("run_id", s(run_id))
         .update_expression(
-            "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, local_landing = :e, local_landing_built = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
+            "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, local_landing = :e, local_landing_built = :e, local_held_upload = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
         )
         .condition_expression(format!(
             "local_state = :taken AND NOT (#s IN (:merged, :retried, :archived)) AND {} AND {same_press} AND {as_seen}",
@@ -800,17 +805,28 @@ pub(super) async fn resume(
             )
         });
     }
+    say_left_out(state, team, rec).await;
     Ok(())
 }
 
+/// Says on a run given back which finished work isn't part of it.
+async fn say_left_out(state: &AppState, team: &str, rec: &RunRecord) {
+    if kept_in(&rec.held_upload, team, &rec.run_id, rec.round) {
+        crate::routes::ticket_comments::note(state, team, &rec.run_id, LEFT_OUT).await;
+    }
+}
+
 /// Ends the takeover and moves the run on from its branch as it is: with
-/// whatever is on it by now. The words for the person.
+/// whatever is on it by now. `kept`: the run's `local_checkpoint` as the
+/// caller judged it; other work kept since stops the give-back. The words for
+/// the person.
 async fn go_on_as_it_is(
     state: &AppState,
     team: &str,
     run_id: &str,
     rec: &RunRecord,
     member: &Claims,
+    kept: &str,
     no_copy: Option<&NoCopy>,
 ) -> Result<String, NotOn> {
     let actor = member.email.as_str();
@@ -818,7 +834,7 @@ async fn go_on_as_it_is(
         .await
         .map_err(|e| unavailable("Run not read for a give-back", e))?;
     if let Some(branch) =
-        super::by_branch::as_it_is(state, team, rec, &stored, &member.sub, no_copy).await?
+        super::by_branch::as_it_is(state, team, rec, &stored, &member.sub, kept, no_copy).await?
     {
         tables(state)
             .audit(team, actor, GIVEN_BACK, run_id, "from_branch")
@@ -827,7 +843,11 @@ async fn go_on_as_it_is(
             "Nothing changed in the copy; CoderHelm goes on from what is on `{branch}`."
         ));
     }
-    resume(state, team, run_id, &Default::default(), no_copy).await?;
+    let given = super::by_branch::Given {
+        seen: Some(kept),
+        ..Default::default()
+    };
+    resume(state, team, rec, &given, no_copy).await?;
     if let Err(e) = super::send_to_cloud(
         state,
         team,
@@ -950,10 +970,11 @@ async fn without_a_machine(
     no_copy: Option<&NoCopy>,
 ) -> Result<String, Response> {
     let (t, team) = (tables(state), claims.team_id.as_str());
-    let kept = match try_field(state, team, run_id, "local_checkpoint").await {
-        Ok(k) => kept_in(&k, team, run_id, rec.round),
+    let checked = match try_field(state, team, run_id, "local_checkpoint").await {
+        Ok(k) => k,
         Err(e) => return Err(unavailable("Kept work not read for a give-back", e)),
     };
+    let kept = kept_in(&checked, team, run_id, rec.round);
     let brief: Option<Brief> = match t
         .blob(&Tables::blob_key(team, run_id, rec.round, "brief"))
         .await
@@ -973,7 +994,7 @@ async fn without_a_machine(
         crate::routes::ticket_comments::note(state, team, run_id, why).await;
         return Err(fail(StatusCode::CONFLICT, ErrorCode::Invalid, why));
     }
-    match go_on_as_it_is(state, team, run_id, rec, claims, no_copy).await {
+    match go_on_as_it_is(state, team, run_id, rec, claims, &checked, no_copy).await {
         Ok(_) if no_copy.is_some() => Ok("CoderHelm goes on from the run's branch.".into()),
         Ok(message) => Ok(message),
         Err(NotOn::Updating) => {

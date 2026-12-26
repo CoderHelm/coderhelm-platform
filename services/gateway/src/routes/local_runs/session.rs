@@ -1047,9 +1047,18 @@ pub(super) async fn not_yet(t: &Tables, team: &str, rec: &RunRecord) -> Option<S
     }
 }
 
+/// Finished work waits for a word on files outside the plan. The people named
+/// are the ones [`super::dash::run_held`] takes it from.
+const FILES_WAIT: &str = "This run's work is finished, but it changed files outside the plan. The person whose machine did the work, or the one the run is assigned to, says on the run's page which of them to keep and which to drop. CoderHelm then puts the work on the run's branch, and you can take the run over once that's done.";
+
 /// Why a run on the person's machine can't be taken over yet: CoderHelm
-/// checks the machine's work now.
+/// checks the machine's work now, or the person decides on its files first.
 pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
+    // A copy is made from the branch, and the work goes there after the word
+    // on its files.
+    if rec.state == Some(LocalState::HeldFiles) && !rec.held_upload.is_empty() {
+        return Some(FILES_WAIT);
+    }
     // The machine finished and gave the run back; its work is on its way to
     // the branch, and its copy is gone. Taken over now, the person would
     // have neither. While the machine still holds the run it has the copy.
@@ -1404,8 +1413,10 @@ async fn take_as_read(
     // this takeover, so the work is kept as the round's own for their copy.
     let sent =
         |l: &&common::local_runs::LandMessage| l.round == rec.round && l.epoch == rec.lease.epoch;
-    if let Some(l) = rec.landing.as_ref().filter(sent) {
-        sets.push(("local_checkpoint", s(&l.upload_key)));
+    let sent = rec.landing.as_ref().filter(sent);
+    let sent = sent.map(|l| s(&l.upload_key));
+    if let Some(key) = &sent {
+        sets.push(("local_checkpoint", key.clone()));
     }
     if round.is_some() {
         sets.push(("local_round", AttributeValue::N(number.to_string())));
@@ -1445,6 +1456,10 @@ async fn take_as_read(
     // The machine that keeps the copy now, not the one of an earlier round.
     let mut item = item.clone();
     item.insert("local_handed_device".into(), s(&copy_device));
+    // Kept with this takeover, so a copy made elsewhere needs it too.
+    if let Some(key) = sent {
+        item.insert("local_checkpoint".into(), key);
+    }
     super::kept::before_a_copy(state, &team, &rec, &item, on).await;
     let (push_to, no_push) = super::by_branch::named(state, &team, &rec, &item, device).await;
     Ok(ok(json!({

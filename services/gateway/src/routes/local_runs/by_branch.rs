@@ -360,13 +360,15 @@ async fn token(state: &AppState, team: &str) -> Result<String, String> {
 
 /// A give-back that says nothing changed in the copy: what is on the run's
 /// branch by now, whoever pushed it, is still what the run goes on from.
-/// `None` when the run has no branch on GitHub.
+/// `None` when the run has no branch on GitHub. `seen`: the run's
+/// `local_checkpoint` as the caller judged it.
 pub(super) async fn as_it_is(
     state: &AppState,
     team: &str,
     rec: &RunRecord,
     item: &Item,
     person: &str,
+    seen: &str,
     no_copy: Option<&super::open_here::NoCopy>,
 ) -> Result<Option<String>, NotOn> {
     let failed = |e: String| NotOn::Said(unavailable("Branch not read for a give-back", e));
@@ -389,9 +391,9 @@ pub(super) async fn as_it_is(
         branch: &branch,
         head: &at,
         by: person,
-        seen: Some(text(item, "local_checkpoint")),
+        seen: Some(seen),
     };
-    resume(state, team, &rec.run_id, &kept, no_copy).await?;
+    resume(state, team, rec, &kept, no_copy).await?;
     // Kept on the run: the sweep sends it when this one is lost.
     if let Err(e) = go_on(state, team, rec).await {
         tracing::warn!(run = %rec.run_id, error = %e, "A given-back run waits for the sweep to go on");
@@ -598,7 +600,7 @@ pub(super) async fn give_back(
         by: person,
         seen: Some(text(item, "local_checkpoint")),
     };
-    if let Err(r) = resume(state, team, run, &kept, None).await {
+    if let Err(r) = resume(state, team, rec, &kept, None).await {
         return r;
     }
     // Before the run goes on, so whatever writes next reads it.

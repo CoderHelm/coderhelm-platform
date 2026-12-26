@@ -1297,8 +1297,8 @@ fn a_landing_the_run_moved_on_without_is_over() {
     });
 }
 
-/// A round is offered: what an earlier one left to land is off the run, in
-/// the same write.
+/// A round isn't offered while finished work is on its way to the branch. Once
+/// the run went on without that work, it is off the run with the new round.
 #[test]
 fn a_new_round_ends_an_earlier_landing() {
     use common::local_runs::api::machines::{Executor, LocalState};
@@ -1314,9 +1314,15 @@ fn a_new_round_ends_an_earlier_landing() {
                 .landing
                 .is_some());
             let why = RouteReason::AssigneeRunner;
-            t.set_route(TEAM, &r.run, Executor::Local, why, Some(state))
-                .await
-                .unwrap();
+            let offer = || t.set_route(TEAM, &r.run, Executor::Local, why, Some(state));
+            let before = (r.on_run("local_landing"), r.on_run("local_state"));
+            assert!(offer().await.is_err(), "offered over it\n{}", r.story());
+            let after = (r.on_run("local_landing"), r.on_run("local_state"));
+            assert_eq!(after, before, "{}", r.story());
+            let on = r.on_run("lease_epoch").as_u64().unwrap() + 1;
+            let on = [("lease_epoch", AttributeValue::N(on.to_string()))];
+            t.set_run(TEAM, &r.run, &on).await.unwrap();
+            offer().await.unwrap();
             assert_eq!(r.on_run("local_landing"), json!(""));
         }
     });

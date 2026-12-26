@@ -4110,6 +4110,167 @@ fn a_comment_waits_for_finished_work_to_land() {
     });
 }
 
+/// The machine finishes in the same moment as a comment is made a round: the
+/// work stays on the run, and the comment waits for it.
+#[test]
+fn a_comment_as_the_machine_finishes_waits_for_its_work() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        let landing = LandMessage {
+            epoch: r.row()["lease_epoch"].as_u64().unwrap(),
+            ..r.landing()
+        };
+        let stop = r.aws.store.stop_update("queued");
+        let finishes = async {
+            stop.came.notified().await;
+            r.keep_landing(&landing).await;
+            stop.go.notify_one();
+        };
+        let (routed, ()) = tokio::join!(r.a_comment_is_routed(2), finishes);
+        assert!(matches!(routed, Routed::Busy), "{}", r.whole_story());
+        let kept = r.tables().run_local(TEAM, &r.run).await.unwrap().unwrap();
+        assert!(kept.landing.is_some(), "{}", r.whole_story());
+        assert_eq!(r.row()["local_state"], json!("pushed"));
+        let open = r.tables().work(TEAM, ANA, &r.run).await.unwrap();
+        assert!(open.is_none(), "a round is offered over it");
+        let waits = r.row()["local_follow_next"].to_string();
+        assert!(waits.contains("Say it shorter."), "{waits}");
+    });
+}
+
+/// A comment while the machine is asked to check the code that lands: that
+/// round stays as it is, and the comment gets a round of its own after it.
+#[test]
+fn a_comment_never_joins_a_round_that_only_checks() {
+    use crate::passes::local_run::fix_route::Routed;
+    use common::local_runs::api::run::CheckOnly;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        let t = r.tables();
+        let mut brief = r.brief(1).await.unwrap();
+        brief.round = 2;
+        brief.check_only = Some(CheckOnly {
+            commit: "c0ffee".into(),
+            description: "Show the gift note".into(),
+        });
+        let key = Tables::blob_key(TEAM, &r.run, 2, "brief");
+        t.put_blob(&key, &brief).await.unwrap();
+        let waits = common::local_runs::store::Work {
+            team_id: TEAM.into(),
+            person_id: ANA.into(),
+            run_id: r.run.clone(),
+            round: 2,
+            kind: Some(RoundKind::Initial),
+            state: "queued".into(),
+            follow_up: true,
+            ..Default::default()
+        };
+        t.put_work(&waits).await.unwrap();
+        let before = serde_json::to_value(&brief).unwrap();
+        let routed = r.a_comment_is_routed(2).await;
+        assert!(matches!(routed, Routed::Busy), "{}", r.whole_story());
+        let after = serde_json::to_value(r.brief(2).await.unwrap()).unwrap();
+        assert_eq!(after, before, "the round that checks was changed");
+        let waits = r.row()["local_follow_next"].to_string();
+        assert!(waits.contains("Say it shorter."), "{waits}");
+    });
+}
+
+/// A comment while a round waits that can't be read, or can't be added to: the
+/// round stays as it is, and the comment waits for the one after it.
+#[test]
+fn a_comment_waits_when_the_waiting_round_cannot_be_read() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        for part in ["brief", "parts"] {
+            let r = Replay::first_round_landed().await;
+            let first = r.a_comment_is_routed(2).await;
+            assert!(matches!(first, Routed::Local), "{}", r.whole_story());
+            let round = r.tables().work(TEAM, ANA, &r.run).await.unwrap().unwrap();
+            let brief = r.brief(round.round).await.unwrap();
+            let before = serde_json::to_value(&brief).unwrap();
+            let key = Tables::blob_key(TEAM, &r.run, round.round, part);
+            r.aws.store.fail_object_reads(&key);
+            let second = r.a_comment_is_routed(3).await;
+            r.aws.store.works_again();
+            assert!(
+                matches!(second, Routed::Busy),
+                "{part}: {}",
+                r.whole_story()
+            );
+            let waits = r.row()["local_follow_next"].to_string();
+            assert!(waits.contains("Say it shorter."), "{part}: {waits}");
+            let after = r.tables().work(TEAM, ANA, &r.run).await.unwrap().unwrap();
+            assert_eq!(after.triggers, round.triggers, "{part}");
+            let after = r.brief(round.round).await.unwrap();
+            assert_eq!(serde_json::to_value(&after).unwrap(), before, "{part}");
+        }
+    });
+}
+
+/// A move asked for while the work was on its way comes after it landed: the
+/// run stays as it is. A round that waits by then still moves.
+#[test]
+fn a_move_that_comes_after_the_work_landed_starts_nothing() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+        let before = r.row();
+        tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+        assert_eq!(r.row(), before, "{}", r.whole_story());
+        assert_eq!(r.aws.store.sent().len(), r.taken, "{}", r.whole_story());
+
+        let waits = common::local_runs::store::Work {
+            team_id: TEAM.into(),
+            person_id: ANA.into(),
+            run_id: r.run.clone(),
+            round: 2,
+            kind: Some(RoundKind::HumanReview),
+            state: "queued".into(),
+            follow_up: true,
+            ..Default::default()
+        };
+        r.tables().put_work(&waits).await.unwrap();
+        tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+        assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+    });
+}
+
+/// The files of a finished round were all dropped, and the person's session
+/// wrote for the run before the move came: the run still goes on.
+#[test]
+fn a_run_whose_files_were_dropped_goes_on_though_its_epoch_moved() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::Tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let read = r.row()["lease_epoch"].as_u64().unwrap_or(0);
+        let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+        let raised = aws_sdk_dynamodb::types::AttributeValue::N((read + 1).to_string());
+        let sets = [
+            ("local_state", text("held_files")),
+            ("local_held_upload", text("")),
+            ("lease_holder", text("")),
+            ("lease_epoch", raised),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let reason = "failed".into();
+        let tick = Tick::ToCloud {
+            reason,
+            epoch: None,
+        };
+        let asked = common::local_runs::TickMessage {
+            tick,
+            ..r.moves_at(read)
+        };
+        tick::run(&r.state, asked).await.unwrap();
+        assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+    });
+}
+
 /// A person takes the run over just before its finished work is pushed:
 /// their branch gets nothing.
 #[test]

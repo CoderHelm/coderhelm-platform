@@ -84,6 +84,11 @@ fn err(e: impl std::fmt::Display) -> String {
 /// The condition of a write that never moves a run its person took over
 /// (`:taken` is [`TAKEN`]).
 pub const NOT_TAKEN: &str = "(attribute_not_exists(local_state) OR local_state <> :taken)";
+/// The condition of a write that offers a round: no finished work of the
+/// machine that has the run is on its way to the branch ([`super::landing`]).
+const NOTHING_LANDS: &str = "(attribute_not_exists(local_landing) OR local_landing = :none OR attribute_not_exists(local_landing_epoch) OR local_landing_epoch <> lease_epoch)";
+/// The same place in a write that may go past one.
+const ANY_LANDING: &str = "attribute_exists(run_id)";
 /// The state of a run its person took over, as stored.
 pub const TAKEN: &str = "taken_over";
 
@@ -817,7 +822,8 @@ impl Tables {
     /// Record where a run goes and why; an earlier round's give-back is over
     /// with it. Refused while a person has the run, or gave it back with
     /// their work on its branch and it hasn't gone on from there yet (a fix
-    /// round the cloud has goes on from its pull request's branch).
+    /// round the cloud has goes on from its pull request's branch). A round
+    /// isn't offered either while finished work is on its way to the branch.
     pub async fn set_route(
         &self,
         team: &str,
@@ -825,6 +831,37 @@ impl Tables {
         executor: Executor,
         reason: RouteReason,
         state: Option<LocalState>,
+    ) -> Result<(), String> {
+        let offers = matches!(
+            state,
+            Some(LocalState::Queued | LocalState::WaitingForMachine)
+        );
+        let lands = if offers { NOTHING_LANDS } else { ANY_LANDING };
+        self.route(team, run, executor, reason, state, lands).await
+    }
+
+    /// Offers the round in which the machine checks the finished work that is
+    /// on its way: that work goes along with the round, and comes off the run.
+    pub async fn set_route_to_check(
+        &self,
+        team: &str,
+        run: &str,
+        reason: RouteReason,
+        state: LocalState,
+    ) -> Result<(), String> {
+        let to = Executor::Local;
+        self.route(team, run, to, reason, Some(state), ANY_LANDING)
+            .await
+    }
+
+    async fn route(
+        &self,
+        team: &str,
+        run: &str,
+        executor: Executor,
+        reason: RouteReason,
+        state: Option<LocalState>,
+        lands: &str,
     ) -> Result<(), String> {
         let mut q = self
             .dynamo
@@ -846,7 +883,7 @@ impl Tables {
             .expression_attribute_names("#given", super::given::BRANCH)
             .expression_attribute_names("#s", "status")
             .condition_expression(format!(
-                "attribute_exists(run_id) AND {NOT_TAKEN} AND (attribute_not_exists(#given) OR #given = :none OR (#s <> :running AND #s <> :awaiting) OR (executor = :cloud AND local_round_kind IN (:f1, :f2, :f3, :f4)))"
+                "attribute_exists(run_id) AND {NOT_TAKEN} AND (attribute_not_exists(#given) OR #given = :none OR (#s <> :running AND #s <> :awaiting) OR (executor = :cloud AND local_round_kind IN (:f1, :f2, :f3, :f4))) AND {lands}"
             ));
         q = match state {
             // A round is offered: what an earlier one left to land is over.
@@ -867,7 +904,10 @@ impl Tables {
         };
         match q.send().await {
             Ok(_) => Ok(()),
-            Err(e) if failed_condition(&e) => Err("a person has the run, or it is gone".into()),
+            Err(e) if failed_condition(&e) => Err(
+                "a person has the run, its finished work is on its way to the branch, or it is gone"
+                    .into(),
+            ),
             Err(e) => Err(err(aws_sdk_dynamodb::error::DisplayErrorContext(&e))),
         }
     }
@@ -999,6 +1039,61 @@ impl Tables {
             q = q.expression_attribute_values(k, v);
         }
         q.send().await.map(|_| ()).map_err(err)
+    }
+
+    /// The person decided on the files of the finished upload `read` holds:
+    /// it waits no more, and `sets` says what comes next. Refused once that
+    /// upload doesn't wait any more, or the run moved on since it was read.
+    pub async fn decide_held(
+        &self,
+        team: &str,
+        read: &RunRecord,
+        sets: &[(&str, AttributeValue)],
+    ) -> Result<Write, String> {
+        let mut sets = sets.to_vec();
+        sets.push(("local_held_upload", s("")));
+        let (expr, names, values) = set_parts(&sets);
+        let mut q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(&read.run_id))
+            .update_expression(expr)
+            .condition_expression(
+                "local_state = :held AND local_held_upload = :upload AND lease_epoch = :seen",
+            )
+            .expression_attribute_values(":held", s(state_str(LocalState::HeldFiles)))
+            .expression_attribute_values(":upload", s(&read.held_upload))
+            .expression_attribute_values(":seen", n(read.lease.epoch));
+        for (k, v) in names {
+            q = q.expression_attribute_names(k, v);
+        }
+        for (k, v) in values {
+            q = q.expression_attribute_values(k, v);
+        }
+        cond(q.send().await)
+    }
+
+    /// The files of the finished upload `read` holds wait for the person again,
+    /// after [`Self::decide_held`] with nothing said of what comes next.
+    /// Refused once anything else came next.
+    pub async fn hold_again(&self, team: &str, read: &RunRecord) -> Result<Write, String> {
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(&read.run_id))
+            .update_expression("SET local_held_upload = :upload")
+            .condition_expression(
+                "local_state = :held AND local_held_upload = :none AND local_round = :round",
+            )
+            .expression_attribute_values(":held", s(state_str(LocalState::HeldFiles)))
+            .expression_attribute_values(":upload", s(&read.held_upload))
+            .expression_attribute_values(":none", s(""))
+            .expression_attribute_values(":round", n(read.round));
+        cond(q.send().await)
     }
 
     /// Sets `field` on a run, only while `person` has it with its copy on

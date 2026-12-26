@@ -456,6 +456,12 @@ async fn to_cloud_at(
         );
         return stopped(WENT_ON);
     }
+    // Its work landed after the move was asked for: no round is left to move.
+    let landed = rec.state == Some(LocalState::Pushed) && rec.landing.is_none() && work.is_none();
+    if epoch.is_some() && landed {
+        info!(run_id, "Local runs: the round's work is on its branch");
+        return stopped(WENT_ON);
+    }
     if landing.is_none() {
         use super::check_there;
         let first = match check_there::read_first(&t, team, run_id, round).await {

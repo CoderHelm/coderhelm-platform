@@ -98,6 +98,8 @@ pub struct Store {
     stopped: Mutex<Option<(String, Arc<Stopped>)>>,
     /// The next `PutItem` that writes this string waits here (`stop_put`).
     stopped_put: Mutex<Option<(String, Arc<Stopped>)>>,
+    /// The next read of an object to hold, by the end of its key.
+    stopped_read: Mutex<Option<(String, Arc<Stopped>)>>,
     /// The next update that writes this string is done, and answered with an
     /// error (`lose_answer`).
     unanswered: Mutex<Option<String>>,
@@ -179,6 +181,14 @@ impl Store {
     pub fn stop_put(&self, value: &str) -> Arc<Stopped> {
         let s = Arc::new(Stopped::default());
         *self.stopped_put.lock().unwrap() = Some((value.to_string(), s.clone()));
+        s
+    }
+
+    /// The same for the next read of an object whose key ends with `key`.
+    #[allow(dead_code)] // the worker shares this file
+    pub fn stop_object_read(&self, key: &str) -> Arc<Stopped> {
+        let s = Arc::new(Stopped::default());
+        *self.stopped_read.lock().unwrap() = Some((key.to_string(), s.clone()));
         s
     }
 
@@ -355,6 +365,13 @@ impl Store {
     #[allow(dead_code)]
     pub fn fail_index(&self, table: &str, index: &str) {
         self.fail_reads(table, &format!("index {index}"));
+    }
+
+    /// Makes every read of an object whose key ends with `key` fail (a server
+    /// error).
+    #[allow(dead_code)]
+    pub fn fail_object_reads(&self, key: &str) {
+        self.fail_reads(OBJECTS, key);
     }
 
     /// What was made to fail works again.
@@ -752,6 +769,17 @@ async fn handle(
         return store.list_objects(s3_path.trim_end_matches('/'), prefix);
     }
     if target.is_empty() && matches!(method, Method::GET | Method::HEAD) {
+        let asked_for = |(k, _): &mut (String, Arc<Stopped>)| s3_path.ends_with(k.as_str());
+        let held = store.stopped_read.lock().unwrap().take_if(asked_for);
+        if let Some((_, held)) = held {
+            held.came.notify_one();
+            held.go.notified().await;
+        }
+        let fails = |(t, k): &(String, String)| t == OBJECTS && s3_path.ends_with(k.as_str());
+        if store.failing.lock().unwrap().iter().any(fails) {
+            // One the client doesn't try again by itself.
+            return StatusCode::NOT_IMPLEMENTED.into_response();
+        }
         let Some(o) = store.objects.lock().unwrap().get(&s3_path).cloned() else {
             return (
                 StatusCode::NOT_FOUND,
@@ -1075,10 +1103,19 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
                     && n.chars()
                         .all(|ch| ch.is_alphanumeric() || "_#[].".contains(ch))
             };
-            if !plain_name(l) || !r.starts_with(':') || c.values.get(r).is_none() {
+            let known = |n: &str| match n.starts_with(':') {
+                true => c.values.get(n).is_some(),
+                // Another attribute, which has to be there.
+                false => plain_name(n) && attr(n).is_some(),
+            };
+            if !plain_name(l) || !known(r) {
                 panic!("unsupported condition term {e:?}");
             }
-            let (have, want) = (attr(l), c.value(r));
+            let want = match r.starts_with(':') {
+                true => c.value(r),
+                false => attr(r).unwrap_or_default(),
+            };
+            let have = attr(l);
             return match op {
                 "<>" => have.as_ref() != Some(&want),
                 ">=" | "<=" | "<" | ">" => have.is_some_and(|h| {
@@ -1736,6 +1773,8 @@ fn internal_error() -> Response {
 // ── Cognito ─────────────────────────────────────────────────────────
 
 const MFA_CODE: &str = "123456";
+/// Names the stored objects among the tables whose reads fail.
+const OBJECTS: &str = "objects";
 
 fn auth_result(u: &User) -> Value {
     json!({
