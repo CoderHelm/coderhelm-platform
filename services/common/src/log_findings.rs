@@ -34,6 +34,7 @@ use aws_sdk_dynamodb::Client as DynamoClient;
 use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::local_runs::store;
 use crate::notify::{Block, Button, Channels, Message, Size, Spacing, Text, Tone};
 
 pub type Item = HashMap<String, AttributeValue>;
@@ -908,6 +909,10 @@ pub struct RunRef {
     pub pr_outcome: String,
     pub updated_at: String,
     pub repo: String,
+    /// Until when it counts as waiting for a machine (Unix seconds), 0 when
+    /// it doesn't (`store::waits_until`).
+    #[serde(skip)]
+    pub waits_until: i64,
 }
 
 impl RunRef {
@@ -920,21 +925,26 @@ impl RunRef {
             pr_outcome: s(item, "pr_outcome"),
             updated_at: s(item, "updated_at"),
             repo: s(item, "repo"),
+            waits_until: store::waits_until(item),
         }
     }
 
-    fn age_hours(&self, now: DateTime<Utc>) -> i64 {
-        DateTime::parse_from_rfc3339(&self.updated_at)
-            .map(|t| now.signed_duration_since(t).num_hours())
-            .unwrap_or(i64::MAX)
+    /// Hours since it last changed, none while it waits for a machine.
+    pub fn idle_hours(&self, now: DateTime<Utc>) -> i64 {
+        store::idle_since(&self.updated_at, self.waits_until, now)
+    }
+
+    /// Whether it waits for a machine to start on it.
+    pub fn waits_for_machine(&self, now: DateTime<Utc>) -> bool {
+        self.waits_until > now.timestamp()
     }
 
     /// Plausibly still working. Same bounds as the trigger gate, so a run
     /// that crashed mid-way doesn't block its finding forever.
     pub fn in_flight(&self, now: DateTime<Utc>) -> bool {
         match self.status.as_str() {
-            "pending" | "queued" | "running" => self.age_hours(now) < 2,
-            "awaiting_ci" => self.age_hours(now) < 26,
+            "pending" | "queued" | "running" => self.idle_hours(now) < 2,
+            "awaiting_ci" => self.idle_hours(now) < 26,
             _ => false,
         }
     }
@@ -3525,6 +3535,15 @@ mod tests {
             fix_state(&[run(id1, "running", 0, "", recent)], "", now).0,
             FixState::Running
         );
+        // One that waits for a machine is open for as long as it may wait.
+        let waiting = |until| RunRef {
+            waits_until: until,
+            ..run(id1, "running", 0, "", old)
+        };
+        for (until, state) in [(1, FixState::Running), (-1, FixState::Failed)] {
+            let r = waiting(now.timestamp() + until);
+            assert_eq!(fix_state(&[r], "", now).0, state, "{until}");
+        }
         // A run stuck in "running" for days isn't open.
         assert_eq!(
             fix_state(&[run(id1, "running", 0, "", old)], "", now).0,

@@ -945,6 +945,41 @@ fn a_tickets_runs_say_where_it_stands() {
         ]),
         TicketState::NeedsAnswer
     );
+    // One that waits for its machine works on the ticket for as long as it
+    // may wait, though nothing changes on it.
+    let old = (now - chrono::Duration::hours(4)).to_rfc3339();
+    let waits = |status, state, left: i64, person| {
+        let mut r = run(&[
+            ("run_id", "R1"),
+            ("status", status),
+            ("local_state", state),
+            ("runner_person", person),
+            ("updated_at", old.as_str()),
+        ]);
+        let until = AttributeValue::N((now.timestamp() + left).to_string());
+        r.insert("local_fallback_at".into(), until);
+        let at = standing(&[r], PRIYA, now);
+        (at.state, at.doing)
+    };
+    for s in ["waiting_for_machine", "queued", "awaiting_start", "offered"] {
+        assert_eq!(
+            waits("running", s, 7200, PRIYA),
+            (TicketState::CoderHelm, "waits for your machine".into()),
+            "{s}"
+        );
+    }
+    assert_eq!(
+        waits("queued", "waiting_for_machine", 7200, SAM).1,
+        "waits for a machine"
+    );
+    for (status, state, left) in [
+        ("running", "waiting_for_machine", -3600),
+        ("running", "running", 7200),
+        ("failed", "waiting_for_machine", 7200),
+    ] {
+        let at = waits(status, state, left, PRIYA).0;
+        assert_eq!(at, TicketState::Ready, "{status} {state} {left}");
+    }
     // One that goes on by itself asks nobody anything: what it waits for.
     use common::token_room::{Pause, PLAN_BUILD_MINUTES, PLAN_RUNS};
     let next = "2027-01-01T00:00:00Z";

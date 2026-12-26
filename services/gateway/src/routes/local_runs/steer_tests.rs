@@ -308,6 +308,44 @@ async fn a_ticket_starts_from_the_terminal_and_one_at_work_is_shown() {
         let (s, v) = start(bad).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
     }
+    // One that waits for its machine is the ticket's run for as long as it
+    // may wait: nothing starts beside it, and it counts as no start.
+    let now = chrono::Utc::now();
+    put_run(
+        &f,
+        "RUNS8",
+        "running",
+        &[
+            ("repo", json!("larkspur/checkout")),
+            ("ticket_source", json!("jira")),
+            ("installation_id", json!(7)),
+            ("assignee_id", json!(PRIYA)),
+            ("local_state", json!("waiting_for_machine")),
+            ("local_fallback_at", json!(now.timestamp() + 7200)),
+            (
+                "updated_at",
+                json!((now - chrono::Duration::hours(4)).to_rfc3339()),
+            ),
+        ],
+    );
+    let counted = || {
+        let of = |t: &str| f.store.rows(t).into_iter();
+        ["main", "settings"]
+            .into_iter()
+            .flat_map(of)
+            .filter(|r| r["sk"].to_string().contains("STARTRATE#"))
+            .count()
+    };
+    let sent = f.store.sent().len();
+    let (s, v) = start("SHOP-1").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["said"],
+        "SHOP-1 already has a run. It waits for a machine."
+    );
+    assert_eq!(f.store.sent().len(), sent);
+    assert_eq!(f.store.rows("runs").len(), 1);
+    assert_eq!(counted(), 0);
     set("failed");
     let (s, v) = start("SHOP-1").await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -315,6 +353,7 @@ async fn a_ticket_starts_from_the_terminal_and_one_at_work_is_shown() {
         v["said"],
         "Starting SHOP-1 on this machine. It shows here within a minute."
     );
+    assert_eq!(counted(), 1);
 }
 
 /// `coderhelm retry` is the page's Retry: the same checks, and the old run
