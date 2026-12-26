@@ -281,8 +281,8 @@ pub(super) async fn branch_of(
         }
     }
     let branch = match rec.kind {
-        RoundKind::Plan => {
-            let why = "This run was still planning, so it has no branch yet.";
+        RoundKind::Plan if text(item, given::PLAN_BRANCH).is_empty() => {
+            let why = "This run is still being planned, and CoderHelm can't take changes back for it yet.";
             return Ok(Err(none("planning", why)));
         }
         RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix | RoundKind::Conflict => {
@@ -292,6 +292,7 @@ pub(super) async fn branch_of(
             // The cloud goes on from the run's ticket.
             let key = Tables::blob_key(team, run, 0, "ticket");
             match t.blob::<serde_json::Value>(&key).await? {
+                Some(_) if rec.kind == RoundKind::Plan => text(item, given::PLAN_BRANCH),
                 Some(_) => text(item, "local_branch"),
                 None => {
                     let why = "CoderHelm no longer has the ticket this run started from, so it can't go on with it.";

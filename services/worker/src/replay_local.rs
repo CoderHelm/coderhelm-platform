@@ -46,10 +46,18 @@ pub(crate) fn model_url(api_key: &str) -> Option<String> {
 }
 
 /// One call the worker made to the model.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Call {
     step: &'static str,
     model: String,
+    /// The messages it sent, too long for a failed test's words.
+    asked: String,
+}
+
+impl std::fmt::Debug for Call {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.step, self.model)
+    }
 }
 
 /// Which step a request is, by what its system prompt says it is.
@@ -127,18 +135,22 @@ pub(crate) fn streamed(text: &str) -> String {
     .collect()
 }
 
-/// The model's stand-in: answers each step, and keeps every call.
-async fn model(key: &str) -> Arc<Mutex<Vec<Call>>> {
+/// The model's stand-in: answers each step, and keeps every call. The plan it
+/// answers can be changed.
+async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>) {
     let calls: Arc<Mutex<Vec<Call>>> = Default::default();
     let kept = calls.clone();
+    let plan = Arc::new(Mutex::new(good_plan()));
+    let planned = plan.clone();
     let reply = move |req: &Value| {
         let step = step_of(&req["system"].to_string());
         kept.lock().unwrap().push(Call {
             step,
             model: req["model"].as_str().unwrap_or("").to_string(),
+            asked: req["messages"].to_string(),
         });
         streamed(&match step {
-            "plan" => good_plan(),
+            "plan" => planned.lock().unwrap().clone(),
             "triage" => json!({"complexity": "simple", "summary": "Show the gift note.",
                 "branch_slug": "gift-note", "clarity": "clear", "questions": [],
                 "intent": "feature"})
@@ -147,7 +159,7 @@ async fn model(key: &str) -> Arc<Mutex<Vec<Call>>> {
         })
     };
     serve_model(key, Arc::new(reply)).await;
-    calls
+    (calls, plan)
 }
 
 /// What a model's stand-in streams back for a request.
@@ -361,6 +373,8 @@ struct Replay {
     state: WorkerState,
     git: Arc<Mutex<Git>>,
     calls: Arc<Mutex<Vec<Call>>>,
+    /// What the cloud's planner answers.
+    plan: Arc<Mutex<String>>,
     run: String,
     /// Queue messages already taken.
     taken: usize,
@@ -372,7 +386,7 @@ impl Replay {
         let aws = crate::fake_aws::start().await;
         let git = Arc::new(Mutex::new(Git::new()));
         let key = format!("replay-{}", ulid::Ulid::new());
-        let calls = model(&key).await;
+        let (calls, plan) = model(&key).await;
         let state = crate::fake_aws_state::state_with(
             &aws.url,
             github({
@@ -425,6 +439,7 @@ impl Replay {
             state,
             git,
             calls,
+            plan,
             run: ulid::Ulid::new().to_string(),
             taken: 0,
         }
@@ -576,7 +591,9 @@ impl Replay {
             t.put_blob(&key, &d).await.unwrap();
         }
         let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
-        after_round(&self.state, &t, TEAM, &self.run, &rec, why).await;
+        after_round(&self.state, &t, TEAM, &self.run, &rec, why)
+            .await
+            .unwrap();
         self.next()
     }
 }
@@ -5381,5 +5398,334 @@ fn a_run_that_starts_later_keeps_no_claim() {
         assert!(done && sent.iter().any(|m| m.contains(&again)), "{sent:?}");
         let holds = aws.store.rows("teams");
         assert!(holds.iter().all(|t| t["run_id"] != json!(run)), "{holds:?}");
+    });
+}
+
+impl Replay {
+    /// The offer of the plan round names this branch for Ana's work.
+    fn plan_branch(&self) -> String {
+        let named = &self.row()[common::local_runs::given::PLAN_BRANCH];
+        named.as_str().unwrap_or("").to_string()
+    }
+
+    /// Ana took the run over while her machine planned it and committed
+    /// `text` in `path` on the branch the offer named.
+    async fn worked_while_planning(&mut self, path: &str, text: &str) -> (String, String) {
+        self.ready_machine().await;
+        self.step(self.ticket(Some(ANA))).await;
+        assert!(self.brief(PLAN_ROUND).await.is_some(), "{}", self.story());
+        let branch = self.plan_branch();
+        assert!(!branch.is_empty(), "{}", self.story());
+        assert_eq!(self.branches(), Vec::<String>::new(), "only named");
+        let mut g = self.git.lock().unwrap();
+        let commit = g.somebody_writes(&branch, path, text);
+        drop(g);
+        (branch, commit)
+    }
+
+    /// She gives it back, as the gateway leaves the run.
+    async fn gives_the_plan_back(&mut self, branch: &str) {
+        use common::local_runs::given::BRANCH;
+        let sets = [("local_state", text("running")), (BRANCH, text(branch))];
+        self.tables().set_run(TEAM, &self.run, &sets).await.unwrap();
+        self.taken = self.aws.store.sent().len();
+    }
+
+    async fn given_back_while_planning(&mut self) -> (String, String) {
+        let done = self
+            .worked_while_planning("src/cart/summary.ts", NOTED)
+            .await;
+        self.gives_the_plan_back(&done.0).await;
+        done
+    }
+
+    async fn plan_goes_on(&self) {
+        let m = common::local_runs::TickMessage {
+            round: PLAN_ROUND,
+            ..self.given()
+        };
+        crate::passes::local_run::tick::run(&self.state, m)
+            .await
+            .unwrap();
+    }
+
+    /// The planner ends in a question.
+    fn planner_asks(&self) {
+        *self.plan.lock().unwrap() = format!(
+            "```proposal.md\nShow the note.\n```\n```tasks.md\n{}\n```",
+            "CLARIFICATION_NEEDED: Is the note shown when it is empty?"
+        );
+    }
+
+    /// What the cloud's planner was asked last.
+    fn planner_asked(&self) -> String {
+        let calls = self.calls.lock().unwrap();
+        let plan = calls.iter().rev().find(|c| c.step == "plan");
+        plan.map(|c| c.asked.clone()).unwrap_or_default()
+    }
+}
+
+const ON_BRANCH: &str = "## Work already on this run's branch";
+
+/// Given back while it was planned: the plan is made on top of the person's
+/// commits and the cloud codes on their branch. Said twice, it starts once.
+#[test]
+fn a_run_given_back_while_planning_plans_on_the_persons_commits() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let (branch, commit) = r.given_back_while_planning().await;
+        r.plan_goes_on().await;
+        r.plan_goes_on().await;
+        assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
+        let notes = r.row()["progress_notes"].to_string();
+        assert!(notes.contains("Ana Moreau gave the run back"), "{notes}");
+        let next = r.next();
+        r.step(next).await;
+        let asked = r.planner_asked();
+        assert!(asked.contains(ON_BRANCH), "{asked}\n{}", r.whole_story());
+        assert!(asked.contains(&branch), "{asked}");
+        assert!(r.brief(1).await.is_none(), "{}", r.whole_story());
+        went_on_from(&r, &branch, &commit);
+    });
+}
+
+/// Only a plan of her own is on the branch: the planner has it in full, and
+/// is told that it says how the work is done.
+#[test]
+fn a_plan_the_person_wrote_is_what_the_planner_follows() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let mine = "Show the note only when it isn't empty.\n";
+        let (branch, commit) = r.worked_while_planning("NOTE_PLAN.md", mine).await;
+        r.gives_the_plan_back(&branch).await;
+        r.plan_goes_on().await;
+        let next = r.next();
+        r.step(next).await;
+        let asked = r.planner_asked();
+        assert!(asked.contains("NOTE_PLAN.md"), "{asked}");
+        assert!(asked.contains(mine.trim_end()), "{asked}");
+        assert!(asked.contains("person's own plan or notes"), "{asked}");
+        assert_eq!(r.branches().first(), Some(&branch), "{}", r.whole_story());
+        still_on(&r, &branch, &commit);
+    });
+}
+
+/// The plan made on top of the commits ends in a question. The run its
+/// answer starts plans on the same commits, on her machine, from a copy that
+/// has them. She takes that one over too and gives it back with more: the
+/// next plan has both commits and her answer.
+#[test]
+fn a_question_and_a_second_give_back_keep_everything() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let (branch, first) = r.given_back_while_planning().await;
+        r.planner_asks();
+        r.plan_goes_on().await;
+        let next = r.next();
+        r.step(next).await;
+        assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+        let ended = [("status", text("retried")), ("local_state", text(""))];
+        r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
+
+        r.run = ulid::Ulid::new().to_string();
+        let mut again = r.ticket(Some(ANA));
+        let answer = json!({"question": "Is the note shown when it is empty?",
+            "answer": "Never show an empty note."});
+        again.answers = vec![serde_json::from_value(answer).unwrap()];
+        r.step(again).await;
+        assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+        let brief = r.brief(PLAN_ROUND).await.unwrap();
+        assert_eq!(brief.base_sha, first, "the copy has her commit");
+        let ask = brief.plan_prompt.unwrap().ask;
+        assert!(ask.contains("starts at that commit"), "{ask}");
+        assert!(!ask.contains("Your tools read the base branch"), "{ask}");
+        assert_eq!(r.plan_branch(), branch);
+
+        let more = "export const more = 1;\n";
+        let second = {
+            let mut g = r.git.lock().unwrap();
+            g.somebody_writes(&branch, "src/cart/more.ts", more)
+        };
+        r.gives_the_plan_back(&branch).await;
+        r.plan_goes_on().await;
+        *r.plan.lock().unwrap() = good_plan();
+        let next = r.next();
+        r.step(next).await;
+        let asked = r.planner_asked();
+        for part in [
+            "src/cart/summary.ts",
+            "src/cart/more.ts",
+            "Never show an empty note.",
+        ] {
+            assert!(asked.contains(part), "{part}: {asked}");
+        }
+        went_on_from(&r, &branch, &first);
+        still_on(&r, &branch, &second);
+    });
+}
+
+/// The ticket was given with "Draft a plan first": the plan on top of her
+/// commits waits for her yes, and the code comes on the same branch after it.
+#[test]
+fn an_approved_plan_is_coded_on_what_was_given_back() {
+    use common::foryou;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let (branch, commit) = r.given_back_while_planning().await;
+        let given = foryou::Given {
+            ticket: "SHOP-42".into(),
+            owner: ANA.into(),
+            owner_name: "Ana Moreau".into(),
+            plan_first: true,
+            ..Default::default()
+        };
+        let settings = &r.state.config.settings_table_name;
+        foryou::put_given(&r.state.dynamo, settings, TEAM, &given)
+            .await
+            .unwrap();
+        r.plan_goes_on().await;
+        let next = r.next();
+        r.step(next).await;
+        assert_eq!(r.row()["status"], json!("needs_input"), "{}", r.story());
+        assert_eq!(at(&r, &branch), commit, "nothing is coded before her yes");
+        let ended = [("status", text("retried")), ("local_state", text(""))];
+        r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
+
+        r.run = ulid::Ulid::new().to_string();
+        let mut again = r.ticket(Some(ANA));
+        let yes = json!({"question": foryou::PLAN_QUESTION, "answer": foryou::PLAN_APPROVE});
+        again.answers = vec![serde_json::from_value(yes).unwrap()];
+        r.step(again).await;
+        assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+        if r.brief(PLAN_ROUND).await.is_some() {
+            let why = RouteReason::AssigneeRunner;
+            let next = r.machine_ends_plan(&good_plan(), why).await;
+            r.step(next).await;
+        }
+        assert!(r.brief(1).await.is_none(), "{}", r.whole_story());
+        went_on_from(&r, &branch, &commit);
+    });
+}
+
+/// The plan finds work in a second repository too: the first goes on from the
+/// person's branch.
+#[test]
+fn a_second_repository_leaves_the_given_back_branch_as_it_is() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.git.lock().unwrap().mail = Some(Box::new(Git::named("mail")));
+        r.aws.store.put(
+            "repos",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("REPO#fernway/mail")),
+                ("repo_name", json!("fernway/mail")),
+                ("enabled", json!(true)),
+            ],
+        );
+        let (branch, commit) = r.given_back_while_planning().await;
+        *r.plan.lock().unwrap() = plan_of_two();
+        r.plan_goes_on().await;
+        let next = r.next();
+        r.step(next).await;
+        let story = r.whole_story();
+        let at = at_in(&r, "shop").await.map(|(_, on)| on);
+        assert_eq!(at.as_deref(), Some(branch.as_str()), "{story}");
+        assert!(r.brief(1).await.is_none(), "a machine was asked\n{story}");
+        went_on_from(&r, &branch, &commit);
+    });
+}
+
+/// The branch that was given back is gone when the plan starts: the run stops
+/// and says so, and plans nothing without it.
+#[test]
+fn a_given_back_branch_that_is_gone_stops_the_plan() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let (branch, _) = r.given_back_while_planning().await;
+        r.plan_goes_on().await;
+        let whole = format!("heads/{branch}");
+        r.git.lock().unwrap().refs.remove(&whole);
+        let next = r.next();
+        let step = crate::passes::orchestrate_ticket(&r.state, next);
+        let why = Box::pin(step).await.expect_err("it planned").to_string();
+        assert!(why.contains(&branch) && why.contains("on GitHub"), "{why}");
+        assert_eq!(r.planner_asked(), "", "{}", r.whole_story());
+    });
+}
+
+/// Given back with nothing changed: it is planned as if nobody had taken it
+/// over, and the run says why it moved.
+#[test]
+fn a_plan_given_back_unchanged_goes_on() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        r.gives_the_plan_back("").await;
+        let rec = r.tables().run_local(TEAM, &r.run).await.unwrap().unwrap();
+        let why = RouteReason::HandedBack;
+        after_round(&r.state, &r.tables(), TEAM, &r.run, &rec, why)
+            .await
+            .unwrap();
+        let notes = r.row()["progress_notes"].to_string();
+        assert!(notes.contains("Ana Moreau gave the run back"), "{notes}");
+        assert!(!notes.contains("couldn't finish"), "{notes}");
+        let next = r.next();
+        r.step(next).await;
+        let asked = r.planner_asked();
+        assert!(!asked.is_empty() && !asked.contains(ON_BRANCH), "{asked}");
+    });
+}
+
+/// The ticket was closed after she gave the run back: nothing starts, and her
+/// commits stay on the branch.
+#[test]
+fn a_run_closed_after_the_give_back_starts_nothing() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let (branch, commit) = r.given_back_while_planning().await;
+        let closed = [("status", text("closed"))];
+        r.tables().set_run(TEAM, &r.run, &closed).await.unwrap();
+        r.plan_goes_on().await;
+        assert_eq!(r.steps_queued(), 0, "{}", r.whole_story());
+        assert_eq!(at(&r, &branch), commit);
+    });
+}
+
+/// The offer names a branch only when the run would go on from it: a new
+/// name beside one that has earlier work of CoderHelm's, none for one of two
+/// attempts, whose plan doesn't look for a person's commits.
+#[test]
+fn the_branch_for_a_person_who_takes_the_plan_over() {
+    deep(|| async {
+        let r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        let first = r.plan_branch();
+        assert!(!first.is_empty(), "{}", r.story());
+
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.git.lock().unwrap().coderhelm_writes(
+            &first,
+            ("src/cart/summary.ts", NOTED),
+            "An earlier try",
+        );
+        r.step(r.ticket(Some(ANA))).await;
+        assert_eq!(r.plan_branch(), format!("{first}-2"), "{}", r.story());
+
+        r.run = ulid::Ulid::new().to_string();
+        let mut one = r.ticket(Some(ANA));
+        one.attempt = Some(Default::default());
+        let gh = crate::clients::github::GitHubClient::new(
+            &r.state.secrets.github_app_id,
+            &r.state.secrets.github_private_key,
+            4242,
+            &r.state.http,
+        )
+        .unwrap();
+        let named = crate::passes::unused_branch(&r.state, &one, &r.run, &gh).await;
+        assert_eq!(named, None);
     });
 }

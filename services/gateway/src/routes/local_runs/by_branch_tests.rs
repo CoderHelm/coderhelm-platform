@@ -1988,3 +1988,91 @@ async fn a_run_given_back_says_once_which_work_is_not_part_of_it() {
     let said = super::handed_tests::notes(&o.state, o.run).await;
     assert!(!said.concat().contains("waited for a word"), "{said:?}");
 }
+
+/// Priya's machine plans the run, and the offer named a branch for her work;
+/// she took it over.
+async fn planning(run: &'static str) -> Own {
+    let mut o = Own::coding(run).await;
+    set(&o.state, run, "local_round_kind", "plan").await;
+    set(&o.state, run, "local_branch", "").await;
+    o.branch = format!("shop-500-plan-{}", run.to_lowercase());
+    set(&o.state, run, given::PLAN_BRANCH, &o.branch).await;
+    let v = o.take().await;
+    assert_eq!(
+        (&v["push_to"], &v["no_push"]),
+        (&json!(o.branch), &Value::Null)
+    );
+    o
+}
+
+/// A run taken over while it was planned goes back with her commits on the
+/// branch the offer named, and on from there.
+#[tokio::test]
+async fn a_run_taken_over_while_planning_goes_back_with_its_work() {
+    let o = planning("BYB105").await;
+    let head = super::e2e::github().push(&o.branch, "", "Start on the note");
+    o.accepted(o.pushed(&head)).await;
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run[given::BRANCH], json!(o.branch), "{run}");
+    assert_eq!(run["status"], "running", "{run}");
+    assert_eq!(o.started(), 1);
+    // The answer was lost: the same again starts nothing new.
+    o.went_on().await;
+    o.accepted(o.pushed(&head)).await;
+    assert_eq!(o.started(), 1);
+}
+
+/// With nothing changed there is no such branch: the planning goes on. What
+/// was pushed there by hand is still gone on from.
+#[tokio::test]
+async fn an_unchanged_copy_of_a_run_that_was_planning_goes_back() {
+    for (run, by_hand) in [("BYB106", false), ("BYB107", true)] {
+        let o = planning(run).await;
+        if by_hand {
+            super::e2e::github().push(&o.branch, "", "Start on the note");
+        }
+        o.accepted(nothing()).await;
+        let item = run_item(&o.state, o.run).await;
+        let on = if by_hand { o.branch.as_str() } else { "" };
+        assert_eq!(item[given::BRANCH], json!(on), "{item}");
+        assert_eq!(o.started(), usize::from(by_hand));
+        let moves = |b: &&String| matches!(serde_json::from_str(b), Ok(WorkerMessage::LocalTick(m)) if matches!(m.tick, Tick::ToCloud { .. }));
+        let moved = o.f.store.sent().iter().filter(moves).count();
+        assert_eq!(moved, usize::from(!by_hand));
+    }
+}
+
+/// The ticket was closed while she had the run: nothing goes on with it, and
+/// she is told where her work is.
+#[tokio::test]
+async fn a_planning_run_closed_meanwhile_is_not_taken_back() {
+    let o = planning("BYB108").await;
+    let head = super::e2e::github().push(&o.branch, "", "Start on the note");
+    set(&o.state, o.run, "status", "closed").await;
+    let v = o.stays(o.pushed(&head), StatusCode::OK).await;
+    let why = v["notes"][0]["message"].as_str().unwrap();
+    assert!(why.contains("This run has ended"), "{why}");
+    assert!(why.contains("still in the copy"), "{why}");
+}
+
+/// Her machine is gone: the run stays hers, and another machine of hers goes
+/// on from what is on the branch.
+#[tokio::test]
+async fn a_planning_run_whose_machine_is_gone_goes_back_from_another() {
+    let o = planning("BYB109").await;
+    set(&o.state, o.run, "local_handed_device", &o.device).await;
+    let head = super::e2e::github().push(&o.branch, "", "Start on the note");
+    let (tok, _, _) = enrol(&o.state, "Priya's old laptop").await;
+    let t = tables(&o.state);
+    t.remove_device(TEAM, &o.device, "removed").await.unwrap();
+    let (s, v) = o.page().await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v.to_string().contains("another machine of yours"), "{v}");
+    let v = o.take_keeping(&tok).await;
+    assert_eq!(v["push_to"], json!(o.branch), "{v}");
+    let (s, v) = send(&o.state, &tok, o.run, o.pushed(&head)).await;
+    let want = (StatusCode::OK, &json!("accepted"));
+    assert_eq!((s, &v["verdict"]), want, "{v}");
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run[given::BRANCH], json!(o.branch), "{run}");
+}

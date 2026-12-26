@@ -399,7 +399,6 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
     let news = a.no_push.clone().filter(|n| {
         let known = match n.code.as_str() {
             "updating" | "unknown" => true,
-            "planning" => planning,
             _ => n.message.is_empty(),
         };
         !known
@@ -487,8 +486,8 @@ fn row_of(run_id: &str) -> RunRow {
         .unwrap_or_default()
 }
 
-/// A run without a plan yet has no branch either: code written now can't go
-/// back. Said before anything is taken over; answers whether to go on.
+/// A run without a plan yet: what the person writes now comes before it. Said
+/// before anything is taken over; answers whether to go on.
 fn plan_too(entry: &runs::Entry, row: &RunRow) -> bool {
     let ticket = [&entry.ticket, &row.ticket];
     let ticket = ticket.into_iter().find(|t| !t.is_empty());
@@ -501,8 +500,8 @@ fn plan_too(entry: &runs::Entry, row: &RunRow) -> bool {
         ticket: ticket.map_or("This run", String::as_str),
         title,
         says: &[
-            "CoderHelm is still planning this. You can write code here with Claude, but you can't give code back yet.",
-            "If you change nothing, you can give it back and the planning goes on.",
+            "CoderHelm is still planning this. You can start on it here with Claude.",
+            "When you give it back, CoderHelm plans what is left on top of your work. If you change nothing, the planning goes on.",
         ],
         yes: ("Take it over", "Claude opens here"),
         no: ("Leave it planning", "nothing changes"),

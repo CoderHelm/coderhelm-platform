@@ -34,6 +34,9 @@ const MAX_RUNS: usize = 10;
 const MAX_FILES: usize = 300;
 /// The most of the commits' diff the planner is shown.
 const MAX_DIFF: usize = 40_000;
+/// What the planner is told of its tools, unless it plans in a copy of the
+/// branch ([`in_a_copy`]).
+const TOOLS_READ_BASE: &str = "Your tools read the base branch, so they don't show these changes.";
 
 /// The branch an earlier run left with somebody's commits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +48,14 @@ pub(crate) struct KeptWork {
     pub head: String,
     /// Each changed file: path, status and patch.
     pub files: Vec<(String, String, String)>,
+}
+
+/// The planner's request for a machine whose copy starts at the branch.
+pub(crate) fn in_a_copy(ask: &str) -> String {
+    ask.replace(
+        TOOLS_READ_BASE,
+        "The copy you work in starts at that commit, so it has these changes.",
+    )
 }
 
 /// Whether what `r` left may be taken up: nobody and nothing works on it.
@@ -74,13 +85,14 @@ pub(crate) async fn find(
         true => read(run_id).await?,
         false => String::new(),
     };
+    if known == NOTHING {
+        return Ok(None);
+    }
     if !known.is_empty() {
         let branch = known;
-        if branch == NOTHING
-            || super::recover::branch_missing(github, &msg.repo_owner, &msg.repo_name, &branch)
-                .await
-        {
-            return Ok(None);
+        let (owner, name) = (&msg.repo_owner, &msg.repo_name);
+        if super::recover::branch_missing(github, owner, name, &branch).await {
+            return Err(format!("`{branch}`, which has the work this run goes on from, isn't on GitHub any more. Push it again, then retry the run.").into());
         }
         return load(msg, github, branch).await.map(Some);
     }
@@ -199,12 +211,13 @@ impl KeptWork {
         format!(
             "\n\n## Work already on this run's branch\n\
              The code will be written on top of `{branch}` (commit {head}), which has commits a \
-             person made for this ticket. Your tools read the base branch, so they don't show \
-             these changes.\n\
+             person made for this ticket. {TOOLS_READ_BASE}\n\
              - Build on them. Plan only what is still missing for the ticket.\n\
              - Never plan to redo, replace or remove any of them.\n\
              - When the ticket needs something else than what they do, that is a question for the \
              person (`CLARIFICATION_NEEDED:`), not a task.\n\
+             - A changed file can be the person's own plan or notes for this ticket. Then plan the \
+             work the way it says, and ask the person where the ticket needs something else.\n\
              - When they already do all the ticket asks for, plan the tests or checks that are \
              still missing. The base branch doesn't have them, so the answer is never that no \
              change is needed.\n\
