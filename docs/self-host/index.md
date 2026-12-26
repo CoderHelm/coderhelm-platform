@@ -54,6 +54,7 @@ CoderHelm runs entirely on AWS serverless services: Lambda, API Gateway, SQS, Dy
 20. [Deliveries](./deliveries.md)
 21. [Troubleshooting](./troubleshooting.md)
 22. [FAQ](./faq.md)
+23. [Firewall (optional)](./firewall.md)
 
 ## License
 

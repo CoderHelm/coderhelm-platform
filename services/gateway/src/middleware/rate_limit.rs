@@ -12,6 +12,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, Mutex};
 use tracing::warn;
 
+use super::origin::Via;
 use crate::AppState;
 
 struct RateLimitEntry {
@@ -26,6 +27,9 @@ static RATE_STORE: LazyLock<Mutex<HashMap<String, RateLimitEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The address a request came from, as the edge in front of the API saw it.
+///
+/// When the front door's key says how the request came ([`Via`]), that
+/// decides. Otherwise the layout does:
 ///
 /// - Hosted (split layout): clients reach API Gateway directly, so its
 ///   `requestContext.http.sourceIp` is the client.
@@ -56,11 +60,12 @@ fn source_ip(ext: &Extensions) -> Option<&str> {
 
 fn client_ip(headers: &HeaderMap, ext: &Extensions) -> ClientIp {
     let xff = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
-    ClientIp(pick_client_ip(
-        source_ip(ext),
-        xff,
-        common::public_urls::self_hosted(),
-    ))
+    let behind_cloudfront = match ext.get::<Via>() {
+        Some(Via::FrontDoor) => true,
+        Some(Via::Direct) => false,
+        None => common::public_urls::self_hosted(),
+    };
+    ClientIp(pick_client_ip(source_ip(ext), xff, behind_cloudfront))
 }
 
 /// [`ClientIp`]'s rule. Pure, for the tests.

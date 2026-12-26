@@ -9,6 +9,7 @@ import { EmailStack } from "./email-stack";
 import { LogAnalyzerStack } from "./log-analyzer-stack";
 import { StreamingStack } from "./streaming-stack";
 import { WebStack } from "./web-stack";
+import { FirewallStack } from "./edge/firewall-stack";
 import { UpdatesStack } from "./updates-stack";
 import { AccessStack, harden, stackBase } from "./hardening";
 
@@ -22,6 +23,14 @@ export function buildApp(app: cdk.App, cfg: ResolvedConfig, opts: { accessStack?
   const database = new DatabaseStack(app, `${prefix}-database`, { ...stackBase(cfg), stage, cfg });
 
   const storage = new StorageStack(app, `${prefix}-storage`, { ...stackBase(cfg), stage, cfg });
+
+  // --- Firewall (hosted only; lib/edge) ---
+
+  const firewall = cfg.edge.firewall;
+  const firewallStack =
+    firewall === "off" ? undefined : new FirewallStack(app, `${prefix}-firewall`, { ...stackBase(cfg), cfg, action: firewall === "block" ? "block" : "count" });
+  /** The stacks attach it; `idle` detaches it before the stack itself goes. */
+  const attached = firewall === "idle" ? undefined : firewallStack;
 
   // --- Compute ---
 
@@ -46,6 +55,7 @@ export function buildApp(app: cdk.App, cfg: ResolvedConfig, opts: { accessStack?
     testsTable: database.testsTable,
     waitlistTable: database.waitlistTable,
     bucket: storage.bucket,
+    firewall: attached,
   });
 
   const worker = new WorkerStack(app, `${prefix}-worker`, {
@@ -101,6 +111,7 @@ export function buildApp(app: cdk.App, cfg: ResolvedConfig, opts: { accessStack?
     secretsKey: database.secretsKey,
     ticketQueue: api.ticketQueue,
     webhookQueue: api.webhookQueue,
+    firewall: attached,
   });
 
   // --- Web (single-origin only): dashboard + one URL for everything ---
