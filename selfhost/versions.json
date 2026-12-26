@@ -1,4 +1,4 @@
 {
   "about": "The dashboard commit each platform release ships: a full 40-character commit SHA of CoderHelm/coderhelm, never a branch or tag (scripts/check-dashboard-ref.mjs fails CI and the release otherwise). The release workflow builds exactly this commit (dashboard/) into dashboard.tar.gz. .github/workflows/dashboard-pin.yml moves it in one reviewed PR to the dashboard main's newest green commit; scripts/bump-dashboard.sh pins one by hand, in the same PR as any API change the dashboard needs.",
-  "dashboardRef": "f74aeba7c8b2a27879d7fdba6555ea2d02e2e180"
+  "dashboardRef": "be15f68c1fd5175dbfba6fc2204c6acdae82d17b"
 }
