@@ -82,6 +82,14 @@ pub struct Handed {
     /// What is nowhere but in this copy, once that kept it past its time.
     #[serde(default)]
     pub held: String,
+    /// Whether the copy was made from the run's branch; `false` for one a
+    /// round worked in. `None`: an older runner didn't write it down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_branch: Option<bool>,
+    /// What CoderHelm asked when it was given back, once the person was
+    /// shown that: giving it back again answers it.
+    #[serde(default)]
+    pub question: String,
     /// When it was given back.
     #[serde(default)]
     pub given_at: String,
@@ -246,9 +254,11 @@ pub fn left_behind(run_id: &str, repo: &str) -> Vec<Left> {
 }
 
 /// Makes what a round left the person's: committed, written down, and no
-/// round's to send or remove any more.
-pub fn adopt(run_id: &str, ticket: &str, repo: &str, left: &Left) -> Handed {
-    let h = keep(
+/// round's to send or remove any more. `now`: the round the run is in. A copy
+/// of another one, or of one nobody knows, doesn't say how it was made.
+pub fn adopt(run_id: &str, ticket: &str, repo: &str, left: &Left, now: u32) -> Handed {
+    let h = keep_made(
+        (left.round == now && now != 0).then_some(false),
         run_id,
         ticket,
         repo,
@@ -269,6 +279,7 @@ const EARLIER: &str = "earlier";
 /// removes it, sends it or works in it, and never the one they work in.
 pub fn set_aside(run_id: &str, ticket: &str, repo: &str, left: &Left) {
     let h = made(
+        None,
         run_id,
         ticket,
         repo,
@@ -283,6 +294,16 @@ pub fn set_aside(run_id: &str, ticket: &str, repo: &str, left: &Left) {
         ..h
     });
     say_aside(run_id, &left.worktree);
+}
+
+/// Puts `h` aside: another machine of the person's keeps the copy the run
+/// goes on from. It stays as it is and is never sent for the run.
+pub(crate) fn put_aside(h: &Handed) {
+    save(&Handed {
+        over: EARLIER.into(),
+        ..h.clone()
+    });
+    say_aside(&h.run_id, Path::new(&h.worktree));
 }
 
 fn say_aside(run_id: &str, copy: &Path) {
@@ -413,7 +434,7 @@ pub(crate) fn drop_copy(h: &Handed) {
         let wt = c.worktree.to_string_lossy();
         let _ = git::out(&c.common, &["worktree", "remove", "--force", &wt]);
         home::remove_now(&c.worktree);
-        let _ = git::out(&c.common, &["worktree", "prune"]);
+        crate::copies::drop_entry(&c.common, &c.worktree);
         home::remove_now(&file);
         // The folders it was in, once nothing is left in them.
         for d in c.worktree.ancestors().skip(1) {
@@ -552,9 +573,7 @@ pub fn resume_command(worktree: &Path, session_id: &str, copied: bool, kept: boo
     }
 }
 
-/// What a takeover keeps: the work so far committed in the copy, the copy
-/// and the conversation left in place, the record saved, and the copy's
-/// resume command. Nothing is deleted.
+/// [`keep_made`] for the copy a round worked in.
 #[allow(clippy::too_many_arguments)]
 pub fn keep(
     run_id: &str,
@@ -566,7 +585,37 @@ pub fn keep(
     session_id: &str,
     sessions_kept: bool,
 ) -> Handed {
+    keep_made(
+        Some(false),
+        run_id,
+        ticket,
+        repo,
+        round,
+        base_sha,
+        worktree,
+        session_id,
+        sessions_kept,
+    )
+}
+
+/// What a takeover keeps: the work so far committed in the copy, the copy
+/// and the conversation left in place, the record saved, and the copy's
+/// resume command. Nothing is deleted. `from_branch`: how the copy was made
+/// ([`Handed::from_branch`]).
+#[allow(clippy::too_many_arguments)]
+pub fn keep_made(
+    from_branch: Option<bool>,
+    run_id: &str,
+    ticket: &str,
+    repo: &str,
+    round: u32,
+    base_sha: &str,
+    worktree: &Path,
+    session_id: &str,
+    sessions_kept: bool,
+) -> Handed {
     let h = made(
+        from_branch,
         run_id,
         ticket,
         repo,
@@ -591,6 +640,7 @@ pub fn keep(
 /// clean of what a session may have put in it. Not written down yet.
 #[allow(clippy::too_many_arguments)]
 fn made(
+    from_branch: Option<bool>,
     run_id: &str,
     ticket: &str,
     repo: &str,
@@ -628,6 +678,7 @@ fn made(
         brought: crate::project::brought_of(run_id),
         resume: resume_command(worktree, session_id, copied, kept),
         at: chrono::Utc::now().to_rfc3339(),
+        from_branch,
         ..Default::default()
     }
 }
@@ -662,6 +713,8 @@ pub fn post_for(h: &Handed, kind: HandedKind, message: &str) -> Result<HandedPos
         commits,
         pushed: None,
         note: String::new(),
+        answers: None,
+        from_branch: h.from_branch,
     };
     Ok(p)
 }
@@ -686,17 +739,22 @@ pub fn path_of(run_id: &str, what: &str) -> String {
 
 /// Takes the run over. For the person who has it already it changes
 /// nothing (an older server refuses it then). `keeps_copy`: one is made here
-/// when no other machine keeps one.
+/// when no other machine keeps one. `from_branch`: from the run's branch, as
+/// far as it can be told.
 pub fn take(
     api: &Api,
     dev: &str,
     run_id: &str,
     keeps_copy: bool,
+    from_branch: Option<bool>,
 ) -> Result<TakeoverAnswer, ApiError> {
     let r: Result<TakeoverAnswer, ApiError> = api.call(
         dev,
         &path_of(run_id, "takeover"),
-        &TakeoverPost { keeps_copy },
+        &TakeoverPost {
+            keeps_copy,
+            from_branch,
+        },
     );
     // Its words go on a terminal.
     r.map(|mut a| {
@@ -953,6 +1011,8 @@ pub(crate) fn give_back_asked(api: &Api, dev: &str, run_id: &str) -> (String, St
         commits: Vec::new(),
         pushed: None,
         note: why.clone(),
+        answers: None,
+        from_branch: None,
     };
     let r: Result<HandedAnswer, ApiError> = api.call(dev, &path_of(run_id, "handed"), &post);
     let code = r.err().map_or_else(|| "told".to_string(), |e| e.code());
@@ -1183,7 +1243,7 @@ fn take_words(run_id: &str) -> i32 {
     }
     // An earlier takeover's copy isn't the one to wait for.
     let before: Vec<String> = all().into_iter().map(|h| h.worktree).collect();
-    let a = match take(&api, &dev, run_id, false) {
+    let a = match take(&api, &dev, run_id, false, None) {
         Ok(a) => a,
         Err(ApiError::Refused { body, .. }) => {
             eprintln!("{}", crate::style::clean(&body.message));
@@ -1724,6 +1784,39 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&hers).unwrap();
         assert!(copies().is_empty() && spared().is_empty());
         assert_eq!(folder_for("run_7").unwrap(), "run_7.2");
+    }
+
+    /// How a copy was made is in its record from the first time it is
+    /// written: a program that stops right after leaves the right word.
+    #[test]
+    fn the_record_says_how_a_copy_was_made() {
+        let _h = home::testenv::home("handmade");
+        home::ensure().unwrap();
+        let (wt, base) = mine("run_7");
+        let said = || load("run_7").unwrap().from_branch;
+        assert_eq!(said(), Some(false), "a round worked in it");
+        let how = Some(true);
+        keep_made(
+            how,
+            "run_7",
+            "SHOP-6",
+            "larkspur/shop",
+            1,
+            &base,
+            &wt,
+            "",
+            false,
+        );
+        assert_eq!(said(), Some(true));
+        for (round, now, says) in [(2, 2, Some(false)), (1, 2, None), (0, 0, None)] {
+            let left = Left {
+                worktree: wt.clone(),
+                base: base.clone(),
+                round,
+            };
+            adopt("run_7", "SHOP-6", "larkspur/shop", &left, now);
+            assert_eq!(said(), says, "{round} in {now}");
+        }
     }
 
     /// Records nobody can look at: no folder is free, and nothing waits.

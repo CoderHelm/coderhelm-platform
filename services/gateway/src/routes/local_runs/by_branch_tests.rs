@@ -87,7 +87,15 @@ impl Own {
 
     /// From a machine that makes a copy for her.
     async fn take_keeping(&self, tok: &str) -> Value {
-        let body = Some(Json(TakeoverPost { keeps_copy: true }));
+        self.take_making(tok, None).await
+    }
+
+    /// The same, from a runner that says whether it makes it from the branch.
+    async fn take_making(&self, tok: &str, from_branch: Option<bool>) -> Value {
+        let body = Some(Json(TakeoverPost {
+            keeps_copy: true,
+            from_branch,
+        }));
         let (s, v) = self.take_sending(tok, body).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         v
@@ -110,6 +118,7 @@ impl Own {
                 branch: self.branch.clone(),
                 head: head.into(),
             }),
+            from_branch: Some(false),
             ..nothing()
         }
     }
@@ -208,10 +217,11 @@ async fn a_first_round_given_back_by_branch_keeps_its_branch_to_go_on_from() {
 async fn a_newer_commit_on_the_branch_is_kept_and_a_missing_one_is_said() {
     let o = Own::taken("BYB2").await;
     let gh = super::e2e::github();
-    let (repo_missing, other) = (o.pushed(&"a".repeat(40)), "The branch isn't there yet");
-    let v = o.stays(repo_missing, StatusCode::OK).await;
-    let why = v["notes"][0]["message"].as_str().unwrap().to_string();
-    assert!(why.contains("isn't on"), "{other}: {why}");
+    // No such branch yet.
+    let missing = o.pushed(&"a".repeat(40));
+    let v = o.stays(missing, StatusCode::OK).await;
+    let why = v["notes"][0]["message"].as_str().unwrap();
+    assert!(why.contains("doesn't show your last commit"), "{why}");
     let head = gh.push(&o.branch, "", "Round the total");
     // The branch moved to something that doesn't hold her commit.
     gh.push(&o.branch, "", "Start over");
@@ -282,12 +292,50 @@ async fn an_ended_run_and_another_branch_are_not_taken() {
     }
 }
 
+/// GitHub may answer from just before a push: it is asked again before the
+/// person hears that their commit isn't there.
+#[tokio::test]
+async fn a_commit_github_shows_a_moment_later_is_taken() {
+    let gh = super::e2e::github();
+    let at = |sha: &str| (200, json!({"object": {"sha": sha}}));
+    // The branch as it was before the push, then no such branch.
+    for (run, early) in [("BYB60", true), ("BYB61", false)] {
+        let o = Own::taken(run).await;
+        let before = gh.push(&o.branch, "", "Round the total");
+        let head = gh.push(&o.branch, &before, "Round the tax too");
+        let old = if early {
+            at(&before)
+        } else {
+            (404, Value::Null)
+        };
+        let ask = format!("GET /repos/{REPO}/git/ref/heads/{}", o.branch);
+        gh.says(&ask, vec![old.clone(), old, at(&head)]);
+        o.accepted(o.pushed(&head)).await;
+        assert_eq!(o.started(), 1);
+    }
+}
+
+/// One that never shows is refused, and the run stays theirs.
+#[tokio::test]
+async fn a_commit_github_never_shows_is_not_taken() {
+    let gh = super::e2e::github();
+    let o = Own::taken("BYB62").await;
+    let before = gh.push(&o.branch, "", "Round the total");
+    let head = gh.push("shop-500-elsewhere", &before, "Round the tax too");
+    let v = o.stays(o.pushed(&head), StatusCode::OK).await;
+    assert!(
+        v.to_string()
+            .contains("GitHub doesn't show your last commit"),
+        "{v}"
+    );
+}
+
 /// A run closed while its person has it is theirs again once it's reopened:
 /// nothing starts beside them, and they can give it back.
 #[tokio::test]
 async fn a_run_closed_and_reopened_is_still_its_persons() {
     use crate::routes::{api, run_close};
-    let o = Own::taken("BYB30").await;
+    let o = Own::taken("BYB63").await;
     let head = super::e2e::github().push(&o.branch, "", "Round the total");
     let sam = || Extension(claims(SAM, "member", Some("sam-lee")));
     let at = || (State(o.state.clone()), sam(), Path(o.run.to_string()));
@@ -313,8 +361,126 @@ async fn a_run_closed_and_reopened_is_still_its_persons() {
     let (state, who, run) = at();
     let again = axum::extract::Query(api::RetryWhere { run_where: None });
     let retried = api::retry_run(state, who, run, again).await;
-    assert_eq!(retried.err(), Some(StatusCode::CONFLICT));
+    assert_eq!(
+        retried.err().map(|no| no.status),
+        Some(StatusCode::CONFLICT)
+    );
     assert_eq!(o.f.store.sent().len(), sent, "nothing started");
+
+    o.accepted(o.pushed(&head)).await;
+    assert_eq!(o.started(), 1);
+}
+
+/// How a ticket is started again on its run's page.
+#[derive(Clone, Copy, Debug)]
+enum Again {
+    StartOver,
+    Retry,
+}
+
+/// Its person lets the run go, and the ticket is started again.
+async fn let_go_and_start_again(o: &Own, how: Again) {
+    use crate::routes::api;
+    // As every run's record has it.
+    set(&o.state, o.run, "repo", REPO).await;
+    let (state, run) = (State(o.state.clone()), Path(o.run.to_string()));
+    let (s, v) = read(super::steer::cancel(state, bearer(&o.tok), run).await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let sent = o.f.store.sent().len();
+    let who = Extension(claims(PRIYA, "member", Some("priya-raman")));
+    let (state, run) = (State(o.state.clone()), Path(o.run.to_string()));
+    let refused = match how {
+        Again::StartOver => api::reset_and_rerun(state, who, run).await.err(),
+        Again::Retry => {
+            let at = axum::extract::Query(api::RetryWhere { run_where: None });
+            api::retry_run(state, who, run, at).await.err()
+        }
+    };
+    assert_eq!(refused.map(|no| no.status), None, "{how:?}");
+    assert_eq!(o.f.store.sent().len(), sent + 1, "{how:?}: a new run");
+}
+
+/// The old run stays as it was left, and nothing of it starts.
+async fn stays_over(o: &Own) {
+    assert_eq!(run_item(&o.state, o.run).await["status"], "retried");
+    assert_eq!(o.started(), 0);
+}
+
+const STARTED_AGAIN: &str = "started again in a new run";
+
+/// A run let go whose ticket was started again is over, whatever the machine
+/// or the page asks: it never goes on beside the new one.
+#[tokio::test]
+async fn a_run_whose_ticket_was_started_again_is_not_given_back() {
+    for (run, how) in [("BYB65", Again::StartOver), ("BYB66", Again::Retry)] {
+        let o = Own::taken(run).await;
+        let head = super::e2e::github().push(&o.branch, "", "Round the total");
+        let_go_and_start_again(&o, how).await;
+
+        let v = o.whose().await;
+        assert_eq!(v["whose"], "ended", "{how:?}: {v}");
+        assert!(v.to_string().contains(STARTED_AGAIN), "{how:?}: {v}");
+        for p in [o.pushed(&head), nothing()] {
+            let v = o.stays(p, StatusCode::OK).await.to_string();
+            assert!(v.contains(STARTED_AGAIN), "{how:?}: {v}");
+            assert!(v.contains("the copy on Priya's MacBook"), "{how:?}: {v}");
+        }
+        for (s, v) in [o.page().await, o.take_with(&o.tok).await] {
+            assert_eq!(s, StatusCode::CONFLICT, "{how:?}: {v}");
+            assert!(v.to_string().contains(STARTED_AGAIN), "{how:?}: {v}");
+        }
+        stays_over(&o).await;
+    }
+}
+
+/// The ticket is started again between what the give-back read and what it
+/// writes.
+#[tokio::test]
+async fn a_ticket_started_again_during_the_give_back_stops_it() {
+    for (run, how) in [("BYB67", Again::StartOver), ("BYB68", Again::Retry)] {
+        let o = Own::taken(run).await;
+        let head = super::e2e::github().push(&o.branch, "", "Round the total");
+        let stop = o.f.store.stop_update(&head);
+        let giving = {
+            let (state, tok, p) = (o.state.clone(), o.tok.clone(), o.pushed(&head));
+            tokio::spawn(async move { send(&state, &tok, run, p).await })
+        };
+        stop.came.notified().await;
+        let_go_and_start_again(&o, how).await;
+        stop.go.notify_one();
+        let (s, v) = giving.await.unwrap();
+        assert_eq!(s, StatusCode::CONFLICT, "{how:?}: {v}");
+        assert!(v.to_string().contains(STARTED_AGAIN), "{how:?}: {v}");
+        stays_over(&o).await;
+    }
+}
+
+/// The work CoderHelm keeps changes between what the give-back read and what
+/// it writes: the run is still hers, and the next give-back is taken.
+#[tokio::test]
+async fn kept_work_that_changes_during_the_give_back_asks_for_another() {
+    let o = Own::taken("BYB64").await;
+    let head = super::e2e::github().push(&o.branch, "", "Round the total");
+    let stop = o.f.store.stop_update(&head);
+    let giving = {
+        let (state, tok, p) = (o.state.clone(), o.tok.clone(), o.pushed(&head));
+        let run = o.run;
+        tokio::spawn(async move { send(&state, &tok, run, p).await })
+    };
+    stop.came.notified().await;
+    // An earlier round's, so nothing is asked about it.
+    let key = Tables::blob_key(TEAM, o.run, 0, "handed-copy");
+    set(&o.state, o.run, "local_checkpoint", &key).await;
+    stop.go.notify_one();
+    let (s, v) = giving.await.unwrap();
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["code"], "invalid", "the runner shows the words: {v}");
+    assert_eq!(
+        v["message"], "Something changed just now. Give it back again.",
+        "{v}"
+    );
+    assert_eq!(o.whose().await["whose"], "yours");
+    assert_eq!(o.started(), 0);
 
     o.accepted(o.pushed(&head)).await;
     assert_eq!(o.started(), 1);
@@ -882,4 +1048,231 @@ async fn a_round_offered_while_it_is_taken_over_is_taken() {
     assert!(t.work(TEAM, PRIYA, o.run).await.unwrap().is_none());
     let run = run_item(&o.state, o.run).await;
     assert_eq!(run["local_round_kind"], json!("ci_fix"), "{run}");
+}
+
+// ── Half-done work CoderHelm keeps ─────────────────────────────────────
+
+/// The round's last save, which isn't on the branch.
+async fn half_done(o: &Own) -> String {
+    let commits = super::tests::commit("src/tax.ts", "half\n");
+    let commits = commits
+        .into_iter()
+        .map(|c| common::local_runs::store::AcceptedCommit {
+            message: c.message,
+            files: c.files,
+        })
+        .collect();
+    let kept = common::local_runs::store::Accepted {
+        base_sha: nothing().base_sha,
+        repo: REPO.into(),
+        installation_id: 7,
+        person_id: PRIYA.into(),
+        commits,
+        ..Default::default()
+    };
+    let key = Tables::blob_key(TEAM, o.run, 1, "checkpoint");
+    tables(&o.state).put_blob(&key, &kept).await.unwrap();
+    set(&o.state, o.run, "local_checkpoint", &key).await;
+    key
+}
+
+/// The machine of the round is gone, and Priya takes the run over on another
+/// one, whose copy is made from the branch.
+async fn taken_elsewhere(o: &Own) -> String {
+    let t = tables(&o.state);
+    t.remove_device(TEAM, &o.device, "removed").await.unwrap();
+    let (tok, _, laptop) = enrol(&o.state, "Priya's old laptop").await;
+    let v = o.take_keeping(&tok).await;
+    assert_eq!(v["push_to"], json!(o.branch), "{v}");
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_handed_device"], json!(laptop), "{run}");
+    tok
+}
+
+/// A copy made without the work CoderHelm keeps: it is never dropped without
+/// a word.
+#[tokio::test]
+async fn half_done_work_a_copy_lacks_is_asked_about_before_it_is_left_out() {
+    let o = Own::coding("BYB40").await;
+    let key = half_done(&o).await;
+    let tok = taken_elsewhere(&o).await;
+    let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+    let (s, v) = send(&o.state, &tok, o.run, o.pushed(&head)).await;
+    assert_eq!(
+        (s, &v["verdict"]),
+        (StatusCode::OK, &json!("refused")),
+        "{v}"
+    );
+    let said = v["notes"][0]["message"].as_str().unwrap();
+    assert!(
+        said.contains("`src/tax.ts`") && said.contains("give the run back again"),
+        "{said}"
+    );
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_checkpoint"], json!(key), "{run}");
+    assert_eq!(run["local_state"], "taken_over", "{run}");
+    assert_eq!(o.started(), 0);
+    // She was asked: the next one is her yes.
+    let (_, v) = send(&o.state, &tok, o.run, o.pushed(&head)).await;
+    assert_eq!(v["verdict"], "accepted", "{v}");
+    assert_eq!(o.started(), 1);
+}
+
+/// The work goes on the branch before another machine makes its copy from it.
+#[tokio::test]
+async fn a_copy_made_from_the_branch_starts_with_the_half_done_work() {
+    let o = Own::coding("BYB41").await;
+    o.f.store.set_puts_kept(fake_aws::Puts::Yes);
+    let key = half_done(&o).await;
+    let tok = taken_elsewhere(&o).await;
+    let asked = o.f.store.asked_to_put();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0]["key"], json!(key));
+    assert_eq!(asked[0]["branch"], json!(o.branch));
+    assert_eq!(asked[0]["own"], true);
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_checkpoint"], "", "it is on the branch: {run}");
+    let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+    let (_, v) = send(&o.state, &tok, o.run, o.pushed(&head)).await;
+    assert_eq!(v["verdict"], "accepted", "{v}");
+}
+
+/// The machine of the round has that work in its copy, unless it says that
+/// its copy is gone.
+#[tokio::test]
+async fn the_rounds_own_copy_has_the_half_done_work() {
+    let gh = super::e2e::github();
+    let o = Own::coding("BYB42").await;
+    half_done(&o).await;
+    o.take_making(&o.tok, Some(false)).await;
+    let head = gh.push(&o.branch, "", "Add the tax");
+    o.accepted(o.pushed(&head)).await;
+    assert!(o.f.store.asked_to_put().is_empty());
+
+    let o = Own::coding("BYB43").await;
+    half_done(&o).await;
+    o.take_making(&o.tok, Some(true)).await;
+    assert_eq!(o.f.store.asked_to_put().len(), 1);
+    let head = gh.push(&o.branch, "", "Add the tax");
+    // It can be put on a branch of its own by now.
+    o.f.store.set_puts_kept(fake_aws::Puts::Yes);
+    let v = o.stays(o.pushed(&head), StatusCode::OK).await;
+    let aside = format!("{}-half-done", o.branch);
+    assert!(v.to_string().contains(&aside), "{v}");
+    let asked = o.f.store.asked_to_put();
+    assert_eq!(asked[1]["branch"], json!(aside));
+    assert_eq!(asked[1]["own"], false);
+    o.accepted(o.pushed(&head)).await;
+}
+
+/// Asked anew in each takeover.
+#[tokio::test]
+async fn a_yes_counts_only_for_its_own_takeover() {
+    let o = Own::coding("BYB44").await;
+    set(&o.state, o.run, given::KEPT_TOLD, "earlier").await;
+    set(&o.state, o.run, given::KEPT_LEFT_OUT, "earlier").await;
+    o.take().await;
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run[given::KEPT_TOLD], "", "{run}");
+    assert_eq!(run[given::KEPT_LEFT_OUT], "", "{run}");
+}
+
+/// An app that knows the question answers it by its mark: an answer that got
+/// lost on its way there isn't a yes.
+#[tokio::test]
+async fn a_question_nobody_saw_is_asked_again() {
+    let o = Own::coding("BYB45").await;
+    half_done(&o).await;
+    let tok = taken_elsewhere(&o).await;
+    let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+    let give = |answers: &str| {
+        let p = HandedPost {
+            answers: Some(answers.into()),
+            ..o.pushed(&head)
+        };
+        send(&o.state, &tok, o.run, p)
+    };
+    let (_, first) = give("").await;
+    let mark = first["question"].as_str().unwrap().to_string();
+    assert!(!mark.is_empty(), "{first}");
+    for not_it in ["", "another"] {
+        let (_, v) = give(not_it).await;
+        assert_eq!(v["verdict"], "refused", "{v}");
+        assert_eq!(v["question"], json!(mark), "the same question: {v}");
+    }
+    let (_, v) = give(&mark).await;
+    assert_eq!(v["verdict"], "accepted", "{v}");
+    assert_eq!(o.started(), 1);
+}
+
+/// The first machine only sleeps: its copy has the work, so nothing is put on
+/// the branch for the other one, and nothing goes back from there.
+#[tokio::test]
+async fn a_machine_that_sleeps_keeps_its_copy_and_the_half_done_work() {
+    let o = Own::coding("BYB46").await;
+    o.f.store.set_puts_kept(fake_aws::Puts::Yes);
+    let key = half_done(&o).await;
+    let past = AttributeValue::N("1".into());
+    let sets = [("lease_until", past)];
+    tables(&o.state).set_run(TEAM, o.run, &sets).await.unwrap();
+    let (tok, _, _) = enrol(&o.state, "Priya's old laptop").await;
+    let v = o.take_making(&tok, Some(true)).await;
+    assert_eq!(v["no_push"]["code"], "other_machine", "{v}");
+    let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+    let (_, v) = send(&o.state, &tok, o.run, o.pushed(&head)).await;
+    assert_eq!(v["verdict"], "refused", "{v}");
+    assert!(o.f.store.asked_to_put().is_empty());
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_handed_device"], json!(o.device), "{run}");
+    assert_eq!(run["local_checkpoint"], json!(key), "{run}");
+    // It woke up, and gives its own copy back.
+    o.accepted(o.pushed(&head)).await;
+}
+
+/// The worker is busy, or ends halfway: the person gets the run and their
+/// copy all the same, soon, and is asked when they give it back.
+#[tokio::test]
+async fn a_worker_that_does_not_come_holds_nobody_up() {
+    for (run, puts) in [
+        ("BYB47", fake_aws::Puts::Late),
+        ("BYB48", fake_aws::Puts::Dies),
+    ] {
+        let o = Own::coding(run).await;
+        o.f.store.set_puts_kept(puts);
+        let key = half_done(&o).await;
+        let from = std::time::Instant::now();
+        let tok = taken_elsewhere(&o).await;
+        assert!(from.elapsed().as_secs() < 10, "{puts:?}");
+        let row = run_item(&o.state, o.run).await;
+        assert_eq!(row["local_checkpoint"], json!(key), "{puts:?}: {row}");
+        let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+        let (_, v) = send(&o.state, &tok, o.run, o.pushed(&head)).await;
+        assert_eq!(v["notes"][0]["code"], "kept_work", "{puts:?}: {v}");
+        assert!(!v.to_string().contains("half-done`"), "not there: {v}");
+    }
+}
+
+/// The round ended just as its own machine took the run over, so that made
+/// its copy from the branch: the give-back says so, although machine, round
+/// and start are the same. One that doesn't say is asked too.
+#[tokio::test]
+async fn the_rounds_machine_says_how_its_copy_was_made() {
+    for (run, from_branch, says) in [
+        ("BYB51", Some(true), "was made without"),
+        ("BYB52", None, "may not have"),
+    ] {
+        let o = Own::coding(run).await;
+        let key = half_done(&o).await;
+        o.take_making(&o.tok, Some(false)).await;
+        let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+        let given = HandedPost {
+            from_branch,
+            ..o.pushed(&head)
+        };
+        let v = o.stays(given, StatusCode::OK).await;
+        assert_eq!(v["notes"][0]["code"], "kept_work", "{v}");
+        assert!(v.to_string().contains(says), "{v}");
+        let row = run_item(&o.state, o.run).await;
+        assert_eq!(row["local_checkpoint"], json!(key), "{row}");
+    }
 }

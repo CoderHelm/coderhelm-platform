@@ -2039,6 +2039,460 @@ fn a_start_that_stopped_halfway_is_finished_once() {
     });
 }
 
+/// Kept work of a taken-over run, as a round of `kind` saved it: `path` with
+/// `text`, started from its branch, or from main without one. Answers the branch and the work's key.
+async fn keeps(r: &Replay, kind: &str, path: &str, text: &str) -> (String, String) {
+    use base64::Engine;
+    let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+    let key = Tables::blob_key(TEAM, &r.run, 1, "checkpoint");
+    let base = {
+        let refs = &r.git.lock().unwrap().refs;
+        let of = refs.get(&format!("heads/{branch}"));
+        of.unwrap_or(&refs["heads/main"]).clone()
+    };
+    let work = Accepted {
+        base_sha: base,
+        repo: "fernway/shop".into(),
+        installation_id: 7,
+        person_id: ANA.into(),
+        commits: vec![AcceptedCommit {
+            message: "SHOP-42: work so far".into(),
+            files: vec![FileChange {
+                path: path.into(),
+                mode: crate::clients::git_mode::FILE.into(),
+                content_b64: Some(base64::engine::general_purpose::STANDARD.encode(text)),
+            }],
+        }],
+        ..Default::default()
+    };
+    r.tables().put_blob(&key, &work).await.unwrap();
+    let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+    let sets = [
+        ("local_state", text("taken_over")),
+        ("local_round_kind", text(kind)),
+        ("local_checkpoint", text(&key)),
+    ];
+    r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+    (branch, key)
+}
+
+fn put_own(r: &Replay, branch: &str, key: &str) -> common::local_runs::given::PutKept {
+    common::local_runs::given::PutKept {
+        team_id: TEAM.into(),
+        run_id: r.run.clone(),
+        key: key.into(),
+        branch: branch.into(),
+        own: true,
+    }
+}
+
+/// A fix round's kept work goes beside what CoderHelm committed on the pull
+/// request's branch since, never in its place.
+#[test]
+fn kept_work_of_a_fix_round_takes_nothing_off_the_pull_request() {
+    use crate::passes::local_run::{hand_off::OFFERED_HEAD, tick};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let (branch, key) = keeps(&r, "ci_fix", "src/cart/summary.ts", NOTED).await;
+        let newer = ("src/cart/newer.ts", "export const newer = 1;\n");
+        let head = {
+            let mut g = r.git.lock().unwrap();
+            g.coderhelm_writes(&branch, newer, "SHOP-42: Answer the review");
+            g.refs[&format!("heads/{branch}")].clone()
+        };
+        let at = aws_sdk_dynamodb::types::AttributeValue::S(head);
+        let sets = [(OFFERED_HEAD, at)];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let put = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+        assert_eq!(put, Ok(true), "{}", r.story());
+        let read = |p: &str| r.git.lock().unwrap().read(&branch, p);
+        assert_eq!(read(newer.0).as_deref(), Some(newer.1));
+        assert_eq!(read("src/cart/summary.ts").as_deref(), Some(NOTED));
+    });
+}
+
+/// What a person asked for in their review is theirs to decide: nothing of
+/// that round's work is left out, also not where it changes a fix the checks
+/// needed.
+#[test]
+fn kept_work_of_a_persons_review_goes_on_the_branch_whole() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        for (kind, whole) in [("human_review", true), ("review_fix", false)] {
+            let mut r = Replay::new().await;
+            r.reach_the_code().await;
+            let path = "src/cart/limit.ts";
+            let theirs = "export const limit = 60;\nexport const asked = true;\n";
+            let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+            {
+                let mut g = r.git.lock().unwrap();
+                let fix = "SHOP-42: Fix the failing checks";
+                g.coderhelm_writes(
+                    &branch,
+                    (path, "export const limit = 60;\n"),
+                    "SHOP-42: Cart",
+                );
+                g.coderhelm_writes(&branch, (path, "export const limit = 80;\n"), fix);
+                g.pull = Some(crate::replay_git::Pull {
+                    title: "Cart".into(),
+                    body: String::new(),
+                    branch: branch.clone(),
+                    draft: false,
+                    merged: false,
+                });
+                g.ci = Some("success");
+            }
+            let (_, key) = keeps(&r, kind, path, theirs).await;
+            let put = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+            assert_eq!(put, Ok(true), "{kind}: {}", r.story());
+            let there = r.git.lock().unwrap().read(&branch, path);
+            let fixed = "export const limit = 80;\n";
+            assert_eq!(there.as_deref(), Some(if whole { theirs } else { fixed }));
+            let said = r.row()["local_carry_left_out"].clone();
+            let said = said.as_str().unwrap_or("");
+            assert_eq!(said.is_empty(), whole, "{kind}: {said}");
+        }
+    });
+}
+
+/// A worker that comes late: the run went back to CoderHelm, or its kept work
+/// was let go of, while that was made ready. Nothing is written on its branch
+/// any more.
+#[test]
+fn kept_work_that_comes_late_is_not_written() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        for (field, value) in [("local_state", "running"), ("local_checkpoint", "")] {
+            let mut r = Replay::new().await;
+            r.reach_the_code().await;
+            let path = "src/cart/summary.ts";
+            let (branch, key) = keeps(&r, "initial", path, NOTED).await;
+            let (store, row) = (r.aws.store.clone(), r.row());
+            r.git.lock().unwrap().at_commit = Some(Box::new(move || {
+                let mut row = row.as_object().unwrap().clone();
+                row.insert(field.into(), json!(value));
+                let row: Vec<_> = row.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                store.put("runs", &row);
+            }));
+            let put = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+            assert_eq!(r.row()[field], json!(value), "it changed on the way");
+            assert_eq!(put, Ok(false), "{field}");
+            let there = r.git.lock().unwrap().read(&branch, path);
+            assert_ne!(there.as_deref(), Some(NOTED), "{field}");
+        }
+    });
+}
+
+/// A run its person took over, with the round's last save kept and not on
+/// the branch: put there for their copy, or on a branch beside it.
+#[test]
+fn kept_work_goes_on_the_branch_a_copy_is_made_from() {
+    use crate::passes::local_run::tick;
+    use base64::Engine;
+    use common::local_runs::given::PutKept;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        let t = r.tables();
+        let key = Tables::blob_key(TEAM, &r.run, 1, "checkpoint");
+        let summary = "src/cart/summary.ts";
+        let work = Accepted {
+            base_sha: r.git.lock().unwrap().refs["heads/main"].clone(),
+            repo: "fernway/shop".into(),
+            installation_id: 7,
+            person_id: ANA.into(),
+            commits: vec![AcceptedCommit {
+                message: "SHOP-42: work so far".into(),
+                files: vec![FileChange {
+                    path: summary.into(),
+                    mode: crate::clients::git_mode::FILE.into(),
+                    content_b64: Some(base64::engine::general_purpose::STANDARD.encode(NOTED)),
+                }],
+            }],
+            ..Default::default()
+        };
+        t.put_blob(&key, &work).await.unwrap();
+        let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+        let sets = [
+            ("local_state", text("taken_over")),
+            ("local_checkpoint", text(&key)),
+        ];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        let ask = |branch: String, own: bool| PutKept {
+            team_id: TEAM.into(),
+            run_id: r.run.clone(),
+            key: key.clone(),
+            branch,
+            own,
+        };
+        let aside = format!("{branch}-half-done");
+        let read = |b: &str| r.git.lock().unwrap().read(b, summary);
+        // A teammate pushed another change of the same lines meanwhile: theirs
+        // stays, the work is still kept, and it can go beside it.
+        let clean = r
+            .git
+            .lock()
+            .unwrap()
+            .refs
+            .get(&format!("heads/{branch}"))
+            .cloned();
+        let theirs = "export const summary = () => \"theirs\";\n";
+        r.git
+            .lock()
+            .unwrap()
+            .somebody_writes(&branch, summary, theirs);
+        let clash = tick::put_kept(&r.state, &ask(branch.clone(), true)).await;
+        assert_ne!(clash, Ok(true), "{}", r.story());
+        assert_eq!(read(&branch).as_deref(), Some(theirs));
+        assert_eq!(r.row()["local_checkpoint"], json!(key), "still kept");
+        assert_eq!(
+            tick::put_kept(&r.state, &ask(aside.clone(), false)).await,
+            Ok(true)
+        );
+        assert_eq!(read(&aside).as_deref(), Some(NOTED));
+        assert_eq!(r.row()["local_checkpoint"], json!(key), "still kept");
+        // Without that change it goes on the run's own.
+        {
+            let mut g = r.git.lock().unwrap();
+            let name = format!("heads/{branch}");
+            match clean {
+                Some(at) => g.refs.insert(name, at),
+                None => g.refs.remove(&name),
+            };
+        }
+        assert_eq!(
+            tick::put_kept(&r.state, &ask(branch.clone(), true)).await,
+            Ok(true)
+        );
+        assert_eq!(read(&branch).as_deref(), Some(NOTED));
+        assert_eq!(r.row()["local_checkpoint"], json!(""), "{}", r.story());
+        assert_eq!(r.row()["local_state"], json!("taken_over"));
+
+        // Nothing is kept any more, or the run went on: nothing is written.
+        assert_eq!(
+            tick::put_kept(&r.state, &ask(branch.clone(), true)).await,
+            Ok(false)
+        );
+        let sets = [
+            ("local_state", text("running")),
+            ("local_checkpoint", text(&key)),
+        ];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        assert_eq!(
+            tick::put_kept(&r.state, &ask(branch.clone(), true)).await,
+            Ok(false)
+        );
+    });
+}
+
+impl Replay {
+    /// The run as if its person had started it from their tickets, given
+    /// back by its branch: nothing was planned, here or on a machine.
+    async fn persons_own_given_back(&mut self) -> String {
+        let branch = self.given_back_by_branch(NOTED).await;
+        let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+        let started = common::local_runs::route::FIELD_PERSON_STARTED;
+        let sets = [(started, text("USER#ana")), ("plan_on", text(""))];
+        self.tables().set_run(TEAM, &self.run, &sets).await.unwrap();
+        branch
+    }
+
+    /// When the run its person started counted, if it did.
+    fn counted(&self) -> Option<String> {
+        self.row()[common::local_runs::route::FIELD_PERSON_COUNTED]
+            .as_str()
+            .map(str::to_string)
+    }
+}
+
+/// A run its person started counts for the team's plan when CoderHelm goes
+/// on with it, once; one CoderHelm started counted then already.
+#[test]
+fn a_persons_own_run_counts_once_when_it_is_given_back() {
+    use crate::passes::{local_run::tick, plan_wake};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.persons_own_given_back().await;
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(r.counted(), None, "nothing of CoderHelm's ran yet");
+        let next = r.next();
+        assert!(plan_wake::uncounted(&r.state, TEAM, &r.run).await);
+        r.step(next).await;
+        let at = r.counted();
+        assert!(at.is_some(), "{}", r.whole_story());
+        // No step after it asks for a place in the plan again.
+        assert!(!plan_wake::uncounted(&r.state, TEAM, &r.run).await);
+        r.go_on().await;
+        assert_eq!(r.counted(), at, "{}", r.whole_story());
+    });
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.given_back_by_branch(NOTED).await;
+        tick::run(&r.state, r.given()).await.unwrap();
+        let next = r.next();
+        r.step(next).await;
+        assert_eq!(r.counted(), None, "it counted when it started");
+    });
+}
+
+impl Replay {
+    /// The hosted deployment with billing enforced, as the worker's start
+    /// sets it up, for the rest of this process (each test has its own).
+    async fn hosted(&self) {
+        use aws_sdk_secretsmanager::config::{retry::RetryConfig, Builder};
+        use aws_sdk_secretsmanager::config::{BehaviorVersion, Region};
+        std::env::set_var("DEPLOYMENT_KIND", "hosted");
+        std::env::set_var("BILLING_TABLE_NAME", "billing");
+        // Nothing answers there: no Stripe config, which no gate reads.
+        let secrets = Builder::new()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .endpoint_url("http://127.0.0.1:9")
+            .retry_config(RetryConfig::disabled())
+            .build();
+        common::billing::init(
+            self.state.dynamo.clone(),
+            self.state.sqs.clone(),
+            &aws_sdk_secretsmanager::Client::from_conf(secrets),
+            "none",
+            &self.state.config.analytics_table_name,
+            &self.state.config.ticket_queue_url,
+            reqwest::Client::new(),
+        )
+        .await;
+        common::billing::counter::install(
+            self.state.dynamo.clone(),
+            &self.state.config.analytics_table_name,
+        );
+        assert!(common::billing::gate::hosted());
+    }
+
+    /// How many runs a month the Free plan allows.
+    fn free_runs(&self, n: u64) {
+        use common::billing::types::{FLAGS_PK, FLAGS_SK};
+        self.aws.store.put(
+            "billing",
+            &[
+                ("pk", json!(FLAGS_PK)),
+                ("sk", json!(FLAGS_SK)),
+                ("enforced", json!(true)),
+                ("free_runs", json!(n)),
+            ],
+        );
+    }
+
+    /// The runs counted for the team this month.
+    fn runs_counted(&self) -> Value {
+        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        let rows = self.aws.store.rows("analytics");
+        let row = rows
+            .iter()
+            .find(|r| r["team_id"] == json!(TEAM) && r["period"] == json!(month));
+        row.map(|r| r[common::billing::usage::RUNS_FIELD].clone())
+            .unwrap_or(Value::Null)
+    }
+}
+
+/// Given back when the plan has no runs left: it waits, uncounted, with the
+/// person's work on its branch. Once the plan has room it is woken, goes on
+/// and has counted once.
+#[test]
+fn a_run_given_back_waits_for_the_plan_and_counts_once() {
+    use crate::passes::{local_run::tick, plan_wake};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.persons_own_given_back().await;
+        r.free_runs(1);
+        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        r.aws.store.put(
+            "analytics",
+            &[
+                ("team_id", json!(TEAM)),
+                ("period", json!(month)),
+                (common::billing::usage::RUNS_FIELD, json!(1)),
+            ],
+        );
+        r.hosted().await;
+        let asked = r.steps().len();
+        tick::run(&r.state, r.given()).await.unwrap();
+        r.go_on().await;
+        let row = r.row();
+        assert_eq!(row["status"], json!("needs_input"), "{}", r.whole_story());
+        let waits = row["waiting_on"].to_string();
+        assert!(waits.contains("plan_limit"), "{waits}");
+        assert_eq!(r.steps().len(), asked, "{}", r.whole_story());
+        assert_eq!((r.runs_counted(), r.counted()), (json!(1), None));
+        // Still no room: a wake leaves it as it is.
+        assert_eq!(plan_wake::wake_team(&r.state, TEAM, None).await, 0);
+        assert_eq!(r.runs_counted(), json!(1));
+
+        r.free_runs(5);
+        assert_eq!(plan_wake::wake_team(&r.state, TEAM, None).await, 1);
+        let next = r.next();
+        r.step(next).await;
+        assert!(r.steps().len() > asked, "{}", r.whole_story());
+        assert!(r.counted().is_some(), "{}", r.whole_story());
+        assert_eq!(r.runs_counted(), json!(2), "{}", r.whole_story());
+        let text = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(text.as_deref(), Some(NOTED), "{}", r.whole_story());
+    });
+}
+
+/// Given back while the team's tokens are used up: the run is the cloud's
+/// again, so no model is asked, it says why, and the person's work stays on
+/// its branch. Once there is room, the same message goes on from there.
+#[test]
+fn a_run_given_back_at_the_token_limit_spends_nothing() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let branch = r.persons_own_given_back().await;
+        let limit = |r: &Replay, max: u64| {
+            let row = [
+                ("pk", json!(TEAM)),
+                ("sk", json!(common::token_limits::SETTINGS_SK)),
+                (common::token_limits::MAX_NEW_TOKENS, json!(max)),
+            ];
+            r.aws.store.put("settings", &row);
+        };
+        limit(&r, 1000);
+        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        r.aws.store.put(
+            "analytics",
+            &[
+                ("team_id", json!(TEAM)),
+                ("period", json!(month)),
+                ("total_tokens_in", json!(5000)),
+            ],
+        );
+        let (asked, jobs) = (r.steps().len(), r.sandbox_jobs());
+        // The message comes again until the run goes on.
+        let e = tick::run(&r.state, r.given()).await.unwrap_err();
+        assert!(e.to_string().contains("limit exceeded"), "{e}");
+        r.go_on().await;
+        assert_eq!(r.steps().len(), asked, "{}", r.whole_story());
+        assert_eq!(r.sandbox_jobs(), jobs, "{}", r.whole_story());
+        let story = r.whole_story();
+        assert!(story.contains("It tries again by itself"), "{story}");
+        let kept = |r: &Replay| r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept(&r).as_deref(), Some(NOTED), "{story}");
+        assert_eq!(r.row()["local_given_branch"], json!(branch), "{story}");
+
+        limit(&r, 1_000_000);
+        // As when the last try is long over.
+        let over = aws_sdk_dynamodb::types::AttributeValue::N("0".into());
+        let sets = [(common::local_runs::given::START_AT, over)];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        tick::run(&r.state, r.given()).await.unwrap();
+        let next = r.next();
+        r.step(next).await;
+        assert!(r.steps().len() > asked, "{}", r.whole_story());
+        assert_eq!(kept(&r).as_deref(), Some(NOTED), "{}", r.whole_story());
+    });
+}
+
 /// Taken over again before the message came: the run stays with its person.
 #[test]
 fn a_run_taken_over_again_is_not_started() {
@@ -2091,6 +2545,7 @@ fn a_run_never_moves_with_the_machines_checks() {
         let moves = || common::local_runs::TickMessage {
             tick: common::local_runs::Tick::ToCloud {
                 reason: RouteReason::RunnerNotReady.as_str().into(),
+                epoch: None,
             },
             ..r.given()
         };
@@ -2121,6 +2576,7 @@ fn a_run_handed_back_as_it_is_moves_in_one_write() {
         let moves = common::local_runs::TickMessage {
             tick: common::local_runs::Tick::ToCloud {
                 reason: RouteReason::HandedBack.as_str().into(),
+                epoch: None,
             },
             ..r.given()
         };
@@ -2210,6 +2666,7 @@ fn a_fix_round_that_waited_goes_to_the_cloud_with_its_message() {
             let moves = || common::local_runs::TickMessage {
                 tick: common::local_runs::Tick::ToCloud {
                     reason: RouteReason::RunnerNotReady.as_str().into(),
+                    epoch: None,
                 },
                 ..r.given()
             };
@@ -2297,6 +2754,19 @@ impl Replay {
         common::local_runs::TickMessage {
             tick: common::local_runs::Tick::ToCloud {
                 reason: RouteReason::RunnerNotReady.as_str().into(),
+                epoch: None,
+            },
+            ..self.given()
+        }
+    }
+
+    /// The move as somebody asked for it who read the run at `epoch`.
+    fn moves_at(&self, epoch: u64) -> common::local_runs::TickMessage {
+        common::local_runs::TickMessage {
+            round: 2,
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::AssigneeOfflineWaited.as_str().into(),
+                epoch: Some(epoch),
             },
             ..self.given()
         }
@@ -2446,6 +2916,52 @@ fn two_moves_at_once_land_finished_work_once() {
     });
 }
 
+/// The same move asked for twice, by two presses of one button: the finished
+/// work lands once, and nothing is coded in the cloud.
+#[test]
+fn a_move_asked_for_twice_lands_finished_work_once() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::Tick;
+    deep(|| async {
+        for kind in [RoundKind::Initial, RoundKind::CiFix] {
+            let mut r = Replay::new().await;
+            let look = r.sleeps_over_the_checks_of(kind).await;
+            let Tick::Check { epoch } = look.tick else {
+                panic!("{look:?}")
+            };
+            let asked = r.moves_at(epoch);
+            for _ in 0..2 {
+                tick::run(&r.state, asked.clone()).await.unwrap();
+                r.only_lands(kind).await;
+            }
+            // The run's own look comes after them.
+            tick::run(&r.state, look).await.unwrap();
+            r.only_lands(kind).await;
+        }
+    });
+}
+
+/// A machine took the round after the move was asked for: it goes on there.
+#[test]
+fn a_move_asked_for_before_a_machine_took_the_round_leaves_it_there() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::Tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let look = r.sleeps_over_the_checks().await;
+        let Tick::Check { epoch } = look.tick else {
+            panic!("{look:?}")
+        };
+        let before = r.row();
+        tick::run(&r.state, r.moves_at(epoch - 1)).await.unwrap();
+        assert_eq!(r.row(), before);
+        assert_eq!(r.aws.store.sent().len(), r.taken, "{}", r.whole_story());
+        let key = Tables::blob_key(TEAM, &r.run, 2, "first-landing");
+        let first: Option<LandMessage> = r.tables().blob(&key).await.unwrap();
+        assert!(first.is_some(), "the finished work still waits");
+    });
+}
+
 /// The worker went away right after it took finished work back: the same look
 /// comes again and finishes the move, and once more it finds nothing to do.
 #[test]
@@ -2460,11 +2976,17 @@ fn a_look_that_comes_again_lands_the_work_it_took_back() {
                 panic!("{look:?}")
             };
             let now = chrono::Utc::now().timestamp();
-            let holder = "cloud:check-there:gone";
             let sets = [("local_state", text("checking"))];
             let t = r.tables();
-            let took = t.take_over(TEAM, &r.run, epoch, holder, now, &sets).await;
-            assert_eq!(took.unwrap(), Write::Done);
+            // Twice: the first one that came again went away there too.
+            for (n, holder) in ["cloud:check-there:one", "cloud:check-there:two"]
+                .into_iter()
+                .enumerate()
+            {
+                let seen = epoch + n as u64;
+                let took = t.take_over(TEAM, &r.run, seen, holder, now, &sets).await;
+                assert_eq!(took.unwrap(), Write::Done);
+            }
             t.delete_work(TEAM, ANA, &r.run).await.unwrap();
             for _ in 0..2 {
                 tick::run(&r.state, look.clone()).await.unwrap();
@@ -3236,6 +3758,66 @@ fn cleanups_leave_what_a_person_has() {
     });
 }
 
+/// Work that is given up takes its branch with it, but never a person's: not
+/// their commits, and not a branch of a run they took over, whose changes may
+/// have landed as CoderHelm's.
+#[test]
+fn a_given_up_branch_stays_with_a_persons_work_on_it() {
+    use crate::passes::pr_holder::drop_branch;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let theirs = r.given_back_by_branch(NOTED).await;
+        let on = [
+            ("team_repo", text(&format!("{TEAM}#fernway/shop"))),
+            (
+                "pr_number",
+                aws_sdk_dynamodb::types::AttributeValue::N("1".into()),
+            ),
+            ("local_state", text("")),
+            (common::local_runs::given::BRANCH, text("")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &on).await.unwrap();
+        let gh = crate::clients::github::GitHubClient::new(
+            &r.state.secrets.github_app_id,
+            &r.state.secrets.github_private_key,
+            4242,
+            &r.state.http,
+        )
+        .unwrap();
+        let drop = |branch: &'static str| {
+            let (state, gh) = (&r.state, &gh);
+            drop_branch(state, gh, TEAM, ("fernway", "shop", 1), (branch, "main"))
+        };
+        let there = |b: &str| {
+            r.git
+                .lock()
+                .unwrap()
+                .read(b, "src/cart/summary.ts")
+                .is_some()
+        };
+        let theirs: &'static str = Box::leak(theirs.into_boxed_str());
+        let why = drop(theirs).await.unwrap_err();
+        assert!(why.contains("commits CoderHelm didn't make"), "{why}");
+        assert!(there(theirs));
+        // One with nothing past its base.
+        const OWN: &str = "coderhelm/gift-note-old";
+        gh.create_branch("fernway", "shop", OWN, "main")
+            .await
+            .unwrap();
+        let taken = |by: &str| [("local_taken_over_by", text(by))];
+        r.tables()
+            .set_run(TEAM, &r.run, &taken("USER#ana"))
+            .await
+            .unwrap();
+        let why = drop(OWN).await.unwrap_err();
+        assert!(why.contains("took a run of it over"), "{why}");
+        assert!(there(OWN));
+        r.tables().set_run(TEAM, &r.run, &taken("")).await.unwrap();
+        drop(OWN).await.unwrap();
+        assert!(!there(OWN));
+    });
+}
+
 /// A run whose person left commits on its branch ended, and the ticket
 /// starts again without naming that run: after an answer, or a Retry of a
 /// run whose plan failed. `before` changes what the new run finds.
@@ -3396,6 +3978,59 @@ fn a_run_taken_over_while_another_starts_keeps_the_ticket() {
         let holds = r.aws.store.rows("teams");
         let holds = holds.iter().find(|t| t["run_id"] == json!(earlier));
         assert!(holds.is_some(), "the ticket isn't theirs");
+    });
+}
+
+/// The same at every moment before that: they take it over just before each
+/// thing the new run writes, until it has ended the earlier run's wait. One
+/// of those moments is after it looked who has the ticket and before it has
+/// written that the ticket is its own.
+#[test]
+fn a_run_taken_over_just_before_another_holds_the_ticket_keeps_it() {
+    deep(|| async {
+        for n in 0.. {
+            let (r, _) = starts_again(|_, _| {}).await;
+            let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+            let earlier = earlier.as_str().unwrap();
+            let row = || {
+                let rows = r.aws.store.rows("runs");
+                rows.into_iter().find(|x| x["run_id"] == *earlier).unwrap()
+            };
+            let waits = [("status", text("needs_input"))];
+            r.tables().set_run(TEAM, earlier, &waits).await.unwrap();
+            let mut held = r.aws.store.stop_put(&r.run);
+            let taken = async {
+                for _ in 0..n {
+                    held.came.notified().await;
+                    let next = r.aws.store.stop_put(&r.run);
+                    held.go.notify_one();
+                    held = next;
+                }
+                held.came.notified().await;
+                let waits = row()["status"] == "needs_input";
+                if waits {
+                    let taken = [("local_state", text("taken_over"))];
+                    r.tables().set_run(TEAM, earlier, &taken).await.unwrap();
+                }
+                held.go.notify_one();
+                waits
+            };
+            let mut step = Box::pin(r.step(r.ticket(Some(ANA))));
+            let theirs = tokio::select! {
+                waits = taken => waits,
+                _ = &mut step => false,
+            };
+            if !theirs {
+                assert!(n >= 2, "{n}: it never wrote that it holds the ticket");
+                return;
+            }
+            step.await;
+            assert_eq!(r.row(), Value::Null, "{n}: a run started beside them");
+            assert_eq!(row()["status"], json!("needs_input"), "{n}: {:#}", row());
+            let holds = r.aws.store.rows("teams");
+            let holds = holds.iter().find(|t| t["run_id"] == *earlier);
+            assert!(holds.is_some(), "{n}: the ticket isn't theirs");
+        }
     });
 }
 
@@ -3581,7 +4216,9 @@ async fn repeats_42(asks: &[&str]) -> (Replay, crate::clients::github::GitHubCli
         unresolved: asks.iter().map(|f| f.to_string()).collect(),
         ..Default::default()
     };
-    let body = "## Summary\n\nThe gift note.".to_string();
+    // With a lead, the description is laid out when it is saved.
+    let (start, end) = (common::pr_facts::LEAD_START, common::pr_facts::LEAD_END);
+    let body = format!("{start}\nThe gift note in the cart.\n{end}");
     {
         let mut g = r.git.lock().unwrap();
         g.somebody_writes("coderhelm/shop-42", "src/cart/summary.ts", NOTED);
@@ -3625,7 +4262,8 @@ fn pull_42(state: &str, merged: bool, branch: &str) -> Option<Value> {
 fn a_hold_ends_with_the_pull_request_it_waits_for() {
     use crate::passes::stack;
     deep(|| async {
-        let line = "#42 was closed without merging; its commits are still in this pull request.";
+        let line =
+            "Pull request #42 was closed without merging; its commits are still in this one.";
         for merged in [true, false] {
             let (r, gh) = repeats_42(&[]).await;
             for waits in [
@@ -3640,7 +4278,7 @@ fn a_hold_ends_with_the_pull_request_it_waits_for() {
             r.git.lock().unwrap().other = pull_42("closed", merged, "bo/labels");
             let body = decided(&r, &gh).await;
             assert_eq!(stack::hold(&body), None, "{merged}: {body}");
-            assert!(body.contains("The gift note."), "{body}");
+            assert!(body.contains("The gift note in the cart."), "{body}");
             assert_eq!(body.contains(line), !merged, "{body}");
             assert!(!body.contains("## Repeats"), "{body}");
         }
@@ -3750,6 +4388,212 @@ fn a_run_that_went_on_meanwhile_is_not_failed() {
             assert!(r.git.lock().unwrap().said.is_empty(), "the ticket was told");
         });
     }
+}
+
+/// Cancelled between the look at the ticket's runs and the write that starts
+/// it: it stays cancelled.
+#[test]
+fn a_run_cancelled_while_it_starts_stays_cancelled() {
+    deep(|| async {
+        let (r, _) = starts_again(|_, _| {}).await;
+        let earlier = r.aws.store.rows("runs")[0]["run_id"].clone();
+        let waits = [("status", text("needs_input"))];
+        let set = r.tables();
+        set.set_run(TEAM, earlier.as_str().unwrap(), &waits)
+            .await
+            .unwrap();
+        queued(&r, "Its text");
+        let held = r.aws.store.stop_update(&r.run);
+        let cancelled = async {
+            held.came.notified().await;
+            let now = [("status", text("cancelled"))];
+            r.tables().set_run(TEAM, &r.run, &now).await.unwrap();
+            held.go.notify_one();
+        };
+        tokio::join!(r.step(r.ticket(None)), cancelled);
+        assert_eq!(r.row()["status"], json!("cancelled"), "{}", r.whole_story());
+        assert_eq!(r.row()["ticket_body"], json!("Its text"));
+        assert!(r.steps().is_empty(), "it worked: {}", r.whole_story());
+    });
+}
+
+/// The write that starts a run is done but its answer is lost, so it is sent
+/// again: the run goes on.
+#[test]
+fn a_start_whose_answer_was_lost_goes_on() {
+    deep(|| async {
+        let (r, branch) = starts_again(|_, _| {}).await;
+        queued(&r, "Its text");
+        r.aws.store.lose_answer("running");
+        r.step(r.ticket(Some(ANA))).await;
+        assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
+    });
+}
+
+/// A run that can't start and whose end can't be kept stays as it is, and
+/// its message comes again: nothing else looks at a queued run.
+#[test]
+fn an_end_that_cannot_be_kept_comes_again() {
+    for read in [false, true] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            queued(&r, "Its text");
+            let last = waited(&r, issue(&r)).await;
+            let mut was = "queued";
+            if read {
+                // Its record isn't queued any more, and can't be read.
+                was = "cancelled";
+                let now = [("status", text(was))];
+                r.tables().set_run(TEAM, &r.run, &now).await.unwrap();
+                r.aws.store.fail_reads("runs", TEAM);
+            } else {
+                r.aws.store.fail_items("runs");
+            }
+            let (run, git) = (r.run.clone(), r.git.clone());
+            let (done, aws) = r.delivered(&WorkerMessage::Ticket(last)).await;
+            assert!(!done, "{was}: the message was dropped");
+            let rows = aws.store.rows("runs");
+            let row = rows.iter().find(|x| x["run_id"] == json!(run)).unwrap();
+            assert_eq!(row["status"], json!(was));
+            assert!(git.lock().unwrap().said.is_empty(), "the ticket was told");
+        });
+    }
+}
+
+/// A queued run whose ticket another run has ends with a sentence and a link
+/// to that one, whether CoderHelm or a person works there.
+#[test]
+fn a_queued_run_ends_when_another_has_its_ticket() {
+    for (status, local) in [("running", ""), ("needs_input", "taken_over")] {
+        deep(move || async move {
+            let (r, _) = starts_again(|_, _| {}).await;
+            let other = r.aws.store.rows("runs")[0]["run_id"].clone();
+            let other = other.as_str().unwrap();
+            let at = chrono::Utc::now().to_rfc3339();
+            let on = [
+                ("status", text(status)),
+                ("local_state", text(local)),
+                ("updated_at", text(&at)),
+            ];
+            r.tables().set_run(TEAM, other, &on).await.unwrap();
+            queued(&r, "Its text");
+            let fields = [("ticket_id", text("SHOP-42"))];
+            r.tables().set_run(TEAM, &r.run, &fields).await.unwrap();
+            r.step(r.ticket(None)).await;
+            let row = r.row();
+            assert_eq!(row["status"], json!("retried"), "{}", r.whole_story());
+            assert_eq!(row["retried_as"], json!(other));
+            let notes = row["progress_notes"].to_string();
+            assert!(notes.contains("This run didn't start"), "{notes}");
+            assert!(
+                notes.contains(&format!("/runs/detail?id={other}\"")),
+                "{notes}"
+            );
+        });
+    }
+}
+
+/// Another run in the runs table: `status`, changed just now.
+fn beside(r: &Replay, id: &str, ticket: &str, repo: &str, status: &str) {
+    let at = chrono::Utc::now().to_rfc3339();
+    let row = [
+        ("team_id", json!(TEAM)),
+        ("run_id", json!(id)),
+        ("ticket_id", json!(ticket)),
+        ("ticket_source", json!("github")),
+        ("repo", json!(repo)),
+        ("status", json!(status)),
+        ("updated_at", json!(at)),
+    ];
+    r.aws.store.put_new("runs", &row);
+}
+
+/// The same number in another repository is another issue: its run doesn't
+/// end this one.
+#[test]
+fn an_issue_of_another_repository_is_another_ticket() {
+    for (repo, ends) in [("fernway/mail", false), ("Fernway/Shop", true)] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            beside(&r, "01HZX3M5Q8R2T4V6W7Y9A1B2C3", "GH-7", repo, "running");
+            queued(&r, "Its text");
+            r.step(issue(&r)).await;
+            let ended = r.row()["status"] == json!("retried");
+            assert_eq!(ended, ends, "{repo}: {}", r.whole_story());
+        });
+    }
+}
+
+/// Of two runs of a ticket that haven't started, only the later one gives
+/// way.
+#[test]
+fn two_queued_runs_never_end_each_other() {
+    let (earlier, later) = ("01HZX3M5Q8R2T4V6W7Y9A1B2C3", "7ZZZZZZZZZZZZZZZZZZZZZZZZZ");
+    for (other, ends) in [(earlier, true), (later, false)] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            beside(&r, other, "GH-7", "fernway/shop", "queued");
+            queued(&r, "Its text");
+            r.step(issue(&r)).await;
+            let ended = r.row()["status"] == json!("retried");
+            assert_eq!(ended, ends, "{other}: {}", r.whole_story());
+        });
+    }
+}
+
+/// The message of a run whose sender writes its record arrived before that
+/// record: it comes again, and then the record ends. One without a record is
+/// done with.
+#[test]
+fn a_message_before_its_record_comes_again() {
+    for recorded in [true, false] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            let other = "01HZX3M5Q8R2T4V6W7Y9A1B2C3";
+            beside(&r, other, "GH-7", "fernway/shop", "running");
+            let m = TicketMessage {
+                recorded,
+                ..issue(&r)
+            };
+            let (done, _) = r.delivered(&WorkerMessage::Ticket(m)).await;
+            assert_eq!(done, !recorded);
+        });
+    }
+}
+
+/// Its record is there a moment after the message: it ends at once.
+#[test]
+fn a_record_that_comes_a_moment_later_ends_at_once() {
+    deep(|| async {
+        let r = Replay::new().await;
+        let other = "01HZX3M5Q8R2T4V6W7Y9A1B2C3";
+        beside(&r, other, "GH-7", "fernway/shop", "running");
+        let m = TicketMessage {
+            recorded: true,
+            ..issue(&r)
+        };
+        let run = r.run.clone();
+        let held = r.aws.store.stop_update("retried");
+        let store = r.aws.store.clone();
+        let written = async {
+            // The first try finds no record; it is written right after.
+            held.came.notified().await;
+            held.go.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let row = [
+                ("team_id", json!(TEAM)),
+                ("run_id", json!(run)),
+                ("status", json!("queued")),
+            ];
+            store.put_new("runs", &row);
+        };
+        let m = WorkerMessage::Ticket(m);
+        let ((done, aws), ()) = tokio::join!(r.delivered(&m), written);
+        assert!(done, "it waits for the queue");
+        let rows = aws.store.rows("runs");
+        let row = rows.iter().find(|x| x["run_id"] == json!(run)).unwrap();
+        assert_eq!(row["status"], json!("retried"), "{row}");
+    });
 }
 
 /// The person's run is under another id of the same ticket, so only the

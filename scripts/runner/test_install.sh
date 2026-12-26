@@ -149,7 +149,7 @@ new_case() {
 # PATH it starts with is $RUN_PATH when set.
 run() {
   set +e
-  env -i HOME="$CASE/home" TMPDIR="$CASE/tmp" PATH="${RUN_PATH:-$STUBS:$TOOLS}" SHELL=/bin/zsh FAKE="$FAKE" \
+  env -i HOME="$CASE/home" TMPDIR="$CASE/tmp" PATH="${RUN_PATH:-$STUBS:$TOOLS}" SHELL=/bin/zsh FAKE="$FAKE" CODERHELM_LINK_DIRS="" \
     FAKE_OS="${OS:-Darwin}" FAKE_ARCH="${ARCH:-arm64}" FAKE_UID="${UID_:-501}" COSIGN_RC="${COSIGN_RC:-0}" \
     sh "$SCRIPT" "$@" > "$CASE/out" 2>&1 < /dev/null
   RC=$?
@@ -439,7 +439,7 @@ fi
 # shellcheck disable=SC2016 # the parent shell's own command line
 same_terminal() {
   set +e
-  env -i HOME="$CASE/home" TMPDIR="$CASE/tmp" PATH="$1" SHELL=/bin/zsh FAKE="$FAKE" \
+  env -i HOME="$CASE/home" TMPDIR="$CASE/tmp" PATH="$1" SHELL=/bin/zsh FAKE="$FAKE" CODERHELM_LINK_DIRS="" \
     FAKE_OS=Darwin FAKE_ARCH=arm64 FAKE_UID=501 COSIGN_RC=0 SCRIPT="$SCRIPT" \
     sh -c 'cat "$SCRIPT" | sh -s -- --version 1.2.0 --no-setup && coderhelm --version' > "$CASE/out" 2>&1 < /dev/null
   RC=$?

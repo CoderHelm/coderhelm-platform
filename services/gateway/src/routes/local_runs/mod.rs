@@ -26,7 +26,7 @@ pub mod data;
 #[cfg(test)]
 mod data_tests;
 #[cfg(test)]
-mod e2e;
+pub(super) mod e2e;
 pub mod evidence;
 #[cfg(test)]
 mod evidence_tests;
@@ -36,6 +36,7 @@ pub mod handed;
 mod handed_tests;
 #[cfg(test)]
 mod jira_rows_tests;
+mod kept;
 pub mod mcp;
 pub mod move_run;
 #[cfg(test)]
@@ -65,6 +66,9 @@ mod steer_tests;
 mod team_work_tests;
 #[cfg(test)]
 mod tests;
+pub mod tickets;
+#[cfg(test)]
+mod tickets_tests;
 pub mod token;
 #[cfg(test)]
 mod voyage_context_tests;
@@ -117,6 +121,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/runner/runs/:run_id/cancel", "steer::cancel"),
     ("POST", "/runner/runs/:run_id/retry", "steer::retry"),
     ("POST", "/runner/start", "steer::start"),
+    ("GET", "/runner/tickets", "tickets::list"),
+    ("POST", "/runner/tickets/start", "tickets::start"),
     (
         "GET",
         "/runner/runs/:run_id/conversation",
@@ -481,6 +487,19 @@ pub async fn send_to_cloud(
     round: u32,
     reason: &str,
 ) -> Result<(), String> {
+    send_to_cloud_at(state, team, run, round, reason, None).await
+}
+
+/// The same for the run as it was read at `epoch`: asked for twice, or after
+/// a machine took it, it moves nothing more.
+pub async fn send_to_cloud_at(
+    state: &AppState,
+    team: &str,
+    run: &str,
+    round: u32,
+    reason: &str,
+    epoch: Option<u64>,
+) -> Result<(), String> {
     to_worker(
         state,
         &common::messages::WorkerMessage::LocalTick(common::local_runs::TickMessage {
@@ -489,6 +508,7 @@ pub async fn send_to_cloud(
             round,
             tick: common::local_runs::Tick::ToCloud {
                 reason: reason.to_string(),
+                epoch,
             },
         }),
     )

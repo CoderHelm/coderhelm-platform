@@ -31,8 +31,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::{Extension, Json};
+use common::local_runs::check_again::Asked;
 use common::local_runs::store::{state_str, RunRecord, Tables, Write};
-use runner_api::machines::{Executor, LocalState};
+use runner_api::machines::{Executor, LocalState, RouteReason};
 use runner_api::{ErrorBody, ErrorCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -95,7 +96,7 @@ pub(super) async fn team_installation(state: &AppState, team: &str) -> Option<u6
 
 /// GitHub's answer to a GET: its status and body (JSON when it is JSON,
 /// else the text as a string).
-pub(super) async fn gh_get(
+pub(in crate::routes) async fn gh_get(
     state: &AppState,
     token: &str,
     path: &str,
@@ -939,6 +940,43 @@ pub const TAKEABLE: [&str; 5] = [
     common::run_status::NEEDS_INPUT,
 ];
 
+/// The run waits on the person who has it, as `wait` says and `head` in a few
+/// words. Only while the run hasn't ended.
+pub(super) async fn person_has_it(
+    state: &AppState,
+    team: &str,
+    run_id: &str,
+    head: &str,
+    wait: Option<common::run_wait::WaitingOn>,
+) -> Result<(), String> {
+    use common::run_wait::NeedsInput;
+    let wait = wait.ok_or("no words for what the run waits for")?;
+    let why = common::handback::HandBack::new(common::handback::HumanOnly::PersonAction, head)
+        .unwrap_or_else(|| {
+            common::handback::HandBack::of(common::handback::HumanOnly::PersonAction)
+        });
+    let q = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", s(team))
+        .key("run_id", s(run_id))
+        .update_expression("SET #s = :s, status_run_id = :sri, waiting_on = :wo, updated_at = :t")
+        .condition_expression("(#s = :p0 OR #s = :p1 OR #s = :p2 OR #s = :p3 OR #s = :p4)")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
+        .expression_attribute_values(":p0", s(TAKEABLE[0]))
+        .expression_attribute_values(":p1", s(TAKEABLE[1]))
+        .expression_attribute_values(":p2", s(TAKEABLE[2]))
+        .expression_attribute_values(":p3", s(TAKEABLE[3]))
+        .expression_attribute_values(":p4", s(TAKEABLE[4]));
+    q.needs_input(run_id, &wait, &why)
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())
+}
+
 /// `POST /api/runs/{run_id}/local/takeover`.
 #[utoipa::path(post, path = "/api/runs/{run_id}/local/takeover", tag = "Local runs",
     params(("run_id" = String, Path)),
@@ -957,6 +995,45 @@ pub async fn takeover(
     takeover_as(&state, &claims, &run_id, On::default()).await
 }
 
+const BEING_CHECKED: &str = "Your machine finished this round, and CoderHelm is checking its work before it goes on the branch. Take the run over once that's done.";
+
+/// The same while its machine is asked to check that work once more, until
+/// when, and how to end the wait.
+fn asked_words(asked: Asked, now: i64) -> String {
+    let Asked::Until(due) = asked else {
+        return "Your machine finished this round and didn't check once more what goes on the branch, so CoderHelm checks it now. Take the run over once that's done.".into();
+    };
+    let left = match (due - now + 59) / 60 {
+        ..=1 => "a minute".to_string(),
+        m @ ..=89 => format!("{m} minutes"),
+        m => format!("{} hours", (m + 30) / 60),
+    };
+    format!("Your machine finished this round and is asked to check once more what goes on the branch. CoderHelm waits up to {left} for it. To not wait, choose \"Run in cloud now\" on the run page. Take the run over once the check is done.")
+}
+
+/// Why a run that [`cant_take`] allows can't be taken over yet, for a list:
+/// the takeover reads the same. Not when the machine's time is over: only
+/// asking for the takeover sends that work on, so a list has to offer it.
+pub(super) async fn not_yet(t: &Tables, team: &str, rec: &RunRecord) -> Option<String> {
+    // Its machine has the work.
+    if rec.lease.holder.starts_with("local:") {
+        return None;
+    }
+    let at = now();
+    let read = async {
+        let waiting = t.work(team, &rec.person, &rec.run_id).await?;
+        t.check_asked(team, rec, waiting.as_ref(), at).await
+    };
+    match read.await {
+        Ok(None | Some(Asked::Late)) => None,
+        Ok(Some(asked)) => Some(asked_words(asked, at)),
+        Err(e) => {
+            tracing::warn!(run_id = %rec.run_id, error = %e, "Finished work not read for a list");
+            None
+        }
+    }
+}
+
 /// Why a run on the person's machine can't be taken over yet: CoderHelm
 /// checks the machine's work now.
 pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
@@ -968,7 +1045,7 @@ pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
         Some(LocalState::Uploading) | Some(LocalState::Checking)
     ) && !rec.lease.holder.starts_with("local:")
     {
-        return Some("Your machine finished this round, and CoderHelm is checking its work before it goes on the branch. Take the run over once that's done.");
+        return Some(BEING_CHECKED);
     }
     // The work is on its branch and a step in the cloud checks it now: two
     // would work on the run at once.
@@ -978,6 +1055,34 @@ pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
     None
 }
 
+/// Why `me` can't take CoderHelm's run over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CantTake {
+    /// It is somebody else's.
+    NotTheirs,
+    /// It is over, or waits for something no person can do for it.
+    Over,
+    /// It is in CoderHelm's cloud.
+    Cloud,
+    /// Not yet ([`being_checked`]).
+    Checked(&'static str),
+}
+
+/// The one rule for taking over a run nobody has: [`takeover_as`] decides by
+/// it, and a list offers only what it allows. `None`: `me` can.
+pub(super) fn cant_take(rec: &RunRecord, assignee: &str, me: &str) -> Option<CantTake> {
+    if !is_theirs(rec, assignee, me) {
+        return Some(CantTake::NotTheirs);
+    }
+    if !TAKEABLE.contains(&rec.status.as_str()) {
+        return Some(CantTake::Over);
+    }
+    if rec.executor != Executor::Local {
+        return Some(CantTake::Cloud);
+    }
+    being_checked(rec).map(CantTake::Checked)
+}
+
 /// Where a takeover was asked for: nowhere for the run page or a session,
 /// else the person's machine, and whether it keeps a copy when no other
 /// does.
@@ -985,6 +1090,8 @@ pub(super) fn being_checked(rec: &RunRecord) -> Option<&'static str> {
 pub struct On<'a> {
     pub device: Option<&'a str>,
     pub keeps_copy: bool,
+    /// That copy is made from the run's branch, when its machine says.
+    pub from_branch: Option<bool>,
     /// The page's "Work on it in Claude Code": only while this device's
     /// lease holds the run, and it is asked to open Claude in the same
     /// write.
@@ -992,7 +1099,7 @@ pub struct On<'a> {
 }
 
 impl<'a> On<'a> {
-    fn copy(&self) -> Option<&'a str> {
+    pub(super) fn copy(&self) -> Option<&'a str> {
         self.device.filter(|_| self.keeps_copy)
     }
 }
@@ -1078,11 +1185,9 @@ async fn take_as_read(
             .cloned()
             .unwrap_or_default()
     };
-    if !is_theirs(
-        &rec,
-        &gs(common::local_runs::route::FIELD_ASSIGNEE),
-        &claims.sub,
-    ) {
+    let assignee = gs(common::local_runs::route::FIELD_ASSIGNEE);
+    let cant = cant_take(&rec, &assignee, &claims.sub);
+    if cant == Some(CantTake::NotTheirs) {
         return Ok(forbidden(
             "Only the person the run is assigned to can take it over.",
         ));
@@ -1092,7 +1197,7 @@ async fn take_as_read(
             return Ok(conflict("Someone else took this run over."));
         }
         if super::handed::over(&rec.status) {
-            return Ok(conflict("This run has ended. Its branch is yours to use."));
+            return Ok(conflict(super::handed::over_words(&rec.status)));
         }
         // Theirs since the press was read, without the page's ask in it.
         if on.open.is_some() {
@@ -1134,6 +1239,7 @@ async fn take_as_read(
                 Err(e) => return Ok(unavailable("Machine not read for a takeover", e)),
             },
         };
+        super::kept::before_a_copy(state, &team, &rec, &item, on).await;
         let (push_to, no_push) = super::by_branch::named(state, &team, &rec, &item, device).await;
         return Ok(ok(json!({
             "run_id": run_id,
@@ -1151,18 +1257,12 @@ async fn take_as_read(
             "message": "You already have this run.",
         })));
     }
-    if !TAKEABLE.contains(&rec.status.as_str()) {
-        return Ok(conflict(
-            "This run has ended; there is nothing to take over. Its branch is yours to use.",
-        ));
-    }
-    if rec.executor != Executor::Local {
-        return Ok(conflict(
-            "This run is in CoderHelm's cloud. Takeover is for a run on your machine; to finish a cloud run yourself, cancel it on its page, then pull its branch.",
-        ));
-    }
-    if let Some(why) = being_checked(&rec) {
-        return Ok(conflict(why));
+    if let Some(cant) = cant {
+        return Ok(conflict(match cant {
+            CantTake::Cloud => "This run is in CoderHelm's cloud. Takeover is for a run on your machine; to finish a cloud run yourself, cancel it on its page, then pull its branch.",
+            CantTake::Checked(why) => why,
+            CantTake::Over | CantTake::NotTheirs => "This run has ended; there is nothing to take over. Its branch is yours to use.",
+        }));
     }
     let at = now();
     let was_writing = writing_now(&rec, &claims.sub, at);
@@ -1201,6 +1301,8 @@ async fn take_as_read(
             s(&on.open.map(|_| rfc(at)).unwrap_or_default()),
         ),
         (super::handed::ASKED, s("")),
+        (common::local_runs::given::KEPT_TOLD, s("")),
+        (common::local_runs::given::KEPT_LEFT_OUT, s("")),
         // Theirs again before an earlier give-back went on.
         (common::local_runs::given::BRANCH, s("")),
     ];
@@ -1211,18 +1313,46 @@ async fn take_as_read(
     people.retain(|p| !p.is_empty());
     people.dedup();
     let mut works = Vec::new();
-    let mut round = None;
+    let mut waiting = None;
     for person in &people {
         match t.work_as_kept(&team, person, &run_id).await {
             Ok(Some((w, kept))) => {
-                round = round.or(Some((w.round, w.kind())));
+                waiting = waiting.or(Some(w));
                 works.push((*person, Some(kept)));
             }
             Ok(None) => works.push((*person, None)),
             Err(e) => return Ok(unavailable("Round not read for a takeover", e)),
         }
     }
+    let round = waiting.as_ref().map(|w| (w.round, w.kind()));
     let (number, kind) = round.unwrap_or((rec.round, rec.kind));
+    // The machine is asked to check its finished work once more, and hasn't
+    // taken that round: the work isn't on the branch, nor in a copy.
+    match t.check_asked(&team, &rec, waiting.as_ref(), at).await {
+        Ok(None) => {}
+        Ok(Some(asked)) => {
+            // Past its time nothing else may end the wait: its own look can
+            // be lost, or come to nothing once the run's epoch moved. Only
+            // for the run as it was read: a machine that takes it keeps it.
+            if asked == Asked::Late {
+                let why = RouteReason::AssigneeOfflineWaited.as_str();
+                if let Err(e) = super::send_to_cloud_at(
+                    state,
+                    &team,
+                    &run_id,
+                    number,
+                    why,
+                    Some(rec.lease.epoch),
+                )
+                .await
+                {
+                    return Ok(unavailable("Finished work not sent to its checks", e));
+                }
+            }
+            return Ok(conflict(&asked_words(asked, at)));
+        }
+        Err(e) => return Ok(unavailable("Finished work not read for a takeover", e)),
+    }
     let mut sets = sets.to_vec();
     if round.is_some() {
         sets.push(("local_round", AttributeValue::N(number.to_string())));
@@ -1240,34 +1370,16 @@ async fn take_as_read(
     (rec.round, rec.kind) = (number, kind);
     // The run waits on the person who took it over.
     let pr_url = gs("pr_url");
-    let wait = taken_wait(&who, &pr_url);
-    let why = common::handback::HandBack::new(
-        common::handback::HumanOnly::PersonAction,
+    let waits = person_has_it(
+        state,
+        &team,
+        &run_id,
         &format!("{who} took over"),
+        taken_wait(&who, &pr_url),
     )
-    .unwrap_or_else(|| common::handback::HandBack::of(common::handback::HumanOnly::PersonAction));
-    if let Some(wait) = wait {
-        use common::run_wait::NeedsInput;
-        let q = state
-            .dynamo
-            .update_item()
-            .table_name(&state.config.runs_table_name)
-            .key("team_id", s(&team))
-            .key("run_id", s(&run_id))
-            .update_expression(
-                "SET #s = :s, status_run_id = :sri, waiting_on = :wo, updated_at = :t",
-            )
-            .condition_expression("(#s = :p0 OR #s = :p1 OR #s = :p2 OR #s = :p3 OR #s = :p4)")
-            .expression_attribute_names("#s", "status")
-            .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
-            .expression_attribute_values(":p0", s(TAKEABLE[0]))
-            .expression_attribute_values(":p1", s(TAKEABLE[1]))
-            .expression_attribute_values(":p2", s(TAKEABLE[2]))
-            .expression_attribute_values(":p3", s(TAKEABLE[3]))
-            .expression_attribute_values(":p4", s(TAKEABLE[4]));
-        if let Err(e) = q.needs_input(&run_id, &wait, &why).send().await {
-            tracing::warn!(run_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "A taken-over run's wait wasn't written");
-        }
+    .await;
+    if let Err(e) = waits {
+        tracing::warn!(run_id, error = %e, "A taken-over run's wait wasn't written");
     }
     t.audit(
         &team,
@@ -1280,6 +1392,7 @@ async fn take_as_read(
     // The machine that keeps the copy now, not the one of an earlier round.
     let mut item = item.clone();
     item.insert("local_handed_device".into(), s(&copy_device));
+    super::kept::before_a_copy(state, &team, &rec, &item, on).await;
     let (push_to, no_push) = super::by_branch::named(state, &team, &rec, &item, device).await;
     Ok(ok(json!({
         "run_id": run_id,

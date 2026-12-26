@@ -349,20 +349,35 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
             "It stays with CoderHelm, which goes on planning.".into(),
         ));
     }
+    let repo = match entry.repo.as_str() {
+        "" => row.repo,
+        r => r.to_string(),
+    };
     if !runs_here {
         // The code comes from GitHub with the person's own sign-in: that is
         // tried first, so a run nobody can open isn't taken.
-        let repo = match entry.repo.as_str() {
-            "" => row.repo,
-            r => r.to_string(),
-        };
         if !repo.is_empty() {
             println!("Looking for the code of {repo}...");
             give::door(&home::user_home(), &repo, "main", true, false)
                 .map_err(|s| format!("{} Nothing was taken over.", s.why))?;
         }
     }
-    let a = match handover::take(api, dev, run_id, true) {
+    // Nothing a round left here: then the branch is all the copy has. What
+    // can't be looked at isn't said to be one or the other.
+    let from_branch = if runs_here {
+        Some(false)
+    } else if repo.is_empty() || !can_look() {
+        None
+    } else {
+        match handover::left_behind(run_id, &repo).first() {
+            None => Some(true),
+            Some(l) => (l.round == entry.round && l.round != 0).then_some(false),
+        }
+    };
+    if from_branch != Some(false) {
+        println!("Taking it over. This can take a few seconds...");
+    }
+    let mut a = match handover::take(api, dev, run_id, true, from_branch) {
         Ok(a) => a,
         // An older server says so to the person who has it already: a round
         // that is still stopping leaves its copy here.
@@ -409,6 +424,22 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
                 return Ok(Got::Later);
             }
             // It ended before it heard: there is no copy, its branch is.
+            // Said again, so that what the round saved is on it first.
+            Waited::Ended if handover::left_behind(run_id, &a.repo).is_empty() => {
+                println!("The round had ended. Getting what it saved can take a few seconds...");
+                match handover::take(api, dev, run_id, true, Some(true)) {
+                    Ok(now) => a = now,
+                    // The run is theirs already, and the branch is there.
+                    Err(e) if e.transient() => {}
+                    // An older server's word for "it is yours".
+                    Err(ApiError::Refused { body, .. })
+                        if !body.message.contains("already took") =>
+                    {
+                        return Err(style::clean(&body.message))
+                    }
+                    Err(_) => {}
+                }
+            }
             Waited::Ended => {}
         }
     } else if !a.copy_on.is_empty() && !copy_here {
@@ -430,6 +461,15 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
         println!("An earlier copy of it stays at {old}.");
     }
     Ok(Got::Copy(Box::new(h), news))
+}
+
+/// Whether the work folder can be looked at. One that isn't there yet has
+/// nothing in it.
+fn can_look() -> bool {
+    match std::fs::read_dir(home::work_dir()) {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Whether `copy` is one of this run's that is still there.
@@ -802,7 +842,7 @@ fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
     let (door, tip) = match give::door(&near, &a.repo, ask, true, false) {
         Ok(d) => d,
         // Nothing to compare with, and work of the run's is here.
-        Err(_) if !left.is_empty() => return Ok(mine(theirs_now(a, &left))),
+        Err(_) if !left.is_empty() => return Ok(mine(theirs_now(a, &left, round))),
         Err(s) => return Err(why(s)),
     };
     if at == ours && !has_ours {
@@ -823,7 +863,7 @@ fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
     let mut aside = false;
     for (i, l) in left.iter().enumerate() {
         if tip.as_ref().is_none_or(|t| give::holds(&l.worktree, t)) {
-            return Ok(mine(theirs_now(a, &left[i..])));
+            return Ok(mine(theirs_now(a, &left[i..], round)));
         }
         println!(
             "The run went on after an earlier copy here, which stays at {}.",
@@ -835,7 +875,10 @@ fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
     let folder = handover::free_folder(&a.run_id).ok_or("The work folder can't be read.")?;
     let wt = home::work_dir().join(&folder);
     git::add_worktree(&at, &wt, &format!("coderhelm/{folder}"), &base).map_err(failed)?;
-    let h = handover::keep(&a.run_id, &a.ticket, &a.repo, round, &base, &wt, "", false);
+    let how = Some(true);
+    let h = handover::keep_made(
+        how, &a.run_id, &a.ticket, &a.repo, round, &base, &wt, "", false,
+    );
     if aside {
         handover::forget_round(&a.run_id);
     }
@@ -844,11 +887,11 @@ fn copy_here_of(a: &TakeoverAnswer, round: u32) -> Result<Handed, String> {
 
 /// Makes the first of `left` the person's to work in; the older ones are
 /// kept beside it.
-fn theirs_now(a: &TakeoverAnswer, left: &[handover::Left]) -> Handed {
+fn theirs_now(a: &TakeoverAnswer, left: &[handover::Left], round: u32) -> Handed {
     for l in &left[1..] {
         handover::set_aside(&a.run_id, &a.ticket, &a.repo, l);
     }
-    handover::adopt(&a.run_id, &a.ticket, &a.repo, &left[0])
+    handover::adopt(&a.run_id, &a.ticket, &a.repo, &left[0], round)
 }
 
 // ── What Claude reads first ────────────────────────────────────────────
@@ -1036,7 +1079,7 @@ fn brief(
 }
 
 /// Writes the brief for `h` and answers where it is.
-fn write_brief(h: &Handed, from: From) -> Option<PathBuf> {
+pub(crate) fn write_brief(h: &Handed, from: From) -> Option<PathBuf> {
     let remote = crate::steer_cli::remote_of(&home::Config::load());
     let c = remote
         .as_ref()
@@ -1165,6 +1208,8 @@ fn attend(bin: &Path, h: &mut Handed, ask: &str, from: From) -> Result<Ended, St
         c.current_dir(&cwd)
             // Set by a Claude Code this terminal may itself be in.
             .env_remove("CLAUDECODE")
+            // Its tools may hand back this run, which this process holds.
+            .env(crate::my_mcp::OPEN_RUN, &h.run_id)
             .envs(env.iter().map(|(k, v)| (k, v)));
         if std::env::var_os("CLAUDE_CONFIG_DIR").is_none()
             && dir != home::user_home().join(".claude")

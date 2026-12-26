@@ -8,13 +8,14 @@
 //! its wait is checked again later. A check for an epoch that moved on is
 //! dropped: the claim that moved it scheduled its own.
 //!
-//! `ToCloud { reason }` moves the run at once. The cloud takes the lease
+//! `ToCloud` moves the run at once. The cloud takes the lease
 //! (the epoch moves on, so the machine is fenced out), picks up the
 //! round's last accepted checkpoint if there is one, and goes on as the
 //! same run from its plan, or runs the fix round itself.
 
 use common::local_runs::api::machines::{Executor, LocalState, Moment, RouteReason};
 use common::local_runs::api::run::RoundKind;
+use common::local_runs::given::PutKept;
 use common::local_runs::lease::cloud_holder;
 use common::local_runs::store::{action, state_str, RunRecord, Tables, Work, Write};
 use common::local_runs::{LandMessage, Tick, TickMessage};
@@ -143,9 +144,9 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
         Tick::GivenBack => {
             super::fix_route::release_or_later(state, &m.team_id, &m.run_id, rec.round).await;
         }
-        Tick::ToCloud { reason } => {
+        Tick::ToCloud { reason, epoch } => {
             if rec.executor == Executor::Local {
-                move_or_later(state, &m, reason_of(reason)).await;
+                move_or_later(state, &m, reason_of(reason), *epoch).await;
             }
         }
         Tick::Move => {
@@ -177,7 +178,7 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
             };
             // A move of it that stopped halfway goes on.
             if only_checks.is_some() && super::check_there::begun(&rec, *epoch) {
-                move_or_later(state, &m, RouteReason::AssigneeOfflineWaited).await;
+                move_or_later(state, &m, RouteReason::AssigneeOfflineWaited, None).await;
                 return Ok(());
             }
             let lapse = match only_checks {
@@ -190,7 +191,7 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
                     super::send_tick(state, &m, secs).await;
                 }
                 Due::Cloud(reason) => {
-                    move_or_later(state, &m, reason).await;
+                    move_or_later(state, &m, reason, None).await;
                 }
             }
         }
@@ -219,13 +220,19 @@ fn moves(team: &str, run_id: &str, round: u32, reason: RouteReason) -> TickMessa
         round,
         tick: Tick::ToCloud {
             reason: reason.as_str().into(),
+            epoch: None,
         },
     }
 }
 
 /// Moves the run, or has this tick come again when it couldn't be now.
-async fn move_or_later(state: &WorkerState, m: &TickMessage, reason: RouteReason) {
-    let moved = to_cloud(state, &m.team_id, &m.run_id, reason, None).await;
+async fn move_or_later(
+    state: &WorkerState,
+    m: &TickMessage,
+    reason: RouteReason,
+    epoch: Option<u64>,
+) {
+    let moved = to_cloud_at(state, &m.team_id, &m.run_id, reason, None, epoch).await;
     if let Went::Later { why, begun } = moved {
         let again = match begun {
             true => moves(&m.team_id, &m.run_id, m.round, reason),
@@ -346,6 +353,7 @@ async fn given_back(
 }
 
 const TAKEN: &str = "a person has the run";
+const WENT_ON: &str = "the run went on since";
 const NOT_SENT: &str = "the round couldn't be sent";
 
 /// A round on an open pull request.
@@ -372,6 +380,18 @@ pub(crate) async fn to_cloud(
     run_id: &str,
     reason: RouteReason,
     landing: Option<&LandMessage>,
+) -> Went {
+    to_cloud_at(state, team, run_id, reason, landing, None).await
+}
+
+/// The same. With `epoch`, only while the run is as it was read then.
+async fn to_cloud_at(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    reason: RouteReason,
+    landing: Option<&LandMessage>,
+    epoch: Option<u64>,
 ) -> Went {
     let t = tables(state);
     let not_now = |why: &str, begun: bool| Went::Later {
@@ -408,6 +428,15 @@ pub(crate) async fn to_cloud(
     // Finished work its machine was to check again only lands.
     let mut back = None;
     let round = work.as_ref().map_or(rec.round, |w| w.round);
+    let moved_on = epoch.is_some_and(|e| rec.lease.epoch != e);
+    let begun = epoch.is_some_and(|e| super::check_there::begun(&rec, e));
+    if moved_on && !begun {
+        info!(
+            run_id,
+            "Local runs: the run went on since this move was asked for"
+        );
+        return stopped(WENT_ON);
+    }
     if landing.is_none() {
         use super::check_there;
         let first = match check_there::read_first(&t, team, run_id, round).await {
@@ -417,6 +446,10 @@ pub(crate) async fn to_cloud(
                 return not_now("the round's finished work couldn't be read", false);
             }
         };
+        // This move took it back before, and its landing is on its way.
+        if moved_on && first.is_none() {
+            return stopped(WENT_ON);
+        }
         if let Some(first) = first {
             let work = work.as_ref();
             let b = match check_there::to_cloud(state, &t, team, &rec, work, first, reason).await {
@@ -577,7 +610,21 @@ async fn continue_run(
     let branch = super::land::rec_text(state, team, run_id, "local_branch").await;
     let mut resumed = false;
     if !key.is_empty() && !branch.is_empty() {
-        match carry_work(state, t, &ticket, run_id, &key, &branch).await {
+        let (owner, name) = (&ticket.repo_owner, &ticket.repo_name);
+        let on = (owner.as_str(), name.as_str(), branch.as_str());
+        match carry_work(
+            state,
+            t,
+            &ticket.team_id,
+            ticket.installation_id,
+            run_id,
+            &key,
+            on,
+            rec.kind,
+            false,
+        )
+        .await
+        {
             Ok(true) => {
                 crate::passes::save_checkpoint(
                     state,
@@ -638,16 +685,54 @@ async fn continue_run(
     }
 }
 
+/// Puts the work CoderHelm keeps of a run its person took over on a branch
+/// (`given::PutKept`), while they wait for their copy or their answer. The
+/// answer: `on`, whether it is there now. Nothing kept is let go of unless it
+/// is on the run's own branch.
+pub(crate) async fn put_kept(state: &WorkerState, m: &PutKept) -> Result<bool, String> {
+    let t = tables(state);
+    let (team, run) = (m.team_id.as_str(), m.run_id.as_str());
+    let rec = t.run_local(team, run).await?.ok_or("no such run")?;
+    let kept = super::land::read_text(state, team, run, "local_checkpoint").await?;
+    if rec.state != Some(LocalState::TakenOver) || kept.is_empty() || kept != m.key {
+        return Ok(false);
+    }
+    let Some(acc) = t.blob::<super::land::Accepted>(&kept).await? else {
+        return Ok(false);
+    };
+    let (owner, name) = acc
+        .repo
+        .split_once('/')
+        .ok_or("the work names no repository")?;
+    let on = (owner, name, m.branch.as_str());
+    let app = acc.installation_id;
+    if !carry_work(state, &t, team, app, run, &kept, on, rec.kind, true).await? {
+        return Ok(false);
+    }
+    if m.own {
+        t.kept_is_on_branch(team, run, &kept).await?;
+    }
+    Ok(true)
+}
+
+/// What [`carry_work`] said it left out of the work.
+const LEFT_OUT: &str = "local_carry_left_out";
+
 /// The accepted work at `key` written on the run's branch (from the base
 /// it was made on), with the person as its author. `false` when there was
-/// nothing to carry.
+/// nothing to carry. `kind`: the round it was made in. `theirs`: only while
+/// the run is still with the person who took it over, and keeps this work.
+#[allow(clippy::too_many_arguments)]
 async fn carry_work(
     state: &WorkerState,
     t: &Tables,
-    ticket: &TicketMessage,
+    team: &str,
+    installation_id: u64,
     run_id: &str,
     key: &str,
-    branch: &str,
+    on: (&str, &str, &str),
+    kind: RoundKind,
+    theirs: bool,
 ) -> Result<bool, String> {
     let Some(acc) = t.blob::<super::land::Accepted>(key).await? else {
         return Ok(false);
@@ -658,35 +743,45 @@ async fn carry_work(
     let github = crate::clients::github::GitHubClient::new(
         &state.secrets.github_app_id,
         &state.secrets.github_private_key,
-        ticket.installation_id,
+        installation_id,
         &state.http,
     )
     .map_err(|e| e.to_string())?;
-    let (owner, name) = (&ticket.repo_owner, &ticket.repo_name);
-    let on = (owner.as_str(), name.as_str(), branch);
     // Its landing wrote it already, lockfiles and all.
-    let sha = match super::land::written(state, &ticket.team_id, run_id, key).await {
+    let sha = match super::land::written(state, team, run_id, key).await {
         Some(sha) => sha,
         None => {
-            let person = super::member(state, &ticket.team_id, &acc.person_id)
+            let person = super::member(state, team, &acc.person_id)
                 .await
                 .ok_or("the person is no longer a member")?;
             let author = super::land::person_identity(&github, &person).await?;
             let committer = super::land::bot_identity(&github).await?;
             let who = (&author, &committer);
-            let (kind, base) = (RoundKind::Continue, &acc.base_sha);
+            let base = &acc.base_sha;
             let made = super::land::rebuild_kept(&github, kind, on, base, &acc.commits, who);
             let (sha, left) = made.await?;
             if !left.is_empty() {
-                crate::passes::add_progress_note(state, &ticket.team_id, run_id, &left).await;
+                crate::passes::add_progress_note_once(state, team, run_id, LEFT_OUT, &left).await;
             }
             sha
         }
     };
     let offered = super::hand_off::OFFERED_HEAD;
-    let offered = super::land::rec_text(state, &ticket.team_id, run_id, offered).await;
+    let offered = super::land::rec_text(state, team, run_id, offered).await;
     let paths = super::land::touched(&acc.commits);
-    let earlier = super::land::Earlier::UpTo(&offered);
+    // A fix round's branch is its pull request's: what came there since stays.
+    let earlier = match is_fix(kind) {
+        true => super::land::Earlier::Nothing,
+        false => super::land::Earlier::UpTo(&offered),
+    };
+    // It may have gone back to CoderHelm while this was made.
+    if theirs {
+        let rec = t.run_local(team, run_id).await?.ok_or("no such run")?;
+        let kept = super::land::read_text(state, team, run_id, "local_checkpoint").await?;
+        if rec.state != Some(LocalState::TakenOver) || kept != key {
+            return Ok(false);
+        }
+    }
     super::land::put_on_branch(&github, on, &sha, earlier, &paths).await?;
     Ok(true)
 }

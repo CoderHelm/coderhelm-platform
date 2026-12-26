@@ -35,6 +35,7 @@ use runner_api::ErrorCode;
 
 use super::runner::caller;
 use super::{fail, ok, tables, unavailable, Shared};
+use crate::routes::api::{cancel_from, CancelFrom};
 use crate::routes::run_messages;
 
 /// Messages waiting for the running session of `run`, as the lease carries
@@ -353,11 +354,13 @@ pub async fn team_runs(
 
 /// `POST /api/runner/runs/{run_id}/cancel`: cancels the run, as the button
 /// on its page does and checked the same way. A machine working on it hears
-/// at its next poll (`runner::renew_held`).
+/// at its next poll (`runner::renew_held`). A run that is with the person
+/// who asks is let go: it ends, its ticket is free for anyone, and their
+/// copy and their branch stay as they are.
 #[utoipa::path(post, path = "/api/runner/runs/{run_id}/cancel", tag = "Runner",
     params(("run_id" = String, Path)),
     responses((status = 200, body = CancelAnswer), (status = 403, body = runner_api::ErrorBody),
-        (status = 409, body = runner_api::ErrorBody)))]
+        (status = 409, body = runner_api::ErrorBody), (status = 503, body = runner_api::ErrorBody)))]
 pub async fn cancel(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -368,13 +371,48 @@ pub async fn cancel(
         Err(r) => return r,
     };
     super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
-    match crate::routes::api::cancel_run(State(state), Extension(c.member), Path(run_id)).await {
-        Ok(Json(r)) => ok(CancelAnswer { status: r.status }),
+    let rec = match tables(&state).run_local(&c.member.team_id, &run_id).await {
+        Ok(r) => r.unwrap_or_default(),
+        Err(e) => return unavailable("Run not read for a cancel", e),
+    };
+    let state_word = rec.state.map_or("", common::local_runs::store::state_str);
+    let theirs = common::local_runs::store::with_person(&rec.status, state_word);
+    let from = match theirs {
+        true => CancelFrom::WithThem(&rec.status),
+        false => CancelFrom::Working,
+    };
+    match cancel_from(&state, &c.member, &run_id, from).await {
+        Ok(Json(r)) => {
+            if theirs {
+                crate::routes::foryou::person_changed(&state, &c.member).await;
+            }
+            ok(CancelAnswer { status: r.status })
+        }
         Err(StatusCode::FORBIDDEN) => fail(
             StatusCode::FORBIDDEN,
             ErrorCode::AccessDenied,
             "Your role can't cancel runs. A member of your team can.",
         ),
+        Err(StatusCode::SERVICE_UNAVAILABLE) => {
+            unavailable("Run not cancelled", "the write failed")
+        }
+        Err(_) if theirs => {
+            // Theirs a moment ago, or another person's.
+            let (team, me) = (&c.member.team_id, &c.member.sub);
+            match super::handed::try_field(&state, team, &run_id, "local_taken_over_by").await {
+                Ok(by) if !by.is_empty() && by != *me => fail(
+                    StatusCode::CONFLICT,
+                    ErrorCode::NotYours,
+                    "Someone else has this run, so only they can let it go here.",
+                ),
+                Ok(_) => fail(
+                    StatusCode::CONFLICT,
+                    ErrorCode::Invalid,
+                    "This run isn't with you any more, so there is nothing to let go.",
+                ),
+                Err(e) => unavailable("Run not read after a cancel", e),
+            }
+        }
         Err(_) => fail(
             StatusCode::CONFLICT,
             ErrorCode::Invalid,
@@ -472,29 +510,35 @@ pub async fn retry(
         Path(run_id),
         Query(crate::routes::api::RetryWhere { run_where }),
     );
-    match done.await {
-        Ok(Json(r)) => ok(RetryAnswer { status: r.status }),
-        Err(StatusCode::FORBIDDEN) => fail(
+    let no = match done.await {
+        Ok(Json(r)) => return ok(RetryAnswer { status: r.status }),
+        Err(no) => no,
+    };
+    if let Some(why) = &no.why {
+        return fail(no.status, ErrorCode::Invalid, why);
+    }
+    match no.status {
+        StatusCode::FORBIDDEN => fail(
             StatusCode::FORBIDDEN,
             ErrorCode::AccessDenied,
             "Your role can't retry runs. A member of your team can.",
         ),
-        Err(StatusCode::TOO_MANY_REQUESTS) => fail(
+        StatusCode::TOO_MANY_REQUESTS => fail(
             StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::RateLimited,
             "The monthly token limit is reached, so no new run can start.",
         ),
-        Err(StatusCode::NOT_FOUND) => fail(
+        StatusCode::NOT_FOUND => fail(
             StatusCode::CONFLICT,
             ErrorCode::Invalid,
             "Your team has no run with this id.",
         ),
-        Err(StatusCode::INTERNAL_SERVER_ERROR) => fail(
+        StatusCode::INTERNAL_SERVER_ERROR => fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Unavailable,
             "The retry couldn't be started. Try again.",
         ),
-        Err(_) => fail(
+        _ => fail(
             StatusCode::CONFLICT,
             ErrorCode::Invalid,
             "This run can't be tried again: it still works, it was tried again already, or its work is done.",

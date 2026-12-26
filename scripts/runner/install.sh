@@ -242,9 +242,12 @@ modify_path() {
 # `coderhelm` may be linked into. Never a folder of the system's, of another
 # tool's (~/.cargo/bin, a virtualenv) or ~/.coderhelm/bin itself. The
 # runner keeps the same list (services/runner/src/onpath.rs).
+# CODERHELM_LINK_DIRS names other shared folders (empty: none), as the tests
+# do, which must never reach the ones of the machine they run on.
 normal_bin_dir() {
-  case "$1" in
-    /opt/homebrew/bin | /usr/local/bin | /home/linuxbrew/.linuxbrew/bin | "$HOME/.local/bin" | "$HOME/bin") return 0 ;;
+  case "$1" in "$HOME/.local/bin" | "$HOME/bin") return 0 ;; esac
+  case ":${CODERHELM_LINK_DIRS-/opt/homebrew/bin:/usr/local/bin:/home/linuxbrew/.linuxbrew/bin}:" in
+    *":$1:"*) return 0 ;;
   esac
   return 1
 }

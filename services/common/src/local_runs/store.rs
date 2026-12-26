@@ -945,6 +945,28 @@ impl Tables {
         cond(q.send().await)
     }
 
+    /// The kept work `key` of a run somebody took over is on the run's branch
+    /// now: nothing is kept apart any more.
+    pub async fn kept_is_on_branch(
+        &self,
+        team: &str,
+        run: &str,
+        key: &str,
+    ) -> Result<Write, String> {
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression("SET local_checkpoint = :e")
+            .condition_expression("local_state = :taken AND local_checkpoint = :key")
+            .expression_attribute_values(":e", s(""))
+            .expression_attribute_values(":key", s(key))
+            .expression_attribute_values(":taken", s(state_str(LocalState::TakenOver)));
+        cond(q.send().await)
+    }
+
     /// `device` keeps the copy of a run `person` took over, in place of
     /// `was` ("" when no machine did).
     pub async fn keep_copy_on(
@@ -1731,6 +1753,14 @@ pub struct Work {
 }
 
 impl Work {
+    /// When its wait for a machine is over; 0 when nobody said.
+    pub fn due_at(&self) -> i64 {
+        match self.fallback_at {
+            0 => self.hold_until,
+            at => at,
+        }
+    }
+
     pub fn key(&self) -> String {
         format!("{WORK_PREFIX}{}#{}", self.person_id, self.run_id)
     }
@@ -1826,6 +1856,9 @@ pub struct RunRecord {
     /// The branch its person gave it back on, until the run goes on from it
     /// ([`super::given`]).
     pub given_branch: String,
+    /// Who took the run over last (their user id): it stays after they gave
+    /// it back, since their changes may be on the branch.
+    pub taken_by: String,
     /// When a worker last began to ([`super::given::START_AT`]).
     pub given_start_at: i64,
     /// When the cloud's coder first wrote to the run's branch
@@ -1923,6 +1956,7 @@ impl RunRecord {
             team_by_id: gs(i, "team_by_id"),
             move_ask: serde_json::from_str(&gs(i, "move_ask")).ok(),
             given_branch: gs(i, super::given::BRANCH),
+            taken_by: gs(i, "local_taken_over_by"),
             given_start_at: gn(i, super::given::START_AT),
             cloud_code_started_at: gn(i, "cloud_code_started_at"),
             can_move: gs(i, "can_move"),

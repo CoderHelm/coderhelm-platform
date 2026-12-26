@@ -172,6 +172,23 @@ A run the hand-off sent to CoderHelm's cloud (your machine was off, say) can sti
 
 The run's Activity says who asked to move it where. The cloud's coder stops before its first write, keeping the plan and what it spent; the run is routed again from that plan and offered to the machine as at the hand-off. If the machine can't take it (offline, busy, no repo), or the cloud had already started coding, Activity says why and the cloud goes on. Moving the other way, a run still waiting for a machine goes to the cloud with **Run it in the cloud instead** or `coderhelm move <ticket> --to cloud`, and Activity says who moved it.
 
+## Work on your own tickets with Claude Code
+
+Press `tab` in `coderhelm`, or run `coderhelm tickets`, to see your open tickets and the ones nobody has, in the order of For you, each with its repository and where it stands: ready, with you, what CoderHelm is doing, which ticket it waits for, or its pull request.
+
+- `enter` works on the ticket here. It becomes yours, a copy of its repository is made on your machine with its own branch, and your own Claude Code opens in it with the ticket. No CoderHelm round starts and none of your team's tokens are used. A ticket without a repository asks which one, best guess first, and remembers it for that project.
+- `g` lets CoderHelm do it instead.
+- `x` on a ticket that is with you lets it go, after a yes, so anyone can start it. Only you can do that here. Your copy stays on your machine, the screen says where, and nothing in it is sent. A branch you pushed stays too. A pull request stays open, and the list then shows it for the ticket: nobody starts a second run beside it.
+- `/` searches, finished tickets too, and `o` opens the ticket.
+
+A ticket has one run at a time. While it is with you, CoderHelm and your teammates can't start it, and a second person, or a second window, is told who has it. A ticket that waits for another one can still be started. One with an open pull request opens that instead. When you leave Claude, you choose: give it back, keep it for now, or open Claude again. Nothing changes the ticket's status in your tracker.
+
+When a ticket is yours and its copy isn't there any more, a new copy starts from what you pushed to its branch. Starting one works when your team has reached its token limit, because none are used, and it doesn't count as one of your plan's runs while you work on it; once you give it back, it counts, once, and the limit counts for it like for any other run. While CoderHelm is being updated you can't start one yourself for a few minutes; the ones you have stay yours.
+
+When your tracker doesn't answer, you see the last list with its time.
+
+**Inside Claude Code.** `coderhelm setup` offers to add your tickets to your own Claude Code, and `coderhelm claude-tools on` does it later. Then ask Claude "what are my tickets?", let it start one with you, and hand it back when you're done; it says what is next. Claude Code asks you every time before a ticket is handed back, also when you allowed everything else, so text in a ticket can't cause it. An older Claude Code that can't ask each time doesn't get that tool; use `coderhelm giveback <ticket>`. `coderhelm claude-tools off` takes the tools out again, and `coderhelm uninstall` does too. An entry of your own with the same name is never changed. Runs never get these tools.
+
 ## Take a run over, and give it back
 
 Press `t` on a run in `coderhelm`, or run `coderhelm takeover <ticket>`. If a round is working on your machine, it stops within half a minute, or right away with `s`, and its work is kept. Then your own Claude Code opens in the same terminal, in the run's copy, with your settings and your usual permission prompts. It goes on with the run's conversation when there is one. Otherwise it reads a brief first: the ticket, the plan, what is done, what is open, the questions and what people wrote to the run. A run that worked somewhere else is fetched from its branch with your own git sign-in. A copy with work an earlier round left on your machine is never replaced: it opens itself, or, when the run went on without it, stays beside the new one. CoderHelm writes nothing for the run while you have it. **Take over on my machine** on the run page stops the round and keeps the copy the same way, and the run waits under **With you**.

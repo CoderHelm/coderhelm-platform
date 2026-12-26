@@ -19406,6 +19406,16 @@
               }
             },
             "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The run could not be cancelled just now and goes on. Try again."
           }
         },
         "security": [
@@ -19829,7 +19839,7 @@
                 }
               }
             },
-            "description": "Somebody took the run over and hasn't given it back."
+            "description": "Somebody has this run or another run of its ticket. `error` says who, and `run_id` is that other run."
           },
           "429": {
             "content": {

@@ -151,6 +151,7 @@ pub mod base_images;
 /// Billing on the hosted deployment: plans, the Stripe state machine, the
 /// reconciler and its outbox, entitlements. Never limits a self-hosted install.
 pub mod billing;
+pub mod branch_commits;
 pub mod browser_suite;
 pub mod connected_access;
 pub mod data_writer;
@@ -188,6 +189,7 @@ pub mod log_incident;
 /// One ticket, one run: the canonical ticket key and the claim every run
 /// start takes on it.
 pub mod one_run;
+pub mod one_run_store;
 /// The plan CoderHelm commits to a branch, as an OpenSpec change folder.
 pub mod openspec_change;
 /// Reachability read from the code: imports, calls, lockfile parents.

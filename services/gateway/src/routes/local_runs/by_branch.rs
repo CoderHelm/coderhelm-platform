@@ -25,7 +25,9 @@ use runner_api::run::{Brief, RoundKind};
 use runner_api::upload::{GateNote, Verdict};
 use runner_api::ErrorCode;
 
-use super::handed::{not_taken, over, plain_ref, resume, several, NotOn};
+use super::handed::{
+    not_taken, not_taken_yet, nothing_to_give, over, plain_ref, resume, several, NotOn,
+};
 use super::runner::Caller;
 use super::{fail, ok, tables, unavailable};
 use crate::AppState;
@@ -44,6 +46,9 @@ pub(super) struct Given<'a> {
     pub branch: &'a str,
     pub head: &'a str,
     pub by: &'a str,
+    /// The kept work the give-back was judged with: the run goes on only
+    /// while it is still that, since nothing is kept after it.
+    pub seen: Option<&'a str>,
 }
 
 type Item = HashMap<String, AttributeValue>;
@@ -253,7 +258,12 @@ pub(super) async fn page_says(
 }
 
 /// The one branch the run's work is on, or goes on first.
-async fn branch_of(t: &Tables, team: &str, rec: &RunRecord, item: &Item) -> Result<Branch, String> {
+pub(super) async fn branch_of(
+    t: &Tables,
+    team: &str,
+    rec: &RunRecord,
+    item: &Item,
+) -> Result<Branch, String> {
     let run = &rec.run_id;
     // One branch says nothing of the others.
     let several_repositories = || {
@@ -300,6 +310,12 @@ async fn branch_of(t: &Tables, team: &str, rec: &RunRecord, item: &Item) -> Resu
 /// Whether the worker that runs now goes on from a given-back branch. It
 /// says so itself: during an update the two can be of different versions.
 async fn worker_takes_it(state: &AppState) -> bool {
+    worker_says(state, given::TAKES).await
+}
+
+/// Whether `word` is in what the worker that runs now says it takes. No
+/// answer is a no.
+pub(super) async fn worker_says(state: &AppState, word: &str) -> bool {
     let name = &state.config.worker_function_name;
     if name.is_empty() {
         return false;
@@ -330,7 +346,7 @@ async fn worker_takes_it(state: &AppState) -> bool {
         .unwrap_or_default();
     v["takes"]
         .as_array()
-        .is_some_and(|t| t.iter().any(|w| w == given::TAKES))
+        .is_some_and(|t| t.iter().any(|w| w == word))
 }
 
 async fn token(state: &AppState, team: &str) -> Result<String, String> {
@@ -372,6 +388,7 @@ pub(super) async fn as_it_is(
         branch: &branch,
         head: &at,
         by: person,
+        seen: Some(text(item, "local_checkpoint")),
     };
     resume(state, team, &rec.run_id, &kept).await?;
     // Kept on the run: the sweep sends it when this one is lost.
@@ -420,6 +437,42 @@ async fn holds(
     }
 }
 
+/// How long to wait before each further look for a commit GitHub doesn't
+/// show on its branch yet: a read right after a push may be from before it.
+#[cfg(not(test))]
+const LOOK_AGAIN_MS: [u64; 3] = [1000, 1000, 2000];
+#[cfg(test)]
+const LOOK_AGAIN_MS: [u64; 3] = [5, 5, 5];
+
+/// The person waits for the answer: no further look after this long.
+const LOOKS_END: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether `branch` holds `head` on GitHub, asked again a few times before
+/// the answer is no.
+async fn has_pushed(
+    state: &AppState,
+    token: &str,
+    repo: &str,
+    branch: &str,
+    head: &str,
+) -> Result<bool, String> {
+    let began = std::time::Instant::now();
+    let mut waits = LOOK_AGAIN_MS
+        .map(std::time::Duration::from_millis)
+        .into_iter();
+    loop {
+        if let Some(at) = read_branch(state, token, repo, branch).await? {
+            if holds(state, token, repo, head, &at).await? {
+                return Ok(true);
+            }
+        }
+        let Some(wait) = waits.next().filter(|w| began.elapsed() + *w < LOOKS_END) else {
+            return Ok(false);
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
 /// Tells the worker that the run goes on. Sent twice, it starts once.
 async fn go_on(state: &AppState, team: &str, rec: &RunRecord) -> Result<(), String> {
     let tick = TickMessage {
@@ -436,11 +489,13 @@ fn taken(branch: &str) -> Response {
         verdict: Verdict::Accepted,
         notes: Vec::new(),
         message: format!("CoderHelm goes on from your work on `{branch}`."),
+        question: String::new(),
     })
 }
 
+/// Not `EpochMoved`: the runner has words of its own for that and drops these.
 fn conflict(why: &str) -> Response {
-    fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, why)
+    fail(StatusCode::CONFLICT, ErrorCode::Invalid, why)
 }
 
 /// `handed` for a give-back that names what was pushed.
@@ -481,7 +536,7 @@ pub(super) async fn give_back(
         not_taken(state, team, rec, &why, vec![note]).await
     };
     if over(&rec.status) {
-        return refuse("This run has ended, so there is nothing to give back. Nothing was removed: your work is still in the copy.".into()).await;
+        return refuse(nothing_to_give(&rec.status, &c.device)).await;
     }
     let sha = |v: &str| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit());
     if !req.commits.is_empty() || !sha(&pushed.head) {
@@ -516,22 +571,31 @@ pub(super) async fn give_back(
         Ok(t) => t,
         Err(e) => return unavailable("GitHub not asked for a give-back", e),
     };
-    let on_it = match read_branch(state, &token, &rec.repo, &branch).await {
-        Ok(Some(at)) => holds(state, &token, &rec.repo, &pushed.head, &at).await,
-        Ok(None) => Ok(false),
-        Err(e) => return unavailable("Branch not read for a give-back", e),
-    };
-    match on_it {
+    match has_pushed(state, &token, &rec.repo, &branch, &pushed.head).await {
         Ok(true) => {}
         Ok(false) => {
-            return refuse(format!("Your last commit isn't on `{branch}` on GitHub. Nothing was removed: your work is still in the copy. Push it, then give the run back again.")).await
+            return refuse(format!("GitHub doesn't show your last commit on `{branch}`. Nothing was removed: your work is still in the copy. If you pushed it just now, give the run back again in a minute. If not, push it first.")).await
         }
-        Err(e) => return unavailable("Branch not compared for a give-back", e),
+        Err(e) => return unavailable("Branch not read for a give-back", e),
+    }
+    match super::kept::ask_first(state, team, rec, item, req, &branch).await {
+        Ok(None) => {}
+        Ok(Some((ask, mark))) => {
+            let note = GateNote {
+                code: "kept_work".into(),
+                path: String::new(),
+                line: 0,
+                message: ask.clone(),
+            };
+            return not_taken_yet(state, team, rec, &ask, vec![note], mark).await;
+        }
+        Err(e) => return unavailable("Kept work not read for a give-back", e),
     }
     let kept = Given {
         branch: &branch,
         head: &pushed.head,
         by: person,
+        seen: Some(text(item, "local_checkpoint")),
     };
     if let Err(r) = resume(state, team, run, &kept).await {
         return r;

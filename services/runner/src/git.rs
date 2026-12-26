@@ -413,7 +413,7 @@ pub fn remove_worktree(clone: &Path, worktree: &Path) -> Result<(), GitError> {
     let r = out(clone, &["worktree", "remove", "--force", &wt]);
     home::remove(worktree);
     copies::forget(worktree);
-    let _ = out(clone, &["worktree", "prune"]);
+    copies::drop_entry(&clone.join(".git"), worktree);
     r.map(|_| ())
 }
 

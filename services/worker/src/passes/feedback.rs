@@ -3910,6 +3910,7 @@ async fn handle_wrong_repo(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        recorded: false,
         origin: None,
     });
 
@@ -4053,10 +4054,11 @@ pub(crate) async fn close_own_pr_outside(
         .as_str()
         .filter(|_| super::is_own_login(pr["user"]["login"].as_str().unwrap_or("")))
     {
-        if let Err(e) = github
-            .delete_branch(pr_ref.owner, pr_ref.repo, branch)
-            .await
-        {
+        let base = pr["base"]["ref"].as_str().unwrap_or("");
+        let at = (pr_ref.owner, pr_ref.repo, pr_ref.pr_number);
+        let gone =
+            super::pr_holder::drop_branch(state, github, pr_ref.team_id, at, (branch, base)).await;
+        if let Err(e) = gone {
             warn!(run_id = %pr_ref.run_id, error = %e, "Could not delete own branch");
         }
     }
@@ -4539,6 +4541,7 @@ fn run_ticket_message(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        recorded: false,
         origin: None,
     }
 }

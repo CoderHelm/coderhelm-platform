@@ -634,6 +634,7 @@ impl Ports for Live<'_> {
                         round: super::local_run::hand_off::FIRST_ROUND,
                         tick: common::local_runs::Tick::ToCloud {
                             reason: "override_cloud".into(),
+                            epoch: None,
                         },
                     },
                 ))
@@ -771,11 +772,17 @@ impl Ports for Live<'_> {
             return false;
         };
         match pr["head"]["ref"].as_str() {
-            Some(branch)
-                if branch.starts_with("coderhelm/")
-                    && !super::pr_holder::keeps_branch(self.state, team, &repo, n).await =>
-            {
-                gh.delete_branch(o, r, branch).await.is_ok()
+            Some(branch) if branch.starts_with("coderhelm/") => {
+                let base = pr["base"]["ref"].as_str().unwrap_or("");
+                let at = (o, r, n);
+                match super::pr_holder::drop_branch(self.state, &gh, team, at, (branch, base)).await
+                {
+                    Ok(()) => true,
+                    Err(e) => {
+                        info!(pr = n, branch, why = %e, "Abandon: the branch stays");
+                        false
+                    }
+                }
             }
             _ => false,
         }
@@ -792,6 +799,7 @@ impl Ports for Live<'_> {
                     round: super::local_run::hand_off::FIRST_ROUND,
                     tick: common::local_runs::Tick::ToCloud {
                         reason: "voyage_abandoned".into(),
+                        epoch: None,
                     },
                 },
             ))

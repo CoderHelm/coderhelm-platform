@@ -41,6 +41,18 @@ pub struct User {
     pub mfa: bool,
 }
 
+/// What the worker does when it is asked to put kept work on a branch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Puts {
+    #[default]
+    No,
+    Yes,
+    /// It is busy, and answers when nobody waits any more.
+    Late,
+    /// It ends before it is done.
+    Dies,
+}
+
 #[derive(Default)]
 pub struct Store {
     tables: Mutex<HashMap<String, Vec<Obj>>>,
@@ -79,8 +91,13 @@ pub struct Store {
     most_waiting: std::sync::atomic::AtomicUsize,
     /// What the worker's health answer says it takes (`set_worker_takes`).
     worker_takes: Mutex<Vec<String>>,
+    /// Whether the worker puts kept work on a branch, and what it was asked
+    /// to put (`set_puts_kept`, `asked_to_put`).
+    puts_kept: Mutex<(Puts, Vec<Value>)>,
     /// The next update that writes this string waits here (`stop_update`).
     stopped: Mutex<Option<(String, Arc<Stopped>)>>,
+    /// The next `PutItem` that writes this string waits here (`stop_put`).
+    stopped_put: Mutex<Option<(String, Arc<Stopped>)>>,
     /// The next update that writes this string is done, and answered with an
     /// error (`lose_answer`).
     unanswered: Mutex<Option<String>>,
@@ -134,6 +151,15 @@ impl Store {
         self.hold_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// What the worker does with kept work, from now on.
+    pub fn set_puts_kept(&self, puts: Puts) {
+        self.puts_kept.lock().unwrap().0 = puts;
+    }
+
+    pub fn asked_to_put(&self) -> Vec<Value> {
+        self.puts_kept.lock().unwrap().1.clone()
+    }
+
     /// What the worker says it takes, from now on.
     #[allow(dead_code)] // the worker's replays don't ask
     pub fn set_worker_takes(&self, words: &[&str]) {
@@ -148,8 +174,17 @@ impl Store {
         s
     }
 
+    /// The same for the next `PutItem`.
+    #[allow(dead_code)] // the worker's replays ask
+    pub fn stop_put(&self, value: &str) -> Arc<Stopped> {
+        let s = Arc::new(Stopped::default());
+        *self.stopped_put.lock().unwrap() = Some((value.to_string(), s.clone()));
+        s
+    }
+
     /// The next `UpdateItem` that writes the string `value` is done, but its
-    /// caller hears of an error.
+    /// caller hears of an error. A `PutItem`'s caller hears of a server
+    /// error, so its client sends it again.
     #[allow(dead_code)]
     pub fn lose_answer(&self, value: &str) {
         *self.unanswered.lock().unwrap() = Some(value.to_string());
@@ -328,6 +363,12 @@ impl Store {
         self.fail_reads(table, &format!("update only {field}"));
     }
 
+    /// Makes every put of an item into `table` fail (a server error).
+    #[allow(dead_code)]
+    pub fn fail_items(&self, table: &str) {
+        self.fail_reads(table, "put");
+    }
+
     /// Makes the queue refuse every message.
     #[allow(dead_code)]
     pub fn fail_sends(&self) {
@@ -486,6 +527,9 @@ fn key_names(o: &Obj) -> &'static [&'static str] {
     } else if o.contains_key("event_id") && !o.contains_key("sk") {
         // The Jira events table.
         &["team_id", "event_id"]
+    } else if o.contains_key("period") && !o.contains_key("sk") {
+        // The analytics table: a team's months, and its counting markers.
+        &["team_id", "period"]
     } else if o.contains_key("sk") {
         // The teams table: a ticket's claim holds a run's id, which is no
         // part of its key.
@@ -593,6 +637,27 @@ async fn handle(
     }
     // Lambda: the worker's health answer, once a test says what it takes.
     if path.contains("/functions/") && path.ends_with("/invocations") {
+        let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if let Some(ask) = req.get(common::local_runs::given::PUT_KEPT) {
+            let puts = {
+                let mut kept = store.puts_kept.lock().unwrap();
+                kept.1.push(ask.clone());
+                kept.0
+            };
+            let on = |on: bool| (StatusCode::OK, json!({ "on": on }).to_string());
+            return match puts {
+                Puts::No => on(false).into_response(),
+                Puts::Yes => on(true).into_response(),
+                Puts::Late => {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    on(true).into_response()
+                }
+                Puts::Dies => {
+                    let died = [("x-amz-function-error", "Unhandled")];
+                    (StatusCode::OK, died, json!({ "on": true }).to_string()).into_response()
+                }
+            };
+        }
         let takes = store.worker_takes.lock().unwrap().clone();
         let body = json!({"ok": true, "takes": takes}).to_string();
         return (StatusCode::OK, body).into_response();
@@ -728,14 +793,28 @@ async fn handle(
             held.go.notified().await;
         }
     }
-    let unanswered = op == "UpdateItem"
+    if op == "PutItem" {
+        let held = store.stopped_put.lock().unwrap().take_if(|(v, _)| {
+            let item = req["Item"].as_object();
+            item.is_some_and(|i| i.values().any(|x| writes(x, v)))
+        });
+        if let Some((_, held)) = held {
+            held.came.notify_one();
+            held.go.notified().await;
+        }
+    }
+    let sets = match op {
+        "UpdateItem" => &req["ExpressionAttributeValues"],
+        "PutItem" => &req["Item"],
+        _ => &Value::Null,
+    };
+    let unanswered = !sets.is_null()
         && store
             .unanswered
             .lock()
             .unwrap()
             .take_if(|v| {
-                req["ExpressionAttributeValues"]
-                    .as_object()
+                sets.as_object()
                     .is_some_and(|o| o.values().any(|x| writes(x, v)))
             })
             .is_some();
@@ -769,6 +848,7 @@ async fn handle(
         other => store.unsupported(format!("service {other}")),
     }));
     match result {
+        Ok(_) if unanswered && op == "PutItem" => internal_error(),
         Ok(_) if unanswered => error("ValidationException", "stand-in lost the answer"),
         Ok(r) => r,
         Err(p) => {
@@ -1342,7 +1422,9 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
         }
         "PutItem" | "DeleteItem" | "UpdateItem" => {
             let kind = &op[..op.len() - 4];
-            if kind == "Update" && store.update_fails(req) {
+            if (kind == "Update" && store.update_fails(req))
+                || (kind == "Put" && store.read_fails(&table, Some("put")))
+            {
                 return internal_error();
             }
             let rows = tables.entry(table).or_default();
@@ -1404,18 +1486,37 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                 }
                 seen.push((t.clone(), key));
             }
-            let failed = store
+            let kind = "com.amazonaws.dynamodb.v20120810#TransactionCanceledException";
+            let message = "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]";
+            if store
                 .cancel_transactions
                 .load(std::sync::atomic::Ordering::SeqCst)
-                || writes.iter().any(|(t, kind, w)| {
+            {
+                return error(kind, message);
+            }
+            // Which of the writes didn't hold, in their order.
+            let holds: Vec<bool> = writes
+                .iter()
+                .map(|(t, kind, w)| {
                     let rows = tables.get(t).cloned().unwrap_or_default();
-                    !write_holds(&rows, w, kind)
-                });
-            if failed {
-                return error(
-                    "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
-                    "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]",
-                );
+                    write_holds(&rows, w, kind)
+                })
+                .collect();
+            if holds.contains(&false) {
+                let reasons: Vec<Value> = holds
+                    .iter()
+                    .map(|h| match h {
+                        true => json!({ "Code": "None" }),
+                        false => json!({ "Code": "ConditionalCheckFailed" }),
+                    })
+                    .collect();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [("content-type", "application/x-amz-json-1.0")],
+                    json!({ "__type": kind, "message": message, "CancellationReasons": reasons })
+                        .to_string(),
+                )
+                    .into_response();
             }
             for (t, kind, w) in &writes {
                 apply(tables.entry(t.clone()).or_default(), w, kind);

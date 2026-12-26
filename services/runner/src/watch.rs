@@ -60,6 +60,8 @@ pub enum Effect {
     Retry(Row),
     /// Starts a ticket on this machine.
     Begin(String),
+    /// The person's own tickets.
+    Tickets,
     /// What it changed so far, in the person's pager.
     Diff(Row),
     Cancel(Row),
@@ -77,13 +79,13 @@ pub enum Effect {
 
 /// A line being typed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Typed {
-    text: Vec<char>,
-    at: usize,
+pub(crate) struct Typed {
+    pub(crate) text: Vec<char>,
+    pub(crate) at: usize,
 }
 
 impl Typed {
-    fn put(&mut self, s: &str) {
+    pub(crate) fn put(&mut self, s: &str) {
         for c in s.chars() {
             let c = if c.is_control() { ' ' } else { c };
             if self.text.len() < runner_api::steer::MAX_CHARS {
@@ -92,10 +94,10 @@ impl Typed {
             }
         }
     }
-    fn string(&self) -> String {
+    pub(crate) fn string(&self) -> String {
         self.text.iter().collect()
     }
-    fn on_key(&mut self, k: &Key) {
+    pub(crate) fn on_key(&mut self, k: &Key) {
         match k {
             Key::Char(c) => self.put(&c.to_string()),
             Key::Space => self.put(" "),
@@ -324,7 +326,7 @@ pub struct App {
 
 /// How long a question is on the screen before a key answers it, so a key
 /// pressed for something else never does.
-const READ_FIRST: Duration = Duration::from_millis(400);
+pub(crate) const READ_FIRST: Duration = Duration::from_millis(400);
 
 impl App {
     fn index(&self) -> Option<usize> {
@@ -759,6 +761,7 @@ impl App {
                 self.mode = Mode::Begin(Typed::default());
                 return Effect::None;
             }
+            (Key::Tab, _) => return Effect::Tickets,
             (Key::Char('?'), _) => {
                 self.help = true;
                 return Effect::None;
@@ -1553,6 +1556,20 @@ pub fn run(run: Option<String>) -> i32 {
                     ask(Want::Again);
                     app.read_here(&known);
                 }
+                Effect::Tickets => {
+                    let Some(r) = &remote else {
+                        app.say_note(
+                            Tone::Bad,
+                            "This machine isn't set up for CoderHelm. Run: coderhelm setup",
+                        );
+                        continue;
+                    };
+                    if crate::tickets_view::on(&mut s, r, "") == crate::tickets_view::Left::Quit {
+                        break;
+                    }
+                    ask(Want::Again);
+                    app.read_here(&known);
+                }
                 Effect::Interrupt(r) => {
                     let (tone, t) = match crate::orders::give(&r.run_id, &Order::Interrupt) {
                         Ok(()) => (Tone::Text, format!("Interrupting {}.", r.ticket)),
@@ -1570,7 +1587,7 @@ pub fn run(run: Option<String>) -> i32 {
                 Effect::Diff(r) => {
                     s.leave();
                     let shown = page_diff(&r);
-                    if !s.enter() {
+                    if !s.enter_anew() {
                         break;
                     }
                     if let Err(why) = shown {
