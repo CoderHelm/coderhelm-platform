@@ -532,28 +532,28 @@ mod tests {
         assert_eq!(n, b.len() as isize);
     }
 
-    /// The first `n` keys of what is typed at once.
-    fn keys(typed: &[u8], n: usize) -> Vec<Key> {
+    /// The keys in what is typed at once.
+    fn keys(typed: &[u8]) -> Vec<Key> {
         let (mut s, w) = piped();
         send(w, typed);
-        let key = |s: &mut Screen| {
-            let first = s.next().expect("a key");
+        let mut out = Vec::new();
+        while let Some(first) = s.next() {
             match s.key(first) {
-                Event::Key(k) => k,
+                Event::Key(k) => out.push(k),
                 _ => panic!("no key in {typed:?}"),
             }
-        };
-        (0..n).map(|_| key(&mut s)).collect()
+        }
+        out
     }
 
     #[test]
     fn keys_to_leave_typed_fast_each_count() {
-        assert_eq!(keys(b"\x1bq", 2), [Key::Esc, Key::Char('q')]);
-        assert_eq!(keys(b"\x1b\x1b", 2), [Key::Esc, Key::Esc]);
-        assert_eq!(keys(b"\x1b\x03", 2), [Key::Esc, Key::Quit]);
-        assert_eq!(keys(b"\x1b\x1b[D", 2), [Key::Esc, Key::Left]);
+        assert_eq!(keys(b"\x1bq"), [Key::Esc, Key::Char('q')]);
+        assert_eq!(keys(b"\x1b\x1b"), [Key::Esc, Key::Esc]);
+        assert_eq!(keys(b"\x1b\x03"), [Key::Esc, Key::Quit]);
+        assert_eq!(keys(b"\x1b\x1b[D"), [Key::Esc, Key::Left]);
         // The rest stays as it was.
-        assert_eq!(keys(b"\x1b[A\x1bx", 2), [Key::Up, Key::Other]);
+        assert_eq!(keys(b"\x1b[A\x1bx"), [Key::Up, Key::Other]);
     }
 
     #[test]
@@ -586,7 +586,9 @@ mod tests {
             });
             s.typed_before(Duration::from_secs(5));
             more.join().unwrap();
-            assert_eq!(Vec::from(s.keys.clone()), left);
+            let kept = Vec::from(std::mem::take(&mut s.keys));
+            assert_eq!(s.next(), None, "all of it was read");
+            assert_eq!(kept, left);
         }
     }
 
