@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{MAX_SCENARIOS, MAX_STEPS, MIN_STEPS};
+use super::{MAX_FILMS, MAX_SCENARIOS, MAX_STEPS, MIN_STEPS};
 use crate::e2e_proof::{Criterion, MapLine};
 
 /// The roles a locator may name (WAI-ARIA roles Playwright resolves).
@@ -134,6 +134,28 @@ impl Locator {
         }
     }
 
+    /// The text a person reads on the element: its name, label or words.
+    pub fn text(&self) -> &str {
+        match self {
+            Locator::Role { name, .. } => name,
+            Locator::Label { text }
+            | Locator::Text { text }
+            | Locator::Placeholder { text }
+            | Locator::AltText { text }
+            | Locator::Title { text } => text,
+        }
+    }
+
+    /// A field whose value is never repeated in words.
+    fn secret(&self) -> bool {
+        let t = self.text().to_lowercase();
+        [
+            "password", "passcode", "secret", "token", "pin", "card", "cvv", "cvc",
+        ]
+        .iter()
+        .any(|k| t.split(|c: char| !c.is_alphanumeric()).any(|w| w == *k))
+    }
+
     fn check(&self) -> Result<(), String> {
         let text = match self {
             Locator::Role { role, name, .. } => {
@@ -219,6 +241,10 @@ impl Step {
         match self {
             Step::Goto { path } => format!("Open `{path}`"),
             Step::Click { target } => format!("Click {}", target.words()),
+            // What goes in a password field isn't repeated, made up or not.
+            Step::Fill { target, .. } if target.secret() => {
+                format!("Type a made-up value in {}", target.words())
+            }
             Step::Fill { target, value } => format!("Type \"{value}\" in {}", target.words()),
             Step::Select { target, option } => {
                 format!("Choose \"{option}\" in {}", target.words())
@@ -302,12 +328,29 @@ pub struct Scenario {
     /// The page it starts on (`/cart`).
     pub page: String,
     pub steps: Vec<Step>,
+    /// One of the flows that prove the change: filmed on both sides.
+    #[serde(default)]
+    pub film: bool,
 }
 
 impl Scenario {
     /// The steps in words.
     pub fn words(&self) -> Vec<String> {
         self.steps.iter().map(Step::words).collect()
+    }
+
+    /// What is done right before each of its assertions, in words.
+    pub fn leads(&self) -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        let mut before = Vec::new();
+        for s in &self.steps {
+            if s.is_assertion() {
+                out.push(std::mem::take(&mut before));
+            } else {
+                before.push(s.words());
+            }
+        }
+        out
     }
 
     /// Its assertions' words, in order.
@@ -355,6 +398,10 @@ pub fn check(mut s: Scenario) -> Result<(Scenario, Option<String>), String> {
     if !s.steps.iter().any(Step::is_assertion) {
         return Err("the scenario asserts nothing a person sees".into());
     }
+    // What follows the last check would be done and never looked at.
+    while s.steps.last().is_some_and(|st| !st.is_assertion()) {
+        s.steps.pop();
+    }
     if let Some(Step::Goto { path }) = s.steps.first() {
         if s.page.trim().is_empty() {
             s.page = path.clone();
@@ -370,19 +417,71 @@ pub const SYSTEM: &str = "You write browser scenarios that show, step by step, t
 Rules:\n\
 - One scenario per criterion given, 3 to 12 steps. The first step opens the criterion's page with `goto` and a path on the site (`/cart`), never a full address.\n\
 - Find elements only the way a person does, through the accessibility tree: `role` with the accessible `name`, `label`, `text`, `placeholder`, `alt_text`, `title`. Never CSS, XPath, test ids or scripts.\n\
-- Use the names and labels the changed code gives the elements; read them in the diff.\n\
-- End with the assertion that decides the criterion (`expect` or `expect_url`), and give each assertion `says`: what a person sees, in a few plain words (\"The cart shows one total line\").\n\
+- Use the routes, names and labels the code gives the pages and elements; read them in the screens and the diff, never guess one.\n\
+- Write down what you expect before it is run: after each click that changes the page, add an assertion (`expect` or `expect_url`) for what should appear, and end with the one that decides the criterion. Give each assertion `says`: what a person sees, in a few plain words (\"The cart shows one total line\").\n\
+- Do it the way a person would: open the page once and click from there; don't jump with `goto` to a page a person reaches by clicking.\n\
+- Set `film` to true on the one scenario that best proves the change: the flow a reviewer would try first, in as few steps as it takes. For a bug fix, the steps that showed the bug.\n\
 - Type only invented values (a made-up name, `buyer@example.com`); never a real person's details, never a password you were not given.\n\
 - If a criterion can't be shown in a browser, leave it out and say why in `skipped`.";
 
+/// The code a scenario's names come from, already cut to size.
+pub struct Code<'a> {
+    /// The changed screens' whole files on the head, path and text.
+    pub screens: &'a [(String, String)],
+    pub diff: &'a str,
+}
+
+/// The names of clicked and typed in elements that the code given to the
+/// writer doesn't hold, each with its criterion's number: guessed, or put
+/// together at run time.
+pub fn unfounded(written: &[Written], code: &Code<'_>) -> Vec<(usize, String)> {
+    let plain = |t: &str| {
+        t.to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut all = plain(code.diff);
+    for (_, t) in code.screens {
+        all.push_str(&plain(t));
+    }
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for (i, w) in written.iter().enumerate() {
+        let Written::Ok(s) = w else { continue };
+        for st in &s.steps {
+            let t = match st {
+                Step::Click { target }
+                | Step::Check { target }
+                | Step::Fill { target, .. }
+                | Step::Select { target, .. } => target.text(),
+                _ => continue,
+            };
+            let said = (i + 1, t.to_string());
+            if !t.trim().is_empty() && !all.contains(&plain(t)) && !out.contains(&said) {
+                out.push(said);
+            }
+        }
+    }
+    out
+}
+
+/// What is added to the prompt for the one rewrite.
+pub fn rewrite(names: &[(usize, String)]) -> String {
+    let mut out = String::from("\nYou wrote these scenarios once. These names aren't in the code above; use the ones it holds, or keep a name only when it is made from data:\n");
+    for (i, n) in names {
+        out.push_str(&format!("- criterion {i}: \"{n}\"\n"));
+    }
+    out
+}
+
 /// The prompt: the criteria with their pages and the plan's assertions,
-/// the pages the change touches, and the diff (cut to `max_diff` chars).
+/// the pages the change touches, the screens' code and the diff.
 pub fn prompt(
     criteria: &[Criterion],
     map: &[MapLine],
     routes: &[String],
-    diff: &str,
-    max_diff: usize,
+    signed_in: bool,
+    code: &Code<'_>,
 ) -> String {
     let mut out = String::from("Criteria:\n");
     for (i, c) in criteria.iter().take(MAX_SCENARIOS).enumerate() {
@@ -406,7 +505,13 @@ pub fn prompt(
             routes.join(", ")
         ));
     }
-    let diff = crate::truncate_str(diff, max_diff);
+    if signed_in {
+        out.push_str("\nThe browser is already signed in with the team's test account: never sign in or out.\n");
+    }
+    for (path, text) in code.screens {
+        out.push_str(&format!("\n<screen file=\"{path}\">\n{text}\n</screen>\n"));
+    }
+    let diff = code.diff;
     if !diff.trim().is_empty() {
         out.push_str("\nThe change (diff):\n<diff>\n");
         out.push_str(diff);
@@ -442,6 +547,7 @@ pub fn schema() -> Value {
                     "properties": {
                         "criterion": {"type": "integer"},
                         "page": {"type": "string"},
+                        "film": {"type": "boolean"},
                         "steps": {
                             "type": "array",
                             "items": {
@@ -529,6 +635,7 @@ pub fn read(v: &Value, criteria: &[Criterion], map: &[MapLine]) -> (Vec<Written>
                 criterion: criteria[i].text.clone(),
                 page: s["page"].as_str().unwrap_or("").trim().to_string(),
                 steps,
+                film: s["film"].as_bool().unwrap_or(false),
             })
         });
         out[i] = Some(match made {
@@ -553,7 +660,7 @@ pub fn read(v: &Value, criteria: &[Criterion], map: &[MapLine]) -> (Vec<Written>
             }
         }
     }
-    let written =
+    let mut written: Vec<Written> =
         out.into_iter()
             .enumerate()
             .map(|(i, w)| match w {
@@ -565,6 +672,7 @@ pub fn read(v: &Value, criteria: &[Criterion], map: &[MapLine]) -> (Vec<Written>
                 },
             })
             .collect();
+    choose_films(&mut written);
     if criteria.len() > MAX_SCENARIOS {
         cuts.push(format!(
             "{} criteria past the first {MAX_SCENARIOS} weren't run (at most {MAX_SCENARIOS} scenarios per head)",
@@ -572,6 +680,32 @@ pub fn read(v: &Value, criteria: &[Criterion], map: &[MapLine]) -> (Vec<Written>
         ));
     }
     (written, cuts)
+}
+
+/// Keeps at most [`MAX_FILMS`] scenarios to film, the first marked; with
+/// none marked, the one that does the most.
+fn choose_films(written: &mut [Written]) {
+    let mut left = MAX_FILMS;
+    for w in written.iter_mut() {
+        if let Written::Ok(s) = w {
+            s.film = s.film && left > 0;
+            left -= usize::from(s.film);
+        }
+    }
+    if left == MAX_FILMS {
+        let does = |s: &Scenario| s.steps.iter().filter(|x| !x.is_assertion()).count();
+        let most = written
+            .iter_mut()
+            .filter_map(|w| match w {
+                Written::Ok(s) => Some(s),
+                Written::No(_) => None,
+            })
+            .rev()
+            .max_by_key(|s| does(s));
+        if let Some(s) = most {
+            s.film = true;
+        }
+    }
 }
 
 /// The plan's own scenario for a criterion: open its page, check the
@@ -605,6 +739,7 @@ pub fn fallback(c: &Criterion, map: &[MapLine]) -> Option<Scenario> {
                 says: crate::truncate_str(&asserts, MAX_TEXT).to_string(),
             },
         ],
+        film: false,
     })
     .ok()
     .map(|(s, _)| s)
