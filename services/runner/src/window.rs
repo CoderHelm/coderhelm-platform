@@ -92,6 +92,16 @@ struct Known {
     back_failed: String,
     #[serde(default)]
     back_again: bool,
+    /// The run page asked to open it: the page follows it, so the poll names
+    /// it among the first.
+    #[serde(default)]
+    pressed: bool,
+    /// There is no copy here, and why none could be had.
+    #[serde(default)]
+    failed: String,
+    /// The run page's last press ([`OpenAsk::ask`]).
+    #[serde(default)]
+    ask: String,
 }
 
 fn known(run_id: &str) -> Known {
@@ -118,6 +128,15 @@ pub fn remember_link(run_id: &str, link: &str) {
     if link.starts_with("https://") || link.starts_with("http://") {
         remember(run_id, |k| k.link = link.to_string());
     }
+}
+
+/// A round of the run leaves its copy here: what was said of an earlier one
+/// is over.
+pub fn new_copy_comes(run_id: &str) {
+    remember(run_id, |k| {
+        k.why = None;
+        k.failed.clear();
+    });
 }
 
 // ── The seat: Claude is open for a run ─────────────────────────────────
@@ -186,6 +205,7 @@ impl Seat {
         seat.write(false);
         remember(run_id, |k| {
             k.why = None;
+            k.failed.clear();
             k.back_failed.clear();
         });
         Some(seat)
@@ -267,6 +287,33 @@ pub fn give_back_waits(run_id: &str) -> bool {
     true
 }
 
+// ── Rounds that work here ──────────────────────────────────────────────
+
+static ROUNDS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// The runs whose round this service holds now.
+pub fn rounds(held: impl Iterator<Item = String>) {
+    *ROUNDS.lock().unwrap_or_else(|e| e.into_inner()) = Some(held.collect());
+}
+
+/// Whether a round of the run works here, or left something that still goes
+/// up. The history alone says nothing once a service holds the rounds: it
+/// also names one that a crash ended.
+pub(crate) fn round_here(run_id: &str) -> bool {
+    let left = crate::run::journal_path(run_id);
+    if !matches!(std::fs::symlink_metadata(left), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return true;
+    }
+    match &*ROUNDS.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(held) => held.contains(run_id),
+        None => {
+            let e = crate::runs::find(&crate::runs::list(), run_id).unwrap_or_default();
+            crate::take_session::works(&e)
+        }
+    }
+}
+
 // ── Work on its way with no window ─────────────────────────────────────
 
 static SENDING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
@@ -314,31 +361,74 @@ pub fn back_failed(run_id: &str, why: &str, again: bool) {
     });
 }
 
-/// How each kept copy is doing, for the poll.
+/// How the copies kept here are doing, for the poll, which names ten. First
+/// those the page asked to open, then a run it asked for that has none.
 pub fn copies(kept: &[Handed]) -> Vec<CopyHere> {
-    kept.iter()
-        .take(10)
-        .map(|h| {
-            let k = known(&h.run_id);
-            let step = match seated(&h.run_id) {
-                Some(Step::Claude) => CopyStep::Open,
-                Some(Step::Asking) => CopyStep::Asking,
-                Some(Step::Sending) => CopyStep::Sending,
-                None if sending(&h.run_id) => CopyStep::Sending,
-                None if coming(&h.run_id) => CopyStep::Opening,
-                None if k.why.is_some() => CopyStep::NotOpened,
-                None => CopyStep::Kept,
-            };
-            CopyHere {
-                run_id: h.run_id.clone(),
-                step,
-                why: k.why.filter(|_| step == CopyStep::NotOpened),
-                back_asked: page_asked(&h.run_id),
-                back_failed: k.back_failed,
-                back_again: k.back_again,
-            }
-        })
-        .collect()
+    let mut asked = runs_with("json");
+    asked.retain(|r| known(r).pressed);
+    let (mut first, rest): (Vec<&Handed>, Vec<&Handed>) =
+        kept.iter().partition(|h| asked.contains(&h.run_id));
+    first.truncate(10);
+    let none = asked
+        .iter()
+        .filter(|r| !kept.iter().any(|h| h.run_id == **r))
+        .filter_map(|r| without(r));
+    let mut v: Vec<CopyHere> = first.into_iter().map(here).chain(none).collect();
+    v.extend(rest.into_iter().map(here));
+    v.truncate(10);
+    v
+}
+
+fn here(h: &Handed) -> CopyHere {
+    let k = known(&h.run_id);
+    let step = match seated(&h.run_id) {
+        Some(Step::Claude) => CopyStep::Open,
+        Some(Step::Asking) => CopyStep::Asking,
+        Some(Step::Sending) => CopyStep::Sending,
+        None if sending(&h.run_id) => CopyStep::Sending,
+        None if coming(&h.run_id) => CopyStep::Opening,
+        None if k.why.is_some() => CopyStep::NotOpened,
+        None => CopyStep::Kept,
+    };
+    CopyHere {
+        run_id: h.run_id.clone(),
+        step,
+        why: k.why.filter(|_| step == CopyStep::NotOpened),
+        failed: k.failed,
+        no_copy: String::new(),
+        back_asked: page_asked(&h.run_id),
+        back_failed: k.back_failed,
+        back_again: k.back_again,
+    }
+}
+
+/// A run the page asked for that has no copy here: on its way, or why not,
+/// for a day. `None` when there is nothing to say.
+fn without(run_id: &str) -> Option<CopyHere> {
+    let k = known(run_id);
+    let comes = file(run_id, "want").is_some_and(|p| p.exists())
+        || coming(run_id)
+        || seated(run_id).is_some();
+    let said = file(run_id, "json").and_then(|p| age(&p));
+    if !comes && (k.why.is_none() || said.is_none_or(|a| a > 86_400)) {
+        return None;
+    }
+    Some(CopyHere {
+        run_id: run_id.to_string(),
+        step: if comes {
+            CopyStep::Opening
+        } else {
+            CopyStep::NotOpened
+        },
+        why: k.why.filter(|_| !comes),
+        failed: if comes { String::new() } else { k.failed },
+        no_copy: if !comes && handover::none_on_disk(run_id) {
+            k.ask
+        } else {
+            String::new()
+        },
+        ..Default::default()
+    })
 }
 
 /// How long the next poll may wait: the page follows a window that opens or
@@ -536,13 +626,16 @@ pub fn cmd_asked() -> i32 {
     if let Err(why) = still_theirs(&run) {
         println!("{why}");
         log::event("window_not_opened", &[("run", &run), ("why", &why)]);
+        if theirs(&run).is_none() {
+            could_not(&run, &why);
+        }
         return 1;
     }
     match crate::take_session::open(&run, crate::take_session::From::Command) {
         crate::take_session::Outcome::NotOpened(why) => {
             // Open in another window is open.
             if seated(&run).is_none() {
-                remember(&run, |k| k.why = Some(NoWindow::Failed));
+                could_not(&run, &why);
             }
             log::event("window_not_opened", &[("run", &run), ("why", &why)]);
             1
@@ -554,9 +647,12 @@ pub fn cmd_asked() -> i32 {
 const NOT_HERE: &str = "This run isn't with you on this machine any more.";
 
 /// The run may have gone back between the press and the window: opening it
-/// would take it over again. Not being able to ask keeps nobody out.
+/// would take it over again. With a copy here, not being able to ask keeps
+/// nobody out; without one, only a clear yes opens it.
 fn still_theirs(run_id: &str) -> Result<(), String> {
-    let h = theirs(run_id).ok_or(NOT_HERE)?;
+    let Some(h) = theirs(run_id) else {
+        return yours_there(run_id);
+    };
     match handover::api() {
         Ok((api, dev)) => went_back(&api, &dev, &h),
         Err(_) => Ok(()),
@@ -591,6 +687,135 @@ pub(crate) fn went_back(api: &Api, dev: &str, h: &Handed) -> Result<(), String> 
     }
 }
 
+const NO_ANSWER: &str = "CoderHelm didn't answer, so nothing was opened. Try again in a minute.";
+
+/// Whether the server says, now, that the run is this person's: asked before
+/// a copy is made, because the terminal's takeover would take over one that
+/// isn't.
+fn yours_there(run_id: &str) -> Result<(), String> {
+    let (api, dev) = handover::api().map_err(|_| NO_ANSWER)?;
+    match handover::whose(&api, &dev, run_id) {
+        Ok(Some(s)) if s.whose == "yours" => Ok(()),
+        Ok(Some(_)) => Err(NOT_HERE.into()),
+        _ => Err(NO_ANSWER.into()),
+    }
+}
+
+/// `why` as the run page says it: read anywhere, so "this computer" is that
+/// one, and with one thing to do about it.
+fn for_the_page(why: &str) -> String {
+    use crate::give;
+    let why = why
+        .trim_end_matches(" Take it over again to try once more.")
+        .trim_end_matches(" Nothing was taken over.");
+    let has = |s: &str| why.contains(s);
+    let todo = if has(give::NOT_SIGNED_IN) {
+        "Sign in to GitHub on that computer, then open Claude again."
+    } else if has(give::NO_ACCESS) {
+        "Ask for access to that repository on GitHub, then open Claude again."
+    } else if has(give::OFFLINE) || has("CoderHelm can't be reached") {
+        "Check that computer's internet connection, then open Claude again."
+    } else if has(give::NO_GIT) {
+        "Install Git on that computer, then open Claude again."
+    } else if has("Claude Code isn't installed") {
+        "Then open Claude again."
+    } else if has("open in another terminal") {
+        "Go on in that one."
+    } else if has(crate::take_session::NO_CODE) {
+        "Give it back, and CoderHelm goes on with it."
+    } else if ["Try again", "Open it on", "open CoderHelm there"]
+        .iter()
+        .any(|s| has(s))
+        || has(NOT_HERE)
+    {
+        ""
+    } else {
+        "Open Claude again to try once more."
+    };
+    let why = why
+        .replace("This computer", "That computer")
+        .replace("this computer", "that computer")
+        .replace("This machine", "That computer")
+        .replace("this machine", "that computer")
+        .replace("from here now", "from there now")
+        .replace("started here", "started there");
+    format!("{why} {todo}").trim_end().to_string()
+}
+
+/// Why no window came for a run, for the page; in words when the run has no
+/// copy here either.
+fn could_not(run_id: &str, why: &str) {
+    let none = theirs(run_id).is_none();
+    let why = for_the_page(why);
+    remember(run_id, |k| {
+        k.why = Some(NoWindow::Failed);
+        k.failed = if none {
+            crate::style::clean(&why).chars().take(500).collect()
+        } else {
+            String::new()
+        };
+    });
+}
+
+/// A run with no copy here, for its window and its notifications.
+fn unkept(run_id: &str) -> Handed {
+    Handed {
+        run_id: run_id.to_string(),
+        ticket: crate::runs::find(&crate::runs::list(), run_id)
+            .unwrap_or_default()
+            .ticket,
+        ..Default::default()
+    }
+}
+
+/// A press for a run that has no copy among the person's here: looked after
+/// by [`tend`], because the server is asked first.
+fn want(run_id: &str, windows_on: bool) {
+    let Some(p) = file(run_id, "want") else {
+        return;
+    };
+    remember(run_id, |k| k.pressed = true);
+    let _ = home::write_private(&p, if windows_on { b"on" } else { b"off" });
+}
+
+/// Opens a run that was asked for with no copy here: the one that came
+/// meanwhile, else the window makes one as `coderhelm takeover` does. `yours`
+/// asks the server.
+fn wanted(run_id: &str, yours: impl Fn(&str) -> Result<(), String>) {
+    let Some(p) = file(run_id, "want") else {
+        return;
+    };
+    let on = std::fs::read(&p).is_ok_and(|b| b == b"on");
+    let old = age(&p).is_none_or(|a| !(0..=runner_api::open_here::OPEN_WITHIN_SECS).contains(&a));
+    let why = (!on).then_some(NoWindow::TurnedOff);
+    if old {
+        home::remove(&p);
+        could_not(run_id, "This machine didn't get to it in time. Try again.");
+        return;
+    }
+    if let Some(h) = theirs(run_id) {
+        home::remove(&p);
+        return open_for(&h, why);
+    }
+    // A round of it still stops here: its copy comes.
+    if round_here(run_id) {
+        return;
+    }
+    let said = yours(run_id);
+    if said.is_ok() {
+        // What was said of an earlier press is over before this one is.
+        new_copy_comes(run_id);
+    }
+    home::remove(&p);
+    match said {
+        Ok(()) => open_for(&unkept(run_id), why),
+        Err(why) => {
+            log::event("window_refused", &[("run", run_id), ("why", &why)]);
+            could_not(run_id, &why);
+        }
+    }
+}
+
 /// The copy of `run_id` that the person this machine is connected as took
 /// over, if it is here.
 fn theirs(run_id: &str) -> Option<Handed> {
@@ -603,12 +828,52 @@ fn theirs(run_id: &str) -> Option<Handed> {
     (same && Path::new(&h.worktree).is_dir()).then_some(h)
 }
 
+const NOTHING_HERE: &str = "There is no copy of this run on that computer.";
+const NOT_A_COPY: &str = "Something of this run is on that computer, but not a copy that can be given back from here. Open Claude to go on there.";
+
+/// "Give it back" for a run this machine named no copy of: only looked for.
+/// A copy that is here is named from now on, and its give-back is asked for
+/// as any other's. Else the next poll says what was found.
+fn looked(ask: &OpenAsk) {
+    let (run, kept) = (&ask.run_id, theirs(&ask.run_id).is_some());
+    // Its window, or its round, says more in a moment.
+    let comes = file(run, "want").is_some_and(|p| p.exists())
+        || coming(run)
+        || seated(run).is_some()
+        || round_here(run);
+    let found = if handover::none_on_disk(run) {
+        NOTHING_HERE
+    } else {
+        NOT_A_COPY
+    };
+    remember(run, |k| {
+        k.pressed = true;
+        k.ask = ask.ask.clone();
+        if !kept && !comes {
+            k.why = Some(NoWindow::Failed);
+            k.failed = found.into();
+        }
+    });
+}
+
 /// The run page's button: a window, or a notification that says why not.
 pub fn asked(ask: &OpenAsk, windows_on: bool) {
+    if ask.look {
+        return looked(ask);
+    }
     let Some(h) = theirs(&ask.run_id) else {
-        log::event("window_refused", &[("run", &ask.run_id)]);
+        if ask.late {
+            log::event("window_refused", &[("run", &ask.run_id)]);
+        } else {
+            remember(&ask.run_id, |k| k.ask = ask.ask.clone());
+            want(&ask.run_id, windows_on);
+        }
         return;
     };
+    remember(&h.run_id, |k| {
+        k.pressed = true;
+        k.ask = ask.ask.clone();
+    });
     let why = if ask.late {
         Some(NoWindow::Late)
     } else if !windows_on {
@@ -625,7 +890,7 @@ fn open_for(h: &Handed, why: Option<NoWindow>) {
     if let Some(p) = file(&h.run_id, "yours") {
         home::remove(&p);
     }
-    let k = notify::key(&h.ticket);
+    let k = runner_api::notify::run_name(&h.ticket);
     if seated(&h.run_id).is_some() {
         say(
             h,
@@ -644,7 +909,7 @@ fn open_for(h: &Handed, why: Option<NoWindow>) {
     let Some(p) = file(&h.run_id, "asked") else {
         return;
     };
-    remember(&h.run_id, |k| k.why = None);
+    new_copy_comes(&h.run_id);
     let opened = home::write_private(&p, b"").is_ok() && launch();
     log::event(
         "window",
@@ -665,8 +930,9 @@ fn not_opened(h: &Handed, why: NoWindow) {
         "window_not_opened",
         &[("run", &h.run_id), ("why", &format!("{why:?}"))],
     );
-    let k = notify::key(&h.ticket);
+    let k = runner_api::notify::run_name(&h.ticket);
     let body = match why {
+        NoWindow::Failed if h.worktree.is_empty() => "The window with Claude didn't open.".into(),
         NoWindow::NoWindows => format!("In a terminal here, run: coderhelm takeover {k}"),
         NoWindow::Failed => "The window with Claude didn't open. Your work is safe here.".into(),
         _ => "Open Claude when you're ready.".to_string(),
@@ -797,9 +1063,13 @@ pub fn tend() -> Vec<String> {
                 continue;
             }
         }
-        if let Some(h) = theirs(&run) {
-            not_opened(&h, NoWindow::Failed);
+        match theirs(&run) {
+            Some(h) => not_opened(&h, NoWindow::Failed),
+            None => could_not(&run, "The window with Claude didn't open."),
         }
+    }
+    for run in runs_with("want") {
+        wanted(&run, yours_there);
     }
     for run in runs_with("seat") {
         let Some((false, Some(f))) = look(&run) else {
@@ -821,6 +1091,10 @@ pub fn tend() -> Vec<String> {
                     "Your work is safe on this machine.",
                     Buttons::Again,
                 );
+            } else if handover::load(&run).is_none() && known(&run).why.is_none() {
+                // Closed while it got the code. A window that couldn't get it
+                // says why itself.
+                could_not(&run, "The window was closed before the code was there.");
             }
         }
         // Said once, or nothing to say.
@@ -835,6 +1109,8 @@ pub fn tend() -> Vec<String> {
             Pressed::Open(run) => {
                 if let Some(h) = theirs(&run) {
                     open_for(&h, None);
+                } else {
+                    want(&run, true);
                 }
             }
             Pressed::GiveBack(run) => {
@@ -920,7 +1196,8 @@ mod tests {
     fn ask(run: &str) -> OpenAsk {
         OpenAsk {
             run_id: run.into(),
-            late: false,
+            ask: "2026-12-25T06:00:00Z".into(),
+            ..Default::default()
         }
     }
 
@@ -1127,6 +1404,264 @@ mod tests {
         handover::save(&h);
         assert!(still_theirs("run_1").is_err());
         assert!(still_theirs("run_none").is_err());
+        done();
+    }
+
+    /// What the poll says of a run, in or out of the copies.
+    fn named(run: &str) -> Option<CopyHere> {
+        let all = copies(&handover::waiting());
+        assert!(all.len() <= 10);
+        all.into_iter().find(|c| c.run_id == run)
+    }
+
+    #[test]
+    fn a_run_with_no_copy_here_opens_once_the_server_says_it_is_theirs() {
+        let (_h, said) = at_home("win8");
+        assert!(named("run_9").is_none());
+        asked(&ask("run_9"), true);
+        assert_eq!(lines(&said), 0, "the server is asked first");
+        assert_eq!(named("run_9").unwrap().step, CopyStep::Opening);
+        wanted("run_9", |r| {
+            assert_eq!(r, "run_9");
+            Ok(())
+        });
+        assert_eq!(lines(&said), 1);
+        assert!(runs_with("want").is_empty(), "asked once");
+        assert_eq!(named("run_9").unwrap().step, CopyStep::Opening);
+        assert_eq!(claim().as_deref(), Some("run_9"));
+        // The window couldn't make the copy: the page hears why.
+        could_not(
+            "run_9",
+            "SHOP-9 is yours, but its copy couldn't be made. GitHub didn't let you in. Take it over again to try once more.",
+        );
+        let c = named("run_9").unwrap();
+        assert_eq!(
+            (c.step, c.why),
+            (CopyStep::NotOpened, Some(NoWindow::Failed))
+        );
+        assert_eq!(
+            c.failed,
+            "SHOP-9 is yours, but its copy couldn't be made. GitHub didn't let you in. Open Claude again to try once more."
+        );
+        // The switch off keeps its own reason, and "Open Claude" opens it.
+        asked(&ask("run_9"), false);
+        wanted("run_9", |_| Ok(()));
+        assert_eq!(named("run_9").unwrap().why, Some(NoWindow::TurnedOff));
+        assert_eq!(lines(&said), 1);
+        home::write_private(&file("run_9", "press-open").unwrap(), b"").unwrap();
+        tend();
+        assert_eq!(runs_with("want"), ["run_9"]);
+        // Nothing of it is here: said back with the press it answers, not
+        // while a window is on its way, and not once anything is there.
+        let none = || named("run_9").unwrap().no_copy;
+        assert_eq!(none(), "");
+        could_not("run_9", "Git couldn't be started here.");
+        home::remove(&file("run_9", "want").unwrap());
+        assert_eq!(none(), ask("run_9").ask);
+        let left = home::work_dir().join("run_9.2");
+        std::fs::create_dir_all(&left).unwrap();
+        assert_eq!(none(), "", "an earlier copy is here");
+        std::fs::remove_dir(&left).unwrap();
+        assert_eq!(none(), ask("run_9").ask);
+        asked(&ask("run_9"), true);
+        // A copy that is there says how it is, as any other.
+        keep("run_9", "USER#priya");
+        wanted("run_9", |_| panic!("a copy that is here is opened"));
+        assert_eq!(lines(&said), 2);
+        let c = named("run_9").unwrap();
+        assert_eq!((c.step, c.failed.as_str()), (CopyStep::Opening, ""));
+        done();
+    }
+
+    fn look(run: &str) -> OpenAsk {
+        OpenAsk {
+            look: true,
+            ..ask(run)
+        }
+    }
+
+    #[test]
+    fn a_run_given_back_is_only_looked_for() {
+        let (_h, said) = at_home("win12");
+        asked(&look("run_9"), true);
+        let c = named("run_9").unwrap();
+        assert_eq!((c.step, c.no_copy), (CopyStep::NotOpened, ask("run_9").ask));
+        assert_eq!(c.failed, NOTHING_HERE);
+        // Something of it is here: said, and never "nothing".
+        let left = home::work_dir().join("run_9.2");
+        std::fs::create_dir_all(&left).unwrap();
+        asked(&look("run_9"), true);
+        let c = named("run_9").unwrap();
+        assert_eq!((c.no_copy.as_str(), c.failed.as_str()), ("", NOT_A_COPY));
+        std::fs::remove_dir(&left).unwrap();
+        // The work folder can't be looked at, or a round left something.
+        let away = home::root().join("away");
+        std::fs::rename(home::work_dir(), &away).unwrap();
+        assert_eq!(named("run_9").unwrap().no_copy, "");
+        std::fs::rename(&away, home::work_dir()).unwrap();
+        assert_ne!(named("run_9").unwrap().no_copy, "");
+        let journal = crate::run::journal_path("run_9");
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        std::fs::write(&journal, b"{}").unwrap();
+        assert_eq!(named("run_9").unwrap().no_copy, "");
+        std::fs::remove_file(&journal).unwrap();
+        // A copy is on its way: no word of an old answer.
+        asked(&ask("run_9"), true);
+        asked(&look("run_9"), true);
+        let c = named("run_9").unwrap();
+        assert_eq!((c.step, c.no_copy.as_str()), (CopyStep::Opening, ""));
+        // Theirs, and here after all: named with the others from now on.
+        keep("run_9", "USER#priya");
+        asked(&look("run_9"), true);
+        assert_eq!(named("run_9").unwrap().no_copy, "");
+        assert_eq!(lines(&said), 0, "nothing opened");
+        done();
+    }
+
+    #[test]
+    fn an_old_answer_is_over_before_the_press_is() {
+        let (_h, _) = at_home("win13");
+        asked(&look("run_9"), true);
+        assert_ne!(named("run_9").unwrap().no_copy, "");
+        asked(&ask("run_9"), true);
+        std::env::set_var("CODERHELM_SCREEN", "locked");
+        wanted("run_9", |_| Ok(()));
+        // The window that makes the copy: nothing old is said beside it.
+        let seat = Seat::take("run_9").unwrap();
+        let c = named("run_9").unwrap();
+        assert_eq!((c.step, c.no_copy.as_str()), (CopyStep::Opening, ""));
+        // It was closed while it got the code.
+        drop(seat);
+        tend();
+        let c = named("run_9").unwrap();
+        assert!(
+            c.failed.contains("closed before the code was there"),
+            "{c:?}"
+        );
+        assert_eq!(c.no_copy, ask("run_9").ask);
+        done();
+    }
+
+    /// The history still says "running" after a crash; the service that runs
+    /// now holds no such round.
+    #[test]
+    fn a_round_a_crash_ended_is_not_waited_for() {
+        let (_h, said) = at_home("win14");
+        let e = serde_json::json!([{"run_id": "run_9", "ticket": "SHOP-9", "state": "running"}]);
+        std::fs::write(home::state_dir().join("runs.json"), e.to_string()).unwrap();
+        rounds(["run_9".to_string()].into_iter());
+        asked(&ask("run_9"), true);
+        wanted("run_9", |_| panic!("its copy comes"));
+        assert!(!handover::none_on_disk("run_9"));
+        rounds(std::iter::empty());
+        assert!(handover::none_on_disk("run_9"));
+        wanted("run_9", |_| Ok(()));
+        assert_eq!(lines(&said), 1);
+        *ROUNDS.lock().unwrap() = None;
+        done();
+    }
+
+    #[test]
+    fn the_page_reads_what_to_do_about_it() {
+        let repo = "larkspur/checkout";
+        for (why, says) in [
+            (
+                format!("{} for {repo}.", crate::give::NOT_SIGNED_IN),
+                "GitHub didn't accept that computer's git sign-in for larkspur/checkout. Sign in to GitHub on that computer, then open Claude again.",
+            ),
+            (
+                format!("{} {repo} on GitHub. Nothing was taken over.", crate::give::NO_ACCESS),
+                "That computer's git sign-in can't open larkspur/checkout on GitHub. Ask for access to that repository on GitHub, then open Claude again.",
+            ),
+            (
+                crate::give::OFFLINE.into(),
+                "GitHub can't be reached from there now. Check that computer's internet connection, then open Claude again.",
+            ),
+            (
+                crate::give::NO_GIT.into(),
+                "Git couldn't be started there. Install Git on that computer, then open Claude again.",
+            ),
+            (NO_ANSWER.into(), NO_ANSWER),
+            (
+                NOT_HERE.into(),
+                "This run isn't with you on that computer any more.",
+            ),
+            (
+                "The window with Claude didn't open.".into(),
+                "The window with Claude didn't open. Open Claude again to try once more.",
+            ),
+        ] {
+            assert_eq!(for_the_page(&why), says);
+        }
+    }
+
+    #[test]
+    fn a_run_that_isnt_theirs_or_cant_be_asked_about_opens_nothing() {
+        let (_h, said) = at_home("win9");
+        for why in [NOT_HERE, NO_ANSWER] {
+            asked(&ask("run_9"), true);
+            wanted("run_9", |_| Err(why.into()));
+            assert_eq!(named("run_9").unwrap().failed, for_the_page(why));
+            assert!(runs_with("want").is_empty() && runs_with("asked").is_empty());
+        }
+        // This home reaches no server: neither the background service nor
+        // the window opens anything.
+        asked(&ask("run_9"), true);
+        tend();
+        assert_eq!(named("run_9").unwrap().failed, NO_ANSWER);
+        assert_eq!(still_theirs("run_9"), Err(NO_ANSWER.into()));
+        // The Mac slept since the press.
+        asked(&ask("run_9"), true);
+        let p = file("run_9", "want").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(181);
+        File::open(p).unwrap().set_modified(old).unwrap();
+        wanted("run_9", |_| panic!("too late to ask"));
+        assert!(named("run_9").unwrap().failed.contains("in time"));
+        asked(
+            &OpenAsk {
+                late: true,
+                ..ask("run_9")
+            },
+            true,
+        );
+        assert!(runs_with("want").is_empty());
+        assert_eq!(lines(&said), 0);
+        assert!(!home::work_dir().join("run_9").exists());
+        done();
+    }
+
+    #[test]
+    fn a_copy_the_poll_has_no_room_for_is_the_one_that_opens() {
+        let (_h, said) = at_home("win10");
+        for i in 2..=14 {
+            keep(&format!("run_{i}"), "USER#priya");
+        }
+        let left = |r: &String| named(r).is_none();
+        let run = (1..=14).map(|i| format!("run_{i}")).find(left).unwrap();
+        asked(&ask(&run), true);
+        assert_eq!(lines(&said), 1, "no question, and no other copy");
+        assert!(runs_with("want").is_empty());
+        assert_eq!(named(&run).unwrap().step, CopyStep::Opening);
+        done();
+    }
+
+    #[test]
+    fn a_round_that_still_stops_leaves_its_copy_first() {
+        let (_h, said) = at_home("win11");
+        let state = |s: &str| {
+            let e = serde_json::json!([{"run_id": "run_9", "ticket": "SHOP-9", "state": s}]);
+            let p = home::state_dir().join("runs.json");
+            std::fs::write(p, e.to_string()).unwrap();
+        };
+        state("running");
+        asked(&ask("run_9"), true);
+        wanted("run_9", |_| panic!("its copy comes"));
+        assert_eq!(runs_with("want"), ["run_9"]);
+        assert_eq!(named("run_9").unwrap().step, CopyStep::Opening);
+        state("stopped");
+        keep("run_9", "USER#priya");
+        wanted("run_9", |_| panic!("its copy is here"));
+        assert_eq!(lines(&said), 1);
         done();
     }
 

@@ -760,6 +760,40 @@ fn the_run_pages_window_opens_claude_and_says_what_it_does() {
     has(&t.ends(), "Nothing is waiting to open here");
 }
 
+/// Pressed on the run page with no copy here: the window gets it from the
+/// branch, as `coderhelm takeover` does.
+#[test]
+fn the_run_pages_window_gets_the_copy_when_there_is_none() {
+    let f = fern("tk-none", EDIT);
+    let dir = f.m.state().join("window");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("r1.asked"), "").unwrap();
+    assert!(!f.copy().exists());
+    let mut t = f.open(&["takeover", "--asked"]);
+    t.shows("Claude is here");
+    t.shows("> Give it back");
+    assert!(f.copy().join("saved.ts").is_file(), "the branch's code");
+    answer(&mut t, "\x1b");
+    has(&t.ends(), "stays yours");
+    f.still_theirs();
+}
+
+/// The same press, but the run went back meanwhile: it isn't taken over
+/// again.
+#[test]
+fn the_run_pages_window_takes_nothing_that_isnt_theirs() {
+    let f = fern_with("tk-gone", EDIT, json!({"whose": "given_back"}));
+    let dir = f.m.state().join("window");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("r1.asked"), "").unwrap();
+    let mut t = f.open(&["takeover", "--asked"]);
+    has(&t.ends(), "isn't with you on this machine any more");
+    assert_eq!(f.took(), 0);
+    assert!(!f.copy().exists());
+    let known = std::fs::read_to_string(dir.join("r1.json")).unwrap();
+    assert!(known.contains("isn't with you"), "{known}");
+}
+
 /// The branch got a commit that changes the same line.
 #[test]
 fn a_clash_with_newer_commits_is_settled_in_claude() {

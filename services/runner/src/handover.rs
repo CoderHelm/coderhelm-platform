@@ -187,6 +187,17 @@ pub fn folder_for(run_id: &str) -> Option<String> {
     names(run_id).find(|f| !recorded(f))
 }
 
+/// Whether nothing of `run_id` is on this machine: no copy of anybody's, no
+/// folder, no record, and no round that works or left something to send. What
+/// can't be looked at counts as something, the work folder itself too.
+pub fn none_on_disk(run_id: &str) -> bool {
+    let work = home::work_dir();
+    let gone = |p: PathBuf| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    std::fs::read_dir(&work).is_ok()
+        && !crate::window::round_here(run_id)
+        && names(run_id).all(|f| !recorded(&f) && gone(work.join(f)))
+}
+
 /// A name for a copy made now for a person: no record has it, and no folder.
 /// What is in a folder already may be nowhere else.
 pub fn free_folder(run_id: &str) -> Option<String> {

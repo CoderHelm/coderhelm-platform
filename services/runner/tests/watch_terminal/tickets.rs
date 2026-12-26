@@ -216,6 +216,7 @@ fn a_ticket_is_worked_on_with_claude_here() {
     );
     // Known here, with its branch, by the time Claude opened.
     assert!(log.contains("coderhelm/fern-140"), "{log}");
+    assert!(log.contains("\"from_branch\": true"), "no round's: {log}");
     // This machine said that it has the copy, and nothing else was taken.
     assert_eq!(
         took(&seen),

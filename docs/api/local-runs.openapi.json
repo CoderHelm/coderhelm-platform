@@ -4825,6 +4825,14 @@
               }
             ]
           },
+          "failed": {
+            "type": "string",
+            "description": "With `not_opened`: the machine has no copy, and why it couldn't get\none, in words for the person."
+          },
+          "no_copy": {
+            "type": "boolean",
+            "description": "The machine looked and has nothing of the run: it can go back right\naway, from its branch as it is."
+          },
           "back_asked": {
             "type": "boolean"
           },
@@ -5193,6 +5201,14 @@
                 "description": "With `not_opened`."
               }
             ]
+          },
+          "failed": {
+            "type": "string",
+            "description": "With `not_opened`, for a run with no copy on the machine: why it\ncouldn't get one, in words for the person."
+          },
+          "no_copy": {
+            "type": "string",
+            "description": "The last press ([`OpenAsk::ask`]), while nothing of the run is on this\nmachine's disk and nothing of it is on its way there."
           },
           "back_asked": {
             "type": "boolean",
@@ -8595,6 +8611,14 @@
           "late": {
             "type": "boolean",
             "description": "The press is older than [`OPEN_WITHIN_SECS`]: say it, open nothing."
+          },
+          "ask": {
+            "type": "string",
+            "description": "Names this press. A machine that finds no copy says it back\n([`CopyHere::no_copy`])."
+          },
+          "look": {
+            "type": "boolean",
+            "description": "\"Give it back\" was pressed for a run the machine named no copy of:\nonly look for it and say what was found; open nothing."
           }
         }
       },

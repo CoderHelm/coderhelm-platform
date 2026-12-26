@@ -244,10 +244,11 @@ fn now() -> u64 {
     chrono::Utc::now().timestamp_micros() as u64
 }
 
-#[tokio::test]
-async fn a_damaged_store_is_whole_again() {
+/// A store the older engine made, of 300 learnings with a vector and three
+/// without one. Four in ten are on one subject: that engine loses its way to
+/// some of them.
+async fn crowded() -> World {
     let w = world().await;
-    // Four in ten on one subject: the older engine loses its way to some.
     let base = vector(9_999);
     w.old_server(|db| {
         for i in 0..300 {
@@ -269,18 +270,36 @@ async fn a_damaged_store_is_whole_again() {
             .unwrap();
         }
     });
-    let old_file = w.file(&w.place().old_key());
-    let before = w.old_learnings();
-    assert_eq!(before.len(), 303);
-    // Reading as the old server saves it again: put back what was there.
-    w.aws
-        .put_object("bucket", &w.place().old_key(), old_file.clone().unwrap());
+    w
+}
 
-    let done = w.settle().await.unwrap();
-    assert_eq!((done.what, done.learnings), ("moved", 303));
-    let (was, is, of) = done.findable;
-    assert!(was < of, "the older engine finds them all: nothing tested");
-    assert_eq!(is, of, "every learning is found again");
+#[tokio::test]
+async fn a_damaged_store_is_whole_again() {
+    // The older engine draws the level of each learning in its index at
+    // random, so now and then it finds them all and nothing is damaged.
+    let mut whole = Vec::new();
+    let (w, old_file, before) = loop {
+        let w = crowded().await;
+        let old_file = w.file(&w.place().old_key());
+        let before = w.old_learnings();
+        assert_eq!(before.len(), 303);
+        // Reading as the old server saves it again: put back what was there.
+        w.aws
+            .put_object("bucket", &w.place().old_key(), old_file.clone().unwrap());
+
+        let done = w.settle().await.unwrap();
+        assert_eq!((done.what, done.learnings), ("moved", 303));
+        let (was, is, of) = done.findable;
+        assert_eq!(is, of, "every learning is found again");
+        if was < of {
+            break (w, old_file, before);
+        }
+        whole.push((was, of));
+        assert!(
+            whole.len() < 20,
+            "the older engine finds them all, nothing tested: {whole:?}"
+        );
+    };
 
     assert_eq!(w.file(&w.place().old_key()), old_file, "the old file stays");
     let after = w.learnings().await;
