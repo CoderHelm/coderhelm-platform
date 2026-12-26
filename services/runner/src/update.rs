@@ -530,10 +530,19 @@ pub fn target_bin() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| e.to_string())
 }
 
-/// The version in `coderhelm --version`'s answer.
+/// The version in `coderhelm --version`'s answer: a release's, or an early
+/// build's with what follows its number (`0.2.0-early.7`).
 pub fn parse_version(out: &str) -> Option<String> {
     let v = out.trim().strip_prefix("coderhelm ")?.trim();
-    tag_version(&format!("{TAG_PREFIX}{v}"))
+    let (number, early) = v.split_once('-').unwrap_or((v, ""));
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'-';
+    let ok = tag_version(&format!("{TAG_PREFIX}{number}")).is_some() && early.bytes().all(plain);
+    ok.then(|| v.to_string())
+}
+
+/// Whether `installed` is a build made before the release of its number.
+fn is_early(installed: &str) -> bool {
+    installed.contains('-')
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -567,7 +576,8 @@ pub fn version_of(p: &Path) -> String {
 /// than the newest version this machine ever ran (`highest`), that version
 /// again, fetched and checked as any update (a repair: an update made
 /// through another copy recorded it, or the install was put back by hand).
-/// Never older than `highest`. None: up to date.
+/// Never older than `highest`. An early build is behind the release of its
+/// own number, and ahead of the ones before. None: up to date.
 pub fn pick(latest: Option<&str>, installed: &str, highest: &str) -> Option<String> {
     let highest_tag = tag_version(&format!("{TAG_PREFIX}{}", highest.trim_start_matches('v')))
         .map(|v| format!("{TAG_PREFIX}{v}"));
@@ -576,8 +586,10 @@ pub fn pick(latest: Option<&str>, installed: &str, highest: &str) -> Option<Stri
         .map(str::to_string);
     let best = newer_tag(latest, highest_tag)?;
     let v = tag_version(&best)?;
-    let behind = runner_api::version_tuple(installed)
-        .is_none_or(|have| runner_api::version_tuple(&v).is_some_and(|want| want > have));
+    let behind = runner_api::version_tuple(installed).is_none_or(|have| {
+        runner_api::version_tuple(&v)
+            .is_some_and(|want| want > have || (want == have && is_early(installed)))
+    });
     behind.then_some(best)
 }
 
@@ -862,6 +874,46 @@ mod tests {
         assert_eq!(pick(Some("runner-v0.1.10"), "0.1.10", "0.1.10"), None);
         assert_eq!(parse_version("coderhelm 0.1.9\n").as_deref(), Some("0.1.9"));
         assert_eq!(parse_version("zsh: command not found"), None);
+    }
+
+    #[test]
+    fn an_early_build_moves_to_the_release_of_its_number() {
+        let h = home::testenv::home("early");
+        home::ensure().unwrap();
+        home::private_dir(&home::bin_dir()).unwrap();
+        let runner = |at: &Path, version: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(at, format!("#!/bin/sh\necho 'coderhelm {version}'\n")).unwrap();
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // A script just written can't start for a moment (ETXTBSY).
+        let says = |at: &Path| {
+            (0..50)
+                .map(|_| version_of(at))
+                .find(|v| !v.is_empty())
+                .unwrap_or_default()
+        };
+        let install = install_bin();
+        runner(&install, "0.2.0-early.7");
+        let early = says(&install);
+        assert_eq!(early, "0.2.0-early.7");
+        // The releases before it, one of them recorded here, leave it alone.
+        assert_eq!(pick(Some("runner-v0.1.9"), &early, "0.1.9"), None);
+        // Its own release replaces it, and then it is up to date.
+        let tag = pick(Some("runner-v0.2.0"), &early, "0.1.9").unwrap();
+        assert_eq!(tag, "runner-v0.2.0");
+        let new = h.dir.join("x/coderhelm");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        runner(&new, "0.2.0");
+        apply(&new, &tag, &install).unwrap();
+        let now = says(&install);
+        assert_eq!(now, "0.2.0");
+        assert_eq!(pick(Some(&tag), &now, "0.2.0"), None);
+        // A later release does as well, and the server gives an early build
+        // what the release of its number gets.
+        assert!(pick(Some("runner-v0.2.1"), &early, "").is_some());
+        assert!(runner_api::at_least(&early, "0.2.0"));
+        assert_eq!(parse_version("coderhelm 0.2.0-$(x)"), None);
     }
 
     #[test]
