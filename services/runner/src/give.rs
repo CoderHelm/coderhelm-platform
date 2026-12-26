@@ -133,7 +133,7 @@ fn theirs(dir: &Path) -> Command {
 
 /// Runs `c` for at most `limit`.
 fn run(mut c: Command, limit: Duration) -> Result<Said, Stuck> {
-    let gone = |_| Stuck::new("Git couldn't be started here.");
+    let gone = |_| Stuck::new(NO_GIT);
     let mut child = c
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1117,7 +1117,10 @@ impl Door {
     }
 }
 
-const OFFLINE: &str = "GitHub can't be reached from here now.";
+pub const OFFLINE: &str = "GitHub can't be reached from here now.";
+pub const NO_GIT: &str = "Git couldn't be started here.";
+pub const NOT_SIGNED_IN: &str = "GitHub didn't accept this computer's git sign-in";
+pub const NO_ACCESS: &str = "This computer's git sign-in can't open";
 
 const SAFE: &str = "Your work is safe in your copy.";
 
@@ -1179,17 +1182,13 @@ fn github(repo: &str, err: &str) -> Stuck {
     ]) {
         return Stuck {
             later: true,
-            ..Stuck::new(format!(
-                "GitHub didn't accept this computer's git sign-in for {repo}."
-            ))
+            ..Stuck::new(format!("{NOT_SIGNED_IN} for {repo}."))
         };
     }
     if has(&["not found", "does not exist"]) {
         return Stuck {
             later: true,
-            ..Stuck::new(format!(
-                "This computer's git sign-in can't open {repo} on GitHub."
-            ))
+            ..Stuck::new(format!("{NO_ACCESS} {repo} on GitHub."))
         };
     }
     if has(&[

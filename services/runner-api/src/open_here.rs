@@ -21,6 +21,11 @@ pub const CAN_OPEN_CLAUDE: &str = "open_claude";
 /// the run's branch ([`crate::handed::HandedPost`]).
 pub const CAN_GIVE_BACK_BY_BRANCH: &str = "give_back_by_branch";
 
+/// The word a runner puts in the poll's `can` when it can be asked to open a
+/// run of the person's it named no copy of: it looks on its disk, and gets
+/// the code from the run's branch when there is none.
+pub const CAN_OPEN_WITHOUT_COPY: &str = "open_without_copy";
+
 /// How long after the press a window may still open. A machine that wakes
 /// later is told, and opens nothing by itself.
 pub const OPEN_WITHIN_SECS: i64 = 180;
@@ -33,13 +38,21 @@ pub const ANSWERS_WITHIN_SECS: i64 = 180;
 pub const OFFLINE_SECS: i64 = 120;
 
 /// One press of the button, for the machine that has the copy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct OpenAsk {
     pub run_id: String,
     /// The press is older than [`OPEN_WITHIN_SECS`]: say it, open nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub late: bool,
+    /// Names this press. A machine that finds no copy says it back
+    /// ([`CopyHere::no_copy`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ask: String,
+    /// "Give it back" was pressed for a run the machine named no copy of:
+    /// only look for it and say what was found; open nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub look: bool,
 }
 
 /// How a copy the person has is doing on its machine.
@@ -101,6 +114,14 @@ pub struct CopyHere {
     /// With `not_opened`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<NoWindow>,
+    /// With `not_opened`, for a run with no copy on the machine: why it
+    /// couldn't get one, in words for the person.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub failed: String,
+    /// The last press ([`OpenAsk::ask`]), while nothing of the run is on this
+    /// machine's disk and nothing of it is on its way there.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub no_copy: String,
     /// "Give it back" was pressed on the page while Claude was open: the
     /// answer is waited for in that window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -157,6 +178,14 @@ pub struct ClaudeHere {
     /// With `not_opened`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<NoWindow>,
+    /// With `not_opened`: the machine has no copy, and why it couldn't get
+    /// one, in words for the person.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub failed: String,
+    /// The machine looked and has nothing of the run: it can go back right
+    /// away, from its branch as it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_copy: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub back_asked: bool,
     /// Why the last "Give it back" from the page didn't go through, in words
@@ -202,6 +231,8 @@ mod tests {
         let a = OpenAsk {
             run_id: "run_1".into(),
             late: false,
+            ask: String::new(),
+            look: false,
         };
         assert_eq!(
             serde_json::to_value(&a).unwrap(),
