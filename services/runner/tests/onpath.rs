@@ -264,3 +264,37 @@ fn an_update_typed_beside_a_running_one_changes_nothing() {
         assert!(copy.is_file(), "the second copy was changed");
     }
 }
+
+#[test]
+fn a_rollback_says_what_the_version_now_in_place_does_next() {
+    use std::os::unix::fs::PermissionsExt;
+    let waits = format!(
+        "\nCoderHelm doesn't install {} again by itself; it waits for a newer version. To install it all the same: coderhelm update",
+        env!("CARGO_PKG_VERSION")
+    );
+    for (before, next) in [
+        (
+            "echo coderhelm 0.1.35",
+            "\nThis older version (0.1.35) updates itself again soon.",
+        ),
+        ("echo coderhelm 0.1.36", waits.as_str()),
+        // It can't say its version: neither is said.
+        ("exit 1", ""),
+    ] {
+        let h = Home::new("back");
+        let prev = h.dir.join(".coderhelm/bin/coderhelm.previous");
+        std::fs::write(&prev, format!("#!/bin/sh\n{before}\n")).unwrap();
+        std::fs::set_permissions(&prev, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let o = h
+            .cmd(&h.installed())
+            .args(["update", "--rollback"])
+            .env("CODERHELM_LAUNCHCTL", "/usr/bin/false")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).trim(),
+            format!("Back on the previous version.{next}")
+        );
+    }
+}

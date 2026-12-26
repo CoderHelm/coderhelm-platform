@@ -945,8 +945,8 @@ pub fn update_cmd(args: &[String]) -> i32 {
             Ok(()) => {
                 unit::restart();
                 println!("Back on the previous version.");
-                if let Some(v) = update::left_behind() {
-                    println!("CoderHelm doesn't install {v} again by itself; it waits for a newer version. To install it all the same: coderhelm update");
+                if let Some(next) = update::after_rollback() {
+                    println!("{next}");
                 }
                 0
             }

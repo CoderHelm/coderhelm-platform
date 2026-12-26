@@ -541,19 +541,23 @@ fn same_file(a: &Path, b: &Path) -> bool {
     canon(a).is_some() && canon(a) == canon(b)
 }
 
-/// The version of the runner at `p`, as it says itself (the file may have
-/// changed under this running process); this process's own when it can't
-/// say and is this binary. Empty when unknown.
-pub fn version_of(p: &Path) -> String {
-    let said = Command::new(p)
+/// The version the runner at `p` says it is.
+fn said_version(p: &Path) -> Option<String> {
+    Command::new(p)
         .arg("--version")
         .env("CODERHELM_NO_UNIT", "1")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()
-        .and_then(|o| parse_version(&String::from_utf8_lossy(&o.stdout)));
-    match said {
+        .and_then(|o| parse_version(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// The version of the runner at `p`, as it says itself (the file may have
+/// changed under this running process); this process's own when it can't
+/// say and is this binary. Empty when unknown.
+pub fn version_of(p: &Path) -> String {
+    match said_version(p) {
         Some(v) => v,
         None if std::env::current_exe().is_ok_and(|me| same_file(&me, p)) => {
             home::VERSION.to_string()
@@ -867,6 +871,20 @@ pub fn rollback() -> Result<(), String> {
     home::remove(&home::state_dir().join("updated"));
     log::event("update_rolled_back", &[("from", &left)]);
     Ok(())
+}
+
+/// What comes next after a rollback, by the version now in place: 0.1.36 is
+/// the first that heeds the note of the one it left. None when it can't say
+/// its version.
+pub fn after_rollback() -> Option<String> {
+    let now = said_version(&target_bin().ok()?)?;
+    if runner_api::version_tuple(&now)? < (0, 1, 36) {
+        return Some(format!(
+            "This older version ({now}) updates itself again soon."
+        ));
+    }
+    let left = left_behind()?;
+    Some(format!("CoderHelm doesn't install {left} again by itself; it waits for a newer version. To install it all the same: coderhelm update"))
 }
 
 /// Checks and applies an update now, into the install's runner whichever
