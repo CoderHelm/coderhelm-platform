@@ -229,6 +229,10 @@ The runner updates itself between runs, from CoderHelm's signed GitHub releases 
 
 An update always goes into `~/.coderhelm/bin/coderhelm`, the runner the background service runs, whichever `coderhelm` you typed. `coderhelm update` also replaces any other copy of the runner on your PATH (a file of its own, not a link) with a link to that one, or says plainly which copy it couldn't change. `coderhelm status` and `coderhelm doctor` say when there are two different copies on the Mac. If the installed runner is ever older than the newest version this Mac ran, `coderhelm update` fetches and checks that version again rather than saying it is up to date.
 
+With a runner that only Homebrew installed, there is no `~/.coderhelm/bin/coderhelm`: an update goes over Homebrew's own copy, and Homebrew's link to it stays. Homebrew goes on naming the version it installed until `brew upgrade`.
+
+One update runs at a time. A `coderhelm update` typed while another one runs says so and changes nothing.
+
 When a new version finds the background service written by a runner before 0.1.10 (background priority), it writes it again and has launchd reload it from a one-off job of its own, so the reload is never stopped halfway. The new daemon reports within seconds of starting (`coderhelm status` says it is starting until its first checks finish), and nothing needs a `coderhelm fix`.
 
 More on how all this is protected: [Local runs security](security.md).

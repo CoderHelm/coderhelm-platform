@@ -571,5 +571,18 @@ labelled() {
 labelled runner-v0.1.31 false "a plain version is published as a full release"
 labelled runner-v0.1.31-rc.1 true "a version with a suffix is published as a pre-release"
 
+# GitHub's "latest" stays the self-hosted product's.
+new_case latest
+# shellcheck disable=SC2016 # a pattern
+sed -n '/^ *latest=\$(gh api/,/esac$/p' "$HERE/../../.github/workflows/runner-release.yml" > "$CASE/lines"
+latest_is() {
+  # shellcheck disable=SC2016 # for the script it writes
+  { echo 'set -e'; echo 'gh() { echo "$SAYS"; }'; cat "$CASE/lines"; } > "$CASE/latest.sh"
+  if SAYS="$1" GITHUB_REPOSITORY=acme/web sh "$CASE/latest.sh" > "$CASE/out" 2>&1; then got=passes; else got=fails; fi
+  if [ -s "$CASE/lines" ] && [ "$got" = "$2" ]; then ok "$3"; else bad "$3"; fi
+}
+latest_is v0.8.1 passes "a self-hosted release as GitHub's latest is right"
+latest_is runner-v0.1.31 fails "a runner release as GitHub's latest is an error"
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAILED"
 [ "$FAILED" = 0 ]

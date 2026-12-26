@@ -601,6 +601,8 @@ jobs:
             now=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)
             [ "$now" = "$pre" ] || { echo "::error::$TAG is published with prerelease=$now, not $pre"; exit 1; }
           fi
+          latest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
+          case "$latest" in runner-v*) echo "::error::GitHub's latest release is $latest; it has to stay the self-hosted product's"; exit 1 ;; esac
 
   # The Homebrew formula for this release, from the SHA256SUMS just signed
   # and verified, as an artifact and in the run summary. The tap

@@ -443,7 +443,7 @@ fn http() -> Result<reqwest::blocking::Client, String> {
 
 /// The newest runner release among one page of GitHub's releases list:
 /// `runner-vX.Y.Z` tags only, drafts left out. GitHub's pre-release label
-/// is not read: 0.1.0 to 0.1.31 carry it, later ones are full releases
+/// is not read: those before 0.1.36 carry it, later ones are full releases
 /// (never GitHub's "latest", which stays the self-hosted product's), and
 /// what makes a release trusted is the signed tag and the signature checked
 /// after, never GitHub's labels. A `-rc` suffix is never a runner release
@@ -683,28 +683,74 @@ fn sha256_of(p: &Path) -> Option<String> {
         .map(|b| hex::encode(Sha256::digest(b)))
 }
 
+/// Said when a second update, or a rollback, starts beside a running one.
+pub const BUSY: &str = "CoderHelm is already being updated on this machine, so nothing was changed. Try again in a few minutes.";
+
+/// One update or rollback at a time: the service's own and a typed one use
+/// the same folder and the same files.
+fn turn() -> Result<crate::signin::Turn, String> {
+    home::ensure().map_err(|e| e.to_string())?;
+    crate::signin::take_at(&home::state_dir().join("update.lock"), Duration::ZERO)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| BUSY.to_string())
+}
+
+/// The file an update of `target` replaces. Homebrew runs its copy through
+/// a link, which macOS gives as the running program: the link stays, and
+/// what it leads to is replaced. Not for the install's own runner, which is
+/// always a file of its own.
+fn behind_link(target: &Path) -> PathBuf {
+    if target == install_bin() {
+        return target.to_path_buf();
+    }
+    std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
+}
+
+fn on_disk(p: &Path) -> std::io::Result<()> {
+    std::fs::File::open(p)?.sync_all()
+}
+
+/// A whole copy of the program `from` at `to`, on disk before anything is
+/// renamed to it. One left there by an update that was cut off goes first.
+fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    home::remove(to);
+    std::fs::copy(from, to)?;
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755))?;
+    on_disk(to)
+}
+
+/// `staged` becomes `to`, whatever was there, and the folder is written to
+/// disk so that it stays so.
+fn swap_in(staged: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(staged, to)?;
+    to.parent().map_or(Ok(()), on_disk)
+}
+
 /// Puts `new_bin` in place of `target` (the install's runner, see
 /// [`target_bin`]); the one it replaces is kept as `bin/coderhelm.previous`.
+/// Cut off at any moment, the program and the one kept before are each
+/// whole: both are written beside their place first, and nothing kept is
+/// replaced before the new one is ready to go in.
 /// The newest version this machine ran is written only once `target` is the
 /// new binary, byte for byte.
 pub fn apply(new_bin: &Path, tag: &str, target: &Path) -> Result<(), String> {
     home::private_dir(&home::bin_dir()).map_err(|e| e.to_string())?;
+    let file = behind_link(target);
+    let staged = file.with_extension("new");
     let prev = home::bin_dir().join("coderhelm.previous");
-    if target.is_file() {
-        // The one kept before may be read-only, as Homebrew's programs are:
-        // nothing is written over it.
-        home::remove(&prev);
-        std::fs::copy(target, &prev).map_err(|e| e.to_string())?;
-    }
-    let staged = target.with_extension("new");
+    let kept = prev.with_extension("keep");
     let put = || -> std::io::Result<()> {
-        std::fs::copy(new_bin, &staged)?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
-        std::fs::rename(&staged, target)
+        copy_whole(new_bin, &staged)?;
+        if file.is_file() {
+            copy_whole(&file, &kept)?;
+            swap_in(&kept, &prev)?;
+        }
+        swap_in(&staged, &file)
     };
     if let Err(e) = put() {
         home::remove(&staged);
+        home::remove(&kept);
         return Err(format!(
             "couldn't put the new version in place at {}: {e}",
             target.display()
@@ -758,14 +804,17 @@ pub fn apply(new_bin: &Path, tag: &str, target: &Path) -> Result<(), String> {
 
 /// Restores the previous binary (once), into the install's runner.
 pub fn rollback() -> Result<(), String> {
+    let _turn = turn()?;
     let prev = home::bin_dir().join("coderhelm.previous");
     if !prev.is_file() {
         return Err("there is no previous version to go back to".into());
     }
-    let target = target_bin()?;
-    let staged = target.with_extension("new");
-    std::fs::copy(&prev, &staged).map_err(|e| e.to_string())?;
-    std::fs::rename(&staged, &target).map_err(|e| e.to_string())?;
+    let file = behind_link(&target_bin()?);
+    let staged = file.with_extension("new");
+    if let Err(e) = copy_whole(&prev, &staged).and_then(|()| swap_in(&staged, &file)) {
+        home::remove(&staged);
+        return Err(e.to_string());
+    }
     home::remove(&prev);
     home::remove(&home::state_dir().join("updated"));
     log::event("update_rolled_back", &[]);
@@ -775,6 +824,7 @@ pub fn rollback() -> Result<(), String> {
 /// Checks and applies an update now, into the install's runner whichever
 /// copy runs this; `Ok(Some(tag))` when one was applied.
 pub fn update_now() -> Result<Option<String>, String> {
+    let _turn = turn()?;
     let cfg = home::Config::load();
     let target = target_bin()?;
     let installed = version_of(&target);
@@ -903,19 +953,106 @@ mod tests {
             apply(&new, "runner-v0.1.10", &cellar).unwrap();
         }
         assert_eq!(std::fs::read(&cellar).unwrap(), b"runner 0.1.10");
+        let prev = home::bin_dir().join("coderhelm.previous");
+        assert_eq!(std::fs::read(&prev).unwrap(), b"runner 0.1.10");
 
         // A place it can't be written to: an error, and nothing recorded.
         let locked = h.dir.join("locked");
         std::fs::create_dir_all(&locked).unwrap();
         let there = locked.join("coderhelm");
-        std::fs::write(&there, b"runner 0.1.10").unwrap();
+        std::fs::write(&there, b"runner 0.1.9 there").unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
         std::fs::write(&new, b"runner 0.1.11").unwrap();
         let e = apply(&new, "runner-v0.1.11", &there).unwrap_err();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(e.contains("couldn't put the new version in place"), "{e}");
         assert_eq!(home::Config::load().highest_version, "0.1.10");
-        assert_eq!(std::fs::read(&there).unwrap(), b"runner 0.1.10");
+        assert_eq!(std::fs::read(&there).unwrap(), b"runner 0.1.9 there");
+        assert_eq!(
+            std::fs::read(&prev).unwrap(),
+            b"runner 0.1.10",
+            "the version kept before stays"
+        );
+    }
+
+    #[test]
+    fn a_version_that_cant_be_kept_leaves_everything_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = home::testenv::home("applykeep");
+        home::ensure().unwrap();
+        home::private_dir(&home::bin_dir()).unwrap();
+        let (install, prev) = (install_bin(), home::bin_dir().join("coderhelm.previous"));
+        std::fs::write(&install, b"runner 0.1.9").unwrap();
+        std::fs::write(&prev, b"runner 0.1.8").unwrap();
+        let new = h.dir.join("x/coderhelm");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, b"runner 0.1.10").unwrap();
+        // It can't be read, so no whole copy of it can be kept.
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(apply(&new, "runner-v0.1.10", &install).is_err());
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(std::fs::read(&install).unwrap(), b"runner 0.1.9");
+        assert_eq!(std::fs::read(&prev).unwrap(), b"runner 0.1.8");
+        let mut there: Vec<_> = std::fs::read_dir(home::bin_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        there.sort();
+        assert_eq!(there, ["coderhelm", "coderhelm.previous"]);
+        // What an update that was cut off left there is no hindrance.
+        for left in ["coderhelm.new", "coderhelm.keep"] {
+            let left = home::bin_dir().join(left);
+            std::fs::write(&left, b"runn").unwrap();
+            std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        apply(&new, "runner-v0.1.10", &install).unwrap();
+        assert_eq!(std::fs::read(&install).unwrap(), b"runner 0.1.10");
+        assert_eq!(std::fs::read(&prev).unwrap(), b"runner 0.1.9");
+        // And back again.
+        rollback().unwrap();
+        assert_eq!(std::fs::read(&install).unwrap(), b"runner 0.1.9");
+        assert!(!prev.exists());
+    }
+
+    #[test]
+    fn homebrews_link_stays_a_link() {
+        let h = home::testenv::home("applylink");
+        home::ensure().unwrap();
+        // As Homebrew lays it out: bin/coderhelm leads into the version's folder.
+        let cellar = h.dir.join("brew/Cellar/coderhelm/0.1.2/bin/coderhelm");
+        let link = h.dir.join("brew/bin/coderhelm");
+        for f in [&cellar, &link] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&cellar, b"runner 0.1.2").unwrap();
+        let to = "../Cellar/coderhelm/0.1.2/bin/coderhelm";
+        std::os::unix::fs::symlink(to, &link).unwrap();
+        let new = h.dir.join("x/coderhelm");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, b"runner 0.1.10").unwrap();
+        apply(&new, "runner-v0.1.10", &link).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(to));
+        assert_eq!(std::fs::read(&cellar).unwrap(), b"runner 0.1.10");
+        let prev = home::bin_dir().join("coderhelm.previous");
+        assert_eq!(std::fs::read(prev).unwrap(), b"runner 0.1.2");
+        // The install's own place becomes a file, whatever it was.
+        std::os::unix::fs::symlink(&cellar, install_bin()).unwrap();
+        std::fs::write(&new, b"runner 0.1.11").unwrap();
+        apply(&new, "runner-v0.1.11", &install_bin()).unwrap();
+        assert!(std::fs::read_link(install_bin()).is_err());
+        assert_eq!(std::fs::read(install_bin()).unwrap(), b"runner 0.1.11");
+        assert_eq!(std::fs::read(&cellar).unwrap(), b"runner 0.1.10");
+    }
+
+    #[test]
+    fn a_second_update_says_that_one_is_running() {
+        let _h = home::testenv::home("updturn");
+        let first = turn().unwrap();
+        assert_eq!(update_now().unwrap_err(), BUSY);
+        assert_eq!(rollback().unwrap_err(), BUSY);
+        drop(first);
+        assert_ne!(rollback().unwrap_err(), BUSY);
+        assert!(turn().is_ok());
     }
 
     #[test]
