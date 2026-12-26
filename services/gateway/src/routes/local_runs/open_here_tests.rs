@@ -321,10 +321,24 @@ async fn a_machine_with_no_copy_is_asked_once_and_says_why_it_couldnt() {
         failed: "GitHub didn't let you in.".into(),
         ..Default::default()
     }];
-    poll(&state, &tok, failed).await;
+    poll(&state, &tok, failed.clone()).await;
     let (s, v) = step().await;
     assert_eq!(s, "not_opened");
     assert_eq!(v["failed"], "GitHub didn't let you in.");
+
+    // Pressed while it named the run, which its next poll doesn't.
+    assert_eq!(press(&state, "RUNO12").await.0, StatusCode::OK);
+    let (_, v) = poll(&state, &tok, b.clone()).await;
+    assert_eq!(opens(&v), json!([{"run_id": "RUNO12"}]));
+    // Named in both: told once, not by the name and by the press.
+    poll(&state, &tok, failed.clone()).await;
+    assert_eq!(press(&state, "RUNO12").await.0, StatusCode::OK);
+    let (_, v) = poll(&state, &tok, failed.clone()).await;
+    assert_eq!(opens(&v), json!([{"run_id": "RUNO12"}]));
+    for next in [failed, b.clone()] {
+        let (_, v) = poll(&state, &tok, next).await;
+        assert!(v.get("open").is_none(), "told once: {v}");
+    }
 
     // The machine slept past the press: it is dropped, and nothing opens.
     let asks = |secs: i64| json!([{"run": "RUNO12", "at": now() - secs}]).to_string();
@@ -344,13 +358,47 @@ async fn a_machine_with_no_copy_is_asked_once_and_says_why_it_couldnt() {
     let left = t.device(TEAM, &device).await.unwrap().unwrap().open_asks;
     assert_eq!(left, "");
     assert_eq!(step().await.1["why"], "late");
+}
 
-    // No longer hers when the machine asks.
-    put(open_here::OPEN_AT, rfc(now())).await;
-    assert_eq!(write(asks(1)).await, Write::Done);
-    put("local_state", "queued".into()).await;
-    let (_, v) = poll(&state, &tok, b.clone()).await;
-    assert!(v.get("open").is_none(), "{v}");
+/// Given back, ended, a teammate's or on another machine before the next
+/// poll: the press is dropped for good, so no window opens then, nor when
+/// the run is hers there again.
+#[tokio::test]
+async fn a_press_is_dropped_once_the_run_isnt_hers_there() {
+    let (f, state) = setup().await;
+    let (tok, device) = claimed(&f, &state, "RUNO17").await;
+    let mut b = able();
+    b.can.push(CAN_OPEN_WITHOUT_COPY.into());
+    poll(&state, &tok, b.clone()).await;
+    assert_eq!(press(&state, "RUNO17").await.0, StatusCode::OK);
+    let t = tables(&state);
+    let put = |k: &'static str, v: &str| {
+        let (t, v) = (tables(&state), AttributeValue::S(v.into()));
+        async move { t.set_run(TEAM, "RUNO17", &[(k, v)]).await.unwrap() }
+    };
+    let run = super::handed_tests::run_item(&state, "RUNO17").await;
+    for (field, now_is) in [
+        ("local_state", "queued"),
+        ("status", common::run_status::CANCELLED),
+        ("local_taken_over_by", SAM),
+        ("local_handed_device", "dev_other"),
+    ] {
+        let was = run[field].as_str().unwrap();
+        for look in [false, true] {
+            let at = rfc(now());
+            put(open_here::OPEN_AT, if look { "" } else { &at }).await;
+            put("local_give_back_at", if look { &at } else { "" }).await;
+            let ask = json!([{"run": "RUNO17", "at": now(), "look": look}]).to_string();
+            let w = t.swap_open_asks(TEAM, &device, "", &ask).await.unwrap();
+            assert_eq!(w, Write::Done);
+            put(field, now_is).await;
+            let (_, v) = poll(&state, &tok, b.clone()).await;
+            assert!(v.get("open").is_none(), "{field}, {look}: {v}");
+            put(field, was).await;
+            let (_, v) = poll(&state, &tok, b.clone()).await;
+            assert!(v.get("open").is_none(), "{field}, {look}, again: {v}");
+        }
+    }
 }
 
 /// Two runs pressed at once are both asked for, and a runner that doesn't
@@ -369,6 +417,8 @@ async fn presses_for_runs_without_a_copy_keep_each_other() {
         let d = tables(&state).device(TEAM, &device).await.unwrap();
         d.unwrap().open_asks
     };
+    let d = t.device(TEAM, &device).await.unwrap().unwrap();
+    open_here::look_there(&t, &d, "RUNO13").await.unwrap();
     assert_eq!(asks().await, "", "it couldn't do anything with it");
     poll(&state, &tok, b).await;
     let other = json!([{"run": "RUNO99", "at": now()}]).to_string();

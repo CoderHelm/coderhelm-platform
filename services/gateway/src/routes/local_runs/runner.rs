@@ -1471,7 +1471,7 @@ pub async fn poll(
         let c = Caller { device, member };
         super::handed::back_without_a_copy(&state, &c).await;
     }
-    let mut unnamed = super::open_here::asked_there(&state, &c.device, &req.copies).await;
+    let mut unnamed = super::open_here::asked_there(&state, &c.device, &req).await;
     loop {
         let leases = renew_held(&state, &c, &team, &req).await;
         let offers = make_offers(&state, &c, &team, &req, &person).await;

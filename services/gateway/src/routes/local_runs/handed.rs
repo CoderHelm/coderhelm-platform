@@ -985,7 +985,7 @@ async fn without_a_machine(
     }
 }
 
-/// What a machine says to "Give it back" for a run it had named no copy of
+/// What a machine says to "Give it back" for a run it keeps no copy of
 /// ([`super::open_here::look_there`]). Nothing of it is there: the run goes
 /// on by itself. Something that isn't a copy: the page says so, and nothing
 /// goes on. `c` with the poll that brings the answer.

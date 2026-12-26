@@ -855,7 +855,8 @@ async fn a_run_its_machine_has_nothing_of_goes_back_from_its_branch() {
         Box::pin(async {
             press().await;
             let (_, v) = poll(&o.state, &o.tok, able.clone()).await;
-            v["open"][0]["ask"].as_str().unwrap().to_string()
+            let ask = v["open"][0]["ask"].as_str();
+            ask.unwrap_or_else(|| panic!("not told: {v}")).to_string()
         })
     };
     let says = |step: CopyStep, ask: &str| {
@@ -1503,6 +1504,15 @@ async fn a_run_nobody_has_a_copy_of_goes_back_by_itself() {
     let v = look().await;
     assert_eq!(v["step"], "not_opened", "{v}");
     assert_eq!(v["failed"], "Something of this run is on that computer.");
+
+    // Pressed again while it still says so: it looks again.
+    let there = answers("Something of this run is on that computer.", "");
+    Box::pin(o.page()).await;
+    told(&polls(there.clone()).await.1);
+    let (_, v) = polls(there).await;
+    assert!(v.get("open").is_none(), "once: {v}");
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_give_back_at"], "", "answered: {run}");
 
     // "Open Claude" takes a give-back that got no answer off the run.
     polls(able.clone()).await;

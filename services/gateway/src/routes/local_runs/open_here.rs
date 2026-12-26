@@ -26,6 +26,7 @@ use runner_api::open_here::{
     CAN_GIVE_BACK_BY_BRANCH, CAN_OPEN_CLAUDE, CAN_OPEN_WITHOUT_COPY, OFFLINE_SECS,
     OPEN_WITHIN_SECS,
 };
+use runner_api::poll::PollRequest;
 use runner_api::{ErrorBody, ErrorCode};
 use serde::{Deserialize, Serialize};
 
@@ -217,7 +218,7 @@ pub async fn open(
         if let Err(e) = t.set_run(&team, &run_id, &over).await {
             return unavailable("Give-back not taken off a run to open", e);
         }
-        if can(&d, CAN_OPEN_WITHOUT_COPY) && !names(&d, &run_id) {
+        if can(&d, CAN_OPEN_WITHOUT_COPY) {
             if let Err(e) = ask_there(&t, &d, &run_id, false).await {
                 return unavailable("Opening Claude not asked of the machine", e);
             }
@@ -244,14 +245,8 @@ pub async fn open(
     })
 }
 
-/// Whether `d` said that it has a copy of the run for the person.
-fn names(d: &Device, run: &str) -> bool {
-    let b = d.beat.as_ref();
-    b.is_some_and(|b| b.copies.iter().any(|c| c.run_id == run))
-}
-
-/// One press for a run the machine named no copy of, on the machine's own
-/// record: it is asked only about what it names or what is written there.
+/// One press, on the machine's own record: a poll is told of a run by what
+/// it names, and what this one named may not be in the next.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Ask {
     run: String,
@@ -271,10 +266,10 @@ fn asks(d: &Device) -> Vec<Ask> {
 }
 
 /// Asks `d` whether anything of a run is there that its person gives back,
-/// when it named no copy of it. The answer comes with its next polls
+/// unless it keeps a copy then. The answer comes with its next polls
 /// ([`super::handed::back_without_a_copy`]).
 pub(super) async fn look_there(t: &Tables, d: &Device, run: &str) -> Result<(), String> {
-    if !can(d, CAN_OPEN_WITHOUT_COPY) || names(d, run) {
+    if !can(d, CAN_OPEN_WITHOUT_COPY) {
         return Ok(());
     }
     // The last press counts: no window opens for an earlier one.
@@ -307,10 +302,10 @@ async fn ask_there(t: &Tables, d: &Device, run: &str, look: bool) -> Result<(), 
     Err("the machine's asks changed four times".into())
 }
 
-/// The runs its person asked to open or to give back that `d` named no copy
-/// of, for the poll: each is told once, and no window opens after
+/// The runs its person asked to open or to give back that nothing else in
+/// this poll tells `d` of: each is told once, and no window opens after
 /// [`OPEN_WITHIN_SECS`].
-pub async fn asked_there(state: &AppState, d: &Device, copies: &[CopyHere]) -> Vec<OpenAsk> {
+pub async fn asked_there(state: &AppState, d: &Device, req: &PollRequest) -> Vec<OpenAsk> {
     let mut out = Vec::new();
     if d.open_asks.is_empty() {
         return out;
@@ -329,15 +324,24 @@ pub async fn asked_there(state: &AppState, d: &Device, copies: &[CopyHere]) -> V
         }
     }
     for Ask { run, look, .. } in asks(d) {
-        // Named by now: it is told with the others ([`asked_open`],
-        // [`super::handed::asked_back`]).
-        if copies.iter().any(|c| c.run_id == run) {
+        // Told with the others: a window for any run it names
+        // ([`asked_open`]), a give-back only for a copy it keeps
+        // ([`super::handed::asked_back`]). It names a run it has nothing of
+        // too, to say so.
+        let told = if look {
+            req.handed.contains(&run)
+        } else {
+            req.copies.iter().any(|c| c.run_id == run)
+        };
+        if told {
             continue;
         }
         let Ok(item) = super::dash::run_item(state, &d.team_id, &run).await else {
             continue;
         };
         let pressed = if look { "local_give_back_at" } else { OPEN_AT };
+        // Given back, ended or on another machine meanwhile: dropped, since
+        // the press is off the machine's record by now.
         if !theirs(&item, d) || text(&item, pressed).is_empty() {
             continue;
         }
