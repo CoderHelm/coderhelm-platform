@@ -945,6 +945,9 @@ pub fn update_cmd(args: &[String]) -> i32 {
             Ok(()) => {
                 unit::restart();
                 println!("Back on the previous version.");
+                if let Some(next) = update::after_rollback() {
+                    println!("{next}");
+                }
                 0
             }
             Err(e) => {
@@ -970,12 +973,21 @@ pub fn update_cmd(args: &[String]) -> i32 {
         }
     };
     let target = update::target_bin().ok();
-    let code = match update::update_now() {
+    let left = update::left_behind();
+    let code = match update::update_now(update::By::Person) {
+        // Nothing else either: what follows changes other copies on PATH.
+        Err(e) if e == update::BUSY => {
+            eprintln!("{e}");
+            return 1;
+        }
         Ok(Some(tag)) => {
             refresh(true);
             match &target {
                 Some(t) => println!("Updated to {tag}, at {}.", t.display()),
                 None => println!("Updated to {tag}."),
+            }
+            if left.is_some() && left == update::tag_version(&tag) {
+                println!("This machine went back from that version before; it is installed again because you asked. To go back once more: coderhelm update --rollback");
             }
             0
         }

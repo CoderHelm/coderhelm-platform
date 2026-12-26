@@ -442,11 +442,11 @@ fn http() -> Result<reqwest::blocking::Client, String> {
 }
 
 /// The newest runner release among one page of GitHub's releases list:
-/// `runner-vX.Y.Z` tags only, drafts left out. Pre-releases count: every
-/// runner release is published as one (`--latest=false`, so GitHub's
-/// "latest" stays the self-hosted product's), and what makes a release
-/// trusted is the signed tag and the signature checked after, never
-/// GitHub's labels. A `-rc` suffix is never a runner release
+/// `runner-vX.Y.Z` tags only, drafts left out. GitHub's pre-release label
+/// is not read: those before 0.1.36 carry it, later ones are full releases
+/// (never GitHub's "latest", which stays the self-hosted product's), and
+/// what makes a release trusted is the signed tag and the signature checked
+/// after, never GitHub's labels. A `-rc` suffix is never a runner release
 /// ([`tag_version`]).
 pub fn newest_runner_tag(releases: &serde_json::Value) -> Option<String> {
     let mut best: Option<(String, (u64, u64, u64))> = None;
@@ -541,19 +541,23 @@ fn same_file(a: &Path, b: &Path) -> bool {
     canon(a).is_some() && canon(a) == canon(b)
 }
 
-/// The version of the runner at `p`, as it says itself (the file may have
-/// changed under this running process); this process's own when it can't
-/// say and is this binary. Empty when unknown.
-pub fn version_of(p: &Path) -> String {
-    let said = Command::new(p)
+/// The version the runner at `p` says it is.
+fn said_version(p: &Path) -> Option<String> {
+    Command::new(p)
         .arg("--version")
         .env("CODERHELM_NO_UNIT", "1")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()
-        .and_then(|o| parse_version(&String::from_utf8_lossy(&o.stdout)));
-    match said {
+        .and_then(|o| parse_version(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// The version of the runner at `p`, as it says itself (the file may have
+/// changed under this running process); this process's own when it can't
+/// say and is this binary. Empty when unknown.
+pub fn version_of(p: &Path) -> String {
+    match said_version(p) {
         Some(v) => v,
         None if std::env::current_exe().is_ok_and(|me| same_file(&me, p)) => {
             home::VERSION.to_string()
@@ -579,6 +583,34 @@ pub fn pick(latest: Option<&str>, installed: &str, highest: &str) -> Option<Stri
     let behind = runner_api::version_tuple(installed)
         .is_none_or(|have| runner_api::version_tuple(&v).is_some_and(|want| want > have));
     behind.then_some(best)
+}
+
+/// Who asks for an update.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum By {
+    /// The background service.
+    Service,
+    /// Somebody who typed `coderhelm update`.
+    Person,
+}
+
+fn left_file() -> PathBuf {
+    home::state_dir().join("rolled_back_from")
+}
+
+/// The version the last rollback left. None when there is none, or when the
+/// file doesn't name a version: it never holds back an update then.
+pub fn left_behind() -> Option<String> {
+    let said = std::fs::read_to_string(left_file()).ok()?;
+    tag_version(&format!("{TAG_PREFIX}{}", said.trim()))
+}
+
+/// What [`pick`] picks for `by`: the service never installs again the very
+/// version a rollback left, until something newer is out. A person may.
+fn due(latest: Option<&str>, installed: &str, highest: &str, by: By) -> Option<String> {
+    let tag = pick(latest, installed, highest)?;
+    let left = by == By::Service && left_behind().is_some_and(|v| tag_version(&tag) == Some(v));
+    (!left).then_some(tag)
 }
 
 fn download(
@@ -683,25 +715,81 @@ fn sha256_of(p: &Path) -> Option<String> {
         .map(|b| hex::encode(Sha256::digest(b)))
 }
 
+/// Said when a second update, or a rollback, starts beside a running one.
+pub const BUSY: &str = "CoderHelm is already checking for or installing an update on this machine, so nothing was changed. Try again in a few minutes.";
+
+/// One update or rollback at a time: the service's own and a typed one use
+/// the same folder and the same files.
+fn turn() -> Result<crate::signin::Turn, String> {
+    home::ensure().map_err(|e| e.to_string())?;
+    crate::signin::take_at(&home::state_dir().join("update.lock"), Duration::ZERO)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| BUSY.to_string())
+}
+
+/// The file an update of `target` replaces. Homebrew runs its copy through
+/// a link, which macOS gives as the running program: the link stays, and
+/// what it leads to is replaced. Not for the install's own runner, which is
+/// always a file of its own.
+fn behind_link(target: &Path) -> PathBuf {
+    if target == install_bin() {
+        return target.to_path_buf();
+    }
+    std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
+}
+
+fn on_disk(p: &Path) -> std::io::Result<()> {
+    std::fs::File::open(p)?.sync_all()
+}
+
+/// A whole copy of the program `from` at `to`, on disk before anything is
+/// renamed to it. One left there by an update that was cut off goes first.
+fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    home::remove(to);
+    std::fs::copy(from, to)?;
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755))?;
+    on_disk(to)
+}
+
+/// `staged` becomes `to`, whatever was there, and the folder is written to
+/// disk so that it stays so. A folder that can't be is only logged: `to` is
+/// the new file by then.
+fn swap_in(staged: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(staged, to)?;
+    if let Some((dir, Err(e))) = to.parent().map(|d| (d, on_disk(d))) {
+        log::event(
+            "update_folder_not_flushed",
+            &[("folder", &dir.to_string_lossy()), ("why", &e.to_string())],
+        );
+    }
+    Ok(())
+}
+
 /// Puts `new_bin` in place of `target` (the install's runner, see
 /// [`target_bin`]); the one it replaces is kept as `bin/coderhelm.previous`.
+/// Cut off at any moment, the program and the one kept before are each
+/// whole: both are written beside their place first, and nothing kept is
+/// replaced before the new one is ready to go in.
 /// The newest version this machine ran is written only once `target` is the
 /// new binary, byte for byte.
 pub fn apply(new_bin: &Path, tag: &str, target: &Path) -> Result<(), String> {
     home::private_dir(&home::bin_dir()).map_err(|e| e.to_string())?;
+    let file = behind_link(target);
+    let staged = file.with_extension("new");
     let prev = home::bin_dir().join("coderhelm.previous");
-    if target.is_file() {
-        std::fs::copy(target, &prev).map_err(|e| e.to_string())?;
-    }
-    let staged = target.with_extension("new");
+    let kept = prev.with_extension("keep");
     let put = || -> std::io::Result<()> {
-        std::fs::copy(new_bin, &staged)?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
-        std::fs::rename(&staged, target)
+        copy_whole(new_bin, &staged)?;
+        if file.is_file() {
+            copy_whole(&file, &kept)?;
+            swap_in(&kept, &prev)?;
+        }
+        swap_in(&staged, &file)
     };
     if let Err(e) = put() {
         home::remove(&staged);
+        home::remove(&kept);
         return Err(format!(
             "couldn't put the new version in place at {}: {e}",
             target.display()
@@ -742,6 +830,7 @@ pub fn apply(new_bin: &Path, tag: &str, target: &Path) -> Result<(), String> {
     }
     cfg.save().map_err(|e| e.to_string())?;
     let _ = home::write_private(&home::state_dir().join("updated"), tag.as_bytes());
+    home::remove(&left_file());
     home::remove(&home::state_dir().join("update"));
     log::event(
         "update_applied",
@@ -755,28 +844,58 @@ pub fn apply(new_bin: &Path, tag: &str, target: &Path) -> Result<(), String> {
 
 /// Restores the previous binary (once), into the install's runner.
 pub fn rollback() -> Result<(), String> {
+    let _turn = turn()?;
     let prev = home::bin_dir().join("coderhelm.previous");
     if !prev.is_file() {
         return Err("there is no previous version to go back to".into());
     }
-    let target = target_bin()?;
-    let staged = target.with_extension("new");
-    std::fs::copy(&prev, &staged).map_err(|e| e.to_string())?;
-    std::fs::rename(&staged, &target).map_err(|e| e.to_string())?;
+    let file = behind_link(&target_bin()?);
+    // The version it leaves, before anything changes. One too broken to say
+    // it is the one installed last.
+    let left = Some(version_of(&file))
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let tag = std::fs::read_to_string(home::state_dir().join("updated")).ok()?;
+            tag_version(tag.trim())
+        })
+        .unwrap_or_else(|| home::Config::load().highest_version);
+    if let Err(e) = home::write_private(&left_file(), left.as_bytes()) {
+        log::event("rollback_not_noted", &[("why", &e.to_string())]);
+    }
+    let staged = file.with_extension("new");
+    if let Err(e) = copy_whole(&prev, &staged).and_then(|()| swap_in(&staged, &file)) {
+        home::remove(&staged);
+        return Err(e.to_string());
+    }
     home::remove(&prev);
     home::remove(&home::state_dir().join("updated"));
-    log::event("update_rolled_back", &[]);
+    log::event("update_rolled_back", &[("from", &left)]);
     Ok(())
+}
+
+/// What comes next after a rollback, by the version now in place: 0.1.36 is
+/// the first that heeds the note of the one it left. None when it can't say
+/// its version.
+pub fn after_rollback() -> Option<String> {
+    let now = said_version(&target_bin().ok()?)?;
+    if runner_api::version_tuple(&now)? < (0, 1, 36) {
+        return Some(format!(
+            "This older version ({now}) updates itself again soon."
+        ));
+    }
+    let left = left_behind()?;
+    Some(format!("CoderHelm doesn't install {left} again by itself; it waits for a newer version. To install it all the same: coderhelm update"))
 }
 
 /// Checks and applies an update now, into the install's runner whichever
 /// copy runs this; `Ok(Some(tag))` when one was applied.
-pub fn update_now() -> Result<Option<String>, String> {
+pub fn update_now(by: By) -> Result<Option<String>, String> {
+    let _turn = turn()?;
     let cfg = home::Config::load();
     let target = target_bin()?;
     let installed = version_of(&target);
     let latest = latest_tag()?;
-    let Some(tag) = pick(latest.as_deref(), &installed, &cfg.highest_version) else {
+    let Some(tag) = due(latest.as_deref(), &installed, &cfg.highest_version, by) else {
         return Ok(None);
     };
     let bin = fetch_verified(&tag)?;
@@ -890,18 +1009,196 @@ mod tests {
             0o755
         );
 
+        // Homebrew makes what it installs read-only: such a one is updated,
+        // and so is the version after it.
+        let cellar = h.dir.join("cellar/coderhelm");
+        std::fs::create_dir_all(cellar.parent().unwrap()).unwrap();
+        std::fs::write(&cellar, b"runner 0.1.2").unwrap();
+        std::fs::set_permissions(&cellar, std::fs::Permissions::from_mode(0o555)).unwrap();
+        for _ in 0..2 {
+            apply(&new, "runner-v0.1.10", &cellar).unwrap();
+        }
+        assert_eq!(std::fs::read(&cellar).unwrap(), b"runner 0.1.10");
+        let prev = home::bin_dir().join("coderhelm.previous");
+        assert_eq!(std::fs::read(&prev).unwrap(), b"runner 0.1.10");
+
         // A place it can't be written to: an error, and nothing recorded.
         let locked = h.dir.join("locked");
         std::fs::create_dir_all(&locked).unwrap();
         let there = locked.join("coderhelm");
-        std::fs::write(&there, b"runner 0.1.10").unwrap();
+        std::fs::write(&there, b"runner 0.1.9 there").unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
         std::fs::write(&new, b"runner 0.1.11").unwrap();
         let e = apply(&new, "runner-v0.1.11", &there).unwrap_err();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(e.contains("couldn't put the new version in place"), "{e}");
         assert_eq!(home::Config::load().highest_version, "0.1.10");
-        assert_eq!(std::fs::read(&there).unwrap(), b"runner 0.1.10");
+        assert_eq!(std::fs::read(&there).unwrap(), b"runner 0.1.9 there");
+        assert_eq!(
+            std::fs::read(&prev).unwrap(),
+            b"runner 0.1.10",
+            "the version kept before stays"
+        );
+    }
+
+    #[test]
+    fn a_version_that_cant_be_kept_leaves_everything_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = home::testenv::home("applykeep");
+        home::ensure().unwrap();
+        home::private_dir(&home::bin_dir()).unwrap();
+        let (install, prev) = (install_bin(), home::bin_dir().join("coderhelm.previous"));
+        std::fs::write(&install, b"runner 0.1.9").unwrap();
+        std::fs::write(&prev, b"runner 0.1.8").unwrap();
+        let new = h.dir.join("x/coderhelm");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, b"runner 0.1.10").unwrap();
+        // It can't be read, so no whole copy of it can be kept.
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(apply(&new, "runner-v0.1.10", &install).is_err());
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(std::fs::read(&install).unwrap(), b"runner 0.1.9");
+        assert_eq!(std::fs::read(&prev).unwrap(), b"runner 0.1.8");
+        let mut there: Vec<_> = std::fs::read_dir(home::bin_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        there.sort();
+        assert_eq!(there, ["coderhelm", "coderhelm.previous"]);
+        // What an update that was cut off left there is no hindrance.
+        for left in ["coderhelm.new", "coderhelm.keep"] {
+            let left = home::bin_dir().join(left);
+            std::fs::write(&left, b"runn").unwrap();
+            std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        apply(&new, "runner-v0.1.10", &install).unwrap();
+        assert_eq!(std::fs::read(&install).unwrap(), b"runner 0.1.10");
+        assert_eq!(std::fs::read(&prev).unwrap(), b"runner 0.1.9");
+        // And back again.
+        rollback().unwrap();
+        assert_eq!(std::fs::read(&install).unwrap(), b"runner 0.1.9");
+        assert!(!prev.exists());
+    }
+
+    #[test]
+    fn homebrews_link_stays_a_link() {
+        let h = home::testenv::home("applylink");
+        home::ensure().unwrap();
+        // As Homebrew lays it out: bin/coderhelm leads into the version's folder.
+        let cellar = h.dir.join("brew/Cellar/coderhelm/0.1.2/bin/coderhelm");
+        let link = h.dir.join("brew/bin/coderhelm");
+        for f in [&cellar, &link] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&cellar, b"runner 0.1.2").unwrap();
+        let to = "../Cellar/coderhelm/0.1.2/bin/coderhelm";
+        std::os::unix::fs::symlink(to, &link).unwrap();
+        let new = h.dir.join("x/coderhelm");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, b"runner 0.1.10").unwrap();
+        apply(&new, "runner-v0.1.10", &link).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(to));
+        assert_eq!(std::fs::read(&cellar).unwrap(), b"runner 0.1.10");
+        let prev = home::bin_dir().join("coderhelm.previous");
+        assert_eq!(std::fs::read(prev).unwrap(), b"runner 0.1.2");
+        // The install's own place becomes a file, whatever it was.
+        std::os::unix::fs::symlink(&cellar, install_bin()).unwrap();
+        std::fs::write(&new, b"runner 0.1.11").unwrap();
+        apply(&new, "runner-v0.1.11", &install_bin()).unwrap();
+        assert!(std::fs::read_link(install_bin()).is_err());
+        assert_eq!(std::fs::read(install_bin()).unwrap(), b"runner 0.1.11");
+        assert_eq!(std::fs::read(&cellar).unwrap(), b"runner 0.1.10");
+    }
+
+    /// A program that says it is version `v`.
+    fn says(p: &Path, v: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, format!("#!/bin/sh\necho coderhelm {v}\n")).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_version_gone_back_from_isnt_installed_again_by_itself() {
+        let h = home::testenv::home("goback");
+        home::ensure().unwrap();
+        let (install, new) = (install_bin(), h.dir.join("x/coderhelm"));
+        let at = |latest: Option<&str>, by| {
+            let highest = home::Config::load().highest_version;
+            due(latest, "0.1.9", &highest, by)
+        };
+        let ten = Some("runner-v0.1.10".to_string());
+        says(&install, "0.1.9");
+        says(&new, "0.1.10");
+        apply(&new, "runner-v0.1.10", &install).unwrap();
+        rollback().unwrap();
+        let back = std::fs::read_to_string(&install).unwrap();
+        assert!(back.contains("coderhelm 0.1.9"), "{back}");
+        for latest in [Some("runner-v0.1.10"), Some("runner-v0.1.9"), None] {
+            assert_eq!(at(latest, By::Service), None, "{latest:?}");
+            assert_eq!(at(latest, By::Person), ten, "{latest:?}");
+        }
+        // Something newer is out.
+        assert_eq!(
+            at(Some("runner-v0.1.11"), By::Service).as_deref(),
+            Some("runner-v0.1.11")
+        );
+        // A note that says no version, an old one or one that can't be read
+        // holds nothing back.
+        for said in ["", "runner", "0.1.10.1", "0.1.8"] {
+            std::fs::write(left_file(), said).unwrap();
+            assert_eq!(at(Some("runner-v0.1.10"), By::Service), ten, "{said}");
+        }
+        std::fs::remove_file(left_file()).unwrap();
+        std::fs::create_dir(left_file()).unwrap();
+        assert_eq!(at(Some("runner-v0.1.10"), By::Service), ten);
+        std::fs::remove_dir(left_file()).unwrap();
+
+        // Installed again: forgotten. This one is too broken to say its version.
+        std::fs::write(&new, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::write(left_file(), "0.1.10").unwrap();
+        apply(&new, "runner-v0.1.10", &install).unwrap();
+        assert_eq!(left_behind(), None);
+        rollback().unwrap();
+        assert_eq!(left_behind().as_deref(), Some("0.1.10"));
+        assert_eq!(at(Some("runner-v0.1.10"), By::Service), None);
+    }
+
+    #[test]
+    fn a_folder_that_cant_be_flushed_is_logged_and_the_update_stands() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = home::testenv::home("noflush");
+        home::ensure().unwrap();
+        let (there, new) = (h.dir.join("open/coderhelm"), h.dir.join("x/coderhelm"));
+        says(&there, "0.1.9");
+        says(&new, "0.1.10");
+        // Files can be put there, but the folder can't be opened.
+        let folder = there.parent().unwrap();
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let done = apply(&new, "runner-v0.1.10", &there);
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(done, Ok(()));
+        assert_eq!(std::fs::read(&there).unwrap(), std::fs::read(&new).unwrap());
+        assert_eq!(home::Config::load().highest_version, "0.1.10");
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            let logs: String = std::fs::read_dir(home::logs_dir())
+                .unwrap()
+                .filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+                .collect();
+            assert!(logs.contains("update_folder_not_flushed"), "{logs}");
+        }
+    }
+
+    #[test]
+    fn a_second_update_says_that_one_is_running() {
+        let _h = home::testenv::home("updturn");
+        let first = turn().unwrap();
+        assert_eq!(update_now(By::Service).unwrap_err(), BUSY);
+        assert_eq!(rollback().unwrap_err(), BUSY);
+        drop(first);
+        assert_ne!(rollback().unwrap_err(), BUSY);
+        assert!(turn().is_ok());
     }
 
     #[test]

@@ -156,7 +156,7 @@ fn note_start() -> bool {
 /// daemon then ends and its unit starts the new one), `None` when it
 /// couldn't be asked for or checked.
 fn updated() -> Option<bool> {
-    match update::update_now() {
+    match update::update_now(update::By::Service) {
         Ok(Some(tag)) => {
             log::event("updated", &[("tag", &tag)]);
             Some(true)

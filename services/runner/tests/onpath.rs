@@ -239,3 +239,62 @@ fn every_test_that_starts_the_runner_keeps_out_of_the_shared_folders() {
     let runs = sh.matches("FAKE=\"$FAKE\"").count();
     assert!(runs >= 2 && runs == sh.matches("CODERHELM_LINK_DIRS=\"\"").count());
 }
+
+#[test]
+fn an_update_typed_beside_a_running_one_changes_nothing() {
+    use std::os::fd::AsRawFd;
+    let h = Home::new("busy");
+    // A second copy on PATH, which an update makes a link to the installed one.
+    std::fs::create_dir_all(h.link().parent().unwrap()).unwrap();
+    std::fs::copy(h.installed(), h.link()).unwrap();
+    let state = h.dir.join(".coderhelm/state");
+    std::fs::create_dir_all(&state).unwrap();
+    let running = std::fs::File::create(state.join("update.lock")).unwrap();
+    // SAFETY: flock on a descriptor `running` owns.
+    let held = unsafe { libc::flock(running.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(held, 0);
+    for args in [&["update"][..], &["update", "--rollback"]] {
+        let o = h.runner(args);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert_eq!(
+            text(&o).trim(),
+            "CoderHelm is already checking for or installing an update on this machine, so nothing was changed. Try again in a few minutes."
+        );
+        let copy = std::fs::symlink_metadata(h.link()).unwrap();
+        assert!(copy.is_file(), "the second copy was changed");
+    }
+}
+
+#[test]
+fn a_rollback_says_what_the_version_now_in_place_does_next() {
+    use std::os::unix::fs::PermissionsExt;
+    let waits = format!(
+        "\nCoderHelm doesn't install {} again by itself; it waits for a newer version. To install it all the same: coderhelm update",
+        env!("CARGO_PKG_VERSION")
+    );
+    for (before, next) in [
+        (
+            "echo coderhelm 0.1.35",
+            "\nThis older version (0.1.35) updates itself again soon.",
+        ),
+        ("echo coderhelm 0.1.36", waits.as_str()),
+        // It can't say its version: neither is said.
+        ("exit 1", ""),
+    ] {
+        let h = Home::new("back");
+        let prev = h.dir.join(".coderhelm/bin/coderhelm.previous");
+        std::fs::write(&prev, format!("#!/bin/sh\n{before}\n")).unwrap();
+        std::fs::set_permissions(&prev, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let o = h
+            .cmd(&h.installed())
+            .args(["update", "--rollback"])
+            .env("CODERHELM_LAUNCHCTL", "/usr/bin/false")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).trim(),
+            format!("Back on the previous version.{next}")
+        );
+    }
+}

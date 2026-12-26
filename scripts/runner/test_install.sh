@@ -310,6 +310,29 @@ else
   bad "an upgrade keeps the previous runner for one rollback"
 fi
 
+new_case killed
+run --version 1.2.0 --no-setup
+mkdir "$CASE/kill"
+# Stops the script just before the new runner goes into place.
+cat > "$CASE/kill/mv" <<'EOF'
+#!/bin/sh
+case "$2" in */.coderhelm.new) kill -9 "$PPID"; exit 1 ;; esac
+exec "$REAL_MV" "$@"
+EOF
+sed -i.bak "s#\"\$REAL_MV\"#$(command -v mv)#" "$CASE/kill/mv"
+chmod +x "$CASE/kill/mv"
+RUN_PATH="$CASE/kill:$STUBS:$TOOLS"
+run --version 1.3.0 --no-setup
+unset RUN_PATH
+prev=$("$CASE/home/.coderhelm/bin/coderhelm.previous" --version 2>/dev/null || true)
+if [ "$RC" != 0 ] && [ "$(installed)" = 1.2.0 ] && [ "$prev" = "coderhelm 1.2.0" ]; then
+  ok "an upgrade killed halfway leaves a runner in place"
+else
+  bad "an upgrade killed halfway leaves a runner in place"
+fi
+run --version 1.3.0 --no-setup
+if [ "$RC" = 0 ] && [ "$(installed)" = 1.3.0 ]; then ok "the upgrade works when it is run again"; else bad "the upgrade works when it is run again"; fi
+
 new_case same
 run --version 1.2.0 --no-setup
 : > "$FAKE/curl.log"
@@ -555,6 +578,34 @@ sh "$HERE/homebrew_formula.sh" 1.2.0 "$CASE/short" > /dev/null 2> "$CASE/out"
 RC=$?
 set -e
 if [ "$RC" != 0 ] && grep -q "no coderhelm-linux-x86_64" "$CASE/out"; then ok "a formula with a platform missing is refused"; else bad "a formula with a platform missing is refused"; fi
+
+# ── The release's label ──────────────────────────────────────────────
+# The lines of the release workflow that choose between a full release and a
+# pre-release, run as they are.
+new_case label
+label=$(sed -n '/^ *pre=false$/,/esac$/p' "$HERE/../../.github/workflows/runner-release.yml")
+labelled() {
+  # shellcheck disable=SC2016 # for the script it writes
+  printf '%s\n' "$label" 'echo "$pre"' > "$CASE/label.sh"
+  got=$(TAG="$1" sh "$CASE/label.sh" 2>&1) || true
+  echo "$1: pre-release is $got" > "$CASE/out"
+  if [ "$got" = "$2" ]; then ok "$3"; else bad "$3"; fi
+}
+labelled runner-v0.1.31 false "a plain version is published as a full release"
+labelled runner-v0.1.31-rc.1 true "a version with a suffix is published as a pre-release"
+
+# GitHub's "latest" stays the self-hosted product's.
+new_case latest
+# shellcheck disable=SC2016 # a pattern
+sed -n '/^ *latest=\$(gh api/,/esac$/p' "$HERE/../../.github/workflows/runner-release.yml" > "$CASE/lines"
+latest_is() {
+  # shellcheck disable=SC2016 # for the script it writes
+  { echo 'set -e'; echo 'gh() { echo "$SAYS"; }'; cat "$CASE/lines"; } > "$CASE/latest.sh"
+  if SAYS="$1" GITHUB_REPOSITORY=acme/web sh "$CASE/latest.sh" > "$CASE/out" 2>&1; then got=passes; else got=fails; fi
+  if [ -s "$CASE/lines" ] && [ "$got" = "$2" ]; then ok "$3"; else bad "$3"; fi
+}
+latest_is v0.8.1 passes "a self-hosted release as GitHub's latest is right"
+latest_is runner-v0.1.31 fails "a runner release as GitHub's latest is an error"
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAILED"
 [ "$FAILED" = 0 ]
