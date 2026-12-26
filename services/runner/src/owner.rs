@@ -17,15 +17,17 @@ use crate::{checkpoint, daemon, home, kept, log, runlog, unit, wipe};
 /// What the state folder holds of the machine itself. Everything else in it
 /// was learned for the last person (approvals, setups, answers, queries, a
 /// pause) and goes with them, so a new file does too unless it is named here.
-const MACHINES: [&str; 9] = [
+const MACHINES: [&str; 11] = [
     "folder_access.json",
     "locks",
     "notifier.json",
+    "rolled_back_from",
     "running",
     "service-heal",
     "signin.lock",
     "starts",
     "update",
+    "update.lock",
     "updated",
 ];
 
@@ -376,6 +378,22 @@ mod tests {
             assert!(!cfg.enrolled() && !home::Config::load().enrolled());
             assert!(cfg.repos.is_empty() && cfg.safe_env.is_empty());
             assert_eq!(cfg.machine_name, "maple");
+        }
+    }
+
+    #[test]
+    fn what_an_update_or_a_rollback_noted_stays_the_machines() {
+        let _h = home::testenv::home("ownupd");
+        home::ensure().unwrap();
+        for (f, goes) in [
+            ("rolled_back_from", false),
+            ("update.lock", false),
+            ("updated", false),
+            ("queries", true),
+        ] {
+            let p = home::state_dir().join(f);
+            std::fs::write(&p, "0.1.10").unwrap();
+            assert_eq!(learned().contains(&p), goes, "{f}");
         }
     }
 

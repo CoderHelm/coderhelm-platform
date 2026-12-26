@@ -459,9 +459,13 @@ main() {
     chmod 0700 "$home"
     cp "$tmp/x/coderhelm" "$bin_dir/.coderhelm.new"
     chmod 0755 "$bin_dir/.coderhelm.new"
-    # The runner it replaces is kept for one rollback.
+    # The runner it replaces is kept for one rollback: a copy of it, so that
+    # there is a runner in place at every moment.
     if [ -f "$dest" ]; then
-      mv -f "$dest" "$bin_dir/coderhelm.previous"
+      rm -f "$bin_dir/.coderhelm.keep"
+      cp "$dest" "$bin_dir/.coderhelm.keep"
+      chmod 0755 "$bin_dir/.coderhelm.keep"
+      mv -f "$bin_dir/.coderhelm.keep" "$bin_dir/coderhelm.previous"
     fi
     mv -f "$bin_dir/.coderhelm.new" "$dest"
     # macOS: the notification helper, when the release carries it (a click

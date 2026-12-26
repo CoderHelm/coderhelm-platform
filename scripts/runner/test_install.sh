@@ -310,6 +310,29 @@ else
   bad "an upgrade keeps the previous runner for one rollback"
 fi
 
+new_case killed
+run --version 1.2.0 --no-setup
+mkdir "$CASE/kill"
+# Stops the script just before the new runner goes into place.
+cat > "$CASE/kill/mv" <<'EOF'
+#!/bin/sh
+case "$2" in */.coderhelm.new) kill -9 "$PPID"; exit 1 ;; esac
+exec "$REAL_MV" "$@"
+EOF
+sed -i.bak "s#\"\$REAL_MV\"#$(command -v mv)#" "$CASE/kill/mv"
+chmod +x "$CASE/kill/mv"
+RUN_PATH="$CASE/kill:$STUBS:$TOOLS"
+run --version 1.3.0 --no-setup
+unset RUN_PATH
+prev=$("$CASE/home/.coderhelm/bin/coderhelm.previous" --version 2>/dev/null || true)
+if [ "$RC" != 0 ] && [ "$(installed)" = 1.2.0 ] && [ "$prev" = "coderhelm 1.2.0" ]; then
+  ok "an upgrade killed halfway leaves a runner in place"
+else
+  bad "an upgrade killed halfway leaves a runner in place"
+fi
+run --version 1.3.0 --no-setup
+if [ "$RC" = 0 ] && [ "$(installed)" = 1.3.0 ]; then ok "the upgrade works when it is run again"; else bad "the upgrade works when it is run again"; fi
+
 new_case same
 run --version 1.2.0 --no-setup
 : > "$FAKE/curl.log"
