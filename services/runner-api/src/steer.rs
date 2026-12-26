@@ -228,6 +228,10 @@ pub struct RunRow {
     /// Nothing works on it yet: it waits for its turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
+    /// It is being planned, and changes made after a takeover can't be given
+    /// back: why, to say before the takeover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_push: Option<crate::handed::NoPush>,
 }
 
 fn is_zero(n: &u64) -> bool {

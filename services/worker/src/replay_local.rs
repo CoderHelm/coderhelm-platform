@@ -294,6 +294,9 @@ fn alone(test: &str) -> bool {
     false
 }
 
+/// The longest a replay takes: one that waits for good says so.
+const REPLAY_MOST: std::time::Duration = std::time::Duration::from_secs(240);
+
 /// Runs a replay on a thread with a deep stack: a whole step is one future,
 /// too deep unoptimised for a test's own thread.
 pub(crate) fn deep<F: std::future::Future<Output = ()>>(
@@ -306,9 +309,12 @@ pub(crate) fn deep<F: std::future::Future<Output = ()>>(
             .with_test_writer()
             .try_init();
     }
+    // Gone when the thread ends, however it ends.
+    let (runs, ended) = std::sync::mpsc::channel::<()>();
     let ran = std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || {
+            let _runs = runs;
             // As the worker's own: a step's end waits on its last writes
             // (`block_in_place`), which one thread can't do.
             tokio::runtime::Builder::new_multi_thread()
@@ -319,9 +325,12 @@ pub(crate) fn deep<F: std::future::Future<Output = ()>>(
                 .unwrap()
                 .block_on(replay())
         })
-        .unwrap()
-        .join();
-    if let Err(why) = ran {
+        .unwrap();
+    let waited = ended.recv_timeout(REPLAY_MOST);
+    if waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+        panic!("the replay hangs: it hasn't ended in {REPLAY_MOST:?}");
+    }
+    if let Err(why) = ran.join() {
         std::panic::resume_unwind(why);
     }
 }
@@ -5423,11 +5432,18 @@ impl Replay {
         (branch, commit)
     }
 
-    /// She gives it back, as the gateway leaves the run.
+    /// She gives it back, as the gateway leaves the run: her takeover took
+    /// the waiting round off her queue and named it on the run.
     async fn gives_the_plan_back(&mut self, branch: &str) {
         use common::local_runs::given::BRANCH;
-        let sets = [("local_state", text("running")), (BRANCH, text(branch))];
-        self.tables().set_run(TEAM, &self.run, &sets).await.unwrap();
+        let sets = [
+            ("local_state", text("running")),
+            ("local_round_kind", text("plan")),
+            (BRANCH, text(branch)),
+        ];
+        let t = self.tables();
+        t.delete_work(TEAM, ANA, &self.run).await.unwrap();
+        t.set_run(TEAM, &self.run, &sets).await.unwrap();
         self.taken = self.aws.store.sent().len();
     }
 
@@ -5529,7 +5545,8 @@ fn a_question_and_a_second_give_back_keep_everything() {
 
         r.run = ulid::Ulid::new().to_string();
         let mut again = r.ticket(Some(ANA));
-        let answer = json!({"question": "Is the note shown when it is empty?",
+        let answer = json!({"question_id": "q1", "author": "Ana Moreau",
+            "question": "Is the note shown when it is empty?",
             "answer": "Never show an empty note."});
         again.answers = vec![serde_json::from_value(answer).unwrap()];
         r.step(again).await;
@@ -5591,17 +5608,19 @@ fn an_approved_plan_is_coded_on_what_was_given_back() {
         let ended = [("status", text("retried")), ("local_state", text(""))];
         r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
 
-        r.run = ulid::Ulid::new().to_string();
+        let plans = |r: &Replay| r.steps().iter().filter(|s| **s == "plan").count();
+        let planned = plans(&r);
+        let earlier = std::mem::replace(&mut r.run, ulid::Ulid::new().to_string());
+        // As the run page's answer sends it.
         let mut again = r.ticket(Some(ANA));
-        let yes = json!({"question": foryou::PLAN_QUESTION, "answer": foryou::PLAN_APPROVE});
+        let yes = json!({"question_id": "plan", "author": "Ana Moreau",
+            "question": foryou::PLAN_QUESTION, "answer": foryou::PLAN_APPROVE});
         again.answers = vec![serde_json::from_value(yes).unwrap()];
+        again.resume_from = Some(earlier);
         r.step(again).await;
         assert_eq!(r.row()["kept_branch"], json!(branch), "{}", r.whole_story());
-        if r.brief(PLAN_ROUND).await.is_some() {
-            let why = RouteReason::AssigneeRunner;
-            let next = r.machine_ends_plan(&good_plan(), why).await;
-            r.step(next).await;
-        }
+        assert!(r.brief(PLAN_ROUND).await.is_none(), "a machine plans again");
+        assert_eq!(plans(&r), planned, "the plan she approved was made again");
         assert!(r.brief(1).await.is_none(), "{}", r.whole_story());
         went_on_from(&r, &branch, &commit);
     });
@@ -5647,10 +5666,18 @@ fn a_given_back_branch_that_is_gone_stops_the_plan() {
         let whole = format!("heads/{branch}");
         r.git.lock().unwrap().refs.remove(&whole);
         let next = r.next();
-        let step = crate::passes::orchestrate_ticket(&r.state, next);
-        let why = Box::pin(step).await.expect_err("it planned").to_string();
-        assert!(why.contains(&branch) && why.contains("on GitHub"), "{why}");
+        let _ = Box::pin(crate::passes::orchestrate_ticket(&r.state, next)).await;
         assert_eq!(r.planner_asked(), "", "{}", r.whole_story());
+        assert_eq!(
+            r.row()["status"],
+            json!("needs_input"),
+            "{}",
+            r.whole_story()
+        );
+        let notes = r.row()["progress_notes"].to_string();
+        let why = format!("`{branch}`, which has the work this run goes on from, isn't on GitHub");
+        assert!(notes.contains(&why), "{notes}");
+        assert!(notes.contains("Push the branch again"), "{notes}");
     });
 }
 

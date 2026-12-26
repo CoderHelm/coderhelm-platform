@@ -257,6 +257,32 @@ pub(super) async fn page_says(
     }
 }
 
+/// Why a run that is still planned can't take changes back, from its record
+/// alone: said before the person takes it over. `None` when it can, or isn't
+/// being planned. A plan no machine claimed yet isn't the run's round so far:
+/// only its state says that it waits.
+pub(super) fn says_first(rec: &RunRecord, item: &Item) -> Option<NoPush> {
+    let planned = rec.kind == RoundKind::Plan || text(item, "plan_state") == "waiting";
+    planned.then(|| plan_says(item)).flatten()
+}
+
+fn plan_says(item: &Item) -> Option<NoPush> {
+    if text(item, "run_repos").contains(',') {
+        return Some(several_repositories());
+    }
+    let why = "This run is still being planned, and CoderHelm can't take changes back for it yet.";
+    text(item, given::PLAN_BRANCH)
+        .is_empty()
+        .then(|| none("planning", why))
+}
+
+/// One branch says nothing of the others.
+fn several_repositories() -> NoPush {
+    let why =
+        "This run changes several repositories, and CoderHelm can only take back a run in one.";
+    none("several_repositories", why)
+}
+
 /// The one branch the run's work is on, or goes on first.
 pub(super) async fn branch_of(
     t: &Tables,
@@ -265,26 +291,21 @@ pub(super) async fn branch_of(
     item: &Item,
 ) -> Result<Branch, String> {
     let run = &rec.run_id;
-    // One branch says nothing of the others.
-    let several_repositories = || {
-        let why =
-            "This run changes several repositories, and CoderHelm can only take back a run in one.";
-        Ok(Err(none("several_repositories", why)))
-    };
+    if rec.kind == RoundKind::Plan {
+        if let Some(why) = plan_says(item) {
+            return Ok(Err(why));
+        }
+    }
     if text(item, "run_repos").contains(',') {
-        return several_repositories();
+        return Ok(Err(several_repositories()));
     }
     if rec.round > 0 {
         let key = Tables::blob_key(team, run, rec.round, "brief");
         if t.blob::<Brief>(&key).await?.is_some_and(|b| several(&b)) {
-            return several_repositories();
+            return Ok(Err(several_repositories()));
         }
     }
     let branch = match rec.kind {
-        RoundKind::Plan if text(item, given::PLAN_BRANCH).is_empty() => {
-            let why = "This run is still being planned, and CoderHelm can't take changes back for it yet.";
-            return Ok(Err(none("planning", why)));
-        }
         RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix | RoundKind::Conflict => {
             text(item, "local_pr_branch")
         }

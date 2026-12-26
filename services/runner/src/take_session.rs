@@ -338,7 +338,7 @@ enum Got {
 fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, String> {
     let before: Vec<String> = handover::all().into_iter().map(|h| h.worktree).collect();
     let runs_here = works(entry);
-    let row = if runs_here {
+    let row = if runs_here && entry.kind != RoundKind::Plan {
         RunRow::default()
     } else {
         row_of(run_id)
@@ -399,7 +399,7 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
     let news = a.no_push.clone().filter(|n| {
         let known = match n.code.as_str() {
             "updating" | "unknown" => true,
-            _ => n.message.is_empty(),
+            _ => n.message.is_empty() || planning && row.no_push.as_ref() == Some(n),
         };
         !known
     });
@@ -496,13 +496,22 @@ fn plan_too(entry: &runs::Entry, row: &RunRow) -> bool {
     } else {
         &entry.title
     };
-    two_ways(&Ways {
-        ticket: ticket.map_or("This run", String::as_str),
-        title,
-        says: &[
+    let why = row.no_push.as_ref().map(|n| style::clean(&n.message));
+    let why = why.filter(|w| !w.is_empty());
+    let says = match &why {
+        None => [
             "CoderHelm is still planning this. You can start on it here with Claude.",
             "When you give it back, CoderHelm plans what is left on top of your work. If you change nothing, the planning goes on.",
         ],
+        Some(w) => [
+            w.as_str(),
+            "You can work on it here with Claude all the same. What you change stays in your copy. If you change nothing, you can give it back and the planning goes on.",
+        ],
+    };
+    two_ways(&Ways {
+        ticket: ticket.map_or("This run", String::as_str),
+        title,
+        says: &says,
         yes: ("Take it over", "Claude opens here"),
         no: ("Leave it planning", "nothing changes"),
         esc: "leave it planning",

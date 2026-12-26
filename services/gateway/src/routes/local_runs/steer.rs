@@ -104,7 +104,7 @@ fn typed(active: Option<&str>) -> bool {
 }
 
 /// The fields a [`RunRow`] is made of.
-pub(crate) const ROW_FIELDS: [&str; 33] = [
+pub(crate) const ROW_FIELDS: [&str; 37] = [
     "run_id",
     "status",
     "ticket_id",
@@ -138,6 +138,10 @@ pub(crate) const ROW_FIELDS: [&str; 33] = [
     "lease_until",
     "team_kind",
     "repo",
+    "run_repos",
+    "local_round_kind",
+    common::local_runs::given::PLAN_BRANCH,
+    "plan_state",
 ];
 
 type Item = std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>;
@@ -220,6 +224,11 @@ fn row_of(i: &Item, person: &str) -> RunRow {
             rec.machine_name.clone()
         } else {
             String::new()
+        },
+        no_push: if rec.executor == Executor::Local {
+            super::by_branch::says_first(&rec, i)
+        } else {
+            None
         },
         interrupted,
         queued,

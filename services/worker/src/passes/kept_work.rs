@@ -92,7 +92,7 @@ pub(crate) async fn find(
         let branch = known;
         let (owner, name) = (&msg.repo_owner, &msg.repo_name);
         if super::recover::branch_missing(github, owner, name, &branch).await {
-            return Err(format!("`{branch}`, which has the work this run goes on from, isn't on GitHub any more. Push it again, then retry the run.").into());
+            return Err(format!("`{branch}`, {}.", common::run_recovery::WORK_GONE).into());
         }
         return load(msg, github, branch).await.map(Some);
     }

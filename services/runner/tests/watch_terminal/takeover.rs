@@ -62,17 +62,23 @@ fn fern(name: &str, does: &str) -> Fern {
 
 /// `more`: what the server says beside, about whose the run is.
 fn fern_with(name: &str, does: &str, more: Value) -> Fern {
+    fern_listed(name, does, more, json!({}))
+}
+
+/// `row`: what the server's list says beside, about the run.
+fn fern_listed(name: &str, does: &str, more: Value, row: Value) -> Fern {
     // The answer to taking it over, and to asking whose it is.
     let takeover = json!({
         "whose": "yours", "round": 1, "taken_at": "2026-12-24T15:00:00Z",
         "run_id": "r1", "ticket": "FERN-128", "repo": REPO, "branch": BRANCH,
         "push_to": BRANCH, "was_writing": false, "copy_on": "", "message": "Priya took over."
     });
-    let team = json!({"runs": [{
+    let listed = json!({
         "run_id": "r1", "status": "needs_input", "ticket": "FERN-128", "repo": REPO,
         "title": "Let shoppers save a cart for later", "mine": true,
         "reason": "Should a saved item keep its price?"
-    }]});
+    });
+    let team = json!({"runs": [with(listed, row)]});
     let talk = json!({
         "run_id": "r1", "status": "needs_input",
         "messages": [{"id": "m1", "at": ago(60), "by_name": "Sam",
@@ -590,6 +596,32 @@ fn a_run_that_is_still_planning_is_asked_about_first() {
     has(&t.ends(), "goes on planning");
     put_back(&f, &t);
     assert!(f.asked("/takeover").is_empty(), "nothing was taken over");
+}
+
+/// What can't go back is part of that question, and isn't said twice.
+#[test]
+fn a_planning_run_that_cant_take_changes_back_says_so_first() {
+    let why = json!({"no_push": {
+        "code": "several_repositories",
+        "message": "This run changes several repositories."
+    }});
+    let row = with(json!({"step": "plan"}), why.clone());
+    let more = with(json!({"push_to": ""}), why);
+    let f = fern_listed("tk-plan-no", EDIT, more, row);
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    let s = t.shows("> Take it over");
+    picture(&s);
+    has(&s, "This run changes several repositories.");
+    has(&s, "What you change stays in");
+    has(&s, "your copy. If you change nothing, you can give it back");
+    assert!(!s.text().contains("plans what is left"), "{}", s.text());
+    assert!(f.asked("/takeover").is_empty(), "taken before the answer");
+    answer(&mut t, "\r");
+    has(&t.shows("not possible, see above"), "> Keep it for now");
+    assert!(f.m.home.join("claude-0").exists());
+    answer(&mut t, "\x1b");
+    t.ends();
+    f.still_theirs();
 }
 
 #[test]

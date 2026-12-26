@@ -1997,6 +1997,10 @@ async fn planning(run: &'static str) -> Own {
     set(&o.state, run, "local_branch", "").await;
     o.branch = format!("shop-500-plan-{}", run.to_lowercase());
     set(&o.state, run, given::PLAN_BRANCH, &o.branch).await;
+    let t = tables(&o.state);
+    let (mut w, _) = t.work_as_kept(TEAM, PRIYA, run).await.unwrap().unwrap();
+    w.kind = Some(RoundKind::Plan);
+    t.put_work(&w).await.unwrap();
     let v = o.take().await;
     assert_eq!(
         (&v["push_to"], &v["no_push"]),
@@ -2075,4 +2079,50 @@ async fn a_planning_run_whose_machine_is_gone_goes_back_from_another() {
     assert_eq!((s, &v["verdict"]), want, "{v}");
     let run = run_item(&o.state, o.run).await;
     assert_eq!(run[given::BRANCH], json!(o.branch), "{run}");
+}
+
+/// Whether a run that is still planned takes changes back is said before she
+/// takes it over: to her terminal, and to its page.
+#[tokio::test]
+async fn a_planning_run_says_first_when_changes_cant_go_back() {
+    let o = Own::coding("BYB110").await;
+    let row = || async {
+        let which = super::steer::Which {
+            ids: Some(o.run.into()),
+            ..Default::default()
+        };
+        let asked = axum::extract::Query(which);
+        let rows = super::steer::team_runs(State(o.state.clone()), bearer(&o.tok), asked);
+        let (s, v) = read(rows.await).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v["runs"][0]["no_push"].clone()
+    };
+    let says = || async {
+        let row = row().await;
+        let priya = claims(PRIYA, "member", None);
+        let Ok(page) = super::dash::run_view(&o.state, &priya, TEAM, o.run).await else {
+            panic!("the run page reads");
+        };
+        let page = serde_json::to_value(page).unwrap();
+        assert_eq!(page["claude"]["no_push"], row, "{page}");
+        row
+    };
+    // Coding: nothing to say beforehand.
+    assert_eq!(says().await, Value::Null);
+    // Its plan waits for a machine: no round of the run's own yet.
+    set(&o.state, o.run, "plan_state", "waiting").await;
+    assert_eq!(row().await["code"], "planning");
+    set(&o.state, o.run, "plan_state", "running").await;
+    set(&o.state, o.run, "local_round_kind", "plan").await;
+    let v = says().await;
+    assert_eq!(v["code"], "planning", "{v}");
+    assert!(v["message"]
+        .as_str()
+        .unwrap()
+        .contains("can't take changes back"));
+    set(&o.state, o.run, given::PLAN_BRANCH, "shop-500-plan").await;
+    assert_eq!(says().await, Value::Null);
+    set(&o.state, o.run, "run_repos", "larkspur/shop,larkspur/mail").await;
+    assert_eq!(says().await["code"], "several_repositories");
+    assert_eq!(o.take().await["no_push"]["code"], "several_repositories");
 }
