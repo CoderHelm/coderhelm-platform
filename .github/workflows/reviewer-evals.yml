@@ -49,14 +49,43 @@ on:
           route-review: the synthetic review measurement (review_cases/measure).
           route-implement: the synthetic implement measurement
           (model_route_cases/implement), on implement_model.
+          route-plan and route-judge: invented tickets for the planner and
+          decisions for the stop judge, on implement_model.
         type: choice
         default: nightly
         options:
           - nightly
           - route-review
           - route-implement
+          - route-plan
+          - route-judge
+      effort:
+        description: >-
+          The effort the measured work runs at (route suites). production: the
+          one each job runs at now.
+        type: choice
+        default: production
+        options:
+          - production
+          - low
+          - medium
+          - high
+      cases:
+        description: Only the first so many cases (route suites; 0 is all).
+        type: string
+        default: "0"
+      check_ins:
+        description: >-
+          route-implement: adds the tickets that test when to stop, with or
+          without the paragraph against needless stops in the prompt.
+        type: choice
+        default: "off"
+        options:
+          - "off"
+          - with
+          - without
       implement_model:
-        description: The model the coder runs on (route-implement only).
+        description: The model the coder, the planner and the judge run on (route suites).
         type: choice
         default: us.anthropic.claude-opus-5-5
         options:
@@ -115,12 +144,19 @@ jobs:
           EVAL_REVIEW_MODEL: ${{ inputs.review_model || 'us.anthropic.claude-opus-5-5' }}
           EVAL_CRITIC_MODEL: ${{ (inputs.critic_model != '' && inputs.critic_model != 'same') && inputs.critic_model || inputs.review_model || 'us.anthropic.claude-opus-5-5' }}
           EVAL_IMPLEMENT_MODEL: ${{ inputs.implement_model || 'us.anthropic.claude-opus-5-5' }}
+          EVAL_PLAN_MODEL: ${{ inputs.implement_model || 'us.anthropic.claude-opus-5-5' }}
+          EVAL_JUDGE_MODEL: ${{ inputs.implement_model || 'us.anthropic.claude-opus-5-5' }}
           EVAL_REPEAT: ${{ inputs.repeat || '1' }}
+          EVAL_EFFORT: ${{ inputs.effort || 'production' }}
+          EVAL_CASES: ${{ inputs.cases || '0' }}
+          EVAL_CHECKINS: ${{ inputs.check_ins || 'off' }}
           SUITE: ${{ inputs.suite || 'nightly' }}
         run: |
           case "$SUITE" in
             route-review) filter=model_route_eval::route_review_live ;;
             route-implement) filter=model_route_eval::route_implement_live ;;
+            route-plan) filter=effort_eval::effort_plan_live ;;
+            route-judge) filter=effort_eval::effort_judge_live ;;
             *) filter=review_eval ;;
           esac
           cargo test -p worker "$filter" -- --ignored --nocapture 2>&1 | tee eval.log

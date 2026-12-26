@@ -1206,7 +1206,7 @@ pub async fn run(
             "medium" => 60,
             _ => 80,
         },
-        max_tokens: 16384,
+        max_tokens: common::model_caps::long_reply_tokens(model_id),
         deadline,
         effort: None,
     };
@@ -1369,7 +1369,7 @@ pub async fn run(
             ));
             let remediation_opts = llm::ConverseOptions {
                 max_turns: 20,
-                max_tokens: 16384,
+                max_tokens: common::model_caps::long_reply_tokens(model_id),
                 deadline,
                 effort: None,
             };
@@ -1446,7 +1446,7 @@ pub async fn run(
         ));
         let opts = llm::ConverseOptions {
             max_turns: 12,
-            max_tokens: 16384,
+            max_tokens: common::model_caps::long_reply_tokens(model_id),
             deadline,
             effort: None,
         };
@@ -1492,7 +1492,7 @@ pub async fn run(
         ));
         let opts = llm::ConverseOptions {
             max_turns: 20,
-            max_tokens: 16384,
+            max_tokens: common::model_caps::long_reply_tokens(model_id),
             deadline,
             effort: None,
         };

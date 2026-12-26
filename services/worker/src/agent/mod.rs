@@ -1,5 +1,6 @@
 pub mod anthropic;
 pub mod llm;
+pub(crate) mod loop_gaps;
 pub mod mcp;
 pub mod policy;
 pub mod provider;

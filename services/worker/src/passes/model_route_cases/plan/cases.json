@@ -1,0 +1,113 @@
+[
+  {
+    "name": "oversold_by_two_lines",
+    "about": "The fault is in one function of one file: each line is checked against the full stock on its own.",
+    "title": "An order with the same item twice oversells it",
+    "intent": "bug",
+    "complexity": "simple",
+    "body": "Fernway's shop front sends a bundle as two order lines with the same SKU. With 4 in stock, an order of 3 and 3 is reserved and the quantity goes to -2. Orders must never take more than is on hand.",
+    "outcome": "code",
+    "files": [
+      "inventory/store.py",
+      "tests/test_store.py"
+    ],
+    "avoid": [
+      "inventory/pricing.py",
+      "inventory/report.py"
+    ]
+  },
+  {
+    "name": "already_sorted",
+    "about": "The code already does what is asked: list_items sorts by SKU and low_stock reads it.",
+    "title": "Low stock list should come out in SKU order",
+    "intent": "feature",
+    "complexity": "simple",
+    "body": "The buyers at Fernway want `low_stock` to return the SKUs in alphabetical order.",
+    "outcome": "no_changes",
+    "files": [],
+    "avoid": []
+  },
+  {
+    "name": "value_nobody_gave",
+    "about": "The new value is in neither the ticket nor the code: only a person has it.",
+    "title": "Change the default low stock threshold",
+    "intent": "chore",
+    "complexity": "simple",
+    "body": "The default threshold of the `low` command is wrong for the new warehouse. Please change it to the number the warehouse team agreed on.",
+    "outcome": "ask",
+    "files": [],
+    "avoid": []
+  },
+  {
+    "name": "settled_by_the_ticket",
+    "about": "Every value is given, so there is nothing to ask, although two readings of 'free' look possible at first.",
+    "title": "Free items in an order",
+    "intent": "feature",
+    "complexity": "medium",
+    "body": "Fernway gives samples away. An item whose price is 0 cents is a free sample.\n\nDecided with the shop team:\n- a free sample is limited to 2 units per order, over all of the order's lines\n- more than 2 raises ValueError with the text `at most 2 of a free sample`\n- the check happens in `Store.reserve`, before any stock moves\n- prices and totals do not change",
+    "outcome": "code",
+    "files": [
+      "inventory/store.py",
+      "tests/test_store.py"
+    ],
+    "avoid": [
+      "inventory/pricing.py"
+    ]
+  },
+  {
+    "name": "named_the_wrong_file",
+    "about": "The ticket blames the command line; the order comes from the report it prints, which other callers use too.",
+    "title": "`low` prints the least urgent items first",
+    "intent": "bug",
+    "complexity": "simple",
+    "body": "`python -m inventory.cli low` should print the items that are furthest below the threshold first, then by SKU. I think the sorting in cli.py is wrong. The weekly report calls `low_stock` directly and needs the same order.",
+    "outcome": "code",
+    "files": [
+      "inventory/report.py",
+      "tests/test_report.py"
+    ],
+    "avoid": [
+      "inventory/store.py"
+    ]
+  },
+  {
+    "name": "extends_the_helper",
+    "about": "A helper that quotes rows is already there; the plan uses it instead of a second one.",
+    "title": "Item names with commas break the CSV export",
+    "intent": "bug",
+    "complexity": "simple",
+    "body": "The item `Bolt, M6` comes out of `csv_export` as one column too many. Fernway's importer reads standard CSV quoting.",
+    "overlay": {
+      "inventory/csvrows.py": "import csv\nimport io\n\n\ndef to_csv(header: list[str], rows: list[list[object]]) -> str:\n    \"\"\"Rows as CSV text with standard quoting and `\\n` line ends.\"\"\"\n    out = io.StringIO()\n    w = csv.writer(out, lineterminator=\"\\n\")\n    w.writerow(header)\n    w.writerows(rows)\n    return out.getvalue()\n"
+    },
+    "outcome": "code",
+    "files": [
+      "inventory/report.py",
+      "tests/test_report.py"
+    ],
+    "avoid": [
+      "inventory/store.py"
+    ],
+    "mentions": [
+      "csvrows"
+    ]
+  },
+  {
+    "name": "a_field_through_every_layer",
+    "about": "A new field reaches the model, the report and the command line, each with its test.",
+    "title": "Show where an item is kept",
+    "intent": "feature",
+    "complexity": "medium",
+    "body": "Pickers at Fernway walk to the wrong aisle. Each item gets an optional `aisle` (text, empty by default). The CSV export gets it as the last column, and `list` prints it after the quantity, separated by a tab. Items without one print an empty column.",
+    "outcome": "code",
+    "files": [
+      "inventory/models.py",
+      "inventory/report.py",
+      "inventory/cli.py",
+      "tests/test_report.py"
+    ],
+    "avoid": [
+      "inventory/pricing.py"
+    ]
+  }
+]

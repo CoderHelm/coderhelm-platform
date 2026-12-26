@@ -43,7 +43,7 @@ well (`only` is true when updating the branch is all they ask), and whether they
 history in so many words (\"linear history\", \"no merge commits\"). Separately, read the team's \
 instructions and say whether they forbid force pushes or rewriting a branch's history.";
 
-fn schema() -> Value {
+pub(super) fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {

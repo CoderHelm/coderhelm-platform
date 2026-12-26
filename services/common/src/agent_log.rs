@@ -159,6 +159,8 @@ pub enum NoteKind {
     OutputLimit,
     /// A person's message to the run, read at this turn (`crate::steer`).
     Steer,
+    /// A command took long: make slow commands finish sooner.
+    SlowCommand,
 }
 
 impl NoteKind {
@@ -169,6 +171,7 @@ impl NoteKind {
             NoteKind::ToolsOff => "tools_off",
             NoteKind::OutputLimit => "output_limit",
             NoteKind::Steer => "steer",
+            NoteKind::SlowCommand => "slow_command",
         }
     }
 }
