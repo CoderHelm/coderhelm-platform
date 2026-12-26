@@ -724,7 +724,7 @@ pub(super) async fn resume(
         .key("team_id", s(team))
         .key("run_id", s(run_id))
         .update_expression(
-            "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
+            "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, local_landing = :e, local_landing_built = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
         )
         .condition_expression(format!(
             "local_state = :taken AND NOT (#s IN (:merged, :retried, :archived)) AND {} AND {same_press} AND {as_seen}",

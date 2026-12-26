@@ -2008,6 +2008,7 @@ pub async fn orchestrate_ticket(
             );
             return Ok(());
         }
+        local_run::land::step_began(state, &msg.team_id, &run_id).await;
     } else if let Err(e) = create_run_record(state, &msg, &run_id, RecordDetail::Full).await {
         // Cancelled while its message waited: it doesn't start.
         if record_is_there(&*e) {
@@ -13278,7 +13279,7 @@ pub(crate) async fn add_progress_note_once(
     run_id: &str,
     field: &str,
     message: &str,
-) {
+) -> bool {
     let new = state
         .dynamo
         .update_item()
@@ -13295,6 +13296,7 @@ pub(crate) async fn add_progress_note_once(
     if new {
         add_progress_note(state, team_id, run_id, message).await;
     }
+    new
 }
 
 /// Write a conversation log to S3 for the agent log viewer: a new file per

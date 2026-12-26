@@ -1280,6 +1280,96 @@ async fn taken_elsewhere(o: &Own) -> String {
     tok
 }
 
+/// The machine's finished work is on its way to the branch. "Open Claude"
+/// waits for it. Once she took the run over, "Give it back" from a machine
+/// with no copy keeps the work and says so, and a copy made there starts with
+/// it.
+#[tokio::test]
+async fn finished_work_on_its_way_stays_through_open_and_give_back() {
+    use runner_api::open_here::*;
+    let o = Box::pin(Own::coding("BYB93")).await;
+    let key = half_done(&o).await;
+    let t = tables(&o.state);
+    let rec = t.run_local(TEAM, o.run).await.unwrap().unwrap();
+    let landing = common::local_runs::LandMessage {
+        team_id: TEAM.into(),
+        run_id: o.run.into(),
+        round: rec.round,
+        epoch: rec.lease.epoch,
+        upload_key: key.clone(),
+        regenerate: vec![],
+        flags: vec![],
+        cloud: String::new(),
+        tries: 0,
+    };
+    let sets = common::local_runs::landing::keep(&landing, super::now());
+    t.set_run(TEAM, o.run, &sets).await.unwrap();
+    set(&o.state, o.run, "local_checkpoint", "").await;
+    let mut able = beat();
+    able.can = vec![
+        runner_api::handed::CAN_HAND_OVER.into(),
+        CAN_OPEN_CLAUDE.into(),
+        CAN_GIVE_BACK_BY_BRANCH.into(),
+        CAN_OPEN_WITHOUT_COPY.into(),
+    ];
+    let polls = |b: runner_api::poll::PollRequest| Box::pin(poll(&o.state, &o.tok, b));
+    polls(able.clone()).await;
+    let press = || {
+        let c = claims(PRIYA, "member", None);
+        let r = super::open_here::open(State(o.state.clone()), Extension(c), Path(o.run.into()));
+        Box::pin(async { r.await.status() })
+    };
+    // The machine sent it and let the run go.
+    set(&o.state, o.run, "local_state", "uploading").await;
+    set(&o.state, o.run, "lease_holder", "").await;
+    assert_eq!(press().await, StatusCode::CONFLICT);
+    let now = t.run_local(TEAM, o.run).await.unwrap().unwrap();
+    assert_eq!(now.landing.as_ref(), Some(&landing), "it still lands");
+
+    // It holds the run still: she can take it over, with that work kept.
+    set(&o.state, o.run, "local_state", "running").await;
+    set(&o.state, o.run, "lease_holder", &rec.lease.holder).await;
+    Box::pin(o.take()).await;
+    set(&o.state, o.run, "local_handed_device", &o.device).await;
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_checkpoint"], json!(key), "{run}");
+    assert_eq!(press().await, StatusCode::OK);
+    let (_, v) = polls(able.clone()).await;
+    let ask = v["open"][0]["ask"]
+        .as_str()
+        .expect("it is told")
+        .to_string();
+    let mut none = able.clone();
+    none.copies = vec![CopyHere {
+        run_id: o.run.into(),
+        step: CopyStep::NotOpened,
+        why: Some(NoWindow::Failed),
+        no_copy: ask,
+        ..Default::default()
+    }];
+    polls(none).await;
+    let (s, v) = Box::pin(o.page()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["message"], super::open_here::KEPT_WORK);
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_checkpoint"], json!(key), "{run}");
+    assert_eq!(run["local_state"], "taken_over", "{run}");
+    assert_eq!(o.started(), 0);
+
+    // Her machine makes a copy from the branch: the work is on it first.
+    o.f.store.set_puts_kept(fake_aws::Puts::Yes);
+    Box::pin(o.take_making(&o.tok, Some(true))).await;
+    let asked = o.f.store.asked_to_put();
+    assert_eq!(asked.last().map(|a| &a["key"]), Some(&json!(key)));
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_checkpoint"], "", "it is on the branch: {run}");
+    let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+    Box::pin(o.accepted(o.pushed(&head))).await;
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_landing"], "", "{run}");
+    assert_eq!(o.started(), 1);
+}
+
 /// A copy made without the work CoderHelm keeps: it is never dropped without
 /// a word.
 #[tokio::test]

@@ -8730,8 +8730,9 @@ async fn record_fix_progress(
 /// One more CI fix cycle on the run's checkpoint, for a fix round that ran
 /// somewhere else than this loop (a person's machine), so the cycle cap
 /// (`MAX_CI_FIX_CYCLES`) counts rounds on both executors. Only a run that
-/// has a checkpoint counts it.
-pub(crate) async fn count_ci_cycle(state: &WorkerState, team_id: &str, run_id: &str) {
+/// has a checkpoint counts it, and each round (`round`) once, however often
+/// its landing is picked up.
+pub(crate) async fn count_ci_cycle(state: &WorkerState, team_id: &str, run_id: &str, round: u32) {
     if state.config.checkpoints_table_name.is_empty() {
         return;
     }
@@ -8741,8 +8742,11 @@ pub(crate) async fn count_ci_cycle(state: &WorkerState, team_id: &str, run_id: &
         .table_name(&state.config.checkpoints_table_name)
         .key("team_id", attr_s(team_id))
         .key("sk", attr_s(&format!("RUN#{run_id}")))
-        .update_expression("ADD review_cycle :one")
-        .condition_expression("attribute_exists(sk)")
+        .update_expression("SET ci_cycle_round = :round ADD review_cycle :one")
+        .condition_expression(
+            "attribute_exists(sk) AND (attribute_not_exists(ci_cycle_round) OR ci_cycle_round <> :round)",
+        )
+        .expression_attribute_values(":round", attr_n(u64::from(round)))
         .expression_attribute_values(":one", AttributeValue::N("1".into()))
         .send()
         .await;

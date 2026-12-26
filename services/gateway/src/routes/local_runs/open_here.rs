@@ -64,7 +64,7 @@ pub(super) struct NoCopy {
 }
 
 /// Why a run its machine has nothing of doesn't go back.
-pub(super) const KEPT_WORK: &str = "You can't give it back from here: CoderHelm keeps half-done work of this run that isn't on its branch yet.";
+pub(super) const KEPT_WORK: &str = "You can't give it back from here: CoderHelm keeps work of this run that isn't on its branch yet. Take the run over in the terminal on that machine: your copy starts with that work, and you can give it back from there.";
 
 /// Presses a minute, per person.
 const PER_MINUTE: u64 = 10;

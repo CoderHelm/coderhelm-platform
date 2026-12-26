@@ -59,6 +59,8 @@ pub(crate) struct Git {
     blobs: HashMap<String, Vec<u8>>,
     pub refs: BTreeMap<String, String>,
     made: u64,
+    /// Which stand-in of this process it is.
+    nth: u64,
     pub pull: Option<Pull>,
     /// Another pull request, as GitHub answers it.
     pub other: Option<Value>,
@@ -73,6 +75,8 @@ pub(crate) struct Git {
     pub refuses: Option<&'static str>,
     /// The same, for the next such request only.
     pub refuses_once: Option<&'static str>,
+    /// Done once, before the next change to a path that ends so.
+    pub meanwhile: Option<(String, Box<dyn FnOnce() + Send>)>,
     /// Runs once, when the next commit is written.
     pub at_commit: Option<Box<dyn FnOnce() + Send>>,
     /// What the public npm registry publishes: `zod/3.0.0` and its hash.
@@ -89,8 +93,10 @@ impl Git {
     }
 
     pub fn named(name: &'static str) -> Git {
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut g = Git {
             name,
+            nth: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             mail: None,
             commits: HashMap::new(),
             trees: HashMap::new(),
@@ -105,6 +111,7 @@ impl Git {
             unknown: vec![],
             refuses: None,
             refuses_once: None,
+            meanwhile: None,
             at_commit: None,
             published: BTreeMap::new(),
         };
@@ -130,8 +137,15 @@ impl Git {
 
     fn sha(&mut self) -> String {
         self.made += 1;
-        // The first seven characters tell two apart, as GitHub's do.
-        format!("{:07x}{:033x}", self.made * 0x10_35, self.made)
+        // The first seven characters tell two apart, as GitHub's do. No other
+        // stand-in gives the same id: the client keeps what it read by id
+        // (`clients::github_cache`) for every test of the process.
+        format!(
+            "{:07x}{:09x}{:024x}",
+            self.made * 0x10_35,
+            self.nth,
+            self.made
+        )
     }
 
     fn blob(&mut self, bytes: Vec<u8>) -> String {
@@ -455,6 +469,10 @@ impl Git {
             if path.starts_with("/repos/fernway/mail") {
                 return mail.answer(method, path, body);
             }
+        }
+        let now = |(p, _): &mut (String, _)| method != "GET" && path.ends_with(p.as_str());
+        if let Some((_, happens)) = self.meanwhile.take_if(now) {
+            happens();
         }
         let once = self.refuses_once.take_if(|r| path.ends_with(*r));
         if once.is_some() || self.refuses.is_some_and(|r| path.ends_with(r)) {
@@ -870,4 +888,11 @@ impl Git {
 
 fn missing() -> (u16, Value) {
     (404, json!({"message": "Not Found"}))
+}
+
+#[test]
+fn two_stand_ins_never_give_the_same_id() {
+    let ids = |mut g: Git| -> Vec<String> { (0..20).map(|_| g.sha()).collect() };
+    let (one, other) = (ids(Git::new()), ids(Git::new()));
+    assert!(one.iter().all(|id| id.len() == 40 && !other.contains(id)));
 }

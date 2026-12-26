@@ -645,6 +645,20 @@ impl Replay {
         recheck: Option<Recheck>,
         package: Option<(&str, String)>,
     ) {
+        let landing = self.machine_uploads(round, text, recheck, package).await;
+        crate::passes::local_run::land::run(&self.state, landing)
+            .await
+            .unwrap();
+    }
+
+    /// The same upload taken by the gate, its landing not started.
+    async fn machine_uploads(
+        &self,
+        round: u32,
+        text: &str,
+        recheck: Option<Recheck>,
+        package: Option<(&str, String)>,
+    ) -> LandMessage {
         use base64::Engine;
         let t = self.tables();
         let brief = self.brief(round).await.unwrap();
@@ -701,21 +715,19 @@ impl Replay {
             lockfiles,
         };
         t.put_blob(&key, &work).await.unwrap();
-        crate::passes::local_run::land::run(
-            &self.state,
-            LandMessage {
-                team_id: TEAM.into(),
-                run_id: self.run.clone(),
-                round,
-                epoch: lease.epoch,
-                upload_key: key,
-                regenerate,
-                flags: vec![],
-                cloud: String::new(),
-            },
-        )
-        .await
-        .unwrap();
+        let landing = LandMessage {
+            team_id: TEAM.into(),
+            run_id: self.run.clone(),
+            round,
+            epoch: lease.epoch,
+            upload_key: key,
+            regenerate,
+            flags: vec![],
+            cloud: String::new(),
+            tries: 0,
+        };
+        self.keep_landing(&landing).await;
+        landing
     }
 
     /// Works through what the run queued for itself, as the worker does,
@@ -1260,7 +1272,7 @@ fn an_older_runners_work_is_checked_in_the_cloud() {
 }
 
 impl Replay {
-    /// The round's first landing, as it was sent.
+    /// The landing of the first code round's upload, as the gate made it.
     fn landing(&self) -> LandMessage {
         LandMessage {
             team_id: TEAM.into(),
@@ -1271,6 +1283,7 @@ impl Replay {
             regenerate: vec![],
             flags: vec![],
             cloud: String::new(),
+            tries: 0,
         }
     }
 
@@ -1304,6 +1317,34 @@ fn work_merged_with_somebodys_commit_is_checked_again() {
     });
 }
 
+/// CoderHelm checks the work, merges it with somebody's commit, and checks the
+/// two together. Its worker is gone before the second check: the landing goes
+/// on with that one, and the first isn't run again.
+#[test]
+fn a_landing_with_two_checks_goes_on_with_the_second() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        r.somebody_writes("notes.md", "Mind the gift note.\n");
+        let landing = r.machine_uploads(1, NOTED, None, None).await;
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        let together = format!("`{branch}` has other commits beside the machine's work, so CoderHelm checks them together.");
+        r.landing_stops_at(&landing, &together).await;
+        let (first, head) = (r.sandbox_jobs(), r.git.lock().unwrap().refs.clone());
+        assert!(first > 0, "nothing was checked\n{}", r.whole_story());
+        assert!(r.branch_file("notes.md").is_some(), "{}", r.whole_story());
+        assert_eq!(r.branch_file("src/cart/summary.ts").as_deref(), Some(NOTED));
+
+        crate::passes::local_run::land::run(&r.state, landing)
+            .await
+            .unwrap();
+        assert_eq!(r.sandbox_jobs(), 2 * first, "{}", r.whole_story());
+        assert_eq!(r.git.lock().unwrap().refs, head, "{}", r.whole_story());
+        assert_eq!(r.row()["local_state"], json!("pushed"));
+        assert_eq!(r.row()["local_landing"], json!(""));
+    });
+}
+
 /// The landing failed after its branch moved, and the run goes on in the
 /// cloud: the branch keeps the lockfile written for the work, and what
 /// somebody took back since stays out.
@@ -1316,14 +1357,16 @@ fn a_move_to_the_cloud_after_the_push_changes_nothing_on_the_branch() {
         r.git.lock().unwrap().published.insert(zod.0, zod.1);
         r.reach_the_code().await;
         let lock = zod_lock("sha512-real==");
-        r.machine_sends_with(1, NOTED, Some(all_passed()), Some((WITH_ZOD, lock.clone())))
+        let package = Some((WITH_ZOD, lock.clone()));
+        let landing = r
+            .machine_uploads(1, NOTED, Some(all_passed()), package)
             .await;
-        let why = RouteReason::RunnerNotReady;
-        tick::to_cloud(&r.state, TEAM, &r.run, why, Some(&r.landing())).await;
+        r.landing_stops_at(&landing, "pushed").await;
         assert_eq!(r.branch_file("package-lock.json"), Some(lock.clone()));
 
         r.somebody_writes("src/cart/summary.ts", "export const summary = 1;\n");
-        tick::to_cloud(&r.state, TEAM, &r.run, why, Some(&r.landing())).await;
+        let why = RouteReason::RunnerNotReady;
+        tick::to_cloud(&r.state, TEAM, &r.run, why, Some(&landing)).await;
         let text = r.branch_file("src/cart/summary.ts");
         assert_eq!(text.as_deref(), Some("export const summary = 1;\n"));
         assert_eq!(r.branch_file("package-lock.json"), Some(lock));
@@ -1449,6 +1492,14 @@ impl Replay {
 
     /// The machine settles the conflict round and sends its files.
     async fn machine_settles(&self, round: u32, text: &str) -> Result<(), String> {
+        let landing = self.machine_uploads_merge(round, text).await;
+        crate::passes::local_run::land::run(&self.state, landing)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// The same files taken by the gate, their landing not started.
+    async fn machine_uploads_merge(&self, round: u32, text: &str) -> LandMessage {
         use base64::Engine;
         let t = self.tables();
         let brief = self.brief(round).await.unwrap();
@@ -1476,22 +1527,70 @@ impl Replay {
             lockfiles: Default::default(),
         };
         t.put_blob(&key, &work).await.unwrap();
-        crate::passes::local_run::land::run(
-            &self.state,
-            LandMessage {
-                team_id: TEAM.into(),
-                run_id: self.run.clone(),
-                round,
-                epoch: lease.epoch,
-                upload_key: key,
-                regenerate: vec![],
-                flags: vec![],
-                cloud: String::new(),
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())
+        let landing = LandMessage {
+            team_id: TEAM.into(),
+            run_id: self.run.clone(),
+            round,
+            epoch: lease.epoch,
+            upload_key: key,
+            regenerate: vec![],
+            flags: vec![],
+            cloud: String::new(),
+            tries: 0,
+        };
+        self.keep_landing(&landing).await;
+        landing
     }
+
+    /// The landing kept on the run, as the gate keeps it.
+    async fn keep_landing(&self, m: &LandMessage) {
+        use aws_sdk_dynamodb::types::AttributeValue;
+        let text = AttributeValue::S(serde_json::to_string(m).unwrap());
+        let t = self.tables();
+        let epoch = AttributeValue::N(m.epoch.to_string());
+        let sets = [("local_landing", text), ("local_landing_epoch", epoch)];
+        t.set_run(TEAM, &self.run, &sets).await.unwrap();
+    }
+
+    /// Its worker stops at the write of `step` and is gone; its lease ran out.
+    async fn landing_stops_at(&self, m: &LandMessage, step: &str) {
+        use aws_sdk_dynamodb::types::AttributeValue;
+        let held = self.aws.store.stop_update(step);
+        tokio::select! {
+            _ = crate::passes::local_run::land::run(&self.state, m.clone()) => {
+                panic!("never wrote {step}\n{}", self.whole_story())
+            }
+            _ = held.came.notified() => {}
+        }
+        let past = AttributeValue::N((chrono::Utc::now().timestamp() - 1).to_string());
+        let t = self.tables();
+        t.set_run(TEAM, &self.run, &[("lease_until", past)])
+            .await
+            .unwrap();
+    }
+}
+
+/// The worker stopped after it pushed the merge: picked up again, the merge
+/// is recognised and nothing is pushed twice.
+#[test]
+fn a_merge_whose_landing_stopped_is_landed_once() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.conflicting().await;
+        let before = r.git.lock().unwrap().head();
+        r.go_on().await;
+        assert!(r.brief(2).await.is_some(), "{}", r.whole_story());
+        let landing = r.machine_uploads_merge(2, BOTH).await;
+        r.landing_stops_at(&landing, "pushed").await;
+        let head = r.git.lock().unwrap().head();
+        assert_ne!(head, before, "nothing was pushed\n{}", r.whole_story());
+        crate::passes::local_run::land::run(&r.state, landing)
+            .await
+            .unwrap();
+        assert_eq!(r.git.lock().unwrap().head(), head, "{}", r.whole_story());
+        assert_eq!(r.row()["local_state"], json!("pushed"));
+        assert_eq!(r.row()["local_landing"], json!(""));
+    });
 }
 
 /// Both sides changed one line: the machine settles it, CoderHelm makes the
@@ -1789,7 +1888,9 @@ async fn two_repositories_done() -> (Replay, LandMessage) {
         regenerate: vec![],
         flags: vec![],
         cloud: String::new(),
+        tries: 0,
     };
+    r.keep_landing(&landing).await;
     (r, landing)
 }
 
@@ -1896,6 +1997,54 @@ fn a_ticket_across_two_repositories_is_checked_on_the_machine_in_each() {
         crate::passes::local_run::land::run(&r.state, landing)
             .await
             .unwrap();
+        r.go_on().await;
+        let story = r.whole_story();
+        {
+            let g = r.git.lock().unwrap();
+            let mail = g.mail.as_ref().unwrap();
+            for (name, of) in [("shop", &*g), ("mail", &**mail)] {
+                let pull = of
+                    .pull
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("no pull request in {name}\n{story}"));
+                assert_eq!(
+                    of.read(&pull.branch, "src/cart/summary.ts").as_deref(),
+                    Some(NOTED)
+                );
+            }
+        }
+        assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
+    });
+}
+
+/// The worker stopped once the first repository's branch had moved: picked up
+/// again, that branch stays as it is, the second lands, and both pull requests
+/// open.
+#[test]
+fn two_repositories_whose_landing_stopped_between_them_both_land() {
+    deep(|| async {
+        let (mut r, landing) = two_repositories_done().await;
+        let key = crate::passes::local_run::multi::landings_key(TEAM, &r.run, 1);
+        let on: Vec<crate::passes::local_run::multi::Landing> =
+            r.tables().blob(&key).await.unwrap().unwrap();
+        let at = |r: &Replay, repo: &str| {
+            let l = on.iter().find(|l| l.repo == repo).unwrap();
+            let path = format!("/repos/{repo}/git/ref/heads/{}", l.branch);
+            let mut g = r.git.lock().unwrap();
+            g.answer("GET", &path, b"").1["object"]["sha"].clone()
+        };
+        let mail = at(&r, "fernway/mail");
+        r.landing_stops_at(&landing, "implement").await;
+        let shop = at(&r, "fernway/shop");
+        assert!(shop.is_string(), "{}", r.whole_story());
+        assert_eq!(at(&r, "fernway/mail"), mail, "the second had moved");
+        crate::passes::local_run::land::run(&r.state, landing)
+            .await
+            .unwrap();
+        assert_eq!(at(&r, "fernway/shop"), shop, "{}", r.whole_story());
+        assert_ne!(at(&r, "fernway/mail"), mail, "{}", r.whole_story());
+        assert_eq!(r.row()["local_landing"], json!(""));
         r.go_on().await;
         let story = r.whole_story();
         {
@@ -2869,10 +3018,10 @@ impl Replay {
         assert_eq!(self.row()["executor"], json!("local"), "{what}");
         let rec = self.tables().run_local(TEAM, &self.run).await.unwrap();
         let rec = rec.unwrap();
-        assert!(
-            crate::passes::local_run::land::current(&rec, &lands[0]),
-            "{what}: the landing isn't refused"
-        );
+        let now = chrono::Utc::now().timestamp();
+        let pickup = common::local_runs::landing::pickup(&rec, &lands[0], now);
+        let first = common::local_runs::landing::Pickup::First;
+        assert_eq!(pickup, first, "{what}: the landing isn't refused");
     }
 
     /// The ticks queued since `taken`.
@@ -2888,10 +3037,11 @@ impl Replay {
 }
 
 /// The machine slept over the checks of finished work, and that work can't
-/// be sent to land: the cloud goes on from it, whatever fails on the way.
+/// be sent to land: it stays on the run and lands once it is sent again. When
+/// even that wasn't written, the cloud goes on from it.
 #[test]
-fn finished_work_that_could_not_be_sent_to_land_goes_on_in_the_cloud() {
-    use crate::passes::local_run::tick;
+fn finished_work_that_could_not_be_sent_to_land_is_never_lost() {
+    use crate::passes::local_run::{land, tick};
     deep(|| async {
         for fails in ["the send", "the answer", "the move"] {
             let mut r = Replay::new().await;
@@ -2903,15 +3053,25 @@ fn finished_work_that_could_not_be_sent_to_land_goes_on_in_the_cloud() {
                 _ => {}
             }
             tick::run(&r.state, look).await.unwrap();
-            if fails == "the move" {
+            if fails != "the answer" {
                 r.aws.store.works_again();
-                let again = r.ticks_queued();
-                assert_eq!(again.len(), 1, "{again:?}");
-                assert_eq!(r.row()["executor"], json!("local"));
-                tick::run(&r.state, again[0].clone()).await.unwrap();
+                let what = format!("{fails}: {}", r.whole_story());
+                assert_eq!(r.row()["executor"], json!("local"), "{what}");
+                assert!(r.branch_file("src/cart/summary.ts").as_deref() != Some(NOTED));
+                // Sent again as the sweep does, twice.
+                let kept = r.tables().run_local(TEAM, &r.run).await.unwrap();
+                let kept = kept.unwrap().landing.expect("its work is kept");
+                for _ in 0..2 {
+                    land::run(&r.state, kept.clone()).await.unwrap();
+                }
+                assert_eq!(r.row()["local_landing"], json!(""), "{what}");
             }
             let what = format!("{fails}: {}", r.whole_story());
-            assert_eq!(r.row()["executor"], json!("cloud"), "{what}");
+            let on = match fails {
+                "the answer" => "cloud",
+                _ => "local",
+            };
+            assert_eq!(r.row()["executor"], json!(on), "{what}");
             let landed = r.branch_file("src/cart/summary.ts");
             assert_eq!(landed.as_deref(), Some(NOTED), "{what}");
             assert_eq!(r.steps_queued(), 1, "{what}");
@@ -3406,6 +3566,50 @@ fn comments_come_after_the_given_back_step() {
     });
 }
 
+/// Two looks at what waits at the same moment send it once, and one that
+/// died while it was sending is made up for.
+#[test]
+fn two_looks_at_once_send_what_waited_once() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let wait = |r: &Replay, sending: i64| {
+            let m = |id| serde_json::to_value(WorkerMessage::Feedback(comment_on(r, id))).unwrap();
+            let one = |id: u64| json!({"ids": [], "message": m(id), "sending": sending});
+            let list = json!([one(4), one(5)]).to_string();
+            [
+                ("local_follow_next", text(&list)),
+                ("status", text("awaiting_ci")),
+            ]
+        };
+        let from = r.aws.store.sent().len();
+        let sets = wait(&r, 0);
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let look = || tick::run(&r.state, r.given());
+        let (a, b, c) = tokio::join!(look(), look(), look());
+        a.and(b).and(c).unwrap();
+        assert_eq!(reviews_sent(&r, from), [4, 5], "{}", r.whole_story());
+        look().await.unwrap();
+        assert_eq!(reviews_sent(&r, from), [4, 5], "{}", r.whole_story());
+
+        // Another look is at it: nothing is sent, and it is looked at again.
+        let from = r.aws.store.sent().len();
+        let now = chrono::Utc::now().timestamp();
+        let sets = wait(&r, now - 10);
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        look().await.unwrap();
+        assert_eq!(reviews_sent(&r, from), [0u64; 0], "{}", r.whole_story());
+        assert_eq!(r.looks_queued(from), 1, "{}", r.whole_story());
+        // It never ended.
+        let sets = wait(&r, now - 1000);
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        look().await.unwrap();
+        assert_eq!(reviews_sent(&r, from), [4, 5], "{}", r.whole_story());
+        assert_eq!(r.row()["local_follow_next"], json!(""));
+    });
+}
+
 /// The run can't be read while its person has it, or what is said there
 /// can't be kept on it. Whatever comes for it is
 /// sent again, and when the queue refuses that too, the event fails, so the
@@ -3636,6 +3840,352 @@ fn finished_work_given_back_unchanged_is_not_coded_again() {
         let after = crate::passes::load_checkpoint(&r.state, TEAM, &r.run).await;
         let done = Some(("implement".to_string(), branch, 0));
         assert_eq!(after, done, "{}", r.whole_story());
+    });
+}
+
+/// The branch of the run in the other of its two repositories, and the file
+/// both rounds change there.
+async fn mail_branch(r: &Replay) -> String {
+    let key = crate::passes::local_run::multi::landings_key(TEAM, &r.run, 1);
+    let on: Vec<crate::passes::local_run::multi::Landing> =
+        r.tables().blob(&key).await.unwrap().unwrap();
+    let mail = on.into_iter().find(|l| l.repo == "fernway/mail");
+    mail.unwrap().branch
+}
+
+fn mail_file(r: &Replay, branch: &str) -> Option<String> {
+    let g = r.git.lock().unwrap();
+    g.mail.as_ref().unwrap().read(branch, "src/cart/summary.ts")
+}
+
+/// How far the run is in one of its two repositories.
+async fn at_in(r: &Replay, repo: &str) -> Option<(String, String)> {
+    crate::passes::load_repo_checkpoint(&r.state, TEAM, &r.run, "fernway", repo)
+        .await
+        .map(|(pass, on, _)| (pass, on))
+}
+
+/// The first repository's work is on its branch and the second's clashes with
+/// somebody's commit: the second's is on a branch beside it, the run says
+/// where, and only then nothing is kept.
+#[test]
+fn a_clash_in_the_second_repository_keeps_its_work_beside_the_branch() {
+    deep(|| async {
+        let (r, landing) = two_repositories_done().await;
+        let path = "src/cart/summary.ts";
+        let theirs = "export const summary = 1;\n";
+        let (branch, _) = somebody_writes_in_mail(&r, path, theirs).await;
+        crate::passes::local_run::land::run(&r.state, landing)
+            .await
+            .unwrap();
+        let story = r.whole_story();
+        assert_eq!(mail_file(&r, &branch).as_deref(), Some(theirs), "{story}");
+        let aside = format!("{branch}-machine-1");
+        assert_eq!(mail_file(&r, &aside).as_deref(), Some(NOTED), "{story}");
+        let said = format!("The machine's work in fernway/mail is on `{aside}`.");
+        assert!(story.contains(&said), "{story}");
+        // What landed in the first keeps how far it came.
+        let shop = at_in(&r, "shop").await.map(|(pass, _)| pass);
+        assert_eq!(shop.as_deref(), Some("implement"), "{story}");
+        assert_eq!(r.row()["local_landing"], json!(""), "{story}");
+    });
+}
+
+/// GitHub fails once at the second repository's branch: its work still gets
+/// there with the move.
+#[test]
+fn a_moment_of_githubs_loses_nothing_in_the_second_repository() {
+    deep(|| async {
+        let (r, landing) = two_repositories_done().await;
+        let branch = mail_branch(&r).await;
+        let fails: &'static str = format!("git/ref/heads/{branch}").leak();
+        r.git.lock().unwrap().mail.as_mut().unwrap().refuses_once = Some(fails);
+        crate::passes::local_run::land::run(&r.state, landing)
+            .await
+            .unwrap();
+        let story = r.whole_story();
+        assert_eq!(mail_file(&r, &branch).as_deref(), Some(NOTED), "{story}");
+        let at = Some(("implement_started".to_string(), branch));
+        assert_eq!(at_in(&r, "mail").await, at, "{story}");
+        assert_eq!(r.row()["local_landing"], json!(""), "{story}");
+    });
+}
+
+/// GitHub stays away from the second repository: its work is kept on the run,
+/// and the next try puts it on its branch.
+#[test]
+fn work_of_the_second_repository_is_kept_until_it_is_on_its_branch() {
+    deep(|| async {
+        let (r, landing) = two_repositories_done().await;
+        let branch = mail_branch(&r).await;
+        let fails: &'static str = format!("git/ref/heads/{branch}").leak();
+        let refuse = |v| r.git.lock().unwrap().mail.as_mut().unwrap().refuses = v;
+        refuse(Some(fails));
+        let from = r.aws.store.sent().len();
+        crate::passes::local_run::land::run(&r.state, landing.clone())
+            .await
+            .unwrap();
+        let story = r.whole_story();
+        assert_ne!(r.row()["local_landing"], json!(""), "{story}");
+        assert_ne!(mail_file(&r, &branch).as_deref(), Some(NOTED), "{story}");
+        let steps = |r: &Replay| {
+            let sent = r.aws.store.sent();
+            let step =
+                |b: &&String| matches!(serde_json::from_str(b), Ok(WorkerMessage::Ticket(_)));
+            sent[from..].iter().filter(step).count()
+        };
+        assert_eq!(steps(&r), 0, "it went on without the work\n{story}");
+
+        refuse(None);
+        crate::passes::local_run::land::run(&r.state, landing)
+            .await
+            .unwrap();
+        let story = r.whole_story();
+        assert_eq!(mail_file(&r, &branch).as_deref(), Some(NOTED), "{story}");
+        assert_eq!(r.row()["local_landing"], json!(""), "{story}");
+        assert_eq!(steps(&r), 1, "{story}");
+    });
+}
+
+/// A new round is offered: neither the branch an earlier give-back left nor an
+/// earlier round's landing stays with it.
+#[test]
+fn an_offered_round_starts_with_nothing_of_an_earlier_one() {
+    use common::local_runs::api::machines::{Executor, LocalState};
+    use common::local_runs::given;
+    deep(|| async {
+        for queued in [LocalState::Queued, LocalState::WaitingForMachine] {
+            let mut r = Replay::new().await;
+            r.reach_the_code().await;
+            let sets = [
+                ("status", text("needs_input")),
+                ("local_state", text("running")),
+                ("local_landing", text("{}")),
+                (given::BRANCH, text("shop-42")),
+            ];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            let why = RouteReason::AssigneeRunner;
+            let t = r.tables();
+            t.set_route(TEAM, &r.run, Executor::Local, why, Some(queued))
+                .await
+                .unwrap();
+            assert!(r.row()[given::BRANCH].is_null(), "{}", r.story());
+            assert_eq!(r.row()["local_landing"], json!(""), "{}", r.story());
+        }
+    });
+}
+
+/// A person has the run: a move decided before they took it says so, also
+/// while finished work waits for its machine.
+#[test]
+fn a_move_of_a_run_its_person_has_says_who_has_it() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let sets = [("local_state", text("taken_over"))];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let why = RouteReason::RunnerNotReady;
+        let went = tick::to_cloud(&r.state, TEAM, &r.run, why, None).await;
+        let stays = matches!(&went, tick::Went::Stopped(w) if w == "a person has the run");
+        assert!(stays, "{}", r.whole_story());
+        assert_eq!(r.row()["executor"], json!("local"), "{}", r.whole_story());
+    });
+}
+
+/// The queue refuses a fix round that moves to the cloud: its finished work
+/// stays on the run, where it goes is said once however often it is tried,
+/// and what waited behind it comes when it has gone on.
+#[test]
+fn a_fix_round_the_queue_refused_keeps_its_work_and_is_said_once() {
+    use crate::passes::local_run::{land, tick};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let landing = r.machine_uploads(1, NOTED, Some(all_passed()), None).await;
+        let t = r.tables();
+        t.delete_work(TEAM, ANA, &r.run).await.unwrap();
+        let sets = [("local_round_kind", text("ci_fix"))];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        let round =
+            json!({"type": "resume", "team_id": TEAM, "run_id": r.run, "installation_id": 7});
+        t.put_blob(&Tables::blob_key(TEAM, &r.run, 1, "message"), &round)
+            .await
+            .unwrap();
+        let queue = std::mem::take(&mut r.state.config.ci_fix_queue_url);
+        let why = RouteReason::RunnerNotReady;
+        let notes = |r: &Replay| r.row()["progress_notes"].to_string();
+        let went = tick::to_cloud(&r.state, TEAM, &r.run, why, Some(&landing)).await;
+        assert!(
+            matches!(went, tick::Went::Stopped(_)),
+            "{}",
+            r.whole_story()
+        );
+        assert_ne!(r.row()["local_landing"], json!(""), "{}", r.whole_story());
+        let said = notes(&r);
+        for _ in 0..2 {
+            land::run(&r.state, landing.clone()).await.unwrap();
+            assert_ne!(r.row()["local_landing"], json!(""), "{}", r.whole_story());
+        }
+        assert_eq!(notes(&r), said, "said again");
+
+        r.state.config.ci_fix_queue_url = queue;
+        let from = r.aws.store.sent().len();
+        land::run(&r.state, landing).await.unwrap();
+        let sent = r.aws.store.sent();
+        let resumes = sent[from..]
+            .iter()
+            .filter(|b| matches!(serde_json::from_str(b), Ok(WorkerMessage::Resume(_))));
+        assert_eq!(resumes.count(), 1, "{}", r.whole_story());
+        assert_eq!(r.row()["local_landing"], json!(""), "{}", r.whole_story());
+        assert_eq!(notes(&r), said, "said again");
+    });
+}
+
+/// A comment while a machine's finished work is on its way to its branch: no
+/// new round takes the work's place, and the comment is looked at once it
+/// landed. When the work doesn't get there, who wrote it hears that once, and
+/// the next comment sends it again by itself.
+#[test]
+fn a_comment_waits_for_finished_work_to_land() {
+    use crate::passes::local_run::{fix_route::Routed, land, tick};
+    use aws_sdk_dynamodb::types::AttributeValue;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let landing = r.machine_uploads(1, NOTED, Some(all_passed()), None).await;
+        let from = r.aws.store.sent().len();
+        let routed = r.a_comment_is_routed(2).await;
+        assert!(matches!(routed, Routed::Busy), "{}", r.whole_story());
+        assert_ne!(r.row()["local_landing"], json!(""), "{}", r.whole_story());
+        let waits = r.row()["local_follow_next"].to_string();
+        assert!(waits.contains("Say it shorter."), "{waits}");
+        assert_eq!(r.aws.store.sent().len(), from, "{}", r.whole_story());
+
+        // Sent as often as the sweep does, and it never landed.
+        let told = |r: &Replay| r.row()["local_told_landing"].clone();
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(told(&r), Value::Null, "told while it is on its way");
+        let sends = [
+            ("local_landing_sends", AttributeValue::N("5".into())),
+            ("local_landing_sent_at", AttributeValue::N("1".into())),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sends).await.unwrap();
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(told(&r), json!(landing.upload_key), "{}", r.whole_story());
+        assert_eq!(reviews_sent(&r, from), [0u64; 0], "{}", r.whole_story());
+        let lands = |r: &Replay| {
+            let sent = r.aws.store.sent();
+            let all = sent[from..].iter().map(|m| m.to_string());
+            all.filter(|m| m.contains("LocalLand")).count()
+        };
+        // The same comment again is no new reason, and another one is, once.
+        r.a_comment_is_routed(2).await;
+        assert_eq!(lands(&r), 0, "{}", r.whole_story());
+        for _ in 0..2 {
+            r.a_comment_is_routed(3).await;
+            assert_eq!(lands(&r), 1, "{}", r.whole_story());
+        }
+        assert_eq!(r.row()["local_landing_sends"], json!(0));
+        // Later tries are over too: said once more.
+        let over = [
+            ("local_landing_sends", AttributeValue::N("9".into())),
+            ("local_landing_sent_at", AttributeValue::N("1".into())),
+            ("round_incomplete", text("left to Retry")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &over).await.unwrap();
+        tick::run(&r.state, r.given()).await.unwrap();
+        let ended = format!("{}#over", landing.upload_key);
+        assert_eq!(told(&r), json!(ended), "{}", r.whole_story());
+
+        // It lands, and what waited comes when the run's step is over.
+        land::run(&r.state, landing).await.unwrap();
+        assert_eq!(r.row()["local_landing"], json!(""), "{}", r.whole_story());
+        assert_eq!(r.row().get("round_incomplete"), None);
+        assert_eq!(r.looks_queued(from), 1, "{}", r.whole_story());
+        let over = [("status", text("awaiting_ci"))];
+        r.tables().set_run(TEAM, &r.run, &over).await.unwrap();
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(reviews_sent(&r, from), [2, 3], "{}", r.whole_story());
+    });
+}
+
+/// A person takes the run over just before its finished work is pushed:
+/// their branch gets nothing.
+#[test]
+fn a_landing_pushes_nothing_once_a_person_has_the_run() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let landing = r.machine_uploads(1, NOTED, Some(all_passed()), None).await;
+        let (store, run) = (r.aws.store.clone(), r.run.clone());
+        let taken = move || {
+            let rows = store.rows("runs");
+            let mut row = rows.into_iter().find(|x| x["run_id"] == json!(run));
+            let row = row.as_mut().unwrap();
+            row["local_state"] = json!("taken_over");
+            row["lease_holder"] = json!("person:ana");
+            row["lease_epoch"] = json!(row["lease_epoch"].as_u64().unwrap() + 1);
+            let fields: Vec<(&str, Value)> = row
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect();
+            store.put("runs", &fields);
+        };
+        // The commit is written and kept; its branch hasn't moved yet.
+        let before = format!("refs/coderhelm/local/{}", r.run);
+        r.git.lock().unwrap().meanwhile = Some((before, Box::new(taken)));
+        crate::passes::local_run::land::run(&r.state, landing)
+            .await
+            .unwrap();
+        let what = r.whole_story();
+        assert!(r.git.lock().unwrap().meanwhile.is_none(), "{what}");
+        assert_ne!(
+            r.branch_file("src/cart/summary.ts").as_deref(),
+            Some(NOTED),
+            "{what}"
+        );
+        assert_eq!(r.row()["local_state"], json!("taken_over"), "{what}");
+    });
+}
+
+/// A move that stopped halfway goes on: a comment that waited for the run is
+/// looked at after it, and the machine's checks don't count for the cloud's
+/// code.
+#[test]
+fn a_move_that_goes_on_brings_what_waited() {
+    use crate::passes::local_run::{land, tick};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let landing = r.machine_uploads(1, NOTED, Some(all_passed()), None).await;
+        let waits = serde_json::to_value(WorkerMessage::Feedback(comment_on(&r, 4))).unwrap();
+        let waits = json!([{"ids": ["4"], "message": waits}]).to_string();
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        let sets = [
+            ("local_follow_next", text(&waits)),
+            ("local_trust", text("machine")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let fails: &'static str = format!("git/ref/heads/{branch}").leak();
+        r.git.lock().unwrap().refuses = Some(fails);
+        let from = r.aws.store.sent().len();
+        let why = RouteReason::RunnerNotReady;
+        let went = tick::to_cloud(&r.state, TEAM, &r.run, why, Some(&landing)).await;
+        assert!(
+            matches!(went, tick::Went::Stopped(_)),
+            "{}",
+            r.whole_story()
+        );
+        assert_eq!(r.row()["local_trust"], json!(""), "{}", r.whole_story());
+        assert_eq!(r.looks_queued(from), 0, "{}", r.whole_story());
+
+        r.git.lock().unwrap().refuses = None;
+        land::run(&r.state, landing).await.unwrap();
+        assert_eq!(r.row()["local_landing"], json!(""), "{}", r.whole_story());
+        assert_eq!(r.looks_queued(from), 1, "{}", r.whole_story());
     });
 }
 

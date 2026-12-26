@@ -277,13 +277,20 @@ pub(crate) async fn to_cloud(
     let run_id = rec.run_id.as_str();
     let holder = format!("{HOLDER}{}", ulid::Ulid::new());
     let round = work.map_or(rec.round, |w| w.round);
-    let sets = [
+    let epoch = rec.lease.epoch + 1;
+    let landing = LandMessage {
+        epoch,
+        cloud: ended(work.map(|w| w.state.as_str()), reason).into(),
+        ..first.clone()
+    };
+    let mut sets = vec![
         ("local_state", s(state_str(LocalState::Checking))),
         // Its work stays the run's, whatever fails.
         ("local_checkpoint", s(&first.upload_key)),
         // The round goes from the queue below: only the run names it then.
         ("local_round", n(round)),
     ];
+    sets.extend(common::local_runs::landing::keep(&landing, now()));
     match t
         .take_over(team, run_id, rec.lease.epoch, &holder, now(), &sets)
         .await
@@ -304,21 +311,10 @@ pub(crate) async fn to_cloud(
             });
         }
     }
-    let epoch = rec.lease.epoch + 1;
-    // Before the landing is queued: once it runs, the next round may wait.
     let _ = t.delete_work(team, &rec.person, run_id).await;
-    let landing = LandMessage {
-        epoch,
-        cloud: ended(work.map(|w| w.state.as_str()), reason).into(),
-        ..first
-    };
-    let msg = crate::models::WorkerMessage::LocalLand(landing.clone());
-    if !super::send_later(state, run_id, &msg, 0).await {
-        return Err(Back { landing, holder });
-    }
-    // Only now, and in this order: a try that stops before this is made
-    // again from the first landing, under a newer epoch, so of two landings
-    // sent only the last one lands.
+    // Not queued: the work is kept on the run, and the sweep sends it.
+    let msg = crate::models::WorkerMessage::LocalLand(landing);
+    super::send_later(state, run_id, &msg, 0).await;
     settled(t, team, run_id, round).await;
     let _ = t.release(team, run_id, &holder, epoch, &[]).await;
     Ok(())

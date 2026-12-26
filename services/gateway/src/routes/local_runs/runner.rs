@@ -2366,6 +2366,26 @@ pub async fn upload(
     if req.kind == UploadKind::Checkpoint {
         sets.push(("local_checkpoint", s(&key)));
     }
+    // Finished work is kept on the run until it is on its branch, in the
+    // write that takes it: a lost message or a landing that stops halfway
+    // is picked up again from there.
+    let landing =
+        (req.kind == UploadKind::Final && outcome.verdict == Verdict::Accepted).then(|| {
+            common::local_runs::LandMessage {
+                team_id: team_id.clone(),
+                run_id: run_id.clone(),
+                round: req.round,
+                epoch: req.epoch,
+                upload_key: key.clone(),
+                regenerate: outcome.regenerate.iter().cloned().collect(),
+                flags: outcome.flags.clone(),
+                cloud: String::new(),
+                tries: 0,
+            }
+        });
+    if let Some(m) = &landing {
+        sets.extend(common::local_runs::landing::keep(m, now()));
+    }
     match t
         .fenced(&team_id, &run_id, &holder, req.epoch, &sets, None)
         .await
@@ -2374,17 +2394,8 @@ pub async fn upload(
         Ok(Write::Refused) => return moved_on(&state, &c, &run_id).await,
         Err(e) => return unavailable("Upload state not written", e),
     }
-    if req.kind == UploadKind::Final && outcome.verdict == Verdict::Accepted {
-        let msg = common::messages::WorkerMessage::LocalLand(common::local_runs::LandMessage {
-            team_id: team_id.clone(),
-            run_id: run_id.clone(),
-            round: req.round,
-            epoch: req.epoch,
-            upload_key: key,
-            regenerate: outcome.regenerate.iter().cloned().collect(),
-            flags: outcome.flags.clone(),
-            cloud: String::new(),
-        });
+    if let Some(m) = landing {
+        let msg = common::messages::WorkerMessage::LocalLand(m);
         if let Err(e) = super::to_worker(&state, &msg).await {
             return unavailable("Landing not queued", e);
         }
@@ -2444,22 +2455,7 @@ async fn parts_only(
     if let Err(e) = t.put_blob(&key, &own).await {
         return unavailable("Upload not kept", e);
     }
-    match t
-        .fenced(
-            &team_id,
-            run_id,
-            &c.holder(),
-            req.epoch,
-            &[("local_state", s("uploading"))],
-            None,
-        )
-        .await
-    {
-        Ok(Write::Done) => {}
-        Ok(Write::Refused) => return moved_on(state, c, run_id).await,
-        Err(e) => return unavailable("Upload state not written", e),
-    }
-    let msg = common::messages::WorkerMessage::LocalLand(common::local_runs::LandMessage {
+    let landing = common::local_runs::LandMessage {
         team_id: team_id.clone(),
         run_id: run_id.to_string(),
         round: req.round,
@@ -2468,7 +2464,19 @@ async fn parts_only(
         regenerate: Vec::new(),
         flags: Vec::new(),
         cloud: String::new(),
-    });
+        tries: 0,
+    };
+    let mut sets = vec![("local_state", s("uploading"))];
+    sets.extend(common::local_runs::landing::keep(&landing, now()));
+    match t
+        .fenced(&team_id, run_id, &c.holder(), req.epoch, &sets, None)
+        .await
+    {
+        Ok(Write::Done) => {}
+        Ok(Write::Refused) => return moved_on(state, c, run_id).await,
+        Err(e) => return unavailable("Upload state not written", e),
+    }
+    let msg = common::messages::WorkerMessage::LocalLand(landing);
     if let Err(e) = super::to_worker(state, &msg).await {
         return unavailable("Landing not queued", e);
     }

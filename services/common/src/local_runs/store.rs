@@ -849,6 +849,13 @@ impl Tables {
                 "attribute_exists(run_id) AND {NOT_TAKEN} AND (attribute_not_exists(#given) OR #given = :none OR (#s <> :running AND #s <> :awaiting) OR (executor = :cloud AND local_round_kind IN (:f1, :f2, :f3, :f4)))"
             ));
         q = match state {
+            // A round is offered: what an earlier one left to land is over.
+            Some(st @ (LocalState::Queued | LocalState::WaitingForMachine)) => q
+                .update_expression(
+                    "SET executor = :x, route_reason = :r, local_state = :st, \
+                     local_landing = :none, local_landing_built = :none REMOVE #given",
+                )
+                .expression_attribute_values(":st", s(state_str(st))),
             Some(st) => q
                 .update_expression(
                     "SET executor = :x, route_reason = :r, local_state = :st REMOVE #given",
@@ -890,6 +897,49 @@ impl Tables {
             .expression_attribute_names("#k", k)
             .expression_attribute_values(":was", s(was))
             .expression_attribute_values(":now", s(now));
+        cond(q.send().await)
+    }
+
+    /// Gives the kept landing its sends again, when they were used up and it
+    /// went quiet. Refused when it still has some, or moved on.
+    pub async fn fresh_sends(&self, team: &str, run: &str, now: i64) -> Result<Write, String> {
+        use super::landing::{FIELD, MOST_SENDS, QUIET_SECS, SENDS, SENT_AT};
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression("SET #sends = :none, #at = :now")
+            .condition_expression("#landing > :empty AND #sends >= :most AND #at <= :quiet")
+            .expression_attribute_names("#sends", SENDS)
+            .expression_attribute_names("#at", SENT_AT)
+            .expression_attribute_names("#landing", FIELD)
+            .expression_attribute_values(":none", AttributeValue::N("0".into()))
+            .expression_attribute_values(":now", AttributeValue::N(now.to_string()))
+            .expression_attribute_values(":empty", s(""))
+            .expression_attribute_values(":most", AttributeValue::N(MOST_SENDS.to_string()))
+            .expression_attribute_values(
+                ":quiet",
+                AttributeValue::N((now - QUIET_SECS).to_string()),
+            );
+        cond(q.send().await)
+    }
+
+    /// Finished work that was left to a person's Retry landed after all: the
+    /// run no longer says that its round didn't finish.
+    pub async fn landed_after_all(&self, team: &str, run: &str) -> Result<Write, String> {
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression("REMOVE #inc")
+            .condition_expression("attribute_exists(#inc) AND #landing = :empty")
+            .expression_attribute_names("#inc", crate::run_round::INCOMPLETE_FIELD)
+            .expression_attribute_names("#landing", super::landing::FIELD)
+            .expression_attribute_values(":empty", s(""));
         cond(q.send().await)
     }
 
@@ -1273,6 +1323,34 @@ impl Tables {
         } else {
             q.condition_expression("lease_epoch = :seen")
         };
+        for (k, v) in names {
+            q = q.expression_attribute_names(k, v);
+        }
+        for (k, v) in values {
+            q = q.expression_attribute_values(k, v);
+        }
+        cond(q.send().await)
+    }
+
+    /// A step of the run starts in the cloud: the work it goes on from is on
+    /// its branch, so its landing is over, also when the worker that queued
+    /// the step never came to say so. Sent again, it queues no second step.
+    pub async fn step_began(&self, team: &str, run: &str) -> Result<Write, String> {
+        let (expr, names, values) = set_parts(&super::landing::done());
+        let mut q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression(expr)
+            .condition_expression(
+                "attribute_exists(local_landing) AND local_landing <> :none \
+                 AND (executor = :cloud OR local_state = :pushed)",
+            )
+            .expression_attribute_values(":none", s(""))
+            .expression_attribute_values(":cloud", s(executor_str(Executor::Cloud)))
+            .expression_attribute_values(":pushed", s(state_str(LocalState::Pushed)));
         for (k, v) in names {
             q = q.expression_attribute_names(k, v);
         }
@@ -1847,6 +1925,12 @@ pub struct RunRecord {
     pub ticket_key: String,
     pub assignee_id: String,
     pub held_upload: String,
+    /// The round's finished work on its way to its branch
+    /// (`local_landing`, [`super::landing`]).
+    pub landing: Option<super::LandMessage>,
+    /// The round's last accepted work, still on its way
+    /// (`local_checkpoint`).
+    pub checkpoint: String,
     /// Other repositories the round may read (`local_repos`, from its
     /// brief), for the run token's `repos` claim at each renewal.
     pub repos: Vec<String>,
@@ -1973,6 +2057,14 @@ impl RunRecord {
             ticket_key: gs(i, "ticket_id"),
             assignee_id: gs(i, "assignee_id"),
             held_upload: gs(i, "local_held_upload"),
+            // One kept for an earlier epoch isn't the run's any more.
+            landing: serde_json::from_str(&gs(i, super::landing::FIELD))
+                .ok()
+                .filter(|_| {
+                    i.contains_key(super::landing::EPOCH)
+                        && gn(i, super::landing::EPOCH) == gn(i, "lease_epoch")
+                }),
+            checkpoint: gs(i, "local_checkpoint"),
             evidence: serde_json::from_str(&gs(i, "local_evidence")).unwrap_or_default(),
             ev_n: gn(i, "local_ev_n").max(0) as u64,
             differs: serde_json::from_str(&gs(i, "local_differs")).ok(),

@@ -77,8 +77,17 @@ pub(crate) struct Member {
 
 /// The member `user` of `team`; `None` when not an active member.
 pub(crate) async fn member(state: &WorkerState, team: &str, user: &str) -> Option<Member> {
+    find_member(state, team, user).await.ok().flatten()
+}
+
+/// [`member`], which says when the team couldn't be read.
+pub(crate) async fn find_member(
+    state: &WorkerState,
+    team: &str,
+    user: &str,
+) -> Result<Option<Member>, String> {
     if user.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
     let r = state
         .dynamo
@@ -88,8 +97,10 @@ pub(crate) async fn member(state: &WorkerState, team: &str, user: &str) -> Optio
         .key("sk", s(user))
         .send()
         .await
-        .ok()?;
-    let item = r.item()?;
+        .map_err(|e| format!("the team's members weren't read ({e})"))?;
+    let Some(item) = r.item() else {
+        return Ok(None);
+    };
     let get = |k: &str| {
         item.get(k)
             .and_then(|v| v.as_s().ok())
@@ -97,14 +108,14 @@ pub(crate) async fn member(state: &WorkerState, team: &str, user: &str) -> Optio
             .unwrap_or_default()
     };
     if get("status") == "invited" {
-        return None;
+        return Ok(None);
     }
     let email = get("email");
     let name = [get("name"), get("display_name")]
         .into_iter()
         .find(|v| !v.trim().is_empty())
         .unwrap_or_else(|| email.split('@').next().unwrap_or("").to_string());
-    Some(Member {
+    Ok(Some(Member {
         user_id: user.to_string(),
         name,
         email,
@@ -117,7 +128,7 @@ pub(crate) async fn member(state: &WorkerState, team: &str, user: &str) -> Optio
             }
         },
         github_login: get("github_login"),
-    })
+    }))
 }
 
 /// What a GitHub login may do in the repository now: `admin`, `maintain`,

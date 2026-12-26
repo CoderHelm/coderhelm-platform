@@ -29,6 +29,7 @@ pub mod follow;
 pub mod gate;
 pub mod given;
 pub mod inbox;
+pub mod landing;
 pub mod learning;
 pub mod lease;
 pub mod links;
@@ -73,6 +74,13 @@ pub struct LandMessage {
     /// in the cloud. Empty while it still may.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cloud: String,
+    /// How often in a row it couldn't even start.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tries: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Something about a local run that the worker acts on.

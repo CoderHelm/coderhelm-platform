@@ -62,6 +62,8 @@ SWEPT_STATUSES = ("running", "awaiting_ci")
 # Runs waiting on a person. Mirrors services/common/src/run_wait.rs (a test
 # there reads these lines).
 NEEDS_INPUT = "needs_input"
+COMPLETED = "completed"
+FAILED = "failed"
 WAITING_ON_FIELD = "waiting_on"
 REMINDED_FIELD = "wait_reminded_at"
 WAIT_REMIND_AFTER_HOURS = 24
@@ -546,6 +548,153 @@ def _epoch(value):
         return 0
 
 
+# Finished work from a person's machine on its way to its branch: the landing
+# is kept on the run (`local_landing`) until it is done, and sent again when
+# nothing has worked on it for this long. A landing that is being worked on
+# renews its lease, and one sent twice lands once (`local_runs::landing`).
+LANDING_QUIET_SECONDS = 10 * 60
+LANDING_MAX_SENDS = 5
+# While somebody's comment waits for it, it is sent some more after that: this
+# long after the one before.
+LANDING_SLOW_SECONDS = [3600, 86400, 86400, 86400]
+
+
+def pending_landing(run):
+    """The kept landing of the run's current round, or None."""
+    # The cloud has the run and its work is still kept: it stopped on its way
+    # there.
+    moving = run.get("executor") == "cloud"
+    if not moving and run.get("executor") != "local":
+        return None
+    try:
+        landing = json.loads(run.get("local_landing") or "")
+    except ValueError:
+        return None
+    if not isinstance(landing, dict) or not landing.get("upload_key"):
+        return None
+    # Whoever moved the run on without it is done with it.
+    if run.get("local_landing_epoch") is None or _epoch(run["local_landing_epoch"]) != _epoch(
+        run.get("lease_epoch")
+    ):
+        return None
+    # An earlier round's work comes back when its machine didn't check it
+    # again (`cloud` says why).
+    this_round = _epoch(run.get("local_round")) == landing.get("round")
+    if not moving and not this_round and not landing.get("cloud"):
+        return None
+    return landing
+
+
+def land_again(runs_table, run, now):
+    """True while the run's finished work is still being landed; sends the
+    landing again when it went quiet. False once that was tried enough: the
+    run then ends as any stuck one, and its Retry lands the work. While a
+    comment waits for it, it is still sent now and then."""
+    landing = pending_landing(run)
+    if landing is None:
+        return False
+    if step_queued(run, now):
+        # The step that goes on from it waits in the queue, and takes the
+        # landing off the run when it starts.
+        return True
+    ts = int(now.timestamp())
+    last = max(_epoch(run.get("lease_until")), _epoch(run.get("local_landing_sent_at")))
+    if ts < last + LANDING_QUIET_SECONDS:
+        return True
+    if _epoch(run.get("local_landing_sends")) >= LANDING_MAX_SENDS or not TICKET_QUEUE_URL:
+        keep_trying(runs_table, run, landing, ts, last)
+        return False
+    send_landing(runs_table, run, landing, ts)
+    return True
+
+
+def send_landing(runs_table, run, landing, ts):
+    try:
+        runs_table.update_item(
+            Key={"team_id": run["team_id"], "run_id": run["run_id"]},
+            UpdateExpression="SET local_landing_sent_at = :now ADD local_landing_sends :one",
+            ConditionExpression="local_landing = :landing AND #s = :status",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":now": ts,
+                ":one": 1,
+                ":landing": run["local_landing"],
+                ":status": run.get("status", ""),
+            },
+        )
+        _queue().send_message(
+            QueueUrl=TICKET_QUEUE_URL, MessageBody=json.dumps({**landing, "type": "LocalLand"})
+        )
+        logger.info(f"Run {run['run_id']}: its finished work is sent to land again")
+    except _db().meta.client.exceptions.ConditionalCheckFailedException:
+        logger.info(f"Run {run['run_id']}: its landing moved on")
+    except Exception as e:
+        logger.error(f"Landing of {run['run_id']} not sent again: {e}")
+
+
+def keep_trying(runs_table, run, landing, ts, last):
+    """Comments wait for work that isn't on its branch: it is sent again after
+    an hour, then a day apart, and the worker tells who wrote them
+    (`fix_route::tell_not_landed`). After that it needs a person."""
+    waits = run.get("local_follow_next") or "[]"
+    if waits == "[]" or not TICKET_QUEUE_URL:
+        return
+    slow = _epoch(run.get("local_landing_sends")) - LANDING_MAX_SENDS
+    over = slow >= len(LANDING_SLOW_SECONDS)
+    if not over and ts >= last + LANDING_SLOW_SECONDS[slow]:
+        send_landing(runs_table, run, landing, ts)
+        return
+    key = landing["upload_key"]
+    told = run.get("local_told_landing") or ""
+    if told == f"{key}#over" or (told == key and not over):
+        return
+    # A run that still counts as working has no button to name yet; and what
+    # nobody could be told in a day isn't asked for any more.
+    if run.get("status") == SWEPT_STATUSES[0] or ts >= last + 86400:
+        return
+    if not a_person_waits(waits):
+        return
+    try:
+        _send_given_back(run)
+    except Exception as e:
+        logger.error(f"Run {run['run_id']}: who waits for its work wasn't told: {e}")
+
+
+def a_person_waits(waits):
+    """Whether one of the kept messages is a person's comment: only they are
+    answered."""
+    try:
+        by = [(n.get("message") or {}).get("trigger_author") for n in json.loads(waits)]
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return any(b and not b.endswith("[bot]") for b in by)
+
+
+def leave_to_retry(runs_table, run, now):
+    """A run that is completed or waits for a person, and whose finished
+    round never landed, says so: its page then offers Retry, which lands the
+    work."""
+    if run.get(INCOMPLETE_FIELD):
+        return
+    try:
+        runs_table.update_item(
+            Key={"team_id": run["team_id"], "run_id": run["run_id"]},
+            UpdateExpression="SET #inc = :inc",
+            ConditionExpression="#s = :status AND local_landing = :landing",
+            ExpressionAttributeNames={"#s": "status", "#inc": INCOMPLETE_FIELD},
+            ExpressionAttributeValues={
+                ":inc": incomplete_record(run, last_known_pass(run), now.isoformat()),
+                ":status": run["status"],
+                ":landing": run["local_landing"],
+            },
+        )
+        logger.warning(f"Run {run['run_id']}: its finished round never landed; left to Retry")
+    except _db().meta.client.exceptions.ConditionalCheckFailedException:
+        logger.info(f"Run {run['run_id']}: its landing moved on")
+    except Exception as e:
+        logger.error(f"Run {run['run_id']} not marked for Retry: {e}")
+
+
 # A run its person gave back with their work on its branch: the branch is
 # kept on the run (`local_given_branch`, services/common/src/local_runs/given.rs)
 # until the worker went on from it. The message that starts it is sent again
@@ -892,19 +1041,28 @@ def handler(event, context):
     over_count = 0
     waiting = {"named": 0, "explained": 0, "reminded": 0, "defaulted": 0}
     scan_kwargs = {
-        "FilterExpression": "#s = :running OR #s = :awaiting OR #s = :ni",
+        # A fix round lands on a run that is completed otherwise, and a
+        # comment can wait for the finished work of one that failed.
+        "FilterExpression": "#s = :running OR #s = :awaiting OR #s = :ni "
+        "OR ((#s = :done OR #s = :failed) AND local_landing > :none)",
         "ExpressionAttributeNames": {"#s": "status"},
         "ExpressionAttributeValues": {
             ":running": SWEPT_STATUSES[0],
             ":awaiting": SWEPT_STATUSES[1],
             ":ni": NEEDS_INPUT,
+            ":done": COMPLETED,
+            ":failed": FAILED,
+            ":none": "",
         },
         "ProjectionExpression": (
             "team_id, run_id, created_at, updated_at, title, current_pass, pass_history, #s, "
             "step_queued_at, plan_owed, ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, ceil_day, ceil_day_tokens, ceil_limit_run, ceil_limit_day, "
             "#round, pr_number, pr_url, error_message, #q, #w, #r, #oc, #notes, "
             "executor, local_state, lease_until, local_fallback_at, "
-            "local_round, local_given_branch, local_given_sent_at, local_given_sends, "
+            "local_round, local_landing, local_landing_sends, local_landing_sent_at, "
+            "local_landing_epoch, lease_epoch, round_incomplete, "
+            "local_follow_next, local_told_landing, "
+            "local_given_branch, local_given_sent_at, local_given_sends, "
             + ", ".join(WAIT_FIELDS)
         ),
     }
@@ -920,6 +1078,25 @@ def handler(event, context):
         for item in resp.get("Items", []):
             updated = item.get("updated_at", item.get("created_at", ""))
             status = item.get("status", "")
+            if status == COMPLETED:
+                # Only its finished work is looked at: sent again, or Retry
+                # lands it.
+                if pending_landing(item) and not land_again(runs_table, item, now):
+                    leave_to_retry(runs_table, item, now)
+                continue
+            if status == FAILED:
+                # Its page offers Retry, which lands the work. While somebody's
+                # comment waits for that work, it is still sent.
+                if (item.get("local_follow_next") or "[]") != "[]":
+                    land_again(runs_table, item, now)
+                continue
+            if status == NEEDS_INPUT and pending_landing(item):
+                if land_again(runs_table, item, now):
+                    continue
+                leave_to_retry(runs_table, item, now)
+                # Its person is still reminded, but a question's default
+                # would start work in the place of the finished work.
+                item = {k: v for k, v in item.items() if k != "ask_deadline"}
             if status == NEEDS_INPUT:
                 # Waiting on a person: never failed or completed here, only
                 # named when it names nothing, and reminded once.
@@ -937,6 +1114,9 @@ def handler(event, context):
             if over:
                 if _hand_off_over_ceiling(runs_table, item, over[0], over[1], now):
                     over_count += 1
+                continue
+            if land_again(runs_table, item, now):
+                # Its finished work is on its way to its branch.
                 continue
             if given_back_again(runs_table, item, now):
                 # Its person's work is on its branch, and it goes on from there.
@@ -1035,6 +1215,11 @@ def handler(event, context):
                     or "CI did not conclude within 26h — finalized for human review (auto-cleanup)",
                 }
             )
+            if pending_landing(run):
+                # Its finished fix round never landed: Retry lands it.
+                names["#inc"] = INCOMPLETE_FIELD
+                update += ", #inc = :inc"
+                values[":inc"] = incomplete_record(run, pass_name, values[":now"])
         else:
             update = (
                 "SET #s = :new, status_run_id = :sri, run_ending = :run_ending, "

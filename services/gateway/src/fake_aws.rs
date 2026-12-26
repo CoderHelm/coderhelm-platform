@@ -332,6 +332,19 @@ impl Store {
             .push((table.to_string(), pk.to_string()));
     }
 
+    /// Makes every get of `pk` that asks for its `field` by name fail (a
+    /// server error).
+    #[allow(dead_code)]
+    pub fn fail_field_reads(&self, table: &str, pk: &str, field: &str) {
+        self.fail_reads(table, &format!("{pk}#{field}"));
+    }
+
+    /// The reads that failed work again.
+    #[allow(dead_code)]
+    pub fn reads_work_again(&self) {
+        self.failing.lock().unwrap().clear();
+    }
+
     /// Makes a query of `pk` in `table` for sort keys beginning with
     /// `prefix` fail (a server error); other reads of `pk` work.
     pub fn fail_prefix_queries(&self, table: &str, pk: &str, prefix: &str) {
@@ -1405,10 +1418,20 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
             let key = req["Key"].as_object().cloned().unwrap_or_default();
             let pk = key
                 .get("pk")
+                // The runs table's key.
                 .or_else(|| key.get("team_id"))
                 .and_then(|v| v["S"].as_str())
                 .map(str::to_string);
-            if store.read_fails(&table, pk.as_deref()) {
+            let one = req["ExpressionAttributeNames"].as_object();
+            let field_fails = one.into_iter().flatten().any(|(_, f)| {
+                let k = format!(
+                    "{}#{}",
+                    pk.as_deref().unwrap_or(""),
+                    f.as_str().unwrap_or("")
+                );
+                store.read_fails(&table, Some(&k))
+            });
+            if field_fails || store.read_fails(&table, pk.as_deref()) {
                 return internal_error();
             }
             let rows = tables.entry(table).or_default();
