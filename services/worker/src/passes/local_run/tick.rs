@@ -605,6 +605,14 @@ fn checkpoint_landing(
     })
 }
 
+/// Whether the machine sent it as its finished work, by the name the gateway
+/// keeps it under. A landing that failed names it as the run's checkpoint
+/// too, so that doesn't tell.
+fn is_final(l: &LandMessage) -> bool {
+    let name = l.upload_key.rsplit('/').next();
+    name.is_some_and(|n| n.starts_with("upload-"))
+}
+
 /// A move to the cloud that has the run's lease.
 struct Moving<'a> {
     team: &'a str,
@@ -772,7 +780,7 @@ async fn next_step(state: &WorkerState, t: &Tables, mv: &Moving<'_>) -> Result<(
     } else {
         rec.person_name.clone()
     };
-    let finished = mv.landing.is_some_and(|l| l.upload_key != rec.checkpoint);
+    let finished = mv.landing.is_some_and(is_final);
     let why = match (finished, resumed) {
         _ if mv.reason == RouteReason::HandedBack => {
             format!("{who} gave the run back; CoderHelm's cloud goes on from its branch")
