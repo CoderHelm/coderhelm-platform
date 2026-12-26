@@ -110,6 +110,38 @@ pub fn taken_in(status: &str) -> &'static str {
     }
 }
 
+/// How long after its time is up a wait for a machine still counts: the
+/// move to the cloud is on its way.
+const LATE_MOVE_SECS: i64 = 10 * 60;
+
+/// Whether the run `item` waits for a machine to start on it, and the time
+/// it may wait isn't over.
+pub fn waits_for_machine(item: &HashMap<String, AttributeValue>, now: i64) -> bool {
+    let state = gs(item, "local_state");
+    let waits = [
+        LocalState::Queued,
+        LocalState::AwaitingStart,
+        LocalState::Offered,
+        LocalState::WaitingForMachine,
+    ];
+    waits.iter().any(|s| state == state_str(*s))
+        && gn(item, "local_fallback_at") + LATE_MOVE_SECS > now
+}
+
+/// Hours since the run `item` last changed, to tell a run that died from one
+/// that works. One that waits for its machine isn't idle: nothing changes on
+/// it until the machine is there.
+pub fn idle_hours(
+    item: &HashMap<String, AttributeValue>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> i64 {
+    if waits_for_machine(item, now.timestamp()) {
+        return 0;
+    }
+    chrono::DateTime::parse_from_rfc3339(&gs(item, "updated_at"))
+        .map_or(i64::MAX, |t| now.signed_duration_since(t).num_hours())
+}
+
 /// The person who has the run `item` now, as a page names them.
 pub fn person_of(item: &HashMap<String, AttributeValue>) -> Option<String> {
     let text = |k: &str| {

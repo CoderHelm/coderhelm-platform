@@ -29,7 +29,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use common::git_conventions as gc;
-use common::local_runs::store::person_of;
+use common::local_runs::store::{self, person_of};
 use common::messages::{TicketMessage, TicketSource};
 use common::one_run;
 use common::one_run_store::{ClaimTable, Taken};
@@ -102,12 +102,6 @@ pub struct Standing {
     pub pr_number: u64,
     pub pr_url: String,
     pub repo: String,
-}
-
-fn idle_hours(run: &Item, now: chrono::DateTime<chrono::Utc>) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(st(run, "updated_at"))
-        .map(|t| now.signed_duration_since(t).num_hours())
-        .unwrap_or(i64::MAX)
 }
 
 /// The words for what CoderHelm does with a run.
@@ -218,10 +212,17 @@ pub fn standing(runs: &[Item], me: &str, now: chrono::DateTime<chrono::Utc>) -> 
     }
     if let Some(r) = runs
         .iter()
-        .find(|r| trigger_gate::in_flight(st(r, "status"), idle_hours(r, now)))
+        .find(|r| trigger_gate::in_flight(st(r, "status"), store::idle_hours(r, now)))
     {
+        let waits = store::waits_for_machine(r, now.timestamp());
         return Standing {
-            doing: doing(r),
+            doing: if !waits {
+                doing(r)
+            } else if st(r, "runner_person") == me {
+                "waits for your machine".into()
+            } else {
+                "waits for a machine".into()
+            },
             instead: instead(r, me),
             ..of(r, TicketState::CoderHelm)
         };

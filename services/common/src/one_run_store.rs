@@ -71,7 +71,9 @@ impl ClaimTable<'_> {
             .table_name(self.runs)
             .key("team_id", s(team))
             .key("run_id", s(&run_id))
-            .projection_expression("#s, updated_at, local_state, runner_person_name")
+            .projection_expression(
+                "#s, updated_at, local_state, local_fallback_at, runner_person_name",
+            )
             .expression_attribute_names("#s", "status")
             .consistent_read(true)
             .send()
@@ -82,8 +84,7 @@ impl ClaimTable<'_> {
             status: run.as_ref().map(|r| text(r, "status")),
             idle_hours: run
                 .as_ref()
-                .and_then(|r| age(&text(r, "updated_at")))
-                .map_or(i64::MAX, |d| d.num_hours()),
+                .map_or(i64::MAX, |r| crate::local_runs::store::idle_hours(r, now)),
             claim_secs,
             person: run.as_ref().and_then(person_of),
             run_id,
