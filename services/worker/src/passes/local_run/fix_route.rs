@@ -328,13 +328,13 @@ pub(crate) async fn route_round(
         open.as_ref()
             .map(|w| (w.state.as_str(), w.triggers.as_slice())),
     );
-    // A conflict round is one merge and nothing else: what comes with it
-    // waits for the round after.
-    let joined = match joined {
-        Merge::Join if kind == conflict || open.as_ref().is_some_and(|w| w.kind() == conflict) => {
-            Merge::Next
-        }
-        other => other,
+    // A conflict round is one merge and nothing else, and a round that only
+    // checks what lands works on nothing new: what comes with either waits
+    // for the round after.
+    let joined = match (joined, &open) {
+        (Merge::Join, _) if kind == conflict => Merge::Next,
+        (Merge::Join, Some(w)) if w.kind() == conflict || !takes_more(&t, w).await => Merge::Next,
+        (other, _) => other,
     };
     match joined {
         Merge::New => {}
@@ -347,12 +347,7 @@ pub(crate) async fn route_round(
             };
         }
         Merge::Next => {
-            if let Err(e) = keep_next(state, team, run_id, &ids, again).await {
-                warn!(run_id, error = %e, "Local runs: the trigger wasn't kept for the next round; it comes again");
-                if let Err(e) = comes_again(state, again, 300).await {
-                    warn!(run_id, error = %e, "Local runs: this message comes again");
-                }
-            }
+            next_or_again(state, team, run_id, &ids, again).await;
             return Routed::Busy;
         }
         Merge::Join => {
@@ -372,7 +367,9 @@ pub(crate) async fn route_round(
                 {
                     Ok(()) => return Routed::Local,
                     Err(e) => {
-                        warn!(run_id, error = %e, "Local runs: the trigger didn't join the waiting round")
+                        warn!(run_id, error = %e, "Local runs: the trigger didn't join the waiting round; it waits for the next one");
+                        next_or_again(state, team, run_id, &ids, again).await;
+                        return Routed::Busy;
                     }
                 }
             }
@@ -620,8 +617,9 @@ pub(crate) async fn route_round(
     )
     .await
     {
-        // The person took the run over while the round was made. Taken with
-        // this round, the run has its message already.
+        // The person took the run over while the round was made, or the
+        // machine's finished work came in. Taken over with this round, the
+        // run has its message already.
         let rec = t.run_local(team, run_id).await.ok().flatten();
         if rec.is_some_and(|r| r.state == Some(LocalState::TakenOver) && r.round == round) {
             return Routed::Busy;
@@ -650,6 +648,37 @@ pub(crate) async fn route_round(
     };
     crate::passes::add_progress_note(state, team, run_id, &line).await;
     Routed::Local
+}
+
+/// Whether what comes in can join the open round `w`: its brief says that it
+/// does more than check the code that lands. One that can't be read says
+/// nothing.
+async fn takes_more(t: &Tables, w: &common::local_runs::store::Work) -> bool {
+    let key = Tables::blob_key(&w.team_id, &w.run_id, w.round, "brief");
+    match t.blob::<Brief>(&key).await {
+        Ok(brief) => brief.is_some_and(|b| b.check_only.is_none()),
+        Err(e) => {
+            warn!(run_id = %w.run_id, error = %e, "Local runs: the waiting round couldn't be read");
+            false
+        }
+    }
+}
+
+/// Keeps the trigger for the round after the open one, or has its message
+/// come again.
+async fn next_or_again(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    ids: &[String],
+    again: &WorkerMessage,
+) {
+    if let Err(e) = keep_next(state, team, run_id, ids, again).await {
+        warn!(run_id, error = %e, "Local runs: the trigger wasn't kept for the next round; it comes again");
+        if let Err(e) = comes_again(state, again, 300).await {
+            warn!(run_id, error = %e, "Local runs: this message comes again");
+        }
+    }
 }
 
 /// The brief of a follow-up round from its parts, offered at `head`.

@@ -374,3 +374,67 @@ async fn the_reverse_a_round_still_waiting_for_a_machine_goes_to_the_cloud_and_s
     .await;
     assert_eq!(s, StatusCode::CONFLICT);
 }
+
+/// The machine's work is on its branch, and nothing waits: the run stays as
+/// it is, and the answer says so. While the work is still on its way, or
+/// another round waits, the run moves.
+#[tokio::test]
+async fn a_run_whose_work_is_on_its_branch_has_nothing_to_move() {
+    use runner_api::machines::{Executor, LocalState, RouteReason};
+    let (f, state) = setup().await;
+    let t = tables(&state);
+    let waits = |run: &str| common::local_runs::store::Work {
+        team_id: TEAM.into(),
+        person_id: PRIYA.into(),
+        run_id: run.into(),
+        round: 2,
+        state: "queued".into(),
+        follow_up: true,
+        ..Default::default()
+    };
+    for (run, lands, waiting) in [
+        ("RUN_DONE", false, false),
+        ("RUN_LANDS", true, false),
+        ("RUN_WAITS", false, true),
+    ] {
+        seed_run(&f, &state, run, "SHOP-78").await;
+        let why = RouteReason::AssigneeRunner;
+        let pushed = Some(LocalState::Pushed);
+        t.set_route(TEAM, run, Executor::Local, why, pushed)
+            .await
+            .unwrap();
+        let _ = t.delete_work(TEAM, PRIYA, run).await;
+        if waiting {
+            t.put_work(&waits(run)).await.unwrap();
+        }
+        if lands {
+            let rec = t.run_local(TEAM, run).await.unwrap().unwrap();
+            let landing = common::local_runs::LandMessage {
+                team_id: TEAM.into(),
+                run_id: run.into(),
+                round: 1,
+                epoch: rec.lease.epoch,
+                upload_key: format!("local-runs/larkspur/{run}/1/upload-1.json"),
+                regenerate: vec![],
+                flags: vec![],
+                cloud: String::new(),
+                tries: 0,
+            };
+            let sets = common::local_runs::landing::keep(&landing, super::now());
+            t.set_run(TEAM, run, &sets).await.unwrap();
+        }
+        let before = f.store.sent().len();
+        let who = Some("priya-raman");
+        let (code, v) = ask(&state, PRIYA, "member", who, run, Where::Cloud, None).await;
+        let moves = lands || waiting;
+        let want = if moves {
+            StatusCode::OK
+        } else {
+            StatusCode::CONFLICT
+        };
+        assert_eq!(code, want, "{run}: {v}");
+        assert_eq!(f.store.sent().len() - before, usize::from(moves), "{run}");
+        let told = notes(&f, run).iter().any(|n| n.starts_with("Moving to"));
+        assert_eq!(told, moves, "{run}");
+    }
+}

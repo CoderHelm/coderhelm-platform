@@ -21,7 +21,7 @@ use common::agent_policy::model::Pause;
 use common::agent_policy::store::{PolicyStore, StoreError};
 use common::local_runs::links::Page;
 use common::local_runs::notify as nt;
-use common::local_runs::store::{action, Accepted, Device, RunRecord, Work};
+use common::local_runs::store::{action, Accepted, Device, RunRecord, Work, Write};
 use runner_api::enrol::{ConsentAnswer, ConsentView};
 use runner_api::machines::{
     Channel, Executor, KillSwitch, LearningFinding, LocalForYou, LocalForYouRun, LocalLearning,
@@ -1888,6 +1888,19 @@ pub(crate) async fn where_as(
             {
                 return conflict("It already runs in CoderHelm's cloud.");
             }
+            if rec.state == Some(LocalState::Pushed) && rec.landing.is_none() {
+                let person = match rec.person.as_str() {
+                    "" => &assignee,
+                    p => p,
+                };
+                match t.work(&team, person, &run_id).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return conflict(
+                        "The machine's work is on its branch already, so nothing is left to move.",
+                    ),
+                    Err(e) => return unavailable("Waiting round not read", e),
+                }
+            }
             if let Err(e) = super::send_to_cloud_at(
                 state,
                 &team,
@@ -2081,10 +2094,21 @@ pub async fn run_held(
     };
     let rec = RunRecord::from_item(&item);
     if assignee_of(&rec) != claims.sub && rec.person != claims.sub {
-        return forbidden("Only the person whose machine did the work decides on its held files.");
+        return forbidden("Only the person whose machine did the work, or the one the run is assigned to, says which of its files to keep and which to drop.");
     }
-    if rec.state != Some(LocalState::HeldFiles) || rec.held_upload.is_empty() {
+    if rec.state != Some(LocalState::HeldFiles) {
         return conflict("No files are waiting for you on this run.");
+    }
+    if rec.held_upload.is_empty() {
+        // Kept work lands; with nothing to land, the run goes to the cloud,
+        // and it is told again.
+        if rec.landing.is_some() {
+            return conflict("No files are waiting for you on this run.");
+        }
+        return match super::send_to_cloud(&state, &team, &run_id, rec.round, "failed").await {
+            Ok(()) => conflict("The files were decided on already; the run goes on in the cloud."),
+            Err(e) => unavailable("Run not moved to the cloud", e),
+        };
     }
     let held: BTreeSet<String> = rec
         .gate
@@ -2098,21 +2122,39 @@ pub async fn run_held(
         return invalid("Say keep or drop for each held file, once.");
     }
     let t = tables(&state);
-    let kept: Accepted = match t.blob(&rec.held_upload).await {
-        Ok(Some(a)) => a,
-        Ok(None) => return conflict("The held work is gone; the run goes on in the cloud."),
+    let kept: Option<Accepted> = match t.blob(&rec.held_upload).await {
+        Ok(kept) => kept,
         Err(e) => return unavailable("Held upload not read", e),
     };
-    let Some(next) = drop_held(&kept, &drop) else {
+    let gone = kept.is_none();
+    // Two presses, or a run that moved on since it was read: only the one the
+    // files still wait for decides.
+    const DECIDED: &str =
+        "The files were decided on already, or the run moved on. Look at it again.";
+    let Some(next) = kept.and_then(|k| drop_held(&k, &drop)) else {
+        match t.decide_held(&team, &rec, &[]).await {
+            Ok(Write::Done) => {}
+            Ok(Write::Refused) => return conflict(DECIDED),
+            Err(e) => return unavailable("Run not updated", e),
+        }
         if let Err(e) = super::send_to_cloud(&state, &team, &run_id, rec.round, "failed").await {
+            // Not told: they wait for the person again.
+            if let Err(e) = t.hold_again(&team, &rec).await {
+                tracing::warn!(run_id, error = %e, "A run's held files weren't put back");
+            }
             return unavailable("Run not moved to the cloud", e);
+        }
+        if gone {
+            return conflict("The held work is gone; the run goes on in the cloud.");
         }
         return match run_view(&state, &claims, &team, &run_id).await {
             Ok(v) => ok(v),
             Err(r) => r,
         };
     };
-    let key = rec.held_upload.replace(".json", "-decided.json");
+    // A name of its own for each answer.
+    let decided = format!("-decided-{}.json", ulid::Ulid::new());
+    let key = rec.held_upload.replace(".json", &decided);
     if let Err(e) = t.put_blob(&key, &next).await {
         return unavailable("Upload not kept", e);
     }
@@ -2133,13 +2175,12 @@ pub async fn run_held(
         cloud: String::new(),
         tries: 0,
     };
-    let mut sets = vec![
-        ("local_state", s("uploading")),
-        ("local_held_upload", s("")),
-    ];
+    let mut sets = vec![("local_state", s("uploading"))];
     sets.extend(common::local_runs::landing::keep(&landing, now()));
-    if let Err(e) = t.set_run(&team, &run_id, &sets).await {
-        return unavailable("Run not updated", e);
+    match t.decide_held(&team, &rec, &sets).await {
+        Ok(Write::Done) => {}
+        Ok(Write::Refused) => return conflict(DECIDED),
+        Err(e) => return unavailable("Run not updated", e),
     }
     let msg = common::messages::WorkerMessage::LocalLand(landing);
     if let Err(e) = super::to_worker(&state, &msg).await {

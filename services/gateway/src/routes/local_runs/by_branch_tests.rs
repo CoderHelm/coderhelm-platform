@@ -935,7 +935,9 @@ async fn a_run_its_machine_has_nothing_of_goes_back_from_its_branch() {
         device: device.into(),
     };
     let old = Some(on(&o.device));
-    let r = handed::resume(&o.state, TEAM, o.run, &given, old.as_ref()).await;
+    let rec = tables(&o.state).run_local(TEAM, o.run).await;
+    let rec = rec.unwrap().unwrap();
+    let r = handed::resume(&o.state, TEAM, &rec, &given, old.as_ref()).await;
     assert_eq!(r.unwrap_err().status(), StatusCode::CONFLICT);
     waits().await;
     // Nor the answer of a machine that keeps this run's copy no more.
@@ -944,7 +946,7 @@ async fn a_run_its_machine_has_nothing_of_goes_back_from_its_branch() {
         told: ask,
         device: "another".into(),
     });
-    let r = handed::resume(&o.state, TEAM, o.run, &given, other.as_ref()).await;
+    let r = handed::resume(&o.state, TEAM, &rec, &given, other.as_ref()).await;
     assert_eq!(r.unwrap_err().status(), StatusCode::CONFLICT);
 
     let ask = told().await;
@@ -1418,6 +1420,45 @@ async fn a_copy_made_from_the_branch_starts_with_the_half_done_work() {
     assert_eq!(v["verdict"], "accepted", "{v}");
 }
 
+/// The machine sent its finished work a moment ago, and the run is taken over
+/// on another one: the work goes on the branch before that copy is made. When
+/// it can't, the run says that the copy was made without it.
+#[tokio::test]
+async fn a_copy_made_elsewhere_starts_with_the_work_just_sent() {
+    for (run, puts) in [("BYB91", true), ("BYB92", false)] {
+        let o = Own::coding(run).await;
+        if puts {
+            o.f.store.set_puts_kept(fake_aws::Puts::Yes);
+        }
+        let key = half_done(&o).await;
+        set(&o.state, run, "local_checkpoint", "").await;
+        let t = tables(&o.state);
+        let rec = t.run_local(TEAM, run).await.unwrap().unwrap();
+        let landing = common::local_runs::LandMessage {
+            team_id: TEAM.into(),
+            run_id: run.into(),
+            round: rec.round,
+            epoch: rec.lease.epoch,
+            upload_key: key.clone(),
+            regenerate: vec![],
+            flags: vec![],
+            cloud: String::new(),
+            tries: 0,
+        };
+        let sets = common::local_runs::landing::keep(&landing, super::now());
+        t.set_run(TEAM, run, &sets).await.unwrap();
+        taken_elsewhere(&o).await;
+        let asked = o.f.store.asked_to_put();
+        assert_eq!(asked.len(), 1, "{run}: {asked:?}");
+        assert_eq!(asked[0]["key"], json!(key), "{run}");
+        assert_eq!(asked[0]["branch"], json!(o.branch), "{run}");
+        let row = run_item(&o.state, run).await;
+        let (kept, left_out) = if puts { ("", "") } else { (&*key, &*key) };
+        assert_eq!(row["local_checkpoint"], json!(kept), "{run}: {row}");
+        assert_eq!(row[given::KEPT_LEFT_OUT], json!(left_out), "{run}: {row}");
+    }
+}
+
 /// The machine of the round has that work in its copy, unless it says that
 /// its copy is gone.
 #[tokio::test]
@@ -1653,4 +1694,275 @@ async fn the_rounds_machine_says_how_its_copy_was_made() {
         let row = run_item(&o.state, o.run).await;
         assert_eq!(row["local_checkpoint"], json!(key), "{row}");
     }
+}
+
+/// The machine finished and let the run go, and one file outside the plan
+/// waits for Priya to keep or drop it. The key of the finished upload.
+async fn files_wait(o: &Own) -> String {
+    let commits = ["src/tax.ts", "notes.md"].into_iter().flat_map(|path| {
+        let c = super::tests::commit(path, "done\n");
+        c.into_iter()
+            .map(|c| common::local_runs::store::AcceptedCommit {
+                message: c.message,
+                files: c.files,
+            })
+    });
+    let kept = common::local_runs::store::Accepted {
+        base_sha: nothing().base_sha,
+        repo: REPO.into(),
+        installation_id: 7,
+        person_id: PRIYA.into(),
+        commits: commits.collect(),
+        ..Default::default()
+    };
+    let key = Tables::blob_key(TEAM, o.run, 1, "upload-1");
+    tables(&o.state).put_blob(&key, &kept).await.unwrap();
+    let gate = json!([{"code": "out_of_scope", "path": "notes.md", "message": "Not planned"}]);
+    for (k, v) in [
+        ("local_gate", gate.to_string().as_str()),
+        ("local_held_upload", &key),
+        ("local_state", "held_files"),
+        ("lease_holder", ""),
+    ] {
+        set(&o.state, o.run, k, v).await;
+    }
+    key
+}
+
+/// Her word on `notes.md`, on the run's page.
+async fn decide(state: &Arc<AppState>, run: &str, keep: bool) -> (StatusCode, Value) {
+    let file = vec!["notes.md".to_string()];
+    let (keep, drop) = if keep { (file, vec![]) } else { (vec![], file) };
+    let priya = claims(PRIYA, "member", Some("priya-raman"));
+    let body = Json(super::dash::HeldBody { keep, drop });
+    let r = super::dash::run_held(
+        State(state.clone()),
+        Extension(priya),
+        Path(run.into()),
+        body,
+    );
+    read(Box::pin(r).await).await
+}
+
+/// Finished work waits for a word on its files: a takeover and "Open Claude"
+/// say so and change nothing, and the word still counts.
+#[tokio::test]
+async fn files_to_decide_on_come_before_a_takeover() {
+    let o = Own::coding("BYB94").await;
+    let key = files_wait(&o).await;
+    let (s, v) = o.take_with(&o.tok).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let said = v["message"].as_str().unwrap();
+    assert!(said.contains("which of them to keep"), "{v}");
+    let priya = claims(PRIYA, "member", None);
+    let run = (State(o.state.clone()), Path(o.run.to_string()));
+    let opened = super::open_here::open(run.0, Extension(priya), run.1);
+    let (s, v) = read(Box::pin(opened).await).await;
+    assert_eq!(
+        (s, v["message"].as_str().unwrap()),
+        (StatusCode::CONFLICT, said)
+    );
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_state"], "held_files", "{run}");
+    assert_eq!(run["local_held_upload"], json!(key), "{run}");
+
+    let (s, v) = decide(&o.state, o.run, false).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let rec = tables(&o.state).run_local(TEAM, o.run).await;
+    let landing = rec.unwrap().unwrap().landing.expect("it lands now");
+    let t = tables(&o.state);
+    let work: Option<common::local_runs::store::Accepted> =
+        t.blob(&landing.upload_key).await.unwrap();
+    let files: Vec<_> = work
+        .unwrap()
+        .commits
+        .into_iter()
+        .flat_map(|c| c.files)
+        .collect();
+    let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["src/tax.ts"]);
+}
+
+/// Two words on the same files: the first one written counts, and the other
+/// is told so. One for a run that moved on changes nothing either.
+#[tokio::test]
+async fn files_are_decided_on_once() {
+    for moved in [false, true] {
+        let o = Own::coding(if moved { "BYB95" } else { "BYB96" }).await;
+        let key = files_wait(&o).await;
+        let stop = o.f.store.stop_update("uploading");
+        let late = {
+            let (state, run) = (o.state.clone(), o.run);
+            tokio::spawn(async move { Box::pin(decide(&state, run, true)).await })
+        };
+        stop.came.notified().await;
+        if moved {
+            set(&o.state, o.run, "local_state", "moved_to_cloud").await;
+        } else {
+            let (s, v) = decide(&o.state, o.run, false).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+        }
+        let before = run_item(&o.state, o.run).await;
+        stop.go.notify_one();
+        let (s, v) = late.await.unwrap();
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert!(v["message"].as_str().unwrap().contains("already"), "{v}");
+        assert_eq!(run_item(&o.state, o.run).await, before);
+        let waits = if moved { json!(key) } else { json!("") };
+        assert_eq!(before["local_held_upload"], waits, "{before}");
+    }
+}
+
+/// Work kept between the look and the write of a give-back stops it: the run
+/// stays hers, and nothing starts.
+#[tokio::test]
+async fn work_kept_while_a_run_goes_back_as_it_is_stays() {
+    let o = no_copy("BYB97").await;
+    super::e2e::github().push(&o.branch, "", "Add the tax");
+    let read = o.f.store.stop_object_read("brief.json");
+    let giving = {
+        let priya = claims(PRIYA, "member", Some("priya-raman"));
+        let (state, run) = (State(o.state.clone()), Path(o.run.to_string()));
+        tokio::spawn(async move {
+            let r = handed::give_back(state, Extension(priya), run);
+            super::tests::read(Box::pin(r).await).await
+        })
+    };
+    read.came.notified().await;
+    let key = Tables::blob_key(TEAM, o.run, 0, "checkpoint");
+    set(&o.state, o.run, "local_checkpoint", &key).await;
+    read.go.notify_one();
+    let (s, v) = giving.await.unwrap();
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run["local_state"], "taken_over", "{run}");
+    assert_eq!(run["local_checkpoint"], json!(key), "{run}");
+    assert_eq!(o.started(), 0);
+}
+
+/// Her session wrote for the run meanwhile (`session::send_evidence`).
+async fn raise_epoch(o: &Own) {
+    let t = tables(&o.state);
+    let epoch = t.run_local(TEAM, o.run).await.unwrap().unwrap().lease.epoch + 1;
+    let raised = [("lease_epoch", AttributeValue::N(epoch.to_string()))];
+    t.set_run(TEAM, o.run, &raised).await.unwrap();
+}
+
+/// The queue refuses the move to the cloud: the files wait for her again,
+/// unless the run went on meanwhile.
+#[tokio::test]
+async fn files_wait_again_when_the_move_was_not_sent() {
+    for went_on in [false, true] {
+        let o = Own::coding(if went_on { "BYB101" } else { "BYB102" }).await;
+        let key = files_wait(&o).await;
+        tables(&o.state).delete_blob(&key).await;
+        o.f.store.refuse_sends(o.run);
+        let first = o.f.store.stop_update(&key);
+        let word = {
+            let (state, run) = (o.state.clone(), o.run);
+            tokio::spawn(async move { Box::pin(decide(&state, run, true)).await })
+        };
+        first.came.notified().await;
+        let back = o.f.store.stop_update(&key);
+        first.go.notify_one();
+        back.came.notified().await;
+        if went_on {
+            set(&o.state, o.run, "local_state", "moved_to_cloud").await;
+        } else {
+            raise_epoch(&o).await;
+        }
+        back.go.notify_one();
+        let (s, v) = word.await.unwrap();
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        let run = run_item(&o.state, o.run).await;
+        let waits = if went_on { "" } else { key.as_str() };
+        assert_eq!(run["local_held_upload"], json!(waits), "{run}");
+    }
+}
+
+/// The held work can't be read any more: whatever she says, the run goes to
+/// the cloud, and she is told. Another press on a run that is still there
+/// sends it once more, unless its work is landing.
+#[tokio::test]
+async fn a_word_on_work_that_is_gone_moves_the_run() {
+    let o = Own::coding("BYB99").await;
+    let key = files_wait(&o).await;
+    tables(&o.state).delete_blob(&key).await;
+    // No move names an epoch: her session may raise it before one is taken.
+    let moves = || {
+        let ours = |m: &TickMessage| {
+            m.run_id == o.run && matches!(m.tick, Tick::ToCloud { epoch: None, .. })
+        };
+        let sent = o.f.store.sent();
+        sent.iter()
+            .filter(
+                |b| matches!(serde_json::from_str(b), Ok(WorkerMessage::LocalTick(m)) if ours(&m)),
+            )
+            .count()
+    };
+    assert_eq!(moves(), 0);
+    for press in 1..=2 {
+        let (s, v) = decide(&o.state, o.run, true).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        let said = v["message"].as_str().unwrap();
+        assert!(said.contains("goes on in the cloud"), "{v}");
+        assert_eq!(moves(), press);
+        raise_epoch(&o).await;
+    }
+
+    let t = tables(&o.state);
+    let rec = t.run_local(TEAM, o.run).await.unwrap().unwrap();
+    let landing = common::local_runs::LandMessage {
+        team_id: TEAM.into(),
+        run_id: o.run.into(),
+        round: rec.round,
+        epoch: rec.lease.epoch,
+        upload_key: key,
+        regenerate: vec![],
+        flags: vec![],
+        cloud: String::new(),
+        tries: 0,
+    };
+    let kept = common::local_runs::landing::keep(&landing, super::now());
+    t.set_run(TEAM, o.run, &kept).await.unwrap();
+    let (s, v) = decide(&o.state, o.run, true).await;
+    assert_eq!((s, moves()), (StatusCode::CONFLICT, 2), "{v}");
+    let said = v["message"].as_str().unwrap();
+    assert!(said.contains("No files are waiting"), "{v}");
+}
+
+/// A run taken over while finished work waited for a word on its files says
+/// so once when it is given back, by its branch or as it is. A second
+/// takeover and give-back say nothing more.
+#[tokio::test]
+async fn a_run_given_back_says_once_which_work_is_not_part_of_it() {
+    for (run, pushes) in [("BYB98", true), ("BYB100", false)] {
+        let o = Own::taken(run).await;
+        files_wait(&o).await;
+        set(&o.state, o.run, "local_state", "taken_over").await;
+        let said = || async {
+            let all = super::handed_tests::notes(&o.state, o.run).await;
+            all.iter()
+                .filter(|n| n.contains("still waited for a word on files"))
+                .count()
+        };
+        for time in 1..=2 {
+            let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+            assert_eq!(said().await, time - 1);
+            o.accepted(if pushes { o.pushed(&head) } else { nothing() })
+                .await;
+            assert_eq!((said().await, o.started()), (1, time));
+            if time == 1 {
+                set(&o.state, o.run, given::BRANCH, "").await;
+                set(&o.state, o.run, "lease_holder", "").await;
+                o.take().await;
+            }
+        }
+    }
+    // Nothing of its waited: nothing is said.
+    let o = Own::taken("BYB103").await;
+    let head = super::e2e::github().push(&o.branch, "", "Add the tax");
+    o.accepted(o.pushed(&head)).await;
+    let said = super::handed_tests::notes(&o.state, o.run).await;
+    assert!(!said.concat().contains("waited for a word"), "{said:?}");
 }
