@@ -209,6 +209,14 @@ Changes can't be given back yet while a run is still planning (you're told befor
 
 Already started on a ticket yourself? `coderhelm start <ticket> --from-here`, inside your clone, starts the run from your branch and uncommitted changes after a yes. Your branch and files are never touched.
 
+### A round that stopped halfway
+
+While Claude works, the machine sends what it has so far. A round that stops halfway (you interrupted it, the machine went to sleep) goes on from that work, on any of your machines or in CoderHelm's cloud, with the earlier commits in its copy. When newer commits change the same lines, the machine leaves the round to the cloud, and the work goes on a branch of its own that the run names.
+
+A machine whose CoderHelm is too old for that isn't given the round. Update it (`coderhelm update`), run it in the cloud, or choose to begin again: the round then starts without the earlier work, which CoderHelm keeps.
+
+A machine that was offline may still have changes nobody got while another one sent newer work. They stay in `~/.coderhelm/kept`, and the round waits there for your choice: `coderhelm start <ticket>` shows both, each with its time and machine. In a script, `--from-sent` takes the work CoderHelm has and `--from-kept` the changes on this machine. The two are never merged, and the one you leave stays where it is.
+
 ## Notifications
 
 Every moment of a run on your machine (a question, an ask, a pull request, a failed check, a move to the cloud) lands under the bell in the dashboard for 30 days. On a Mac it also shows as a notification from the small CoderHelm app the runner installs, with CoderHelm's icon on the notification and on macOS's question to allow them, and a click opens the run. Since runner 0.1.4 the app carries that icon; an older install shows a blank app icon until it updates, which it does by itself between runs (or `coderhelm update`). You choose in the dashboard's notification settings what also goes to your browser or phone, email or a daily digest.

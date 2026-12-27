@@ -510,6 +510,57 @@
         }
       }
     },
+    "/api/runner/runs/{run_id}/sent": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "The work the machine's claimed round goes on from.",
+        "operationId": "sent",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SentPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SentWork"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/runs/{run_id}/plan": {
       "post": {
         "tags": [
@@ -2750,6 +2801,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "begin_again",
+            "in": "query",
+            "description": "Without the work that was sent before. Asked for in these words only:\notherwise a round never begins from nothing while CoderHelm has work\nof it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -4722,6 +4782,10 @@
         "properties": {
           "offer_id": {
             "type": "string"
+          },
+          "begin_again": {
+            "type": "boolean",
+            "description": "The round starts without the work CoderHelm has of it, which it keeps:\nthe person picked the changes kept on this machine instead."
           }
         }
       },
@@ -4774,6 +4838,17 @@
           "owners_ticket": {
             "type": "boolean",
             "description": "The machine's owner is the ticket's assignee and nobody else routed\nit here. Absent (an older server): no."
+          },
+          "sent": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SentBefore",
+                "description": "The round goes on from work a machine sent of it before\n([`crate::goes_on`]), which the machine gets first."
+              }
+            ]
           }
         }
       },
@@ -7224,7 +7299,7 @@
           },
           "work_sent": {
             "type": "boolean",
-            "description": "It waits to be started again, and CoderHelm has the work its machine\nsent before: the cloud goes on from that work, and a start on the\nmachine begins the round again."
+            "description": "It waits to be started again, and only the cloud can go on from the\nwork its machine sent before: a start on the machine is refused with\nwhy, unless it says `begin_again`."
           }
         }
       },
@@ -8597,6 +8672,17 @@
               {
                 "$ref": "#/components/schemas/WorkKind",
                 "description": "Team work an admin routed to this machine (\"Where work runs\"): its\nkind. Claimed only while the person allows that kind here\n([`PersonState::team_work`]), even with their own tickets off."
+              }
+            ]
+          },
+          "sent": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SentBefore",
+                "description": "CoderHelm has work that a machine sent of it before, and the round\ngoes on from that ([`crate::goes_on`])."
               }
             ]
           }
@@ -11323,7 +11409,11 @@
           },
           "work_sent": {
             "type": "boolean",
-            "description": "It waits to be started again, and CoderHelm has the work its machine\nsent before: the cloud goes on from that work, and a start on the\nmachine begins the round again."
+            "description": "It waits to be started again, and only the cloud can go on from the\nwork its machine sent before: a start on the machine is refused with\nwhy, unless it says `begin_again`."
+          },
+          "stays_because": {
+            "type": "string",
+            "description": "Why it waits for its person instead of moving to the cloud, when the\nmachine couldn't go on from the work it sent before."
           },
           "resets_at": {
             "type": "string",
@@ -11957,6 +12047,63 @@
           },
           "to": {
             "type": "string"
+          }
+        }
+      },
+      "SentBefore": {
+        "type": "object",
+        "description": "Which work it is, in words for a person.",
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "When it was sent (RFC 3339); empty when an older server took it."
+          },
+          "machine": {
+            "type": "string",
+            "description": "The name of the machine that sent it."
+          },
+          "here": {
+            "type": "boolean",
+            "description": "It is the machine that asks."
+          }
+        }
+      },
+      "SentPost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/sent`: the round as it was claimed.",
+        "required": [
+          "round",
+          "epoch"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "SentWork": {
+        "type": "object",
+        "description": "The work itself: `commits` on top of `base_sha`, as they were accepted.",
+        "required": [
+          "base_sha",
+          "commits"
+        ],
+        "properties": {
+          "base_sha": {
+            "type": "string"
+          },
+          "commits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UploadCommit"
+            }
           }
         }
       },

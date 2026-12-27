@@ -3,6 +3,7 @@
 //! epoch is refused everywhere; the kill switch stops every machine; a
 //! removed machine or member is wiped. Invented data only.
 
+use crate::behind::on_heap;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -239,7 +240,7 @@ pub(super) async fn poll(
     tok: &str,
     req: PollRequest,
 ) -> (StatusCode, Value) {
-    read(runner::poll(State(state.clone()), bearer(tok), Json(req)).await).await
+    read(on_heap(|| runner::poll(State(state.clone()), bearer(tok), Json(req))).await).await
 }
 
 /// Enrol a machine for Priya: start, consent, token. Answers (access,
@@ -429,6 +430,7 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
             Path("RUN1".into()),
             Json(ClaimRequest {
                 offer_id: offer["offer_id"].as_str().unwrap().into(),
+                begin_again: false,
             }),
         )
         .await,
@@ -458,6 +460,7 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
             Path("RUN1".into()),
             Json(ClaimRequest {
                 offer_id: offer["offer_id"].as_str().unwrap().into(),
+                begin_again: false,
             }),
         )
         .await,
@@ -702,7 +705,10 @@ async fn a_machines_tokens_are_counted_once_and_never_as_the_clouds() {
             State(state.clone()),
             bearer(&tok),
             Path("RUN1".into()),
-            Json(ClaimRequest { offer_id }),
+            Json(ClaimRequest {
+                offer_id,
+                begin_again: false,
+            }),
         )
         .await,
     )
@@ -783,7 +789,10 @@ async fn a_renewed_token_keeps_the_one_repository_coderhelm_chose() {
             State(state.clone()),
             bearer(&tok),
             Path("RUN3".into()),
-            Json(ClaimRequest { offer_id: offer }),
+            Json(ClaimRequest {
+                offer_id: offer,
+                begin_again: false,
+            }),
         )
         .await,
     )
@@ -826,7 +835,10 @@ async fn a_stale_epoch_is_refused_everywhere_after_a_take_over() {
             State(state.clone()),
             bearer(&tok),
             Path("RUN2".into()),
-            Json(ClaimRequest { offer_id: offer }),
+            Json(ClaimRequest {
+                offer_id: offer,
+                begin_again: false,
+            }),
         )
         .await,
     )
@@ -905,7 +917,10 @@ async fn the_kill_switch_stops_every_machine_and_refuses_uploads() {
             State(state.clone()),
             bearer(&tok),
             Path("RUN3".into()),
-            Json(ClaimRequest { offer_id: offer }),
+            Json(ClaimRequest {
+                offer_id: offer,
+                begin_again: false,
+            }),
         )
         .await,
     )
@@ -1444,6 +1459,7 @@ async fn a_held_round_starts_when_its_person_says_yes() {
             State(state.clone()),
             Extension(claims(SAM, "member", None)),
             Path("RUN4".into()),
+            Default::default(),
         )
         .await,
     )
@@ -1454,6 +1470,7 @@ async fn a_held_round_starts_when_its_person_says_yes() {
             State(state.clone()),
             Extension(claims(PRIYA, "member", Some("priya-raman"))),
             Path("RUN4".into()),
+            Default::default(),
         )
         .await,
     )
@@ -1481,7 +1498,10 @@ async fn people_rate_a_local_run_once_each() {
             State(state.clone()),
             bearer(&tok),
             Path("RUN5".into()),
-            Json(ClaimRequest { offer_id: offer }),
+            Json(ClaimRequest {
+                offer_id: offer,
+                begin_again: false,
+            }),
         )
         .await,
     )

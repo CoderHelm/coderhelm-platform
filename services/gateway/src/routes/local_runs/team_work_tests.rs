@@ -151,7 +151,10 @@ async fn a_claim_after_the_owner_turned_the_kind_off_goes_to_the_cloud() {
             State(state.clone()),
             bearer(&tok),
             Path("RUN_SEC".into()),
-            Json(ClaimRequest { offer_id: offer }),
+            Json(ClaimRequest {
+                offer_id: offer,
+                begin_again: false,
+            }),
         )
         .await,
     )

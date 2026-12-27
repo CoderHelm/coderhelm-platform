@@ -1245,8 +1245,6 @@ async fn land(
     };
     let gate_json = serde_json::to_string(&m.flags).unwrap_or_default();
     let mut sets = vec![
-        // The round's work is on its branch: nothing kept waits for it.
-        ("local_checkpoint", s("")),
         ("local_state", s(state_str(LocalState::Pushed))),
         ("local_trust", s(trust)),
         ("local_gate", s(&gate_json)),
@@ -1261,6 +1259,14 @@ async fn land(
         ("local_written_by", s(&label)),
         ("local_landed_at", n(now())),
     ];
+    // The round's work is on its branch: nothing kept waits for it. A
+    // conflict is settled by itself, so work of a round before it stays.
+    let own = Tables::blob_key(team, run_id, m.round, "");
+    let own = own.trim_end_matches(".json");
+    let sent = read_text(state, team, run_id, "local_checkpoint").await?;
+    if brief.kind != RoundKind::Conflict || sent.starts_with(own) {
+        sets.push(("local_checkpoint", s("")));
+    }
     if !lock_note.is_empty() {
         crate::passes::add_progress_note(state, team, run_id, &format!("Lockfiles: {lock_note}"))
             .await;

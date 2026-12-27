@@ -1217,9 +1217,9 @@ pub struct LocalForYouRun {
     /// Held for the person's yes (Start on the dashboard).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_start: bool,
-    /// It waits to be started again, and CoderHelm has the work its machine
-    /// sent before: the cloud goes on from that work, and a start on the
-    /// machine begins the round again.
+    /// It waits to be started again, and only the cloud can go on from the
+    /// work its machine sent before: a start on the machine is refused with
+    /// why, unless it says `begin_again`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub work_sent: bool,
 }
@@ -1374,11 +1374,15 @@ pub struct RunLocal {
     /// When the cloud takes over, while waiting for the machine.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fallback_at: String,
-    /// It waits to be started again, and CoderHelm has the work its machine
-    /// sent before: the cloud goes on from that work, and a start on the
-    /// machine begins the round again.
+    /// It waits to be started again, and only the cloud can go on from the
+    /// work its machine sent before: a start on the machine is refused with
+    /// why, unless it says `begin_again`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub work_sent: bool,
+    /// Why it waits for its person instead of moving to the cloud, when the
+    /// machine couldn't go on from the work it sent before.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stays_because: String,
     /// When the person's Claude plan resets, while on a limit.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub resets_at: String,

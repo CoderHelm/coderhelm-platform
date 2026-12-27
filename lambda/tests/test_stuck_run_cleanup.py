@@ -500,6 +500,84 @@ class Landing(unittest.TestCase):
         sent, _ = self.sweep_one(**waits, local_state="taken_over", lease_epoch=5)
         self.assertEqual(sent, [])
 
+    def a_round(self, minutes, **more):
+        import datetime as dt
+
+        now = dt.datetime.now(dt.timezone.utc)
+        return {
+            "kind": "feedback", "number": 2, "state": "running", "feedback": "Rename it",
+            "started_at": (now - dt.timedelta(minutes=minutes + 13)).isoformat(),
+            "deadline_at": (now - dt.timedelta(minutes=minutes)).isoformat(),
+            "wip_branch": "coderhelm-wip/fern-12", **more,
+        }
+
+    def test_a_dead_round_never_holds_back_a_fix_for_good(self):
+        parked = {"state": "pending"}
+        for clears, more in (
+            (True, {}),
+            (True, {"status": "failed"}),
+            # It works, or a worker still writes.
+            (False, {"round": self.a_round(-5)}),
+            (False, {"writer_until": self.ago(-5)}),
+            # Its next step can still come.
+            (False, {"round": self.a_round(30, **parked), "updated_at": ""}),
+            (True, {"round": self.a_round(500, **parked), "updated_at": ""}),
+            # Without a branch the fix takes its place; without a fix nothing waits.
+            (False, {"round": self.a_round(30, wip_branch="")}),
+            (False, {"local_follow_next": "[]"}),
+        ):
+            here = {"local_state": "pushed", "local_landing": ""}
+            run = {**self.waits(round=self.a_round(30), **here), **more}
+            del run["round_incomplete"]
+            self.sweep_one(**run)
+            self.assertEqual(len(self.updates), int(clears), more)
+            if clears:
+                self.assertIn("REMOVE #round", self.updates[0]["UpdateExpression"])
+                left = self.updates[0]["ExpressionAttributeValues"][":inc"]
+                self.assertEqual(
+                    (left["kind"], left["wip_branch"], left["feedback"]),
+                    ("feedback", "coderhelm-wip/fern-12", "Rename it"),
+                )
+
+    def test_a_machine_that_sleeps_never_makes_its_round_a_dead_one(self):
+        import datetime as dt
+
+        # Overnight, and over a long weekend: closed, offline, or waiting for
+        # its person, with every clock of the round long over.
+        for hours in (10, 100):
+            quiet = {
+                "updated_at": (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)).isoformat(),
+                "lease_until": self.ago(hours * 60), "local_fallback_at": self.ago(hours * 60 - 10),
+                "local_landing": "", "executor": "local",
+            }
+            for state in (
+                "queued", "offered", "awaiting_start", "waiting_for_machine", "running", "uploading",
+                "checking", "stopped_reporting", "limit", "needs_answer", "held_files",
+                "interrupted", "taken_over",
+            ):
+                for parked in ("running", "pending"):
+                    run = self.waits(
+                        round=self.a_round(hours * 60, state=parked), local_state=state, **quiet
+                    )
+                    del run["round_incomplete"]
+                    self.sweep_one(**run)
+                    self.assertEqual(self.updates, [], (hours, state, parked))
+
+    def test_a_run_that_waited_for_ci_ends_without_its_dead_round(self):
+        import datetime as dt
+
+        old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=40)).isoformat()
+        for dead, rnd in ((True, self.a_round(2000)), (False, None)):
+            self.sweep_one(
+                status="awaiting_ci", pr_number=7, updated_at=old, local_landing="",
+                local_state="", executor="cloud", round=rnd,
+            )
+            last = self.updates[-1]
+            self.assertEqual(last["ExpressionAttributeValues"][":new"], "completed")
+            for part in ("REMOVE #round", "#inc = :inc"):
+                self.assertEqual(part in last["UpdateExpression"], dead)
+            self.assertEqual("#round" in last["ExpressionAttributeNames"], dead)
+
     def waits(self, by="sam", **more):
         import json
 

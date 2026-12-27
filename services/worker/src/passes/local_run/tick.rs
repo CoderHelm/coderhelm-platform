@@ -604,6 +604,9 @@ async fn to_cloud_at(
     // with it.
     if codes(kind) {
         sets.push(("local_trust", s("")));
+        // No machine goes on from it after the cloud did. A fix round's is
+        // put where the cloud finds it first (`sent_work`).
+        sets.push((common::local_runs::store::WORK_WENT, s(&rec.checkpoint)));
     }
     // A round no machine claimed is named only where it waits: the run says
     // which one the cloud has, or its message would not be found.

@@ -5852,7 +5852,16 @@ async fn run_fix_round(
             )
             .await
             {
-                super::local_run::fix_route::Routed::Cloud => {}
+                super::local_run::fix_route::Routed::Cloud => {
+                    // What a machine sent of this round before.
+                    round.wip_branch = super::local_run::sent_work::for_round(
+                        state,
+                        (&msg.team_id, &msg.run_id),
+                        &crate::models::WorkerMessage::Resume(msg.clone()),
+                        (kind, &round.feedback),
+                    )
+                    .await;
+                }
                 super::local_run::fix_route::Routed::Local
                 | super::local_run::fix_route::Routed::Busy => {
                     super::round::record(state, &msg.team_id, &msg.run_id, &round.parked(false))

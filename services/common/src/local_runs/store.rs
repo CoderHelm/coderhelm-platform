@@ -124,6 +124,18 @@ pub const PERSON_WAIT_SECS: i64 = 72 * 3600;
 pub const WAIT_ENDED: &str = "local_wait_ended";
 /// The field of [`RunRecord::ended_round`].
 pub const ENDED_ROUND: &str = "local_ended_round";
+/// When the run's `local_checkpoint` was sent (Unix seconds), and by which
+/// machine: its id and its name.
+pub const SENT_AT: &str = "local_sent_at";
+pub const SENT_DEVICE: &str = "local_sent_device";
+pub const SENT_MACHINE: &str = "local_sent_machine";
+/// The `local_checkpoint` that the cloud went on from: no machine goes on from
+/// it any more.
+pub const WORK_WENT: &str = "local_work_went";
+/// The `local_checkpoint` that the round a machine claimed goes on from.
+pub const GOES_ON_FROM: &str = "local_goes_on_from";
+/// The work sent before which the claimed round began without.
+pub const BEGAN_WITHOUT: &str = "local_began_without";
 
 /// The field of [`RunRecord::interrupted_at`].
 pub const INTERRUPTED_AT: &str = "local_interrupted_at";
@@ -1016,6 +1028,8 @@ impl Tables {
         let mut next = w.clone();
         next.state = "claimed".into();
         next.device = device.to_string();
+        // Said for this start only.
+        next.begin_again = false;
         let data = serde_json::to_string(&next).map_err(err)?;
         let r = self
             .dynamo
@@ -2233,6 +2247,12 @@ pub struct Work {
     /// on when they say so, never by itself, here or in the cloud.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ask: bool,
+    /// Its person chose to begin it again, without the work sent before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub begin_again: bool,
+    /// It only checks finished work, which goes along with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checks: bool,
     /// A review or a red check began it after Retry had started another run
     /// in its run's place.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2321,6 +2341,17 @@ pub struct RunRecord {
     /// The round's last accepted work, still on its way
     /// (`local_checkpoint`).
     pub checkpoint: String,
+    /// When it was sent, and by which machine.
+    pub sent_at: i64,
+    pub sent_device: String,
+    pub sent_machine: String,
+    /// The checkpoint that went on in the cloud ([`WORK_WENT`]).
+    pub work_went: String,
+    /// The checkpoint that the claimed round goes on from
+    /// ([`GOES_ON_FROM`]).
+    pub goes_on_from: String,
+    /// The work it began without ([`BEGAN_WITHOUT`]).
+    pub began_without: String,
     /// Other repositories the round may read (`local_repos`, from its
     /// brief), for the run token's `repos` claim at each renewal.
     pub repos: Vec<String>,
@@ -2383,14 +2414,38 @@ pub struct RunRecord {
 }
 
 impl RunRecord {
-    /// Whether it waits to be started again while CoderHelm has the work its
-    /// machine sent before, which only the cloud goes on from. A round on an
-    /// open pull request starts from that in both places.
-    pub fn work_waits(&self) -> bool {
+    /// The work a machine sent and nobody went on from yet, which the waiting
+    /// round `w` goes on from.
+    pub fn sent_for(&self, w: &Work) -> Option<&str> {
+        self.sent_work(w.kind()).filter(|_| !w.checks)
+    }
+
+    /// The same for a round of `kind`. A plan writes no code, and a conflict
+    /// is settled by itself: the work waits for the round after it.
+    pub fn sent_work(&self, kind: RoundKind) -> Option<&str> {
         use RoundKind::{CiFix, Conflict, HumanReview, Plan, ReviewFix};
-        self.state == Some(LocalState::AwaitingStart)
+        let fixes = matches!(self.kind, ReviewFix | HumanReview | CiFix);
+        // Sent before the run named what went to the cloud: its coder has it.
+        let theirs = !fixes && self.cloud_code_started_at > 0;
+        (!matches!(kind, Plan | Conflict)
+            && self.landing.is_none()
+            && !theirs
             && !self.checkpoint.is_empty()
-            && !matches!(self.kind, Plan | ReviewFix | HumanReview | CiFix | Conflict)
+            && self.checkpoint != self.work_went)
+            .then_some(self.checkpoint.as_str())
+    }
+
+    /// The same, in words for `device`.
+    pub fn sent_before(&self, device: &str) -> runner_api::goes_on::SentBefore {
+        let at = chrono::DateTime::from_timestamp(self.sent_at, 0);
+        runner_api::goes_on::SentBefore {
+            at: at
+                .filter(|_| self.sent_at > 0)
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_default(),
+            machine: self.sent_machine.clone(),
+            here: self.sent_device.is_empty() || self.sent_device == device,
+        }
     }
 
     /// Whether the run ended with the round `w` in it, so no machine may
@@ -2503,6 +2558,12 @@ impl RunRecord {
                         && gn(i, super::landing::EPOCH) == gn(i, "lease_epoch")
                 }),
             checkpoint: gs(i, "local_checkpoint"),
+            sent_at: gn(i, SENT_AT),
+            sent_device: gs(i, SENT_DEVICE),
+            sent_machine: gs(i, SENT_MACHINE),
+            work_went: gs(i, WORK_WENT),
+            goes_on_from: gs(i, GOES_ON_FROM),
+            began_without: gs(i, BEGAN_WITHOUT),
             evidence: serde_json::from_str(&gs(i, "local_evidence")).unwrap_or_default(),
             ev_n: gn(i, "local_ev_n").max(0) as u64,
             differs: serde_json::from_str(&gs(i, "local_differs")).ok(),
@@ -2660,15 +2721,31 @@ mod run_rows {
 
     /// A plan that was interrupted begins again, also in the cloud.
     #[test]
-    fn a_plan_leaves_no_work_to_go_on_from() {
-        for (kind, waits) in [("initial", true), ("plan", false), ("ci_fix", false)] {
-            let r = RunRecord::from_item(&row(&[
-                ("local_state", "awaiting_start"),
-                ("local_checkpoint", "k"),
-                ("local_round_kind", kind),
-            ]));
-            assert_eq!(r.work_waits(), waits, "{kind}");
+    fn a_round_goes_on_from_sent_work_until_somebody_did() {
+        let has = |more: &[(&str, &str)], kind, checks| {
+            let mut all = vec![("local_checkpoint", "k"), ("local_round_kind", "initial")];
+            all.extend(more);
+            let w = Work {
+                kind: Some(kind),
+                checks,
+                ..Default::default()
+            };
+            RunRecord::from_item(&row(&all)).sent_for(&w).is_some()
+        };
+        for (kind, on) in [
+            (RoundKind::Initial, true),
+            (RoundKind::CiFix, true),
+            (RoundKind::Plan, false),
+            (RoundKind::Conflict, false),
+        ] {
+            assert_eq!(has(&[], kind, false), on, "{kind:?}");
         }
+        // The round that checks finished work brings it itself.
+        assert!(!has(&[], RoundKind::Initial, true));
+        // The cloud went on from it, and then a machine sent more.
+        assert!(!has(&[(WORK_WENT, "k")], RoundKind::CiFix, false));
+        assert!(has(&[(WORK_WENT, "")], RoundKind::CiFix, false));
+        assert!(!has(&[("local_checkpoint", "")], RoundKind::Initial, false));
     }
 
     /// The sweep ends what waits for a person, after the same time.

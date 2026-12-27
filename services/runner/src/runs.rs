@@ -565,6 +565,11 @@ fn why(code: &str) -> &'static str {
         "R-SECRET-IN-CHANGE" => "a change held one of your local values",
         "R-WORKTREE" => "the run's copy couldn't be made",
         "R-CLONE-URL" | "R-CLONE-FAILED" => "the repository couldn't be fetched",
+        "R-SENT-NOT-GOT" => "the work sent before couldn't be fetched",
+        "R-SENT-CLASHES" => "newer commits change the same lines as the work sent before",
+        "R-KEPT-CLASHES" => {
+            "newer commits change the same lines as the changes kept on this machine"
+        }
         "R-DISK" | "R-DISK-LOW-MIDRUN" => "the disk is almost full",
         "R-CLAUDE-MISSING" => "Claude Code isn't installed",
         "R-CLAUDE-SIGNED-OUT" => "Claude is signed out",

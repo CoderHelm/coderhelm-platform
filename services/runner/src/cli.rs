@@ -54,6 +54,7 @@ Runs
   coderhelm asks                what runs are asking you to allow
   coderhelm allow <ask> once|always|deny   answer one
   coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
+  coderhelm start <ticket> --from-sent | --from-kept   which work a run goes on from, when this machine kept some too
   coderhelm tickets [word] [--json]   your own tickets: Enter works on one here with your own Claude Code
   coderhelm takeover <ticket>   take your run over: it opens in your own Claude Code, in this terminal
   coderhelm giveback <ticket> [--note \"...\"]   give it back: your work goes on its branch and CoderHelm goes on
@@ -854,6 +855,31 @@ pub fn start(args: &[String]) -> i32 {
         if ok != 0 {
             return ok;
         }
+    }
+    if let Some(two) = crate::two_works::open(t) {
+        use crate::two_works::Pick;
+        println!("{}", crate::two_works::said(&two));
+        let has = |n: &str| args.iter().any(|a| a == n);
+        let pick = match (has("--from-sent"), has("--from-kept")) {
+            (true, false) => Pick::Sent,
+            (false, true) => Pick::Here,
+            _ if interactive(args) => match ask("Go on from 1 or 2? ").as_str() {
+                "1" => Pick::Sent,
+                "2" => Pick::Here,
+                _ => Pick::Open,
+            },
+            _ => Pick::Open,
+        };
+        if pick == Pick::Open {
+            println!("Nothing starts yet. coderhelm start {t} --from-sent goes on from 1, --from-kept from 2.");
+            return 1;
+        }
+        if let Err(e) = crate::two_works::answer(&two, pick) {
+            eprintln!("Your answer couldn't be kept on this machine: {e}");
+            return 1;
+        }
+        println!("{}", say_yes(t));
+        return 0;
     }
     // A ticket that waits here only needs the yes; any other is started.
     let waits = crate::runs::list()

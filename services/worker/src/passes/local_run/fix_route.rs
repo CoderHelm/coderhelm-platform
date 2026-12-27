@@ -1832,7 +1832,11 @@ pub(crate) async fn to_cloud(
     if crate::passes::add_progress_note_once(state, team, run_id, CLOUD_LINE, &line).await {
         record_pr_line(state, team, run_id, "", "", &line).await;
     }
-    let sent = send_round(state, &t, team, run_id, rec.round).await;
+    // What its machine sent of it first: the cloud goes on from there.
+    let sent = match super::sent_work::before_the_cloud(state, &t, team, &rec).await {
+        Ok(()) => send_round(state, &t, team, run_id, rec.round).await,
+        Err(why) => Err(why),
+    };
     release_after_fix(state, team, run_id, rec.round).await;
     sent
 }

@@ -610,6 +610,7 @@ pub(crate) async fn write_round(
         triggers: follow.map(|f| f.triggers.clone()).unwrap_or_default(),
         what: follow.map(|f| f.what.clone()).unwrap_or_default(),
         start_approved: follow.is_some_and(|f| f.approved),
+        checks: brief.check_only.is_some(),
         ..Default::default()
     };
     // Team work goes only to the machine it was routed to, as that kind.

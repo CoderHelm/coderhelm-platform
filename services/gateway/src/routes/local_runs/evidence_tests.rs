@@ -131,7 +131,10 @@ async fn claimed(state: &Arc<AppState>, tok: &str) -> u64 {
             State(state.clone()),
             bearer(tok),
             Path("RUN1".into()),
-            Json(ClaimRequest { offer_id: offer }),
+            Json(ClaimRequest {
+                offer_id: offer,
+                begin_again: false,
+            }),
         )
         .await,
     )

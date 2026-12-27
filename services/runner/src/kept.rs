@@ -25,25 +25,60 @@ fn patch(worktree: &Path, base: &str) -> Result<Option<Vec<u8>>, git::GitError> 
     Ok((!p.is_empty()).then_some(p))
 }
 
+fn stem(run: &str, ticket: &str, repo: &str) -> String {
+    let plain = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect()
+    };
+    let name = repo.rsplit('/').next().unwrap_or(repo);
+    format!("{}-{}-{}", plain(ticket), plain(name), plain(run))
+}
+
+/// The patches kept of this run's `repo`, by the names they get.
+fn names(run: &str, ticket: &str, repo: &str) -> impl Iterator<Item = PathBuf> {
+    let stem = stem(run, ticket, repo);
+    let more = (2..=MOST).map({
+        let stem = stem.clone();
+        move |n| format!("{stem}-{n}.patch")
+    });
+    std::iter::once(format!("{stem}.patch"))
+        .chain(more)
+        .map(|n| dir().join(n))
+}
+
+/// The newest patch kept of this run's `repo`.
+pub fn newest(run: &str, ticket: &str, repo: &str) -> Option<PathBuf> {
+    names(run, ticket, repo)
+        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .max()
+        .map(|(_, p)| p)
+}
+
 /// Keeps the work of `run`, one patch for each `(repo, copy, base)` that
 /// has any, and says where in its log. A copy no patch could be made of is
 /// kept whole. Answers what was kept.
 pub fn keep(run: &str, ticket: &str, copies: &[(&str, &Path, &str)]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for (repo, copy, base) in copies {
-        let plain = |s: &str| -> String {
-            s.chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect()
-        };
         let name = repo.rsplit('/').next().unwrap_or(repo);
-        let stem = format!("{}-{}-{}", plain(ticket), plain(name), plain(run));
-        let to = dir().join(format!("{stem}.patch"));
+        let stem = stem(run, ticket, repo);
+        // Never over other work of the same run.
+        let first = dir().join(format!("{stem}.patch"));
+        let to = names(run, ticket, repo).find(|p| !p.exists());
+        let to = to.unwrap_or(first);
         let made = home::private_dir(&dir())
             .map_err(|_| "folder")
             .and_then(|()| patch(copy, base).map_err(|e| e.class))
             .and_then(|p| match p {
                 None => Ok(false),
+                Some(b)
+                    if newest(run, ticket, repo)
+                        .and_then(|p| std::fs::read(p).ok())
+                        .is_some_and(|had| had == b) =>
+                {
+                    Ok(false)
+                }
                 Some(b) => home::write_private(&to, &b)
                     .map(|()| true)
                     .map_err(|_| "write"),

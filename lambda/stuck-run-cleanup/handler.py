@@ -487,6 +487,58 @@ def round_in_budget(run, now):
     return now < deadline + timedelta(seconds=ROUND_SWEEP_GRACE_SECONDS)
 
 
+def round_is_dead(run, now):
+    """True when a round that has a branch for its work can't go on by
+    itself: it is past its budget, or it was parked and nothing came for it
+    in as long as a step may be queued. While a round of the run is with a
+    machine it never is, however long that machine sleeps or stays offline:
+    only the worker's local-run check ends that wait."""
+    if run.get("executor") == "local" and (run.get("local_state") or "") not in LOCAL_OVER_STATES:
+        return False
+    rnd = run.get(ROUND_FIELD) or {}
+    if not isinstance(rnd, dict) or not rnd.get("wip_branch") or round_in_budget(run, now):
+        return False
+    moved = max(
+        (t for t in map(_parse_time, (rnd.get("started_at"), run.get("updated_at"))) if t),
+        default=None,
+    )
+    quiet = timedelta(hours=MAX_STEP_QUEUED_HOURS)
+    if moved is None or (rnd.get("state") == "pending" and now < moved + quiet):
+        return False
+    return _epoch(run.get("writer_until")) < int(now.timestamp())
+
+
+def leave_dead_round(runs_table, run, now):
+    """A fix waits for a round that can't go on by itself, on a run that has
+    ended: the run says that the round didn't finish, with the branch its work
+    is on, and its page offers Retry. Before that nothing would ever clear the
+    round, and the fix waited for good."""
+    waits = run.get("local_follow_next") or "[]"
+    if waits == "[]" or run.get(INCOMPLETE_FIELD) or not round_is_dead(run, now):
+        return
+    try:
+        runs_table.update_item(
+            Key={"team_id": run["team_id"], "run_id": run["run_id"]},
+            UpdateExpression="SET #inc = :inc REMOVE #round",
+            ConditionExpression="#s = :status AND #round = :round AND attribute_not_exists(#inc) "
+            "AND (attribute_not_exists(writer_until) OR writer_until < :secs)",
+            ExpressionAttributeNames={
+                "#s": "status", "#inc": INCOMPLETE_FIELD, "#round": ROUND_FIELD,
+            },
+            ExpressionAttributeValues={
+                ":inc": incomplete_record(run, last_known_pass(run), now.isoformat()),
+                ":status": run["status"],
+                ":round": run[ROUND_FIELD],
+                ":secs": int(now.timestamp()),
+            },
+        )
+        logger.warning(f"Run {run['run_id']}: its last round can't go on; left to Retry")
+    except _db().meta.client.exceptions.ConditionalCheckFailedException:
+        logger.info(f"Run {run['run_id']}: its round moved on")
+    except Exception as e:
+        logger.error(f"Run {run['run_id']}: its dead round stays: {e}")
+
+
 def step_queued(run, now):
     """True while the run's next step is queued and hasn't started yet.
 
@@ -546,6 +598,8 @@ LOCAL_PERSON_WAIT_HOURS = 72
 
 # Set on a run this sweep ends after such a wait (`RunRecord::wait_ended`).
 WAIT_ENDED_FIELD = "local_wait_ended"
+# No machine has a round of the run any more.
+LOCAL_OVER_STATES = ("", "pushed", "moved_to_cloud")
 LOCAL_PERSON_STATES = ("limit", "needs_answer", "awaiting_start", "held_files")
 
 
@@ -1088,9 +1142,11 @@ def handler(event, context):
     waiting = {"named": 0, "explained": 0, "reminded": 0, "defaulted": 0}
     scan_kwargs = {
         # A fix round lands on a run that is completed otherwise, and a
-        # comment can wait for the finished work of one that failed.
+        # comment can wait for the finished work of one that failed. A fix
+        # can also wait for a round that will never go on.
         "FilterExpression": "#s = :running OR #s = :awaiting OR #s = :ni "
-        "OR ((#s = :done OR #s = :failed) AND local_landing > :none)",
+        "OR ((#s = :done OR #s = :failed) AND (local_landing > :none "
+        "OR (attribute_exists(#round) AND local_follow_next > :none)))",
         "ExpressionAttributeNames": {"#s": "status"},
         "ExpressionAttributeValues": {
             ":running": SWEPT_STATUSES[0],
@@ -1107,7 +1163,7 @@ def handler(event, context):
             "executor, local_state, lease_until, local_fallback_at, "
             "local_round, local_round_kind, local_landing, local_landing_sends, local_landing_sent_at, "
             "local_landing_epoch, lease_epoch, round_incomplete, "
-            "local_follow_next, local_told_landing, "
+            "local_follow_next, local_told_landing, writer_until, "
             "local_checkpoint, local_given_branch, local_given_sent_at, local_given_sends, "
             + ", ".join(WAIT_FIELDS)
         ),
@@ -1129,12 +1185,15 @@ def handler(event, context):
                 # lands it.
                 if pending_landing(item) and not land_again(runs_table, item, now):
                     leave_to_retry(runs_table, item, now)
+                elif not pending_landing(item):
+                    leave_dead_round(runs_table, item, now)
                 continue
             if status == FAILED:
                 # Its page offers Retry, which lands the work. While somebody's
                 # comment waits for that work, it is still sent.
                 if (item.get("local_follow_next") or "[]") != "[]":
-                    land_again(runs_table, item, now)
+                    if not land_again(runs_table, item, now) and not pending_landing(item):
+                        leave_dead_round(runs_table, item, now)
                 continue
             if status == NEEDS_INPUT and pending_landing(item):
                 if land_again(runs_table, item, now):
@@ -1265,7 +1324,10 @@ def handler(event, context):
                     or "CI did not conclude within 26h — finalized for human review (auto-cleanup)",
                 }
             )
-            if pending_landing(run) or waited:
+            dead = round_is_dead(run, now)
+            if dead:
+                names["#round"] = ROUND_FIELD
+            if pending_landing(run) or waited or dead:
                 # Its finished fix round never landed, or nobody went on with
                 # it: Retry does.
                 names["#inc"] = INCOMPLETE_FIELD
@@ -1273,6 +1335,8 @@ def handler(event, context):
                 values[":inc"] = incomplete_record(run, pass_name, values[":now"])
                 if waited:
                     values[":inc"]["reason"] = waited
+            if dead:
+                update += " REMOVE #round"
         else:
             why = given_back_ending(run) or waited or failure_message(pass_name)
             update = (

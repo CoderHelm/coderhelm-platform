@@ -1124,6 +1124,7 @@ Rules:
     // A fresh round may run on the assignee's machine
     // (`local_run::fix_route`); while a machine works on this run's round,
     // the feedback waits its turn.
+    let mut sent = String::new();
     if msg.round_attempt == 0 && prior.is_none() && held_work.is_none() {
         let kind = if ci_only {
             common::local_runs::api::run::RoundKind::CiFix
@@ -1145,7 +1146,16 @@ Rules:
         )
         .await
         {
-            super::local_run::fix_route::Routed::Cloud => {}
+            super::local_run::fix_route::Routed::Cloud => {
+                // What a machine sent of this round before.
+                sent = super::local_run::sent_work::for_round(
+                    state,
+                    (&msg.team_id, &msg.run_id),
+                    &crate::models::WorkerMessage::Feedback(msg.clone()),
+                    (kind, &formatted),
+                )
+                .await;
+            }
             super::local_run::fix_route::Routed::Local => return Ok(()),
             // A round works on the machine now: this feedback waits for the
             // round after it (`fix_route::release_next`), never re-sent on a
@@ -1163,7 +1173,7 @@ Rules:
         &prior
             .map(|r| r.wip_branch)
             .or_else(|| held_work.as_ref().map(|w| w.wip_branch.clone()))
-            .unwrap_or_default(),
+            .unwrap_or_else(|| sent.clone()),
     )
     .await?;
     if feedback_round.last_head.is_empty() {
@@ -1196,6 +1206,10 @@ Rules:
         commits: (conventions, tokens),
     };
 
+    let prompt = match sent.is_empty() {
+        true => prompt,
+        false => format!("{prompt}\n\n{}", super::round::CONTINUING),
+    };
     let mut messages = vec![(
         "user".to_string(),
         vec![serde_json::json!({"type": "text", "text": prompt})],
@@ -4949,6 +4963,11 @@ async fn outstanding_work(
         .await
         .ok()?;
     let mut w = common::held_work::Outstanding::from_wip_compare(&wip, &compare)?;
+    if super::local_run::sent_work::is_on(&item, &wip) {
+        w.held = false;
+        w.reason = "it began on a person's machine".into();
+        return Some(w);
+    }
     if let Ok(reviews) = github
         .list_pr_reviews(&msg.repo_owner, &msg.repo_name, msg.pr_number)
         .await

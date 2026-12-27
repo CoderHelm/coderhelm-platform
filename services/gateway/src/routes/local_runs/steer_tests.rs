@@ -197,7 +197,10 @@ async fn a_cancelled_run_ends_on_the_machine_too_and_is_never_offered_again() {
             State(state.clone()),
             bearer(&tok),
             Path("RUNS1".into()),
-            Json(ClaimRequest { offer_id: offer }),
+            Json(ClaimRequest {
+                offer_id: offer,
+                begin_again: false,
+            }),
         )
         .await,
     )
@@ -584,7 +587,10 @@ async fn a_round_its_run_ended_with_is_offered_to_nobody() {
         State(state.clone()),
         bearer(&tok),
         Path("RUNX3".into()),
-        Json(ClaimRequest { offer_id }),
+        Json(ClaimRequest {
+            offer_id,
+            begin_again: false,
+        }),
     );
     let (s, v) = read(claim.await).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
@@ -744,7 +750,12 @@ async fn a_start_counts_from_when_it_was_pressed() {
     };
     let press = || {
         let me = axum::Extension(claims(PRIYA, "member", Some("priya-raman")));
-        super::dash::run_start(State(state.clone()), me, Path("RUNP1".into()))
+        super::dash::run_start(
+            State(state.clone()),
+            me,
+            Path("RUNP1".into()),
+            Default::default(),
+        )
     };
     set("updated_at", hence(-71)).await;
     let (s, v) = read(press().await).await;
@@ -771,7 +782,10 @@ async fn an_interrupted_round_ends_on_a_machine_that_stays_on() {
         State(state.clone()),
         bearer(&tok),
         Path("RUNH1".into()),
-        Json(ClaimRequest { offer_id }),
+        Json(ClaimRequest {
+            offer_id,
+            begin_again: false,
+        }),
     );
     assert_eq!(read(claim.await).await.0, StatusCode::OK);
     let says = |interrupted: bool| {
@@ -963,7 +977,10 @@ async fn an_interrupted_run_waits_on_its_machine_and_never_goes_on_by_itself() {
         State(state.clone()),
         bearer(&tok),
         Path("RUNS3".into()),
-        Json(ClaimRequest { offer_id: offer }),
+        Json(ClaimRequest {
+            offer_id: offer,
+            begin_again: false,
+        }),
     );
     assert_eq!(read(claim.await).await.0, StatusCode::OK);
     let held = |interrupted: bool| {
@@ -1031,42 +1048,306 @@ async fn an_interrupted_run_waits_on_its_machine_and_never_goes_on_by_itself() {
     assert_eq!(idle_in(&state, "RUNS3", 73).await, 73);
 }
 
-/// The machine sent work before its round was interrupted: a start there
-/// begins the round again, so the page and the Activity say that only the
-/// cloud goes on from that work.
+/// A round interrupted after it sent work, and that work.
+async fn interrupted(
+    f: &fake_aws::Fake,
+    state: &std::sync::Arc<crate::AppState>,
+    run: &str,
+) -> (String, common::local_runs::store::Accepted) {
+    use common::local_runs::store::{Accepted, AcceptedCommit, Tables};
+    super::e2e::github();
+    let file: runner_api::upload::FileChange = serde_json::from_value(json!({
+        "path": "src/cart.ts", "mode": runner_api::upload::MODE_FILE, "content_b64": "bGltaXQK"
+    }))
+    .unwrap();
+    let work = Accepted {
+        base_sha: super::tests::BASE.into(),
+        repo: super::tests::REPO.into(),
+        installation_id: 7,
+        person_id: PRIYA.into(),
+        commits: vec![AcceptedCommit {
+            message: format!("{run}: begin"),
+            files: vec![file],
+        }],
+        ..Default::default()
+    };
+    let key = Tables::blob_key(TEAM, run, 1, "checkpoint");
+    tables(state).put_blob(&key, &work).await.unwrap();
+    let sets = [("local_checkpoint", text(&key))];
+    let stopped = runner_api::run::Outcome::Stopped;
+    let tok = ends(f, state, run, &sets, stopped, String::new()).await;
+    (tok, work)
+}
+
+fn goes_on() -> runner_api::poll::PollRequest {
+    runner_api::poll::PollRequest {
+        can: vec![runner_api::goes_on::CAN_GO_ON.into()],
+        ..beat()
+    }
+}
+
+/// An interrupted round started again goes on from the work it sent: the
+/// machine is told so with the offer, and gets it once it has the round.
 #[tokio::test]
-async fn an_interrupted_run_says_that_its_work_goes_on_in_the_cloud() {
+async fn a_round_started_again_goes_on_from_the_work_it_sent() {
     let (f, state) = setup().await;
+    let (tok, work) = interrupted(&f, &state, "RUNI1").await;
+    let ask = |epoch: u64| {
+        super::goes_on::sent(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUNI1".into()),
+            Json(runner_api::goes_on::SentPost { round: 1, epoch }),
+        )
+    };
+    let (s, _) = read(ask(1).await).await;
+    assert_ne!(s, StatusCode::OK, "nobody has the round");
+    let (_, v) = poll(&state, &tok, goes_on()).await;
+    let offer = &v["offers"][0];
+    // Nothing says where it was sent from: then it was this machine.
+    assert_eq!(offer["sent"]["here"], true, "{v}");
+    let claim = super::runner::claim(
+        State(state.clone()),
+        bearer(&tok),
+        Path("RUNI1".into()),
+        Json(ClaimRequest {
+            offer_id: offer["offer_id"].as_str().unwrap().into(),
+            begin_again: false,
+        }),
+    );
+    let (s, v) = read(claim.await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["sent"].is_object(), "{v}");
+    let (s, v) = read(ask(v["epoch"].as_u64().unwrap()).await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["base_sha"], work.base_sha.as_str());
+    assert_eq!(v["commits"], json!(work.commits));
+    let notes = row(&f, "RUNI1")["progress_notes"].to_string();
+    assert!(
+        notes.contains("Going on from the work sent before"),
+        "{notes}"
+    );
+}
+
+/// A runner that can't go on from it never begins from nothing by itself.
+/// Its person says that the round begins again, and the work stays.
+#[tokio::test]
+async fn an_older_runner_begins_again_only_when_its_person_says_so() {
+    let (f, state) = setup().await;
+    let (tok, work) = interrupted(&f, &state, "RUNI2").await;
     let me = || axum::Extension(claims(PRIYA, "member", Some("priya-raman")));
-    for (run, sent) in [("RUNI1", "the work"), ("RUNI2", "")] {
-        let sets = [("local_checkpoint", text(sent))];
-        let stopped = runner_api::run::Outcome::Stopped;
-        let tok = ends(&f, &state, run, &sets, stopped, String::new()).await;
-        let has = !sent.is_empty();
-        let notes = row(&f, run)["progress_notes"].to_string();
-        assert_eq!(notes.contains("from the work it sent"), has, "{notes}");
-        let (s, v) =
-            read(super::dash::run_local(State(state.clone()), me(), Path(run.into())).await).await;
-        assert_eq!(s, StatusCode::OK, "{v}");
-        assert_eq!(v["work_sent"] == true, has, "{v}");
-        let (_, v) = poll(&state, &tok, beat()).await;
-        let offers = v["offers"].as_array().unwrap();
-        let mine = offers.iter().find(|o| o["run_id"] == run).unwrap();
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"], json!([]), "{v}");
+    let shown = super::dash::run_local(State(state.clone()), me(), Path("RUNI2".into())).await;
+    let (_, v) = read(shown).await;
+    assert_eq!(v["work_sent"], true, "{v}");
+    let start = |begin_again| {
+        super::dash::run_start(
+            State(state.clone()),
+            me(),
+            Path("RUNI2".into()),
+            axum::extract::Query(super::dash::StartHow { begin_again }),
+        )
+    };
+    let (s, v) = read(start(false).await).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    for way in ["coderhelm update", "run it in the cloud", "begin again"] {
+        assert!(v.to_string().contains(way), "{way}: {v}");
+    }
+    let (s, v) = read(start(true).await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer = &v["offers"][0];
+    assert!(offer["sent"].is_null(), "{v}");
+    let claim = super::runner::claim(
+        State(state.clone()),
+        bearer(&tok),
+        Path("RUNI2".into()),
+        Json(ClaimRequest {
+            offer_id: offer["offer_id"].as_str().unwrap().into(),
+            begin_again: false,
+        }),
+    );
+    let (s, v) = read(claim.await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["sent"].is_null(), "{v}");
+    let run = row(&f, "RUNI2");
+    assert_eq!(run["local_checkpoint"], "", "{run}");
+    assert!(run["progress_notes"].to_string().contains("Begun again"));
+    let kept = f.store.objects("set-aside-");
+    assert_eq!(kept, vec![json!(work)]);
+}
+
+/// Work that clashes with newer commits goes on in the cloud, unless its
+/// person keeps their runs on their machine or the team's tokens are used
+/// up. Then the round waits, says why, and starts there only when its person
+/// says that it begins again.
+#[tokio::test]
+async fn work_that_doesnt_fit_goes_to_the_cloud_only_where_it_may() {
+    use runner_api::policy::Fallback;
+    for (run, off, limit, waits) in [
+        ("RUNW1", None, false, "stay on the machine"),
+        ("RUNW2", Some(Fallback::Wait), false, "stay on the machine"),
+        (
+            "RUNW3",
+            Some(Fallback::CloudNow),
+            true,
+            "monthly limit for new tokens is reached until",
+        ),
+        ("RUNW4", Some(Fallback::CloudNow), false, ""),
+    ] {
+        let (f, state) = setup().await;
+        let (tok, _) = interrupted(&f, &state, run).await;
+        let t = tables(&state);
+        if let Some(off) = off {
+            let device = row(&f, run)["runner_device"].as_str().unwrap().to_string();
+            let before = t.settings_of(TEAM, PRIYA).await.unwrap();
+            let mut set = before.clone();
+            set.machine_offline.insert(device, off);
+            t.save_settings(TEAM, PRIYA, &set, before.version)
+                .await
+                .unwrap();
+        }
+        if limit {
+            let month = chrono::Utc::now().format("%Y-%m").to_string();
+            let used = [
+                ("team_id", json!(TEAM)),
+                ("period", json!(month)),
+                ("total_tokens_in", json!(900)),
+                ("total_tokens_out", json!(900)),
+            ];
+            f.store.put("analytics", &used);
+            let max = [
+                ("pk", json!(TEAM)),
+                ("sk", json!(common::token_limits::SETTINGS_SK)),
+                (common::token_limits::MAX_NEW_TOKENS, json!(100)),
+            ];
+            f.store.put("settings", &max);
+        }
+        let (_, v) = poll(&state, &tok, goes_on()).await;
+        let offer_id = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
         let claim = super::runner::claim(
             State(state.clone()),
             bearer(&tok),
             Path(run.into()),
             Json(ClaimRequest {
-                offer_id: mine["offer_id"].as_str().unwrap().into(),
+                offer_id,
+                begin_again: false,
             }),
         );
         let (s, v) = read(claim.await).await;
         assert_eq!(s, StatusCode::OK, "{v}");
-        // It begins from the commit the round began from, and nothing in
-        // what it gets names the work.
-        assert_eq!(v["brief"]["base_sha"], super::tests::BASE, "{v}");
-        assert!(!v.to_string().contains("the work"), "{v}");
+        let done = super::runner::finish(
+            State(state.clone()),
+            bearer(&tok),
+            Path(run.into()),
+            Json(runner_api::run::FinishRequest {
+                round: 1,
+                epoch: v["epoch"].as_u64().unwrap(),
+                code: runner_api::goes_on::CLASHES.into(),
+                outcome: runner_api::run::Outcome::NotReady,
+                resets_at: String::new(),
+                readiness: None,
+            }),
+        );
+        let (s, v) = read(done.await).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let notes = row(&f, run)["progress_notes"].to_string();
+        assert!(notes.contains("change the same lines"), "{notes}");
+        assert_ne!(row(&f, run)["local_checkpoint"], "", "the work is kept");
+        let start = |begin_again| {
+            super::dash::run_start(
+                State(state.clone()),
+                axum::Extension(claims(PRIYA, "member", Some("priya-raman"))),
+                Path(run.into()),
+                axum::extract::Query(super::dash::StartHow { begin_again }),
+            )
+        };
+        if waits.is_empty() {
+            assert_eq!(v["next"], "cloud", "{run}: {v}");
+            assert!(notes.contains("Moved to CoderHelm's cloud"), "{notes}");
+            assert!(notes.contains("uses the team's tokens"), "{notes}");
+            continue;
+        }
+        assert_eq!(v["next"], "waiting", "{run}: {v}");
+        assert!(notes.contains(waits), "{run}: {notes}");
+        assert!(notes.contains("Run it in the cloud"), "{notes}");
+        let me = axum::Extension(claims(PRIYA, "member", Some("priya-raman")));
+        let page = super::dash::run_local(State(state.clone()), me, Path(run.into()));
+        let (_, v) = read(page.await).await;
+        assert!(
+            v["stays_because"].as_str().unwrap().contains(waits),
+            "{run}: {v}"
+        );
+        let (_, v) = poll(&state, &tok, goes_on()).await;
+        assert_ne!(v["offers"][0]["approved"], true, "{v}");
+        let (s, v) = read(start(false).await).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert!(v.to_string().contains("begin again"), "{v}");
+        let (s, v) = read(start(true).await).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
     }
+}
+
+/// The changes kept on the machine, picked over the work sent before, don't
+/// fit: the round stays with its person wherever their runs may go, and the
+/// work sent before counts again.
+#[tokio::test]
+async fn kept_changes_that_dont_fit_wait_and_the_sent_work_counts_again() {
+    use runner_api::policy::Fallback;
+    let (f, state) = setup().await;
+    let (tok, _) = interrupted(&f, &state, "RUNK1").await;
+    let t = tables(&state);
+    let device = row(&f, "RUNK1")["runner_device"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let before = t.settings_of(TEAM, PRIYA).await.unwrap();
+    let mut set = before.clone();
+    set.machine_offline.insert(device, Fallback::CloudNow);
+    t.save_settings(TEAM, PRIYA, &set, before.version)
+        .await
+        .unwrap();
+    let sent = row(&f, "RUNK1")["local_checkpoint"].clone();
+    let (_, v) = poll(&state, &tok, goes_on()).await;
+    let claim = super::runner::claim(
+        State(state.clone()),
+        bearer(&tok),
+        Path("RUNK1".into()),
+        Json(ClaimRequest {
+            offer_id: v["offers"][0]["offer_id"].as_str().unwrap().to_string(),
+            begin_again: true,
+        }),
+    );
+    let (s, v) = read(claim.await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(row(&f, "RUNK1")["local_checkpoint"], "");
+    let done = super::runner::finish(
+        State(state.clone()),
+        bearer(&tok),
+        Path("RUNK1".into()),
+        Json(runner_api::run::FinishRequest {
+            round: 1,
+            epoch: v["epoch"].as_u64().unwrap(),
+            code: runner_api::goes_on::KEPT_CLASHES.into(),
+            outcome: runner_api::run::Outcome::NotReady,
+            resets_at: String::new(),
+            readiness: None,
+        }),
+    );
+    let (s, v) = read(done.await).await;
+    assert_eq!((s, &v["next"]), (StatusCode::OK, &json!("waiting")), "{v}");
+    assert_eq!(row(&f, "RUNK1")["local_checkpoint"], sent);
+    let (_, v) = poll(&state, &tok, goes_on()).await;
+    assert!(v["offers"][0]["sent"].is_object(), "both are there: {v}");
+    let start = super::dash::run_start(
+        State(state.clone()),
+        axum::Extension(claims(PRIYA, "member", Some("priya-raman"))),
+        Path("RUNK1".into()),
+        axum::extract::Query(super::dash::StartHow { begin_again: false }),
+    );
+    let (s, v) = read(start.await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
 }
 
 fn row(f: &fake_aws::Fake, run: &str) -> Value {
@@ -1105,7 +1386,10 @@ async fn ends(
         State(state.clone()),
         bearer(&tok),
         Path(run.into()),
-        Json(ClaimRequest { offer_id }),
+        Json(ClaimRequest {
+            offer_id,
+            begin_again: false,
+        }),
     );
     assert_eq!(read(claim.await).await.0, StatusCode::OK);
     t.set_run(TEAM, run, sets).await.unwrap();

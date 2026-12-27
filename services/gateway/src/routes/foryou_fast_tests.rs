@@ -123,6 +123,32 @@ async fn the_page_reads_what_does_not_depend_on_each_other_together() {
     );
 }
 
+/// What is read again after a person's change goes through many functions,
+/// each waiting for the next. The gateway's threads have 2 MiB of stack: a
+/// large read added there must not come near that, so this one gets less.
+#[test]
+fn what_a_persons_change_reads_again_fits_a_smaller_stack() {
+    let read = || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let f = fake_aws::start().await;
+            let state = fake_aws::state_all_tables(&f.url);
+            f.store.hold_calls(20);
+            let who = claims("TEAM#small-stack");
+            // Until what is read behind the change is done.
+            let change = foryou::person_changed(&state, &who);
+            crate::behind::scope(Duration::from_secs(60), None, change).await;
+            f.store.most_calls_at_once()
+        })
+    };
+    let thread = std::thread::Builder::new().stack_size(1536 * 1024);
+    let at_once = thread.spawn(read).unwrap().join().unwrap();
+    assert!(at_once >= 5, "the reads ran: {at_once} at once");
+}
+
 struct Slow {
     calls: AtomicUsize,
 }

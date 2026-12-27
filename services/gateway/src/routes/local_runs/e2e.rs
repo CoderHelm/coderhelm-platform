@@ -2414,6 +2414,153 @@ async fn an_interrupted_run_keeps_its_work_and_goes_on() {
     assert!(log.contains("Interrupted. Its work is kept"), "{log}");
 }
 
+/// A round whose machine sent work before: the copy starts with that work,
+/// and what this machine sends at the end has it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_goes_on_from_the_work_sent_before() {
+    goes_on_from_sent("goes_on", "run_415", false).await;
+}
+
+/// The same where the round starts from another commit than the work did:
+/// the work is brought there, in the copy the runner keeps git confined to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_work_sent_before_comes_to_the_commit_the_round_starts_from() {
+    goes_on_from_sent("goes_on_moved", "run_416", true).await;
+}
+
+async fn goes_on_from_sent(name: &str, run: &str, moved: bool) {
+    use common::local_runs::store::{Accepted, AcceptedCommit, Tables};
+    require_runner();
+    let w = World::new(name, run, Edit::Plan).await;
+    w.setup().await;
+    let from = if moved {
+        let tree = format!("{}^{{tree}}", w.gh.base_sha);
+        let bare = w.gh.projects.join("larkspur/checkout.git");
+        git(&bare, &["commit-tree", &tree, "-m", "Before it"])
+    } else {
+        w.gh.base_sha.clone()
+    };
+    let file = json!({
+        "path": "src/address/earlier.test.ts", "mode": runner_api::upload::MODE_FILE, "content_b64": "ZXhwb3J0IHt9Owo="
+    });
+    let work = Accepted {
+        base_sha: from,
+        repo: REPO.into(),
+        installation_id: 7,
+        person_id: USER.into(),
+        commits: vec![AcceptedCommit {
+            message: "SHOP-412: begin".into(),
+            files: vec![serde_json::from_value(file).unwrap()],
+        }],
+        ..Default::default()
+    };
+    let key = Tables::blob_key(TEAM, run, 1, "checkpoint");
+    w.tables().put_blob(&key, &work).await.unwrap();
+    let sets = [("local_checkpoint", s_attr(&key))];
+    w.tables().set_run(TEAM, run, &sets).await.unwrap();
+    let states = w.daemon_once().await;
+    let log = w.runner(&["logs", run]).output().unwrap();
+    let log = String::from_utf8_lossy(&log.stdout).to_string();
+    assert!(
+        log.contains("Going on from the work sent before (1 commit)"),
+        "{log}\n{}",
+        w.dump()
+    );
+    assert!(position(&states, "checking").is_some(), "{states:?}");
+    let sent = w.f.store.objects("/upload-");
+    assert!(!sent.is_empty());
+    for up in &sent {
+        assert!(
+            up.to_string().contains("src/address/earlier.test.ts"),
+            "{up}"
+        );
+    }
+}
+
+/// Two pieces of work: what was sent before, and changes kept on Priya's
+/// machine. She picks the kept ones in the terminal: the round has those and
+/// not the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_goes_on_from_the_kept_changes_its_person_picked() {
+    use common::local_runs::store::{Accepted, AcceptedCommit, Tables};
+    require_runner();
+    let w = World::new("kept_pick", "run_417", Edit::Plan).await;
+    w.setup().await;
+    let file = json!({
+        "path": "src/earlier.ts", "mode": runner_api::upload::MODE_FILE, "content_b64": "ZXhwb3J0IHt9Owo="
+    });
+    let work = Accepted {
+        base_sha: w.gh.base_sha.clone(),
+        repo: REPO.into(),
+        installation_id: 7,
+        person_id: USER.into(),
+        commits: vec![AcceptedCommit {
+            message: "SHOP-412: begin".into(),
+            files: vec![serde_json::from_value(file).unwrap()],
+        }],
+        ..Default::default()
+    };
+    let key = Tables::blob_key(TEAM, "run_417", 1, "checkpoint");
+    w.tables().put_blob(&key, &work).await.unwrap();
+    let sets = [("local_checkpoint", s_attr(&key))];
+    w.tables().set_run(TEAM, "run_417", &sets).await.unwrap();
+    // The changes as the runner keeps them.
+    let bare = w.gh.projects.join("larkspur/checkout.git");
+    let hers = w.scratch.0.join("hers");
+    git(
+        &w.scratch.0,
+        &["clone", "-q", bare.to_str().unwrap(), "hers"],
+    );
+    std::fs::write(hers.join("src/kept.ts"), "export const kept = 1;\n").unwrap();
+    git(&hers, &["add", "-A"]);
+    let patch = git(&hers, &["diff", "--cached", "--binary"]) + "\n";
+    let kept = w.home().join(".coderhelm/kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("SHOP-412-checkout-run-417.patch"), patch).unwrap();
+
+    // Asked once the round is offered, and answered from another terminal.
+    let ask = || w.runner(&["start", "SHOP-412", "--from-kept"]);
+    let mut asks: Vec<Command> = (0..200).map(|_| ask()).collect();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let answers = tokio::task::spawn_blocking(move || {
+        for ask in &mut asks {
+            let o = ask.output().unwrap();
+            let said = String::from_utf8_lossy(&o.stdout).to_string();
+            if o.status.success() && said.contains("two pieces of work") {
+                return said;
+            }
+            if stopped.recv_timeout(Duration::from_millis(300)).is_ok() {
+                break;
+            }
+        }
+        String::new()
+    });
+    let states = w.daemon_once().await;
+    let _ = stop.send(());
+    let said = answers.await.unwrap();
+    assert!(
+        said.contains("two pieces of work"),
+        "{states:?}\n{}",
+        w.dump()
+    );
+    let log = w.runner(&["logs", "run_417"]).output().unwrap();
+    let log = String::from_utf8_lossy(&log.stdout).to_string();
+    assert!(
+        log.contains("Going on from the changes kept on this machine"),
+        "{log}\n{}",
+        w.dump()
+    );
+    let sent = w.f.store.objects("/upload-");
+    assert!(!sent.is_empty(), "{states:?}\n{}", w.dump());
+    for up in &sent {
+        let up = up.to_string();
+        assert!(
+            up.contains("src/kept.ts") && !up.contains("earlier.ts"),
+            "{up}"
+        );
+    }
+}
+
 /// A run cancelled from the terminal while its session works on Priya's
 /// machine: the session ends, nothing more is uploaded, the run stays
 /// cancelled, and what the session had written and nobody has yet stays on

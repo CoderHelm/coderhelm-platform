@@ -6,6 +6,7 @@
 //! changed: changes stay on the machine, with how to push them. Invented
 //! data only.
 
+use crate::behind::on_heap;
 use aws_sdk_dynamodb::types::AttributeValue;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -31,8 +32,8 @@ pub(super) async fn claimed(
     state: &std::sync::Arc<crate::AppState>,
     run: &str,
 ) -> (String, String) {
-    let (tok, _refresh, device) = enrol(state, "Priya's MacBook").await;
-    seed_run(f, state, run, "SHOP-500").await;
+    let (tok, _refresh, device) = on_heap(|| enrol(state, "Priya's MacBook")).await;
+    on_heap(|| seed_run(f, state, run, "SHOP-500")).await;
     f.store.put(
         "main",
         &[
@@ -44,12 +45,17 @@ pub(super) async fn claimed(
     let (_, v) = poll(state, &tok, beat()).await;
     let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
     let (s, c) = read(
-        super::runner::claim(
-            State(state.clone()),
-            bearer(&tok),
-            Path(run.into()),
-            Json(ClaimRequest { offer_id: offer }),
-        )
+        on_heap(|| {
+            super::runner::claim(
+                State(state.clone()),
+                bearer(&tok),
+                Path(run.into()),
+                Json(ClaimRequest {
+                    offer_id: offer,
+                    begin_again: false,
+                }),
+            )
+        })
         .await,
     )
     .await;
@@ -125,7 +131,11 @@ pub(super) async fn send(
     run: &str,
     p: HandedPost,
 ) -> (StatusCode, serde_json::Value) {
-    read(handed::handed(State(state.clone()), bearer(tok), Path(run.into()), Json(p)).await).await
+    read(
+        on_heap(|| handed::handed(State(state.clone()), bearer(tok), Path(run.into()), Json(p)))
+            .await,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -353,11 +363,13 @@ async fn a_give_back_goes_on_once_and_only_from_the_person() {
     let (tok, device) = claimed(&f, &state, "RUNH2").await;
     let priya = claims(PRIYA, "member", Some("priya-raman"));
     let (s, _) = read(
-        super::session::takeover(
-            State(state.clone()),
-            Extension(priya.clone()),
-            Path("RUNH2".into()),
-        )
+        on_heap(|| {
+            super::session::takeover(
+                State(state.clone()),
+                Extension(priya.clone()),
+                Path("RUNH2".into()),
+            )
+        })
         .await,
     )
     .await;
@@ -365,11 +377,13 @@ async fn a_give_back_goes_on_once_and_only_from_the_person() {
 
     // Someone else can't give it back from the run page.
     let (s, _) = read(
-        handed::give_back(
-            State(state.clone()),
-            Extension(claims(SAM, "member", None)),
-            Path("RUNH2".into()),
-        )
+        on_heap(|| {
+            handed::give_back(
+                State(state.clone()),
+                Extension(claims(SAM, "member", None)),
+                Path("RUNH2".into()),
+            )
+        })
         .await,
     )
     .await;
@@ -378,11 +392,13 @@ async fn a_give_back_goes_on_once_and_only_from_the_person() {
     // Priya presses Give it back: the machine keeping the copy is asked in
     // its next poll, only for the copies it says it keeps.
     let (s, v) = read(
-        handed::give_back(
-            State(state.clone()),
-            Extension(priya.clone()),
-            Path("RUNH2".into()),
-        )
+        on_heap(|| {
+            handed::give_back(
+                State(state.clone()),
+                Extension(priya.clone()),
+                Path("RUNH2".into()),
+            )
+        })
         .await,
     )
     .await;
@@ -432,11 +448,13 @@ async fn a_give_back_goes_on_once_and_only_from_the_person() {
     // copy, and she reads how to push it. The page's request is answered.
     let press = || async {
         read(
-            handed::give_back(
-                State(state.clone()),
-                Extension(priya.clone()),
-                Path("RUNH2".into()),
-            )
+            on_heap(|| {
+                handed::give_back(
+                    State(state.clone()),
+                    Extension(priya.clone()),
+                    Path("RUNH2".into()),
+                )
+            })
             .await,
         )
         .await

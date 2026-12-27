@@ -27,6 +27,7 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
             Path("RUN7".into()),
             Json(ClaimRequest {
                 offer_id: offer["offer_id"].as_str().unwrap().into(),
+                begin_again: false,
             }),
         )
         .await,
@@ -277,6 +278,7 @@ async fn a_tool_of_the_persons_own_mcp_server_is_asked_and_always_allows_it_here
             Path("RUN9".into()),
             Json(ClaimRequest {
                 offer_id: offer["offer_id"].as_str().unwrap().into(),
+                begin_again: false,
             }),
         )
         .await,
@@ -365,7 +367,10 @@ async fn only_the_machines_owner_answers_and_the_run_knows_whose_ticket_it_is() 
                 State(state.clone()),
                 bearer(&tok),
                 Path("RUN11".into()),
-                Json(ClaimRequest { offer_id: offer }),
+                Json(ClaimRequest {
+                    offer_id: offer,
+                    begin_again: false,
+                }),
             )
             .await,
         )

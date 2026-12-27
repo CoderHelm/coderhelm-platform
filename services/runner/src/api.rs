@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::blocking::{Client, Response};
 use runner_api::enrol::{EnrolStart, EnrolStarted, EnrolToken, Refresh, Tokens};
+use runner_api::goes_on::{SentPost, SentWork};
 use runner_api::poll::{PollRequest, PollResponse, WipeReason};
 use runner_api::progress::{EventsAck, EventsPost};
 use runner_api::run::{ClaimRequest, Claimed, FinishRequest, Finished};
@@ -404,14 +405,26 @@ impl Api {
         self.call(dev, "/api/runner/poll", b)
     }
 
-    pub fn claim(&self, dev: &str, run_id: &str, offer_id: &str) -> Result<Claimed, ApiError> {
+    pub fn claim(
+        &self,
+        dev: &str,
+        run_id: &str,
+        offer_id: &str,
+        begin_again: bool,
+    ) -> Result<Claimed, ApiError> {
         self.call(
             dev,
             &format!("/api/runner/runs/{}/claim", seg(run_id)),
             &ClaimRequest {
                 offer_id: offer_id.to_string(),
+                begin_again,
             },
         )
+    }
+
+    /// The work a claimed round goes on from.
+    pub fn sent(&self, dev: &str, run_id: &str, b: &SentPost) -> Result<SentWork, ApiError> {
+        self.call(dev, &format!("/api/runner/runs/{}/sent", seg(run_id)), b)
     }
 
     pub fn events(&self, dev: &str, run_id: &str, b: &EventsPost) -> Result<EventsAck, ApiError> {

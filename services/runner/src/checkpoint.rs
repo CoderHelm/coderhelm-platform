@@ -246,6 +246,19 @@ fn taken_over(api: &Api, dev: &str, j: &Journal) -> bool {
     true
 }
 
+/// The run goes on elsewhere: what nobody was sent stays as patches.
+fn keep_unsent(j: &Journal) {
+    let own = (j.repo.as_str(), j.worktree.as_str(), j.base_sha.as_str());
+    let parts = j.parts.iter();
+    let parts = parts.map(|p| (p.repo.as_str(), p.worktree.as_str(), p.base_sha.as_str()));
+    let copies: Vec<_> = std::iter::once(own)
+        .chain(parts)
+        .map(|(repo, copy, base)| (repo, Path::new(copy), base))
+        .filter(|(_, copy, base)| copy.is_dir() && !base.is_empty())
+        .collect();
+    crate::kept::keep(&j.run_id, &j.ticket_key, &copies);
+}
+
 /// Salvages one kept round; answers what became of it.
 pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next {
     let now = chrono::Utc::now().timestamp();
@@ -259,6 +272,7 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
             return Next::Leave;
         }
         log::event("salvage_expired", &[("run", &j.run_id)]);
+        keep_unsent(j);
         return Next::Delete;
     }
     let worktree = Path::new(&j.worktree);
@@ -313,6 +327,9 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
             let reached = matches!(uploaded, Err(ApiError::Refused { .. } | ApiError::Bad(_)));
             if n == Next::Keep && reached && taken_over(api, dev, j) {
                 return Next::Leave;
+            }
+            if n == Next::Delete {
+                keep_unsent(j);
             }
             return n;
         }

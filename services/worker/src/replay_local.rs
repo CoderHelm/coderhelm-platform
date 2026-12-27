@@ -4556,6 +4556,111 @@ fn a_resume_comes_after_the_comment_the_cloud_took() {
     }
 }
 
+impl Replay {
+    /// Round 2, a fix, waits for Ana's machine, which sent half of it before.
+    async fn half_a_fix_was_sent(kind: RoundKind, path: &str, half: &str) -> Replay {
+        use common::run_round::{Kind, Round};
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let resumed = [RoundKind::ReviewFix, RoundKind::CiFix].contains(&kind);
+        if resumed {
+            r.is_routed_by(2, kind, &r.resume()).await;
+            let of = match kind {
+                RoundKind::CiFix => Kind::CiFix,
+                _ => Kind::ReviewFix,
+            };
+            let now = chrono::Utc::now();
+            let parked = Round::start(of, 1, "", "Say it shorter.", true, now).parked(false);
+            crate::passes::round::record(&r.state, TEAM, &r.run, &parked).await;
+        } else {
+            r.is_routed(2, kind).await;
+        }
+        let state = r.row()["local_state"].as_str().unwrap().to_string();
+        keeps(&r, kind.as_str(), path, half).await;
+        let sets = [("local_state", text(&state)), ("status", text("running"))];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        r
+    }
+
+    fn holds(&self, branch: &str, path: &str) -> Option<String> {
+        let g = self.git.lock().unwrap();
+        let there = g.refs.contains_key(&format!("heads/{branch}"));
+        there.then(|| g.read(branch, path)).flatten()
+    }
+}
+
+/// A fix round that moves to the cloud goes on from what its machine sent:
+/// the work is on the branch the cloud's round writes to, once, and stays
+/// kept until the round has landed.
+#[test]
+fn the_cloud_goes_on_from_half_a_fix_a_machine_sent() {
+    use crate::passes::local_run::tick;
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    for kind in [
+        RoundKind::ReviewFix,
+        RoundKind::CiFix,
+        RoundKind::HumanReview,
+    ] {
+        deep(move || async move {
+            let r = Replay::half_a_fix_was_sent(kind, path, half).await;
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let key = r.row()["local_checkpoint"].clone();
+            let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+            tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+            let wip = common::run_round::wip_branch(&branch);
+            let there = r.holds(&wip, path);
+            assert_eq!(
+                there.as_deref(),
+                Some(half),
+                "{kind:?}: {}",
+                r.whole_story()
+            );
+            assert_eq!(r.holds(&branch, path), None, "{kind:?}: not landed");
+            let row = r.row();
+            assert_eq!(row["local_checkpoint"], key, "{kind:?}: still kept");
+            assert_eq!(row["local_work_went"], key, "{kind:?}");
+            if kind != RoundKind::HumanReview {
+                assert_eq!(row["round"]["wip_branch"], json!(wip), "{row}");
+            }
+        });
+    }
+}
+
+/// Newer commits on the pull request change the same lines, or the cloud has
+/// unfinished work of its own: the machine's work goes on a branch of its
+/// own, and nothing there is changed.
+#[test]
+fn a_machines_work_that_doesnt_fit_goes_on_a_branch_of_its_own() {
+    use crate::passes::local_run::tick;
+    let (path, half) = ("src/cart/summary.ts", "export const summary = 'half';\n");
+    for clash in [true, false] {
+        deep(move || async move {
+            let r = Replay::half_a_fix_was_sent(RoundKind::ReviewFix, path, half).await;
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let wip = common::run_round::wip_branch(&branch);
+            let newer = "export const summary = 'newer';\n";
+            {
+                let mut g = r.git.lock().unwrap();
+                let on = if clash { &branch } else { &wip };
+                if !clash {
+                    let head = g.refs[&format!("heads/{branch}")].clone();
+                    g.refs.insert(format!("heads/{wip}"), head);
+                }
+                g.coderhelm_writes(on, (path, newer), "SHOP-42: Newer");
+            }
+            let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+            tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+            let aside = format!("{branch}-machine-2");
+            let there = r.holds(&aside, path);
+            assert_eq!(there.as_deref(), Some(half), "{}", r.whole_story());
+            let left = r.holds(if clash { &branch } else { &wip }, path);
+            assert_eq!(left.as_deref(), Some(newer), "{clash}");
+            assert_eq!(r.row()["round"]["wip_branch"], json!(""));
+            assert!(r.whole_story().contains(&aside), "the run says where");
+        });
+    }
+}
+
 /// A red check on a run that ended with a review fix: both come as the same
 /// resume, and neither takes the other's place.
 #[test]
@@ -6541,6 +6646,60 @@ fn a_later_step_takes_up_the_approved_plan_or_asks_again() {
             } else {
                 assert_eq!(r.branches().len(), 1, "it codes\n{}", r.story());
                 assert_eq!(r.plans(), plans, "the approved plan is the one coded");
+            }
+        }
+    });
+}
+
+/// The cloud goes on from the work a machine sent of an approved plan
+/// without asking again, in the same run and in a Retry of it. When that plan
+/// is gone, the new one is asked about, and the work stays.
+#[test]
+fn the_yes_to_a_plan_holds_for_the_work_sent_on_it() {
+    use crate::passes::local_run::tick;
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    deep(move || async move {
+        for gone in [false, true] {
+            let mut r = Replay::waits_for_a_yes().await;
+            r.ready_machine().await;
+            r.says_yes_in(|m| m.assignee_id = Some(ANA.into())).await;
+            assert!(r.brief(1).await.is_some(), "{}", r.whole_story());
+            assert_eq!(r.row()["plan_yes"], json!("given"));
+            let (branch, _) = keeps(&r, "initial", path, half).await;
+            let sets = [("local_state", text("running"))];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            if gone {
+                r.plan_is_replaced().await;
+            }
+            let plans = r.plans();
+            r.taken = r.aws.store.sent().len();
+            let epoch = r.row()["lease_epoch"].as_u64().unwrap_or(0);
+            let moves = common::local_runs::TickMessage {
+                round: 1,
+                ..r.moves_at(epoch)
+            };
+            tick::run(&r.state, moves).await.unwrap();
+            assert_eq!(r.holds(&branch, path).as_deref(), Some(half));
+            let next = r.next();
+            r.step(next).await;
+            assert_eq!(r.holds(&branch, path).as_deref(), Some(half));
+            if gone {
+                let row = r.row();
+                assert_eq!(row["status"], json!("needs_input"), "{}", r.story());
+                // It says why it asks a second time.
+                assert_eq!(row["plan_yes"], json!("gone"), "{}", r.story());
+                assert!(r.story().contains(common::foryou::PLAN_GONE));
+                continue;
+            }
+            for again in [false, true] {
+                if again {
+                    r.retries("failed").await;
+                }
+                let row = r.row();
+                assert_ne!(row["status"], json!("needs_input"), "{}", r.story());
+                assert_eq!(row["plan_yes"], json!("given"), "{}", r.story());
+                assert_eq!(row["questions"], Value::Null, "{}", r.story());
+                assert_eq!(r.plans(), plans, "one plan all along");
             }
         }
     });

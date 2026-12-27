@@ -31,6 +31,7 @@ pub mod evidence;
 #[cfg(test)]
 mod evidence_tests;
 pub mod follow;
+pub mod goes_on;
 pub mod handed;
 #[cfg(test)]
 mod handed_tests;
@@ -103,6 +104,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "evidence::evidence",
     ),
     ("POST", "/runner/runs/:run_id/finish", "runner::finish"),
+    ("POST", "/runner/runs/:run_id/sent", "goes_on::sent"),
     ("POST", "/runner/runs/:run_id/plan", "plan_on::plan"),
     (
         "POST",

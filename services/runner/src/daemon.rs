@@ -329,6 +329,7 @@ pub fn can() -> Vec<String> {
         runner_api::open_here::CAN_OPEN_CLAUDE.to_string(),
         runner_api::open_here::CAN_OPEN_WITHOUT_COPY.to_string(),
         runner_api::open_here::CAN_GIVE_BACK_BY_BRANCH.to_string(),
+        runner_api::goes_on::CAN_GO_ON.to_string(),
     ];
     if cfg!(target_os = "macos") || std::env::var_os("CODERHELM_SETTINGS_OPENER").is_some() {
         v.push(runner_api::notify::CAN_OPEN_NOTIFY_SETTINGS.to_string());
@@ -1039,7 +1040,8 @@ fn daemon_run(once: bool) -> i32 {
             {
                 continue;
             }
-            if !may_claim(offer, person.ask_before_start) {
+            // Two pieces of work: its person picks one first.
+            if crate::two_works::waits(offer) || !may_claim(offer, person.ask_before_start) {
                 crate::runs::awaiting(offer);
                 if person.notify.show_now(Moment::AskStart)
                     && cfg.first_showing(&format!("offer:{}", offer.offer_id))
@@ -1056,7 +1058,8 @@ fn daemon_run(once: bool) -> i32 {
             if !picture.readiness.is_empty() {
                 break;
             }
-            match api.claim(&cfg.device_id, &offer.run_id, &offer.offer_id) {
+            let from_kept = crate::two_works::from_here(&offer.run_id);
+            match api.claim(&cfg.device_id, &offer.run_id, &offer.offer_id, from_kept) {
                 Ok(claimed) => {
                     let shared = Arc::new(Shared {
                         run_id: claimed.run_id.clone(),
@@ -1547,6 +1550,7 @@ mod tests {
             approved,
             link: String::new(),
             team_kind: None,
+            sent: None,
         }
     }
 
