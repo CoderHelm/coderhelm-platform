@@ -473,6 +473,15 @@ impl Store {
             .unwrap_or_default()
     }
 
+    /// Takes the rows with `value` as their sort key out of `table`.
+    #[allow(dead_code)] // the worker's replays ask
+    pub fn remove(&self, table: &str, value: &str) {
+        let mut t = self.tables.lock().unwrap();
+        if let Some(rows) = t.get_mut(table) {
+            rows.retain(|r| plain(r)["sk"] != value);
+        }
+    }
+
     /// Every item of `table`, as plain JSON (for tables not keyed by `pk`,
     /// such as runs: `team_id` and `run_id`).
     pub fn rows(&self, table: &str) -> Vec<Value> {

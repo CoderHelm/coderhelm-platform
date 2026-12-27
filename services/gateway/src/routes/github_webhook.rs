@@ -2141,7 +2141,7 @@ pub fn change_wait_check(action: &str, payload: &Value, team_id: &str) -> Option
     ))
 }
 
-async fn handle_pull_request(
+pub(super) async fn handle_pull_request(
     state: &AppState,
     payload: &Value,
     installation_id: u64,

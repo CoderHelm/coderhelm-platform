@@ -447,10 +447,10 @@
       "title": "Report a plan step"
     },
     {
-      "description": "Ask the person questions only they can answer (a product choice, a ticket that reads two ways). At most 8. The round ends after asking; it goes on once they answer.",
+      "description": "Ask the person questions only they can answer (a product choice, a ticket that reads two ways). At most 8. Ask as soon as you know that you need the answer, and never guess at one to keep your work. The round ends after asking, and a new run starts with the answer. It begins from the ticket, or from the pull request when one is open, and doesn't have what you wrote in this round.",
       "inputs": [
         {
-          "description": "access: the work needs access this run lacks (an AWS read was refused); CoderHelm asks for it in plain words with a grant button, and the run goes on by itself once it is granted",
+          "description": "access: the work needs access this run lacks (an AWS read was refused); CoderHelm asks for it in plain words with a grant button, and a new run starts by itself once it is granted",
           "name": "kind",
           "required": false,
           "type": "string",

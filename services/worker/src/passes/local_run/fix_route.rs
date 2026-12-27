@@ -144,6 +144,9 @@ pub(crate) fn kind_of(k: common::run_round::Kind, person_asked: bool) -> Option<
     }
 }
 
+/// A part of a fix round: its kind and its text.
+type Fix = (RoundKind, String);
+
 /// What a follow-up round is: the parts joined into it, and the messages
 /// the cloud goes on from if no machine takes it.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -163,6 +166,11 @@ pub(crate) struct Next {
     /// for [`SENDING_SECS`]. 0 while none does.
     #[serde(default)]
     pub sending: i64,
+    /// What a `Resume` of a round that the run ended with goes on with: that
+    /// round's fix. The run may have ended or lost its own note of it by
+    /// then, so it is put back first ([`waits_for`]), once nothing works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<Fix>,
 }
 
 /// The run record's field for triggers that wait for the working round.
@@ -214,13 +222,26 @@ pub(crate) async fn route_round(
             return Routed::Busy;
         }
     };
+    let now = (kind, src.text.clone());
     let mut ended = None;
+    let mut looked = false;
     let routed = place_round(
-        state, github, ticket, run_id, pr_branch, kind, src, scope, asker, again, &mut ended,
+        state,
+        github,
+        ticket,
+        run_id,
+        pr_branch,
+        kind,
+        src,
+        scope,
+        asker,
+        again,
+        &mut ended,
+        &mut looked,
     )
     .await;
-    if let (Routed::Cloud, Some(old)) = (&routed, &ended) {
-        old.to_the_cloud(state, &t, again).await;
+    if looked && matches!(routed, Routed::Cloud) {
+        ended_to_the_cloud(state, &t, (team, run_id), ended.as_ref(), again, &now).await;
     }
     if let Err(e) = t.unlock_rounds(team, run_id, &mine).await {
         warn!(run_id, error = %e, "Local runs: the run's rounds stay locked for a few minutes");
@@ -284,45 +305,72 @@ impl Ended {
         })
     }
 
-    /// Its messages other than `again`.
-    fn others(&self, again: &WorkerMessage) -> Vec<&serde_json::Value> {
+    /// Its messages other than `again`, which came for the fix `now`. All
+    /// resumes of a run are the same message, so each comes with its fix.
+    fn others(&self, again: &WorkerMessage, now: &Fix) -> Vec<(WorkerMessage, Option<Fix>)> {
         let again = serde_json::to_value(again).ok();
-        let all = self.parts.messages.iter();
-        all.filter(|m| Some(*m) != again.as_ref()).collect()
+        let mut out = Vec::new();
+        for (i, raw) in self.parts.messages.iter().enumerate() {
+            let Ok(m) = serde_json::from_value::<WorkerMessage>(raw.clone()) else {
+                continue;
+            };
+            let part = self.parts.sources.get(i);
+            let fix = matches!(m, WorkerMessage::Resume(_)).then(|| match part {
+                Some((kind, src)) => (*kind, src.text.clone()),
+                None => (self.row.kind(), String::new()),
+            });
+            if Some(raw) != again.as_ref() || fix.as_ref().is_some_and(|f| f != now) {
+                out.push((m, fix));
+            }
+        }
+        out
     }
 
     /// Keeps what it was for, for the round after the one that takes its
     /// place.
-    async fn after_this(&self, state: &WorkerState, again: &WorkerMessage) {
-        for m in self.others(again) {
-            if let Ok(m) = serde_json::from_value::<WorkerMessage>(m.clone()) {
-                next_or_again(state, &self.row.team_id, &self.row.run_id, &[], &m).await;
-            }
-        }
-    }
-
-    /// The cloud does what came now, and what this round was for after it.
-    /// The row goes once all of that is on its way.
-    async fn to_the_cloud(&self, state: &WorkerState, t: &Tables, again: &WorkerMessage) {
-        let run_id = &self.row.run_id;
-        for (i, m) in self.others(again).into_iter().enumerate() {
-            if !resend(state, m, 60 * (i as i32 + 1)).await {
-                warn!(run_id, "Local runs: what an ended round was for wasn't sent on; the next trigger takes it along");
-                return;
-            }
-        }
-        let (queue, run) = tokio::join!(
-            t.drop_work(&self.row),
-            t.drop_ended(&self.row.team_id, run_id)
-        );
-        for e in [queue.err(), run.err()].into_iter().flatten() {
-            warn!(run_id, error = %e, "Local runs: an ended round wasn't removed");
+    async fn after_this(&self, state: &WorkerState, again: &WorkerMessage, now: &Fix) {
+        for (m, fix) in self.others(again, now) {
+            next_or_again(state, &self.row.team_id, &self.row.run_id, &[], &m, fix).await;
         }
     }
 }
 
+/// The cloud does what came now, and what the ended round `old` was for once
+/// that is over: it waits with whatever waits for a working round. The run's
+/// ended wait goes only then, so Retry never goes back to it.
+async fn ended_to_the_cloud(
+    state: &WorkerState,
+    t: &Tables,
+    (team, run_id): (&str, &str),
+    old: Option<&Ended>,
+    again: &WorkerMessage,
+    now: &Fix,
+) {
+    if let Some(old) = old {
+        let others = old.others(again, now);
+        let waits = !others.is_empty();
+        for (m, fix) in others {
+            if let Err(e) = keep_next(state, team, run_id, &[], &m, fix).await {
+                warn!(run_id, error = %e, "Local runs: what an ended round was for wasn't kept; the next trigger takes it along");
+                return;
+            }
+        }
+        if waits && !look_again(state, team, run_id, old.row.round, LOOK_SECS).await {
+            warn!(run_id, "Local runs: nobody would look at what an ended round was for; the next trigger takes it along");
+            return;
+        }
+        if let Err(e) = t.drop_work(&old.row).await {
+            warn!(run_id, error = %e, "Local runs: an ended round wasn't removed");
+        }
+    }
+    if let Err(e) = t.drop_ended(team, run_id).await {
+        warn!(run_id, error = %e, "Local runs: the run still says that its wait ended");
+    }
+}
+
 /// [`route_round`] while nobody else places a round of the run. `ended`: the
-/// round it found that its run had ended with, unless that is taken care of.
+/// round it found that its run had ended with, unless that is taken care of;
+/// `looked`: whether it got as far as to look for one.
 #[allow(clippy::too_many_arguments)]
 async fn place_round(
     state: &WorkerState,
@@ -336,6 +384,7 @@ async fn place_round(
     asker: &str,
     again: &WorkerMessage,
     ended: &mut Option<Ended>,
+    looked: &mut bool,
 ) -> Routed {
     let t = tables(state);
     let team = &ticket.team_id;
@@ -432,6 +481,7 @@ async fn place_round(
         Ok(h) => h,
         Err(_) => return Routed::Cloud,
     };
+    let now = (kind, src.text.clone());
     // What the round works from, as the server read it: the failing checks
     // at this head, the reviewer's structured findings.
     let mut src = src;
@@ -459,6 +509,16 @@ async fn place_round(
             return Routed::Busy;
         }
     };
+    // Read after the row: a poll meanwhile moves an ended round from there to
+    // the run, and writes the run first.
+    let rec = match t.run_local(team, run_id).await {
+        Ok(Some(rec)) => rec,
+        read => {
+            warn!(run_id, error = ?read.err(), "Local runs: the run couldn't be read again; this comes again");
+            later(state, run_id, again).await;
+            return Routed::Busy;
+        }
+    };
     let follows = there.clone().filter(|w| w.follow_up);
     let (over, open): (Vec<_>, Vec<_>) = follows.into_iter().partition(|w| rec.round_over(w));
     let open = open.into_iter().next();
@@ -474,6 +534,7 @@ async fn place_round(
             }
         }
     }
+    *looked = true;
     let conflict = RoundKind::Conflict;
     let joined = follow::merge(
         Round::Code(kind),
@@ -500,7 +561,7 @@ async fn place_round(
             };
         }
         Merge::Next => {
-            next_or_again(state, team, run_id, &ids, again).await;
+            next_or_again(state, team, run_id, &ids, again, None).await;
             return Routed::Busy;
         }
         Merge::Join => {
@@ -521,7 +582,7 @@ async fn place_round(
                     Ok(()) => return Routed::Local,
                     Err(e) => {
                         warn!(run_id, error = %e, "Local runs: the trigger didn't join the waiting round; it waits for the next one");
-                        next_or_again(state, team, run_id, &ids, again).await;
+                        next_or_again(state, team, run_id, &ids, again, None).await;
                         return Routed::Busy;
                     }
                 }
@@ -719,7 +780,11 @@ async fn place_round(
             whats = old.row.what.clone();
         } else {
             // A try before this one may have got as far as these.
-            if !new.messages.iter().all(|m| parts.messages.contains(m)) {
+            let there = |(k, src): &(RoundKind, FixSource)| {
+                let mut all = parts.sources.iter().zip(&parts.messages);
+                all.any(|((k2, s2), m)| k == k2 && src.text == s2.text && new.messages.contains(m))
+            };
+            if !new.sources.iter().all(there) {
                 parts.sources.extend(new.sources);
                 parts.messages.extend(new.messages);
             }
@@ -822,7 +887,7 @@ async fn place_round(
         }
         if held(state, team, run_id, again).await {
             if let Some(old) = ended.take() {
-                old.after_this(state, again).await;
+                old.after_this(state, again, &now).await;
             }
             return Routed::Busy;
         }
@@ -832,7 +897,7 @@ async fn place_round(
     if let Some(old) = ended.take() {
         // One look at a conflict is enough.
         if !takes_over(&&old) && !(kind == conflict && old.row.kind() == conflict) {
-            old.after_this(state, again).await;
+            old.after_this(state, again, &now).await;
         }
         if old.row.person_id != person.user_id {
             let _ = t.drop_work(&old.row).await;
@@ -880,8 +945,9 @@ async fn next_or_again(
     run_id: &str,
     ids: &[String],
     again: &WorkerMessage,
+    fix: Option<Fix>,
 ) {
-    if let Err(e) = keep_next(state, team, run_id, ids, again).await {
+    if let Err(e) = keep_next(state, team, run_id, ids, again, fix).await {
         warn!(run_id, error = %e, "Local runs: the trigger wasn't kept for the next round; it comes again");
         if let Err(e) = comes_again(state, again, 300).await {
             warn!(run_id, error = %e, "Local runs: this message comes again");
@@ -1068,7 +1134,7 @@ pub(crate) async fn hold(
         WorkerMessage::Resume(_) => vec!["resume".to_string()],
         _ => Vec::new(),
     };
-    match keep_next(state, team, run_id, &ids, again).await {
+    match keep_next(state, team, run_id, &ids, again, None).await {
         Ok(new) => {
             info!(
                 run_id,
@@ -1294,6 +1360,7 @@ async fn keep_next(
     run_id: &str,
     ids: &[String],
     again: &WorkerMessage,
+    fix: Option<Fix>,
 ) -> Result<bool, String> {
     let message = serde_json::to_value(again).map_err(|e| e.to_string())?;
     let t = tables(state);
@@ -1301,13 +1368,17 @@ async fn keep_next(
         let raw = super::land::read_text(state, team, run_id, NEXT_FIELD).await?;
         let mut next: Vec<Next> = serde_json::from_str(&raw).unwrap_or_default();
         let covered = |n: &Next| !ids.is_empty() && ids.iter().all(|i| n.ids.contains(i));
-        if next.iter().any(|n| covered(n) || n.message == message) {
+        if next
+            .iter()
+            .any(|n| covered(n) || n.message == message && n.fix == fix)
+        {
             return Ok(false);
         }
         next.push(Next {
             ids: ids.to_vec(),
             message: message.clone(),
             sending: 0,
+            fix: fix.clone(),
         });
         let json = serde_json::to_string(&next).map_err(|e| e.to_string())?;
         if t.swap_text(team, run_id, NEXT_FIELD, &raw, &json).await? == Write::Done {
@@ -1330,15 +1401,17 @@ fn as_text(list: &[Next]) -> Result<String, String> {
 
 /// Sends what waited for a working round, or for the person who had the
 /// run. Each message leaves the list only once a queue has it, and is first
-/// marked as being sent: of two looks at once, one sends it.
-pub(crate) async fn release_next(
+/// marked as being sent: of two looks at once, one sends it. One that brings
+/// its fix back goes alone, and only once the run is `idle`.
+async fn release_next(
     state: &WorkerState,
     team: &str,
     run_id: &str,
+    idle: bool,
 ) -> Result<(), String> {
     let t = tables(state);
     let read = || super::land::read_text(state, team, run_id, NEXT_FIELD);
-    let mut mine: Option<Vec<serde_json::Value>> = None;
+    let mut mine: Option<Vec<Next>> = None;
     for _ in 0..SWAPS {
         let raw = read().await?;
         let mut list: Vec<Next> = serde_json::from_str(&raw).unwrap_or_default();
@@ -1347,9 +1420,15 @@ pub(crate) async fn release_next(
         }
         let now = super::now();
         let mut took = Vec::new();
-        for n in list.iter_mut().filter(|n| now >= n.sending + SENDING_SECS) {
+        let free = |n: &Next| now >= n.sending + SENDING_SECS;
+        let plain = list.iter().any(|n| n.fix.is_none() && free(n));
+        if let (false, true, Some(n)) = (plain, idle, list.iter_mut().find(|n| free(n))) {
             n.sending = now;
-            took.push(n.message.clone());
+            took.push(n.clone());
+        }
+        for n in list.iter_mut().filter(|n| n.fix.is_none() && free(n)) {
+            n.sending = now;
+            took.push(n.clone());
         }
         if took.is_empty() {
             return Err("another look is sending what waited".into());
@@ -1361,26 +1440,51 @@ pub(crate) async fn release_next(
         }
     }
     let mine = mine.ok_or("others kept adding to the list")?;
-    let mut sent = 0;
-    for m in &mine {
+    let (mut sent, mut later) = (0, false);
+    for n in &mine {
         let delay = (5 + 10 * sent as i32).min(MAX_DELAY);
-        if !resend(state, m, delay).await {
+        let goes = match &n.fix {
+            None => true,
+            Some(fix) => match waits_for(state, team, run_id, fix).await {
+                Ok(Ready::Yes) => true,
+                Ok(Ready::Over) => {
+                    sent += 1;
+                    continue;
+                }
+                Ok(Ready::NotYet) => {
+                    later = true;
+                    false
+                }
+                Err(e) => {
+                    warn!(run_id, error = %e, "Local runs: an ended round's fix wasn't put back yet");
+                    false
+                }
+            },
+        };
+        if !goes || !resend(state, &n.message, delay).await {
             break;
         }
         sent += 1;
     }
     let (gone, refused) = mine.split_at(sent);
+    let same = |a: &Next, b: &Next| a.message == b.message && a.fix == b.fix;
     for _ in 0..SWAPS {
         let raw = read().await?;
         let mut left: Vec<Next> = serde_json::from_str(&raw).unwrap_or_default();
-        left.retain(|n| !gone.contains(&n.message));
-        for n in left.iter_mut().filter(|n| refused.contains(&n.message)) {
+        left.retain(|n| !gone.iter().any(|g| same(g, n)));
+        for n in left
+            .iter_mut()
+            .filter(|n| refused.iter().any(|g| same(g, n)))
+        {
             n.sending = 0;
         }
         let to = as_text(&left)?;
         if t.swap_text(team, run_id, NEXT_FIELD, &raw, &to).await? == Write::Done {
             return match left.is_empty() {
                 true => Ok(()),
+                false if later && look_again(state, team, run_id, 0, MAX_DELAY.into()).await => {
+                    Ok(())
+                }
                 false => Err("not all that waited could be sent".into()),
             };
         }
@@ -1425,7 +1529,85 @@ pub(crate) async fn release_waiting(
             false => Err("the next look couldn't be queued".into()),
         };
     }
-    release_next(state, team, run_id).await
+    release_next(state, team, run_id, true).await
+}
+
+/// Whether a run can go on with a fix that waited.
+enum Ready {
+    Yes,
+    /// Something of the run still works, or its person has to go on with it
+    /// first.
+    NotYet,
+    /// The run or its pull request is over, and the fix with it.
+    Over,
+}
+
+/// Has the run wait for CI with `fix` as its parked round, as a resume finds
+/// it. An unfinished round waits for its person: nothing is put over it.
+async fn waits_for(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    (kind, text): &Fix,
+) -> Result<Ready, String> {
+    use common::run_round::{Kind, Round, FIELD, INCOMPLETE_FIELD};
+    use common::run_status::{ended_by_person, AWAITING_CI, COMPLETED, FAILED, OVER};
+    let (kind, scoped) = match kind {
+        RoundKind::ReviewFix => (Kind::ReviewFix, true),
+        RoundKind::Conflict => (Kind::Conflict, true),
+        RoundKind::HumanReview => (Kind::Feedback, false),
+        _ => (Kind::CiFix, true),
+    };
+    let round = Round::start(kind, 1, "", text, scoped, chrono::Utc::now()).parked(false);
+    let waits = common::run_ending::Working::AwaitingCi;
+    let r = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", s(team))
+        .key("run_id", s(run_id))
+        .update_expression(
+            "SET #s = :waits, current_pass = :waits, status_run_id = :sri, updated_at = :t, #round = :round REMOVE error_message, failed_pass",
+        )
+        // A comment's round works while the run still says that it ended: it has
+        // the writer's slot, or a branch for its work.
+        .condition_expression(
+            "(attribute_not_exists(#round) OR (#round.wip_branch = :open AND (#s IN (:completed, :failed) OR #round.feedback = :text))) \
+             AND #s IN (:waits, :completed, :failed) \
+             AND (attribute_not_exists(writer_until) OR writer_until < :now) \
+             AND attribute_not_exists(#inc) AND (attribute_not_exists(pr_outcome) OR pr_outcome = :open)",
+        )
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#round", FIELD)
+        .expression_attribute_names("#inc", INCOMPLETE_FIELD)
+        .expression_attribute_values(":waits", s(AWAITING_CI))
+        .expression_attribute_values(":completed", s(COMPLETED))
+        .expression_attribute_values(":failed", s(FAILED))
+        .expression_attribute_values(":open", s(""))
+        .expression_attribute_values(":now", n(super::now()))
+        .expression_attribute_values(":text", s(&round.feedback))
+        .expression_attribute_values(":round", round.to_attr())
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(waits, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await;
+    match r {
+        Ok(_) => return Ok(Ready::Yes),
+        Err(e)
+            if e.as_service_error()
+                .is_some_and(|s| s.is_conditional_check_failed_exception()) => {}
+        Err(e) => return Err(aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string()),
+    }
+    let status = super::land::read_text(state, team, run_id, "status").await?;
+    let over = super::land::read_text(state, team, run_id, "pr_outcome").await?;
+    let run_over = OVER.contains(&status.as_str()) || ended_by_person(&status);
+    match !over.is_empty() || run_over {
+        true => Ok(Ready::Over),
+        false => Ok(Ready::NotYet),
+    }
 }
 
 /// [`release_waiting`], tried again by itself when it fails: by another
@@ -1788,7 +1970,7 @@ pub(crate) async fn landed(
 /// What waited for a fix round comes right after it: those rounds take the
 /// run's writer slot in turn.
 async fn release_after_fix(state: &WorkerState, team: &str, run_id: &str, round: u32) {
-    if let Err(e) = release_next(state, team, run_id).await {
+    if let Err(e) = release_next(state, team, run_id, false).await {
         warn!(run_id, error = %e, "Local runs: what waited for the round comes later");
         look_soon(state, team, run_id, round).await;
     }

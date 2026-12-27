@@ -646,6 +646,58 @@ async fn a_pull_request_opened_again_is_not_over() {
     assert_eq!(row(&f, "RUNY2")["pr_outcome"], "merged");
 }
 
+/// A pull request that is merged or closed takes the round its run kept with
+/// it: nobody goes on with that one any more.
+#[tokio::test]
+async fn a_merged_or_closed_pull_request_ends_the_round_its_run_kept() {
+    use crate::routes::github_webhook::handle_pull_request;
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let t = tables(&state);
+    for (id, number, merged) in [("RUNV1", 21, true), ("RUNV2", 22, false)] {
+        seed_run(&f, &state, id, id).await;
+        let mut w = t.work(TEAM, PRIYA, id).await.unwrap().unwrap();
+        w.follow_up = true;
+        t.put_work(&w).await.unwrap();
+        let mut item = row(&f, id);
+        for (k, v) in [
+            ("status", json!("completed")),
+            ("repo", json!("larkspur/checkout")),
+            ("team_repo", json!(format!("{TEAM}#larkspur/checkout"))),
+            ("pr_number", json!(number)),
+            ("local_wait_ended", json!(hence(1))),
+            ("updated_at", json!(hence(1))),
+        ] {
+            item[k] = v;
+        }
+        let item: Vec<_> = item.as_object().unwrap().iter().collect();
+        let item: Vec<_> = item
+            .iter()
+            .map(|(k, v)| (k.as_str(), (*v).clone()))
+            .collect();
+        f.store.put("runs", &item);
+        poll(&state, &tok, beat()).await;
+        assert!(!row(&f, id)["local_ended_round"].is_null(), "{id} kept it");
+
+        let payload = json!({"action": "closed", "sender": {"login": "priya-raman"},
+            "repository": {"name": "checkout", "full_name": "larkspur/checkout",
+                "owner": {"login": "larkspur"}},
+            "pull_request": {"number": number, "merged": merged, "title": "Show the total",
+                "user": {"login": "coderhelm[bot]"}, "head": {"ref": "coderhelm/shop-1"},
+                "merged_at": merged.then(|| hence(0)), "closed_at": hence(0)}});
+        handle_pull_request(&state, &payload, 42, TEAM, id)
+            .await
+            .unwrap();
+        let after = row(&f, id);
+        assert_eq!(
+            after["pr_outcome"],
+            if merged { "merged" } else { "closed" },
+            "{id}"
+        );
+        assert!(after["local_ended_round"].is_null(), "{id}: {after}");
+    }
+}
+
 /// Whatever goes on with a run takes away that its wait ended.
 #[tokio::test]
 async fn a_run_that_goes_on_has_no_ended_wait() {

@@ -858,7 +858,8 @@ impl Tables {
         }
     }
 
-    /// Lets go of what [`Tables::end_work`] kept on the run.
+    /// The run no longer says that its wait ended, and lets go of what
+    /// [`Tables::end_work`] kept on it.
     pub async fn drop_ended(&self, team: &str, run: &str) -> Result<Write, String> {
         let q = self
             .dynamo
@@ -866,9 +867,10 @@ impl Tables {
             .table_name(&self.runs)
             .key("team_id", s(team))
             .key("run_id", s(run))
-            .update_expression("REMOVE #round")
-            .condition_expression("attribute_exists(run_id)")
-            .expression_attribute_names("#round", ENDED_ROUND);
+            .update_expression("REMOVE #round, #ended")
+            .condition_expression("attribute_exists(#round) OR attribute_exists(#ended)")
+            .expression_attribute_names("#round", ENDED_ROUND)
+            .expression_attribute_names("#ended", WAIT_ENDED);
         cond(q.send().await)
     }
 
