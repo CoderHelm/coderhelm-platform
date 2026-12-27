@@ -17261,6 +17261,9 @@ async fn read_s3_text(state: &WorkerState, key: &str) -> Option<String> {
             },
             Err(e) => {
                 let status = e.raw_response().map(|r| r.status().as_u16());
+                if status == Some(403) {
+                    warn!(key, "A saved file is missing or not allowed");
+                }
                 if matches!(status, Some(403 | 404)) {
                     return None;
                 }

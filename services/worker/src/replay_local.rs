@@ -6749,6 +6749,114 @@ fn a_comment_read_again_is_for_the_run_that_goes_on() {
     }
 }
 
+/// What a comment is for can't be read, or it can't be kept: the queue
+/// delivers it again, and nothing is said or started meanwhile.
+#[test]
+fn a_comment_that_cannot_be_handled_comes_again() {
+    use crate::passes::comes_back;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fails {
+        TheRunsOfTheTicket,
+        WhatTheRunAsked,
+        KeepingIt,
+    }
+    for fails in [
+        Fails::TheRunsOfTheTicket,
+        Fails::WhatTheRunAsked,
+        Fails::KeepingIt,
+    ] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            let wrote = jira_app(&r).await;
+            let r = r.plan_waits().await;
+            if fails == Fails::KeepingIt {
+                let retried = [("status", text("retried"))];
+                r.tables().set_run(TEAM, &r.run, &retried).await.unwrap();
+            }
+            let store = r.aws.store.clone();
+            match fails {
+                Fails::TheRunsOfTheTicket => store.fail_index("runs", "ticket-index"),
+                Fails::WhatTheRunAsked => store.fail_field_reads("runs", TEAM, "questions"),
+                Fails::KeepingIt => store.fail_items("settings"),
+            }
+            let (sent, told) = (store.sent().len(), wrote.lock().unwrap().len());
+            let comes = || async {
+                let comment = common::messages::JiraCommentMessage {
+                    team_id: TEAM.into(),
+                    installation_id: 7,
+                    ticket_id: "SHOP-42".into(),
+                    run_id: r.run.clone(),
+                    run_status: "needs_input".into(),
+                    author: "Ana Moreau".into(),
+                    comment: format!("Show it above the price {CHANGE}"),
+                    comment_id: "20001".into(),
+                    action: Some(Box::new(WorkerMessage::Ticket(r.ticket(None)))),
+                    resumes: Some(false),
+                    // The first time it comes, or sent again.
+                    model_retries: u32::from(fails != Fails::WhatTheRunAsked),
+                    ..Default::default()
+                };
+                let read = crate::passes::jira_comment::run(&r.state, comment);
+                let (done, again) = comes_back::watched(Box::pin(read)).await;
+                assert_eq!(done.is_err(), again, "{fails:?}");
+                again
+            };
+            assert!(comes().await, "{fails:?}: it was dropped");
+            assert_eq!(store.sent().len(), sent, "{fails:?}");
+            assert_eq!(wrote.lock().unwrap().len(), told, "{fails:?}");
+            store.works_again();
+            assert!(!comes().await, "{fails:?}: it comes for ever");
+        });
+    }
+}
+
+/// Changes a person asks to the plan of a voyage's item: the new plan is made
+/// with their words.
+#[test]
+fn changes_asked_to_a_voyages_plan_reach_the_planner() {
+    use crate::passes::voyage_run::Ports;
+    use common::voyage_run::replan::Effect;
+    deep(|| async {
+        let mut r = Replay::waits_for_a_yes().await;
+        let live = crate::passes::voyage_run_live::Live::new(&r.state);
+        let v = json!({
+            "id": "v1", "title": "Gift notes", "state": "running",
+            "owner": ANA, "owner_name": "Ana Moreau", "settings": {},
+            "created_at": "2026-12-07T14:02:11Z",
+            "milestones": [{"id": "m1", "n": 1, "title": "Show the note",
+                "end_check": {"kind": "requests_staging"}}],
+            "items": [{"id": "a", "n": "1.1", "key": "SHOP-42", "milestone_id": "m1",
+                "title": "Show the gift note", "repo": "fernway/shop", "order": 1,
+                "state": "ready", "run_id": r.run}],
+        });
+        let v: common::voyage::Voyage = serde_json::from_value(v).unwrap();
+        let before = r.aws.store.sent().len();
+        let asks = Effect::NewApproach {
+            item_id: "a".into(),
+            note: "Show it above the price".into(),
+        };
+        live.effect(TEAM, &v, &asks).await.unwrap();
+        drop(live);
+        let sent = r.aws.store.sent().split_off(before);
+        let Ok(WorkerMessage::Ticket(mut again)) = serde_json::from_str(&sent[0]) else {
+            panic!("not the ticket: {sent:?}")
+        };
+        assert_eq!(again.resume_from, None);
+        // What this replay's tickets name, as the run's record may not.
+        let named = r.ticket(None);
+        (again.repo_owner, again.repo_name) = (named.repo_owner, named.repo_name);
+        let retried = [("status", text("retried"))];
+        r.tables().set_run(TEAM, &r.run, &retried).await.unwrap();
+        r.run = again.new_run_id.clone().unwrap();
+        let plans = r.plans();
+        r.step(again).await;
+        assert!(r.plans() > plans, "it planned nothing\n{}", r.story());
+        let asked = r.planner_asked();
+        assert!(asked.contains("Show it above the price"), "{asked}");
+        r.asks_for_a_yes();
+    });
+}
+
 /// One read of the approved plan that fails doesn't make it gone.
 #[test]
 fn a_plan_that_cannot_be_read_once_is_still_the_approved_one() {

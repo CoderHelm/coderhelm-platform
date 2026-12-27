@@ -80,6 +80,9 @@ impl<'a> Live<'a> {
         ));
         if !keep_plan {
             msg.resume_from = None;
+            let at = chrono::Utc::now().to_rfc3339();
+            let told = common::ticket_comments::told("voyage-direction", "", direction, &at);
+            msg.answers.push(told);
         }
         if keep_plan {
             msg.route_override = Some("cloud".into());

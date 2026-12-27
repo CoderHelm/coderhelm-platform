@@ -317,6 +317,20 @@ async fn a_message_to_a_run_whose_plan_waits_for_a_yes_makes_a_new_plan() {
     assert_eq!(w.field(RUN, "status").await, "retried");
 }
 
+/// So does one to a run that stopped before it had a plan.
+#[tokio::test]
+async fn a_message_to_a_run_that_stopped_while_planning_reaches_the_planner() {
+    let w = World::with_run(&[("status", json!("failed")), ("current_pass", json!("plan"))]).await;
+    w.say("member", SAID).await.unwrap();
+    let sent = w.sent();
+    let [common::messages::WorkerMessage::Ticket(ticket)] = &sent[..] else {
+        panic!("not a ticket: {sent:?}")
+    };
+    assert_eq!(ticket.resume_from, None);
+    let read = common::run_questions::answers_note(&ticket.answers);
+    assert!(read.contains(SAID), "{read}");
+}
+
 #[tokio::test]
 async fn a_viewer_is_refused_and_nothing_is_kept_or_logged() {
     let w = World::with_run(&[("status", json!("running"))]).await;

@@ -29,6 +29,7 @@
 use crate::agent::provider::ModelProvider;
 use crate::models::{JiraCommentMessage, TokenUsage, WorkerMessage};
 use crate::passes::attr_s;
+use crate::passes::comes_back::NotKept;
 use crate::WorkerState;
 use common::ticket_comments as tc;
 use common::ticket_state::{self, Intent, Note};
@@ -543,10 +544,19 @@ async fn read_again_later(
     }
 }
 
+/// What the comment is for couldn't be read, or it couldn't be kept: the
+/// queue delivers it again.
+fn comes_again(why: String) -> NotKept {
+    NotKept::new(format!("a ticket comment wasn't handled ({why})"))
+}
+
 /// A comment that is sent again is read minutes later: it is for the
 /// ticket's newest run as that one is now, as a comment written now would
 /// be. `false` when that run reads it by itself.
-async fn as_written_now(state: &WorkerState, msg: &mut JiraCommentMessage) -> Result<bool, String> {
+async fn as_written_now(
+    state: &WorkerState,
+    msg: &mut JiraCommentMessage,
+) -> Result<bool, NotKept> {
     let Some(WorkerMessage::Ticket(start)) = msg.action.as_deref_mut() else {
         return Ok(true);
     };
@@ -561,7 +571,8 @@ async fn as_written_now(state: &WorkerState, msg: &mut JiraCommentMessage) -> Re
     };
     let ticket = (msg.team_id.as_str(), msg.ticket_id.as_str());
     let table = &state.config.runs_table_name;
-    let newest = common::run_wake::newest_in(&state.dynamo, table, ticket, &repo).await?;
+    let newest = common::run_wake::newest_in(&state.dynamo, table, ticket, &repo).await;
+    let newest = newest.map_err(comes_again)?;
     let Some(run) = newest else {
         return Ok(true);
     };
@@ -598,7 +609,8 @@ async fn as_written_now(state: &WorkerState, msg: &mut JiraCommentMessage) -> Re
             client: &state.dynamo,
             table: &state.config.settings_table_name,
         };
-        let new = tc::Store::record(&store, &msg.team_id, &comment).await?;
+        let new = tc::Store::record(&store, &msg.team_id, &comment).await;
+        let new = new.map_err(comes_again)?;
         if working && new {
             let note = tc::received_note(&comment, tc::Ack::None);
             super::add_progress_note(state, &msg.team_id, &msg.run_id, &note).await;
@@ -659,7 +671,8 @@ pub async fn run(
     .await?;
     let mut usage = TokenUsage::default();
     let kind = action_kind(msg.action.as_deref());
-    let plan_waits = kind == ActionKind::Run && waits_for_plan_yes(state, &msg).await?;
+    let plan_waits =
+        kind == ActionKind::Run && waits_for_plan_yes(state, &msg).await.map_err(comes_again)?;
     let as_it_came = serde_json::to_value(&msg)?;
     if plan_waits {
         msg.waiting_for = PLAN_WAITS.to_string();
