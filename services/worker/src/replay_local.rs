@@ -3903,6 +3903,45 @@ fn finished_work_given_back_unchanged_is_not_coded_again() {
     });
 }
 
+/// A run across two repositories waited too long, and its person pressed
+/// Retry: the cloud goes on from the work the machine had sent, in both.
+#[test]
+fn a_run_that_waited_too_long_goes_on_in_both_repositories() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let (r, landing) = two_repositories_done().await;
+        let t = r.tables();
+        t.release(TEAM, &r.run, "device:mbp", landing.epoch, &[])
+            .await
+            .unwrap();
+        t.delete_work(TEAM, ANA, &r.run).await.unwrap();
+        let sets = [
+            ("local_checkpoint", text(&landing.upload_key)),
+            ("local_landing", text("")),
+            ("local_state", text("awaiting_start")),
+        ];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        let asked = common::local_runs::TickMessage {
+            team_id: TEAM.into(),
+            run_id: r.run.clone(),
+            round: 1,
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::OverrideCloud.as_str().into(),
+                epoch: Some(landing.epoch),
+            },
+        };
+        tick::run(&r.state, asked).await.unwrap();
+        let story = r.whole_story();
+        let branch = mail_branch(&r).await;
+        assert_eq!(mail_file(&r, &branch).as_deref(), Some(NOTED), "{story}");
+        for repo in ["shop", "mail"] {
+            let pass = at_in(&r, repo).await.map(|(pass, _)| pass);
+            assert_eq!(pass.as_deref(), Some("implement_started"), "{repo} {story}");
+        }
+        assert_eq!(r.row()["executor"], json!("cloud"), "{story}");
+    });
+}
+
 /// The branch of the run in the other of its two repositories, and the file
 /// both rounds change there.
 async fn mail_branch(r: &Replay) -> String {

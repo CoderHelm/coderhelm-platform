@@ -2234,6 +2234,9 @@ pub async fn run_start(
         Ok(s) => s,
         Err(e) => return unavailable("Person settings not read", e),
     };
+    if rec.round_over(&w) {
+        return conflict("This run ended. Retry goes on with it.");
+    }
     let waiting = rec.state == Some(LocalState::AwaitingStart)
         || (matches!(w.state.as_str(), "queued" | "offered") && settings.ask_before_start);
     if !waiting || w.state == "claimed" {
@@ -2248,7 +2251,12 @@ pub async fn run_start(
     } else {
         "queued"
     };
-    if let Err(e) = t.set_run(&team, &run_id, &[("local_state", s(next))]).await {
+    // Its machine has as long as any to take it, from now.
+    let sets = [
+        ("local_state", s(next)),
+        ("updated_at", s(&chrono::Utc::now().to_rfc3339())),
+    ];
+    if let Err(e) = t.set_run(&team, &run_id, &sets).await {
         return unavailable("Run not updated", e);
     }
     t.audit(

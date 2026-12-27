@@ -121,6 +121,9 @@ pub const PERSON_WAIT_SECS: i64 = 72 * 3600;
 /// The field of [`RunRecord::wait_ended`].
 pub const WAIT_ENDED: &str = "local_wait_ended";
 
+/// The field of [`RunRecord::interrupted_at`].
+pub const INTERRUPTED_AT: &str = "local_interrupted_at";
+
 /// What a run on a person's machine waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wait {
@@ -1025,16 +1028,18 @@ impl Tables {
             Some(st @ (LocalState::Queued | LocalState::WaitingForMachine)) => q
                 .update_expression(
                     "SET executor = :x, route_reason = :r, local_state = :st, \
-                     local_landing = :none, local_landing_built = :none REMOVE #given",
+                     local_landing = :none, local_landing_built = :none \
+                     REMOVE #given, local_wait_ended",
                 )
                 .expression_attribute_values(":st", s(state_str(st))),
             Some(st) => q
                 .update_expression(
-                    "SET executor = :x, route_reason = :r, local_state = :st REMOVE #given",
+                    "SET executor = :x, route_reason = :r, local_state = :st \
+                     REMOVE #given, local_wait_ended",
                 )
                 .expression_attribute_values(":st", s(state_str(st))),
             None => q.update_expression(
-                "SET executor = :x, route_reason = :r REMOVE local_state, #given",
+                "SET executor = :x, route_reason = :r REMOVE local_state, #given, local_wait_ended",
             ),
         };
         match q.send().await {
@@ -1529,7 +1534,9 @@ impl Tables {
         sets: &[(&str, AttributeValue)],
     ) -> Result<Write, String> {
         let (more, names, values) = set_parts(sets);
-        let mut expr = "SET lease_holder = :h, lease_until = :u ADD lease_epoch :one".to_string();
+        let mut expr =
+            "SET lease_holder = :h, lease_until = :u ADD lease_epoch :one REMOVE local_wait_ended"
+                .to_string();
         if !sets.is_empty() {
             expr = expr.replacen(
                 "SET ",
@@ -2144,9 +2151,14 @@ pub struct RunRecord {
     pub person_name: String,
     pub machine_name: String,
     pub fallback_at: i64,
-    /// The stuck-run sweep ended it because nobody did what it waited for
-    /// (`local_wait_ended`): Retry goes on with it.
-    pub wait_ended: bool,
+    /// When the stuck-run sweep ended it because nobody did what it waited
+    /// for (`local_wait_ended`, empty otherwise): Retry goes on with it.
+    /// Whatever else goes on with the run takes it away.
+    pub wait_ended: String,
+    /// Since when the round waits for its person, who interrupted it at the
+    /// machine (Unix seconds); 0 while it works.
+    pub interrupted_at: i64,
+    pub updated_at: String,
     pub resets_at: String,
     /// How the last round ended on the machine (`local_end_code`, the
     /// runner's stable code, as `R-CLAUDE-SIGNED-OUT`), for the run page.
@@ -2230,10 +2242,34 @@ impl RunRecord {
     /// machine sent before, which only the cloud goes on from. A round on an
     /// open pull request starts from that in both places.
     pub fn work_waits(&self) -> bool {
-        use RoundKind::{CiFix, Conflict, HumanReview, ReviewFix};
+        use RoundKind::{CiFix, Conflict, HumanReview, Plan, ReviewFix};
         self.state == Some(LocalState::AwaitingStart)
             && !self.checkpoint.is_empty()
-            && !matches!(self.kind, ReviewFix | HumanReview | CiFix | Conflict)
+            && !matches!(self.kind, Plan | ReviewFix | HumanReview | CiFix | Conflict)
+    }
+
+    /// Whether the run ended with the round `w` in it, so no machine may
+    /// begin it. A review or a red check brings a run back that ended: a
+    /// round made since then is a new one.
+    pub fn round_over(&self, w: &Work) -> bool {
+        use crate::run_status::{ended_by_person, FAILED, RETRIED};
+        let made_before = |at: &str| {
+            let time = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
+            match (time(&w.created_at), time(at)) {
+                (Some(made), Some(at)) => made <= at,
+                _ => true,
+            }
+        };
+        ended_by_person(&self.status)
+            || !self.wait_ended.is_empty() && made_before(&self.wait_ended)
+            || self.status == FAILED && !w.follow_up
+            || self.status == RETRIED && (!w.follow_up || made_before(&self.updated_at))
+    }
+
+    /// Whether its person left the round interrupted as long as a run waits
+    /// for them.
+    pub fn interrupted_too_long(&self, now: i64) -> bool {
+        self.interrupted_at > 0 && now - self.interrupted_at >= PERSON_WAIT_SECS
     }
 
     /// "Team work": Security fix for ..., routed by ...", for team work.
@@ -2286,7 +2322,9 @@ impl RunRecord {
             person_name: gs(i, "runner_person_name"),
             machine_name: gs(i, "runner_machine"),
             fallback_at: gn(i, "local_fallback_at"),
-            wait_ended: !gs(i, WAIT_ENDED).is_empty(),
+            wait_ended: gs(i, WAIT_ENDED),
+            interrupted_at: gn(i, INTERRUPTED_AT),
+            updated_at: gs(i, "updated_at"),
             resets_at: gs(i, "local_resets_at"),
             end_code: gs(i, "local_end_code"),
             trust: gs(i, "local_trust"),
@@ -2464,6 +2502,19 @@ mod run_rows {
         }
     }
 
+    /// A plan that was interrupted begins again, also in the cloud.
+    #[test]
+    fn a_plan_leaves_no_work_to_go_on_from() {
+        for (kind, waits) in [("initial", true), ("plan", false), ("ci_fix", false)] {
+            let r = RunRecord::from_item(&row(&[
+                ("local_state", "awaiting_start"),
+                ("local_checkpoint", "k"),
+                ("local_round_kind", kind),
+            ]));
+            assert_eq!(r.work_waits(), waits, "{kind}");
+        }
+    }
+
     /// The sweep ends what waits for a person, after the same time.
     #[test]
     fn the_sweep_waits_for_a_person_as_long() {
@@ -2483,6 +2534,8 @@ mod run_rows {
             "This run waited 3 days for someone to start it again on its machine or in the cloud, and nobody did. Nothing was removed: the work it sent from the machine is kept, and Retry goes on from it in CoderHelm's cloud.",
             "This run waited 3 days for someone to keep or drop its files, and nobody did. Nothing was removed: its work is kept, and Retry asks about the files again.",
             "This run waited 3 days for someone to start it again on its machine or in the cloud, and nobody did. It had sent no work from the machine yet, and Retry goes on in CoderHelm's cloud.",
+            "This run waited 3 days for someone to start it again on its machine or in the cloud, and nobody did. It was still planning, and Retry plans it in CoderHelm's cloud.",
+            "This run waited 3 days for its machine to take it, and it never did. It had sent no work from the machine yet, and Retry goes on in CoderHelm's cloud.",
         ] {
             let kind = crate::run_recovery::classify(said).kind;
             assert!(!kind.resumable(), "{kind:?}: {said}");

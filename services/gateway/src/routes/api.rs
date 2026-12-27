@@ -3065,7 +3065,7 @@ pub async fn retry_run(
     }
     // It ended because nobody did what it waited for: the same run goes on,
     // with the work its machine sent.
-    if common::local_runs::store::RunRecord::from_item(item).wait_ended {
+    if waited_too_long(item, status)? {
         if let Some((theirs, why)) = beside(&state, &claims, &run_id, item).await? {
             return Err(NotStarted::because(why).see(theirs));
         }
@@ -3257,6 +3257,31 @@ async fn beside(
         })
 }
 
+/// Whether Retry goes on with this run because it ended while it waited for
+/// somebody. Not once it moved on (another run took its place, the cloud has
+/// it, or the round on its pull request was done since), and a round on a pull
+/// request that is closed has nowhere to go.
+fn waited_too_long(item: &run_search::Item, status: &str) -> Result<bool, NotStarted> {
+    use common::local_runs::api::machines::Executor;
+    use common::run_status::{COMPLETED, FAILED};
+    let rec = common::local_runs::store::RunRecord::from_item(item);
+    let unfinished = match status {
+        FAILED => true,
+        COMPLETED => common::run_round::Incomplete::from_item(item).is_some(),
+        _ => false,
+    };
+    if rec.wait_ended.is_empty() || rec.executor != Executor::Local || !unfinished {
+        return Ok(false);
+    }
+    let over = item.get("pr_outcome").and_then(|v| v.as_s().ok());
+    match over.filter(|o| !o.is_empty()) {
+        None => Ok(true),
+        Some(how) => Err(NotStarted::because(format!(
+            "This run's pull request was {how}, so what it waited for is over. Start over begins the ticket again."
+        ))),
+    }
+}
+
 /// Puts a run back that ended because nobody did what it waited for: held
 /// files are asked about again, and an interrupted round goes on in the cloud
 /// from the work its machine sent. The write finds the run as it was read, so
@@ -3277,7 +3302,8 @@ async fn retry_wait(
         .key("team_id", attr_s(&claims.team_id))
         .key("run_id", attr_s(run_id))
         .condition_expression(format!(
-            "#s = :from AND attribute_exists(local_wait_ended) AND {NOT_TAKEN}"
+            "#s = :from AND attribute_exists(local_wait_ended) \
+             AND attribute_not_exists(pr_outcome) AND {NOT_TAKEN}"
         ))
         .update_expression(
             "SET #s = :s, status_run_id = :sri, updated_at = :t \
