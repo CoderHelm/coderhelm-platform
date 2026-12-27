@@ -559,10 +559,19 @@ pub fn origin_of(
     serde_json::from_str(item.get(FIELD_ORIGIN)?.as_s().ok()?).ok()
 }
 
-/// The page that lists the runs. Text on GitHub carries no run's id
-/// (`crate::outbound_text`), so a run is found from here.
+/// The page that lists the runs: the dashboard's first page.
 pub fn runs_url() -> String {
-    format!("{}/runs", crate::public_urls::app_url_from_env())
+    format!("{}/", crate::public_urls::app_url_from_env())
+}
+
+/// How an issue's run that waits for a person is found, for text on GitHub,
+/// which carries no run's id (`crate::outbound_text`). The words in quotes
+/// are the ones the list shows.
+pub fn find_the_issues_run() -> String {
+    format!(
+        "open [Runs]({}) and pick the one with this issue's name, marked \"Needs your answer\"",
+        runs_url()
+    )
 }
 
 pub fn run_url(run_id: &str) -> String {

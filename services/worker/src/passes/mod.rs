@@ -25,8 +25,10 @@ const _: () = assert!(MIN_TIME_FOR_IMPLEMENT_SECS >= 150 + 120 + 180);
 /// The pass the checks on the open pull request run under.
 pub(crate) const PASS_CHECKS: &str = "review";
 /// The run field that says its plan was made after a yes to another one: it
-/// waits for a yes of its own.
+/// waits for a yes of its own. [`YES_WAS_HERE`] when the yes came with this
+/// run, else it was to a plan of an earlier run.
 const PLAN_UNSEEN: &str = "plan_unseen";
+const YES_WAS_HERE: &str = "this_run";
 
 /// Other repos of the same owner that an agent tried to read or edit, by the
 /// paths it passed (`owner/other-repo/path/to/file`): a sign the ticket's
@@ -2690,6 +2692,9 @@ async fn run_passes(
     usage: &mut TokenUsage,
     start: &std::time::Instant,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Read before the answers of the ticket's earlier runs are added below.
+    let yes_here = common::foryou::plan_approved(&msg.answers);
+    let yes_here = *msg.plan_yes.get_or_insert(yes_here);
     // Resolve installation_id: if 0 (e.g. Jira-sourced tickets), look it up from team META
     if msg.installation_id == 0 {
         msg.installation_id = lookup_team_installation_id(state, &msg.team_id).await?;
@@ -3584,25 +3589,41 @@ async fn run_passes(
         .resume_from
         .clone()
         .filter(|r| !same_run && !r.is_empty() && r != run_id);
-    let own_plan = if same_run {
+    let mut own_plan = if same_run {
         load_run_plan(state, msg, run_id).await
-    } else if let Some(prev) = &retried_from {
+    } else {
+        None
+    };
+    // Approved, and this run has no plan of its own yet. Its first step may
+    // have ended before it took the approved one up: a later step does then.
+    let approved = own_plan.is_none() && common::foryou::plan_approved(&msg.answers);
+    let marked = if same_run && approved {
+        local_run::land::read_text(state, &msg.team_id, run_id, PLAN_UNSEEN).await?
+    } else {
+        String::new()
+    };
+    let takes_up = if same_run {
+        let from = msg.resume_from.clone();
+        from.filter(|r| approved && marked.is_empty() && !r.is_empty() && r != run_id)
+    } else {
+        retried_from.clone()
+    };
+    if let Some(prev) = &takes_up {
         let taken = load_run_plan(state, msg, prev).await;
         if let Some(p) = &taken {
             plan::mark_plan_run(state, msg, run_id).await;
             save_run_triage(state, msg, run_id, &p.triage, &p.used_mcp_ids, false).await;
             info!(run_id, retried = %prev, "Retry: taking up the earlier run's plan");
         }
-        taken
-    } else {
-        None
-    };
+        own_plan = taken;
+    }
     let resumed_plan = own_plan.is_some();
     // Approved, but that plan isn't there: what this run plans now is a plan
     // nobody has seen. Kept on the run, whose plan may come from a machine
     // or a later step.
-    if !same_run && !resumed_plan && common::foryou::plan_approved(&msg.answers) {
-        let sets = [(PLAN_UNSEEN, attr_s("1"))];
+    if approved && !resumed_plan && marked.is_empty() {
+        let whose = if yes_here { YES_WAS_HERE } else { "earlier" };
+        let sets = [(PLAN_UNSEEN, attr_s(whose))];
         let tables = local_run::tables(state);
         tables.set_run(&msg.team_id, run_id, &sets).await?;
     }
@@ -5198,10 +5219,13 @@ async fn run_passes(
     // An approval is for the plan the person saw, never for a new one:
     // that one waits also when the ticket's plan was approved once.
     let approved = common::foryou::plan_approved(&msg.answers);
-    let unseen = approved
-        && !local_run::land::read_text(state, &msg.team_id, run_id, PLAN_UNSEEN)
-            .await?
-            .is_empty();
+    let marked = if approved {
+        local_run::land::read_text(state, &msg.team_id, run_id, PLAN_UNSEEN).await?
+    } else {
+        String::new()
+    };
+    let unseen = !marked.is_empty();
+    let gone = marked == YES_WAS_HERE;
     let approved = approved && !unseen;
     let given = common::foryou::read_given(
         &state.dynamo,
@@ -5212,7 +5236,7 @@ async fn run_passes(
     .await
     .filter(|g| g.plan_first && (unseen || g.approved_at == 0));
     let voyage_owner = if given.is_none() && !approved {
-        voyage_run_live::plan_hold(state, msg, run_id, &plan_result).await
+        voyage_run_live::plan_hold(state, msg, run_id, &plan_result, unseen).await
     } else {
         None
     };
@@ -5220,7 +5244,9 @@ async fn run_passes(
     let hold_for = given
         .as_ref()
         .map(|g| g.owner_name.clone())
-        .or(voyage_owner);
+        .or(voyage_owner)
+        // Nobody left to name: the question is asked all the same.
+        .or(unseen.then(String::new));
     if let Some(owner_name) = hold_for {
         if approved {
             if let Some(mut given) = given {
@@ -5273,37 +5299,37 @@ async fn run_passes(
             )
             .await;
             let mut questions = stop_judge::questions_for(&judged, &[]);
-            if let Some(q) = questions.first_mut().filter(|_| unseen) {
+            if let Some(q) = questions.first_mut().filter(|_| gone) {
                 q.why = common::foryou::PLAN_GONE.to_string();
             }
-            let list_md =
-                stop_judge::stop_text(&judged, &common::run_questions::markdown(&questions));
-            let list_plain =
-                stop_judge::stop_text(&judged, &common::run_questions::plain(&questions));
-            let why = if unseen {
+            // A comment shows a few lines only: the question and where to
+            // answer it. The plan and the rest are on the run's page.
+            let asked = match questions.first() {
+                Some(q) => q.question.clone(),
+                None => stop_judge::stop_text(&judged, common::foryou::PLAN_QUESTION),
+            };
+            let why = if gone {
                 format!("{}\n\n", common::foryou::PLAN_GONE)
             } else {
                 String::new()
             };
             let page = common::start_work::run_url(run_id);
-            let runs = common::start_work::runs_url();
+            let find = common::start_work::find_the_issues_run();
             let github_comment = format!(
-                "**Plan ready for your OK**\n\n{why}{list_md}\n\nApprove it on the run's page in \
-                 CoderHelm (open it from [Runs]({runs})), and I'll start coding."
+                "**Plan ready for your OK**\n\n{why}{asked}\n\nApprove it on the run's page in \
+                 CoderHelm, and I'll start coding: {find}."
             );
             let jira_comment = format!(
-                "{why}{list_plain}\n\nApprove it on the run page, and I'll start coding: {page}"
+                "{why}{asked}\n\nApprove it on the run page, and I'll start coding: {page}"
             );
-            if unseen {
-                let gone = common::foryou::PLAN_GONE;
-                add_progress_note(state, &msg.team_id, run_id, gone).await;
+            if gone {
+                let line = common::foryou::PLAN_GONE;
+                add_progress_note(state, &msg.team_id, run_id, line).await;
             }
-            // The same question was asked before: a new plan is told anew.
-            let about = match unseen {
-                true => format!("plan_again:{run_id}"),
-                false => String::new(),
-            };
-            ask_on_ticket_keyed(
+            // Each run's plan is its own question, whatever was asked about
+            // the ticket's earlier plans.
+            let about = format!("plan:{run_id}");
+            let unheard = ask_on_ticket_keyed(
                 state,
                 msg,
                 run_id,
@@ -5316,6 +5342,9 @@ async fn run_passes(
                 &judged,
             )
             .await;
+            if unheard {
+                say_plan_is_ready(state, msg, run_id, &github).await;
+            }
             let wait = WaitingOn::answer_or(
                 &questions,
                 None,
@@ -14661,12 +14690,50 @@ async fn ask_on_ticket(
         "",
         judged,
     )
-    .await
+    .await;
+}
+
+/// Says in a comment of its own that a plan waits for a yes: a tracker tells
+/// nobody when an earlier comment is rewritten or left as it is. Best effort.
+async fn say_plan_is_ready(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+) {
+    use crate::passes::conversation;
+    let replier = conversation::Replier::new(state, &msg.team_id);
+    let facts = common::reply_compose::Facts::default().as_written();
+    let on_github = matches!(msg.source, TicketSource::Github);
+    let at = if on_github {
+        common::start_work::find_the_issues_run()
+    } else {
+        common::start_work::run_url(run_id)
+    };
+    let line = format!("The plan is ready for your OK on the run's page: {at}");
+    let say = common::conversation::Say::reply_all(&format!("plan-ready-{run_id}"), line);
+    let said = if on_github {
+        let (owner, name) = (&msg.repo_owner, &msg.repo_name);
+        let number = msg.issue_number;
+        conversation::reply_github(&replier, github, owner, name, number, say, &facts)
+            .await
+            .map(|_| ())
+    } else {
+        let title = "Plan ready for your OK";
+        conversation::reply_jira(&replier, &msg.ticket_id, say, &facts, "info", title)
+            .await
+            .map(|_| ())
+    };
+    if let Err(e) = said {
+        warn!(run_id, error = %e, "Could not say on the ticket that the new plan is ready");
+    }
 }
 
 /// [`ask_on_ticket`], for a notice about `key` (a decision key, or empty):
 /// one already posted with the same text, or about the same key and not
-/// decided since, is linked instead of posted again.
+/// decided since, is linked instead of posted again. `true` when the
+/// ticket got no new comment for it: CoderHelm's earlier one was rewritten, or
+/// already said the same.
 #[allow(clippy::too_many_arguments)]
 async fn ask_on_ticket_keyed(
     state: &WorkerState,
@@ -14679,7 +14746,7 @@ async fn ask_on_ticket_keyed(
     jira_title: &str,
     key: &str,
     judged: &stop_judge::Judged,
-) {
+) -> bool {
     stop_judge::keep_ask_deadline(state, &msg.team_id, run_id, judged).await;
     let text_hash = common::sha256_hex(&[
         &questions
@@ -14714,10 +14781,11 @@ async fn ask_on_ticket_keyed(
         .await;
         let url = (!earlier.url.is_empty()).then(|| earlier.url.clone());
         record_questions(state, &msg.team_id, run_id, questions, url, judged).await;
-        return;
+        return false;
     }
     let mut comment_url = None;
     let mut posted = false;
+    let mut unheard = false;
     if matches!(msg.source, TicketSource::Github) && msg.issue_number > 0 {
         match crate::passes::conversation::github(
             github,
@@ -14730,6 +14798,7 @@ async fn ask_on_ticket_keyed(
         {
             Ok(c) => {
                 posted = true;
+                unheard = c["spoke"] != "posted";
                 comment_url = c["html_url"]
                     .as_str()
                     .filter(|u| !u.is_empty())
@@ -14747,10 +14816,10 @@ async fn ask_on_ticket_keyed(
             jira_title,
         )
         .await
-        .map(|(_, link)| link)
         {
-            Ok(link) => {
+            Ok((spoke, link)) => {
                 posted = true;
+                unheard = !matches!(spoke, common::conversation::Spoke::Posted(_));
                 comment_url = link
             }
             Err(e) => warn!(run_id, error = %e, "Could not post the run's questions on the ticket"),
@@ -14772,6 +14841,7 @@ async fn ask_on_ticket_keyed(
         .await;
     }
     record_questions(state, &msg.team_id, run_id, questions, comment_url, judged).await;
+    unheard
 }
 
 /// What a run asks when it wrote no change and the ticket names no other

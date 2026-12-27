@@ -1009,11 +1009,13 @@ pub(crate) async fn item_of_run(
 
 /// A planned run of a voyage item: whether its plan waits for a person's yes
 /// (`voyage_run::plan_written`). `Some(name)`: hold the run for that person.
+/// `unseen`: the yes that is there was to another plan, so it asks anyway.
 pub(crate) async fn plan_hold(
     state: &WorkerState,
     msg: &crate::models::TicketMessage,
     run_id: &str,
     plan: &crate::passes::plan::PlanResult,
+    unseen: bool,
 ) -> Option<String> {
     let (voyage_id, item_id) = item_of_run(state, msg).await?;
     let live = Live::new(state);
@@ -1030,7 +1032,8 @@ pub(crate) async fn plan_hold(
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
     let shape = common::voyage_run::gates::PlanShape::of(&repo, tasks.len() as u32, &files);
     let force =
-        common::voyage_run::rows::take_force(&live.store, &msg.team_id, &voyage_id, &item_id).await;
+        common::voyage_run::rows::take_force(&live.store, &msg.team_id, &voyage_id, &item_id).await
+            || unseen;
     match super::voyage_run::plan_written(&live, &msg.team_id, &voyage_id, &item_id, &shape, force)
         .await
     {

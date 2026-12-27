@@ -490,6 +490,7 @@ async fn start_fix(
         first_attempt_ms: 0,
         resume_from: None,
         retry_of_run: false,
+        plan_yes: None,
         model_retries: 0,
         ticket_type: None,
         ticket_update_note: None,

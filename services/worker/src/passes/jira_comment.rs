@@ -24,7 +24,7 @@
 //!
 //! A run that waits for a yes to its plan gets it on the run page only: a
 //! comment that asks for a change to the plan starts the ticket again with
-//! it, and any other is told once where to approve ([`where_to_approve`]).
+//! it, and any other is told where to approve ([`where_to_approve`]).
 
 use crate::agent::provider::ModelProvider;
 use crate::models::{JiraCommentMessage, TokenUsage, WorkerMessage};
@@ -394,48 +394,109 @@ async fn waits_for_plan_yes(state: &WorkerState, msg: &JiraCommentMessage) -> Re
 }
 
 /// Whether a comment on such a run is told where to approve: it isn't work
-/// for the plan, nor only a word on how things stand.
+/// for the plan, nor only a word on how things stand. One the model couldn't
+/// read is told too.
 fn told_where(intent: Option<Intent>, act: Act) -> bool {
-    act == Act::Nothing && matches!(intent, Some(Intent::Other | Intent::Question))
+    act == Act::Nothing && matches!(intent, None | Some(Intent::Other | Intent::Question))
 }
 
-/// Says on the ticket, once, where the plan is approved.
+/// When a run's ticket was last told where its plan is approved.
+const TOLD_WHERE_AT: &str = "told_where_at";
+/// How long that answer stands for the comments that follow it.
+const TOLD_FOR_SECS: i64 = 3600;
+
+/// Takes the answer for this comment: `None` when the ticket was told a
+/// short while ago. The time it is kept under names the answer.
+async fn take_the_answer(state: &WorkerState, msg: &JiraCommentMessage) -> Option<i64> {
+    use aws_sdk_dynamodb::types::AttributeValue::N;
+    let now = chrono::Utc::now().timestamp();
+    let took = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(&msg.run_id))
+        .update_expression("SET #at = :now")
+        .condition_expression(
+            "attribute_exists(run_id) AND (attribute_not_exists(#at) OR #at < :old)",
+        )
+        .expression_attribute_names("#at", TOLD_WHERE_AT)
+        .expression_attribute_values(":now", N(now.to_string()))
+        .expression_attribute_values(":old", N((now - TOLD_FOR_SECS).to_string()))
+        .send()
+        .await;
+    match took {
+        Ok(_) => Some(now),
+        Err(e) => {
+            info!(ticket_id = %msg.ticket_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Not told again where the plan is approved");
+            None
+        }
+    }
+}
+
+/// The answer wasn't written: the next comment gets it.
+async fn give_the_answer_back(state: &WorkerState, msg: &JiraCommentMessage, at: i64) {
+    use aws_sdk_dynamodb::types::AttributeValue::N;
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(&msg.run_id))
+        .update_expression("REMOVE #at")
+        .condition_expression("#at = :at")
+        .expression_attribute_names("#at", TOLD_WHERE_AT)
+        .expression_attribute_values(":at", N(at.to_string()))
+        .send()
+        .await;
+}
+
+/// Answers a comment on the ticket with where the plan is approved, in a
+/// comment of its own. Comments in the hour after it get no second one.
 async fn where_to_approve(state: &WorkerState, msg: &JiraCommentMessage) {
-    use common::conversation::Say;
     let Some(WorkerMessage::Ticket(t)) = msg.action.as_deref() else {
         return;
     };
-    let slot = format!("approve-plan-{}", msg.run_id);
-    let said = if matches!(t.source, crate::models::TicketSource::Github) {
-        let runs = common::start_work::runs_url();
-        let line = format!(
-            "The plan is approved on the run's page in CoderHelm: open it from [Runs]({runs}). \
-             Coding starts from there."
-        );
-        let say = Say::note(&slot, line);
+    let Some(at) = take_the_answer(state, msg).await else {
+        return;
+    };
+    let replier = super::conversation::Replier::new(state, &msg.team_id);
+    let facts = common::reply_compose::Facts::default().as_written();
+    let on_github = matches!(t.source, crate::models::TicketSource::Github);
+    let page = if on_github {
+        common::start_work::find_the_issues_run()
+    } else {
+        common::start_work::run_url(&msg.run_id)
+    };
+    let line = format!(
+        "The plan is approved on the run's page in CoderHelm, and coding starts from there. To \
+         change it, say here what should be different. To approve it: {page}"
+    );
+    let slot = format!("approve-plan-{}-{at}", msg.run_id);
+    let say = common::conversation::Say::reply_all(&slot, line);
+    let said = if on_github {
         let secrets = &state.secrets;
         let (id, key) = (&secrets.github_app_id, &secrets.github_private_key);
         match crate::clients::github::GitHubClient::new(id, key, msg.installation_id, &state.http) {
             Ok(gh) => {
-                let (owner, name) = (&t.repo_owner, &t.repo_name);
-                let said = super::conversation::github(&gh, owner, name, t.issue_number, say);
-                said.await.map(|_| ()).map_err(|e| e.to_string())
+                let (owner, name, number) = (&t.repo_owner, &t.repo_name, t.issue_number);
+                super::conversation::reply_github(&replier, &gh, owner, name, number, say, &facts)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
             }
             Err(e) => Err(e.to_string()),
         }
     } else {
-        let page = common::start_work::run_url(&msg.run_id);
-        let line =
-            format!("The plan is approved on the run page: {page} Coding starts from there.");
-        let (team, key) = (&msg.team_id, &msg.ticket_id);
         let title = "Approve the plan on the run page";
-        super::conversation::jira(state, team, key, Say::note(&slot, line), "info", title)
+        super::conversation::reply_jira(&replier, &msg.ticket_id, say, &facts, "info", title)
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
     };
     if let Err(e) = said {
         warn!(ticket_id = %msg.ticket_id, error = %e, "Could not say where the plan is approved");
+        give_the_answer_back(state, msg, at).await;
     }
 }
 
@@ -707,5 +768,15 @@ mod direction_tests {
             decide_waiting(Some(Intent::Other), false, ActionKind::Run),
             Act::Nothing
         );
+    }
+
+    /// A comment on a plan that waits for a yes is answered also when the
+    /// model couldn't read it, never one that only reports status.
+    #[test]
+    fn a_comment_nobody_could_read_is_told_where_to_approve() {
+        let told = |i| told_where(i, decide_waiting(i, false, ActionKind::Run));
+        assert!(told(None));
+        assert!(told(Some(Intent::Question)) && told(Some(Intent::Other)));
+        assert!(!told(Some(Intent::StatusOnly)) && !told(Some(Intent::NewRequirement)));
     }
 }
