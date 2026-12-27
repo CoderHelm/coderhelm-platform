@@ -297,7 +297,8 @@ async fn given_back(
         // but everything after the coding runs on what is there now.
         if rec.kind == RoundKind::Plan {
             // Nothing is planned yet, and the plan builds on their commits.
-            let kept = [(crate::passes::kept_work::FIELD, s(branch))];
+            use crate::passes::kept_work::{FIELD, HEAD};
+            let kept = [(FIELD, s(branch)), (HEAD, s(""))];
             t.set_run(team, run_id, &kept).await?;
         } else if !is_fix(rec.kind) {
             use crate::passes::steps;

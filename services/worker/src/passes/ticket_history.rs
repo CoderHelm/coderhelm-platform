@@ -47,8 +47,8 @@ pub struct PriorRun {
     /// (`common::merged_ticket`).
     pub after_merge: bool,
     /// The branches its work may be on, as its record names them: the one it
-    /// worked on, the one a person gave it back with, and the one its plan
-    /// named for a person who takes it over.
+    /// worked on, the one a person gave it back with, and, once a person had
+    /// it, the one its plan named for them.
     pub branches: Vec<String>,
     /// A person has the run now: they took it over.
     pub with_person: bool,
@@ -766,7 +766,13 @@ fn prior_run(item: &Item) -> PriorRun {
         branches: {
             use common::local_runs::given;
             let kept = super::kept_work::FIELD;
-            [kept, "local_branch", given::BRANCH, given::PLAN_BRANCH]
+            let mut fields = vec![kept, "local_branch", given::BRANCH];
+            // Every plan a machine is offered names one. When nobody took it
+            // over that is a free name, and work there is somebody else's.
+            if !s(item, "local_taken_over_by").is_empty() {
+                fields.push(given::PLAN_BRANCH);
+            }
+            fields
                 .iter()
                 .map(|k| s(item, k))
                 .filter(|b| !b.is_empty() && b != super::kept_work::NOTHING)

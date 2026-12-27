@@ -700,6 +700,29 @@ fn a_planning_run_given_back_is_planned_on_top_of_it() {
     t.ends();
 }
 
+/// Claude gave it back with nothing changed: no branch was made, and none is
+/// named once Claude closes.
+#[test]
+fn a_planning_run_claude_gave_back_unchanged_names_no_branch() {
+    let does = r#"r="$HOME"/.coderhelm/state/handed/r1.json
+b=$(sed -n 's/.*"base_sha": "\([^"]*\)".*/\1/p' "$r")
+sed -e 's/"given": false/"given": true/' -e "s/\"sent\": \"\"/\"sent\": \"$b\"/" "$r" > "$HOME/r"
+cat "$HOME/r" > "$r"
+"#;
+    let row = json!({"step": "plan", "takes_back": true});
+    let f = fern_listed("tk-plan-inside", does, json!({}), row);
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.shows("> Open Claude");
+    answer(&mut t, "\r");
+    let s = t.ends();
+    has(&s, "FERN-128 is back with CoderHelm.");
+    has(&s, "CoderHelm goes on planning.");
+    assert!(!s.text().contains("Your work is on"), "{}", s.text());
+    let r = f.record();
+    assert_eq!(r["sent"], r["base_sha"], "{r}");
+    assert_ne!(r["sent"], "", "{r}");
+}
+
 /// Hers already, without a copy: leaving it doesn't put it back with
 /// CoderHelm, and nothing says that it does.
 #[test]

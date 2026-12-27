@@ -261,10 +261,7 @@ pub(super) async fn page_says(
 /// its record alone: said before the person takes it over. `None` when it
 /// isn't being planned.
 pub(super) fn says_first(rec: &RunRecord, item: &Item) -> Option<Result<(), NoPush>> {
-    let planned = match waits(rec) {
-        true => plan_waits(item),
-        false => rec.kind == RoundKind::Plan || plan_waits(item),
-    };
+    let planned = plan_open(item) || (rec.kind == RoundKind::Plan && !waits(rec));
     planned.then(|| plan_says(item).map_or(Ok(()), Err))
 }
 
@@ -277,13 +274,15 @@ fn waits(rec: &RunRecord) -> bool {
     rec.state.is_some_and(|s| unclaimed.contains(&s))
 }
 
-fn plan_waits(item: &Item) -> bool {
-    text(item, "plan_state") == "waiting"
+/// The plan waits for a machine, or one had it: a plan that was interrupted
+/// waits for its person, and once more for the machine, as "running".
+fn plan_open(item: &Item) -> bool {
+    ["waiting", "running"].contains(&text(item, "plan_state"))
 }
 
 /// The plan is there and a coding round waits for a machine.
 pub(super) fn code_waits(rec: &RunRecord, item: &Item) -> bool {
-    waits(rec) && !plan_waits(item)
+    waits(rec) && !plan_open(item)
 }
 
 fn plan_says(item: &Item) -> Option<NoPush> {

@@ -1688,7 +1688,8 @@ pub fn can_go(api: &Api, dev: &str, h: &mut Handed) -> Result<(), Stuck> {
 
 /// What to say once it is back: who goes on, where, and the way back.
 pub fn closing(h: &Handed) -> String {
-    let went = !h.sent.is_empty() && !h.push_to.is_empty();
+    // Given back unchanged, `sent` is the commit it started from.
+    let went = !h.sent.is_empty() && h.sent != h.base_sha && !h.push_to.is_empty();
     let next = match (went, h.planning) {
         (true, true) => format!(
             "Your work is on {}. CoderHelm plans what is left on top of it.",

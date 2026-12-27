@@ -2140,9 +2140,23 @@ async fn a_planning_run_says_first_when_changes_cant_go_back() {
         (&Value::Null, &json!("implement")),
         "{r}"
     );
-    set(&o.state, o.run, "plan_state", "waiting").await;
-    assert_eq!(says().await["code"], "several_repositories");
-    assert_eq!(row().await["step"], "plan");
+    // A plan that waits is still one: for a machine, for its person after it
+    // was interrupted, and for the machine again once they press Start.
+    for (plan, state) in [
+        ("waiting", "offered"),
+        ("running", "awaiting_start"),
+        ("running", "queued"),
+        ("running", "offered"),
+    ] {
+        set(&o.state, o.run, "plan_state", plan).await;
+        set(&o.state, o.run, "local_state", state).await;
+        assert_eq!(
+            says().await["code"],
+            "several_repositories",
+            "{plan} {state}"
+        );
+        assert_eq!(row().await["step"], "plan", "{plan} {state}");
+    }
     set(&o.state, o.run, "local_state", "running").await;
     assert_eq!(o.take().await["no_push"]["code"], "several_repositories");
 }

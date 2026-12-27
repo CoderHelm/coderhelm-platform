@@ -28,6 +28,8 @@ pub(crate) const FIELD: &str = "kept_branch";
 /// branch can have this name). Without a value the run hasn't looked yet:
 /// its first step may have stopped before it could.
 pub(crate) const NOTHING: &str = "-";
+/// The branch's commit when a step last read it.
+pub(crate) const HEAD: &str = "kept_branch_head";
 /// Earlier runs looked at, newest first.
 const MAX_RUNS: usize = 10;
 /// The most files GitHub names in one comparison.
@@ -77,12 +79,9 @@ pub(crate) async fn find(
         return Ok(None);
     }
     let team = &msg.team_id;
-    let read = |run: &str| {
-        let run = run.to_string();
-        async move { super::local_run::land::read_text(state, team, &run, FIELD).await }
-    };
+    let read = |field| super::local_run::land::read_text(state, team, run_id, field);
     let known = match msg.same_run() {
-        true => read(run_id).await?,
+        true => read(FIELD).await?,
         false => String::new(),
     };
     if known == NOTHING {
@@ -92,15 +91,25 @@ pub(crate) async fn find(
         let branch = known;
         let (owner, name) = (&msg.repo_owner, &msg.repo_name);
         if super::recover::branch_missing(github, owner, name, &branch).await {
-            // Its pull request was merged and the branch deleted: the work is
-            // in the base branch, and what is left goes on from there.
+            // The commit it was at was merged into the run's base and the
+            // branch deleted: what is left goes on from there. Another pull
+            // request from a branch of the same name says nothing of it.
+            let head = read(HEAD).await?;
             let closed = github.closed_pulls_from(owner, name, &branch).await?;
-            if closed.iter().any(|p| p["merged_at"].is_string()) {
+            if merged(&closed, &head, &msg.base_branch) {
+                looked(state, team, run_id, NOTHING, "").await?;
+                let line = format!(
+                    "`{branch}` was merged into `{}` and deleted: the run goes on from there",
+                    msg.base_branch
+                );
+                super::add_progress_note(state, team, run_id, &line).await;
                 return Ok(None);
             }
             return Err(format!("`{branch}`, {}.", common::run_recovery::WORK_GONE).into());
         }
-        return load(msg, github, branch).await.map(Some);
+        let kept = load(msg, github, branch).await?;
+        looked(state, team, run_id, &kept.branch, &kept.head).await?;
+        return Ok(Some(kept));
     }
     if history.incomplete {
         return Err("The ticket's earlier runs couldn't be read, so the work on their branches isn't known. Retry this run.".into());
@@ -136,7 +145,7 @@ pub(crate) async fn find(
                 continue;
             }
             let kept = load(msg, github, branch).await?;
-            looked(state, team, run_id, &kept.branch).await?;
+            looked(state, team, run_id, &kept.branch, &kept.head).await?;
             info!(run_id, earlier = %r.run_id, branch = %kept.branch, "The run goes on from the commits on the earlier run's branch");
             let line = format!(
                 "Going on from the commits on `{}` ({}): the plan builds on them",
@@ -147,7 +156,7 @@ pub(crate) async fn find(
             return Ok(Some(kept));
         }
     }
-    looked(state, team, run_id, NOTHING).await?;
+    looked(state, team, run_id, NOTHING, "").await?;
     if !elsewhere.is_empty() {
         let repos: Vec<String> = elsewhere.iter().map(|r| format!("`{r}`")).collect();
         let line = format!(
@@ -160,10 +169,24 @@ pub(crate) async fn find(
     Ok(None)
 }
 
-/// Notes on the run what it goes on from: a branch, or [`NOTHING`].
-async fn looked(state: &WorkerState, team: &str, run: &str, found: &str) -> Result<(), BoxError> {
+/// Whether the commit `head` of a branch was merged into `base`, by its
+/// closed pull requests.
+fn merged(closed: &[serde_json::Value], head: &str, base: &str) -> bool {
+    let of = |p: &&serde_json::Value| p["head"]["sha"] == head && p["base"]["ref"] == base;
+    !head.is_empty() && closed.iter().filter(of).any(|p| p["merged_at"].is_string())
+}
+
+/// Notes on the run what it goes on from: a branch and its commit, or
+/// [`NOTHING`].
+async fn looked(
+    state: &WorkerState,
+    team: &str,
+    run: &str,
+    found: &str,
+    head: &str,
+) -> Result<(), BoxError> {
     let tables = super::local_run::tables(state);
-    let sets = [(FIELD, super::attr_s(found))];
+    let sets = [(FIELD, super::attr_s(found)), (HEAD, super::attr_s(head))];
     Ok(tables.set_run(team, run, &sets).await?)
 }
 

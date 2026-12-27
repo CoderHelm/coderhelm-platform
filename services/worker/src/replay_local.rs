@@ -5724,15 +5724,35 @@ fn a_run_that_ended_before_it_went_on_leaves_its_commits_to_the_next() {
     });
 }
 
+/// A plan that was offered named a branch, and nobody took it over. What a
+/// teammate puts on a branch of that name later is theirs.
+#[test]
+fn a_branch_that_was_only_named_is_not_the_runs() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let (branch, commit) = r.worked_while_planning("src/cart/summary.ts", NOTED).await;
+        let ended = [("status", text("closed")), ("local_state", text(""))];
+        let t = r.tables();
+        t.delete_work(TEAM, ANA, &r.run).await.unwrap();
+        t.set_run(TEAM, &r.run, &ended).await.unwrap();
+        r.taken = r.aws.store.sent().len();
+        r.run = ulid::Ulid::new().to_string();
+        r.step(r.ticket(None)).await;
+        let story = r.whole_story();
+        assert_eq!(r.row()["kept_branch"], json!("-"), "{story}");
+        assert_eq!(at(&r, &branch), commit, "{story}");
+    });
+}
+
 /// The branch it goes on from was merged and deleted while the run works in
-/// another repository: it goes on. Without a merge the work is gone, and it
-/// stops.
+/// another repository: it goes on. The merge has to be of the commit it had,
+/// into the run's base; else the work is gone, and it stops.
 #[test]
 fn a_run_goes_on_once_the_branch_it_builds_on_was_merged() {
     deep(|| async {
         use crate::passes::kept_work;
         let mut r = Replay::new().await;
-        let (branch, _) = r.given_back_while_planning().await;
+        let (branch, commit) = r.given_back_while_planning().await;
         r.plan_goes_on().await;
         let next = r.next();
         let gh = crate::clients::github::GitHubClient::new(
@@ -5742,14 +5762,43 @@ fn a_run_goes_on_once_the_branch_it_builds_on_was_merged() {
             &r.state.http,
         )
         .unwrap();
+        let mut release = next.clone();
+        release.base_branch = "release".into();
         let whole = format!("heads/{branch}");
-        r.git.lock().unwrap().refs.remove(&whole);
         let none = Default::default();
-        let find = || kept_work::find(&r.state, &next, &r.run, &gh, &none);
-        let why = find().await.unwrap_err().to_string();
-        assert!(why.contains("isn't on GitHub"), "{why}");
-        r.git.lock().unwrap().pull = Some(pull("SHOP-42: the note", &branch, true));
-        assert_eq!(find().await.unwrap(), None);
+        let find = |m| kept_work::find(&r.state, m, &r.run, &gh, &none);
+        let merged_at = |sha: &str| {
+            let mut g = r.git.lock().unwrap();
+            g.refs.remove(&whole);
+            g.refs.insert("pull/1/head".into(), sha.into());
+            g.pull = Some(pull("SHOP-42: the note", &branch, true));
+        };
+        let gone = |e: Result<Option<kept_work::KeptWork>, _>| {
+            let e: Box<dyn std::error::Error + Send + Sync> = e.unwrap_err();
+            assert!(e.to_string().contains("isn't on GitHub"), "{e}");
+        };
+        // Not read before it was gone: whose merge it was isn't known.
+        merged_at(&commit);
+        gone(find(&next).await);
+        {
+            let mut g = r.git.lock().unwrap();
+            g.pull = None;
+            g.refs.insert(whole.clone(), commit.clone());
+        }
+        let kept = find(&next).await.unwrap().unwrap();
+        assert_eq!(kept.head, commit);
+        r.git.lock().unwrap().refs.remove(&whole);
+        gone(find(&next).await);
+        // An older pull request from a branch of the same name.
+        let older = r.git.lock().unwrap().refs["heads/main"].clone();
+        merged_at(&older);
+        gone(find(&next).await);
+        merged_at(&commit);
+        gone(find(&release).await);
+        assert_eq!(find(&next).await.unwrap(), None);
+        assert_eq!(r.row()["kept_branch"], json!("-"));
+        let notes = r.row()["progress_notes"].to_string();
+        assert!(notes.contains("was merged into `main`"), "{notes}");
     });
 }
 
