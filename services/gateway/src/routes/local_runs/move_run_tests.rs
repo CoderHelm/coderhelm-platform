@@ -434,7 +434,9 @@ async fn a_run_whose_work_is_on_its_branch_has_nothing_to_move() {
         };
         assert_eq!(code, want, "{run}: {v}");
         assert_eq!(f.store.sent().len() - before, usize::from(moves), "{run}");
-        let told = notes(&f, run).iter().any(|n| n.starts_with("Asked to move"));
+        let told = notes(&f, run)
+            .iter()
+            .any(|n| n.starts_with("Asked to move"));
         assert_eq!(told, moves, "{run}");
     }
 }
