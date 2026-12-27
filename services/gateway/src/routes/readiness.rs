@@ -39,6 +39,7 @@ use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use super::foryou::Item;
+use crate::behind::on_heap;
 use crate::models::Claims;
 use crate::AppState;
 
@@ -461,7 +462,7 @@ pub async fn sprint_value(
         view: Some("everyone".into()),
         refresh: None,
     };
-    let nav = super::course::overview_value(state, claims, &p).await?;
+    let nav = on_heap(|| super::course::overview_value(state, claims, &p)).await?;
     if nav["state"] != "ok" {
         return Ok(json!({"state": nav["state"], "detail": nav["detail"], "tickets": []}));
     }
