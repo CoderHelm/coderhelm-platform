@@ -961,10 +961,16 @@ fn a_tickets_runs_say_where_it_stands() {
         let at = standing(&[r], PRIYA, now);
         (at.state, at.doing)
     };
-    for s in ["waiting_for_machine", "queued", "awaiting_start", "offered"] {
+    for (s, says) in [
+        ("waiting_for_machine", "waits for your machine"),
+        ("queued", "waits for your machine"),
+        ("offered", "waits for your machine"),
+        ("awaiting_start", "waits for you to start it"),
+        ("limit", "waits for your Claude plan"),
+    ] {
         assert_eq!(
             waits("running", s, 7200, PRIYA),
-            (TicketState::CoderHelm, "waits for your machine".into()),
+            (TicketState::CoderHelm, says.into()),
             "{s}"
         );
     }

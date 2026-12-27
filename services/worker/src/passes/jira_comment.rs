@@ -452,13 +452,19 @@ async fn give_the_answer_back(state: &WorkerState, msg: &JiraCommentMessage, at:
 }
 
 /// Answers a comment on the ticket with where the plan is approved, in a
-/// comment of its own. Comments in the hour after it get no second one.
-async fn where_to_approve(state: &WorkerState, msg: &JiraCommentMessage) {
+/// comment of its own. Comments in the hour after it get no second one,
+/// except one nobody could read (`unread`): it may ask for a change.
+async fn where_to_approve(state: &WorkerState, msg: &JiraCommentMessage, unread: bool) {
     let Some(WorkerMessage::Ticket(t)) = msg.action.as_deref() else {
         return;
     };
-    let Some(at) = take_the_answer(state, msg).await else {
-        return;
+    let at = if unread {
+        None
+    } else {
+        match take_the_answer(state, msg).await {
+            Some(at) => Some(at),
+            None => return,
+        }
     };
     let replier = super::conversation::Replier::new(state, &msg.team_id);
     let facts = common::reply_compose::Facts::default().as_written();
@@ -472,7 +478,8 @@ async fn where_to_approve(state: &WorkerState, msg: &JiraCommentMessage) {
         "The plan is approved on the run's page in CoderHelm, and coding starts from there. To \
          change it, say here what should be different. To approve it: {page}"
     );
-    let slot = format!("approve-plan-{}-{at}", msg.run_id);
+    let named = at.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    let slot = format!("approve-plan-{}-{named}", msg.run_id);
     let say = common::conversation::Say::reply_all(&slot, line);
     let said = if on_github {
         let secrets = &state.secrets;
@@ -496,7 +503,42 @@ async fn where_to_approve(state: &WorkerState, msg: &JiraCommentMessage) {
     };
     if let Err(e) = said {
         warn!(ticket_id = %msg.ticket_id, error = %e, "Could not say where the plan is approved");
-        give_the_answer_back(state, msg, at).await;
+        if let Some(at) = at {
+            give_the_answer_back(state, msg, at).await;
+        }
+    }
+}
+
+/// The model couldn't read the comment: sends it again after a while, as
+/// often as the one policy for model errors says (`model_retry`). `again`: the
+/// message as it came. Whether it comes again.
+async fn read_again_later(
+    state: &WorkerState,
+    msg: &JiraCommentMessage,
+    mut again: serde_json::Value,
+) -> bool {
+    let Some(delay) = common::model_retry::requeue_delay(msg.model_retries) else {
+        return false;
+    };
+    again["type"] = "jira_comment".into();
+    again["model_retries"] = (msg.model_retries + 1).into();
+    let sent = state
+        .sqs
+        .send_message()
+        .queue_url(&state.config.ticket_queue_url)
+        .message_body(again.to_string())
+        .delay_seconds(delay as i32)
+        .send()
+        .await;
+    match sent {
+        Ok(_) => {
+            info!(ticket_id = %msg.ticket_id, delay, "The comment is read again later");
+            true
+        }
+        Err(e) => {
+            warn!(ticket_id = %msg.ticket_id, error = %aws_sdk_sqs::error::DisplayErrorContext(&e), "The comment couldn't be sent again");
+            false
+        }
     }
 }
 
@@ -521,6 +563,7 @@ pub async fn run(
     let mut usage = TokenUsage::default();
     let kind = action_kind(msg.action.as_deref());
     let plan_waits = kind == ActionKind::Run && waits_for_plan_yes(state, &msg).await?;
+    let as_it_came = serde_json::to_value(&msg)?;
     if plan_waits {
         msg.waiting_for = PLAN_WAITS.to_string();
         msg.resumes = Some(false);
@@ -544,7 +587,12 @@ pub async fn run(
     let direction = is_direction(intent, waiting, &msg.run_status)
         .then(|| format!("{}: {}", note.author, common::truncate_str(&note.text, 600)));
     if plan_waits && told_where(intent, act) {
-        where_to_approve(state, &msg).await;
+        // It may ask for a change: read again later, told only when that
+        // keeps failing.
+        if intent.is_none() && read_again_later(state, &msg, as_it_came).await {
+            return Ok(());
+        }
+        where_to_approve(state, &msg, intent.is_none()).await;
     }
     match act {
         Act::Dispatch => {

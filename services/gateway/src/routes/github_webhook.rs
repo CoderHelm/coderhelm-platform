@@ -2145,7 +2145,7 @@ pub fn change_wait_check(action: &str, payload: &Value, team_id: &str) -> Option
     ))
 }
 
-async fn handle_pull_request(
+pub(super) async fn handle_pull_request(
     state: &AppState,
     payload: &Value,
     installation_id: u64,
@@ -2251,6 +2251,9 @@ async fn handle_pull_request(
     // The scorecard: one of CoderHelm's pull requests opened or reopened.
     if action == "opened" || action == "reopened" {
         super::scorecard::on_pull_request(state, team_id, payload, action, None).await;
+    }
+    if action == "reopened" {
+        open_again(state, team_id, payload).await;
     }
 
     if action == "labeled"
@@ -2478,7 +2481,7 @@ async fn handle_pull_request(
                 .table_name(&state.config.runs_table_name)
                 .key("team_id", attr_s(team_id))
                 .key("run_id", attr_s(&run_id))
-                .update_expression("SET pr_outcome = :o, pr_closed_at = :c, pr_opened_at = :op")
+                .update_expression("SET pr_outcome = :o, pr_closed_at = :c, pr_opened_at = :op REMOVE local_ended_round")
                 .expression_attribute_values(":o", attr_s("closed"))
                 .expression_attribute_values(":c", attr_s(pr["closed_at"].as_str().unwrap_or("")))
                 .expression_attribute_values(":op", attr_s(pr["created_at"].as_str().unwrap_or("")))
@@ -2605,6 +2608,8 @@ async fn handle_pull_request(
                 expr.push_str(", human_commits = :hc");
                 update = update.expression_attribute_values(":hc", attr_n(n));
             }
+            // A round its machine never took is over with the pull request.
+            expr.push_str(" REMOVE local_ended_round");
             if let Err(e) = update.update_expression(expr).send().await {
                 error!(team_id, run_id, pr_number, error = %e, "Could not record the merge on the run");
             } else {
@@ -5761,6 +5766,43 @@ async fn trigger_plan_dependents(
         .await?;
 
     Ok(())
+}
+
+/// A pull request opened again isn't over: its run no longer says that it was
+/// closed, so what waits on it can go on.
+pub(super) async fn open_again(state: &AppState, team_id: &str, payload: &Value) {
+    let (repo, pr) = (&payload["repository"], &payload["pull_request"]);
+    let owner = repo["owner"]["login"].as_str().unwrap_or("");
+    let name = repo["name"].as_str().unwrap_or("");
+    let number = pr["number"].as_u64().unwrap_or(0);
+    let ours = pr["user"]["login"].as_str().unwrap_or("");
+    if number == 0 || !ours.contains("coderhelm") {
+        return;
+    }
+    let Some(item) = lookup_run_item_by_pr(state, team_id, owner, name, number).await else {
+        return;
+    };
+    if !common::run_prs::is_primary(&item, &format!("{owner}/{name}"), number) {
+        return;
+    }
+    let run_id = item.get("run_id").and_then(|v| v.as_s().ok());
+    let Some(run_id) = run_id else { return };
+    let done = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("REMOVE pr_outcome, pr_closed_at")
+        .condition_expression("pr_outcome = :closed")
+        .expression_attribute_values(":closed", attr_s("closed"))
+        .send()
+        .await;
+    if let Err(e) = done {
+        if !common::run_fail::is_condition_failed(&e) {
+            error!(team_id, run_id, number, error = %e, "Could not record on the run that its pull request is open again");
+        }
+    }
 }
 
 /// Look up run_id from the runs table by PR number using the repo-index GSI.

@@ -72,7 +72,7 @@ impl ClaimTable<'_> {
             .key("team_id", s(team))
             .key("run_id", s(&run_id))
             .projection_expression(
-                "#s, updated_at, local_state, local_fallback_at, runner_person_name",
+                "#s, updated_at, local_state, local_fallback_at, lease_until, runner_person_name",
             )
             .expression_attribute_names("#s", "status")
             .consistent_read(true)

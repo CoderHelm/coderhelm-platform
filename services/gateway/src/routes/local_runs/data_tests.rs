@@ -468,7 +468,7 @@ async fn an_ask_for_aws_access_is_the_grant_question_and_the_run_waits_for_the_g
     )
     .await;
     assert_ne!(v["result"]["isError"], true, "{v}");
-    assert!(v.to_string().contains("goes on by itself"), "{v}");
+    assert!(v.to_string().contains("a new run starts by itself"), "{v}");
 
     let item = state
         .dynamo

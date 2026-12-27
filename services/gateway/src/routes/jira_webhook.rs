@@ -1609,6 +1609,7 @@ async fn handle_jira_comment(
         action: Some(Box::new(action)),
         resumes: Some(resumes),
         waiting_for,
+        model_retries: 0,
     });
     info!(
         team_id,

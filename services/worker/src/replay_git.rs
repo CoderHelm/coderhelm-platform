@@ -75,7 +75,8 @@ pub(crate) struct Git {
     pub refuses: Option<&'static str>,
     /// The same, for the next such request only.
     pub refuses_once: Option<&'static str>,
-    /// Done once, before the next change to a path that ends so.
+    /// Done once, before the next change to a path that ends so, or the next
+    /// read of one given as `GET <end>`.
     pub meanwhile: Option<(String, Box<dyn FnOnce() + Send>)>,
     /// Runs once, when the next commit is written.
     pub at_commit: Option<Box<dyn FnOnce() + Send>>,
@@ -472,7 +473,10 @@ impl Git {
                 return mail.answer(method, path, body);
             }
         }
-        let now = |(p, _): &mut (String, _)| method != "GET" && path.ends_with(p.as_str());
+        let now = |(p, _): &mut (String, _)| match p.strip_prefix("GET ") {
+            Some(p) => method == "GET" && path.ends_with(p),
+            None => method != "GET" && path.ends_with(p.as_str()),
+        };
         if let Some((_, happens)) = self.meanwhile.take_if(now) {
             happens();
         }

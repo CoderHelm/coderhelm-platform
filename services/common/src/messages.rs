@@ -521,6 +521,9 @@ pub struct JiraCommentMessage {
     /// is read as the answer to it.
     #[serde(default)]
     pub waiting_for: String,
+    /// How often it was sent again because the model couldn't read it.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub model_retries: u32,
 }
 
 /// A lesson job (gateway on a closed PR, or the feedback pass on a comment).

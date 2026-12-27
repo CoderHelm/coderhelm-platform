@@ -555,6 +555,7 @@ async fn answer_waiting_run(
         )))),
         resumes: Some(resumes),
         waiting_for,
+        model_retries: 0,
     });
     let body = match serde_json::to_string(&message) {
         Ok(b) => b,

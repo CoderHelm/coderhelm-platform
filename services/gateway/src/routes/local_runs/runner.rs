@@ -19,6 +19,7 @@ use common::local_runs::gate;
 use common::local_runs::lease::local_holder;
 use common::local_runs::store::{
     action, Accepted, AcceptedCommit, Device, Enrol, PartUpload, RunRecord, Tables, Work, Write,
+    INTERRUPTED_AT,
 };
 use runner_api::enrol::{EnrolStart, EnrolStarted, EnrolToken, Refresh, Tokens};
 use runner_api::machines::{LocalState, Notice};
@@ -820,10 +821,16 @@ pub fn services_grants(
         .collect()
 }
 
-/// Takes an ended run's round off the person's queue.
-async fn forget_work(t: &Tables, team: &str, person: &str, run: &str) {
-    if let Err(e) = t.delete_work(team, person, run).await {
-        warn!(error = %e, run, "Round of an ended run not removed");
+/// Takes an ended run's round off the person's queue. What it was for stays
+/// on the run while Retry goes on with it, and one that a review began in its
+/// place meanwhile stays where it is.
+async fn forget_work(t: &Tables, w: &Work, run: &RunRecord) {
+    let gone = match run.keeps_round(w) {
+        true => t.end_work(w).await,
+        false => t.drop_work(w).await,
+    };
+    if let Err(e) = gone {
+        warn!(error = %e, run = %w.run_id, "Round of an ended run not removed");
     }
 }
 
@@ -848,7 +855,10 @@ async fn give_up(
             warn!(error = %e, run, "Lease of a cancelled run not released");
         }
     }
-    forget_work(t, &c.device.team_id, &c.device.person_id, run).await;
+    let (team, person) = (&c.device.team_id, &c.device.person_id);
+    if let Err(e) = t.delete_work(team, person, run).await {
+        warn!(error = %e, run, "Round of a cancelled run not removed");
+    }
     common::run_cancel::settle_if_idle(
         &state.dynamo,
         &state.config.runs_table_name,
@@ -859,10 +869,11 @@ async fn give_up(
     .await;
 }
 
-/// Whether a person ended the run (a run that can't be read isn't).
-async fn ended(t: &Tables, team: &str, run: &str) -> bool {
-    matches!(t.run_local(team, run).await,
-        Ok(Some(r)) if common::run_status::ended_by_person(&r.status))
+/// The waiting round's run when it ended with it (one that can't be read
+/// didn't).
+async fn ended(t: &Tables, w: &Work) -> Option<RunRecord> {
+    let run = t.run_local(&w.team_id, &w.run_id).await.ok().flatten()?;
+    run.round_over(w).then_some(run)
 }
 
 async fn renew_held(
@@ -951,12 +962,22 @@ async fn renew_held(
                     (false, Some(LocalState::Interrupted)) => Some(LocalState::Running),
                     _ => None,
                 };
+                let mut set = Vec::new();
                 if let Some(st) = shown {
+                    let word = common::local_runs::store::state_str(st);
+                    set.push(("local_state", s(word)));
+                }
+                // Since when: what else is written meanwhile (work it sends)
+                // doesn't start the wait again, and going on ends it.
+                match (h.interrupted, rec.interrupted_at) {
+                    (true, 0) => set.push((INTERRUPTED_AT, n(t_now))),
+                    (false, at) if at != 0 => set.push((INTERRUPTED_AT, n(0))),
+                    _ => {}
+                }
+                if !set.is_empty() {
                     // Only while this machine still holds the round: a
                     // person may have taken it over since it was read, and
                     // "taken over" is what keeps their copy.
-                    let word = common::local_runs::store::state_str(st);
-                    let set = [("local_state", s(word))];
                     match t
                         .fenced(&c.device.team_id, &h.run_id, &holder, h.epoch, &set, None)
                         .await
@@ -967,6 +988,21 @@ async fn renew_held(
                         Err(e) => {
                             warn!(error = %e, run = %h.run_id, "Interrupted state not kept")
                         }
+                    }
+                }
+                // Its person left it for as long as a run waits: the machine
+                // sends what it has and gives the round back (`finish`). Not
+                // while something said to it is still on its way.
+                if h.interrupted && rec.interrupted_too_long(t_now) {
+                    let runs = &state.config.runs_table_name;
+                    let team_id = &c.device.team_id;
+                    let said = common::steer::read(&state.dynamo, runs, team_id, &h.run_id).await;
+                    if said.is_ok_and(|all| !all.iter().flatten().any(|m| m.waiting())) {
+                        out.push(LeaseAnswer {
+                            verdict: LeaseVerdict::Stop,
+                            ..moved(h, "Nobody went on with it for 3 days.")
+                        });
+                        continue;
                     }
                 }
                 // The data claims are worked out again: an admin who turned
@@ -1094,11 +1130,11 @@ async fn make_offers(
             return Vec::new();
         }
     };
-    // A run cancelled while it waited isn't offered to anyone.
+    // A run that ended while it waited isn't offered to anyone.
     let mut gone = Vec::new();
     for w in works.iter().filter(|w| w.state != "claimed") {
-        if ended(&t, &w.team_id, &w.run_id).await {
-            forget_work(&t, &w.team_id, &w.person_id, &w.run_id).await;
+        if let Some(run) = ended(&t, w).await {
+            forget_work(&t, w, &run).await;
             gone.push(w.run_id.clone());
         }
     }
@@ -1189,7 +1225,9 @@ async fn make_offers(
                 if let Ok(Write::Refused) = said {
                     // Its person took it over just now: nothing waits for a
                     // machine any more.
-                    forget_work(&t, &w.team_id, &w.person_id, &w.run_id).await;
+                    if let Err(e) = t.delete_work(&w.team_id, &w.person_id, &w.run_id).await {
+                        warn!(error = %e, run = %w.run_id, "A taken over run's round not removed");
+                    }
                     continue;
                 }
                 t.audit(
@@ -1564,12 +1602,12 @@ pub async fn claim(
         }
         Err(e) => return unavailable("Waiting round not read", e),
     };
-    if ended(&t, &team_id, &run_id).await {
-        forget_work(&t, &team_id, &c.device.person_id, &run_id).await;
+    if let Some(run) = ended(&t, &w).await {
+        forget_work(&t, &w, &run).await;
         return fail(
             StatusCode::CONFLICT,
             ErrorCode::OfferGone,
-            "That run was cancelled.",
+            "That run ended.",
         );
     }
     let t_now = now();
@@ -1677,6 +1715,7 @@ pub async fn claim(
         ("runner_machine", s(&c.device.machine_name)),
         ("local_base_sha", s(&brief.base_sha)),
         ("local_repos", s(&brief.brain.repos.join(","))),
+        (INTERRUPTED_AT, n(0)),
     ];
     let lease = match t
         .claim_lease(&team_id, &run_id, &holder, w.round, w.kind(), t_now, &extra)
@@ -2512,6 +2551,10 @@ pub async fn finish(
     let t = tables(&state);
     let person = c.device.person_id.clone();
     let ticket = rec.ticket_key.clone();
+    // Stopped by the server because its person left it interrupted
+    // (`renew_held`): it is still theirs, and the cloud doesn't take it.
+    let left = req.code == STOPPED && rec.interrupted_too_long(now());
+    let interrupted = left || req.code == INTERRUPTED;
     let (next, local_state, to_cloud): (&str, LocalState, Option<&str>) = match req.outcome {
         // A plan round's plan was taken (`plan_on::plan`): CoderHelm checks
         // it as any plan and the run goes on from it.
@@ -2546,15 +2589,54 @@ pub async fn finish(
         }
         // Interrupted, and its session is gone (the machine started again):
         // it stays the person's, on that machine, until they say go on.
-        Outcome::Stopped if req.code == INTERRUPTED => ("waiting", LocalState::AwaitingStart, None),
+        Outcome::Stopped if interrupted => ("waiting", LocalState::AwaitingStart, None),
         Outcome::Stopped => ("cloud", LocalState::MovedToCloud, Some("stopped")),
         Outcome::NotReady => ("cloud", LocalState::MovedToCloud, Some("runner_not_ready")),
         Outcome::Failed => ("cloud", LocalState::MovedToCloud, Some("failed")),
     };
+    // Parked on its question: it waits as any run that asks does, so it can be
+    // answered. Before the lease goes, so a failure here is tried again.
+    if req.outcome == Outcome::Parked {
+        if let Err(e) = super::mcp::wait_for_answer(&state, &c, &rec).await {
+            return unavailable("The wait for an answer not kept", e);
+        }
+    }
     let mut sets = vec![(
         "local_state",
         s(common::local_runs::store::state_str(local_state)),
     )];
+    if next == "waiting" {
+        // The wait counts from now (`store::waits_until`), or from when its
+        // person interrupted it.
+        let since = Some(rec.interrupted_at)
+            .filter(|at| *at > 0 && local_state == LocalState::AwaitingStart)
+            .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+            .unwrap_or_else(chrono::Utc::now);
+        sets.push(("updated_at", s(&since.to_rfc3339())));
+    }
+    sets.push((INTERRUPTED_AT, n(0)));
+    // A plan's limit: until the reset, and then as long as the team waits for
+    // a machine.
+    let reset = plan_reset(&req.resets_at, now());
+    let mut to_cloud_at = 0;
+    match local_state {
+        LocalState::Limit => {
+            let wait = match super::team_policy(&state, &team_id).await {
+                Ok(p) => common::local_runs::store::lapse_wait_secs(&p.local_runs),
+                Err(e) => {
+                    warn!(error = %e, "Team policy not read at a plan limit");
+                    600
+                }
+            };
+            // They chose to wait for it, so a machine gets a moment to take
+            // it, also where the team waits for none.
+            to_cloud_at = reset + wait.max(AFTER_RESET_SECS);
+            sets.push(("local_fallback_at", n(to_cloud_at)));
+        }
+        // Nothing moves it: its person starts it, or sends it to the cloud.
+        LocalState::AwaitingStart => sets.push(("local_fallback_at", n(0))),
+        _ => {}
+    }
     if !req.resets_at.is_empty() {
         sets.push((
             "local_resets_at",
@@ -2563,7 +2645,8 @@ pub async fn finish(
     }
     // The runner's stable code, for the run page's words (`R-` and capitals
     // only: never free text from a machine).
-    if let Some(code) = end_code(&req.code) {
+    let code = if left { INTERRUPTED } else { &req.code };
+    if let Some(code) = end_code(code) {
         sets.push(("local_end_code", s(code)));
     }
     match t
@@ -2587,6 +2670,23 @@ pub async fn finish(
                 if let Err(e) = t.put_work(&w).await {
                     return unavailable("Interrupted round not kept", e);
                 }
+                let on = match c.device.machine_name.trim() {
+                    "" => "the machine",
+                    name => name,
+                };
+                let sent = common::local_runs::store::RunRecord {
+                    state: Some(local_state),
+                    ..rec.clone()
+                };
+                let how = match sent.work_waits() {
+                    true => "In CoderHelm's cloud it goes on from the work it sent. A start on the machine begins this round again.",
+                    false => "Start it again there, or run it in the cloud.",
+                };
+                let said = match left {
+                    true => format!("Nobody went on with it for 3 days after it was interrupted on {on}, so it stopped there. {how}"),
+                    false => format!("Interrupted on {on}. It waits up to 3 days for someone to go on with it, and then it ends. {how}"),
+                };
+                let _ = t.note(&team_id, &run_id, &said).await;
             }
             Ok(None) => {}
             Err(e) => return unavailable("Interrupted round not read", e),
@@ -2596,9 +2696,8 @@ pub async fn finish(
             if let Ok(Some(mut w)) = t.work(&team_id, &person, &run_id).await {
                 w.state = "queued".into();
                 w.device.clear();
-                w.hold_until = chrono::DateTime::parse_from_rfc3339(&req.resets_at)
-                    .map(|d| d.timestamp() + 120)
-                    .unwrap_or(now() + 3600);
+                w.hold_until = reset;
+                w.fallback_at = to_cloud_at;
                 let _ = t.put_work(&w).await;
             }
             super::dash::notify(
@@ -2648,8 +2747,22 @@ pub async fn finish(
     ok(Finished { next: next.into() })
 }
 
+/// When a round stopped by its person's Claude plan goes on: two minutes
+/// after the reset the machine named, at most 8 days from now.
+fn plan_reset(resets_at: &str, now: i64) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(resets_at)
+        .map_or(now + 3600, |d| d.timestamp() + 120)
+        .clamp(now, now + 8 * 86_400)
+}
+
 /// The finish code of a round the person interrupted.
 const INTERRUPTED: &str = "R-INTERRUPTED";
+/// The finish code of a round the server stopped (`LeaseVerdict::Stop`).
+const STOPPED: &str = "R-STOPPED";
+
+/// The shortest a machine has to take a round again once its person's Claude
+/// plan reset.
+const AFTER_RESET_SECS: i64 = 600;
 
 /// A finish code worth keeping: the runner's `R-` codes, capitals, digits
 /// and dashes, at most 40 characters.

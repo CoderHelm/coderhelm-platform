@@ -45,6 +45,8 @@ pub const RUNNER_PREFIX: &str = "RUNNER#";
 pub const ENROL_PREFIX: &str = "RUNNER_ENROL#";
 pub const PERSON_PREFIX: &str = "LOCAL_PERSON#";
 pub const WORK_PREFIX: &str = "LOCAL_WORK#";
+/// Who may change which round of a run is open ([`Tables::lock_rounds`]).
+const ROUNDS_LOCK: &str = "LOCAL_ROUNDS#";
 pub const EVENT_PREFIX: &str = "LOCAL#";
 
 /// The tables and bucket local runs use.
@@ -110,35 +112,129 @@ pub fn taken_in(status: &str) -> &'static str {
     }
 }
 
-/// How long after its time is up a wait for a machine still counts: the
-/// move to the cloud is on its way.
+/// How long after its time is up a wait still counts: the move to the cloud
+/// is on its way.
 const LATE_MOVE_SECS: i64 = 10 * 60;
 
-/// Whether the run `item` waits for a machine to start on it, and the time
-/// it may wait isn't over.
-pub fn waits_for_machine(item: &HashMap<String, AttributeValue>, now: i64) -> bool {
-    waits_until(item) > now
+/// How long a run waits for a person when nothing moves it on before
+/// (`LOCAL_PERSON_WAIT_HOURS` in `lambda/stuck-run-cleanup`, which ends it).
+pub const PERSON_WAIT_SECS: i64 = 72 * 3600;
+
+/// The field of [`RunRecord::wait_ended`].
+pub const WAIT_ENDED: &str = "local_wait_ended";
+/// The field of [`RunRecord::ended_round`].
+pub const ENDED_ROUND: &str = "local_ended_round";
+
+/// The field of [`RunRecord::interrupted_at`].
+pub const INTERRUPTED_AT: &str = "local_interrupted_at";
+
+/// What a run on a person's machine waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// A machine that takes it.
+    Machine,
+    /// The person's Claude plan to reset.
+    PlanReset,
+    /// The person to start it, also after they interrupted it.
+    Start,
+    /// The person, in the session they interrupted.
+    Interrupted,
+    /// The person to keep or drop files.
+    Files,
 }
 
-/// Until when the run `item` counts as waiting for a machine to start on it
-/// (Unix seconds). 0 for one that doesn't wait for one.
-pub fn waits_until(item: &HashMap<String, AttributeValue>) -> i64 {
+impl Wait {
+    fn of(state: &str) -> Option<Wait> {
+        use LocalState as L;
+        let of = [
+            (L::Queued, Wait::Machine),
+            (L::Offered, Wait::Machine),
+            (L::WaitingForMachine, Wait::Machine),
+            (L::Limit, Wait::PlanReset),
+            (L::AwaitingStart, Wait::Start),
+            (L::Interrupted, Wait::Interrupted),
+            (L::HeldFiles, Wait::Files),
+        ];
+        of.into_iter()
+            .find(|(s, _)| state == state_str(*s))
+            .map(|(_, w)| w)
+    }
+
+    /// As a sentence.
+    pub fn said(self) -> &'static str {
+        match self {
+            Wait::Machine => "It waits for a machine.",
+            Wait::PlanReset => "It waits for its person's Claude plan to reset.",
+            Wait::Start => "It waits for its person to start it.",
+            Wait::Interrupted => "Its person interrupted it, and it waits for them.",
+            Wait::Files => "It waits for its person to keep or drop files.",
+        }
+    }
+}
+
+/// What the run `item` waits for, while the time it may wait isn't over.
+pub fn waits_for(item: &Item, now: i64) -> Option<Wait> {
+    Wait::of(&gs(item, "local_state")).filter(|_| waits_until(item) > now)
+}
+
+/// Until when the run `item` counts as alive though nothing changes on it
+/// (Unix seconds): it waits, or a machine works on it. 0 for any other run.
+///
+/// Each wait ends: at its time the worker moves the run to the cloud
+/// (`LocalTick`), and one without a time is ended by the stuck-run sweep.
+pub fn waits_until(item: &Item) -> i64 {
+    use LocalState as L;
     let state = gs(item, "local_state");
-    let waits = [
-        LocalState::Queued,
-        LocalState::AwaitingStart,
-        LocalState::Offered,
-        LocalState::WaitingForMachine,
+    let is = |of: &[L]| of.iter().any(|s| state == state_str(*s));
+    let to_cloud = gn(item, "local_fallback_at");
+    let person = || {
+        chrono::DateTime::parse_from_rfc3339(&gs(item, "updated_at"))
+            .map_or(0, |t| t.timestamp() + PERSON_WAIT_SECS)
+    };
+    if is(&[
+        L::Queued,
+        L::Offered,
+        L::WaitingForMachine,
+        L::AwaitingStart,
+        L::Limit,
+    ]) {
+        return match to_cloud {
+            0 => person(),
+            at => at + LATE_MOVE_SECS,
+        };
+    }
+    // A machine holds these while it is there. Once it is quiet, the worker
+    // writes down when the cloud takes the run.
+    let leased = [
+        L::Running,
+        L::Uploading,
+        L::Checking,
+        L::Interrupted,
+        L::NeedsAnswer,
+        L::HeldFiles,
     ];
-    match waits.iter().any(|s| state == state_str(*s)) {
-        true => gn(item, "local_fallback_at") + LATE_MOVE_SECS,
-        false => 0,
+    if is(&leased) {
+        return match gn(item, "lease_until") {
+            0 if is(&[L::HeldFiles]) => person(),
+            0 => 0,
+            lease => lease.max(to_cloud) + LATE_MOVE_SECS,
+        };
+    }
+    0
+}
+
+/// How long the team waits for a machine that went quiet before the cloud
+/// takes its run, in seconds.
+pub fn lapse_wait_secs(p: &runner_api::policy::LocalRunsPolicy) -> i64 {
+    match p.wait_minutes() {
+        Some(m) => i64::from(m) * 60,
+        None => i64::from(p.max_hold_hours.max(1)) * 3600,
     }
 }
 
 /// Hours since the run `item` last changed, to tell a run that died from one
-/// that works. One that waits for its machine isn't idle: nothing changes on
-/// it until the machine is there.
+/// that works. One that waits, or that a machine works on, isn't idle
+/// ([`waits_until`]).
 pub fn idle_hours(
     item: &HashMap<String, AttributeValue>,
     now: chrono::DateTime<chrono::Utc>,
@@ -146,8 +242,8 @@ pub fn idle_hours(
     idle_since(&gs(item, "updated_at"), waits_until(item), now)
 }
 
-/// [`idle_hours`] of a run that changed at `updated_at` and waits for a
-/// machine until `waits_until`.
+/// [`idle_hours`] of a run that changed at `updated_at` and counts as alive
+/// until `waits_until`.
 pub fn idle_since(updated_at: &str, waits_until: i64, now: chrono::DateTime<chrono::Utc>) -> i64 {
     if waits_until > now.timestamp() {
         return 0;
@@ -707,6 +803,131 @@ impl Tables {
             .map_err(err)
     }
 
+    /// [`Tables::put_work`] for a round read before with something added to
+    /// it: refused when the round was offered, taken or removed since.
+    pub async fn renew_work(&self, w: &Work) -> Result<Write, String> {
+        self.put_work_if(w, "#d = :was", &w.raw).await
+    }
+
+    /// [`Tables::put_work`] for a new round in the place of `there`, the one
+    /// read before it was made: refused when another stands there now.
+    pub async fn replace_work(&self, w: &Work, there: Option<&Work>) -> Result<Write, String> {
+        let was = there.map(|t| t.raw.as_str()).unwrap_or_default();
+        self.put_work_if(w, "attribute_not_exists(pk) OR #d = :was", was)
+            .await
+    }
+
+    async fn put_work_if(&self, w: &Work, cond_is: &str, was: &str) -> Result<Write, String> {
+        let data = serde_json::to_string(w).map_err(err)?;
+        let q = self
+            .dynamo
+            .put_item()
+            .table_name(&self.settings)
+            .item("pk", s(&w.team_id))
+            .item("sk", s(&w.key()))
+            .item("data", s(&data))
+            .item("offer_id", s(&w.offer_id))
+            .item("offer_device", s(&w.offer_device))
+            .item("offer_until", n(w.offer_until))
+            .item("work_state", s(&w.state))
+            .condition_expression(cond_is)
+            .expression_attribute_names("#d", "data")
+            .expression_attribute_values(":was", s(was));
+        cond(q.send().await)
+    }
+
+    /// Moves the round `w` from its person's queue to its run, which ended
+    /// with it ([`RunRecord::ended_round`]). A run that went on since doesn't
+    /// take it, and a round that took its place stays.
+    pub async fn end_work(&self, w: &Work) -> Result<Write, String> {
+        let data = serde_json::to_string(w).map_err(err)?;
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(&w.team_id))
+            .key("run_id", s(&w.run_id))
+            .update_expression("SET #round = :round")
+            .condition_expression("attribute_exists(#ended)")
+            .expression_attribute_names("#round", ENDED_ROUND)
+            .expression_attribute_names("#ended", WAIT_ENDED)
+            .expression_attribute_values(":round", s(&data));
+        match cond(q.send().await)? {
+            Write::Done => self.drop_work(w).await,
+            Write::Refused => Ok(Write::Refused),
+        }
+    }
+
+    /// The run no longer says that its wait ended, and lets go of what
+    /// [`Tables::end_work`] kept on it.
+    pub async fn drop_ended(&self, team: &str, run: &str) -> Result<Write, String> {
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression("REMOVE #round, #ended")
+            .condition_expression("attribute_exists(#round) OR attribute_exists(#ended)")
+            .expression_attribute_names("#round", ENDED_ROUND)
+            .expression_attribute_names("#ended", WAIT_ENDED);
+        cond(q.send().await)
+    }
+
+    /// Takes the round `w` off its person's queue, unless another stands
+    /// there by now.
+    pub async fn drop_work(&self, w: &Work) -> Result<Write, String> {
+        let q = self
+            .dynamo
+            .delete_item()
+            .table_name(&self.settings)
+            .key("pk", s(&w.team_id))
+            .key("sk", s(&w.key()))
+            .condition_expression("attribute_not_exists(pk) OR #d = :was")
+            .expression_attribute_names("#d", "data")
+            .expression_attribute_values(":was", s(&w.raw));
+        cond(q.send().await)
+    }
+
+    /// Takes the right to change which round of `run` is open, for `secs` at
+    /// most: a round's files and its row are several writes. `None` while
+    /// somebody else has it.
+    pub async fn lock_rounds(
+        &self,
+        team: &str,
+        run: &str,
+        now: i64,
+        secs: i64,
+    ) -> Result<Option<String>, String> {
+        let mine = ulid::Ulid::new().to_string();
+        let q = self
+            .dynamo
+            .put_item()
+            .table_name(&self.settings)
+            .item("pk", s(team))
+            .item("sk", s(&format!("{ROUNDS_LOCK}{run}")))
+            .item("owner_token", s(&mine))
+            .item("ttl", n(now + secs))
+            .condition_expression("attribute_not_exists(pk) OR #ttl < :now")
+            .expression_attribute_names("#ttl", "ttl")
+            .expression_attribute_values(":now", n(now));
+        Ok((cond(q.send().await)? == Write::Done).then_some(mine))
+    }
+
+    /// Gives back what [`Tables::lock_rounds`] took, unless it ran out and
+    /// somebody else has it.
+    pub async fn unlock_rounds(&self, team: &str, run: &str, mine: &str) -> Result<Write, String> {
+        let q = self
+            .dynamo
+            .delete_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{ROUNDS_LOCK}{run}")))
+            .condition_expression("owner_token = :mine")
+            .expression_attribute_values(":mine", s(mine));
+        cond(q.send().await)
+    }
+
     /// The person's waiting, offered and held rounds, oldest first.
     pub async fn works(&self, team: &str, person: &str) -> Result<Vec<Work>, String> {
         let mut v: Vec<Work> = self
@@ -744,7 +965,7 @@ impl Tables {
     }
 
     /// Offer a waiting round to a device, unless a live offer or a claim
-    /// stands.
+    /// stands, or it isn't the round that was read any more.
     pub async fn offer(
         &self,
         w: &Work,
@@ -766,8 +987,11 @@ impl Tables {
             .key("pk", s(&w.team_id))
             .key("sk", s(&w.key()))
             .update_expression("SET #d = :d, offer_id = :o, offer_device = :dev, offer_until = :u, work_state = :st")
-            .condition_expression("work_state = :queued OR (work_state = :offered AND offer_until < :now)")
+            .condition_expression(
+                "(work_state = :queued OR (work_state = :offered AND offer_until < :now)) AND #d = :was",
+            )
             .expression_attribute_names("#d", "data")
+            .expression_attribute_values(":was", s(&w.raw))
             .expression_attribute_values(":d", s(&data))
             .expression_attribute_values(":o", s(offer_id))
             .expression_attribute_values(":dev", s(device))
@@ -801,9 +1025,10 @@ impl Tables {
             .key("sk", s(&w.key()))
             .update_expression("SET #d = :d, work_state = :claimed")
             .condition_expression(
-                "work_state = :offered AND offer_id = :o AND offer_device = :dev AND offer_until >= :now",
+                "work_state = :offered AND offer_id = :o AND offer_device = :dev AND offer_until >= :now AND #d = :was",
             )
             .expression_attribute_names("#d", "data")
+            .expression_attribute_values(":was", s(&w.raw))
             .expression_attribute_values(":d", s(&data))
             .expression_attribute_values(":claimed", s("claimed"))
             .expression_attribute_values(":offered", s("offered"))
@@ -936,16 +1161,18 @@ impl Tables {
             Some(st @ (LocalState::Queued | LocalState::WaitingForMachine)) => q
                 .update_expression(
                     "SET executor = :x, route_reason = :r, local_state = :st, \
-                     local_landing = :none, local_landing_built = :none REMOVE #given",
+                     local_landing = :none, local_landing_built = :none \
+                     REMOVE #given, local_wait_ended, local_ended_round",
                 )
                 .expression_attribute_values(":st", s(state_str(st))),
             Some(st) => q
                 .update_expression(
-                    "SET executor = :x, route_reason = :r, local_state = :st REMOVE #given",
+                    "SET executor = :x, route_reason = :r, local_state = :st \
+                     REMOVE #given, local_wait_ended, local_ended_round",
                 )
                 .expression_attribute_values(":st", s(state_str(st))),
             None => q.update_expression(
-                "SET executor = :x, route_reason = :r REMOVE local_state, #given",
+                "SET executor = :x, route_reason = :r REMOVE local_state, #given, local_wait_ended, local_ended_round",
             ),
         };
         match q.send().await {
@@ -1440,7 +1667,9 @@ impl Tables {
         sets: &[(&str, AttributeValue)],
     ) -> Result<Write, String> {
         let (more, names, values) = set_parts(sets);
-        let mut expr = "SET lease_holder = :h, lease_until = :u ADD lease_epoch :one".to_string();
+        let mut expr =
+            "SET lease_holder = :h, lease_until = :u ADD lease_epoch :one REMOVE local_wait_ended, local_ended_round"
+                .to_string();
         if !sets.is_empty() {
             expr = expr.replacen(
                 "SET ",
@@ -2004,6 +2233,13 @@ pub struct Work {
     /// on when they say so, never by itself, here or in the cloud.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ask: bool,
+    /// A review or a red check began it after Retry had started another run
+    /// in its run's place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub since_retry: bool,
+    /// The row as it was read, which a write in its place is held against.
+    #[serde(skip)]
+    pub raw: String,
 }
 
 impl Work {
@@ -2029,6 +2265,7 @@ impl Work {
         w.offer_id = gs(i, "offer_id");
         w.offer_device = gs(i, "offer_device");
         w.offer_until = gn(i, "offer_until");
+        w.raw = gs(i, "data");
         Some(w)
     }
 }
@@ -2055,6 +2292,18 @@ pub struct RunRecord {
     pub person_name: String,
     pub machine_name: String,
     pub fallback_at: i64,
+    /// When the stuck-run sweep ended it because nobody did what it waited
+    /// for (`local_wait_ended`, empty otherwise): Retry goes on with it.
+    /// Whatever else goes on with the run takes it away.
+    pub wait_ended: String,
+    /// The follow-up round it ended with, off its person's queue since: Retry
+    /// or the next review goes on with what it was for. It goes when either
+    /// does, and with the pull request.
+    pub ended_round: Option<Box<Work>>,
+    /// Since when the round waits for its person, who interrupted it at the
+    /// machine (Unix seconds); 0 while it works.
+    pub interrupted_at: i64,
+    pub updated_at: String,
     pub resets_at: String,
     /// How the last round ended on the machine (`local_end_code`, the
     /// runner's stable code, as `R-CLAUDE-SIGNED-OUT`), for the run page.
@@ -2134,6 +2383,50 @@ pub struct RunRecord {
 }
 
 impl RunRecord {
+    /// Whether it waits to be started again while CoderHelm has the work its
+    /// machine sent before, which only the cloud goes on from. A round on an
+    /// open pull request starts from that in both places.
+    pub fn work_waits(&self) -> bool {
+        use RoundKind::{CiFix, Conflict, HumanReview, Plan, ReviewFix};
+        self.state == Some(LocalState::AwaitingStart)
+            && !self.checkpoint.is_empty()
+            && !matches!(self.kind, Plan | ReviewFix | HumanReview | CiFix | Conflict)
+    }
+
+    /// Whether the run ended with the round `w` in it, so no machine may
+    /// begin it. A review or a red check brings a run back that ended: a
+    /// round made since then is a new one.
+    pub fn round_over(&self, w: &Work) -> bool {
+        use crate::run_status::{ended_by_person, FAILED, RETRIED};
+        let made_before = |at: &str| {
+            let time = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
+            match (time(&w.created_at), time(at)) {
+                (Some(made), Some(at)) => made <= at,
+                _ => true,
+            }
+        };
+        ended_by_person(&self.status)
+            || !self.wait_ended.is_empty() && made_before(&self.wait_ended)
+            || self.status == FAILED && !w.follow_up
+            || self.status == RETRIED && !w.since_retry
+    }
+
+    /// Whether Retry, or the next review, goes on with the follow-up `w` that
+    /// it ended with.
+    pub fn keeps_round(&self, w: &Work) -> bool {
+        use crate::run_status::{ended_by_person, RETRIED};
+        w.follow_up
+            && !self.wait_ended.is_empty()
+            && !ended_by_person(&self.status)
+            && self.status != RETRIED
+    }
+
+    /// Whether its person left the round interrupted as long as a run waits
+    /// for them.
+    pub fn interrupted_too_long(&self, now: i64) -> bool {
+        self.interrupted_at > 0 && now - self.interrupted_at >= PERSON_WAIT_SECS
+    }
+
     /// "Team work": Security fix for ..., routed by ...", for team work.
     pub fn team_line(&self) -> Option<String> {
         self.team_kind
@@ -2184,6 +2477,10 @@ impl RunRecord {
             person_name: gs(i, "runner_person_name"),
             machine_name: gs(i, "runner_machine"),
             fallback_at: gn(i, "local_fallback_at"),
+            wait_ended: gs(i, WAIT_ENDED),
+            ended_round: serde_json::from_str(&gs(i, ENDED_ROUND)).ok(),
+            interrupted_at: gn(i, INTERRUPTED_AT),
+            updated_at: gs(i, "updated_at"),
             resets_at: gs(i, "local_resets_at"),
             end_code: gs(i, "local_end_code"),
             trust: gs(i, "local_trust"),
@@ -2288,16 +2585,17 @@ mod settings_read {
 }
 
 #[cfg(test)]
-mod run_repo_read {
+mod run_rows {
     use super::*;
+
+    fn row(f: &[(&str, &str)]) -> Item {
+        f.iter()
+            .map(|(k, v)| (k.to_string(), AttributeValue::S(v.to_string())))
+            .collect()
+    }
 
     #[test]
     fn a_run_works_in_the_repository_it_is_in_now() {
-        let row = |f: &[(&str, &str)]| -> Item {
-            f.iter()
-                .map(|(k, v)| (k.to_string(), AttributeValue::S(v.to_string())))
-                .collect()
-        };
         // CoderHelm chose it: the ticket named none.
         let chosen = row(&[
             ("repo", "fernway/shop"),
@@ -2318,5 +2616,85 @@ mod run_repo_read {
         ]);
         assert_eq!(RunRecord::from_item(&plain).repo, "fernway/shop");
         assert_eq!(RunRecord::from_item(&row(&[])).repo, "");
+    }
+
+    /// A run that waits, or that a machine works on, holds its ticket until
+    /// its time is up, and never for good.
+    #[test]
+    fn a_run_that_waits_is_alive_until_its_time_is_up() {
+        let at: chrono::DateTime<chrono::Utc> = "2026-12-22T09:00:00Z".parse().unwrap();
+        let began = at.timestamp();
+        let person = PERSON_WAIT_SECS / 3600;
+        for (state, to_cloud, lease, hours, waits) in [
+            ("waiting_for_machine", 5, 0, 5, Some(Wait::Machine)),
+            ("offered", 0, 0, person, Some(Wait::Machine)),
+            ("limit", 9, 0, 9, Some(Wait::PlanReset)),
+            // Interrupted, and its session is gone.
+            ("awaiting_start", 0, 0, person, Some(Wait::Start)),
+            // Interrupted, and its session is there, or was until the cloud's
+            // time.
+            ("interrupted", 1, 6, 6, Some(Wait::Interrupted)),
+            ("interrupted", 22, 6, 22, Some(Wait::Interrupted)),
+            ("held_files", 1, 0, person, Some(Wait::Files)),
+            ("running", 1, 6, 6, None),
+        ] {
+            let mut i = row(&[
+                ("updated_at", "2026-12-22T09:00:00Z"),
+                ("local_state", state),
+            ]);
+            for (k, h) in [("local_fallback_at", to_cloud), ("lease_until", lease)] {
+                let v = if h == 0 { 0 } else { began + h * 3600 };
+                i.insert(k.into(), n(v));
+            }
+            let then = |m: i64| at + chrono::Duration::minutes(hours * 60 + m);
+            assert_eq!(idle_hours(&i, then(-1)), 0, "{state} {hours}");
+            assert_eq!(waits_for(&i, then(-1).timestamp()), waits, "{state}");
+            assert_eq!(idle_hours(&i, then(11)), hours, "{state} {hours}: it ends");
+            assert_eq!(waits_for(&i, then(11).timestamp()), None, "{state}");
+        }
+        // Nobody has it: only what it did itself counts.
+        for state in ["running", "checking", "pushed", "moved_to_cloud", ""] {
+            assert_eq!(waits_until(&row(&[("local_state", state)])), 0, "{state}");
+        }
+    }
+
+    /// A plan that was interrupted begins again, also in the cloud.
+    #[test]
+    fn a_plan_leaves_no_work_to_go_on_from() {
+        for (kind, waits) in [("initial", true), ("plan", false), ("ci_fix", false)] {
+            let r = RunRecord::from_item(&row(&[
+                ("local_state", "awaiting_start"),
+                ("local_checkpoint", "k"),
+                ("local_round_kind", kind),
+            ]));
+            assert_eq!(r.work_waits(), waits, "{kind}");
+        }
+    }
+
+    /// The sweep ends what waits for a person, after the same time.
+    #[test]
+    fn the_sweep_waits_for_a_person_as_long() {
+        let sweep = include_str!("../../../../lambda/stuck-run-cleanup/handler.py");
+        let hours = PERSON_WAIT_SECS / 3600;
+        let line = format!("LOCAL_PERSON_WAIT_HOURS = {hours}\n");
+        assert!(sweep.contains(&line), "{line}");
+        let field = format!("WAIT_ENDED_FIELD = \"{WAIT_ENDED}\"\n");
+        assert!(sweep.contains(&field), "{field}");
+    }
+
+    /// What it ends so stays ended until its person says go on: the sweep of
+    /// failed runs takes the words for no error it gets past by itself.
+    #[test]
+    fn a_wait_that_ended_is_not_resumed_by_itself() {
+        for said in [
+            "This run waited 3 days for someone to start it again on its machine or in the cloud, and nobody did. Nothing was removed: the work it sent from the machine is kept, and Retry goes on from it in CoderHelm's cloud.",
+            "This run waited 3 days for someone to keep or drop its files, and nobody did. Nothing was removed: its work is kept, and Retry asks about the files again.",
+            "This run waited 3 days for someone to start it again on its machine or in the cloud, and nobody did. It had sent no work from the machine yet, and Retry goes on in CoderHelm's cloud.",
+            "This run waited 3 days for someone to start it again on its machine or in the cloud, and nobody did. It was still planning, and Retry plans it in CoderHelm's cloud.",
+            "This run waited 3 days for its machine to take it, and it never did. It had sent no work from the machine yet, and Retry goes on in CoderHelm's cloud.",
+        ] {
+            let kind = crate::run_recovery::classify(said).kind;
+            assert!(!kind.resumable(), "{kind:?}: {said}");
+        }
     }
 }

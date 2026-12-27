@@ -163,6 +163,7 @@ pub(crate) async fn offer(
         triggers: Vec::new(),
         what: vec!["checking the code that lands".into()],
         approved: true,
+        there: None,
     };
     let tag = rec.team_kind.map(|kind| super::team::TeamTag {
         kind,

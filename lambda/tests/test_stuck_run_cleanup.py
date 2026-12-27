@@ -279,6 +279,24 @@ class LocalWait(unittest.TestCase):
         old = {"executor": "local", "local_state": "needs_answer", "updated_at": self.at(60 * 80)}
         self.assertFalse(sweep.local_wait(old, self.NOW))
 
+    def test_an_interrupted_run_is_left_until_the_cloud_takes_it(self):
+        run = {
+            "executor": "local", "local_state": "interrupted", "lease_until": self.ts(2),
+            "local_fallback_at": 0, "updated_at": self.at(300),
+        }
+        self.assertTrue(sweep.local_wait(run, self.NOW))
+        quiet = {**run, "lease_until": self.ts(-90), "local_fallback_at": self.ts(240)}
+        self.assertTrue(sweep.local_wait(quiet, self.NOW))
+        self.assertFalse(sweep.local_wait({**quiet, "local_fallback_at": self.ts(-60)}, self.NOW))
+
+    def test_a_started_run_with_no_time_waits_for_its_machine(self):
+        run = {
+            "executor": "local", "local_state": "offered", "local_fallback_at": 0,
+            "updated_at": self.at(180),
+        }
+        self.assertTrue(sweep.local_wait(run, self.NOW))
+        self.assertFalse(sweep.local_wait({**run, "updated_at": self.at(60 * 73)}, self.NOW))
+
     def test_a_run_that_finished_or_moved_is_not_waiting(self):
         for state in ("pushed", "moved_to_cloud", "check_failed", "refused"):
             run = {"executor": "local", "local_state": state, "lease_until": self.ts(5)}
@@ -376,6 +394,52 @@ class Landing(unittest.TestCase):
             {"local_landing_sent_at": self.ago(60), "lease_until": self.ago(-2)},
         ):
             self.assertEqual(self.sweep_one(**more), ([], []))
+
+    def test_a_run_nobody_started_again_ends_and_says_where_its_work_is(self):
+        import datetime as dt
+
+        now = dt.datetime.now(dt.timezone.utc)
+        for more, says in (
+            ({"local_checkpoint": "k"}, "Nothing was removed: the work it sent"),
+            ({}, "It had sent no work"),
+            ({"local_state": "held_files"}, "Nothing was removed: its work is kept"),
+            ({"pr_number": 7}, "Nothing on its pull request was removed"),
+            ({"status": "awaiting_ci", "pr_number": 7}, "Nothing on its pull request was removed"),
+            ({"local_checkpoint": "k", "local_round_kind": "plan"}, "It was still planning"),
+            ({"local_state": "queued"}, "for its machine to take it"),
+            ({"local_state": "offered", "local_checkpoint": "k"}, "the work it sent"),
+        ):
+            waits = {"local_state": "awaiting_start", "local_landing": "", **more}
+            day = {**waits, "updated_at": (now - dt.timedelta(hours=24)).isoformat()}
+            self.assertEqual(self.sweep_one(**day), ([], []), says)
+            late = {**waits, "updated_at": (now - dt.timedelta(hours=73)).isoformat()}
+            self.sweep_one(**late)
+            self.assertEqual(len(self.updates), 1, says)
+            values = self.updates[0]["ExpressionAttributeValues"]
+            why = values.get(":err") or values[":inc"]["reason"]
+            self.assertIn("waited 3 days", why)
+            self.assertIn(says, why)
+            self.assertIn("Retry", why)
+            update = self.updates[0]["UpdateExpression"].split(" REMOVE ")
+            self.assertIn("local_wait_ended = :now", update[0])
+
+    def test_a_run_that_went_on_since_it_was_read_is_not_ended(self):
+        import datetime as dt
+
+        old = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=73)
+        waits = {"local_state": "awaiting_start", "local_landing": "", "updated_at": old.isoformat()}
+        for epoch, says in ((4, "lease_epoch = :was_epoch"), (None, "attribute_not_exists(lease_epoch)")):
+            self.sweep_one(**waits, lease_epoch=epoch)
+            only = self.updates[0]["ConditionExpression"]
+            self.assertIn("local_state = :was_state", only)
+            self.assertIn(says, only)
+            values = self.updates[0]["ExpressionAttributeValues"]
+            self.assertEqual((values[":was_state"], values.get(":was_epoch")), ("awaiting_start", epoch))
+
+    def test_another_stop_says_nothing_of_a_wait(self):
+        _, failed = self.sweep_one(local_state="running", local_landing="")
+        self.assertNotIn("waited", failed[0]["ExpressionAttributeValues"][":err"])
+        self.assertNotIn("local_wait_ended", failed[0]["UpdateExpression"])
 
     def test_after_enough_tries_the_run_ends_and_keeps_its_landing(self):
         sent, failed = self.sweep_one(

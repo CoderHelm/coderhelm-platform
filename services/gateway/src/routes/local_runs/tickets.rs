@@ -121,6 +121,24 @@ fn doing(run: &Item) -> String {
     }
 }
 
+/// What a run on a person's machine waits for, in the list. `mine`: that
+/// person reads it.
+fn waiting(w: store::Wait, mine: bool) -> &'static str {
+    use store::Wait as W;
+    match (w, mine) {
+        (W::Machine, true) => "waits for your machine",
+        (W::Machine, false) => "waits for a machine",
+        (W::PlanReset, true) => "waits for your Claude plan",
+        (W::PlanReset, false) => "waits for a Claude plan",
+        (W::Start, true) => "waits for you to start it",
+        (W::Start, false) => "waits to be started",
+        (W::Interrupted, true) => "interrupted, waits for you",
+        (W::Interrupted, false) => "interrupted",
+        (W::Files, true) => "waits for you, about files",
+        (W::Files, false) => "waits, about files",
+    }
+}
+
 /// What a run that goes on by itself waits for: the plan, the team's tokens
 /// or its model, never a person's answer. `None`: it waits for a person.
 fn waits_for(run: &Item) -> Option<String> {
@@ -214,14 +232,11 @@ pub fn standing(runs: &[Item], me: &str, now: chrono::DateTime<chrono::Utc>) -> 
         .iter()
         .find(|r| trigger_gate::in_flight(st(r, "status"), store::idle_hours(r, now)))
     {
-        let waits = store::waits_for_machine(r, now.timestamp());
+        let mine = st(r, "runner_person") == me;
         return Standing {
-            doing: if !waits {
-                doing(r)
-            } else if st(r, "runner_person") == me {
-                "waits for your machine".into()
-            } else {
-                "waits for a machine".into()
+            doing: match store::waits_for(r, now.timestamp()) {
+                Some(w) => waiting(w, mine).into(),
+                None => doing(r),
             },
             instead: instead(r, me),
             ..of(r, TicketState::CoderHelm)

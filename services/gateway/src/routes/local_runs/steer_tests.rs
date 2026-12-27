@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::steer::{self, Which};
 use super::tables;
-use super::tests::{bearer, beat, enrol, poll, read, seed_run, setup, PRIYA, SAM, TEAM};
+use super::tests::{bearer, beat, claims, enrol, poll, read, seed_run, setup, PRIYA, SAM, TEAM};
 use crate::fake_aws;
 
 type AppState = std::sync::Arc<crate::AppState>;
@@ -356,6 +356,526 @@ async fn a_ticket_starts_from_the_terminal_and_one_at_work_is_shown() {
     assert_eq!(counted(), 1);
 }
 
+/// Retry on an older run while another run of the ticket works or waits: it
+/// names that run, and starts nothing.
+#[tokio::test]
+async fn retry_beside_another_run_of_the_ticket_names_it() {
+    use crate::routes::api::{retry_run, RetryWhere};
+    let (f, state) = setup().await;
+    let now = chrono::Utc::now();
+    let old = (now - chrono::Duration::hours(4)).to_rfc3339();
+    let put = |id: &str, status: &str, local: &str, at: &str| {
+        put_run(
+            &f,
+            id,
+            status,
+            &[
+                ("repo", json!("larkspur/checkout")),
+                ("ticket_source", json!("jira")),
+                ("installation_id", json!(7)),
+                ("local_state", json!(local)),
+                ("local_fallback_at", json!(now.timestamp() + 7200)),
+                ("updated_at", json!(at)),
+            ],
+        )
+    };
+    let press = || async {
+        let r = retry_run(
+            State(state.clone()),
+            axum::Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path("RUNR1".into()),
+            Query(RetryWhere { run_where: None }),
+        );
+        let no = r.await.err()?;
+        Some((no.run_id.unwrap_or_default(), no.why.unwrap_or_default()))
+    };
+    put("RUNR1", "failed", "", &old);
+    let sent = f.store.sent().len();
+    for (status, local, at, says) in [
+        ("running", "", now.to_rfc3339(), "Another run works"),
+        ("running", "limit", old.clone(), "Claude plan to reset"),
+        ("needs_input", "", old.clone(), "Answer it, or close it"),
+    ] {
+        put("RUNR2", status, local, &at);
+        let said = press().await;
+        let (run, why) = said.clone().unwrap_or_default();
+        assert_eq!(run, "RUNR2", "{status} {local}: {said:?}");
+        assert!(why.contains(says), "{status} {local}: {why}");
+    }
+    assert_eq!(f.store.sent().len(), sent, "nothing started");
+    // One that ended, or died long ago, stands in nobody's way.
+    put("RUNR2", "running", "", &old);
+    assert_eq!(press().await, None);
+    assert_eq!(f.store.sent().len(), sent + 1);
+}
+
+/// A run that ended because nobody did what it waited for: Retry goes on with
+/// the same run and what its machine sent, once.
+#[tokio::test]
+async fn retry_goes_on_with_a_run_that_waited_too_long() {
+    use crate::routes::api::{retry_run, RetryWhere};
+    let (f, state) = setup().await;
+    let at = chrono::Utc::now().to_rfc3339();
+    for (id, status, local, moves) in [
+        ("RUNW1", "failed", "awaiting_start", 1),
+        ("RUNW2", "failed", "held_files", 0),
+        ("RUNW3", "completed", "awaiting_start", 1),
+    ] {
+        seed_run(&f, &state, id, id).await;
+        let sets = [
+            ("status", text(status)),
+            ("executor", text("local")),
+            ("local_state", text(local)),
+            ("local_checkpoint", text("the work")),
+            ("local_wait_ended", text(&at)),
+            ("error_message", text("waited")),
+            ("pr_outcome", text("")),
+        ];
+        tables(&state).set_run(TEAM, id, &sets).await.unwrap();
+        let inc = aws_sdk_dynamodb::types::AttributeValue::M(Default::default());
+        let sets = [("round_incomplete", inc)];
+        tables(&state).set_run(TEAM, id, &sets).await.unwrap();
+        let press = || {
+            retry_run(
+                State(state.clone()),
+                axum::Extension(claims(PRIYA, "member", Some("priya-raman"))),
+                Path(id.into()),
+                Query(RetryWhere { run_where: None }),
+            )
+        };
+        let before = f.store.sent().len();
+        let said = press().await;
+        assert!(said.is_ok(), "{id}: {:?}", said.err());
+        let run = row(&f, id);
+        assert_eq!(run["status"], "running", "{run}");
+        assert_eq!(run["local_state"], local, "{run}");
+        assert_eq!(run["local_checkpoint"], "the work", "{run}");
+        assert!(run["error_message"].is_null(), "{run}");
+        let sent = f.store.sent()[before..].to_vec();
+        assert_eq!(sent.len(), moves, "{id}: {sent:?}");
+        for m in sent {
+            assert!(m.contains("override_cloud") && m.contains(id), "{m}");
+        }
+        assert!(press().await.is_err(), "{id}: it goes on already");
+        assert_eq!(f.store.sent().len(), before + moves, "{id}");
+    }
+}
+
+fn text(v: &str) -> aws_sdk_dynamodb::types::AttributeValue {
+    aws_sdk_dynamodb::types::AttributeValue::S(v.into())
+}
+
+/// `hours` from now, as a run keeps a time.
+fn hence(hours: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::hours(hours)).to_rfc3339()
+}
+
+/// Retry doesn't go on with a run that waited too long once something else
+/// did: a new run in its place, its round in the cloud, or its pull request's
+/// end.
+#[tokio::test]
+async fn retry_leaves_a_wait_alone_that_is_over() {
+    use crate::routes::api::{retry_run, RetryWhere};
+    let (f, state) = setup().await;
+    let put = |id: &str, status: &str, more: &[(&str, Value)]| {
+        let mut all = vec![
+            ("repo", json!("larkspur/checkout")),
+            ("ticket_source", json!("jira")),
+            ("installation_id", json!(7)),
+            ("executor", json!("local")),
+            ("local_state", json!("awaiting_start")),
+            ("local_round", json!(1)),
+            ("local_wait_ended", json!(hence(-1))),
+        ];
+        all.extend(more.iter().cloned());
+        put_run(&f, id, status, &all);
+    };
+    let inc = ("round_incomplete", json!({"kind": "ci_fix"}));
+    let closed = ("pr_outcome", json!("closed"));
+    let pr = ("pr_number", json!(7));
+    // An older gateway's Retry started another run and left the time on it.
+    put("RUNO1", "retried", &[]);
+    put("RUNO2", "completed", std::slice::from_ref(&pr));
+    put(
+        "RUNO3",
+        "completed",
+        &[pr.clone(), inc.clone(), closed.clone()],
+    );
+    put("RUNO4", "failed", &[pr, closed]);
+    for (id, says) in [
+        ("RUNO1", ""),
+        ("RUNO2", ""),
+        ("RUNO3", "pull request was closed"),
+        ("RUNO4", "pull request was closed"),
+    ] {
+        let was = row(&f, id)["status"].clone();
+        let r = retry_run(
+            State(state.clone()),
+            axum::Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path(id.into()),
+            Query(RetryWhere { run_where: None }),
+        );
+        let why = match r.await {
+            Err(no) => no.why.unwrap_or_default(),
+            Ok(_) => panic!("{id} went on: {}", row(&f, id)),
+        };
+        assert!(why.contains(says), "{id}: {why}");
+        assert_eq!(row(&f, id)["status"], was, "{id}");
+    }
+    assert_eq!(f.store.sent().len(), 0);
+}
+
+/// No machine is offered a round its run ended with. One that a review or a
+/// red check began since is offered, also before the run says so.
+#[tokio::test]
+async fn a_round_its_run_ended_with_is_offered_to_nobody() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let t = tables(&state);
+    for (id, status, ended, follows, offered) in [
+        ("RUNW4", "failed", "then", false, false),
+        ("RUNW5", "completed", &*hence(1), true, false),
+        ("RUNW6", "completed", &*hence(-1), true, true),
+        // The cloud works on it since, for another comment.
+        ("RUNW7", "running", &*hence(1), true, false),
+        ("RUNW8", "failed", "", false, false),
+        ("RUNW9", "failed", "", true, true),
+        ("RUNX1", "retried", "", false, false),
+        ("RUNX2", "retried", "", true, false),
+    ] {
+        seed_run(&f, &state, id, id).await;
+        let mut w = t.work(TEAM, PRIYA, id).await.unwrap().unwrap();
+        w.follow_up = follows;
+        t.put_work(&w).await.unwrap();
+        let sets = [
+            ("status", text(status)),
+            ("local_wait_ended", text(ended)),
+            ("updated_at", text(&hence(1))),
+        ];
+        t.set_run(TEAM, id, &sets).await.unwrap();
+        let (_, v) = poll(&state, &tok, beat()).await;
+        let offers = v["offers"].as_array().cloned().unwrap_or_default();
+        let got = offers.iter().any(|o| o["run_id"] == id);
+        assert_eq!(got, offered, "{id} {status}: {v}");
+        // Off the queue, what Retry goes on with stays on the run.
+        let left = t.work(TEAM, PRIYA, id).await.unwrap();
+        assert_eq!(left.is_some(), offered, "{id}");
+        let kept = !row(&f, id)["local_ended_round"].is_null();
+        assert_eq!(kept, ["RUNW5", "RUNW7"].contains(&id), "{id}");
+        t.delete_work(TEAM, PRIYA, id).await.unwrap();
+    }
+    // One that a review began after Retry had started another run is.
+    seed_run(&f, &state, "RUNX4", "SHOP-505").await;
+    let mut w = t.work(TEAM, PRIYA, "RUNX4").await.unwrap().unwrap();
+    (w.follow_up, w.since_retry) = (true, true);
+    t.put_work(&w).await.unwrap();
+    let sets = [("status", text("retried")), ("updated_at", text(&hence(1)))];
+    t.set_run(TEAM, "RUNX4", &sets).await.unwrap();
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"][0]["run_id"], "RUNX4", "{v}");
+    t.delete_work(TEAM, PRIYA, "RUNX4").await.unwrap();
+    // Nor does one that was offered begin.
+    seed_run(&f, &state, "RUNX3", "SHOP-504").await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer_id = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let sets = [("status", text("failed"))];
+    t.set_run(TEAM, "RUNX3", &sets).await.unwrap();
+    let claim = super::runner::claim(
+        State(state.clone()),
+        bearer(&tok),
+        Path("RUNX3".into()),
+        Json(ClaimRequest { offer_id }),
+    );
+    let (s, v) = read(claim.await).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+}
+
+/// A round that was changed or replaced since it was read is neither offered,
+/// taken nor removed as it was.
+#[tokio::test]
+async fn a_round_that_changed_since_it_was_read_is_left_alone() {
+    use common::local_runs::store::Write;
+    let (f, state) = setup().await;
+    let t = tables(&state);
+    seed_run(&f, &state, "RUNZ1", "SHOP-506").await;
+    let read = || async { t.work(TEAM, PRIYA, "RUNZ1").await.unwrap().unwrap() };
+    let was = read().await;
+    let mut more = was.clone();
+    more.triggers = vec!["review:2".into()];
+    assert_eq!(t.renew_work(&more).await.unwrap(), Write::Done);
+    let at = super::now();
+    let offered = t.offer(&was, "dev-1", "O1", at + 60, at).await.unwrap();
+    assert_eq!(offered, Write::Refused);
+    let offered = t.offer(&read().await, "dev-1", "O1", at + 60, at).await;
+    assert_eq!(offered.unwrap(), Write::Done);
+    let taken = t.take_offer(&more, "dev-1", "O1", at).await.unwrap();
+    assert_eq!(taken, Write::Refused);
+    assert_eq!(t.renew_work(&more).await.unwrap(), Write::Refused);
+    let replaced = t.replace_work(&more, Some(&was)).await.unwrap();
+    assert_eq!(replaced, Write::Refused);
+    assert_eq!(t.replace_work(&more, None).await.unwrap(), Write::Refused);
+    assert_eq!(t.drop_work(&was).await.unwrap(), Write::Refused);
+    let now = read().await;
+    assert_eq!((now.state.as_str(), now.triggers.len()), ("offered", 1));
+    assert_eq!(t.drop_work(&now).await.unwrap(), Write::Done);
+    assert!(t.work(TEAM, PRIYA, "RUNZ1").await.unwrap().is_none());
+}
+
+/// A pull request closed and opened again holds nothing up any more.
+#[tokio::test]
+async fn a_pull_request_opened_again_is_not_over() {
+    use crate::routes::github_webhook::open_again;
+    let (f, state) = setup().await;
+    for (id, repo, outcome) in [
+        ("RUNY1", "larkspur/checkout", "closed"),
+        ("RUNY2", "larkspur/billing", "merged"),
+    ] {
+        let more = [
+            ("repo", json!(repo)),
+            ("team_repo", json!(format!("{TEAM}#{repo}"))),
+            ("pr_number", json!(7)),
+            ("pr_outcome", json!(outcome)),
+        ];
+        put_run(&f, id, "completed", &more);
+        let (owner, name) = repo.split_once('/').unwrap();
+        let payload = json!({"repository": {"name": name, "owner": {"login": owner}},
+            "pull_request": {"number": 7, "user": {"login": "coderhelm[bot]"}}});
+        open_again(&state, TEAM, &payload).await;
+    }
+    assert!(row(&f, "RUNY1")["pr_outcome"].is_null());
+    assert_eq!(row(&f, "RUNY2")["pr_outcome"], "merged");
+}
+
+/// A pull request that is merged or closed takes the round its run kept with
+/// it: nobody goes on with that one any more.
+#[tokio::test]
+async fn a_merged_or_closed_pull_request_ends_the_round_its_run_kept() {
+    use crate::routes::github_webhook::handle_pull_request;
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let t = tables(&state);
+    for (id, number, merged) in [("RUNV1", 21, true), ("RUNV2", 22, false)] {
+        seed_run(&f, &state, id, id).await;
+        let mut w = t.work(TEAM, PRIYA, id).await.unwrap().unwrap();
+        w.follow_up = true;
+        t.put_work(&w).await.unwrap();
+        let mut item = row(&f, id);
+        for (k, v) in [
+            ("status", json!("completed")),
+            ("repo", json!("larkspur/checkout")),
+            ("team_repo", json!(format!("{TEAM}#larkspur/checkout"))),
+            ("pr_number", json!(number)),
+            ("local_wait_ended", json!(hence(1))),
+            ("updated_at", json!(hence(1))),
+        ] {
+            item[k] = v;
+        }
+        let item: Vec<_> = item.as_object().unwrap().iter().collect();
+        let item: Vec<_> = item
+            .iter()
+            .map(|(k, v)| (k.as_str(), (*v).clone()))
+            .collect();
+        f.store.put("runs", &item);
+        poll(&state, &tok, beat()).await;
+        assert!(!row(&f, id)["local_ended_round"].is_null(), "{id} kept it");
+
+        let payload = json!({"action": "closed", "sender": {"login": "priya-raman"},
+            "repository": {"name": "checkout", "full_name": "larkspur/checkout",
+                "owner": {"login": "larkspur"}},
+            "pull_request": {"number": number, "merged": merged, "title": "Show the total",
+                "user": {"login": "coderhelm[bot]"}, "head": {"ref": "coderhelm/shop-1"},
+                "merged_at": merged.then(|| hence(0)), "closed_at": hence(0)}});
+        handle_pull_request(&state, &payload, 42, TEAM, id)
+            .await
+            .unwrap();
+        let after = row(&f, id);
+        assert_eq!(
+            after["pr_outcome"],
+            if merged { "merged" } else { "closed" },
+            "{id}"
+        );
+        assert!(after["local_ended_round"].is_null(), "{id}: {after}");
+    }
+}
+
+/// Whatever goes on with a run takes away that its wait ended.
+#[tokio::test]
+async fn a_run_that_goes_on_has_no_ended_wait() {
+    use runner_api::machines::{Executor, LocalState, RouteReason};
+    let (f, state) = setup().await;
+    let t = tables(&state);
+    let why = RouteReason::AssigneeRunner;
+    for (n, to) in [
+        Some((Executor::Local, Some(LocalState::Queued))),
+        Some((Executor::Local, Some(LocalState::Checking))),
+        Some((Executor::Cloud, None)),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("RUNG{n}");
+        seed_run(&f, &state, &id, &id).await;
+        let sets = [("local_wait_ended", text(&hence(-1)))];
+        t.set_run(TEAM, &id, &sets).await.unwrap();
+        match to {
+            Some((e, st)) => t.set_route(TEAM, &id, e, why, st).await.unwrap(),
+            None => {
+                let now = super::now();
+                t.take_over(TEAM, &id, 0, "cloud:move", now, &[])
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(row(&f, &id)["local_wait_ended"].is_null(), "{to:?}");
+    }
+}
+
+/// Start gives the machine as long as any to take the round, and a run that
+/// ended meanwhile isn't started.
+#[tokio::test]
+async fn a_start_counts_from_when_it_was_pressed() {
+    let (f, state) = setup().await;
+    let stopped = runner_api::run::Outcome::Stopped;
+    ends(&f, &state, "RUNP1", &[], stopped, String::new()).await;
+    let set = |k: &'static str, v: String| {
+        let t = tables(&state);
+        async move { t.set_run(TEAM, "RUNP1", &[(k, text(&v))]).await.unwrap() }
+    };
+    let press = || {
+        let me = axum::Extension(claims(PRIYA, "member", Some("priya-raman")));
+        super::dash::run_start(State(state.clone()), me, Path("RUNP1".into()))
+    };
+    set("updated_at", hence(-71)).await;
+    let (s, v) = read(press().await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(idle_in(&state, "RUNP1", 5).await, 0, "{}", row(&f, "RUNP1"));
+    set("status", "failed".into()).await;
+    set("local_state", "awaiting_start".into()).await;
+    let (s, v) = read(press().await).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+}
+
+/// A round its person interrupted and left, on a machine that stays on: after
+/// 3 days the machine is told to stop, sends what it has, and the run ends as
+/// any that waited so long. Nothing stops one that is told something.
+#[tokio::test]
+async fn an_interrupted_round_ends_on_a_machine_that_stays_on() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUNH1", "SHOP-505").await;
+    let t = tables(&state);
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer_id = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let claim = super::runner::claim(
+        State(state.clone()),
+        bearer(&tok),
+        Path("RUNH1".into()),
+        Json(ClaimRequest { offer_id }),
+    );
+    assert_eq!(read(claim.await).await.0, StatusCode::OK);
+    let says = |interrupted: bool| {
+        let mut b = beat();
+        b.held = vec![HeldRun {
+            run_id: "RUNH1".into(),
+            round: 1,
+            epoch: 1,
+            acked_seq: 0,
+            alive: true,
+            interrupted,
+        }];
+        let (state, tok) = (state.clone(), tok.clone());
+        async move {
+            let (_, v) = poll(&state, &tok, b).await;
+            v["leases"][0]["verdict"].clone()
+        }
+    };
+    let since = || row(&f, "RUNH1")["local_interrupted_at"].as_i64();
+    assert_eq!(says(true).await, "held");
+    assert!(since().unwrap_or(0) > 0, "{}", row(&f, "RUNH1"));
+    // Work it sends meanwhile doesn't start the wait again.
+    let then = super::now() - 71 * 3600;
+    let ago = |at: i64| aws_sdk_dynamodb::types::AttributeValue::N(at.to_string());
+    let sets = [
+        ("local_interrupted_at", ago(then)),
+        ("local_state", text("running")),
+    ];
+    t.set_run(TEAM, "RUNH1", &sets).await.unwrap();
+    assert_eq!(says(true).await, "held");
+    assert_eq!(since(), Some(then));
+    // Its person went on, and interrupted it again.
+    assert_eq!(says(false).await, "held");
+    assert_eq!(since(), Some(0));
+    // Left for 3 days; something said to it is on its way first.
+    let then = super::now() - 73 * 3600;
+    let sets = [("local_interrupted_at", ago(then))];
+    t.set_run(TEAM, "RUNH1", &sets).await.unwrap();
+    let mut m = common::steer::Message {
+        id: "M1".into(),
+        route: "live".into(),
+        text: "Go on, please.".into(),
+        ..Default::default()
+    };
+    let keep = |m: &common::steer::Message| {
+        let all = serde_json::to_string(std::slice::from_ref(m)).unwrap();
+        let t = tables(&state);
+        async move {
+            let sets = [(common::steer::FIELD, text(&all))];
+            t.set_run(TEAM, "RUNH1", &sets).await.unwrap()
+        }
+    };
+    keep(&m).await;
+    assert_eq!(says(true).await, "held");
+    m.picked_at = hence(-80);
+    keep(&m).await;
+    assert_eq!(says(true).await, "stop");
+    let done = super::runner::finish(
+        State(state.clone()),
+        bearer(&tok),
+        Path("RUNH1".into()),
+        Json(runner_api::run::FinishRequest {
+            round: 1,
+            epoch: 1,
+            outcome: runner_api::run::Outcome::Stopped,
+            code: "R-STOPPED".into(),
+            resets_at: String::new(),
+            readiness: None,
+        }),
+    );
+    let (s, v) = read(done.await).await;
+    assert_eq!((s, &v["next"]), (StatusCode::OK, &json!("waiting")), "{v}");
+    let run = row(&f, "RUNH1");
+    assert_eq!(run["local_state"], "awaiting_start", "{run}");
+    assert_eq!(run["local_end_code"], "R-INTERRUPTED", "{run}");
+    // The sweep counts from the interruption, so it ends it now.
+    let at = chrono::DateTime::parse_from_rfc3339(run["updated_at"].as_str().unwrap());
+    assert_eq!(at.unwrap().timestamp(), then, "{run}");
+    let notes = run["progress_notes"].to_string();
+    assert!(
+        notes.contains("Nobody went on with it for 3 days"),
+        "{notes}"
+    );
+}
+
+/// Its person waits for their plan's reset, in a team that waits for no
+/// machine: theirs still gets a moment to take it before the cloud does.
+#[tokio::test]
+async fn a_machine_gets_a_moment_after_the_reset() {
+    let (f, state) = setup().await;
+    let policy = runner_api::policy::LocalRunsPolicy {
+        fallback: runner_api::policy::Fallback::CloudNow,
+        ..Default::default()
+    };
+    let admin = axum::Extension(claims(super::tests::ADMIN, "admin", Some("dana-k")));
+    let saved = super::dash::save_policy(State(state.clone()), admin, Json(policy)).await;
+    assert_eq!(read(saved).await.0, StatusCode::OK);
+    let limit = runner_api::run::Outcome::Limit;
+    ends(&f, &state, "RUNL6", &[], limit, hence(5)).await;
+    let work = tables(&state).work(TEAM, PRIYA, "RUNL6").await;
+    let w = work.unwrap().unwrap();
+    assert!(w.due_at() >= w.hold_until + 300, "{w:?}");
+}
+
 /// `coderhelm retry` is the page's Retry: the same checks, and the old run
 /// becomes the one tried again, once.
 #[tokio::test]
@@ -501,6 +1021,153 @@ async fn an_interrupted_run_waits_on_its_machine_and_never_goes_on_by_itself() {
         rec.state,
         Some(runner_api::machines::LocalState::AwaitingStart)
     );
+    // Its page names no time at which the cloud takes it, and it holds its
+    // ticket for 3 days.
+    let run = row(&f, "RUNS3");
+    assert_eq!(run["local_fallback_at"], 0, "{run}");
+    let notes = run["progress_notes"].to_string();
+    assert!(notes.contains("It waits up to 3 days"), "{notes}");
+    assert_eq!(idle_in(&state, "RUNS3", 71).await, 0);
+    assert_eq!(idle_in(&state, "RUNS3", 73).await, 73);
+}
+
+/// The machine sent work before its round was interrupted: a start there
+/// begins the round again, so the page and the Activity say that only the
+/// cloud goes on from that work.
+#[tokio::test]
+async fn an_interrupted_run_says_that_its_work_goes_on_in_the_cloud() {
+    let (f, state) = setup().await;
+    let me = || axum::Extension(claims(PRIYA, "member", Some("priya-raman")));
+    for (run, sent) in [("RUNI1", "the work"), ("RUNI2", "")] {
+        let sets = [("local_checkpoint", text(sent))];
+        let stopped = runner_api::run::Outcome::Stopped;
+        let tok = ends(&f, &state, run, &sets, stopped, String::new()).await;
+        let has = !sent.is_empty();
+        let notes = row(&f, run)["progress_notes"].to_string();
+        assert_eq!(notes.contains("from the work it sent"), has, "{notes}");
+        let (s, v) =
+            read(super::dash::run_local(State(state.clone()), me(), Path(run.into())).await).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["work_sent"] == true, has, "{v}");
+        let (_, v) = poll(&state, &tok, beat()).await;
+        let offers = v["offers"].as_array().unwrap();
+        let mine = offers.iter().find(|o| o["run_id"] == run).unwrap();
+        let claim = super::runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path(run.into()),
+            Json(ClaimRequest {
+                offer_id: mine["offer_id"].as_str().unwrap().into(),
+            }),
+        );
+        let (s, v) = read(claim.await).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        // It begins from the commit the round began from, and nothing in
+        // what it gets names the work.
+        assert_eq!(v["brief"]["base_sha"], super::tests::BASE, "{v}");
+        assert!(!v.to_string().contains("the work"), "{v}");
+    }
+}
+
+fn row(f: &fake_aws::Fake, run: &str) -> Value {
+    let mut rows = f.store.rows("runs").into_iter();
+    rows.find(|r| r["run_id"] == run).unwrap()
+}
+
+/// How long the run will count as idle in `hours` hours.
+async fn idle_in(state: &std::sync::Arc<crate::AppState>, run: &str, hours: i64) -> i64 {
+    let Ok(item) = super::dash::run_item(state, TEAM, run).await else {
+        panic!("{run} is gone")
+    };
+    let then = chrono::Utc::now() + chrono::Duration::hours(hours) + chrono::Duration::minutes(1);
+    common::local_runs::store::idle_hours(&item, then)
+}
+
+/// The run's first round, claimed by Priya's machine and ended so.
+async fn ends(
+    f: &fake_aws::Fake,
+    state: &std::sync::Arc<crate::AppState>,
+    run: &str,
+    sets: &[(&str, aws_sdk_dynamodb::types::AttributeValue)],
+    outcome: runner_api::run::Outcome,
+    resets_at: String,
+) -> String {
+    let (tok, _, _) = enrol(state, "Priya's MacBook").await;
+    seed_run(f, state, run, run).await;
+    let t = tables(state);
+    let mut w = t.work(TEAM, PRIYA, run).await.unwrap().unwrap();
+    // The hand-off's own wait is nearly over.
+    w.fallback_at = super::now() + 60;
+    t.put_work(&w).await.unwrap();
+    let (_, v) = poll(state, &tok, beat()).await;
+    let offer_id = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let claim = super::runner::claim(
+        State(state.clone()),
+        bearer(&tok),
+        Path(run.into()),
+        Json(ClaimRequest { offer_id }),
+    );
+    assert_eq!(read(claim.await).await.0, StatusCode::OK);
+    t.set_run(TEAM, run, sets).await.unwrap();
+    let done = super::runner::finish(
+        State(state.clone()),
+        bearer(&tok),
+        Path(run.into()),
+        Json(runner_api::run::FinishRequest {
+            round: 1,
+            epoch: 1,
+            code: match outcome {
+                runner_api::run::Outcome::Stopped => "R-INTERRUPTED".into(),
+                _ => String::new(),
+            },
+            outcome,
+            resets_at,
+            readiness: None,
+        }),
+    );
+    let (s, v) = read(done.await).await;
+    assert_eq!((s, &v["next"]), (StatusCode::OK, &json!("waiting")), "{v}");
+    tok
+}
+
+/// Its person chose to wait for their plan's reset: the cloud takes the run
+/// only when no machine did after that, and the ticket is held until then.
+#[tokio::test]
+async fn a_run_at_its_plans_limit_waits_for_the_reset() {
+    let (f, state) = setup().await;
+    let resets = chrono::Utc::now() + chrono::Duration::hours(5);
+    let limit = runner_api::run::Outcome::Limit;
+    ends(&f, &state, "RUNL5", &[], limit, resets.to_rfc3339()).await;
+    let work = tables(&state).work(TEAM, PRIYA, "RUNL5").await;
+    let w = work.unwrap().unwrap();
+    assert!(w.hold_until >= resets.timestamp(), "{w:?}");
+    assert!(w.due_at() > w.hold_until, "the cloud comes after: {w:?}");
+    assert_eq!(row(&f, "RUNL5")["local_fallback_at"], json!(w.due_at()));
+    assert_eq!(idle_in(&state, "RUNL5", 5).await, 0);
+    assert!(idle_in(&state, "RUNL5", 24 * 9).await > 2, "never for good");
+}
+
+/// A round that ended on its question waits as any run that asks: it can be
+/// answered.
+#[tokio::test]
+async fn a_run_that_asked_on_a_machine_can_be_answered() {
+    let (f, state) = setup().await;
+    let asked =
+        json!({"questions": [{"id": "q1", "question": "Which currency does the total use?"}]});
+    let sets = [
+        ("questions", text(&asked.to_string())),
+        ("local_handback", text("product_decision")),
+        ("local_state", text("needs_answer")),
+    ];
+    let parked = runner_api::run::Outcome::Parked;
+    ends(&f, &state, "RUNQ5", &sets, parked, String::new()).await;
+    let run = row(&f, "RUNQ5");
+    let status = run["status"].as_str().unwrap();
+    let no = crate::routes::run_answer::not_answerable(status, true);
+    assert_eq!(no, None, "{run}");
+    assert_eq!(run["local_state"], "needs_answer");
+    let on = run["waiting_on"].to_string();
+    assert!(on.contains("Which currency"), "{on}");
 }
 
 /// A command typed, or a key pressed on the screen, is the person using
