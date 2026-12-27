@@ -57,6 +57,13 @@ pub fn comment_wakes(item: &Item) -> (bool, String) {
     (resumes, if resumes { wait.action } else { String::new() })
 }
 
+/// Whether the run waits for a yes to its plan, which only the run page takes.
+pub fn waits_for_plan_yes(item: &Item) -> bool {
+    let asked = text(item, common::run_questions::FIELD_QUESTIONS);
+    super::run_answer::person_has(item).is_none()
+        && common::foryou::waits_for_plan_yes(text(item, "status"), asked)
+}
+
 /// The run a ticket run started for a waiting run takes up (its plan and
 /// branch), as Retry does: unless the plan was what stopped it
 /// (`run_status::retry_resumes_stop`).

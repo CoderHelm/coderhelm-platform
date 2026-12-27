@@ -821,6 +821,13 @@ impl Git {
                 self.said.push(s("body"));
                 Some((201, json!({"id": self.said.len(), "body": s("body")})))
             }
+            ("GET", ["issues", "7", "comments"]) => {
+                let list = self.said.iter().enumerate().map(|(i, body)| {
+                    json!({"id": i + 1, "body": body, "created_at": "2026-12-01T10:00:00Z",
+                        "user": {"login": "coderhelm[bot]", "type": "Bot"}})
+                });
+                Some((200, json!(list.collect::<Vec<_>>())))
+            }
             ("GET", ["pulls", "1", "files"]) => {
                 let head = self.head();
                 Some((200, json!(self.changed(BASE, &head))))

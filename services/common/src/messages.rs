@@ -521,6 +521,9 @@ pub struct JiraCommentMessage {
     /// is read as the answer to it.
     #[serde(default)]
     pub waiting_for: String,
+    /// How often it was sent again because the model couldn't read it.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub model_retries: u32,
 }
 
 /// A lesson job (gateway on a closed PR, or the feedback pass on a comment).
@@ -1648,6 +1651,11 @@ pub struct TicketMessage {
     /// finishes what is left. Never serialized.
     #[serde(skip)]
     pub retry_of_run: bool,
+    /// Whether the message that started the run carried a yes to its plan.
+    /// Kept across the run's steps, whose `answers` also hold what people
+    /// answered in the ticket's earlier runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_yes: Option<bool>,
     /// Times this run was sent again after a transient model error (a 5xx,
     /// 429, 529 or network failure that outlasted the client's own retries).
     /// The run keeps its run_id across these, like a continuation.
@@ -1886,6 +1894,7 @@ impl Default for TicketMessage {
             first_attempt_ms: 0,
             resume_from: None,
             retry_of_run: false,
+            plan_yes: None,
             model_retries: 0,
             github_wait: Default::default(),
             ticket_type: None,
