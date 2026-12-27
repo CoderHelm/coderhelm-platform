@@ -434,6 +434,28 @@ pub async fn on_github_issue_comment(
     .is_ok()
 }
 
+/// A command to CoderHelm on an issue whose newest run waits for a yes to its
+/// plan: read like any other comment there, so a yes starts no second run.
+/// `false` when no run waits so.
+pub async fn on_plan_that_waits(
+    state: &AppState,
+    payload: &Value,
+    installation_id: u64,
+    team_id: &str,
+) -> bool {
+    let issue = &payload["issue"];
+    if issue["pull_request"].is_object() {
+        return false;
+    }
+    let ticket_id = format!("GH-{}", issue["number"].as_u64().unwrap_or(0));
+    let repo = payload["repository"]["full_name"].as_str().unwrap_or("");
+    let run = newest_run(state, team_id, &ticket_id, repo).await;
+    if !run.is_some_and(|r| super::run_wake::waits_for_plan_yes(&r)) {
+        return false;
+    }
+    answer_waiting_run(state, payload, installation_id, team_id, &ticket_id).await
+}
+
 /// A person's comment on a GitHub issue whose newest run waits on a person
 /// for it: kept, and sent to the worker with the issue's run that takes up
 /// the waiting run (its plan and branch, as Retry does), so the run goes on
@@ -454,7 +476,10 @@ async fn answer_waiting_run(
         return false;
     };
     let (resumes, waiting_for) = super::run_wake::comment_wakes(&item);
-    if !resumes {
+    // A plan that waits for a yes: the worker says where to give it, or
+    // starts the issue again with what the comment asks to change.
+    let plan_waits = super::run_wake::waits_for_plan_yes(&item);
+    if !resumes && !plan_waits {
         return false;
     }
     let user = &payload["comment"]["user"];
@@ -490,21 +515,23 @@ async fn answer_waiting_run(
     let run_id = field("run_id");
     // Kept as context for the run it starts, which reads the issue's
     // comments; the worker reads this one first.
-    keep(
-        state,
-        &Incoming {
-            team_id,
-            installation_id,
-            source: Source::Github,
-            ticket_id,
-            comment_id: &id,
-            author,
-            author_kind: kind,
-            text,
-            ..Default::default()
-        },
-    )
-    .await;
+    if resumes {
+        keep(
+            state,
+            &Incoming {
+                team_id,
+                installation_id,
+                source: Source::Github,
+                ticket_id,
+                comment_id: &id,
+                author,
+                author_kind: kind,
+                text,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
     let message = WorkerMessage::JiraComment(JiraCommentMessage {
         team_id: team_id.to_string(),
         installation_id,
@@ -522,9 +549,11 @@ async fn answer_waiting_run(
             team_id,
             installation_id,
             payload,
-            super::run_wake::resumed_from(&item),
+            resumes
+                .then(|| super::run_wake::resumed_from(&item))
+                .flatten(),
         )))),
-        resumes: Some(true),
+        resumes: Some(resumes),
         waiting_for,
     });
     let body = match serde_json::to_string(&message) {

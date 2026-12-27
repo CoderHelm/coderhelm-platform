@@ -216,6 +216,50 @@ async fn retry_of_a_run_the_guard_stopped_takes_up_its_plan_and_branch() {
     assert_eq!(w.f.store.sent().len(), 1, "a second run was queued");
 }
 
+/// A comment on an issue whose plan waits for a yes goes to the worker, which
+/// says where to give it: a command to CoderHelm starts no run by itself.
+#[tokio::test]
+async fn a_comment_on_a_plan_that_waits_for_a_yes_is_read_first() {
+    use super::ticket_comments::{on_github_issue_comment, on_plan_that_waits};
+    let w = World::with_run_stopped_in("done").await;
+    let said = |body: &str| {
+        json!({
+            "action": "created",
+            "issue": {"number": 41, "title": "Add the card block", "body": "Show it."},
+            "comment": {"id": 9, "body": body, "author_association": "MEMBER",
+                "user": {"login": "dana-ortiz", "type": "User", "id": 5}},
+            "repository": {"name": "site", "full_name": "acme/site",
+                "owner": {"login": "acme"}},
+        })
+    };
+    let command = said("@coderhelm go ahead");
+    assert!(!on_plan_that_waits(&w.state, &command, 4242, TEAM).await);
+    let asked = json!({"questions": [{"id": "q1", "question": common::foryou::PLAN_QUESTION}]});
+    let wait = json!({"action": "Answer CoderHelm's question on the run page",
+        "handback": "approval"});
+    for (field, value) in [
+        ("status", "needs_input".to_string()),
+        (common::run_questions::FIELD_QUESTIONS, asked.to_string()),
+        (common::run_wait::FIELD_WAITING_ON, wait.to_string()),
+    ] {
+        let set = [(field, AttributeValue::S(value))];
+        let tables = super::local_runs::tables(&w.state);
+        tables.set_run(TEAM, RUN, &set).await.unwrap();
+    }
+    assert!(on_plan_that_waits(&w.state, &command, 4242, TEAM).await);
+    assert!(on_github_issue_comment(&w.state, &said("Go ahead"), 4242, TEAM).await);
+    let sent = w.f.store.sent();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    for s in sent {
+        let common::messages::WorkerMessage::JiraComment(m) = serde_json::from_str(&s).unwrap()
+        else {
+            panic!("a run was started: {s}");
+        };
+        assert_eq!((m.run_id.as_str(), m.resumes), (RUN, Some(false)));
+        assert!(!s.contains("resume_from"), "{s}");
+    }
+}
+
 #[tokio::test]
 async fn retry_of_a_run_stopped_while_planning_starts_over() {
     let w = World::with_run_stopped_in("plan_review").await;

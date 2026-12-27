@@ -21,6 +21,10 @@
 //! (`common::run_wake`): it resumes the run, whatever words it uses, unless
 //! it only reports status or says the work is done elsewhere. A question
 //! back is read by the resumed run, which asks again only if it must.
+//!
+//! A run that waits for a yes to its plan gets it on the run page only: a
+//! comment that asks for a change to the plan starts the ticket again with
+//! it, and any other is told once where to approve ([`where_to_approve`]).
 
 use crate::agent::provider::ModelProvider;
 use crate::models::{JiraCommentMessage, TokenUsage, WorkerMessage};
@@ -372,9 +376,72 @@ async fn dispatch(state: &WorkerState, msg: &JiraCommentMessage, action: &Worker
     }
 }
 
+/// What the model is told of a run that waits for a yes to its plan.
+const PLAN_WAITS: &str = "a yes to the plan it wrote, which can only be given on the run page. \
+     A comment that approves the plan or tells CoderHelm to go ahead with it is `other`; one that \
+     asks for something else in the plan is `new_requirement`.";
+
+/// Whether the ticket's run waits for a yes to its plan.
+async fn waits_for_plan_yes(state: &WorkerState, msg: &JiraCommentMessage) -> Result<bool, String> {
+    if msg.run_id.is_empty() {
+        return Ok(false);
+    }
+    let (table, run) = (
+        &state.config.runs_table_name,
+        (msg.team_id.as_str(), msg.run_id.as_str()),
+    );
+    common::foryou::run_waits_for_plan_yes(&state.dynamo, table, run, &msg.run_status).await
+}
+
+/// Whether a comment on such a run is told where to approve: it isn't work
+/// for the plan, nor only a word on how things stand.
+fn told_where(intent: Option<Intent>, act: Act) -> bool {
+    act == Act::Nothing && matches!(intent, Some(Intent::Other | Intent::Question))
+}
+
+/// Says on the ticket, once, where the plan is approved.
+async fn where_to_approve(state: &WorkerState, msg: &JiraCommentMessage) {
+    use common::conversation::Say;
+    let Some(WorkerMessage::Ticket(t)) = msg.action.as_deref() else {
+        return;
+    };
+    let slot = format!("approve-plan-{}", msg.run_id);
+    let said = if matches!(t.source, crate::models::TicketSource::Github) {
+        let runs = common::start_work::runs_url();
+        let line = format!(
+            "The plan is approved on the run's page in CoderHelm: open it from [Runs]({runs}). \
+             Coding starts from there."
+        );
+        let say = Say::note(&slot, line);
+        let secrets = &state.secrets;
+        let (id, key) = (&secrets.github_app_id, &secrets.github_private_key);
+        match crate::clients::github::GitHubClient::new(id, key, msg.installation_id, &state.http) {
+            Ok(gh) => {
+                let (owner, name) = (&t.repo_owner, &t.repo_name);
+                let said = super::conversation::github(&gh, owner, name, t.issue_number, say);
+                said.await.map(|_| ()).map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    } else {
+        let page = common::start_work::run_url(&msg.run_id);
+        let line =
+            format!("The plan is approved on the run page: {page} Coding starts from there.");
+        let (team, key) = (&msg.team_id, &msg.ticket_id);
+        let title = "Approve the plan on the run page";
+        super::conversation::jira(state, team, key, Say::note(&slot, line), "info", title)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    if let Err(e) = said {
+        warn!(ticket_id = %msg.ticket_id, error = %e, "Could not say where the plan is approved");
+    }
+}
+
 pub async fn run(
     state: &WorkerState,
-    msg: JiraCommentMessage,
+    mut msg: JiraCommentMessage,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Comments kept while a run worked on the ticket (see
     // `ticket_comments`) are read first: a request to stop ends the run
@@ -391,8 +458,13 @@ pub async fn run(
     )
     .await?;
     let mut usage = TokenUsage::default();
-    let intent = classify(state, &provider, &msg, &mut usage).await;
     let kind = action_kind(msg.action.as_deref());
+    let plan_waits = kind == ActionKind::Run && waits_for_plan_yes(state, &msg).await?;
+    if plan_waits {
+        msg.waiting_for = PLAN_WAITS.to_string();
+        msg.resumes = Some(false);
+    }
+    let intent = classify(state, &provider, &msg, &mut usage).await;
     let waiting = waits_for_answer(msg.resumes, &msg.run_status);
     let act = decide_waiting(intent, waiting, kind);
     info!(
@@ -410,6 +482,9 @@ pub async fn run(
     };
     let direction = is_direction(intent, waiting, &msg.run_status)
         .then(|| format!("{}: {}", note.author, common::truncate_str(&note.text, 600)));
+    if plan_waits && told_where(intent, act) {
+        where_to_approve(state, &msg).await;
+    }
     match act {
         Act::Dispatch => {
             record(state, &msg, note, None).await;

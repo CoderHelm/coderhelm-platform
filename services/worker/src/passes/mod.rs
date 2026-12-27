@@ -24,6 +24,9 @@ const _: () = assert!(MIN_TIME_FOR_IMPLEMENT_SECS >= 150 + 120 + 180);
 
 /// The pass the checks on the open pull request run under.
 pub(crate) const PASS_CHECKS: &str = "review";
+/// The run field that says its plan was made after a yes to another one: it
+/// waits for a yes of its own.
+const PLAN_UNSEEN: &str = "plan_unseen";
 
 /// Other repos of the same owner that an agent tried to read or edit, by the
 /// paths it passed (`owner/other-repo/path/to/file`): a sign the ticket's
@@ -1587,7 +1590,7 @@ pub mod own_review;
 pub mod own_review_ledger;
 pub mod ownership;
 pub(crate) mod person_gate;
-mod plan;
+pub(crate) mod plan;
 pub mod plan_chat;
 pub mod plan_continue;
 pub(crate) mod plan_coverage;
@@ -3595,6 +3598,14 @@ async fn run_passes(
         None
     };
     let resumed_plan = own_plan.is_some();
+    // Approved, but that plan isn't there: what this run plans now is a plan
+    // nobody has seen. Kept on the run, whose plan may come from a machine
+    // or a later step.
+    if !same_run && !resumed_plan && common::foryou::plan_approved(&msg.answers) {
+        let sets = [(PLAN_UNSEEN, attr_s("1"))];
+        let tables = local_run::tables(state);
+        tables.set_run(&msg.team_id, run_id, &sets).await?;
+    }
     // The retry takes up the earlier run's branch only with its plan: the
     // commits there were made against it.
     let retry_keeps_branch = retried_from.is_some() && resumed_plan;
@@ -5184,6 +5195,14 @@ async fn run_passes(
     // A voyage item's plan waits the same way when the voyage's plan
     // approval asks for it (`voyage_run::plan_written`): no timer approves
     // it, and the voyage's approve page answers this run's question.
+    // An approval is for the plan the person saw, never for a new one:
+    // that one waits also when the ticket's plan was approved once.
+    let approved = common::foryou::plan_approved(&msg.answers);
+    let unseen = approved
+        && !local_run::land::read_text(state, &msg.team_id, run_id, PLAN_UNSEEN)
+            .await?
+            .is_empty();
+    let approved = approved && !unseen;
     let given = common::foryou::read_given(
         &state.dynamo,
         &state.config.settings_table_name,
@@ -5191,8 +5210,8 @@ async fn run_passes(
         &msg.ticket_id,
     )
     .await
-    .filter(|g| g.plan_first && g.approved_at == 0);
-    let voyage_owner = if given.is_none() && !common::foryou::plan_approved(&msg.answers) {
+    .filter(|g| g.plan_first && (unseen || g.approved_at == 0));
+    let voyage_owner = if given.is_none() && !approved {
         voyage_run_live::plan_hold(state, msg, run_id, &plan_result).await
     } else {
         None
@@ -5203,7 +5222,7 @@ async fn run_passes(
         .map(|g| g.owner_name.clone())
         .or(voyage_owner);
     if let Some(owner_name) = hold_for {
-        if common::foryou::plan_approved(&msg.answers) {
+        if approved {
             if let Some(mut given) = given {
                 given.approved_at = chrono::Utc::now().timestamp();
                 if let Err(e) = common::foryou::put_given(
@@ -5253,19 +5272,38 @@ async fn run_passes(
                 picture,
             )
             .await;
-            let questions = stop_judge::questions_for(&judged, &[]);
+            let mut questions = stop_judge::questions_for(&judged, &[]);
+            if let Some(q) = questions.first_mut().filter(|_| unseen) {
+                q.why = common::foryou::PLAN_GONE.to_string();
+            }
             let list_md =
                 stop_judge::stop_text(&judged, &common::run_questions::markdown(&questions));
             let list_plain =
                 stop_judge::stop_text(&judged, &common::run_questions::plain(&questions));
+            let why = if unseen {
+                format!("{}\n\n", common::foryou::PLAN_GONE)
+            } else {
+                String::new()
+            };
+            let page = common::start_work::run_url(run_id);
+            let runs = common::start_work::runs_url();
             let github_comment = format!(
-                "**Plan ready for your OK**\n\n{list_md}\n\nApprove it on the run page in CoderHelm, \
-                 or reply here, and I'll start coding."
+                "**Plan ready for your OK**\n\n{why}{list_md}\n\nApprove it on the run's page in \
+                 CoderHelm (open it from [Runs]({runs})), and I'll start coding."
             );
             let jira_comment = format!(
-                "{list_plain}\n\nApprove it on the run page in CoderHelm, or reply here, and I'll start coding."
+                "{why}{list_plain}\n\nApprove it on the run page, and I'll start coding: {page}"
             );
-            ask_on_ticket(
+            if unseen {
+                let gone = common::foryou::PLAN_GONE;
+                add_progress_note(state, &msg.team_id, run_id, gone).await;
+            }
+            // The same question was asked before: a new plan is told anew.
+            let about = match unseen {
+                true => format!("plan_again:{run_id}"),
+                false => String::new(),
+            };
+            ask_on_ticket_keyed(
                 state,
                 msg,
                 run_id,
@@ -5274,6 +5312,7 @@ async fn run_passes(
                 &github_comment,
                 &jira_comment,
                 "Plan ready for your OK",
+                &about,
                 &judged,
             )
             .await;

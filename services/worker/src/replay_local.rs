@@ -5894,3 +5894,122 @@ fn the_branch_for_a_person_who_takes_the_plan_over() {
         assert_eq!(named, None);
     });
 }
+
+impl Replay {
+    /// A ticket given with "Draft a plan first": its plan waits for a yes.
+    async fn waits_for_a_yes() -> Replay {
+        let r = Replay::new().await;
+        let given = common::foryou::Given {
+            ticket: "SHOP-42".into(),
+            owner: ANA.into(),
+            owner_name: "Ana Moreau".into(),
+            plan_first: true,
+            ..Default::default()
+        };
+        let settings = &r.state.config.settings_table_name;
+        let put = common::foryou::put_given(&r.state.dynamo, settings, TEAM, &given);
+        put.await.unwrap();
+        r.step(r.ticket(None)).await;
+        r.asks_for_a_yes();
+        r
+    }
+
+    fn asks_for_a_yes(&self) -> Value {
+        let row = self.row();
+        assert_eq!(row["status"], json!("needs_input"), "{}", self.story());
+        let asked = row["questions"].as_str().expect("it asks").to_string();
+        assert_eq!(self.branches(), Vec::<String>::new(), "{}", self.story());
+        serde_json::from_str::<Value>(&asked).unwrap()["questions"][0].clone()
+    }
+
+    /// The yes, as the run page's answer sends it.
+    async fn says_yes(&mut self) {
+        use common::foryou::{PLAN_APPROVE, PLAN_QUESTION};
+        let ended = [("status", text("retried"))];
+        self.tables()
+            .set_run(TEAM, &self.run, &ended)
+            .await
+            .unwrap();
+        let earlier = std::mem::replace(&mut self.run, ulid::Ulid::new().to_string());
+        let mut m = self.ticket(None);
+        let yes = json!({"question_id": "plan", "author": "Ana Moreau",
+            "question": PLAN_QUESTION, "answer": PLAN_APPROVE});
+        m.answers = vec![serde_json::from_value(yes).unwrap()];
+        m.resume_from = Some(earlier);
+        self.step(m).await;
+    }
+}
+
+/// The plan that was approved can't be found any more: the new one is shown
+/// and asked about, and nothing is coded before a yes to it.
+#[test]
+fn a_new_plan_in_place_of_the_approved_one_asks_again() {
+    deep(|| async {
+        // Also when the ticket's plan was approved in a run before.
+        for approved_at in [0, 1] {
+            let mut r = Replay::waits_for_a_yes().await;
+            let settings = r.state.config.settings_table_name.clone();
+            let db = r.state.dynamo.clone();
+            let given = common::foryou::read_given(&db, &settings, TEAM, "SHOP-42").await;
+            let given = common::foryou::Given {
+                approved_at,
+                ..given.unwrap()
+            };
+            let put = common::foryou::put_given(&db, &settings, TEAM, &given);
+            put.await.unwrap();
+            // Another run of the ticket planned since.
+            let ticket = r.ticket(None);
+            crate::passes::plan::mark_plan_run(&r.state, &ticket, "01ANOTHERRUN").await;
+            r.says_yes().await;
+            let asked = r.asks_for_a_yes();
+            assert_eq!(asked["question"], common::foryou::PLAN_QUESTION);
+            assert_eq!(asked["why"], common::foryou::PLAN_GONE);
+            let planned = |r: &Replay| r.steps().iter().filter(|s| **s == "plan").count();
+            let plans = planned(&r);
+            r.says_yes().await;
+            assert_ne!(r.row()["status"], json!("needs_input"), "{}", r.story());
+            assert_eq!(r.branches().len(), 1, "it codes now\n{}", r.story());
+            assert_eq!(planned(&r), plans, "the approved plan is the one coded");
+        }
+    });
+}
+
+/// A yes written on the ticket is told once where to give it, and starts no
+/// run.
+#[test]
+fn a_yes_on_the_ticket_is_told_where_to_approve() {
+    deep(|| async {
+        let r = Replay::waits_for_a_yes().await;
+        let sent = r.aws.store.sent().len();
+        let said = || r.git.lock().unwrap().said.clone();
+        let before = said().len();
+        for _ in 0..2 {
+            let mut start = r.ticket(None);
+            start.source = TicketSource::Github;
+            start.issue_number = 7;
+            let comment = common::messages::JiraCommentMessage {
+                team_id: TEAM.into(),
+                installation_id: 7,
+                ticket_id: "SHOP-42".into(),
+                run_id: r.run.clone(),
+                run_status: "needs_input".into(),
+                author: "ana-moreau".into(),
+                comment: "Looks good, go ahead".into(),
+                action: Some(Box::new(WorkerMessage::Ticket(start))),
+                resumes: Some(false),
+                ..Default::default()
+            };
+            let read = crate::passes::jira_comment::run(&r.state, comment);
+            Box::pin(read).await.unwrap();
+        }
+        let now = said();
+        assert_eq!(now.len(), before + 1, "{now:?}");
+        let last = now.last().unwrap();
+        assert!(last.contains("approved on the run's page"), "{last}");
+        // An address with the run's id is taken out of text on GitHub.
+        let runs = common::start_work::runs_url();
+        assert!(last.contains(&format!("[Runs]({runs})")), "{last}");
+        assert_eq!(r.aws.store.sent().len(), sent, "a run was started");
+        r.asks_for_a_yes();
+    });
+}

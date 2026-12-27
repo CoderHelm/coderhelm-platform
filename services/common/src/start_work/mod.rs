@@ -559,6 +559,12 @@ pub fn origin_of(
     serde_json::from_str(item.get(FIELD_ORIGIN)?.as_s().ok()?).ok()
 }
 
+/// The page that lists the runs. Text on GitHub carries no run's id
+/// (`crate::outbound_text`), so a run is found from here.
+pub fn runs_url() -> String {
+    format!("{}/runs", crate::public_urls::app_url_from_env())
+}
+
 pub fn run_url(run_id: &str) -> String {
     format!(
         "{}/runs/detail?id={run_id}",

@@ -1996,6 +1996,45 @@ pub fn awaits_event(g: &Given, now: i64) -> bool {
     g.started_at == 0 && g.given_at > 0 && now - g.given_at <= GIVE_WINDOW_SECS
 }
 
+/// Said when a plan was approved, but the run that codes it can't find it.
+pub const PLAN_GONE: &str = "The plan you approved isn't there any more, so here is a new one.";
+
+/// Whether a run stopped on [`PLAN_QUESTION`]: `asked` is what its record
+/// says it asked (`run_questions::FIELD_QUESTIONS`).
+pub fn waits_for_plan_yes(status: &str, asked: &str) -> bool {
+    status == crate::run_wake::WAITING
+        && serde_json::from_str::<crate::run_questions::Asked>(asked).is_ok_and(|a| {
+            let mut asked = a.questions.iter();
+            asked.any(|q| q.question.trim() == PLAN_QUESTION)
+        })
+}
+
+/// [`waits_for_plan_yes`] of a run whose status is `status`, by its record.
+pub async fn run_waits_for_plan_yes(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    (team, run): (&str, &str),
+    status: &str,
+) -> Result<bool, String> {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    let read = dynamo
+        .get_item()
+        .table_name(table)
+        .key("team_id", AttributeValue::S(team.into()))
+        .key("run_id", AttributeValue::S(run.into()))
+        .projection_expression("#q")
+        .expression_attribute_names("#q", crate::run_questions::FIELD_QUESTIONS)
+        .consistent_read(true)
+        .send()
+        .await
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+    let item = read.item.unwrap_or_default();
+    let asked = item
+        .get(crate::run_questions::FIELD_QUESTIONS)
+        .and_then(|v| v.as_s().ok());
+    Ok(asked.is_some_and(|a| waits_for_plan_yes(status, a)))
+}
+
 /// Whether the answers approve the plan: an answer to [`PLAN_QUESTION`]
 /// that starts with "Approve" (the button) or says yes.
 pub fn plan_approved(answers: &[crate::run_questions::Answer]) -> bool {

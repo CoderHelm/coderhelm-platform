@@ -1712,6 +1712,10 @@ async fn handle_issue_comment(
     if ask.is_none() {
         return Ok(StatusCode::OK);
     }
+    if super::ticket_comments::on_plan_that_waits(state, payload, installation_id, team_id).await {
+        see_comment(state, installation_id, payload).await;
+        return Ok(StatusCode::OK);
+    }
 
     let issue = &payload["issue"];
     let repo = &payload["repository"];
