@@ -1701,6 +1701,7 @@ pub(crate) async fn run_view(
         epoch: rec.lease.epoch,
         lease_until,
         fallback_at: fallback,
+        work_sent: rec.work_waits(),
         resets_at: rec.resets_at.clone(),
         end_code: rec.end_code.clone(),
         progress,
@@ -1919,7 +1920,7 @@ pub(crate) async fn where_as(
                     &team,
                     &run_id,
                     &format!(
-                        "Moving to CoderHelm's cloud, asked by {}.",
+                        "Asked to move to CoderHelm's cloud, by {}.",
                         if name.trim().is_empty() {
                             "a teammate"
                         } else {
@@ -2233,6 +2234,9 @@ pub async fn run_start(
         Ok(s) => s,
         Err(e) => return unavailable("Person settings not read", e),
     };
+    if rec.round_over(&w) {
+        return conflict("This run ended. Retry goes on with it.");
+    }
     let waiting = rec.state == Some(LocalState::AwaitingStart)
         || (matches!(w.state.as_str(), "queued" | "offered") && settings.ask_before_start);
     if !waiting || w.state == "claimed" {
@@ -2247,7 +2251,12 @@ pub async fn run_start(
     } else {
         "queued"
     };
-    if let Err(e) = t.set_run(&team, &run_id, &[("local_state", s(next))]).await {
+    // Its machine has as long as any to take it, from now.
+    let sets = [
+        ("local_state", s(next)),
+        ("updated_at", s(&chrono::Utc::now().to_rfc3339())),
+    ];
+    if let Err(e) = t.set_run(&team, &run_id, &sets).await {
         return unavailable("Run not updated", e);
     }
     t.audit(
@@ -2492,6 +2501,7 @@ pub async fn foryou(State(state): State<Shared>, Extension(claims): Extension<Cl
                 String::new()
             },
             awaiting_start: rec.state == Some(LocalState::AwaitingStart),
+            work_sent: rec.work_waits(),
         });
     }
     // A round parked on a question leaves the queue; the run still waits
@@ -2517,6 +2527,7 @@ pub async fn foryou(State(state): State<Shared>, Extension(claims): Extension<Cl
             machine_name: rec.machine_name.clone(),
             fallback_at: String::new(),
             awaiting_start: false,
+            work_sent: false,
         });
     }
     for i in &runs {
@@ -2549,6 +2560,7 @@ pub async fn foryou(State(state): State<Shared>, Extension(claims): Extension<Cl
             machine_name: String::new(),
             fallback_at: String::new(),
             awaiting_start: false,
+            work_sent: false,
         });
     }
     ok(out)

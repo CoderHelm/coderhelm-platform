@@ -532,13 +532,58 @@ LOCAL_WAITING_STATES = (
     "checking",
     "limit",
     "needs_answer",
+    "interrupted",
+    "held_files",
 )
 # Past its fallback time or lease, the worker's check is given this long to
 # move the run before the sweep treats it as stuck.
 LOCAL_GRACE_SECONDS = 30 * 60
-# A run waiting on a person's answer or their Claude plan's reset is left
-# for at most this long without moving.
+# A run that waits for a person with no time for the cloud to take it is left
+# for at most this long without moving (PERSON_WAIT_SECS in
+# services/common/src/local_runs/store.rs: a test there reads this file).
 LOCAL_PERSON_WAIT_HOURS = 72
+
+
+# Set on a run this sweep ends after such a wait (`RunRecord::wait_ended`).
+WAIT_ENDED_FIELD = "local_wait_ended"
+LOCAL_PERSON_STATES = ("limit", "needs_answer", "awaiting_start", "held_files")
+
+
+def person_wait_ending(run):
+    """Why a run ends that waited for its person as long as it may, and where
+    its work is, or None. Its Retry goes on with the same run
+    (`retry_wait` in services/gateway/src/routes/api.rs)."""
+    if run.get("executor") != "local" or _epoch(run.get("lease_until")):
+        return None
+    state = run.get("local_state") or ""
+    updated = _parse_time(run.get("updated_at") or run.get("created_at"))
+    if updated is None or _epoch(run.get("local_fallback_at")) and state != "held_files":
+        return None
+    waited = f"This run waited {LOCAL_PERSON_WAIT_HOURS // 24} days for someone to"
+    if state == "held_files":
+        return (
+            f"{waited} keep or drop its files, and nobody did. Nothing was removed: its work "
+            "is kept, and Retry asks about the files again."
+        )
+    if state in ("queued", "offered"):
+        # Somebody pressed Start, and the machine stayed away.
+        waited = f"This run waited {LOCAL_PERSON_WAIT_HOURS // 24} days for its machine to take it, and it never did."
+    elif state == "awaiting_start":
+        waited = f"{waited} start it again on its machine or in the cloud, and nobody did."
+    else:
+        return None
+    if run.get("local_round_kind") == "plan":
+        kept = "It was still planning, and Retry plans it in CoderHelm's cloud."
+    elif has_pull_request(run):
+        kept = "Nothing on its pull request was removed, and Retry does this round in CoderHelm's cloud."
+    elif run.get("local_checkpoint"):
+        kept = (
+            "Nothing was removed: the work it sent from the machine is kept, and Retry goes on "
+            "from it in CoderHelm's cloud."
+        )
+    else:
+        kept = "It had sent no work from the machine yet, and Retry goes on in CoderHelm's cloud."
+    return f"{waited} {kept}"
 
 
 def _epoch(value):
@@ -789,7 +834,8 @@ def local_wait(run, now):
         return True
     if _epoch(run.get("local_fallback_at")) + LOCAL_GRACE_SECONDS >= ts:
         return True
-    if state in ("limit", "needs_answer", "awaiting_start"):
+    untimed = state in ("queued", "offered") and not _epoch(run.get("local_fallback_at"))
+    if untimed or state in LOCAL_PERSON_STATES:
         updated = _parse_time(run.get("updated_at") or run.get("created_at"))
         return updated is not None and now < updated + timedelta(hours=LOCAL_PERSON_WAIT_HOURS)
     return False
@@ -940,7 +986,7 @@ def incomplete_record(run, pass_name, now_iso):
 
 
 def status_line(reason):
-    return f"Pull request open; the last fix round didn't finish: {reason}."
+    return f"Pull request open; the last fix round didn't finish: {reason.rstrip('.')}."
 
 
 def _checkpoint_pass(team_id, run_id):
@@ -1059,10 +1105,10 @@ def handler(event, context):
             "step_queued_at, plan_owed, ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, ceil_day, ceil_day_tokens, ceil_limit_run, ceil_limit_day, "
             "#round, pr_number, pr_url, error_message, #q, #w, #r, #oc, #notes, "
             "executor, local_state, lease_until, local_fallback_at, "
-            "local_round, local_landing, local_landing_sends, local_landing_sent_at, "
+            "local_round, local_round_kind, local_landing, local_landing_sends, local_landing_sent_at, "
             "local_landing_epoch, lease_epoch, round_incomplete, "
             "local_follow_next, local_told_landing, "
-            "local_given_branch, local_given_sent_at, local_given_sends, "
+            "local_checkpoint, local_given_branch, local_given_sent_at, local_given_sends, "
             + ", ".join(WAIT_FIELDS)
         ),
     }
@@ -1172,6 +1218,7 @@ def handler(event, context):
             f"(last updated: {run.get('updated_at', 'N/A')})"
         )
 
+        waited = person_wait_ending(run)
         names = {"#s": "status"}
         values = {":now": datetime.now(timezone.utc).isoformat(), ":orig": orig_status}
         # A stuck "running" run is a hard failure, unless its pull request is
@@ -1181,6 +1228,8 @@ def handler(event, context):
         if orig_status == "running" and has_pull_request(run):
             now_iso = datetime.now(timezone.utc).isoformat()
             record = incomplete_record(run, pass_name, now_iso)
+            if waited:
+                record["reason"] = waited
             names["#round"] = ROUND_FIELD
             names["#inc"] = INCOMPLETE_FIELD
             update = (
@@ -1212,15 +1261,20 @@ def handler(event, context):
                         "done", "pr", "completed", f"pull request {run.get('pr_url') or run.get('pr_number')}"
                     ),
                     ":err": given_back_ending(run)
+                    or waited
                     or "CI did not conclude within 26h — finalized for human review (auto-cleanup)",
                 }
             )
-            if pending_landing(run):
-                # Its finished fix round never landed: Retry lands it.
+            if pending_landing(run) or waited:
+                # Its finished fix round never landed, or nobody went on with
+                # it: Retry does.
                 names["#inc"] = INCOMPLETE_FIELD
                 update += ", #inc = :inc"
                 values[":inc"] = incomplete_record(run, pass_name, values[":now"])
+                if waited:
+                    values[":inc"]["reason"] = waited
         else:
+            why = given_back_ending(run) or waited or failure_message(pass_name)
             update = (
                 "SET #s = :new, status_run_id = :sri, run_ending = :run_ending, "
                 "error_message = :err, failed_pass = :pass, updated_at = :now"
@@ -1230,12 +1284,27 @@ def handler(event, context):
                     ":new": "failed",
                     ":sri": f"failed#{run_id}",
                     ":run_ending": run_ending(
-                        "stopped", "error:transient", "failed", given_back_ending(run) or failure_message(pass_name)
+                        "stopped", "error:transient", "failed", why
                     ),
-                    ":err": given_back_ending(run) or failure_message(pass_name),
+                    ":err": why,
                     ":pass": pass_name or BEFORE_FIRST_PASS,
                 }
             )
+
+        if waited:
+            # Retry goes on with this run, and no machine is offered it.
+            head, removed, tail = update.partition(" REMOVE ")
+            update = f"{head}, {WAIT_ENDED_FIELD} = :now{removed}{tail}"
+
+        # Only while it is as it was read: it may have finished, or its person
+        # or a machine may have gone on with it since.
+        still = ["#s = :orig"]
+        for field, name in (("local_state", ":was_state"), ("lease_epoch", ":was_epoch")):
+            if run.get(field) is None:
+                still.append(f"attribute_not_exists({field})")
+            else:
+                still.append(f"{field} = {name}")
+                values[name] = run[field]
 
         try:
             runs_table.update_item(
@@ -1243,9 +1312,7 @@ def handler(event, context):
                 UpdateExpression=update,
                 ExpressionAttributeNames=names,
                 ExpressionAttributeValues=values,
-                # Only update if still in the original stuck state (avoid racing
-                # with normal completion).
-                ConditionExpression="#s = :orig",
+                ConditionExpression=" AND ".join(still),
             )
             failed_count += 1
             release_waiting(run)

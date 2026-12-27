@@ -408,7 +408,7 @@ pub fn reply(author: &str, answers: &[Answer], markdown: bool) -> String {
     } else {
         format!("{who} answered in CoderHelm")
     };
-    out.push_str(". Continuing with these answers.");
+    out.push_str(". A new run starts with these answers.");
     for a in answers {
         let q = one_line(&a.question);
         let ans = one_line(&a.answer);

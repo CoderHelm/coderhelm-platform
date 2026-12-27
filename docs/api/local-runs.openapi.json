@@ -7221,6 +7221,10 @@
           "awaiting_start": {
             "type": "boolean",
             "description": "Held for the person's yes (Start on the dashboard)."
+          },
+          "work_sent": {
+            "type": "boolean",
+            "description": "It waits to be started again, and CoderHelm has the work its machine\nsent before: the cloud goes on from that work, and a start on the\nmachine begins the round again."
           }
         }
       },
@@ -11316,6 +11320,10 @@
           "fallback_at": {
             "type": "string",
             "description": "When the cloud takes over, while waiting for the machine."
+          },
+          "work_sent": {
+            "type": "boolean",
+            "description": "It waits to be started again, and CoderHelm has the work its machine\nsent before: the cloud goes on from that work, and a start on the\nmachine begins the round again."
           },
           "resets_at": {
             "type": "string",

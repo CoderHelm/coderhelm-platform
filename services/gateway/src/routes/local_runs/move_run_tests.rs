@@ -357,7 +357,7 @@ async fn the_reverse_a_round_still_waiting_for_a_machine_goes_to_the_cloud_and_s
     assert!(
         notes(&f, "RUN_BACK")
             .iter()
-            .any(|n| n == "Moving to CoderHelm's cloud, asked by priya-raman."),
+            .any(|n| n == "Asked to move to CoderHelm's cloud, by priya-raman."),
         "{:?}",
         notes(&f, "RUN_BACK")
     );
@@ -434,7 +434,9 @@ async fn a_run_whose_work_is_on_its_branch_has_nothing_to_move() {
         };
         assert_eq!(code, want, "{run}: {v}");
         assert_eq!(f.store.sent().len() - before, usize::from(moves), "{run}");
-        let told = notes(&f, run).iter().any(|n| n.starts_with("Moving to"));
+        let told = notes(&f, run)
+            .iter()
+            .any(|n| n.starts_with("Asked to move"));
         assert_eq!(told, moves, "{run}");
     }
 }

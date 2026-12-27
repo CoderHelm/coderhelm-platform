@@ -38,12 +38,13 @@ pub(crate) enum Due {
     Cloud(RouteReason),
 }
 
-/// Minutes the team waits for a lapsed machine before the cloud.
-pub(crate) fn lapse_wait_secs(p: &common::local_runs::api::policy::LocalRunsPolicy) -> i64 {
-    match p.wait_minutes() {
-        Some(m) => i64::from(m) * 60,
-        None => i64::from(p.max_hold_hours.max(1)) * 3600,
-    }
+pub(crate) use common::local_runs::store::lapse_wait_secs;
+
+/// When the cloud takes a round whose machine went quiet. `None`: a machine
+/// has it, or none has claimed it.
+fn quiet_until(rec: &RunRecord, work: Option<&Work>, lapse_wait: i64, now: i64) -> Option<i64> {
+    let claimed = work.is_some_and(|w| w.state == "claimed") && !rec.lease.holder.is_empty();
+    (claimed && rec.lease.until < now).then_some(rec.lease.until + lapse_wait)
 }
 
 /// The decision of a `Check { epoch }` for round `round`.
@@ -146,7 +147,11 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
         }
         Tick::ToCloud { reason, epoch } => {
             if rec.executor == Executor::Local {
-                move_or_later(state, &m, reason_of(reason), *epoch).await;
+                let why = reason_of(reason);
+                let stayed = move_or_later(state, &m, why, *epoch).await;
+                if stayed && why == RouteReason::OverrideCloud {
+                    say_who_has_it(state, &t, &m).await;
+                }
             }
         }
         Tick::Move => {
@@ -188,6 +193,16 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
             match decide(&rec, work.as_ref(), *epoch, m.round, lapse, now()) {
                 Due::Drop => {}
                 Due::Later(secs) => {
+                    // Its page names the time, and until then nothing takes
+                    // the run for one that died.
+                    if let Some(at) = quiet_until(&rec, work.as_ref(), lapse, now())
+                        .filter(|at| *at != rec.fallback_at)
+                    {
+                        let sets = [("local_fallback_at", n(at))];
+                        if let Err(e) = t.set_run(team, run_id, &sets).await {
+                            warn!(run_id, error = %e, "Local runs: when the cloud takes the run wasn't kept");
+                        }
+                    }
                     super::send_tick(state, &m, secs).await;
                 }
                 Due::Cloud(reason) => {
@@ -225,21 +240,71 @@ fn moves(team: &str, run_id: &str, round: u32, reason: RouteReason) -> TickMessa
     }
 }
 
-/// Moves the run, or has this tick come again when it couldn't be now.
+/// A person asked for the cloud and the run didn't move, because it went on
+/// first: its page says who has it and what works now.
+async fn say_who_has_it(state: &WorkerState, t: &Tables, m: &TickMessage) {
+    let rec = match t.run_local(&m.team_id, &m.run_id).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(run_id = %m.run_id, error = %e, "Local runs: who has the run wasn't read");
+            return;
+        }
+    };
+    if let Some(line) = who_has_it(&rec, now()) {
+        crate::passes::add_progress_note(state, &m.team_id, &m.run_id, &line).await;
+    }
+}
+
+/// [`say_who_has_it`] in words. `None`: the cloud has it, as they asked.
+fn who_has_it(rec: &RunRecord, now: i64) -> Option<String> {
+    if rec.executor != Executor::Local {
+        return None;
+    }
+    let name = |n: &str, none: &str| match n.trim() {
+        "" => none.to_string(),
+        n => n.to_string(),
+    };
+    let why = match rec.state {
+        Some(LocalState::TakenOver) => format!(
+            "{} had just taken it over. It goes on when they give it back.",
+            name(&rec.person_name, "a teammate")
+        ),
+        Some(LocalState::Pushed) => {
+            "the machine had finished, and its work is on the branch already.".into()
+        }
+        Some(LocalState::Uploading | LocalState::Checking) => {
+            "the machine had finished, and CoderHelm checks its work now.".into()
+        }
+        _ if rec.lease.holder.is_empty() || rec.lease.until < now => {
+            "it changed at the same moment. Send it to the cloud again to move it.".into()
+        }
+        _ => format!(
+            "{} had just started on it, and works on it now. Send it to the cloud again to move it all the same.",
+            name(&rec.machine_name, "a machine")
+        ),
+    };
+    Some(format!("This run didn't move to CoderHelm's cloud: {why}"))
+}
+
+/// Moves the run, or has this tick come again when it couldn't be now. True
+/// when it stays where it is, because it went on first.
 async fn move_or_later(
     state: &WorkerState,
     m: &TickMessage,
     reason: RouteReason,
     epoch: Option<u64>,
-) {
+) -> bool {
     let moved = to_cloud_at(state, &m.team_id, &m.run_id, reason, None, epoch).await;
-    if let Went::Later { why, begun } = moved {
-        let again = match begun {
+    if let Went::Later { why, begun } = &moved {
+        let again = match *begun {
             true => moves(&m.team_id, &m.run_id, m.round, reason),
             false => m.clone(),
         };
-        later(state, &again, &why).await;
+        later(state, &again, why).await;
+        return false;
     }
+    matches!(moved, Went::Stopped(why) if why == WENT_ON || why == MOVED_FIRST)
 }
 
 /// Looks again in a minute; when that can't be queued either, the message
@@ -448,7 +513,7 @@ async fn to_cloud_at(
     }
     // The round that waits: taken for none, what started it would be lost.
     let work = match t.work(team, &rec.person, run_id).await {
-        Ok(work) => work,
+        Ok(work) => work.or_else(|| rec.ended_round.as_deref().cloned()),
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the run's round couldn't be read to move it");
             return not_now("the run's round couldn't be read", false);
@@ -1249,6 +1314,41 @@ mod tests {
         // A long wait hops.
         let far = work("offered", NOW + 4 * 3600);
         assert_eq!(decide(&r, Some(&far), 0, 1, 600, NOW), Due::Later(900));
+    }
+
+    #[test]
+    fn a_quiet_machine_has_a_time_at_which_the_cloud_takes_its_round() {
+        let claimed = work("claimed", 0);
+        let quiet = rec(2, "device:mbp", NOW - 60);
+        let at = |r: &RunRecord, w: &Work| quiet_until(r, Some(w), 600, NOW);
+        assert_eq!(at(&quiet, &claimed), Some(NOW + 540));
+        assert_eq!(at(&rec(2, "device:mbp", NOW + 60), &claimed), None);
+        assert_eq!(at(&quiet, &work("queued", 0)), None);
+        assert_eq!(quiet_until(&quiet, None, 600, NOW), None);
+    }
+
+    #[test]
+    fn a_run_that_stayed_says_who_has_it() {
+        let says = |state, until| {
+            let mut r = rec(2, "device:mbp", until);
+            r.state = Some(state);
+            r.machine_name = "Priya's MacBook".into();
+            r.person_name = "Priya".into();
+            who_has_it(&r, NOW).unwrap()
+        };
+        for (state, until, part) in [
+            (LocalState::Running, 60, "Priya's MacBook had just started"),
+            (LocalState::Offered, -60, "Send it to the cloud again"),
+            (LocalState::Checking, 60, "checks its work now"),
+            (LocalState::Pushed, -60, "on the branch already"),
+            (LocalState::TakenOver, -60, "Priya had just taken it over"),
+        ] {
+            let said = says(state, NOW + until);
+            assert!(said.contains(part), "{state:?}: {said}");
+        }
+        let cloud = RunRecord::default();
+        assert_eq!(cloud.executor, Executor::Cloud);
+        assert_eq!(who_has_it(&cloud, NOW), None);
     }
 
     #[test]

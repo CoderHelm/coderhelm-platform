@@ -384,16 +384,17 @@ async fn let_go_and_start_again(o: &Own, how: Again) {
     // As every run's record has it.
     set(&o.state, o.run, "repo", REPO).await;
     let (state, run) = (State(o.state.clone()), Path(o.run.to_string()));
-    let (s, v) = read(super::steer::cancel(state, bearer(&o.tok), run).await).await;
+    let (s, v) = read(Box::pin(super::steer::cancel(state, bearer(&o.tok), run)).await).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let sent = o.f.store.sent().len();
     let who = Extension(claims(PRIYA, "member", Some("priya-raman")));
     let (state, run) = (State(o.state.clone()), Path(o.run.to_string()));
+    // On the heap: a test's stack has little room beside these two.
     let refused = match how {
-        Again::StartOver => api::reset_and_rerun(state, who, run).await.err(),
+        Again::StartOver => Box::pin(api::reset_and_rerun(state, who, run)).await.err(),
         Again::Retry => {
             let at = axum::extract::Query(api::RetryWhere { run_where: None });
-            api::retry_run(state, who, run, at).await.err()
+            Box::pin(api::retry_run(state, who, run, at)).await.err()
         }
     };
     assert_eq!(refused.map(|no| no.status), None, "{how:?}");

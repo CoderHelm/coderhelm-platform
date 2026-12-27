@@ -3063,6 +3063,25 @@ pub async fn retry_run(
             status: "resuming".into(),
         }));
     }
+    // It ended because nobody did what it waited for: the same run goes on,
+    // with the work its machine sent.
+    if waited_too_long(item, status)? {
+        if let Some((theirs, why)) = beside(&state, &claims, &run_id, item).await? {
+            return Err(NotStarted::because(why).see(theirs));
+        }
+        retry_wait(&state, &claims, &run_id, item).await?;
+        common::decision_log::on_run_acted(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &claims.team_id,
+            &run_id,
+            common::decision_log::Outcome::Retried,
+        )
+        .await;
+        return Ok(Json(RunActionResult {
+            status: "resuming".into(),
+        }));
+    }
     // The run's pull request is open and its last fix round didn't finish:
     // resume that round on the same run instead of starting the ticket over.
     if let Some(inc) = common::run_round::Incomplete::from_item(item) {
@@ -3110,14 +3129,10 @@ pub async fn retry_run(
         return Err(StatusCode::BAD_REQUEST.into());
     }
 
-    // Nor beside a person who has another run of the ticket.
-    match super::trigger_gate::person_on_ticket_of(&state, &claims.team_id, item).await {
-        Ok(None) => {}
-        Ok(Some((theirs, why))) => return Err(NotStarted::because(why).see(theirs)),
-        Err(e) => {
-            error!(run_id, error = %e, "Retry: the ticket's runs weren't read");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
-        }
+    // Nor beside another run of the ticket that a person has, or that works
+    // or waits.
+    if let Some((theirs, why)) = beside(&state, &claims, &run_id, item).await? {
+        return Err(NotStarted::because(why).see(theirs));
     }
 
     // A security fix run whose pull request is gone (a person closed it,
@@ -3224,6 +3239,109 @@ pub async fn retry_run(
     Ok(Json(RunActionResult {
         status: "retrying".into(),
     }))
+}
+
+/// The ticket's other run that Retry of `item` names instead of starting
+/// anything ([`super::trigger_gate::other_run_of`]).
+async fn beside(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+    item: &run_search::Item,
+) -> Result<Option<(String, String)>, StatusCode> {
+    super::trigger_gate::other_run_of(state, &claims.team_id, item)
+        .await
+        .map_err(|e| {
+            error!(run_id, error = %e, "Retry: the ticket's runs weren't read");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+/// Whether Retry goes on with this run because it ended while it waited for
+/// somebody. Not once it moved on (another run took its place, the cloud has
+/// it, or the round on its pull request was done since), and a round on a pull
+/// request that is closed has nowhere to go.
+fn waited_too_long(item: &run_search::Item, status: &str) -> Result<bool, NotStarted> {
+    use common::local_runs::api::machines::Executor;
+    use common::run_status::{COMPLETED, FAILED};
+    let rec = common::local_runs::store::RunRecord::from_item(item);
+    let unfinished = match status {
+        FAILED => true,
+        COMPLETED => common::run_round::Incomplete::from_item(item).is_some(),
+        _ => false,
+    };
+    if rec.wait_ended.is_empty() || rec.executor != Executor::Local || !unfinished {
+        return Ok(false);
+    }
+    let over = item.get("pr_outcome").and_then(|v| v.as_s().ok());
+    match over.filter(|o| !o.is_empty()) {
+        None => Ok(true),
+        Some(how) => Err(NotStarted::because(format!(
+            "This run's pull request was {how}, so what it waited for is over. Start over begins the ticket again."
+        ))),
+    }
+}
+
+/// Puts a run back that ended because nobody did what it waited for: held
+/// files are asked about again, and an interrupted round goes on in the cloud
+/// from the work its machine sent. The write finds the run as it was read, so
+/// two presses do it once.
+async fn retry_wait(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+    item: &run_search::Item,
+) -> Result<(), StatusCode> {
+    use common::local_runs::api::machines::{LocalState, RouteReason};
+    use common::local_runs::store::{RunRecord, NOT_TAKEN, TAKEN};
+    let rec = RunRecord::from_item(item);
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&claims.team_id))
+        .key("run_id", attr_s(run_id))
+        .condition_expression(format!(
+            "#s = :from AND attribute_exists(local_wait_ended) \
+             AND (attribute_not_exists(pr_outcome) OR pr_outcome = :open) AND {NOT_TAKEN}"
+        ))
+        .update_expression(
+            "SET #s = :s, status_run_id = :sri, updated_at = :t \
+             REMOVE error_message, failed_pass, local_wait_ended, #inc",
+        )
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD)
+        .expression_attribute_values(":taken", attr_s(TAKEN))
+        .expression_attribute_values(":open", attr_s(""))
+        .expression_attribute_values(":from", attr_s(&rec.status))
+        .expression_attribute_values(":s", attr_s("running"))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::Running, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await
+        .map_err(|e| {
+            if common::run_fail::is_condition_failed(&e) {
+                StatusCode::CONFLICT
+            } else {
+                error!("Failed to put a run back that waited: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
+    if rec.state == Some(LocalState::HeldFiles) {
+        return Ok(());
+    }
+    let why = RouteReason::OverrideCloud.as_str();
+    let (team, epoch) = (&claims.team_id, Some(rec.lease.epoch));
+    super::local_runs::send_to_cloud_at(state, team, run_id, rec.round, why, epoch)
+        .await
+        .map_err(|e| {
+            // It waits again, with the cloud's button on its page.
+            error!(run_id, error = %e, "Retry: the move to the cloud wasn't queued");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 /// The finished work of a machine's round that never landed, on a run that

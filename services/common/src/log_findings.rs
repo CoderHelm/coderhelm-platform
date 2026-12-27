@@ -909,10 +909,13 @@ pub struct RunRef {
     pub pr_outcome: String,
     pub updated_at: String,
     pub repo: String,
-    /// Until when it counts as waiting for a machine (Unix seconds), 0 when
-    /// it doesn't (`store::waits_until`).
+    /// Until when it counts as alive though nothing changes on it (Unix
+    /// seconds, `store::waits_until`).
     #[serde(skip)]
     pub waits_until: i64,
+    /// What it waits for, when it waits.
+    #[serde(skip)]
+    pub waits_for: Option<store::Wait>,
 }
 
 impl RunRef {
@@ -926,17 +929,13 @@ impl RunRef {
             updated_at: s(item, "updated_at"),
             repo: s(item, "repo"),
             waits_until: store::waits_until(item),
+            waits_for: store::waits_for(item, Utc::now().timestamp()),
         }
     }
 
-    /// Hours since it last changed, none while it waits for a machine.
+    /// Hours since it last changed, none while it waits or a machine has it.
     pub fn idle_hours(&self, now: DateTime<Utc>) -> i64 {
         store::idle_since(&self.updated_at, self.waits_until, now)
-    }
-
-    /// Whether it waits for a machine to start on it.
-    pub fn waits_for_machine(&self, now: DateTime<Utc>) -> bool {
-        self.waits_until > now.timestamp()
     }
 
     /// Plausibly still working. Same bounds as the trigger gate, so a run

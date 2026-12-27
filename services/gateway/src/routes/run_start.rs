@@ -216,9 +216,9 @@ async fn run_it_has(
             ),
         )
     } else {
-        let said = match r.0.waits_for_machine(now) {
-            true => format!("{ticket} already has a run. It waits for a machine."),
-            false => format!("CoderHelm is already working on {ticket}."),
+        let said = match r.0.waits_for {
+            Some(w) => format!("{ticket} already has a run. {}", w.said()),
+            None => format!("CoderHelm is already working on {ticket}."),
         };
         ("already_running", said)
     };
@@ -1008,6 +1008,7 @@ mod tests {
             updated_at: "2026-12-22T09:00:00Z".into(),
             repo: repo.into(),
             waits_until: 0,
+            waits_for: None,
         }
     }
 

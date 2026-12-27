@@ -2905,6 +2905,26 @@ impl Replay {
     /// The first round landed and its pull request is open: a reviewer's
     /// comment `id` is routed as a round of its own.
     async fn a_comment_is_routed(&self, id: u64) -> crate::passes::local_run::fix_route::Routed {
+        self.is_routed(id, RoundKind::HumanReview).await
+    }
+
+    /// The same for a round of `kind`.
+    async fn is_routed(
+        &self,
+        id: u64,
+        kind: RoundKind,
+    ) -> crate::passes::local_run::fix_route::Routed {
+        let again = WorkerMessage::Feedback(comment_on(self, id));
+        self.is_routed_by(id, kind, &again).await
+    }
+
+    /// The same, for the message `again`.
+    async fn is_routed_by(
+        &self,
+        id: u64,
+        kind: RoundKind,
+        again: &WorkerMessage,
+    ) -> crate::passes::local_run::fix_route::Routed {
         use crate::passes::local_run::{fix_brief::FixSource, fix_route};
         let secrets = &self.state.secrets;
         let github = crate::clients::github::GitHubClient::new(
@@ -2925,11 +2945,11 @@ impl Replay {
             &self.ticket(Some(ANA)),
             &self.run,
             self.row()["local_branch"].as_str().unwrap(),
-            common::local_runs::api::run::RoundKind::HumanReview,
+            kind,
             src,
             Vec::new(),
             "bo-lindqvist",
-            &WorkerMessage::Feedback(comment_on(self, id)),
+            again,
         )
         .await
     }
@@ -3238,6 +3258,62 @@ fn work_that_did_not_land_is_there_when_the_move_is_tried_again() {
     });
 }
 
+/// Somebody sends the run to the cloud, and a machine takes it before the
+/// move: the page says who has it. A move nobody asked for says nothing.
+#[test]
+fn a_move_to_the_cloud_that_came_too_late_says_who_has_the_run() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let look = r.sleeps_over_the_checks().await;
+        let common::local_runs::Tick::Check { epoch } = look.tick else {
+            panic!("{look:?}")
+        };
+        let until = chrono::Utc::now().timestamp() + 120;
+        let on = [
+            ("lease_until", num(until)),
+            ("runner_machine", text("Ana's MacBook")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &on).await.unwrap();
+        let said = |r: &Replay| r.row()["progress_notes"].to_string();
+        let before = said(&r);
+        tick::run(&r.state, r.moves_at(epoch - 1)).await.unwrap();
+        assert_eq!(said(&r), before);
+        let asked = common::local_runs::TickMessage {
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::OverrideCloud.as_str().into(),
+                epoch: Some(epoch - 1),
+            },
+            ..look.clone()
+        };
+        tick::run(&r.state, asked).await.unwrap();
+        assert_eq!(r.row()["executor"], json!("local"), "{}", r.whole_story());
+        let now = said(&r);
+        assert!(
+            now.contains("Ana's MacBook had just started on it"),
+            "{now}"
+        );
+        assert!(now.contains("Send it to the cloud again"), "{now}");
+    });
+}
+
+/// A machine that went quiet: the run says when the cloud takes it, and
+/// counts as alive until then.
+#[test]
+fn a_quiet_machines_run_says_when_the_cloud_takes_it() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let look = r.sleeps_over_the_checks().await;
+        let lease = chrono::Utc::now().timestamp() - 5;
+        let on = [("lease_until", num(lease)), ("local_fallback_at", num(0))];
+        r.tables().set_run(TEAM, &r.run, &on).await.unwrap();
+        tick::run(&r.state, look).await.unwrap();
+        let at = r.row()["local_fallback_at"].as_i64().unwrap();
+        assert!(at > lease, "{at} {}", r.whole_story());
+    });
+}
+
 /// A look at a run that can't be read now comes again as it was, by the
 /// queue it came from when no other takes it.
 #[test]
@@ -3363,6 +3439,10 @@ fn a_run_taken_over_while_its_round_is_offered_has_its_branch() {
         assert!(!kept.contains("Say it shorter."), "{kept}");
         assert_eq!(reviews_sent(&r, r.taken), Vec::<u64>::new());
     });
+}
+
+fn num(v: i64) -> aws_sdk_dynamodb::types::AttributeValue {
+    aws_sdk_dynamodb::types::AttributeValue::N(v.to_string())
 }
 
 fn text(v: &str) -> aws_sdk_dynamodb::types::AttributeValue {
@@ -3869,6 +3949,45 @@ fn finished_work_given_back_unchanged_is_not_coded_again() {
     });
 }
 
+/// A run across two repositories waited too long, and its person pressed
+/// Retry: the cloud goes on from the work the machine had sent, in both.
+#[test]
+fn a_run_that_waited_too_long_goes_on_in_both_repositories() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let (r, landing) = two_repositories_done().await;
+        let t = r.tables();
+        t.release(TEAM, &r.run, "device:mbp", landing.epoch, &[])
+            .await
+            .unwrap();
+        t.delete_work(TEAM, ANA, &r.run).await.unwrap();
+        let sets = [
+            ("local_checkpoint", text(&landing.upload_key)),
+            ("local_landing", text("")),
+            ("local_state", text("awaiting_start")),
+        ];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        let asked = common::local_runs::TickMessage {
+            team_id: TEAM.into(),
+            run_id: r.run.clone(),
+            round: 1,
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::OverrideCloud.as_str().into(),
+                epoch: Some(landing.epoch),
+            },
+        };
+        tick::run(&r.state, asked).await.unwrap();
+        let story = r.whole_story();
+        let branch = mail_branch(&r).await;
+        assert_eq!(mail_file(&r, &branch).as_deref(), Some(NOTED), "{story}");
+        for repo in ["shop", "mail"] {
+            let pass = at_in(&r, repo).await.map(|(pass, _)| pass);
+            assert_eq!(pass.as_deref(), Some("implement_started"), "{repo} {story}");
+        }
+        assert_eq!(r.row()["executor"], json!("cloud"), "{story}");
+    });
+}
+
 /// The branch of the run in the other of its two repositories, and the file
 /// both rounds change there.
 async fn mail_branch(r: &Replay) -> String {
@@ -4133,6 +4252,393 @@ fn a_comment_waits_for_finished_work_to_land() {
         r.tables().set_run(TEAM, &r.run, &over).await.unwrap();
         tick::run(&r.state, r.given()).await.unwrap();
         assert_eq!(reviews_sent(&r, from), [2, 3], "{}", r.whole_story());
+    });
+}
+
+impl Replay {
+    /// The run's own resume.
+    fn resume(&self) -> WorkerMessage {
+        WorkerMessage::Resume(common::messages::ResumeMessage {
+            team_id: TEAM.into(),
+            run_id: self.run.clone(),
+            installation_id: 7,
+            ..Default::default()
+        })
+    }
+
+    /// The work is on its branch, with a pull request open.
+    async fn has_a_pull_request(&self) {
+        let branch = self.row()["local_branch"].as_str().unwrap().to_string();
+        {
+            let mut g = self.git.lock().unwrap();
+            g.coderhelm_writes(&branch, ("src/cart/summary.ts", NOTED), "SHOP-42: Cart");
+            g.pull = Some(pull("Cart", &branch, false));
+        }
+        let sets = [
+            ("repo", text("fernway/shop")),
+            ("branch", text(&branch)),
+            ("pr_url", text("https://github.com/fernway/shop/pull/1")),
+            (
+                "pr_number",
+                aws_sdk_dynamodb::types::AttributeValue::N("1".into()),
+            ),
+        ];
+        let t = self.tables();
+        t.set_run(TEAM, &self.run, &sets).await.unwrap();
+    }
+
+    /// A comment's round (2) waits for a machine that stays off, until the
+    /// run ends with it.
+    async fn ended_with_a_round(kind: RoundKind) -> Replay {
+        use crate::passes::local_run::fix_route::Routed;
+        let r = Replay::first_round_landed().await;
+        let first = match kind {
+            RoundKind::ReviewFix | RoundKind::CiFix => r.is_routed_by(2, kind, &r.resume()).await,
+            _ => r.is_routed(2, kind).await,
+        };
+        assert!(matches!(first, Routed::Local), "{}", r.whole_story());
+        let ended = [
+            ("status", text("completed")),
+            ("local_wait_ended", text(&chrono::Utc::now().to_rfc3339())),
+        ];
+        r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
+        r
+    }
+
+    /// The round a machine would be offered now.
+    async fn offered_round(&self) -> common::local_runs::store::Work {
+        let t = self.tables();
+        let w = t.work(TEAM, ANA, &self.run).await.unwrap();
+        let w = w.unwrap_or_else(|| panic!("no round: {}", self.whole_story()));
+        let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
+        assert!(!rec.round_over(&w), "it is over: {}", self.whole_story());
+        w
+    }
+
+    /// The reviews that wait for the round after the one working.
+    fn waits_for_the_round_after(&self) -> Vec<u64> {
+        let list = self.row()["local_follow_next"].clone();
+        let list: Vec<Value> = serde_json::from_str(list.as_str().unwrap_or("[]")).unwrap();
+        let ids = list.iter().map(|n| n["message"]["review_id"].as_u64());
+        ids.flatten().collect()
+    }
+
+    /// The reviews a round is for, by what the cloud would go on from.
+    async fn reviews_of(&self, round: u32) -> Vec<u64> {
+        let key = Tables::blob_key(TEAM, &self.run, round, "parts");
+        let parts: Value = self.tables().blob(&key).await.unwrap().unwrap();
+        let all = parts["messages"].as_array().unwrap().iter();
+        all.filter_map(|m| m["review_id"].as_u64()).collect()
+    }
+}
+
+/// The reviews that a round answers.
+fn asked(w: &common::local_runs::store::Work) -> Vec<&str> {
+    let all = w.triggers.iter().map(String::as_str);
+    all.filter(|t| t.starts_with("review:")).collect()
+}
+
+/// A comment on a run that ended with a round no machine took: a new round
+/// begins, for what the old one was for too.
+#[test]
+fn a_comment_after_the_run_ended_begins_a_round_for_both() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        let r = Replay::ended_with_a_round(RoundKind::HumanReview).await;
+        let t = r.tables();
+        let old = t.work(TEAM, ANA, &r.run).await.unwrap().unwrap();
+        let routed = r.a_comment_is_routed(3).await;
+        assert!(matches!(routed, Routed::Local), "{}", r.whole_story());
+        let w = r.offered_round().await;
+        assert_eq!(asked(&w), ["review:2", "review:3"]);
+        assert_eq!(w.what.len(), 2, "{:?}", w.what);
+        assert_eq!(r.reviews_of(w.round).await, [2, 3]);
+        let brief = r.brief(w.round).await.unwrap();
+        let said = serde_json::to_string(&brief.fix).unwrap();
+        assert_eq!(said.matches("Say it shorter.").count(), 2, "{said}");
+        // A machine's poll that had read the old round leaves the new one.
+        t.drop_work(&old).await.unwrap();
+        assert_eq!(r.offered_round().await.triggers, w.triggers);
+    });
+}
+
+/// The same comment again on such a run isn't covered by the round that is
+/// over: it is offered again, once.
+#[test]
+fn a_round_that_is_over_covers_nothing() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        let r = Replay::ended_with_a_round(RoundKind::HumanReview).await;
+        let routed = r.a_comment_is_routed(2).await;
+        assert!(matches!(routed, Routed::Local), "{}", r.whole_story());
+        let w = r.offered_round().await;
+        assert_eq!(asked(&w), ["review:2"]);
+        assert_eq!(r.reviews_of(w.round).await, [2]);
+    });
+}
+
+/// A conflict's round is a merge and nothing else, so of a conflict and a
+/// comment one begins and the other waits for the round after it.
+#[test]
+fn a_conflict_after_the_run_ended_begins_and_the_comment_comes_after() {
+    use crate::passes::local_run::fix_route::Routed;
+    let (review, conflict) = (RoundKind::HumanReview, RoundKind::Conflict);
+    deep(move || async move {
+        for (old, new) in [(review, conflict), (conflict, review)] {
+            let mut r = Replay::ended_with_a_round(old).await;
+            r.taken = r.aws.store.sent().len();
+            let routed = r.is_routed(3, new).await;
+            assert!(matches!(routed, Routed::Local), "{}", r.whole_story());
+            let w = r.offered_round().await;
+            assert_eq!(w.kind(), new);
+            assert_eq!(r.reviews_of(w.round).await, [3], "{new:?}");
+            let waits: Vec<Value> =
+                serde_json::from_str(r.row()["local_follow_next"].as_str().unwrap()).unwrap();
+            assert_eq!(waits.len(), 1, "{waits:?}");
+            assert_eq!(waits[0]["message"]["review_id"], json!(2), "{waits:?}");
+        }
+    });
+}
+
+/// A machine polled after the run ended: its round is in no list and offered
+/// to nobody, and what it was for is still done, by the next comment's round,
+/// in the cloud, or by Retry. It is done once.
+#[test]
+fn a_poll_after_the_run_ended_loses_nothing() {
+    use crate::passes::local_run::{fix_route::Routed, tick};
+    deep(|| async {
+        for how in ["comment", "cloud", "retry"] {
+            let r = Replay::ended_with_a_round(RoundKind::HumanReview).await;
+            let t = r.tables();
+            let old = t.work(TEAM, ANA, &r.run).await.unwrap().unwrap();
+            t.end_work(&old).await.unwrap();
+            assert!(t.work(TEAM, ANA, &r.run).await.unwrap().is_none());
+            assert!(!r.row()["local_ended_round"].is_null(), "{how}");
+            let from = r.aws.store.sent().len();
+            if how == "retry" {
+                // What Retry writes, and the move it asks for.
+                let sets = [("status", text("running")), ("local_wait_ended", text(""))];
+                t.set_run(TEAM, &r.run, &sets).await.unwrap();
+                let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+                tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+                assert_eq!(reviews_sent(&r, from), [2], "{}", r.whole_story());
+            } else if how == "cloud" {
+                let cloud = [("local_follow_choice", text("cloud"))];
+                t.set_run(TEAM, &r.run, &cloud).await.unwrap();
+                let routed = r.a_comment_is_routed(3).await;
+                assert!(matches!(routed, Routed::Cloud), "{}", r.whole_story());
+                assert_eq!(r.waits_for_the_round_after(), [2], "{}", r.whole_story());
+                assert!(r.row()["local_wait_ended"].is_null());
+            } else {
+                let routed = r.a_comment_is_routed(3).await;
+                assert!(matches!(routed, Routed::Local), "{}", r.whole_story());
+                let w = r.offered_round().await;
+                assert_eq!(r.reviews_of(w.round).await, [2, 3]);
+            }
+            assert!(r.row()["local_ended_round"].is_null(), "{how}");
+        }
+    });
+}
+
+/// Two comments at once on such a run: one round for all three.
+#[test]
+fn two_comments_at_once_after_the_run_ended_make_one_round() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        let r = Replay::ended_with_a_round(RoundKind::HumanReview).await;
+        let (a, b) = tokio::join!(r.a_comment_is_routed(3), r.a_comment_is_routed(4));
+        assert!(matches!(a, Routed::Local), "{}", r.whole_story());
+        assert!(matches!(b, Routed::Local), "{}", r.whole_story());
+        let w = r.offered_round().await;
+        let mut both = r.reviews_of(w.round).await;
+        both.sort();
+        assert_eq!(both, [2, 3, 4]);
+        assert_eq!(asked(&w).len(), 3, "{:?}", w.triggers);
+    });
+}
+
+/// A comment on such a run that the cloud takes: what the old round was for
+/// goes there too, once the comment's round is over.
+#[test]
+fn a_comment_the_cloud_takes_brings_the_ended_round_along() {
+    use crate::passes::local_run::{fix_route::Routed, tick};
+    deep(|| async {
+        let r = Replay::ended_with_a_round(RoundKind::HumanReview).await;
+        let cloud = [("local_follow_choice", text("cloud"))];
+        r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+        let from = r.aws.store.sent().len();
+        let routed = r.a_comment_is_routed(3).await;
+        assert!(matches!(routed, Routed::Cloud), "{}", r.whole_story());
+        assert!(reviews_sent(&r, from).is_empty(), "{}", r.whole_story());
+        assert_eq!(r.waits_for_the_round_after(), [2]);
+        assert_eq!(r.looks_queued(from), 1, "{}", r.whole_story());
+        let left = r.tables().work(TEAM, ANA, &r.run).await.unwrap();
+        assert!(left.is_none(), "{left:?}");
+        // While that round works, and after it.
+        for (status, sent) in [("running", &[][..]), ("completed", &[2])] {
+            let now = [("status", text(status))];
+            r.tables().set_run(TEAM, &r.run, &now).await.unwrap();
+            tick::run(&r.state, r.given()).await.unwrap();
+            assert_eq!(reviews_sent(&r, from), sent, "{status}");
+        }
+        assert_eq!(r.row()["local_follow_next"], json!(""));
+    });
+}
+
+/// The same, when the old round was for a red check or a finding of
+/// CoderHelm's reviewer. Its resume finds the run waiting for CI with that
+/// fix, and works on it.
+#[test]
+fn a_resume_comes_after_the_comment_the_cloud_took() {
+    use crate::passes::local_run::{fix_route::Routed, tick};
+    use aws_sdk_dynamodb::types::AttributeValue;
+    for kind in [RoundKind::ReviewFix, RoundKind::CiFix] {
+        deep(move || async move {
+            let mut r = Replay::ended_with_a_round(kind).await;
+            let cloud = [("local_follow_choice", text("cloud"))];
+            r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+            r.has_a_pull_request().await;
+            let from = r.aws.store.sent().len();
+            let routed = r.a_comment_is_routed(3).await;
+            assert!(matches!(routed, Routed::Cloud), "{}", r.whole_story());
+            let resumes = |r: &Replay| {
+                let sent = r.aws.store.sent()[from..].to_vec();
+                let is =
+                    |b: &&String| matches!(serde_json::from_str(b), Ok(WorkerMessage::Resume(_)));
+                sent.iter().filter(is).count()
+            };
+            let later = chrono::Utc::now().timestamp() + 600;
+            let unfinished = AttributeValue::M(Default::default());
+            // The comment's round has the writer's slot, then works on in
+            // another step, then stops unfinished: its person goes on first.
+            for (field, value) in [
+                ("writer_until", AttributeValue::N(later.to_string())),
+                ("status", text("running")),
+                ("round_incomplete", unfinished),
+            ] {
+                let t = r.tables();
+                t.set_run(TEAM, &r.run, &[(field, value)]).await.unwrap();
+                tick::run(&r.state, r.given()).await.unwrap();
+                assert_eq!(resumes(&r), 0, "{field}: {}", r.whole_story());
+                assert_ne!(r.row()["local_follow_next"], json!(""), "{field}");
+                let mut row = r.row();
+                row["status"] = json!("completed");
+                let gone = ["writer_until", "round_incomplete"];
+                let fields = row.as_object().unwrap().iter();
+                let left = fields.filter(|(k, _)| !gone.contains(&k.as_str()));
+                let left: Vec<_> = left.map(|(k, v)| (k.as_str(), v.clone())).collect();
+                r.aws.store.put("runs", &left);
+            }
+            tick::run(&r.state, r.given()).await.unwrap();
+            assert_eq!(resumes(&r), 1, "{}", r.whole_story());
+            assert_eq!(r.row()["status"], json!("awaiting_ci"));
+            assert_eq!(r.row()["local_follow_next"], json!(""));
+            let asked = r.calls.lock().unwrap().len();
+            r.taken = from;
+            r.go_on().await;
+            let calls = r.calls.lock().unwrap();
+            let told = calls[asked..]
+                .iter()
+                .any(|c| c.asked.contains("Say it shorter."));
+            drop(calls);
+            assert!(told, "{kind:?}: {}", r.whole_story());
+        });
+    }
+}
+
+/// A red check on a run that ended with a review fix: both come as the same
+/// resume, and neither takes the other's place.
+#[test]
+fn a_red_check_after_the_run_ended_keeps_the_review_fix() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        for cloud in [false, true] {
+            let r = Replay::ended_with_a_round(RoundKind::ReviewFix).await;
+            let choice = [(
+                "local_follow_choice",
+                text(if cloud { "cloud" } else { "" }),
+            )];
+            r.tables().set_run(TEAM, &r.run, &choice).await.unwrap();
+            let again = r.resume();
+            let routed = r.is_routed_by(3, RoundKind::CiFix, &again).await;
+            if cloud {
+                assert!(matches!(routed, Routed::Cloud), "{}", r.whole_story());
+                let waits = r.row()["local_follow_next"].to_string();
+                assert!(waits.contains("review_fix"), "{waits}");
+            } else {
+                assert!(matches!(routed, Routed::Local), "{}", r.whole_story());
+                let w = r.offered_round().await;
+                let key = Tables::blob_key(TEAM, &r.run, w.round, "parts");
+                let parts: Value = r.tables().blob(&key).await.unwrap().unwrap();
+                let sources = parts["sources"].as_array().unwrap().iter();
+                let kinds: Vec<_> = sources.map(|s| s[0].clone()).collect();
+                assert_eq!(kinds, [json!("review_fix"), json!("ci_fix")]);
+            }
+        }
+    });
+}
+
+/// The cloud takes a comment on a run that ended while it waited, with no
+/// round left: Retry doesn't go back to that wait.
+#[test]
+fn the_ended_wait_goes_when_the_cloud_takes_a_comment() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        let sets = [
+            ("status", text("completed")),
+            ("local_wait_ended", text(&chrono::Utc::now().to_rfc3339())),
+            ("local_follow_choice", text("cloud")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let routed = r.a_comment_is_routed(2).await;
+        assert!(matches!(routed, Routed::Cloud), "{}", r.whole_story());
+        assert!(r.row()["local_wait_ended"].is_null());
+    });
+}
+
+/// A machine polls between what the comment's round reads of the run and of
+/// its queue: the ended round is found on the run.
+#[test]
+fn a_poll_while_a_comment_is_placed_loses_nothing() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        let r = Replay::ended_with_a_round(RoundKind::HumanReview).await;
+        let old = r.tables().work(TEAM, ANA, &r.run).await.unwrap().unwrap();
+        let data = serde_json::to_string(&old).unwrap();
+        let (store, run, key) = (r.aws.store.clone(), r.run.clone(), old.key());
+        // What `Tables::end_work` does.
+        let poll = move || {
+            let mut rows = store.rows("runs").into_iter();
+            let mut row = rows.find(|x| x["run_id"] == json!(run)).unwrap();
+            row["local_ended_round"] = json!(data);
+            let fields = row.as_object().unwrap().iter();
+            let fields: Vec<_> = fields.map(|(k, v)| (k.as_str(), v.clone())).collect();
+            store.put("runs", &fields);
+            store.remove("settings", &key);
+        };
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        r.git.lock().unwrap().meanwhile = Some((format!("GET heads/{branch}"), Box::new(poll)));
+        let routed = r.a_comment_is_routed(3).await;
+        assert!(matches!(routed, Routed::Local), "{}", r.whole_story());
+        assert!(r.git.lock().unwrap().meanwhile.is_none(), "no poll came");
+        let w = r.offered_round().await;
+        assert_eq!(r.reviews_of(w.round).await, [2, 3]);
+    });
+}
+
+/// A comment on the pull request of a run that Retry started another run for
+/// is offered.
+#[test]
+fn a_comment_after_retry_is_a_round_of_its_own() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        let retried = [("status", text("retried"))];
+        r.tables().set_run(TEAM, &r.run, &retried).await.unwrap();
+        let routed = r.a_comment_is_routed(2).await;
+        assert!(matches!(routed, Routed::Local), "{}", r.whole_story());
+        assert_eq!(asked(&r.offered_round().await), ["review:2"]);
     });
 }
 

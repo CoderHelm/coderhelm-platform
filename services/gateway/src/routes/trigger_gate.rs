@@ -449,6 +449,52 @@ pub(crate) async fn person_on_ticket_of(
     Ok(with_person(&runs).map(|(run, who)| (field(run, "run_id").to_string(), theirs(&who))))
 }
 
+/// The run of `item`'s ticket to go to instead of starting `item` again, and
+/// why: a person has it, it works or waits, or it is a later one that waits
+/// for an answer.
+pub(crate) async fn other_run_of(
+    state: &AppState,
+    team_id: &str,
+    item: &Item,
+) -> Result<Option<(String, String)>, String> {
+    let runs = runs_of(state, team_id, item).await?;
+    let id = |r: &Item| field(r, "run_id").to_string();
+    if let Some((run, who)) = with_person(&runs) {
+        return Ok(Some((id(run), theirs(&who))));
+    }
+    Ok(at_work(&runs, field(item, "run_id"), chrono::Utc::now()).map(|(r, why)| (id(r), why)))
+}
+
+/// The run among `runs`, other than `mine`, that works or waits, and why
+/// `mine` isn't started again beside it.
+fn at_work<'a>(
+    runs: &'a [Item],
+    mine: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(&'a Item, String)> {
+    use common::local_runs::store::{idle_hours, waits_for};
+    let others = || {
+        runs.iter()
+            .filter(|r| field(r, "run_id") != mine && gave_way_to(r).is_none())
+    };
+    if let Some(r) = others().find(|r| in_flight(field(r, "status"), idle_hours(r, now))) {
+        let does = match waits_for(r, now.timestamp()) {
+            Some(w) => format!("This ticket has another run. {}", w.said()),
+            None => "Another run works on this ticket now.".to_string(),
+        };
+        return Some((r, format!("{does} Go on with that one.")));
+    }
+    let asks = latest_run(runs).filter(|r| {
+        field(r, "run_id") > mine && field(r, "status") == common::run_status::NEEDS_INPUT
+    })?;
+    let paused = common::run_wait::WaitingOn::of_item(asks).is_some_and(|w| w.pause.is_some());
+    let why = match paused {
+        true => "This ticket has a newer run that waits and goes on by itself.",
+        false => "This ticket has a newer run that waits for a person. Answer it, or close it to retry this one.",
+    };
+    Some((asks, why.to_string()))
+}
+
 /// A run of `item`'s ticket later than `item` that its branch may matter to
 /// ([`branch_counts`]): `item` isn't started over then.
 pub(crate) async fn later_run_counts(
