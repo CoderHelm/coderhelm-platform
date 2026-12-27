@@ -305,7 +305,8 @@ pub fn conversation_of(run_id: &str, item: &Item, after: Option<&str>) -> Conver
         })
         .unwrap_or_default();
     notes.sort_by(|a, b| a.at.cmp(&b.at));
-    let messages = steer::of_item(item);
+    let mut messages = steer::of_item(item);
+    messages.retain(|m| !m.is_own());
     let mut cursor = after.clone();
     for t in notes
         .iter()
@@ -417,7 +418,7 @@ pub async fn say(
 
     let mut followup = String::new();
     let said = match route {
-        Route::Live | Route::PrRound => {
+        Route::Live | Route::PrRound | Route::Carried => {
             if status == common::run_status::AWAITING_SETUP
                 || status == common::run_status::AWAITING_CHANGE
             {
@@ -443,11 +444,7 @@ pub async fn say(
                 &person.name,
             )
             .await?;
-            if super::run_wake::waits_for_plan_yes(&item) {
-                "CoderHelm plans again in a new run, with what you wrote.".to_string()
-            } else {
-                "CoderHelm goes on in a new run with it, from where this one stopped.".to_string()
-            }
+            said_of_retry(&item).to_string()
         }
     };
     info!(
@@ -618,6 +615,37 @@ async fn fix_round(
     Ok(())
 }
 
+/// Whether a message to the run `item` starts one that goes on with its plan.
+/// A plan that waits for a yes is final: the message is for a new one.
+fn goes_on_with_plan(item: &Item) -> bool {
+    let error = format!("{} {}", s(item, "error_message"), s(item, "error"));
+    !super::run_wake::waits_for_plan_yes(item)
+        && common::run_status::retry_resumes_stop(
+            &s(item, "current_pass"),
+            &s(item, common::run_recovery::FIELD_ERROR_KIND),
+            &error,
+        )
+}
+
+/// What becomes of a message that started the ticket again, in words for who
+/// wrote it.
+fn said_of_retry(item: &Item) -> &'static str {
+    let given: Vec<common::run_questions::Answer> =
+        serde_json::from_str(&s(item, common::run_questions::FIELD_ANSWERS)).unwrap_or_default();
+    let approved = s(item, "plan_yes") == "given" || common::foryou::plan_approved(&given);
+    match (goes_on_with_plan(item), approved) {
+        (false, _) => "CoderHelm plans again in a new run, with what you wrote.",
+        (true, true) => {
+            "CoderHelm goes on in a new run. If your message changes what gets built, it asks you \
+             about a new plan first. If not, it codes the approved plan with what you wrote."
+        }
+        (true, false) => {
+            "CoderHelm goes on in a new run from where this one stopped, and codes the plan with \
+             what you wrote."
+        }
+    }
+}
+
 /// The ticket again, as Retry, with the message as the person's direction.
 /// The run is marked continued in one conditional write first, so a Retry
 /// or a second message racing this one is refused, never doubled.
@@ -658,15 +686,7 @@ async fn retry(
     super::api::retry_route(state, claims, item, &mut ticket, None)
         .await
         .map_err(|code| refuse(code, "Where the run goes on couldn't be decided."))?;
-    let error = format!("{} {}", s(item, "error_message"), s(item, "error"));
-    // A plan that waits for a yes is final: the message is for a new one.
-    let same_plan = !super::run_wake::waits_for_plan_yes(item)
-        && common::run_status::retry_resumes_stop(
-            &s(item, "current_pass"),
-            &s(item, common::run_recovery::FIELD_ERROR_KIND),
-            &error,
-        );
-    if same_plan {
+    if goes_on_with_plan(item) {
         ticket.resume_from = Some(run_id.to_string());
     } else {
         // The run plans again, and its planner reads the message.
@@ -674,6 +694,7 @@ async fn retry(
         let told = common::ticket_comments::told(&id, by, &message.text, &message.at);
         ticket.answers.push(told);
     }
+    ticket.words.push(message.carried());
     if status == common::run_status::MERGED {
         ticket.after_merge = true;
     }

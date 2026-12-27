@@ -73,6 +73,8 @@ fn step_of(system: &str) -> &'static str {
         "code map"
     } else if first("You are a repo-selection agent") {
         "repository"
+    } else if first("A person approved an implementation plan") {
+        "words"
     } else {
         "other"
     }
@@ -139,6 +141,8 @@ pub(crate) fn streamed(text: &str) -> String {
 const UNREAD: &str = "(can't be read)";
 /// In a comment that the model's stand-in reads as asking for a change.
 const CHANGE: &str = "(a change)";
+/// In a message the model's stand-in reads as saying only how to build it.
+const HOW: &str = "(only how)";
 
 /// The model's stand-in: answers each step, and keeps every call. The plan it
 /// answers can be changed.
@@ -160,6 +164,10 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>) {
                 "branch_slug": "gift-note", "clarity": "clear", "questions": [],
                 "intent": "feature"})
             .to_string(),
+            "words" => {
+                let how = req["messages"].to_string().contains(HOW);
+                json!({"changes": if how { "how" } else { "what" }}).to_string()
+            }
             // A model that answers nothing anyone can read.
             _ if req["messages"].to_string().contains(UNREAD) => "nothing".to_string(),
             _ if req["messages"].to_string().contains(CHANGE) => {
@@ -6757,14 +6765,9 @@ fn a_comment_that_cannot_be_handled_comes_again() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Fails {
         TheRunsOfTheTicket,
-        WhatTheRunAsked,
         KeepingIt,
     }
-    for fails in [
-        Fails::TheRunsOfTheTicket,
-        Fails::WhatTheRunAsked,
-        Fails::KeepingIt,
-    ] {
+    for fails in [Fails::TheRunsOfTheTicket, Fails::KeepingIt] {
         deep(move || async move {
             let r = Replay::new().await;
             let wrote = jira_app(&r).await;
@@ -6776,7 +6779,6 @@ fn a_comment_that_cannot_be_handled_comes_again() {
             let store = r.aws.store.clone();
             match fails {
                 Fails::TheRunsOfTheTicket => store.fail_index("runs", "ticket-index"),
-                Fails::WhatTheRunAsked => store.fail_field_reads("runs", TEAM, "questions"),
                 Fails::KeepingIt => store.fail_items("settings"),
             }
             let (sent, told) = (store.sent().len(), wrote.lock().unwrap().len());
@@ -6792,8 +6794,7 @@ fn a_comment_that_cannot_be_handled_comes_again() {
                     comment_id: "20001".into(),
                     action: Some(Box::new(WorkerMessage::Ticket(r.ticket(None)))),
                     resumes: Some(false),
-                    // The first time it comes, or sent again.
-                    model_retries: u32::from(fails != Fails::WhatTheRunAsked),
+                    model_retries: 1,
                     ..Default::default()
                 };
                 let read = crate::passes::jira_comment::run(&r.state, comment);
@@ -6808,6 +6809,48 @@ fn a_comment_that_cannot_be_handled_comes_again() {
             assert!(!comes().await, "{fails:?}: it comes for ever");
         });
     }
+}
+
+/// What the run asked can't be read when a comment first comes: it is sent
+/// again, to be read for the run as it is then. Once its tries are used up
+/// the queue keeps it.
+#[test]
+fn a_comment_is_sent_again_when_its_run_cannot_be_read() {
+    use crate::passes::comes_back;
+    deep(|| async {
+        let r = Replay::waits_for_a_yes().await;
+        let store = r.aws.store.clone();
+        let spent = common::model_retry::REQUEUE_DELAYS_SECS.len() as u32;
+        for tries in [0, spent] {
+            store.fail_field_reads("runs", TEAM, "questions");
+            let before = store.sent().len();
+            let comment = common::messages::JiraCommentMessage {
+                team_id: TEAM.into(),
+                installation_id: 7,
+                ticket_id: "SHOP-42".into(),
+                run_id: r.run.clone(),
+                run_status: "needs_input".into(),
+                author: "Ana Moreau".into(),
+                comment: format!("Show it above the price {CHANGE}"),
+                comment_id: "20002".into(),
+                action: Some(Box::new(WorkerMessage::Ticket(r.ticket(None)))),
+                resumes: Some(false),
+                model_retries: tries,
+                ..Default::default()
+            };
+            let read = crate::passes::jira_comment::run(&r.state, comment);
+            let (_, again) = comes_back::watched(Box::pin(read)).await;
+            store.works_again();
+            let sent = store.sent().split_off(before);
+            assert_eq!(again, tries == spent, "{tries}: {sent:?}");
+            if tries == 0 {
+                let m: Value = serde_json::from_str(&sent[0]).unwrap();
+                assert_eq!(m["model_retries"], json!(1), "{m}");
+            } else {
+                assert!(sent.is_empty(), "{sent:?}");
+            }
+        }
+    });
 }
 
 /// Changes a person asks to the plan of a voyage's item: the new plan is made
@@ -6853,7 +6896,372 @@ fn changes_asked_to_a_voyages_plan_reach_the_planner() {
         assert!(r.plans() > plans, "it planned nothing\n{}", r.story());
         let asked = r.planner_asked();
         assert!(asked.contains("Show it above the price"), "{asked}");
+        assert!(
+            asked.contains("What was asked for the next plan"),
+            "{asked}"
+        );
         r.asks_for_a_yes();
+    });
+}
+
+/// What Ana wrote to a run, as the run that goes on gets it.
+fn wrote(text: &str) -> common::steer::Message {
+    use common::steer::{Message, Route, Source};
+    Message::new(ANA, "Ana Moreau", Source::Page, text, Route::Carried)
+}
+
+impl Replay {
+    /// What the cloud's coder was asked in this run, its later calls last.
+    fn coder_asked(&self, from: usize) -> Vec<String> {
+        let calls = self.calls.lock().unwrap();
+        let coder = |c: &&Call| c.step == "other" && c.asked.contains("Implement");
+        let asked = calls.iter().skip(from).filter(coder);
+        asked.map(|c| c.asked.clone()).collect()
+    }
+
+    fn called(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+
+    /// The messages on this run's record.
+    fn messages(&self) -> Vec<common::steer::Message> {
+        let kept = self.row()["steer"].as_str().unwrap_or("[]").to_string();
+        serde_json::from_str(&kept).unwrap()
+    }
+
+    /// The machine took round 1, as the gateway's claim notes it.
+    async fn machine_reads_the_brief(&self) {
+        let runs = self.state.config.runs_table_name.as_str();
+        let db = (&self.state.dynamo, runs);
+        let run = (TEAM, self.run.as_str());
+        let given = common::steer::mark_given(db, run, "local:mbp").await;
+        assert!(given.unwrap(), "{}", self.story());
+    }
+}
+
+const FOLLOW: &str = "Written after the plan was made: follow it";
+
+/// A message to a run that failed while it coded: the plan is kept, and the
+/// coder reads the message before it. A Retry after that gives it once more
+/// and says so, and two messages keep their order.
+#[test]
+fn a_message_reaches_the_coder_of_a_finished_plan() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        let (plans, from) = (r.plans(), r.called());
+        assert!(plans > 0, "{}", r.story());
+        r.retries_in("failed", |m| {
+            m.words = vec![wrote("Use the Note component"), wrote("Keep the old label")];
+        })
+        .await;
+        assert_eq!(r.plans(), plans, "it planned again\n{}", r.story());
+        let asked = r.coder_asked(from);
+        let first = asked.first().expect("the coder was asked");
+        let at = |t: &str| {
+            first
+                .find(t)
+                .unwrap_or_else(|| panic!("no {t:?} in {first}"))
+        };
+        assert!(at(FOLLOW) < at("Use the Note component"));
+        assert!(at("Use the Note component") < at("Keep the old label"));
+        assert!(at("Keep the old label") < at("## Tasks"), "{first}");
+        assert!(
+            !first.contains("An earlier round was given it too"),
+            "{first}"
+        );
+        let kept = r.messages();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept
+            .iter()
+            .all(|m| m.picked_by == "cloud" && m.done_at.is_empty()));
+
+        let from = r.called();
+        r.retries("failed").await;
+        let asked = r.coder_asked(from);
+        let first = asked.first().expect("the coder was asked");
+        assert!(first.contains("Use the Note component"), "{first}");
+        assert!(
+            first.contains("An earlier round was given it too"),
+            "{first}"
+        );
+    });
+}
+
+/// Finished code is taken up again when nobody coded it with the message.
+#[test]
+fn a_message_after_the_code_was_done_is_coded_too() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        let branch = r.branches().first().cloned().expect("a branch");
+        r.git.lock().unwrap().coderhelm_writes(
+            &branch,
+            ("src/cart/summary.ts", NOTED),
+            "Show the gift note",
+        );
+        let usage = crate::models::TokenUsage::default();
+        let done =
+            crate::passes::save_checkpoint(&r.state, TEAM, &r.run, "implement", &branch, 0, &usage);
+        done.await;
+        let (plans, from) = (r.plans(), r.called());
+        r.retries_in("failed", |m| m.words = vec![wrote("Show it in italics")])
+            .await;
+        let asked = r.coder_asked(from).join("\n");
+        assert!(asked.contains("Show it in italics"), "{}", r.story());
+        assert_eq!(r.plans(), plans, "{}", r.story());
+        let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept.as_deref(), Some(NOTED), "the code is gone");
+    });
+}
+
+/// A message that only says how to build an approved plan goes to its coder:
+/// nobody is asked again.
+#[test]
+fn a_message_on_how_keeps_the_approved_plan() {
+    deep(|| async {
+        let mut r = Replay::waits_for_a_yes().await;
+        r.says_yes().await;
+        let (plans, from) = (r.plans(), r.called());
+        let text = format!("Use the Note component {HOW}");
+        r.retries_in("failed", |m| m.words = vec![wrote(&text)])
+            .await;
+        assert_eq!(r.row()["plan_yes"], json!("given"), "{}", r.story());
+        assert_eq!(r.plans(), plans, "{}", r.story());
+        let asked = r.coder_asked(from).join("\n");
+        assert!(asked.contains("Use the Note component"), "{}", r.story());
+    });
+}
+
+/// A message that changes what an approved plan builds: a new plan is made
+/// on top of the code there is, says why, and waits for its own yes. Then the
+/// code goes on from what was there.
+#[test]
+fn a_message_that_changes_an_approved_plan_asks_again() {
+    deep(|| async {
+        let mut r = Replay::waits_for_a_yes().await;
+        r.says_yes().await;
+        let branch = r.branches().first().cloned().expect("a branch");
+        r.git.lock().unwrap().coderhelm_writes(
+            &branch,
+            ("src/cart/summary.ts", NOTED),
+            "Show the gift note",
+        );
+        let usage = crate::models::TokenUsage::default();
+        let (at_code, started) = (at(&r, &branch), "implement_started");
+        crate::passes::save_checkpoint(&r.state, TEAM, &r.run, started, &branch, 0, &usage).await;
+        let (plans, from) = (r.plans(), r.called());
+        r.retries_in("failed", |m| {
+            m.words = vec![wrote("Show it above the price")]
+        })
+        .await;
+        assert_eq!(r.row()["status"], json!("needs_input"), "{}", r.story());
+        let asked: Value = serde_json::from_str(r.row()["questions"].as_str().unwrap()).unwrap();
+        let why = &asked["questions"][0]["why"];
+        assert_eq!(why, common::foryou::PLAN_CHANGED, "{asked}");
+        assert!(r.plans() > plans, "{}", r.story());
+        let read = r.planner_asked();
+        assert!(read.contains("Show it above the price"), "{read}");
+        assert!(read.contains(ON_BRANCH), "{read}");
+        assert!(read.contains("src/cart/summary.ts"), "{read}");
+        assert!(r.coder_asked(from).is_empty(), "coded before the yes");
+        assert_eq!(at(&r, &branch), at_code, "the code moved before the yes");
+
+        // Retry keeps the new plan and still asks for its yes.
+        let plans = r.plans();
+        r.retries("retried").await;
+        assert_eq!(r.row()["status"], json!("needs_input"), "{}", r.story());
+        assert_eq!(r.plans(), plans, "{}", r.story());
+        // Ready to take the work: but it would start from the base.
+        r.ready_machine().await;
+        let from = r.called();
+        r.says_yes_in(|m| m.assignee_id = Some(ANA.into())).await;
+        assert_eq!(r.plans(), plans, "{}", r.story());
+        assert!(r.brief(1).await.is_none(), "{}", r.whole_story());
+        assert!(!r.coder_asked(from).is_empty(), "{}", r.story());
+        still_on(&r, &branch, &at_code);
+    });
+}
+
+/// The first step ended before it settled the message: the next one does.
+#[test]
+fn a_message_a_step_ended_before_is_settled_by_the_next() {
+    deep(|| async {
+        let mut r = Replay::waits_for_a_yes().await;
+        r.says_yes().await;
+        let (from, store) = (r.called(), r.aws.store.clone());
+        let text = format!("Use the Note component {HOW}");
+        r.retries_in("failed", |m| {
+            m.words = vec![wrote(&text)];
+            let run = m.new_run_id.clone().unwrap();
+            store.put(
+                "runs",
+                &[
+                    ("team_id", json!(TEAM)),
+                    ("run_id", json!(run)),
+                    ("ticket_id", json!("SHOP-42")),
+                    ("status", json!("running")),
+                    ("plan_yes", json!("given")),
+                ],
+            );
+            m.continuation_run_id = Some(run);
+            m.model_retries = 1;
+        })
+        .await;
+        let asked = r.coder_asked(from).join("\n");
+        assert!(asked.contains("Use the Note component"), "{}", r.story());
+        assert_eq!(r.row()["plan_yes"], json!("given"), "{}", r.story());
+    });
+}
+
+/// On a person's machine: the message is in the round's brief, its plan says
+/// that it counts, the pull request says it was followed, and no later run
+/// gets it again.
+#[test]
+fn a_message_reaches_a_machines_coder_and_the_pull_request() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let earlier = std::mem::replace(&mut r.run, ulid::Ulid::new().to_string());
+        let failed = [("status", text("failed")), ("local_state", text(""))];
+        r.tables().set_run(TEAM, &earlier, &failed).await.unwrap();
+        r.taken = r.aws.store.sent().len();
+        let mut again = r.ticket(Some(ANA));
+        again.resume_from = Some(earlier);
+        again.words = vec![wrote("Show it in italics")];
+        r.step(again).await;
+        let brief = r.brief(1).await.unwrap_or_else(|| panic!("{}", r.story()));
+        let word = brief
+            .answers
+            .iter()
+            .find(|a| a.answer == "Show it in italics");
+        let word = word.unwrap_or_else(|| panic!("{:?}", brief.answers));
+        assert!(word.question.contains("it counts and the plan doesn't"));
+        assert!(brief
+            .plan_summary
+            .starts_with("Something was written about this work"));
+        assert!(!r.messages()[0].waiting(), "a lease would give it again");
+
+        r.machine_reads_the_brief().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        r.go_on().await;
+        let body = {
+            let git = r.git.lock().unwrap();
+            git.pull.as_ref().expect("a pull request").body.clone()
+        };
+        assert!(body.contains("Asked after the plan"), "{body}");
+        assert!(body.contains("Ana Moreau: `Show it in italics`"), "{body}");
+        let m = r.messages().remove(0);
+        assert!(!m.done_at.is_empty(), "{}", r.story());
+        assert_eq!(m.reply, "Pull request #1 was written with it.");
+        let left = common::steer::left_over_of(
+            &r.state.dynamo,
+            &r.state.config.runs_table_name,
+            (TEAM, &r.run),
+            false,
+        );
+        assert_eq!(left.await.unwrap(), Vec::new());
+    });
+}
+
+/// "Mark flaky" and "Try a fix" on a voyage's item: the coder is told, beside
+/// the plan there is, and CoderHelm's own instruction is nobody's message.
+#[test]
+fn a_voyages_fix_round_is_told_what_to_do() {
+    use crate::passes::voyage_run::Ports;
+    use common::voyage_run::replan::Effect;
+    for flaky in [true, false] {
+        deep(move || async move {
+            let mut r = Replay::new().await;
+            r.step(r.ticket(None)).await;
+            let failed = [
+                ("status", text("failed")),
+                ("current_pass", text("implement")),
+            ];
+            r.tables().set_run(TEAM, &r.run, &failed).await.unwrap();
+            let v = json!({
+                "id": "v1", "title": "Gift notes", "state": "running",
+                "owner": ANA, "owner_name": "Ana Moreau", "settings": {},
+                "created_at": "2026-12-07T14:02:11Z",
+                "milestones": [{"id": "m1", "n": 1, "title": "Show the note",
+                    "end_check": {"kind": "requests_staging"}}],
+                "items": [{"id": "a", "n": "1.1", "key": "SHOP-42", "milestone_id": "m1",
+                    "title": "Show the gift note", "repo": "fernway/shop", "order": 1,
+                    "state": "running", "run_id": r.run}],
+            });
+            let v: common::voyage::Voyage = serde_json::from_value(v).unwrap();
+            let presses = match flaky {
+                true => Effect::MarkFlaky {
+                    item_id: "a".into(),
+                },
+                false => Effect::FixRound {
+                    item_id: "a".into(),
+                    note: "The currency is wrong in the snapshot".into(),
+                },
+            };
+            let before = r.aws.store.sent().len();
+            let live = crate::passes::voyage_run_live::Live::new(&r.state);
+            live.effect(TEAM, &v, &presses).await.unwrap();
+            drop(live);
+            let sent = r.aws.store.sent().split_off(before);
+            let Ok(WorkerMessage::Ticket(mut again)) = serde_json::from_str(&sent[0]) else {
+                panic!("not the ticket: {sent:?}")
+            };
+            let named = r.ticket(None);
+            (again.repo_owner, again.repo_name) = (named.repo_owner, named.repo_name);
+            let retried = [("status", text("retried"))];
+            r.tables().set_run(TEAM, &r.run, &retried).await.unwrap();
+            r.run = again.new_run_id.clone().unwrap();
+            let (plans, from) = (r.plans(), r.called());
+            r.step(again).await;
+            assert_eq!(r.plans(), plans, "{}", r.story());
+            let asked = r.coder_asked(from).join("\n");
+            let told: &[&str] = match flaky {
+                true => &[
+                    "Mark that test as skipped",
+                    "file a follow-up to fix the test",
+                ],
+                false => &["The currency is wrong in the snapshot"],
+            };
+            for t in told {
+                assert!(asked.contains(t), "{t}: {}", r.story());
+            }
+            assert_eq!(r.messages()[0].is_own(), flaky);
+        });
+    }
+}
+
+/// A run that stopped while it planned: a Retry's planner still gets what
+/// was written to the run before.
+#[test]
+fn a_message_outlives_a_run_that_stopped_while_planning() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let mut first = r.ticket(None);
+        first.words = vec![wrote("Show it in italics")];
+        r.planner_asks();
+        r.step(first).await;
+        let ended = [("status", text("failed")), ("current_pass", text("plan"))];
+        r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
+        let item = r.row();
+        assert!(
+            item["steer"].as_str().unwrap_or("").contains("italics"),
+            "{}",
+            r.story()
+        );
+        let left = common::steer::left_over_of(
+            &r.state.dynamo,
+            &r.state.config.runs_table_name,
+            (TEAM, &r.run),
+            false,
+        );
+        let left = left.await.unwrap();
+        r.run = ulid::Ulid::new().to_string();
+        let mut again = r.ticket(None);
+        again.words = left;
+        r.step(again).await;
+        let read = r.planner_asked();
+        assert!(read.contains("Show it in italics"), "{read}");
     });
 }
 

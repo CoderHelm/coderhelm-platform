@@ -1245,3 +1245,70 @@ async fn an_older_run_is_found_by_its_ticket() {
     assert!(!has(&found(&state, &tok, "").await));
     assert!(has(&found(&state, &tok, "SHOP-77").await));
 }
+
+/// What a person wrote before the run started is in the machine's brief: the
+/// claim notes that this machine has it, a brief taken once more says so,
+/// and no beat gives it a second time.
+#[tokio::test]
+async fn a_claim_notes_what_was_written_before_the_run() {
+    use common::steer::{Message, Route, Source};
+    for before in [false, true] {
+        let (f, state) = setup().await;
+        let (tok, _, device) = enrol(&state, "Priya's MacBook").await;
+        seed_run(&f, &state, "RUNW1", "SHOP-503").await;
+        f.store.put(
+            "main",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("META")),
+                ("github_install_id", json!(7)),
+            ],
+        );
+        let t = tables(&state);
+        let words = "Use the Total component";
+        let mut m = Message::new(PRIYA, "Priya Raman", Source::Page, words, Route::Carried);
+        let key = common::local_runs::store::Tables::blob_key(TEAM, "RUNW1", 1, "brief");
+        let mut brief: runner_api::run::Brief = t.blob(&key).await.unwrap().unwrap();
+        let mut told = Vec::new();
+        common::steer::give(&mut told, std::slice::from_ref(&m), false);
+        brief.answers = told
+            .into_iter()
+            .map(|a| runner_api::run::Answered {
+                question: a.question,
+                answer: a.answer,
+            })
+            .collect();
+        t.put_blob(&key, &brief).await.unwrap();
+        if before {
+            m.picked_at = "2026-12-27T14:00:00Z".into();
+            m.picked_by = "local:other".into();
+        }
+        let kept = serde_json::to_string(&[m]).unwrap();
+        let sets = [(common::steer::FIELD, text(&kept))];
+        t.set_run(TEAM, "RUNW1", &sets).await.unwrap();
+
+        let (_, v) = poll(&state, &tok, beat()).await;
+        let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+        let claim = super::runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUNW1".into()),
+            Json(ClaimRequest { offer_id: offer }),
+        );
+        let (code, c) = read(claim.await).await;
+        assert_eq!(code, StatusCode::OK, "{c}");
+        let told = &c["brief"]["answers"][0];
+        assert_eq!(told["answer"], words, "{c}");
+        let said = told["question"].as_str().unwrap();
+        assert_eq!(said.contains("An earlier round was given it too"), before);
+        let runs = &state.config.runs_table_name;
+        let kept = common::steer::read(&state.dynamo, runs, TEAM, "RUNW1").await;
+        let kept = kept.unwrap().unwrap();
+        let by = match before {
+            true => "local:other".to_string(),
+            false => format!("local:{device}"),
+        };
+        assert_eq!(kept[0].picked_by, by);
+        assert!(!kept[0].waiting() && kept[0].open());
+    }
+}

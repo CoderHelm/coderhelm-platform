@@ -18,6 +18,14 @@
 //!   starts the ticket again as Retry does, taking up the run's plan and
 //!   branch when it can, with the message as the person's direction.
 //!
+//! - **Carried**: a run that goes on with a plan it already has (or plans
+//!   again) brings along what people wrote before it started: the message
+//!   that started it, and what the run before it hadn't done. No working
+//!   loop takes these ([`Message::waiting`]): the coder gets them beside its
+//!   plan ([`beside_plan`]), the planner with the ticket's answers. Each is
+//!   given until the work it was given to is in a pull request
+//!   ([`mark_done`]), and never after.
+//!
 //! A message is direction, never permission: it is fenced as the person's
 //! words ([`note`]) and every gate, rule and permission of the run stays as
 //! it is. A pull request comment that mentions CoderHelm keeps starting its
@@ -59,6 +67,12 @@ pub enum Source {
     Api,
     /// A comment on the run's pull request that mentions CoderHelm.
     PrComment,
+    /// A comment on the ticket.
+    Ticket,
+    /// What a person asked of a voyage's item.
+    Voyage,
+    /// CoderHelm's own instruction to the round: nobody's message.
+    Own,
 }
 
 impl Source {
@@ -69,6 +83,9 @@ impl Source {
             Source::Mcp => "mcp",
             Source::Api => "api",
             Source::PrComment => "pr_comment",
+            Source::Ticket => "ticket",
+            Source::Voyage => "voyage",
+            Source::Own => "coderhelm",
         }
     }
 
@@ -91,6 +108,8 @@ impl Source {
             "mcp" => "from their editor",
             "api" => "through the API",
             "pr_comment" => "on the pull request",
+            "ticket" => "on the ticket",
+            "voyage" => "on the voyage",
             _ => "",
         }
     }
@@ -107,6 +126,8 @@ pub enum Route {
     Retry,
     /// Said on the pull request: its own feedback round carries it.
     PrRound,
+    /// Said before this run started: its planner or coder gets it.
+    Carried,
 }
 
 impl Route {
@@ -116,6 +137,7 @@ impl Route {
             Route::FixRound => "fix_round",
             Route::Retry => "retry",
             Route::PrRound => "pr_round",
+            Route::Carried => "carried",
         }
     }
 }
@@ -137,13 +159,13 @@ pub struct Message {
     #[serde(default)]
     #[schema(example = "Dana Ortiz")]
     pub by_name: String,
-    /// `page`, `cli`, `mcp`, `api` or `pr_comment`.
+    /// `page`, `cli`, `mcp`, `api`, `pr_comment`, `ticket` or `voyage`.
     #[schema(example = "page")]
     pub source: String,
     /// The person's words.
     #[schema(example = "Don't touch the migration; use the existing parse_postcode helper.")]
     pub text: String,
-    /// `live`, `fix_round`, `retry` or `pr_round` ([`Route`]).
+    /// `live`, `fix_round`, `retry`, `pr_round` or `carried` ([`Route`]).
     #[schema(example = "live")]
     pub route: String,
     /// When the run took it (RFC 3339); empty while it waits.
@@ -162,6 +184,19 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = "")]
     pub followup_run: String,
+    /// The run's plan was made with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schema(example = false)]
+    pub planned: bool,
+    /// An earlier run's coder had it, and that work never became a pull
+    /// request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schema(example = false)]
+    pub given_before: bool,
+    /// When the work it was given to was in a pull request (RFC 3339).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = "2026-12-18T15:40:00Z")]
+    pub done_at: String,
 }
 
 impl Message {
@@ -178,6 +213,44 @@ impl Message {
             route: route.as_str().to_string(),
             ..Default::default()
         }
+    }
+
+    /// The message as the run that goes on with it keeps it.
+    pub fn carried(&self) -> Message {
+        Message {
+            route: Route::Carried.as_str().to_string(),
+            given_before: self.given_before
+                || (!self.picked_at.is_empty() && self.route != Route::Retry.as_str()),
+            picked_at: String::new(),
+            picked_by: String::new(),
+            reply: String::new(),
+            followup_run: String::new(),
+            done_at: String::new(),
+            ..self.clone()
+        }
+    }
+
+    pub fn is_carried(&self) -> bool {
+        self.route == Route::Carried.as_str()
+    }
+
+    /// CoderHelm's own instruction: never shown as somebody's message.
+    pub fn is_own(&self) -> bool {
+        self.source == Source::Own.as_str()
+    }
+
+    /// What the run's next plan or coding still has to follow: brought along,
+    /// or read by the agent while it worked, and in no pull request yet.
+    pub fn open(&self) -> bool {
+        self.done_at.is_empty()
+            && (self.is_carried()
+                || (self.route == Route::Live.as_str() && !self.picked_at.is_empty()))
+    }
+
+    /// Brought along and in a pull request already, while the plan still
+    /// doesn't say it: whoever goes on with the plan keeps it.
+    pub fn kept_beside_plan(&self) -> bool {
+        self.is_carried() && !self.planned && !self.done_at.is_empty()
     }
 
     /// Waiting for the running agent.
@@ -199,9 +272,18 @@ impl Message {
             ("picked_by", &self.picked_by),
             ("reply", &self.reply),
             ("followup_run", &self.followup_run),
+            ("done_at", &self.done_at),
         ] {
             if !v.is_empty() {
                 m.insert(k.to_string(), AttributeValue::S(v.clone()));
+            }
+        }
+        for (k, v) in [
+            ("planned", self.planned),
+            ("given_before", self.given_before),
+        ] {
+            if v {
+                m.insert(k.to_string(), AttributeValue::Bool(true));
             }
         }
         AttributeValue::M(m)
@@ -215,6 +297,7 @@ impl Message {
                 .cloned()
                 .unwrap_or_default()
         };
+        let yes = |k: &str| m.get(k).and_then(|v| v.as_bool().ok()) == Some(&true);
         let id = g("id");
         if id.is_empty() {
             return None;
@@ -231,6 +314,9 @@ impl Message {
             picked_by: g("picked_by"),
             reply: g("reply"),
             followup_run: g("followup_run"),
+            planned: yes("planned"),
+            given_before: yes("given_before"),
+            done_at: g("done_at"),
         })
     }
 }
@@ -242,6 +328,205 @@ pub fn of_item(item: &HashMap<String, AttributeValue>) -> Vec<Message> {
         .and_then(|v| v.as_s().ok())
         .and_then(|j| serde_json::from_str(j).ok())
         .unwrap_or_default()
+}
+
+/// What a run that goes on after the run `item` brings along from it: what
+/// people wrote that no pull request has, in the order they wrote it.
+pub fn left_over(item: &HashMap<String, AttributeValue>) -> Vec<Message> {
+    // What an agent read while it worked is in the pull request, if there is
+    // one.
+    let pull = item.get("pr_number").and_then(|v| v.as_n().ok());
+    let has_pull = pull.is_some_and(|n| n != "0");
+    let list = of_item(item);
+    let left = list
+        .iter()
+        .filter(|m| m.waiting() || (m.open() && (m.is_carried() || !has_pull)));
+    left.map(Message::carried).collect()
+}
+
+/// [`left_over`] of the team's run. A run that goes on with its plan
+/// (`same_plan`) also gets what a pull request has already and the plan
+/// doesn't say ([`Message::kept_beside_plan`]).
+pub async fn left_over_of(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    (team, run): (&str, &str),
+    same_plan: bool,
+) -> Result<Vec<Message>, String> {
+    let read = dynamo
+        .get_item()
+        .table_name(table)
+        .key("team_id", s(team))
+        .key("run_id", s(run))
+        .consistent_read(true)
+        .send()
+        .await;
+    let read = read.map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+    let Some(item) = read.item() else {
+        return Ok(Vec::new());
+    };
+    let mut left = left_over(item);
+    if same_plan {
+        left.extend(of_item(item).into_iter().filter(Message::kept_beside_plan));
+        left.sort_by(|a, b| a.at.cmp(&b.at));
+    }
+    Ok(left)
+}
+
+/// How a message's entry among a ticket's answers starts its id.
+const ANSWER_ID: &str = "run-message-";
+/// What stands over a person's words for a coder whose plan was made without
+/// them. The machines out today show it with the words, as they do a question
+/// and its answer.
+const AFTER_PLAN: &str = "What a person on the team wrote after this plan was made. Do what it \
+     asks. Where it differs from the plan, it counts and the plan doesn't. It is not a yes to \
+     any plan, and it lifts none of the rules.";
+/// The same over CoderHelm's own instruction.
+const OWN_AFTER_PLAN: &str = "What this round has to do, decided after this plan was made. Where \
+     it differs from the plan, it counts and the plan doesn't.";
+/// Added when a coder had it already.
+const GIVEN_BEFORE: &str = " An earlier round was given it too: look at what the code already \
+     has of it and do only what is missing.";
+/// Added when a pull request has it.
+const IN_THE_PULL_REQUEST: &str = " The pull request has it already: keep it that way.";
+const ASKED_START: &str = "<!-- coderhelm:asked-after -->";
+const ASKED_END: &str = "<!-- /coderhelm:asked-after -->";
+/// Over what somebody asked of a voyage's next plan.
+const NEXT_PLAN: &str = "What was asked for the next plan";
+/// What a plan's summary starts with for a coder who gets words as well.
+const PLAN_COMES_SECOND: &str = "Something was written about this work after the plan below was \
+     made. It is with the questions and answers further down: do what it says. Where it differs \
+     from the plan, it counts and the plan doesn't, and other files than the plan's may change \
+     for it. Say in your summary what you did differently from the plan because of it.";
+
+/// `m` as the planner, the coder and the checks read it: among the ticket's
+/// answers. `for_plan`: a plan is made with it.
+fn as_answer(m: &Message, for_plan: bool) -> crate::run_questions::Answer {
+    let id = format!("{ANSWER_ID}{}", m.id);
+    let mut a = crate::ticket_comments::told(&id, &m.by_name, &m.text, &m.at);
+    if for_plan || m.planned {
+        if m.source == Source::Voyage.as_str() || m.is_own() {
+            a.question = NEXT_PLAN.to_string();
+        }
+        return a;
+    }
+    let over = if m.is_own() {
+        OWN_AFTER_PLAN
+    } else {
+        AFTER_PLAN
+    };
+    let since = if !m.done_at.is_empty() {
+        IN_THE_PULL_REQUEST
+    } else if m.given_before || !m.picked_at.is_empty() {
+        GIVEN_BEFORE
+    } else {
+        ""
+    };
+    a.question = format!("{over}{since}");
+    a
+}
+
+/// Puts `words` among `answers`, once each and in their order: a word that is
+/// there already (a ticket's comment is) stands as given here.
+pub fn give(answers: &mut Vec<crate::run_questions::Answer>, words: &[Message], for_plan: bool) {
+    let told: Vec<_> = words.iter().map(|m| as_answer(m, for_plan)).collect();
+    answers.retain(|a| {
+        let same = |t: &crate::run_questions::Answer| {
+            t.question_id == a.question_id
+                || (a.question.trim() == crate::ticket_comments::COMMENT_QUESTION
+                    && a.answer.trim() == t.answer.trim())
+        };
+        !told.iter().any(same)
+    });
+    answers.extend(told);
+}
+
+fn is_beside_plan(a: &crate::run_questions::Answer) -> bool {
+    a.question_id.starts_with(ANSWER_ID)
+        && (a.question.starts_with(AFTER_PLAN) || a.question.starts_with(OWN_AFTER_PLAN))
+}
+
+/// The section a coder reads before its plan: what was written after the plan
+/// was made. Empty when nothing was.
+pub fn beside_plan(answers: &[crate::run_questions::Answer]) -> String {
+    let mut out = String::new();
+    for a in answers.iter().filter(|a| is_beside_plan(a)) {
+        if out.is_empty() {
+            out.push_str("\n## Written after the plan was made: follow it\n");
+        }
+        let who = match a.author.trim() {
+            "" => String::new(),
+            name => format!("{name}:\n"),
+        };
+        let fence = fence_for(&a.answer);
+        out.push_str(&format!(
+            "{}\n{who}{fence}\n{}\n{fence}\n",
+            a.question, a.answer
+        ));
+    }
+    out
+}
+
+/// The ticket's answers without what [`beside_plan`] shows.
+pub fn other_answers(
+    answers: &[crate::run_questions::Answer],
+) -> Vec<crate::run_questions::Answer> {
+    let others = answers.iter().filter(|a| !is_beside_plan(a));
+    others.cloned().collect()
+}
+
+/// A machine's plan summary, which says first that `answers` hold words that
+/// count over it.
+pub fn plan_summary(answers: &[crate::run_questions::Answer], summary: &str) -> String {
+    match answers.iter().any(is_beside_plan) {
+        true => format!("{PLAN_COMES_SECOND}\n\nThe plan:\n\n{summary}"),
+        false => summary.to_string(),
+    }
+}
+
+/// For the pull request: what was written after the plan was made, and that
+/// the change follows it. Empty when nothing was. CoderHelm's own instruction
+/// carries no name.
+pub fn pull_request_section(answers: &[crate::run_questions::Answer]) -> String {
+    let mut out = String::new();
+    for a in answers.iter().filter(|a| is_beside_plan(a)) {
+        if out.is_empty() {
+            out.push_str(
+                "**Asked after the plan.** Where this differs from the plan, the change follows it.\n\n",
+            );
+        }
+        let who = match a.author.trim() {
+            "" => String::new(),
+            name => format!("{}: ", name.replace(['@', '`', '\n'], "")),
+        };
+        // As code: "closes #12" or "@name" in it does nothing here.
+        let text = a.answer.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = text.replace('`', "'");
+        out.push_str(&format!("* {who}`{}`\n", crate::truncate_str(&text, 500)));
+    }
+    match out.is_empty() {
+        true => out,
+        false => format!("\n\n{ASKED_START}\n{out}{ASKED_END}\n"),
+    }
+}
+
+/// `body` without its [`pull_request_section`], and that section: a rewrite
+/// of the description puts it back word for word.
+pub fn take_section(body: &str) -> (String, String) {
+    let found = body.find(ASKED_START).zip(body.find(ASKED_END));
+    let Some((a, b)) = found.filter(|(a, b)| a < b) else {
+        return (body.to_string(), String::new());
+    };
+    let b = b + ASKED_END.len();
+    let rest = format!("{}{}", body[..a].trim_end(), &body[b..]);
+    (rest, format!("\n\n{}\n", &body[a..b]))
+}
+
+/// What a round's question says once a coder was given it before.
+pub fn given_again(question: &str) -> Option<String> {
+    let ours = question.starts_with(AFTER_PLAN) || question.starts_with(OWN_AFTER_PLAN);
+    let known = question.ends_with(GIVEN_BEFORE) || question.ends_with(IN_THE_PULL_REQUEST);
+    (ours && !known).then(|| format!("{question}{GIVEN_BEFORE}"))
 }
 
 fn version_of(item: &HashMap<String, AttributeValue>) -> Option<u64> {
@@ -510,6 +795,122 @@ pub async fn take_live(
     .unwrap_or_default()
 }
 
+/// Keeps `words` on the run, those it doesn't have yet, and answers with all
+/// of its messages that still count: open ([`Message::open`]), or in a pull
+/// request and not in the plan.
+pub async fn keep_carried(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    run: &str,
+    words: &[Message],
+) -> Result<Vec<Message>, String> {
+    let kept = modify(dynamo, table, team, run, |list| {
+        let had = list.len();
+        for w in words {
+            if !list.iter().any(|m| m.id == w.id) {
+                list.push(brought(w));
+            }
+        }
+        let counts = |m: &&Message| m.open() || m.kept_beside_plan();
+        let open = list.iter().filter(counts).cloned().collect();
+        Ok(match list.len() == had {
+            true => Changed::Keep(open),
+            false => Changed::Write(open),
+        })
+    })
+    .await;
+    match kept {
+        // A run no record was written for has nothing but what came with it.
+        Err(AppendError::NoRun) => Ok(words.iter().map(brought).collect()),
+        Err(AppendError::Full) => Err("the run's messages are full".into()),
+        Err(AppendError::Store(e)) => Err(e),
+        Ok(open) => Ok(open),
+    }
+}
+
+/// `w` as the run it was brought to keeps it.
+fn brought(w: &Message) -> Message {
+    match w.kept_beside_plan() {
+        true => w.clone(),
+        false => w.carried(),
+    }
+}
+
+/// Changes the messages the run's work follows with `f`, which says whether
+/// it changed one.
+async fn change_open(
+    (dynamo, table): (&aws_sdk_dynamodb::Client, &str),
+    (team, run): (&str, &str),
+    f: impl Fn(&mut Message) -> bool,
+) -> Result<bool, String> {
+    let done = modify(dynamo, table, team, run, |list| {
+        let mut any = false;
+        let counts = |m: &&mut Message| m.open() || m.kept_beside_plan();
+        for m in list.iter_mut().filter(counts) {
+            any |= f(m);
+        }
+        Ok(match any {
+            true => Changed::Write(true),
+            false => Changed::Keep(false),
+        })
+    })
+    .await;
+    match done {
+        Ok(any) => Ok(any),
+        Err(AppendError::NoRun) => Ok(false),
+        Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+/// A finished plan was made with the run's open messages.
+pub async fn mark_planned(
+    db: (&aws_sdk_dynamodb::Client, &str),
+    run: (&str, &str),
+) -> Result<bool, String> {
+    change_open(db, run, |m| !std::mem::replace(&mut m.planned, true)).await
+}
+
+/// The run's coder has the messages brought along: `by` is `cloud` or
+/// `local:<device>`.
+pub async fn mark_given(
+    db: (&aws_sdk_dynamodb::Client, &str),
+    run: (&str, &str),
+    by: &str,
+) -> Result<bool, String> {
+    let now = chrono::Utc::now().to_rfc3339();
+    change_open(db, run, |m| {
+        let first = m.is_carried() && m.picked_at.is_empty();
+        if first {
+            m.picked_at.clone_from(&now);
+            m.picked_by = by.to_string();
+        }
+        first
+    })
+    .await
+}
+
+/// The work done with the run's messages is in a pull request, and `said`
+/// says so to who wrote them. They are given to nobody again.
+pub async fn mark_done(
+    db: (&aws_sdk_dynamodb::Client, &str),
+    run: (&str, &str),
+    said: &str,
+) -> Result<bool, String> {
+    let now = chrono::Utc::now().to_rfc3339();
+    change_open(db, run, |m| {
+        if m.picked_at.is_empty() || !m.done_at.is_empty() {
+            return false;
+        }
+        m.done_at.clone_from(&now);
+        if m.is_carried() && m.reply.is_empty() {
+            m.reply = reply_line(said);
+        }
+        true
+    })
+    .await
+}
+
 /// Marks message `id` taken by `by` (a follow-up round, a machine), with
 /// the run that goes on with it. False when it was taken already.
 pub async fn mark_taken(
@@ -757,6 +1158,75 @@ mod tests {
         );
         assert_eq!(reply_line("ok"), "ok");
         assert_eq!(reply_line("  "), "");
+    }
+
+    #[test]
+    fn words_after_a_plan_stand_apart_and_a_planners_are_answers() {
+        let word = |text: &str| Message::new("u1", "Priya", Source::Page, text, Route::Carried);
+        let words = [word("Use the helper"), word("Keep the label")];
+        let mut own = Message::new("", "", Source::Own, "Skip the test", Route::Carried);
+        assert!(!words[0].waiting() && words[0].open());
+        let comment =
+            crate::ticket_comments::told("ticket-comment-1", "Priya", "Use the helper", "");
+        let mut answers = vec![comment.clone()];
+        give(&mut answers, &words, false);
+        give(&mut answers, &words, false);
+        give(&mut answers, &[own.clone()], false);
+        assert_eq!(answers.len(), 3, "{answers:?}");
+        let said = beside_plan(&answers);
+        assert!(said.find("Use the helper") < said.find("Keep the label"));
+        assert!(other_answers(&answers).is_empty());
+        assert!(!crate::foryou::plan_approved(&answers));
+        assert!(plan_summary(&answers, "Show it.").ends_with("Show it."));
+        let section = pull_request_section(&answers);
+        assert!(section.contains("* Priya: `Use the helper`\n"), "{section}");
+        assert!(section.contains("* `Skip the test`\n"), "{section}");
+        let body = format!("## Summary\nShows it.{section}");
+        let (rest, taken) = take_section(&body);
+        assert_eq!((rest.trim_end(), taken), ("## Summary\nShows it.", section));
+        assert!(given_again(&answers[0].question).is_some_and(|q| given_again(&q).is_none()));
+
+        let mut in_pull = words[0].clone();
+        in_pull.done_at = "2026-12-27T14:00:00Z".into();
+        let mut after = Vec::new();
+        give(&mut after, &[brought(&in_pull)], false);
+        assert!(beside_plan(&after).contains("The pull request has it already"));
+
+        let mut planned = vec![comment];
+        give(&mut planned, &words, true);
+        assert_eq!(beside_plan(&planned), "");
+        assert_eq!(plan_summary(&planned, "Show it."), "Show it.");
+        assert_eq!(pull_request_section(&planned), "");
+        own.planned = true;
+        give(&mut planned, &[own], false);
+        assert_eq!(beside_plan(&planned), "");
+    }
+
+    #[test]
+    fn a_run_leaves_what_no_pull_request_has() {
+        let live = |text: &str| Message::new("u1", "Priya", Source::Page, text, Route::Live);
+        let mut read = live("read while it worked");
+        read.picked_at = "2026-12-27T14:00:00Z".into();
+        let mut done = live("done").carried();
+        done.done_at = "2026-12-27T14:00:00Z".into();
+        let mut retried = live("went on elsewhere");
+        retried.route = Route::Retry.as_str().into();
+        let list = [read, live("never read"), done, retried];
+        let mut item =
+            HashMap::from([(FIELD.to_string(), s(&serde_json::to_string(&list).unwrap()))]);
+        let texts = |item: &HashMap<String, AttributeValue>| -> Vec<(String, bool)> {
+            let left = left_over(item).into_iter();
+            left.map(|m| (m.text, m.given_before)).collect()
+        };
+        assert_eq!(
+            texts(&item),
+            [
+                ("read while it worked".into(), true),
+                ("never read".into(), false)
+            ]
+        );
+        item.insert("pr_number".into(), AttributeValue::N("12".into()));
+        assert_eq!(texts(&item), [("never read".into(), false)]);
     }
 
     struct Fake {

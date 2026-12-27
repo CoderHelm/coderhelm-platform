@@ -5531,6 +5531,7 @@ async fn fix_context(
         ),
         coder_learning: String::new(),
         person_direction: None,
+        words: Vec::new(),
         // What people answered on the ticket: every fix and review round
         // builds with it, and the description never lists it as pending.
         answers: super::ticket_comments::know_decisions(

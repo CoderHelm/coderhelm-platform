@@ -416,7 +416,14 @@ pub async fn run(
     // holds work, and the agent must change it to match the new ticket.
     // What people answered on the ticket is settled for every round, the
     // build and each fix: never built against, never asked again.
-    let answers_note = common::run_questions::answers_note(&msg.answers);
+    let others = common::steer::other_answers(&msg.answers);
+    let answers_note = common::run_questions::answers_note(&others);
+    // What was written after the plan was made stands before the plan, in
+    // every round of the run: a fix never takes it out again.
+    let beside_plan = common::steer::beside_plan(&msg.answers);
+    if let Some(run_id) = run_id.filter(|_| !msg.answers.is_empty()) {
+        super::words::given(state, &msg.team_id, run_id, "cloud").await;
+    }
     let continuation_note = if let Some(note) = msg.ticket_update_note.as_deref() {
         note
     } else if msg.continuation > 0 || msg.retry_of_run {
@@ -474,7 +481,7 @@ pub async fn run(
         simple: complexity == "simple",
         number: msg.issue_number,
         title: &msg.title,
-        design: design_note,
+        design: &format!("{design_note}{beside_plan}"),
         continuation: continuation_note,
         openspec: &openspec_block,
         files_hint: &files_hint,

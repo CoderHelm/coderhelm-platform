@@ -447,7 +447,10 @@ pub(crate) async fn offer(
         repo: format!("{owner}/{repo}"),
         base_branch: msg.base_branch.clone(),
         base_sha: base_sha.clone(),
-        plan_summary: common::truncate_str(&plan.proposal, 4000).to_string(),
+        plan_summary: common::steer::plan_summary(
+            &msg.answers,
+            common::truncate_str(&plan.proposal, 4000),
+        ),
         scope: plan_scope(&tasks),
         plan: tasks,
         fix: None,

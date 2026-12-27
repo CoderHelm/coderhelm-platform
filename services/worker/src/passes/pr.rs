@@ -340,13 +340,21 @@ pub async fn run(
     );
 
     let diff_patches = format_diff_patches(&diff);
+    // A change that follows somebody's later words isn't the plan's: its
+    // reviewer is told, or the difference reads as a mistake.
+    let asked_after = match common::steer::beside_plan(&msg.answers) {
+        note if note.is_empty() => note,
+        note => format!(
+            "{note}\nUnder Changes, say in one bullet what the diff does differently from the plan because of this, or that nothing differs.\n\n"
+        ),
+    };
     let prompt = format!(
         r#"Write a concise pull request description for ticket {ticket_ref}: {title}
 
 ## Plan (context — what was INTENDED)
 {summary}
 
-## Files Changed
+{asked_after}## Files Changed
 {diff_summary}
 
 ## The full diff (the source of truth — read all of it, describe THIS)
@@ -368,6 +376,7 @@ Return ONLY the markdown body text."#,
         ticket_ref = ticket_ref,
         title = msg.title,
         summary = plan.proposal,
+        asked_after = asked_after,
         diff_summary = diff_summary,
         template_block = template_block,
         instructions = instructions,
@@ -646,6 +655,8 @@ Return ONLY the markdown body text."#,
 
     // A change the diff does not contain never opens a pull request.
     let full_body = crate::passes::description::checked_for_diff(&full_body, &diff);
+    // What was asked after the plan, in the words it was asked in.
+    let full_body = full_body + &common::steer::pull_request_section(&msg.answers);
     // A change touching contracts other repositories of the installation
     // use, which neither changes them nor says how it stays compatible,
     // says so in its description (`xrepo`).
@@ -922,6 +933,11 @@ Return ONLY the markdown body text."#,
             }
             Err(e) => warn!(pr_number, error = %e, "Could not label own PR (non-fatal)"),
         }
+    }
+
+    // What was written to the run is in this pull request now.
+    if !msg.answers.is_empty() {
+        super::words::done(state, &msg.team_id, run_id, pr_number).await;
     }
 
     // What GitHub has is what people read: holes a template or Markdown
@@ -2972,6 +2988,8 @@ pub async fn refresh_description(
     // writer's text and put back as they are.
     let release_section = super::release_plan::current_section(&rest);
     let rest = super::release_plan::put_section(&rest, "");
+    // So are the words asked after the plan.
+    let (rest, asked_after) = common::steer::take_section(&rest);
     // What the run did before and after the code is a record of checks
     // that ran: the writer may move it, never reword or drop it.
     let habits_section = super::habits_check::current_section(&rest);
@@ -3105,6 +3123,7 @@ Return ONLY the markdown body text, then a line `{CHANGES_MARK}` and one bullet 
         super::completeness::assemble(&rest, &kept)
     };
     let body = super::release_plan::put_section(&body, &release_section);
+    let body = common::steer::take_section(&body).0 + &asked_after;
     // The reviewer's section follows this diff and this head's recorded
     // check results, like everything else in the description.
     let body = super::reviewer_guide::put(

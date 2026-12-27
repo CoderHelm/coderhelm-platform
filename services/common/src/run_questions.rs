@@ -435,9 +435,10 @@ pub fn answers_note(answers: &[Answer]) -> String {
          never ask them again, in any wording. Ask only about something they leave open, and say \
          what is still missing. Never ask a person to settle what CoderHelm decides itself: \
          closing or replacing a pull request someone else opened is never CoderHelm's call; once \
-         told to open its own, it leaves the other one open and opens its own.\n",
+         told to open its own, it leaves the other one open and opens its own. The oldest comes \
+         first: where two of them differ, the later one counts.\n",
     );
-    for a in answers {
+    for a in by_time(answers) {
         out.push_str(&format!(
             "- Question: {}\n  Answer from {}: {}\n",
             one_line(&a.question),
@@ -449,6 +450,14 @@ pub fn answers_note(answers: &[Answer]) -> String {
             a.answer.replace('\n', "\n  ")
         ));
     }
+    out
+}
+
+/// The answers from the oldest to the newest; those without a time first.
+fn by_time(answers: &[Answer]) -> Vec<&Answer> {
+    let at = |a: &&Answer| chrono::DateTime::parse_from_rfc3339(a.answered_at.trim()).ok();
+    let mut out: Vec<&Answer> = answers.iter().collect();
+    out.sort_by_key(at);
     out
 }
 
@@ -846,6 +855,20 @@ mod tests {
         assert!(note.contains("never ask them again"));
         assert!(note.contains("Resolved decisions"));
         assert!(answers_note(&[]).is_empty());
+        let at = |answer: &str, at: &str| Answer {
+            question: "A person's comment on the ticket".into(),
+            answer: answer.into(),
+            answered_at: at.into(),
+            ..Default::default()
+        };
+        let note = answers_note(&[
+            at("Blue after all", "2026-12-27T15:00:00Z"),
+            at("Make it red", "2026-12-27T09:00:00-05:00"),
+            at("Undated", ""),
+        ]);
+        let place = |t: &str| note.find(t).unwrap();
+        assert!(place("Undated") < place("Make it red"));
+        assert!(place("Make it red") < place("Blue after all"), "{note}");
     }
 
     #[test]

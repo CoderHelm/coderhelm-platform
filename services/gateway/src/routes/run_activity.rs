@@ -125,6 +125,48 @@ fn line(s: &str) -> String {
     common::rendered::clip(first, MAX_TEXT)
 }
 
+/// What became of a message this run brought along from before it started:
+/// when, the kind of line, and the words.
+fn carried_lines(
+    m: &common::steer::Message,
+    status: &str,
+    ended_at: &str,
+) -> Vec<(String, &'static str, String)> {
+    use common::run_status as rs;
+    let mut out = Vec::new();
+    let said = match m.is_own() {
+        true => format!("This round has to: {}", m.text),
+        false => format!(
+            "Said {} before this run started: {}",
+            common::steer::Source::words(&m.source),
+            m.text
+        ),
+    };
+    out.push((m.at.clone(), "said", said));
+    if !m.picked_at.is_empty() {
+        let who = match m.picked_by.starts_with("local:") {
+            true => "The coder on the machine has it, with the plan",
+            false => "The coder has it, with the plan",
+        };
+        out.push((m.picked_at.clone(), "heard", who.to_string()));
+    }
+    if !m.done_at.is_empty() {
+        out.push((m.done_at.clone(), "replied", m.reply.clone()));
+        return out;
+    }
+    let goes_on = matches!(
+        common::steer::route_for(status, 0),
+        Ok(common::steer::Route::Live)
+    );
+    let taken_on = matches!(status, rs::RETRIED | rs::MERGED | rs::ARCHIVED);
+    let in_the_plan = status == rs::NEEDS_INPUT && m.planned;
+    if !(goes_on || taken_on || in_the_plan || status.is_empty()) {
+        let line = "This run stopped before a pull request had it. Retry takes it along.";
+        out.push((ended_at.to_string(), "heard", line.to_string()));
+    }
+    out
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -339,6 +381,17 @@ pub fn from_run(item: &Item, trigger: &RunTrigger, run_id: &str) -> Vec<Entry> {
     // What people told the run (the run page, the CLI, their editor, a PR
     // comment), and when and how it took each message (`common::steer`).
     for m in common::steer::of_item(item) {
+        if m.is_carried() {
+            for (at, kind, text) in carried_lines(&m, s(item, "status"), s(item, "updated_at")) {
+                let by = (kind == "said" && !m.is_own()).then(|| m.by_name.clone());
+                let who = match by {
+                    Some(_) => Actor::Person,
+                    None => Actor::Coderhelm,
+                };
+                o.push(&at, who, by, kind, line(&text), None, Tone::Neutral);
+            }
+            continue;
+        }
         let whr = common::steer::Source::words(&m.source);
         o.push(
             &m.at,

@@ -27,6 +27,9 @@ pub(crate) const PASS_CHECKS: &str = "review";
 /// The run field that says whether the plan it codes has a person's yes
 /// ([`PlanYes`]).
 const PLAN_YES: &str = "plan_yes";
+/// The run field with the branch whose code the run's plan was made on top
+/// of, kept with the plan as [`PLAN_YES`] is.
+const PLAN_ON: &str = "plan_on_branch";
 
 /// The yes a run's plan has. It is kept with the plan: a run that takes up an
 /// earlier run's plan takes this up as well ([`PlanYes::taken_up`]).
@@ -41,6 +44,9 @@ enum PlanYes {
     Waits,
     /// The same, made because the plan the yes was to is gone.
     Gone,
+    /// The same, made because a person's message changes what the approved
+    /// plan builds.
+    Changed,
 }
 
 impl PlanYes {
@@ -49,6 +55,7 @@ impl PlanYes {
             "given" => PlanYes::Given,
             "waits" => PlanYes::Waits,
             "gone" => PlanYes::Gone,
+            "changed" => PlanYes::Changed,
             _ => PlanYes::Unsaid,
         }
     }
@@ -59,11 +66,12 @@ impl PlanYes {
             PlanYes::Given => "given",
             PlanYes::Waits => "waits",
             PlanYes::Gone => "gone",
+            PlanYes::Changed => "changed",
         }
     }
 
     fn waits(self) -> bool {
-        matches!(self, PlanYes::Waits | PlanYes::Gone)
+        matches!(self, PlanYes::Waits | PlanYes::Gone | PlanYes::Changed)
     }
 
     /// What a run that takes up the plan of a run with `self` starts from.
@@ -74,7 +82,7 @@ impl PlanYes {
         match self {
             _ if yes => PlanYes::Given,
             PlanYes::Given => PlanYes::Given,
-            PlanYes::Waits | PlanYes::Gone => PlanYes::Waits,
+            PlanYes::Waits | PlanYes::Gone | PlanYes::Changed => PlanYes::Waits,
             PlanYes::Unsaid if before => PlanYes::Given,
             PlanYes::Unsaid => PlanYes::Unsaid,
         }
@@ -1757,6 +1765,7 @@ pub mod voyage_digest;
 pub mod voyage_epic_sync;
 pub(crate) mod voyage_run;
 pub(crate) mod voyage_run_live;
+pub(crate) mod words;
 // Compiled by `build.rs` for the stamp; here only for its tests.
 pub mod auto_task;
 pub mod map_use;
@@ -3675,15 +3684,21 @@ async fn run_passes(
     };
     // The run's first step may have ended before it took the earlier plan up:
     // a later step does then.
-    let said = ticket_yes || plan_yes != PlanYes::Unsaid;
+    let said = ticket_yes || plan_yes != PlanYes::Unsaid || !msg.words.is_empty();
+    // What people wrote before this run started and no pull request has yet.
+    let words = words::open(state, msg, run_id).await?;
     let takes_up = if same_run {
         let from = msg.resume_from.clone();
-        from.filter(|r| own_plan.is_none() && said && !r.is_empty() && r != run_id)
+        // A plan that was put aside for a new one isn't taken up again.
+        let aside = plan_yes == PlanYes::Changed;
+        from.filter(|r| own_plan.is_none() && said && !aside && !r.is_empty() && r != run_id)
     } else {
         retried_from.clone()
     };
+    let mut plan_on = local_run::land::read_text(state, &msg.team_id, run_id, PLAN_ON).await?;
+    let mut aside = false;
     if let Some(prev) = &takes_up {
-        let taken = load_run_plan(state, msg, prev).await;
+        let mut taken = load_run_plan(state, msg, prev).await;
         if let Some(p) = &taken {
             // Before the plan is this run's: a step that ends here leaves no
             // plan that nothing is said of.
@@ -3691,12 +3706,61 @@ async fn run_passes(
             let yes = yes_here || PlanYes::answered(state, &msg.team_id, prev).await?;
             plan_yes = theirs.taken_up(yes, ticket_yes);
             plan_yes.keep(state, &msg.team_id, run_id).await?;
-            plan::mark_plan_run(state, msg, run_id).await;
-            save_run_triage(state, msg, run_id, &p.triage, &p.used_mcp_ids, false).await;
-            info!(run_id, retried = %prev, "Retry: taking up the earlier run's plan");
+            let yes = (plan_yes.waits(), plan_yes == PlanYes::Given);
+            aside = words::needs_new_plan(&provider, msg, &p.plan, yes, &words, usage).await?;
+            if aside {
+                // The code there is stays, and the new plan is made on it.
+                let coded = checkpoint.as_ref().map(|(_, b, _)| b.clone());
+                if let Some(b) = coded.filter(|b| !b.is_empty()) {
+                    plan_on = b;
+                }
+                if plan_yes == PlanYes::Given {
+                    plan_yes = PlanYes::Changed;
+                }
+                info!(run_id, retried = %prev, "Retry: what was written since asks for a new plan");
+                let line = "Planning again, because of what was written after the plan was made";
+                add_progress_note(state, &msg.team_id, run_id, line).await;
+            } else {
+                plan_on = local_run::land::read_text(state, &msg.team_id, prev, PLAN_ON).await?;
+            }
+            let sets = [
+                (PLAN_ON, attr_s(&plan_on)),
+                (PLAN_YES, attr_s(plan_yes.as_str())),
+            ];
+            local_run::tables(state)
+                .set_run(&msg.team_id, run_id, &sets)
+                .await?;
+            if !aside {
+                plan::mark_plan_run(state, msg, run_id).await;
+                save_run_triage(state, msg, run_id, &p.triage, &p.used_mcp_ids, false).await;
+                info!(run_id, retried = %prev, "Retry: taking up the earlier run's plan");
+            }
+        }
+        if aside {
+            taken = None;
         }
         own_plan = taken;
     }
+    // The planner reads them, or the coder and the checks after it do.
+    common::steer::give(&mut msg.answers, &words, own_plan.is_none());
+    // Finished code is taken up again while nobody wrote it with them; a new
+    // plan starts before any code.
+    let checkpoint = match checkpoint {
+        Some(_) if aside => {
+            checkpoint_back_to_plan(state, &msg.team_id, run_id).await;
+            Some(("plan".to_string(), String::new(), 0))
+        }
+        Some((_, branch, cycle))
+            if can_skip_implement && own_plan.is_some() && words::unread(&words) =>
+        {
+            Some(("implement_started".to_string(), branch, cycle))
+        }
+        other => other,
+    };
+    let can_skip_implement = can_skip_implement
+        && checkpoint
+            .as_ref()
+            .is_some_and(|(last, ..)| !matches!(last.as_str(), "plan" | "implement_started"));
     let resumed_plan = own_plan.is_some();
     // There is a yes, but its plan isn't there: what this run plans now is a
     // plan nobody has seen. Kept on the run, whose plan may come from a
@@ -4138,11 +4202,23 @@ async fn run_passes(
         if coding_on || dep_run.is_some() || common::security_fixes::is_ticket(&msg.ticket_id) {
             None
         } else {
-            kept_work::find(state, msg, run_id, &github, &history).await?
+            let own = match plan_on.as_str() {
+                "" => None,
+                on => kept_work::own(state, msg, run_id, &github, on).await?,
+            };
+            match own {
+                Some(k) => Some(k),
+                None => kept_work::find(state, msg, run_id, &github, &history).await?,
+            }
         };
     if let Some(k) = &kept_work {
         let note = msg.ticket_history_note.get_or_insert_default();
-        note.push_str(&k.note());
+        let changes = k.branch == plan_on;
+        note.push_str(&if changes {
+            k.note_to_change()
+        } else {
+            k.note()
+        });
     }
     // The cached plan is reused only when nothing that can change it has
     // changed: the ticket, what memory recalled (lessons), the history, and
@@ -4196,6 +4272,7 @@ async fn run_passes(
     // lessons): the findings stand, and the new run files what is left of
     // its drafts instead of planning again and drafting them anew.
     let findings_plan = if !resumed_plan
+        && words.is_empty()
         && !msg.same_run()
         && !context_changed
         && dep_run.is_none()
@@ -4355,6 +4432,9 @@ async fn run_passes(
             ps.planned(&open_gaps_of(&plan_result));
         }
         steps::save_plan(state, &msg.team_id, run_id, &ps).await;
+    }
+    if !resumed_plan && !words.is_empty() {
+        words::planned(state, msg, run_id).await?;
     }
     info!(run_id, "Plan complete");
     update_progress_comment(
@@ -5301,7 +5381,11 @@ async fn run_passes(
     // An approval is for the plan the person saw, never for a new one:
     // that one waits also when the ticket's plan was approved once.
     let unseen = plan_yes.waits();
-    let gone = plan_yes == PlanYes::Gone;
+    let because = match plan_yes {
+        PlanYes::Gone => common::foryou::PLAN_GONE,
+        PlanYes::Changed => common::foryou::PLAN_CHANGED,
+        _ => "",
+    };
     let approved = plan_yes == PlanYes::Given || (ticket_yes && !unseen);
     let given = common::foryou::read_given(
         &state.dynamo,
@@ -5375,8 +5459,8 @@ async fn run_passes(
             )
             .await;
             let mut questions = stop_judge::questions_for(&judged, &[]);
-            if let Some(q) = questions.first_mut().filter(|_| gone) {
-                q.why = common::foryou::PLAN_GONE.to_string();
+            if let Some(q) = questions.first_mut().filter(|_| !because.is_empty()) {
+                q.why = because.to_string();
             }
             // A comment shows a few lines only: the question and where to
             // answer it. The plan and the rest are on the run's page.
@@ -5384,10 +5468,9 @@ async fn run_passes(
                 Some(q) => q.question.clone(),
                 None => stop_judge::stop_text(&judged, common::foryou::PLAN_QUESTION),
             };
-            let why = if gone {
-                format!("{}\n\n", common::foryou::PLAN_GONE)
-            } else {
-                String::new()
+            let why = match because {
+                "" => String::new(),
+                b => format!("{b}\n\n"),
             };
             let page = common::start_work::run_url(run_id);
             let find = common::start_work::find_the_issues_run();
@@ -5402,9 +5485,8 @@ async fn run_passes(
             if !unseen {
                 PlanYes::Waits.keep(state, &msg.team_id, run_id).await?;
             }
-            if gone {
-                let line = common::foryou::PLAN_GONE;
-                add_progress_note(state, &msg.team_id, run_id, line).await;
+            if !because.is_empty() {
+                add_progress_note(state, &msg.team_id, run_id, because).await;
             }
             // Each run's plan is its own question, whatever was asked about
             // the ticket's earlier plans.
@@ -5610,7 +5692,10 @@ async fn run_passes(
     // Security fixes and dependency bumps go to a machine only when the
     // team routes their kind to one ("Where work runs"); a bump the rules
     // planned stays on the server, as mechanical rounds do.
-    let routable = !can_skip_implement && plan_result.repo_tasks.is_empty();
+    // A machine starts from the base, and this plan rests on code that is on
+    // the run's branch.
+    let on_code = !plan_on.is_empty() && branch_name == plan_on;
+    let routable = !can_skip_implement && plan_result.repo_tasks.is_empty() && !on_code;
     let only = local_run::hand_off::Only {
         team_rows_only: dep_run.is_some() || common::security_fixes::is_ticket(&msg.ticket_id),
         mechanical: dep_run.is_some(),
@@ -5618,7 +5703,7 @@ async fn run_passes(
     };
     // A plan across several repositories goes to the assignee's machine
     // only when it is ready for every one of them (`local_run::multi`).
-    let across = if !can_skip_implement && dep_run.is_none() {
+    let across = if !can_skip_implement && dep_run.is_none() && !on_code {
         repos_with_planned_files(plan_result.repo_tasks.clone()).0
     } else {
         Vec::new()

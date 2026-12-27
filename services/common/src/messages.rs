@@ -1707,6 +1707,11 @@ pub struct TicketMessage {
     /// "author: words". The planner's trace checks then inform, not block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_direction: Option<String>,
+    /// What people wrote before this run started that no pull request has yet
+    /// ([`crate::steer::Message::carried`]). The run's first step keeps them
+    /// on its record, and its planner or coder gets them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<crate::steer::Message>,
     /// Answers people gave in CoderHelm to an earlier run's questions on
     /// this ticket. Triage and the planner read them word for word, and the
     /// planner doesn't ask them again (see `run_questions`).
@@ -1907,6 +1912,7 @@ impl Default for TicketMessage {
             team_instructions: String::new(),
             coder_learning: String::new(),
             person_direction: None,
+            words: Vec::new(),
             answers: Vec::new(),
             related: Vec::new(),
             new_run_id: None,

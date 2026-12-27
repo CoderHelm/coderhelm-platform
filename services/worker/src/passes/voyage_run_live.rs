@@ -48,6 +48,8 @@ impl<'a> Live<'a> {
         v: &Voyage,
         item_id: &str,
         direction: &str,
+        // A person's own note, not what CoderHelm tells the round itself.
+        theirs: bool,
         keep_plan: bool,
     ) -> Result<(), String> {
         let it = v
@@ -78,16 +80,34 @@ impl<'a> Live<'a> {
         msg.requester = Some(common::requester::Requester::coderhelm(
             common::requester::VOYAGE,
         ));
+        // The run's planner reads it, or its coder beside the plan.
+        use common::steer::{Message, Route, Source};
+        let (who, name) = match theirs {
+            true => self.pressed(team, &v.id, item_id).await,
+            false => Default::default(),
+        };
+        let source = if theirs { Source::Voyage } else { Source::Own };
+        let word = Message::new(&who, &name, source, direction, Route::Carried);
+        msg.words.push(word);
         if !keep_plan {
             msg.resume_from = None;
-            let at = chrono::Utc::now().to_rfc3339();
-            let told = common::ticket_comments::told("voyage-direction", "", direction, &at);
-            msg.answers.push(told);
         }
         if keep_plan {
             msg.route_override = Some("cloud".into());
         }
         self.send(crate::models::WorkerMessage::Ticket(msg)).await
+    }
+
+    /// Who last decided something about the item: their id and name.
+    async fn pressed(&self, team: &str, voyage_id: &str, item_id: &str) -> (String, String) {
+        let made = store::decisions(&self.store, team, voyage_id, None, 20).await;
+        let made = made.unwrap_or_else(|e| {
+            warn!(voyage = voyage_id, error = %e, "Who pressed isn't known");
+            Vec::new()
+        });
+        let of_item = |d: &common::voyage::Decision| d.affects.iter().any(|a| a == item_id);
+        let last = made.into_iter().find(of_item);
+        last.map(|d| (d.by, d.by_name)).unwrap_or_default()
     }
 
     fn rules(&self) -> common::order_rules::DynamoRules {
@@ -649,7 +669,9 @@ impl Ports for Live<'_> {
                 } else {
                     note.clone()
                 };
-                self.round_again(team, v, item_id, &direction, true).await
+                let theirs = !note.trim().is_empty();
+                self.round_again(team, v, item_id, &direction, theirs, true)
+                    .await
             }
             Effect::MarkFlaky { item_id } => {
                 self.round_again(
@@ -657,6 +679,7 @@ impl Ports for Live<'_> {
                     v,
                     item_id,
                     common::voyage_run::replan::FLAKY_DIRECTION,
+                    false,
                     true,
                 )
                 .await
@@ -669,7 +692,8 @@ impl Ports for Live<'_> {
                     "Plan a different approach from the last run's. {}",
                     note.trim()
                 );
-                self.round_again(team, v, item_id, direction.trim(), false)
+                let theirs = !note.trim().is_empty();
+                self.round_again(team, v, item_id, direction.trim(), theirs, false)
                     .await
             }
             Effect::TellPerson { item_id, person } => {

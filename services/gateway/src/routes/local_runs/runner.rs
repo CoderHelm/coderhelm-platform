@@ -1791,6 +1791,28 @@ pub async fn claim(
             return unavailable("Clone token not minted", e);
         }
     };
+    // What people wrote before this run started is in the brief, and the
+    // machine has it from here. A round that starts once more says so.
+    if matches!(w.kind(), RoundKind::Initial | RoundKind::Answer) {
+        let runs = state.config.runs_table_name.as_str();
+        let (db, run) = ((&state.dynamo, runs), (team_id.as_str(), run_id.as_str()));
+        let had = common::steer::read(&state.dynamo, runs, &team_id, &run_id).await;
+        let had = had.ok().flatten().unwrap_or_default();
+        if had
+            .iter()
+            .any(|m| m.is_carried() && !m.picked_at.is_empty())
+        {
+            for a in brief.answers.iter_mut() {
+                if let Some(q) = common::steer::given_again(&a.question) {
+                    a.question = q;
+                }
+            }
+        }
+        let by = format!("local:{}", c.device.device_id);
+        if let Err(e) = common::steer::mark_given(db, run, &by).await {
+            warn!(run_id, error = %e, "Not noted that the machine has what was written to the run");
+        }
+    }
     let rec = RunRecord {
         run_id: run_id.clone(),
         round: w.round,

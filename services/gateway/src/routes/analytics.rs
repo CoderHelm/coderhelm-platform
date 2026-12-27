@@ -225,7 +225,10 @@ impl RunRow {
             waiting_for: waiting_for(i),
             pr_fate: None,
             answers: answers_on(i),
-            messages: common::steer::of_item(i).len() as u64,
+            messages: common::steer::of_item(i)
+                .iter()
+                .filter(|m| !m.is_carried())
+                .count() as u64,
         }
     }
     /// The run failed. A failed run a person then retried or started over

@@ -471,3 +471,72 @@ async fn no_round_starts_on_a_run_a_person_has() {
     assert_eq!(w.field(RUN, "status").await, "completed");
     assert_eq!(w.messages(RUN).await.len(), 2, "both are kept");
 }
+
+/// The answer says what becomes of the message, and it goes along as itself:
+/// the new run keeps it, and a Retry of that run takes it on.
+#[tokio::test]
+async fn a_message_goes_along_until_a_pull_request_has_it() {
+    let failed = ("status", json!("failed"));
+    for (yes, says) in [
+        ("", "codes the plan"),
+        ("given", "asks you about a new plan"),
+    ] {
+        let w = World::with_run(&[
+            failed.clone(),
+            ("current_pass", json!("implement")),
+            ("plan_yes", json!(yes)),
+        ])
+        .await;
+        let said = w.say("member", SAID).await.unwrap();
+        assert!(said.said.contains(says), "{yes}: {}", said.said);
+        let sent = w.sent();
+        let [common::messages::WorkerMessage::Ticket(ticket)] = &sent[..] else {
+            panic!("not a ticket: {sent:?}")
+        };
+        let [word] = &ticket.words[..] else {
+            panic!("{:?}", ticket.words)
+        };
+        assert_eq!((word.text.as_str(), word.is_carried()), (SAID, true));
+        assert_eq!(word.by_name, "priya-raman");
+
+        // The new run stopped before a pull request had it.
+        let kept = serde_json::to_string(&ticket.words).unwrap();
+        let mut item: std::collections::HashMap<String, AttributeValue> = [
+            ("run_id", "01NEXT"),
+            ("status", "failed"),
+            ("updated_at", "2026-12-27T15:00:00Z"),
+            ("repo", "larkspur/checkout"),
+            (steer::FIELD, kept.as_str()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), AttributeValue::S(v.into())))
+        .collect();
+        let next = super::api::retry_message_as(&w.state, TEAM, "priya".into(), None, &item);
+        assert_eq!(next.await.unwrap().words.len(), 1);
+        let lines = |item: &std::collections::HashMap<String, AttributeValue>| -> Vec<String> {
+            let trigger = super::run_trigger::trigger(item, &Default::default());
+            super::run_activity::from_run(item, &trigger, "01NEXT")
+                .iter()
+                .filter(|e| matches!(e.kind, "said" | "heard" | "replied"))
+                .map(|e| e.text.clone())
+                .collect()
+        };
+        let shown = lines(&item);
+        assert!(shown[0].contains("before this run started"), "{shown:?}");
+        assert!(shown[1].contains("Retry takes it along"), "{shown:?}");
+
+        // Once one has, it is nobody's to do again.
+        let mut done = ticket.words.clone();
+        done[0].picked_at = "2026-12-27T14:00:00Z".into();
+        done[0].picked_by = "cloud".into();
+        done[0].done_at = "2026-12-27T14:30:00Z".into();
+        done[0].reply = "Pull request #12 was written with it.".into();
+        let kept = serde_json::to_string(&done).unwrap();
+        item.insert(steer::FIELD.into(), AttributeValue::S(kept));
+        let next = super::api::retry_message_as(&w.state, TEAM, "priya".into(), None, &item);
+        assert!(next.await.unwrap().words.is_empty());
+        let shown = lines(&item);
+        assert_eq!(shown.len(), 3, "{shown:?}");
+        assert_eq!(shown[2], "Pull request #12 was written with it.");
+    }
+}
