@@ -407,13 +407,10 @@ pub async fn live_run(state: &WorkerState, team_id: &str, key: &str, repo: &str)
     let now = chrono::Utc::now();
     out.items().iter().find_map(|item| {
         let get = |k: &str| item.get(k).and_then(|v| v.as_s().ok()).cloned();
-        let idle_hours = get("updated_at")
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
-            .map_or(i64::MAX, |t| now.signed_duration_since(t).num_hours());
         let h = Holder {
             run_id: get("run_id")?,
             status: get("status"),
-            idle_hours,
+            idle_hours: store::idle_hours(item, now),
             claim_secs: i64::MAX,
             person: store::person_of(item),
         };

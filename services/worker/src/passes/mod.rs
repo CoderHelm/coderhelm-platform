@@ -14901,12 +14901,7 @@ async fn run_already_on(state: &WorkerState, msg: &TicketMessage, me: &str) -> O
             }
             // Same staleness bounds as the gateway trigger gate — a zombie
             // run must not block the ticket forever.
-            let age_hours = item
-                .get("updated_at")
-                .and_then(|v| v.as_s().ok())
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| chrono::Utc::now().signed_duration_since(t).num_hours())
-                .unwrap_or(i64::MAX);
+            let age_hours = common::local_runs::store::idle_hours(item, chrono::Utc::now());
             let on = match status {
                 "running" => age_hours < 2,
                 // Of two that haven't started, the later one gives way.
