@@ -44,6 +44,7 @@ use tracing::warn;
 
 use super::chat_work_needs as needs;
 use super::foryou_link::user_of;
+use crate::behind::on_heap;
 use crate::models::Claims;
 use crate::AppState;
 
@@ -886,7 +887,7 @@ pub async fn gather(
     let (jira_projects_board, installation, stored, dismissed, prs, given, runs, matched) = tokio::join!(
         // Jira is the slowest read: it starts as soon as the team's Jira app and
         // projects are known, while everything else is still being read.
-        async {
+        on_heap(|| async {
             let (jira, projects) = tokio::join!(
                 super::chat_work_tickets::load(state, team),
                 team_projects(state, team)
@@ -939,7 +940,7 @@ pub async fn gather(
                 lap.elapsed().as_millis(),
                 pace,
             )
-        },
+        }),
         async {
             super::api::get_team_installation_id(state, team)
                 .await
@@ -949,12 +950,12 @@ pub async fn gather(
         dismissals(state, team),
         async {
             if readable.contains(&"pull_requests") || readable.contains(&"runs") {
-                super::prs::read_all(state, team).await.ok()
+                on_heap(|| super::prs::read_all(state, team)).await.ok()
             } else {
                 None
             }
         },
-        async { given_owners(state, team).await },
+        on_heap(|| given_owners(state, team)),
         // The runs don't depend on the others: read with them.
         async {
             if readable.contains(&"runs") {
@@ -1633,12 +1634,12 @@ async fn read_answer(
     p: &Params,
     ask_for_facts: bool,
 ) -> Result<Answer, Refusal> {
-    let g = gather(state, claims, p).await?;
+    let g = on_heap(|| gather(state, claims, p)).await?;
     if g.state != "ok" {
         return Err(unread(g.state, &g.detail));
     }
     let lap = std::time::Instant::now();
-    let mut read = team_read(state, claims, &g).await;
+    let mut read = on_heap(|| team_read(state, claims, &g)).await;
     tracing::info!(
         team = claims.team_id.as_str(),
         team_read_ms = lap.elapsed().as_millis() as u64,
@@ -1769,7 +1770,7 @@ pub async fn stuck_for_foryou(
         refresh: fresh.then_some(true),
         ..Params::default()
     };
-    match read_answer(state, claims, &p, false).await {
+    match on_heap(|| read_answer(state, claims, &p, false)).await {
         Ok(a) => {
             keep_stuck(&who, a.stuck.clone(), now());
             a.stuck
@@ -1819,7 +1820,7 @@ async fn build_answer(
     claims: &Claims,
     p: &Params,
 ) -> Result<Value, Refusal> {
-    let mut v = read_answer(state, claims, p, true).await?.value;
+    let mut v = on_heap(|| read_answer(state, claims, p, true)).await?.value;
     v["state"] = json!("ok");
     v["detail"] = json!("");
     Ok(v)
@@ -1894,7 +1895,7 @@ pub async fn overview_value(
                 }
                 crate::behind::start(async move {
                     let _release = Release(key.clone());
-                    if let Ok(fresh) = build_answer(&state, &claims, &p).await {
+                    if let Ok(fresh) = on_heap(|| build_answer(&state, &claims, &p)).await {
                         keep_answer(&state, &claims.team_id, key, name, &fresh).await;
                     }
                 });
@@ -1904,7 +1905,7 @@ pub async fn overview_value(
             return Ok(v);
         }
     }
-    let v = build_answer(state, claims, p).await?;
+    let v = on_heap(|| build_answer(state, claims, p)).await?;
     // Kept before it is answered: the process is frozen once the answer is
     // out, so a write left behind it is lost, and the next visit would wait
     // for the whole build again.
@@ -2371,7 +2372,8 @@ async fn suggestion_by_id(
     claims: &Claims,
     id: &str,
 ) -> Result<(Suggestion, Answer), Refusal> {
-    let a = read_answer(state, claims, &Params::default(), false).await?;
+    let p = Params::default();
+    let a = on_heap(|| read_answer(state, claims, &p, false)).await?;
     let s = a
         .suggestions
         .iter()
@@ -2601,7 +2603,9 @@ pub async fn overview(
     Extension(claims): Extension<Claims>,
     Query(p): Query<Params>,
 ) -> Result<Json<Value>, Refusal> {
-    overview_value(&state, &claims, &p).await.map(Json)
+    on_heap(|| overview_value(&state, &claims, &p))
+        .await
+        .map(Json)
 }
 
 /// GET /api/navigator/item

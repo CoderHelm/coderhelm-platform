@@ -45,6 +45,7 @@ use super::foryou_cache;
 use super::foryou_link::user_of;
 use super::foryou_turns;
 use super::run_checks::{read_key, TtlCache};
+use crate::behind::on_heap;
 use crate::models::Claims;
 use crate::AppState;
 
@@ -503,8 +504,8 @@ pub async fn person_changed(state: &Arc<AppState>, claims: &Claims) {
             view: Some("mine".into()),
             ..Default::default()
         };
-        let page = Box::pin(compute_page(&state, &claims, false));
-        let mine = super::course::overview_value(&state, &claims, &params);
+        let page = on_heap(|| compute_page(&state, &claims, false));
+        let mine = on_heap(|| super::course::overview_value(&state, &claims, &params));
         let _ = tokio::join!(page, mine);
     });
 }
@@ -2125,7 +2126,7 @@ pub async fn get_for_you(
     }
     // Boxed: the page's read is a large future, and a debug build's test
     // thread has a small stack.
-    let out = Box::pin(compute_page(&state, &claims, fresh)).await?;
+    let out = on_heap(|| compute_page(&state, &claims, fresh)).await?;
     let version = out["version"].as_str().unwrap_or_default().to_string();
     Ok(Json(finish(out, &version)).into_response())
 }
@@ -2260,7 +2261,7 @@ fn refresh_page_in_background(state: &Arc<AppState>, claims: &Claims) {
     let (state, claims) = (state.clone(), claims.clone());
     let key = format!("page#{}#{}", claims.team_id, user_of(&claims));
     foryou_cache::spawn_once(key, async move {
-        let _ = Box::pin(compute_page(&state, &claims, false)).await;
+        let _ = on_heap(|| compute_page(&state, &claims, false)).await;
     });
 }
 
@@ -2303,12 +2304,18 @@ async fn compute_page(
         None => crate::identity::JiraState::NotLinked,
     };
     let (reads, (prs, gathered), name, jira_name, repos, nudges, decisions) = tokio::join!(
-        steps.time("reads", reads(&state, &claims, jira.as_deref(), fresh)),
+        steps.time(
+            "reads",
+            on_heap(|| reads(&state, &claims, jira.as_deref(), fresh))
+        ),
         // The signals read the team's own records, so they follow the
         // pull request read, side by side with everything else.
         async {
             let prs = steps
-                .time("prs", super::prs::read_all(&state, &claims.team_id))
+                .time(
+                    "prs",
+                    on_heap(|| super::prs::read_all(&state, &claims.team_id)),
+                )
                 .await;
             // A page whose pull requests couldn't be read has no signals.
             let gathered = match &prs {
@@ -2318,7 +2325,9 @@ async fn compute_page(
                         steps
                             .time(
                                 "signals",
-                                super::foryou_signals::kept(&state, &claims, &records, &data.1),
+                                on_heap(|| {
+                                    super::foryou_signals::kept(&state, &claims, &records, &data.1)
+                                }),
                             )
                             .await,
                     )
@@ -2578,7 +2587,7 @@ const STUCK_COLD_WAIT: Duration = Duration::from_millis(900);
 async fn make_stuck(state: &Arc<AppState>, claims: &Claims, fresh: bool) -> Vec<Value> {
     let claims = &super::foryou_link::with_current_github(state, claims).await;
     let login = claims.github_login.clone().unwrap_or_default();
-    let list = super::course::stuck_for_foryou(state, claims, fresh).await;
+    let list = on_heap(|| super::course::stuck_for_foryou(state, claims, fresh)).await;
     let mut rows = foryou_signals::course_items(&login, &list, &[]);
     rows.extend(crate::voyage_api::run::pm::foryou_for(state, claims).await);
     foryou_cache::put(
@@ -2596,7 +2605,8 @@ fn refresh_stuck_in_background(state: &Arc<AppState>, claims: &Claims) {
     let (state, claims) = (state.clone(), claims.clone());
     let key = format!("stuck#{}#{}", claims.team_id, user_of(&claims));
     foryou_cache::spawn_once(key, async move {
-        let _ = tokio::time::timeout(STUCK_BUDGET, make_stuck(&state, &claims, true)).await;
+        let _ =
+            tokio::time::timeout(STUCK_BUDGET, on_heap(|| make_stuck(&state, &claims, true))).await;
     });
 }
 
