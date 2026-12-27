@@ -750,8 +750,8 @@ fn a_run_left_failed_is_taken_up_by_its_retry_not_planned_again() {
             include_str!("../../../../gateway/src/routes/api.rs"),
         ),
         (
-            "gateway run_wake.rs",
-            include_str!("../../../../gateway/src/routes/run_wake.rs"),
+            "common run_wake.rs",
+            include_str!("../../../../common/src/run_wake.rs"),
         ),
     ] {
         assert!(text.contains("retry_resumes_stop("), "{file}");

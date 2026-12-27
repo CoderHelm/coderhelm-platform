@@ -137,6 +137,8 @@ pub(crate) fn streamed(text: &str) -> String {
 
 /// In a comment that the model's stand-in can't read.
 const UNREAD: &str = "(can't be read)";
+/// In a comment that the model's stand-in reads as asking for a change.
+const CHANGE: &str = "(a change)";
 
 /// The model's stand-in: answers each step, and keeps every call. The plan it
 /// answers can be changed.
@@ -160,6 +162,9 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>) {
             .to_string(),
             // A model that answers nothing anyone can read.
             _ if req["messages"].to_string().contains(UNREAD) => "nothing".to_string(),
+            _ if req["messages"].to_string().contains(CHANGE) => {
+                json!({"intent": "new_requirement", "reason": "it asks for a change"}).to_string()
+            }
             _ => "{}".to_string(),
         })
     };
@@ -6478,12 +6483,18 @@ impl Replay {
 
     /// Retry, on a run that ended as `status`.
     async fn retries(&mut self, status: &str) {
+        self.retries_in(status, |_| {}).await;
+    }
+
+    /// The same, in a message changed by `with`.
+    async fn retries_in(&mut self, status: &str, with: impl FnOnce(&mut TicketMessage)) {
         let ended = [("status", text(status))];
         let t = self.tables();
         t.set_run(TEAM, &self.run, &ended).await.unwrap();
         let earlier = std::mem::replace(&mut self.run, ulid::Ulid::new().to_string());
         let mut again = self.ticket(None);
         again.resume_from = Some(earlier);
+        with(&mut again);
         self.step(again).await;
     }
 
@@ -6651,6 +6662,114 @@ fn a_comment_nobody_could_read_is_read_again_before_it_is_answered() {
     });
 }
 
+/// A comment sent again is read minutes later, when its run may have gone on:
+/// it is for the ticket's newest run then, as a comment written now is.
+#[test]
+fn a_comment_read_again_is_for_the_run_that_goes_on() {
+    use common::ticket_comments::{self as tc, Store};
+    const NEXT: &str = "01ZZNEXTRUN000000000000000";
+    // What the run that took up the plan is when the comment is read again;
+    // empty when it hasn't started.
+    for now in ["running", "completed", "needs_input", ""] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            let wrote = jira_app(&r).await;
+            let r = r.plan_waits().await;
+            let asked = r.row()["questions"].clone();
+            let retried = [("status", text("retried"))];
+            r.tables().set_run(TEAM, &r.run, &retried).await.unwrap();
+            if !now.is_empty() {
+                let mut next = vec![
+                    ("team_id", json!(TEAM)),
+                    ("run_id", json!(NEXT)),
+                    ("ticket_id", json!("SHOP-42")),
+                    ("repo", json!("fernway/shop")),
+                    ("status", json!(now)),
+                    ("updated_at", json!(chrono::Utc::now().to_rfc3339())),
+                ];
+                if now == "completed" {
+                    next.push(("pr_number", json!(9)));
+                }
+                if now == "needs_input" {
+                    next.push(("questions", asked));
+                }
+                r.aws.store.put_new("runs", &next);
+            }
+            let (sent, told) = (r.aws.store.sent().len(), wrote.lock().unwrap().len());
+            let mark = if now == "needs_input" { UNREAD } else { CHANGE };
+            let comment = common::messages::JiraCommentMessage {
+                team_id: TEAM.into(),
+                installation_id: 7,
+                ticket_id: "SHOP-42".into(),
+                run_id: r.run.clone(),
+                run_status: "needs_input".into(),
+                author: "Ana Moreau".into(),
+                comment: format!("Show it above the price {mark}"),
+                comment_id: "20001".into(),
+                action: Some(Box::new(WorkerMessage::Ticket(r.ticket(None)))),
+                resumes: Some(false),
+                model_retries: common::model_retry::REQUEUE_DELAYS_SECS.len() as u32,
+                ..Default::default()
+            };
+            let read = crate::passes::jira_comment::run(&r.state, comment);
+            Box::pin(read).await.unwrap();
+            let sent = r.aws.store.sent().split_off(sent);
+            let told = wrote.lock().unwrap().split_off(told);
+            let store = tc::Dynamo {
+                client: &r.state.dynamo,
+                table: &r.state.config.settings_table_name,
+            };
+            let kept = store.of_ticket(TEAM, "SHOP-42").await.unwrap();
+            match now {
+                "completed" => {
+                    let m = serde_json::from_str(&sent[0]).unwrap();
+                    let WorkerMessage::Feedback(round) = m else {
+                        panic!("not a round: {sent:?}")
+                    };
+                    assert_eq!((round.run_id.as_str(), round.pr_number), (NEXT, 9));
+                    assert!(round.review_body.contains("above the price"));
+                }
+                "needs_input" => {
+                    let page = common::start_work::run_url(NEXT);
+                    assert_eq!(told.len(), 1, "{told:?}");
+                    assert!(told[0].to_string().contains(&page), "{told:?}");
+                    assert!(sent.is_empty(), "{sent:?}");
+                }
+                _ => {
+                    assert!(sent.is_empty(), "a second run: {sent:?}");
+                    assert!(told.is_empty(), "told to approve: {told:?}");
+                    assert_eq!(kept.len(), 1, "{kept:?}");
+                    assert!(kept[0].is_open(), "{kept:?}");
+                    assert_eq!(kept[0].comment_id, "20001");
+                    let its = if now.is_empty() { "" } else { NEXT };
+                    assert_eq!(kept[0].run_id, its);
+                }
+            }
+        });
+    }
+}
+
+/// One read of the approved plan that fails doesn't make it gone.
+#[test]
+fn a_plan_that_cannot_be_read_once_is_still_the_approved_one() {
+    deep(|| async {
+        let mut r = Replay::waits_for_a_yes().await;
+        let (plans, store) = (r.plans(), r.aws.store.clone());
+        store.fail_object_reads("/tasks.md");
+        let held = store.stop_object_read("/tasks.md");
+        let works = async {
+            held.came.notified().await;
+            held.go.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            store.works_again();
+        };
+        tokio::join!(r.says_yes(), works);
+        assert_ne!(r.row()["status"], json!("needs_input"), "{}", r.story());
+        assert_eq!(r.plans(), plans, "it planned anew\n{}", r.story());
+        assert_eq!(r.branches().len(), 1, "it codes\n{}", r.story());
+    });
+}
+
 /// A voyage keeps the yes given on its page before the run goes on: with the
 /// plan gone, neither that yes nor its milestone's lets the new plan through.
 #[test]
@@ -6709,6 +6828,14 @@ fn a_voyages_yes_is_not_for_a_plan_nobody_saw() {
             let v = common::voyage_store::load(&live.store, TEAM, "v1").await;
             let item = v.unwrap().unwrap().items.remove(0);
             assert_eq!(item.state, common::voyage::ItemState::AwaitingApproval);
+            // Retry takes that plan up and still asks; its own yes codes it.
+            let plans = r.plans();
+            r.retries_in("retried", in_voyage).await;
+            r.asks_for_a_yes();
+            r.says_yes_in(in_voyage).await;
+            assert_ne!(r.row()["status"], json!("needs_input"), "{}", r.story());
+            assert_eq!(r.branches().len(), 1, "it codes now\n{}", r.story());
+            assert_eq!(r.plans(), plans, "the approved plan is the one coded");
         }
     });
 }

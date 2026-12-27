@@ -1605,6 +1605,7 @@ async fn handle_jira_comment(
         repo_name: repo_name.to_string(),
         author: comment_author.to_string(),
         comment: comment_body.to_string(),
+        comment_id,
         context_hash,
         action: Some(Box::new(action)),
         resumes: Some(resumes),

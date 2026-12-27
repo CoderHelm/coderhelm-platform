@@ -264,6 +264,8 @@ async fn a_run_that_ended_with_nothing_open_goes_on_in_a_new_run_with_the_messag
         ("retry", said.followup_run_id.as_str())
     );
 
+    assert_eq!(ticket.resume_from.as_deref(), Some(RUN), "its plan goes on");
+
     // A second message to the old run goes on to the run that continued it.
     // Straight into the stand-in: the run the worker would start.
     w.f.store.put(
@@ -288,6 +290,31 @@ async fn a_run_that_ended_with_nothing_open_goes_on_in_a_new_run_with_the_messag
     assert_eq!(again.route, "live");
     assert_eq!(w.messages(&said.followup_run_id).await.len(), 1);
     assert_eq!(w.sent().len(), 1, "nothing more queued");
+}
+
+/// The plan it wrote is final: a message about it is for a new plan, whose
+/// planner reads the message.
+#[tokio::test]
+async fn a_message_to_a_run_whose_plan_waits_for_a_yes_makes_a_new_plan() {
+    let asked = json!({"questions": [{"id": "plan",
+        "question": common::foryou::PLAN_QUESTION}]});
+    let w = World::with_run(&[
+        ("status", json!("needs_input")),
+        ("questions", json!(asked.to_string())),
+    ])
+    .await;
+    let said = w.say("member", SAID).await.unwrap();
+    assert_eq!(said.route, "retry");
+    assert!(said.said.contains("plans again"), "{}", said.said);
+    let sent = w.sent();
+    let [common::messages::WorkerMessage::Ticket(ticket)] = &sent[..] else {
+        panic!("not a ticket: {sent:?}")
+    };
+    assert_eq!(ticket.resume_from, None, "the same plan again");
+    let read = common::run_questions::answers_note(&ticket.answers);
+    assert!(read.contains(SAID), "{read}");
+    assert!(!common::foryou::plan_approved(&ticket.answers));
+    assert_eq!(w.field(RUN, "status").await, "retried");
 }
 
 #[tokio::test]
