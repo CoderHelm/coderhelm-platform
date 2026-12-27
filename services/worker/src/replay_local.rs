@@ -5681,6 +5681,95 @@ fn a_given_back_branch_that_is_gone_stops_the_plan() {
     });
 }
 
+/// The run ended before the worker went on from what she gave back, and the
+/// ticket starts again: by itself, or by Retry. So it does when she pushed
+/// and never got to give it back. The new plan has her commits.
+#[test]
+fn a_run_that_ended_before_it_went_on_leaves_its_commits_to_the_next() {
+    deep(|| async {
+        for (how, ends_as) in [
+            ("closed", "closed"),
+            ("retry", "failed"),
+            ("pushed", "closed"),
+        ] {
+            let mut r = Replay::new().await;
+            let (branch, commit) = match how {
+                "pushed" => r.worked_while_planning("src/cart/summary.ts", NOTED).await,
+                _ => r.given_back_while_planning().await,
+            };
+            let ended = [
+                ("status", text(ends_as)),
+                ("local_state", text("")),
+                ("local_taken_over_by", text(ANA)),
+            ];
+            let t = r.tables();
+            t.delete_work(TEAM, ANA, &r.run).await.unwrap();
+            t.set_run(TEAM, &r.run, &ended).await.unwrap();
+            // Its plan looked before she had it, and found nothing.
+            assert_eq!(r.row()["kept_branch"], json!("-"), "{how}");
+            r.taken = r.aws.store.sent().len();
+            let earlier = std::mem::replace(&mut r.run, ulid::Ulid::new().to_string());
+            let mut again = r.ticket(None);
+            again.resume_from = (how == "retry").then_some(earlier);
+            r.step(again).await;
+            let story = r.whole_story();
+            assert_eq!(r.row()["kept_branch"], json!(branch), "{how}: {story}");
+            // Her machine or the cloud plans it.
+            let there = r.brief(PLAN_ROUND).await.and_then(|b| b.plan_prompt);
+            let asked = there.map_or_else(|| r.planner_asked(), |p| p.ask);
+            assert!(asked.contains(ON_BRANCH), "{how}: {asked}\n{story}");
+            assert!(asked.contains(&commit), "{how}: {asked}");
+            still_on(&r, &branch, &commit);
+        }
+    });
+}
+
+/// The branch it goes on from was merged and deleted while the run works in
+/// another repository: it goes on. Without a merge the work is gone, and it
+/// stops.
+#[test]
+fn a_run_goes_on_once_the_branch_it_builds_on_was_merged() {
+    deep(|| async {
+        use crate::passes::kept_work;
+        let mut r = Replay::new().await;
+        let (branch, _) = r.given_back_while_planning().await;
+        r.plan_goes_on().await;
+        let next = r.next();
+        let gh = crate::clients::github::GitHubClient::new(
+            &r.state.secrets.github_app_id,
+            &r.state.secrets.github_private_key,
+            4242,
+            &r.state.http,
+        )
+        .unwrap();
+        let whole = format!("heads/{branch}");
+        r.git.lock().unwrap().refs.remove(&whole);
+        let none = Default::default();
+        let find = || kept_work::find(&r.state, &next, &r.run, &gh, &none);
+        let why = find().await.unwrap_err().to_string();
+        assert!(why.contains("isn't on GitHub"), "{why}");
+        r.git.lock().unwrap().pull = Some(pull("SHOP-42: the note", &branch, true));
+        assert_eq!(find().await.unwrap(), None);
+    });
+}
+
+/// Whether the run builds on somebody's commits can't be read: no machine is
+/// offered a plan that starts without them.
+#[test]
+fn a_plan_isnt_offered_when_the_run_cant_be_read() {
+    deep(|| async {
+        for field in ["kept_branch", "run_repos"] {
+            let r = Replay::new().await;
+            r.ready_machine().await;
+            r.aws.store.fail_field_reads("runs", TEAM, field);
+            let m = r.ticket(Some(ANA));
+            let _ = Box::pin(crate::passes::orchestrate_ticket(&r.state, m)).await;
+            let brief = r.brief(PLAN_ROUND).await;
+            assert!(brief.is_none(), "{field}: {}", r.whole_story());
+        }
+    });
+}
+
 /// Given back with nothing changed: it is planned as if nobody had taken it
 /// over, and the run says why it moved.
 #[test]

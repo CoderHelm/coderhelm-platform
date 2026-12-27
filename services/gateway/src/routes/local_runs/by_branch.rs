@@ -257,20 +257,40 @@ pub(super) async fn page_says(
     }
 }
 
-/// Why a run that is still planned can't take changes back, from its record
-/// alone: said before the person takes it over. `None` when it can, or isn't
-/// being planned. A plan no machine claimed yet isn't the run's round so far:
-/// only its state says that it waits.
-pub(super) fn says_first(rec: &RunRecord, item: &Item) -> Option<NoPush> {
-    let planned = rec.kind == RoundKind::Plan || text(item, "plan_state") == "waiting";
-    planned.then(|| plan_says(item)).flatten()
+/// Whether a run that is still planned takes changes back, or why not, from
+/// its record alone: said before the person takes it over. `None` when it
+/// isn't being planned.
+pub(super) fn says_first(rec: &RunRecord, item: &Item) -> Option<Result<(), NoPush>> {
+    let planned = match waits(rec) {
+        true => plan_waits(item),
+        false => rec.kind == RoundKind::Plan || plan_waits(item),
+    };
+    planned.then(|| plan_says(item).map_or(Ok(()), Err))
+}
+
+/// Whether the run's round waits for a machine to claim it. The run's kind of
+/// round is still the one before it: only the plan's state says whether a
+/// plan or the code waits.
+fn waits(rec: &RunRecord) -> bool {
+    use LocalState::{AwaitingStart, Offered, Queued, WaitingForMachine};
+    let unclaimed = [Queued, AwaitingStart, Offered, WaitingForMachine];
+    rec.state.is_some_and(|s| unclaimed.contains(&s))
+}
+
+fn plan_waits(item: &Item) -> bool {
+    text(item, "plan_state") == "waiting"
+}
+
+/// The plan is there and a coding round waits for a machine.
+pub(super) fn code_waits(rec: &RunRecord, item: &Item) -> bool {
+    waits(rec) && !plan_waits(item)
 }
 
 fn plan_says(item: &Item) -> Option<NoPush> {
     if text(item, "run_repos").contains(',') {
         return Some(several_repositories());
     }
-    let why = "This run is still being planned, and CoderHelm can't take changes back for it yet.";
+    let why = "This run is still being planned, and CoderHelm can't take changes back for it.";
     text(item, given::PLAN_BRANCH)
         .is_empty()
         .then(|| none("planning", why))

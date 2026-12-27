@@ -1545,7 +1545,7 @@ pub mod infra_findings;
 pub mod infra_inventory;
 mod infra_repo;
 pub mod jira_comment;
-mod kept_work;
+pub(crate) mod kept_work;
 pub mod knowledge;
 pub mod knowledge_sync;
 pub mod learning_wait;

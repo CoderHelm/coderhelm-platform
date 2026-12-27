@@ -2095,10 +2095,10 @@ async fn a_planning_run_says_first_when_changes_cant_go_back() {
         let rows = super::steer::team_runs(State(o.state.clone()), bearer(&o.tok), asked);
         let (s, v) = read(rows.await).await;
         assert_eq!(s, StatusCode::OK, "{v}");
-        v["runs"][0]["no_push"].clone()
+        v["runs"][0].clone()
     };
     let says = || async {
-        let row = row().await;
+        let row = row().await["no_push"].clone();
         let priya = claims(PRIYA, "member", None);
         let Ok(page) = super::dash::run_view(&o.state, &priya, TEAM, o.run).await else {
             panic!("the run page reads");
@@ -2109,9 +2109,10 @@ async fn a_planning_run_says_first_when_changes_cant_go_back() {
     };
     // Coding: nothing to say beforehand.
     assert_eq!(says().await, Value::Null);
+    assert_eq!(row().await["takes_back"], Value::Null);
     // Its plan waits for a machine: no round of the run's own yet.
     set(&o.state, o.run, "plan_state", "waiting").await;
-    assert_eq!(row().await["code"], "planning");
+    assert_eq!(row().await["no_push"]["code"], "planning");
     set(&o.state, o.run, "plan_state", "running").await;
     set(&o.state, o.run, "local_round_kind", "plan").await;
     let v = says().await;
@@ -2120,9 +2121,28 @@ async fn a_planning_run_says_first_when_changes_cant_go_back() {
         .as_str()
         .unwrap()
         .contains("can't take changes back"));
+    assert_eq!(row().await["takes_back"], Value::Null);
     set(&o.state, o.run, given::PLAN_BRANCH, "shop-500-plan").await;
     assert_eq!(says().await, Value::Null);
+    // A yes is said: a terminal doesn't guess it from a missing no.
+    assert_eq!(row().await["takes_back"], true);
     set(&o.state, o.run, "run_repos", "larkspur/shop,larkspur/mail").await;
     assert_eq!(says().await["code"], "several_repositories");
+    // The plan is there and the coding waits for a machine: that round isn't
+    // a plan, whatever the round before it was.
+    set(&o.state, o.run, "current_pass", "plan").await;
+    set(&o.state, o.run, "local_state", "offered").await;
+    set(&o.state, o.run, "plan_state", "done").await;
+    assert_eq!(says().await, Value::Null);
+    let r = row().await;
+    assert_eq!(
+        (&r["takes_back"], &r["step"]),
+        (&Value::Null, &json!("implement")),
+        "{r}"
+    );
+    set(&o.state, o.run, "plan_state", "waiting").await;
+    assert_eq!(says().await["code"], "several_repositories");
+    assert_eq!(row().await["step"], "plan");
+    set(&o.state, o.run, "local_state", "running").await;
     assert_eq!(o.take().await["no_push"]["code"], "several_repositories");
 }

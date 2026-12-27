@@ -5717,6 +5717,7 @@ async fn a_run_taken_over_while_planning_goes_back_with_her_commits() {
             continue;
         }
         assert_eq!(item, branch, "{said}");
+        assert!(said.contains("plans what is left on top of it"), "{said}");
         assert_eq!(there, git(&copy, &["rev-parse", "HEAD"]));
         for (f, text) in [
             ("src/note.ts", "export const note = 1;"),

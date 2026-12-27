@@ -343,11 +343,18 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
     } else {
         row_of(run_id)
     };
-    let planning = entry.kind == RoundKind::Plan || row.step == "plan";
-    if planning && !plan_too(entry, &row) {
-        return Ok(Got::Left(
-            "It stays with CoderHelm, which goes on planning.".into(),
-        ));
+    let planning = is_planned(entry, &row);
+    if planning {
+        // Taken over before, when its copy couldn't be made.
+        let whose = handover::whose(api, dev, run_id).ok().flatten();
+        let theirs = whose.is_some_and(|w| w.whose == "yours");
+        if !plan_too(entry, &row, theirs) {
+            return Ok(Got::Left(if theirs {
+                "It stays yours.".into()
+            } else {
+                "It stays with CoderHelm, which goes on planning.".into()
+            }));
+        }
     }
     let repo = match entry.repo.as_str() {
         "" => row.repo,
@@ -412,6 +419,7 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
             Waited::Copy(mut h) => {
                 h.push_to = a.push_to;
                 h.taken_at = a.taken_at;
+                h.planning = planning;
                 handover::save(&h);
                 return Ok(Got::Copy(h, news));
             }
@@ -450,12 +458,16 @@ fn take(api: &Api, dev: &str, run_id: &str, entry: &runs::Entry) -> Result<Got, 
     println!("Getting the code of {}...", a.repo);
     // An older server doesn't say the round.
     let round = if a.round == 0 { entry.round } else { a.round };
-    let h = copy_here_of(&a, round).map_err(|why| {
+    let mut h = copy_here_of(&a, round).map_err(|why| {
         format!(
             "{} is yours, but its copy couldn't be made. {why} Take it over again to try once more.",
             a.ticket
         )
     })?;
+    if planning {
+        h.planning = true;
+        handover::save(&h);
+    }
     for old in before.iter().filter(|b| is_earlier_copy(b, run_id)) {
         println!("An earlier copy of it stays at {old}.");
     }
@@ -486,9 +498,64 @@ fn row_of(run_id: &str) -> RunRow {
         .unwrap_or_default()
 }
 
+fn is_planned(entry: &runs::Entry, row: &RunRow) -> bool {
+    entry.kind == RoundKind::Plan || row.step == "plan"
+}
+
+/// What the server says of a run without a plan yet; `None` for any other.
+pub(crate) fn planned(run_id: &str) -> Option<Planned> {
+    let entry = runs::find(&runs::list(), run_id).unwrap_or_default();
+    if works(&entry) && entry.kind != RoundKind::Plan {
+        return None;
+    }
+    let row = row_of(run_id);
+    is_planned(&entry, &row).then(|| Planned::of(&row))
+}
+
+/// Whether changes made in a run without a plan yet can be given back. Only
+/// the server's own yes is one: an older server says nothing, and neither
+/// does one that wasn't reached.
+pub(crate) enum Planned {
+    Yes,
+    No(String),
+    Unsure,
+}
+
+impl Planned {
+    fn of(row: &RunRow) -> Planned {
+        let why = row.no_push.as_ref().map(|n| style::clean(&n.message));
+        match why.filter(|w| !w.is_empty()) {
+            Some(w) => Planned::No(w),
+            None if row.takes_back => Planned::Yes,
+            None => Planned::Unsure,
+        }
+    }
+
+    /// Why the changes can't, or may not, go back.
+    fn why(&self) -> Option<&str> {
+        match self {
+            Planned::Yes => None,
+            Planned::No(w) => Some(w),
+            Planned::Unsure => {
+                Some("CoderHelm may not be able to take changes back for this run yet.")
+            }
+        }
+    }
+
+    /// The same, for a takeover that asks nothing.
+    pub(crate) fn warning(&self) -> Option<String> {
+        let stays = match self {
+            Planned::Unsure => "What can't go back stays in your copy.",
+            _ => "What you change stays in your copy.",
+        };
+        self.why().map(|w| format!("{w} {stays}"))
+    }
+}
+
 /// A run without a plan yet: what the person writes now comes before it. Said
-/// before anything is taken over; answers whether to go on.
-fn plan_too(entry: &runs::Entry, row: &RunRow) -> bool {
+/// before anything is taken over; answers whether to go on. `theirs`: it is
+/// the person's already, and only its copy is missing.
+fn plan_too(entry: &runs::Entry, row: &RunRow, theirs: bool) -> bool {
     let ticket = [&entry.ticket, &row.ticket];
     let ticket = ticket.into_iter().find(|t| !t.is_empty());
     let title = if entry.title.is_empty() {
@@ -496,25 +563,41 @@ fn plan_too(entry: &runs::Entry, row: &RunRow) -> bool {
     } else {
         &entry.title
     };
-    let why = row.no_push.as_ref().map(|n| style::clean(&n.message));
-    let why = why.filter(|w| !w.is_empty());
-    let says = match &why {
-        None => [
-            "CoderHelm is still planning this. You can start on it here with Claude.",
-            "When you give it back, CoderHelm plans what is left on top of your work. If you change nothing, the planning goes on.",
-        ],
-        Some(w) => [
-            w.as_str(),
-            "You can work on it here with Claude all the same. What you change stays in your copy. If you change nothing, you can give it back and the planning goes on.",
-        ],
+    let planned = Planned::of(row);
+    let first = match theirs {
+        true => "This run is yours already. It has no plan yet, so you can start on it here with Claude.",
+        false => "CoderHelm is still planning this. You can start on it here with Claude.",
+    };
+    let then = match &planned {
+        Planned::Yes => "When you give it back, CoderHelm plans what is left on top of your work. If you change nothing, the planning goes on.",
+        Planned::No(_) => "You can work on it here with Claude all the same. What you change stays in your copy. If you change nothing, you can give it back and the planning goes on.",
+        Planned::Unsure => "What can't go back stays in your copy. If you change nothing, you can give it back and the planning goes on.",
+    };
+    let mut says = Vec::new();
+    if theirs || !matches!(planned, Planned::No(_)) {
+        says.push(first);
+    }
+    says.extend(planned.why());
+    says.push(then);
+    let (yes, no, esc) = match theirs {
+        true => (
+            ("Open Claude", ""),
+            ("Not now", "it stays yours"),
+            "not now",
+        ),
+        false => (
+            ("Take it over", "Claude opens here"),
+            ("Leave it planning", "nothing changes"),
+            "leave it planning",
+        ),
     };
     two_ways(&Ways {
         ticket: ticket.map_or("This run", String::as_str),
         title,
         says: &says,
-        yes: ("Take it over", "Claude opens here"),
-        no: ("Leave it planning", "nothing changes"),
-        esc: "leave it planning",
+        yes,
+        no,
+        esc,
     })
 }
 

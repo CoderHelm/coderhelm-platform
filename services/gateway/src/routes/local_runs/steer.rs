@@ -200,6 +200,10 @@ fn row_of(i: &Item, person: &str) -> RunRow {
         );
     let queued =
         matches!(status.as_str(), "pending" | "queued") || (status == "running" && waits_there);
+    let local = rec.executor == Executor::Local;
+    let first_says = local
+        .then(|| super::by_branch::says_first(&rec, i))
+        .flatten();
     RunRow {
         run_id: rec.run_id.clone(),
         ticket: rec.ticket_key.clone(),
@@ -217,7 +221,13 @@ fn row_of(i: &Item, person: &str) -> RunRow {
             .and_then(|v| v.as_n().ok())
             .and_then(|n| n.parse().ok())
             .unwrap_or(0),
-        step: text(i, "current_pass"),
+        // The record says "plan" until the coding is claimed.
+        step: match text(i, "current_pass") {
+            s if s == "plan" && local && super::by_branch::code_waits(&rec, i) => {
+                "implement".into()
+            }
+            s => s,
+        },
         reason,
         mine,
         machine: if rec.executor == Executor::Local {
@@ -225,11 +235,8 @@ fn row_of(i: &Item, person: &str) -> RunRow {
         } else {
             String::new()
         },
-        no_push: if rec.executor == Executor::Local {
-            super::by_branch::says_first(&rec, i)
-        } else {
-            None
-        },
+        takes_back: first_says == Some(Ok(())),
+        no_push: first_says.and_then(Result::err),
         interrupted,
         queued,
         can_retry: crate::routes::api::RETRIED_FROM.contains(&status.as_str()),

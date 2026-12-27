@@ -743,9 +743,10 @@ async fn offer(
         .unwrap_or_default();
     // Where a person who takes the run over now puts their work: the branch
     // the plan builds on, which the copy starts from, or a new one. One
-    // branch says nothing of a second repository.
-    let read = |k: &'static str| super::land::rec_text(state, &msg.team_id, run_id, k);
-    let kept = read(kept_work::FIELD).await;
+    // branch says nothing of a second repository. A plan isn't offered from
+    // the base when the run can't be read: it may have somebody's work.
+    let read = |k: &'static str| super::land::read_text(state, &msg.team_id, run_id, k);
+    let kept = read(kept_work::FIELD).await?;
     let kept = Some(kept).filter(|b| !b.is_empty() && b != kept_work::NOTHING);
     let base_sha = github
         .get_ref(
@@ -759,7 +760,7 @@ async fn offer(
         Some(_) => kept_work::in_a_copy(ask),
         None => ask.to_string(),
     };
-    let theirs = match (read("run_repos").await.contains(','), kept) {
+    let theirs = match (read("run_repos").await?.contains(','), kept) {
         (true, _) => None,
         (false, Some(b)) => Some(b),
         (false, None) => crate::passes::unused_branch(state, msg, run_id, github).await,

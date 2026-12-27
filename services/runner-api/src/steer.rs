@@ -232,6 +232,11 @@ pub struct RunRow {
     /// back: why, to say before the takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_push: Option<crate::handed::NoPush>,
+    /// It is being planned, and changes made after a takeover can be given
+    /// back. Said, never left to guess: a row without it (from a server that
+    /// can't take them) means that they may not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_back: bool,
 }
 
 fn is_zero(n: &u64) -> bool {

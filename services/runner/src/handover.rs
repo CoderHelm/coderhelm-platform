@@ -86,6 +86,9 @@ pub struct Handed {
     /// round worked in. `None`: an older runner didn't write it down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_branch: Option<bool>,
+    /// The run had no plan yet when it was taken over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub planning: bool,
     /// What CoderHelm asked when it was given back, once the person was
     /// shown that: giving it back again answers it.
     #[serde(default)]
@@ -1252,6 +1255,10 @@ fn take_words(run_id: &str) -> i32 {
         println!("{}", words(&h));
         return 0;
     }
+    let planned = crate::take_session::planned(run_id);
+    if let Some(says) = planned.as_ref().and_then(|p| p.warning()) {
+        println!("{says}");
+    }
     // An earlier takeover's copy isn't the one to wait for.
     let before: Vec<String> = all().into_iter().map(|h| h.worktree).collect();
     let a = match take(&api, &dev, run_id, false, None) {
@@ -1282,6 +1289,7 @@ fn take_words(run_id: &str) -> i32 {
         if let Some(mut h) = mine(&a.run_id).filter(|h| !before.contains(&h.worktree)) {
             h.push_to = a.push_to;
             h.taken_at = a.taken_at;
+            h.planning = planned.is_some();
             save(&h);
             println!("{}", words(&h));
             return 0;

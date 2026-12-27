@@ -92,6 +92,12 @@ pub(crate) async fn find(
         let branch = known;
         let (owner, name) = (&msg.repo_owner, &msg.repo_name);
         if super::recover::branch_missing(github, owner, name, &branch).await {
+            // Its pull request was merged and the branch deleted: the work is
+            // in the base branch, and what is left goes on from there.
+            let closed = github.closed_pulls_from(owner, name, &branch).await?;
+            if closed.iter().any(|p| p["merged_at"].is_string()) {
+                return Ok(None);
+            }
             return Err(format!("`{branch}`, {}.", common::run_recovery::WORK_GONE).into());
         }
         return load(msg, github, branch).await.map(Some);
@@ -113,7 +119,7 @@ pub(crate) async fn find(
         }
         let coded = super::read_checkpoint(state, team, &r.run_id).await?;
         let coded = coded.map(|(_, b, _)| b).unwrap_or_default();
-        for branch in [coded, r.branch.clone()] {
+        for branch in std::iter::once(coded).chain(r.branches.iter().cloned()) {
             if branch.is_empty() || !seen.insert(branch.clone()) {
                 continue;
             }

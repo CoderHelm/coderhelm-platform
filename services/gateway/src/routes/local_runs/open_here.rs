@@ -590,7 +590,7 @@ pub async fn view(
         no_push,
     };
     if !taken {
-        v.no_push = super::by_branch::says_first(rec, item);
+        v.no_push = super::by_branch::says_first(rec, item).and_then(Result::err);
         return Some(v);
     }
     let (step, why) = match (age(&text(item, OPEN_AT)), copy) {
