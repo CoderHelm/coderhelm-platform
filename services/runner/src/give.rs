@@ -1688,10 +1688,16 @@ pub fn can_go(api: &Api, dev: &str, h: &mut Handed) -> Result<(), Stuck> {
 
 /// What to say once it is back: who goes on, where, and the way back.
 pub fn closing(h: &Handed) -> String {
-    let on = if h.sent.is_empty() || h.push_to.is_empty() {
-        String::new()
-    } else {
-        format!(" from {}", h.push_to)
+    // Given back unchanged, `sent` is the commit it started from.
+    let went = !h.sent.is_empty() && h.sent != h.base_sha && !h.push_to.is_empty();
+    let next = match (went, h.planning) {
+        (true, true) => format!(
+            "Your work is on {}. CoderHelm plans what is left on top of it.",
+            h.push_to
+        ),
+        (true, false) => format!("CoderHelm goes on from {}.", h.push_to),
+        (false, true) => "CoderHelm goes on planning.".to_string(),
+        (false, false) => "CoderHelm goes on.".to_string(),
     };
     let kept = match only_here(h) {
         Ok(v) if v.is_empty() => String::new(),
@@ -1706,7 +1712,7 @@ pub fn closing(h: &Handed) -> String {
         Err(_) => format!("\nYour copy stays at {}.", h.worktree),
     };
     format!(
-        "CoderHelm goes on{on}.\nTo take it over again: coderhelm takeover {}, or t in the list.{kept}",
+        "{next}\nTo take it over again: coderhelm takeover {}, or t in the list.{kept}",
         h.ticket
     )
 }

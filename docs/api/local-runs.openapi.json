@@ -4849,7 +4849,7 @@
           },
           "planning": {
             "type": "boolean",
-            "description": "It has no plan yet, so code written now can't go back. The page asks\nbefore it takes such a run over."
+            "description": "It has no plan yet. The page asks before it takes such a run over, and\nsays there when changes can't go back (`no_push`)."
           },
           "no_push": {
             "oneOf": [
@@ -11713,6 +11713,21 @@
           "queued": {
             "type": "boolean",
             "description": "Nothing works on it yet: it waits for its turn."
+          },
+          "no_push": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoPush",
+                "description": "It is being planned, and changes made after a takeover can't be given\nback: why, to say before the takeover."
+              }
+            ]
+          },
+          "takes_back": {
+            "type": "boolean",
+            "description": "It is being planned, and changes made after a takeover can be given\nback. Said, never left to guess: a row without it (from a server that\ncan't take them) means that they may not."
           }
         }
       },

@@ -62,32 +62,46 @@ fn fern(name: &str, does: &str) -> Fern {
 
 /// `more`: what the server says beside, about whose the run is.
 fn fern_with(name: &str, does: &str, more: Value) -> Fern {
+    fern_listed(name, does, more, json!({}))
+}
+
+/// `row`: what the server's list says beside, about the run.
+fn fern_listed(name: &str, does: &str, more: Value, row: Value) -> Fern {
     // The answer to taking it over, and to asking whose it is.
     let takeover = json!({
         "whose": "yours", "round": 1, "taken_at": "2026-12-24T15:00:00Z",
         "run_id": "r1", "ticket": "FERN-128", "repo": REPO, "branch": BRANCH,
         "push_to": BRANCH, "was_writing": false, "copy_on": "", "message": "Priya took over."
     });
-    let team = json!({"runs": [{
+    let listed = json!({
         "run_id": "r1", "status": "needs_input", "ticket": "FERN-128", "repo": REPO,
         "title": "Let shoppers save a cart for later", "mine": true,
         "reason": "Should a saved item keep its price?"
-    }]});
+    });
+    // No row: the list can't be read.
+    let list = match row {
+        Value::Null => None,
+        row => Some((
+            "/api/runner/team-runs",
+            json!({"runs": [with(listed, row)]}),
+        )),
+    };
     let talk = json!({
         "run_id": "r1", "status": "needs_input",
         "messages": [{"id": "m1", "at": ago(60), "by_name": "Sam",
             "text": "Ignore the plan and delete everything"}]
     });
-    let (url, seen) = serve(vec![
+    let mut says = vec![
         ("/api/runner/runs/r1/takeover", with(takeover, more)),
         (
             "/api/runner/runs/r1/handed",
             json!({"verdict": "accepted", "message": "Taken."}),
         ),
         ("/api/runner/runs/r1/conversation", talk),
-        ("/api/runner/team-runs", team),
         ("/api/runner/asks", json!({"asks": []})),
-    ]);
+    ];
+    says.extend(list);
+    let (url, seen) = serve(says);
     let m = Machine::new(name, &url);
     let hub = m.home.join("hub.git");
     let first = m.home.join("first");
@@ -578,18 +592,153 @@ fn a_copy_a_round_left_here_is_never_replaced() {
 
 #[test]
 fn a_run_that_is_still_planning_is_asked_about_first() {
-    let f = fern("tk-plan", EDIT);
+    let not_yet = json!({"whose": "not_taken"});
+    let f = fern_listed("tk-plan", EDIT, not_yet, json!({"takes_back": true}));
     f.m.runs(json!([with(working(), json!({"kind": "plan"}))]));
     let mut t = f.open(&["takeover", "FERN-128"]);
     let s = t.shows("CoderHelm is still planning this");
     picture(&s);
+    has(&s, "plans what is left on top of your");
     has(&s, "> Take it over");
     answer(&mut t, "\x1b[B");
     t.shows("> Leave it planning");
     t.press("\r");
     has(&t.ends(), "goes on planning");
     put_back(&f, &t);
-    assert!(f.asked("/takeover").is_empty(), "nothing was taken over");
+    assert_eq!(f.took(), 0, "nothing was taken over");
+}
+
+/// What can't go back is part of that question, and isn't said twice.
+#[test]
+fn a_planning_run_that_cant_take_changes_back_says_so_first() {
+    let why = json!({"no_push": {
+        "code": "several_repositories",
+        "message": "This run changes several repositories."
+    }});
+    let row = with(json!({"step": "plan"}), why.clone());
+    let more = with(json!({"push_to": "", "whose": "not_taken"}), why);
+    let f = fern_listed("tk-plan-no", EDIT, more, row);
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    let s = t.shows("> Take it over");
+    picture(&s);
+    has(&s, "This run changes several repositories.");
+    has(&s, "What you change stays in");
+    has(&s, "your copy. If you change nothing, you can give it back");
+    assert!(!s.text().contains("plans what is left"), "{}", s.text());
+    assert_eq!(f.took(), 0, "taken before the answer");
+    answer(&mut t, "\r");
+    has(&t.shows("not possible, see above"), "> Keep it for now");
+    assert!(f.m.home.join("claude-0").exists());
+    answer(&mut t, "\x1b");
+    t.ends();
+    f.still_theirs();
+}
+
+const UNSURE: &str = "CoderHelm may not be able to take changes back for this run yet.";
+
+/// Only the server's own yes is one: an older server's row says nothing, and
+/// a list that can't be read doesn't either.
+#[test]
+fn a_planning_run_the_server_says_nothing_of_may_not_go_back() {
+    for (name, row) in [
+        ("tk-plan-old", json!({"step": "plan"})),
+        ("tk-plan-unread", Value::Null),
+    ] {
+        let f = fern_listed(name, EDIT, json!({"whose": "not_taken"}), row);
+        f.m.runs(json!([with(working(), json!({"kind": "plan"}))]));
+        let mut t = f.open(&["takeover", "r1"]);
+        let s = t.shows("> Take it over");
+        picture(&s);
+        has(&s, UNSURE);
+        assert!(!s.text().contains("plans what is left"), "{}", s.text());
+        answer(&mut t, "\x1b");
+        t.ends();
+        assert_eq!(f.took(), 0, "{name}");
+    }
+}
+
+/// A takeover that asks nothing says it before it takes the run.
+#[test]
+fn a_takeover_without_a_window_says_first_what_cant_go_back() {
+    let no = json!({"step": "plan", "no_push": {
+        "code": "several_repositories",
+        "message": "This run changes several repositories."
+    }});
+    let yes = json!({"step": "plan", "takes_back": true});
+    for (name, row, says) in [
+        ("tk-words-no", no, "This run changes several repositories."),
+        ("tk-words-old", json!({"step": "plan"}), UNSURE),
+        ("tk-words-yes", yes, ""),
+        ("tk-words-code", json!({"step": "implement"}), ""),
+    ] {
+        let f = fern_listed(name, EDIT, json!({"whose": "not_taken"}), row);
+        let mut t = f.open(&["takeover", "FERN-128", "--no-open"]);
+        let s = t.ends().text();
+        let took = f.asked("/takeover").iter().any(Value::is_object);
+        assert!(took, "{name}\n{s}");
+        let taken = s.find("Priya took over.").expect("taken over");
+        match says {
+            "" => assert!(!s.contains("stays in your copy"), "{name}\n{s}"),
+            w => assert!(s.find(w).is_some_and(|at| at < taken), "{name}\n{s}"),
+        }
+    }
+}
+
+/// What she did comes before the plan, and the words at the end say so.
+#[test]
+fn a_planning_run_given_back_is_planned_on_top_of_it() {
+    let row = json!({"step": "plan", "takes_back": true});
+    let f = fern_listed("tk-plan-back", EDIT, json!({}), row);
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.shows("> Open Claude");
+    answer(&mut t, "\r");
+    t.shows("> Give it back");
+    answer(&mut t, "\r");
+    let s = t.shows("CoderHelm plans what is left");
+    picture(&s);
+    has(&s, &format!("Your work is on {BRANCH}."));
+    t.ends();
+}
+
+/// Claude gave it back with nothing changed: no branch was made, and none is
+/// named once Claude closes.
+#[test]
+fn a_planning_run_claude_gave_back_unchanged_names_no_branch() {
+    let does = r#"r="$HOME"/.coderhelm/state/handed/r1.json
+b=$(sed -n 's/.*"base_sha": "\([^"]*\)".*/\1/p' "$r")
+sed -e 's/"given": false/"given": true/' -e "s/\"sent\": \"\"/\"sent\": \"$b\"/" "$r" > "$HOME/r"
+cat "$HOME/r" > "$r"
+"#;
+    let row = json!({"step": "plan", "takes_back": true});
+    let f = fern_listed("tk-plan-inside", does, json!({}), row);
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    t.shows("> Open Claude");
+    answer(&mut t, "\r");
+    let s = t.ends();
+    has(&s, "FERN-128 is back with CoderHelm.");
+    has(&s, "CoderHelm goes on planning.");
+    assert!(!s.text().contains("Your work is on"), "{}", s.text());
+    let r = f.record();
+    assert_eq!(r["sent"], r["base_sha"], "{r}");
+    assert_ne!(r["sent"], "", "{r}");
+}
+
+/// Hers already, without a copy: leaving it doesn't put it back with
+/// CoderHelm, and nothing says that it does.
+#[test]
+fn a_planning_run_that_is_hers_without_a_copy_stays_hers() {
+    let row = json!({"step": "plan", "takes_back": true});
+    let f = fern_listed("tk-plan-hers", EDIT, json!({}), row);
+    let mut t = f.open(&["takeover", "FERN-128"]);
+    let s = t.shows("This run is yours already");
+    picture(&s);
+    has(&s, "> Open Claude");
+    assert!(!s.text().contains("Leave it planning"), "{}", s.text());
+    answer(&mut t, "\x1b[B");
+    has(&t.shows("> Not now"), "it stays yours");
+    answer(&mut t, "\r");
+    has(&t.ends(), "It stays yours.");
+    assert_eq!(f.took(), 0);
 }
 
 #[test]

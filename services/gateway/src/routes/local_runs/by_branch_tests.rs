@@ -1989,3 +1989,175 @@ async fn a_run_given_back_says_once_which_work_is_not_part_of_it() {
     let said = super::handed_tests::notes(&o.state, o.run).await;
     assert!(!said.concat().contains("waited for a word"), "{said:?}");
 }
+
+/// Priya's machine plans the run, and the offer named a branch for her work;
+/// she took it over.
+async fn planning(run: &'static str) -> Own {
+    let mut o = Own::coding(run).await;
+    set(&o.state, run, "local_round_kind", "plan").await;
+    set(&o.state, run, "local_branch", "").await;
+    o.branch = format!("shop-500-plan-{}", run.to_lowercase());
+    set(&o.state, run, given::PLAN_BRANCH, &o.branch).await;
+    let t = tables(&o.state);
+    let (mut w, _) = t.work_as_kept(TEAM, PRIYA, run).await.unwrap().unwrap();
+    w.kind = Some(RoundKind::Plan);
+    t.put_work(&w).await.unwrap();
+    let v = o.take().await;
+    assert_eq!(
+        (&v["push_to"], &v["no_push"]),
+        (&json!(o.branch), &Value::Null)
+    );
+    o
+}
+
+/// A run taken over while it was planned goes back with her commits on the
+/// branch the offer named, and on from there.
+#[tokio::test]
+async fn a_run_taken_over_while_planning_goes_back_with_its_work() {
+    let o = planning("BYB105").await;
+    let head = super::e2e::github().push(&o.branch, "", "Start on the note");
+    o.accepted(o.pushed(&head)).await;
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run[given::BRANCH], json!(o.branch), "{run}");
+    assert_eq!(run["status"], "running", "{run}");
+    assert_eq!(o.started(), 1);
+    // The answer was lost: the same again starts nothing new.
+    o.went_on().await;
+    o.accepted(o.pushed(&head)).await;
+    assert_eq!(o.started(), 1);
+}
+
+/// With nothing changed there is no such branch: the planning goes on. What
+/// was pushed there by hand is still gone on from.
+#[tokio::test]
+async fn an_unchanged_copy_of_a_run_that_was_planning_goes_back() {
+    for (run, by_hand) in [("BYB106", false), ("BYB107", true)] {
+        let o = planning(run).await;
+        if by_hand {
+            super::e2e::github().push(&o.branch, "", "Start on the note");
+        }
+        o.accepted(nothing()).await;
+        let item = run_item(&o.state, o.run).await;
+        let on = if by_hand { o.branch.as_str() } else { "" };
+        assert_eq!(item[given::BRANCH], json!(on), "{item}");
+        assert_eq!(o.started(), usize::from(by_hand));
+        let moves = |b: &&String| matches!(serde_json::from_str(b), Ok(WorkerMessage::LocalTick(m)) if matches!(m.tick, Tick::ToCloud { .. }));
+        let moved = o.f.store.sent().iter().filter(moves).count();
+        assert_eq!(moved, usize::from(!by_hand));
+    }
+}
+
+/// The ticket was closed while she had the run: nothing goes on with it, and
+/// she is told where her work is.
+#[tokio::test]
+async fn a_planning_run_closed_meanwhile_is_not_taken_back() {
+    let o = planning("BYB108").await;
+    let head = super::e2e::github().push(&o.branch, "", "Start on the note");
+    set(&o.state, o.run, "status", "closed").await;
+    let v = o.stays(o.pushed(&head), StatusCode::OK).await;
+    let why = v["notes"][0]["message"].as_str().unwrap();
+    assert!(why.contains("This run has ended"), "{why}");
+    assert!(why.contains("still in the copy"), "{why}");
+}
+
+/// Her machine is gone: the run stays hers, and another machine of hers goes
+/// on from what is on the branch.
+#[tokio::test]
+async fn a_planning_run_whose_machine_is_gone_goes_back_from_another() {
+    let o = planning("BYB109").await;
+    set(&o.state, o.run, "local_handed_device", &o.device).await;
+    let head = super::e2e::github().push(&o.branch, "", "Start on the note");
+    let (tok, _, _) = enrol(&o.state, "Priya's old laptop").await;
+    let t = tables(&o.state);
+    t.remove_device(TEAM, &o.device, "removed").await.unwrap();
+    let (s, v) = o.page().await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v.to_string().contains("another machine of yours"), "{v}");
+    let v = o.take_keeping(&tok).await;
+    assert_eq!(v["push_to"], json!(o.branch), "{v}");
+    let (s, v) = send(&o.state, &tok, o.run, o.pushed(&head)).await;
+    let want = (StatusCode::OK, &json!("accepted"));
+    assert_eq!((s, &v["verdict"]), want, "{v}");
+    let run = run_item(&o.state, o.run).await;
+    assert_eq!(run[given::BRANCH], json!(o.branch), "{run}");
+}
+
+/// Whether a run that is still planned takes changes back is said before she
+/// takes it over: to her terminal, and to its page.
+#[tokio::test]
+async fn a_planning_run_says_first_when_changes_cant_go_back() {
+    let o = Own::coding("BYB110").await;
+    let row = || async {
+        let which = super::steer::Which {
+            ids: Some(o.run.into()),
+            ..Default::default()
+        };
+        let asked = axum::extract::Query(which);
+        let rows = super::steer::team_runs(State(o.state.clone()), bearer(&o.tok), asked);
+        let (s, v) = read(rows.await).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v["runs"][0].clone()
+    };
+    let says = || async {
+        let row = row().await["no_push"].clone();
+        let priya = claims(PRIYA, "member", None);
+        let Ok(page) = super::dash::run_view(&o.state, &priya, TEAM, o.run).await else {
+            panic!("the run page reads");
+        };
+        let page = serde_json::to_value(page).unwrap();
+        assert_eq!(page["claude"]["no_push"], row, "{page}");
+        row
+    };
+    // Coding: nothing to say beforehand.
+    assert_eq!(says().await, Value::Null);
+    assert_eq!(row().await["takes_back"], Value::Null);
+    // Its plan waits for a machine: no round of the run's own yet.
+    set(&o.state, o.run, "plan_state", "waiting").await;
+    assert_eq!(row().await["no_push"]["code"], "planning");
+    set(&o.state, o.run, "plan_state", "running").await;
+    set(&o.state, o.run, "local_round_kind", "plan").await;
+    let v = says().await;
+    assert_eq!(v["code"], "planning", "{v}");
+    assert!(v["message"]
+        .as_str()
+        .unwrap()
+        .contains("can't take changes back"));
+    assert_eq!(row().await["takes_back"], Value::Null);
+    set(&o.state, o.run, given::PLAN_BRANCH, "shop-500-plan").await;
+    assert_eq!(says().await, Value::Null);
+    // A yes is said: a terminal doesn't guess it from a missing no.
+    assert_eq!(row().await["takes_back"], true);
+    set(&o.state, o.run, "run_repos", "larkspur/shop,larkspur/mail").await;
+    assert_eq!(says().await["code"], "several_repositories");
+    // The plan is there and the coding waits for a machine: that round isn't
+    // a plan, whatever the round before it was.
+    set(&o.state, o.run, "current_pass", "plan").await;
+    set(&o.state, o.run, "local_state", "offered").await;
+    set(&o.state, o.run, "plan_state", "done").await;
+    assert_eq!(says().await, Value::Null);
+    let r = row().await;
+    assert_eq!(
+        (&r["takes_back"], &r["step"]),
+        (&Value::Null, &json!("implement")),
+        "{r}"
+    );
+    // A plan that waits is still one: for a machine, for its person after it
+    // was interrupted, and for the machine again once they press Start.
+    for (plan, state) in [
+        ("waiting", "offered"),
+        ("running", "awaiting_start"),
+        ("running", "queued"),
+        ("running", "offered"),
+    ] {
+        set(&o.state, o.run, "plan_state", plan).await;
+        set(&o.state, o.run, "local_state", state).await;
+        assert_eq!(
+            says().await["code"],
+            "several_repositories",
+            "{plan} {state}"
+        );
+        assert_eq!(row().await["step"], "plan", "{plan} {state}");
+    }
+    set(&o.state, o.run, "local_state", "running").await;
+    assert_eq!(o.take().await["no_push"]["code"], "several_repositories");
+}

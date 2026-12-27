@@ -5503,11 +5503,26 @@ async fn with_priya(name: &str, run: &str, branch: &str, two: bool) -> (World, V
         t.put_blob(&key, &brief).await.unwrap();
     }
     w.setup().await;
+    taken_mid_round(&w, true).await;
+    let folder = w.home().join(".coderhelm/work").join(run);
+    let copies = if two {
+        vec![folder.join("checkout"), folder.join("payments")]
+    } else {
+        vec![folder]
+    };
+    (w, copies)
+}
+
+/// Her machine works the round, and she takes the run over while Claude does
+/// (with a file of its half written, or none).
+async fn taken_mid_round(w: &World, draft: bool) {
     std::fs::create_dir_all(w.out()).unwrap();
     std::fs::write(w.out().join("steer.mode"), "").unwrap();
-    std::fs::write(w.out().join("draft.mode"), "").unwrap();
+    if draft {
+        std::fs::write(w.out().join("draft.mode"), "").unwrap();
+    }
     let out = w.out();
-    let mut take = w.runner(&["takeover", run]);
+    let mut take = w.runner(&["takeover", &w.run_id]);
     let taker = tokio::task::spawn_blocking(move || {
         let until = Instant::now() + Duration::from_secs(120);
         while !out.join("waiting").exists() && Instant::now() < until {
@@ -5524,13 +5539,6 @@ async fn with_priya(name: &str, run: &str, branch: &str, two: bool) -> (World, V
         w.dump()
     );
     assert_eq!(w.opened(), "", "a window by itself");
-    let folder = w.home().join(".coderhelm/work").join(run);
-    let copies = if two {
-        vec![folder.join("checkout"), folder.join("payments")]
-    } else {
-        vec![folder]
-    };
-    (w, copies)
 }
 
 /// `coderhelm giveback` as Priya, whose own git signs in to GitHub: its
@@ -5663,6 +5671,61 @@ async fn a_run_given_back_goes_on_from_its_branch_and_no_step_loses_work() {
     assert!(copy.join("src/late.ts").is_file());
     let (went, said) = gives_back(&w, "").await;
     assert!(!went && said.contains("isn't with you"), "{said}");
+}
+
+/// Priya takes the run over while her machine plans it. The copy is one she
+/// can write, commit in and push from, and what she did there is on the
+/// branch the run goes on from. With nothing changed no branch is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_taken_over_while_planning_goes_back_with_her_commits() {
+    require_runner();
+    let bare = github().projects.join(format!("{REPO}.git"));
+    for (run, works) in [("run_654", true), ("run_655", false)] {
+        let w = World::new(&format!("backplan{works}"), run, Edit::PlanRound).await;
+        w.f.store
+            .set_worker_takes(&[common::local_runs::given::TAKES]);
+        w.seed_plan_round().await;
+        let branch = format!("coderhelm/shop-412-{run}");
+        let named = common::local_runs::given::PLAN_BRANCH;
+        set(&w.state, run, named, &branch).await;
+        set(&w.state, run, "base_branch", "main").await;
+        let ticket = Tables::blob_key(TEAM, run, 0, "ticket");
+        let t = w.tables();
+        t.put_blob(&ticket, &json!({"ticket_id": TICKET}))
+            .await
+            .unwrap();
+        w.setup().await;
+        taken_mid_round(&w, false).await;
+        assert_eq!(w.record().await.state, Some(LocalState::TakenOver));
+        let copy = w.home().join(".coderhelm/work").join(run);
+        assert_eq!(git(&copy, &["rev-parse", "HEAD"]), w.gh.base_sha);
+        if works {
+            std::fs::write(copy.join("src/note.ts"), "export const note = 1;\n").unwrap();
+            git(&copy, &["add", "src/note.ts"]);
+            git(&copy, &["commit", "-q", "-m", "My own commit"]);
+            std::fs::write(copy.join("PLAN.md"), "Then the form.\n").unwrap();
+        }
+        let (went, said) = gives_back(&w, "").await;
+        assert!(went, "{said}\n{}", w.dump());
+        assert_ne!(w.record().await.state, Some(LocalState::TakenOver));
+        let item = w.run_text(common::local_runs::given::BRANCH).await;
+        let name = format!("refs/heads/{branch}");
+        let there = git(&bare, &["for-each-ref", "--format=%(objectname)", &name]);
+        assert_eq!(went_on(&w), works, "{said}");
+        if !works {
+            assert_eq!((item.as_str(), there.as_str()), ("", ""), "{said}");
+            continue;
+        }
+        assert_eq!(item, branch, "{said}");
+        assert!(said.contains("plans what is left on top of it"), "{said}");
+        assert_eq!(there, git(&copy, &["rev-parse", "HEAD"]));
+        for (f, text) in [
+            ("src/note.ts", "export const note = 1;"),
+            ("PLAN.md", "Then the form."),
+        ] {
+            assert_eq!(git(&bare, &["show", &format!("{branch}:{f}")]), text);
+        }
+    }
 }
 
 /// A copy made from the run's branch, given back with nothing changed: it

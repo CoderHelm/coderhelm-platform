@@ -193,6 +193,8 @@ impl Git {
         self.pull
             .as_ref()
             .and_then(|p| self.commit_of(&p.branch))
+            // GitHub keeps it when the branch is deleted.
+            .or_else(|| self.refs.get("pull/1/head").cloned())
             .unwrap_or_default()
     }
 

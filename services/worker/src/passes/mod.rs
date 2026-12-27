@@ -1545,7 +1545,7 @@ pub mod infra_findings;
 pub mod infra_inventory;
 mod infra_repo;
 pub mod jira_comment;
-mod kept_work;
+pub(crate) mod kept_work;
 pub mod knowledge;
 pub mod knowledge_sync;
 pub mod learning_wait;
@@ -14031,6 +14031,54 @@ async fn resolve_run_branch(
             (branch, None)
         }
     }
+}
+
+/// A branch with nothing on it for a person who takes over a run that is
+/// still planned, and so starts from the base: the one the run would code on,
+/// or the next free name beside it. `None` when the run goes on somewhere
+/// else than on a branch it is given back with ([`kept_work::find`]).
+pub(crate) async fn unused_branch(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+) -> Option<String> {
+    let codes_on = read_checkpoint(state, &msg.team_id, run_id).await.ok()?;
+    if msg.attempt.is_some()
+        || common::security_fixes::is_ticket(&msg.ticket_id)
+        || codes_on.is_some_and(|(_, b, _)| !b.is_empty())
+    {
+        return None;
+    }
+    let conventions = load_git_conventions(state, &msg.team_id, &msg.ticket_id).await;
+    let (owner, name) = (&msg.repo_owner, &msg.repo_name);
+    let (branch, _) = resolve_run_branch(
+        github,
+        owner,
+        name,
+        &msg.ticket_id,
+        &conventions,
+        &ticket_tokens(msg),
+        "",
+        &msg.base_branch,
+        None,
+    )
+    .await;
+    if !github.ref_exists(owner, name, &branch).await.ok()? {
+        return Some(branch);
+    }
+    // An open pull request is where the run goes on.
+    let open = github.find_open_pr_for_branch(owner, name, &branch).await;
+    if open.ok()?.is_some() {
+        return None;
+    }
+    for n in 2..=crate::clients::github::MAX_ALTERNATE_BRANCH {
+        let next = format!("{branch}-{n}");
+        if !github.ref_exists(owner, name, &next).await.ok()? {
+            return Some(next);
+        }
+    }
+    None
 }
 
 /// Says once, on the run page and the ticket, that a teammate's branch was

@@ -41,6 +41,12 @@ pub const PUT_KEPT: &str = "put_kept";
 pub const KEPT_TOLD: &str = "local_kept_told";
 pub const KEPT_LEFT_OUT: &str = "local_kept_left_out";
 
+/// The branch a person's work goes on when they take the run over while it is
+/// planned, named with the offer: a new one, or the one whose commits the
+/// plan builds on. Empty when the run can't be given back that way. The
+/// round's own, so it says nothing of where the run codes.
+pub const PLAN_BRANCH: &str = "local_plan_branch";
+
 /// The worker's word, in its health answer's `takes`, that it goes on from
 /// a given-back branch.
 pub const TAKES: &str = "given_back";
