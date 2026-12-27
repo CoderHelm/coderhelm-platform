@@ -544,6 +544,7 @@ async fn answer_waiting_run(
         repo_name: name.to_string(),
         author: author.to_string(),
         comment: text.to_string(),
+        comment_id: id,
         context_hash: String::new(),
         action: Some(Box::new(WorkerMessage::Ticket(answer_run(
             team_id,

@@ -17248,17 +17248,34 @@ struct PlanLookup {
     previous_ticket_text: Option<String>,
 }
 
+/// The text kept at `key`. A read that fails is tried again: what is there
+/// isn't taken for gone.
 async fn read_s3_text(state: &WorkerState, key: &str) -> Option<String> {
-    let output = state
-        .s3
-        .get_object()
-        .bucket(&state.config.bucket_name)
-        .key(key)
-        .send()
-        .await
-        .ok()?;
-    let bytes = output.body.collect().await.ok()?;
-    String::from_utf8(bytes.to_vec()).ok()
+    for tries_left in (0..3).rev() {
+        let read = state.s3.get_object();
+        let read = read.bucket(&state.config.bucket_name).key(key).send().await;
+        let failed = match read {
+            Ok(there) => match there.body.collect().await {
+                Ok(bytes) => return String::from_utf8(bytes.to_vec()).ok(),
+                Err(e) => e.to_string(),
+            },
+            Err(e) => {
+                let status = e.raw_response().map(|r| r.status().as_u16());
+                if status == Some(403) {
+                    warn!(key, "A saved file is missing or not allowed");
+                }
+                if matches!(status, Some(403 | 404)) {
+                    return None;
+                }
+                aws_sdk_s3::error::DisplayErrorContext(&e).to_string()
+            }
+        };
+        warn!(key, tries_left, error = %failed, "A saved file couldn't be read");
+        if tries_left > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+    None
 }
 
 /// Load an existing plan from S3 if one was already generated for this ticket.
@@ -17592,25 +17609,11 @@ fn may_be_empty(name: &str) -> bool {
 async fn load_cached_plan_files(state: &WorkerState, prefix: &str) -> Option<plan::PlanResult> {
     let mut files = std::collections::HashMap::new();
     for name in &["proposal.md", "design.md", "tasks.md", "spec.md"] {
-        let key = format!("{prefix}/{name}");
-        match state
-            .s3
-            .get_object()
-            .bucket(&state.config.bucket_name)
-            .key(&key)
-            .send()
-            .await
-        {
-            Ok(output) => {
-                let bytes = output.body.collect().await.ok()?;
-                let text = String::from_utf8(bytes.to_vec()).ok()?;
-                if text.trim().is_empty() && !may_be_empty(name) {
-                    return None;
-                }
-                files.insert(*name, text);
-            }
-            Err(_) => return None,
+        let text = read_s3_text(state, &format!("{prefix}/{name}")).await?;
+        if text.trim().is_empty() && !may_be_empty(name) {
+            return None;
         }
+        files.insert(*name, text);
     }
 
     let tasks = files.remove("tasks.md").unwrap_or_default();

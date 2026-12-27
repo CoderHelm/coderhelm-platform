@@ -675,6 +675,20 @@ pub fn as_answer(c: &Comment) -> Answer {
     }
 }
 
+/// What a person wrote for the ticket's next plan somewhere else than on the
+/// ticket, as the planner reads it: like a comment there.
+pub fn told(id: &str, author: &str, text: &str, at: &str) -> Answer {
+    Answer {
+        question_id: id.to_string(),
+        question: COMMENT_QUESTION.to_string(),
+        answer: crate::truncate_str(text.trim(), crate::run_questions::MAX_ANSWER_CHARS)
+            .to_string(),
+        author: author.to_string(),
+        answered_at: at.to_string(),
+        ..Default::default()
+    }
+}
+
 /// What the round on the pull request is asked to do with the comments.
 pub fn round_body(comments: &[Comment]) -> String {
     let mut out = String::from(

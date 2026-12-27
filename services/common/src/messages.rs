@@ -505,6 +505,9 @@ pub struct JiraCommentMessage {
     pub repo_name: String,
     pub author: String,
     pub comment: String,
+    /// The tracker's id for the comment.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment_id: String,
     /// The ticket's content hash now.
     #[serde(default)]
     pub context_hash: String,

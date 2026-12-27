@@ -29,7 +29,9 @@
 use crate::agent::provider::ModelProvider;
 use crate::models::{JiraCommentMessage, TokenUsage, WorkerMessage};
 use crate::passes::attr_s;
+use crate::passes::comes_back::NotKept;
 use crate::WorkerState;
+use common::ticket_comments as tc;
 use common::ticket_state::{self, Intent, Note};
 use serde_json::json;
 use tracing::{info, warn};
@@ -542,10 +544,117 @@ async fn read_again_later(
     }
 }
 
+/// What the comment is for couldn't be read, or it couldn't be kept: the
+/// queue delivers it again.
+fn comes_again(why: String) -> NotKept {
+    NotKept::new(format!("a ticket comment wasn't handled ({why})"))
+}
+
+/// A comment that is sent again is read minutes later: it is for the
+/// ticket's newest run as that one is now, as a comment written now would
+/// be. `false` when that run reads it by itself.
+async fn as_written_now(
+    state: &WorkerState,
+    msg: &mut JiraCommentMessage,
+) -> Result<bool, NotKept> {
+    let Some(WorkerMessage::Ticket(start)) = msg.action.as_deref_mut() else {
+        return Ok(true);
+    };
+    let source = if matches!(start.source, crate::models::TicketSource::Github) {
+        tc::Source::Github
+    } else {
+        tc::Source::Jira
+    };
+    let repo = match source {
+        tc::Source::Github => format!("{}/{}", start.repo_owner, start.repo_name),
+        tc::Source::Jira => String::new(),
+    };
+    let ticket = (msg.team_id.as_str(), msg.ticket_id.as_str());
+    let table = &state.config.runs_table_name;
+    let newest = common::run_wake::newest_in(&state.dynamo, table, ticket, &repo).await;
+    let newest = newest.map_err(comes_again)?;
+    let Some(run) = newest else {
+        return Ok(true);
+    };
+    let field = |k: &str| {
+        let v = run.get(k).and_then(|v| v.as_s().ok());
+        v.cloned().unwrap_or_default()
+    };
+    msg.run_id = field("run_id");
+    msg.run_status = field("status");
+    let pr = run.get("pr_number").and_then(|v| v.as_n().ok());
+    msg.pr_number = pr.and_then(|n| n.parse().ok()).unwrap_or(0);
+    if let Some((owner, name)) = field("repo").split_once('/') {
+        (msg.repo_owner, msg.repo_name) = (owner.into(), name.into());
+    }
+    let status = msg.run_status.as_str();
+    let working = tc::run_working(status);
+    // One that was started again has a newer run on its way.
+    if working || status == common::run_status::RETRIED {
+        let comment = tc::Comment {
+            ticket_id: msg.ticket_id.clone(),
+            source,
+            comment_id: tc::comment_id(&msg.comment_id, &msg.author, &msg.comment),
+            author: msg.author.trim().to_string(),
+            text: common::truncate_str(msg.comment.trim(), tc::MAX_TEXT_CHARS).to_string(),
+            at: chrono::Utc::now().to_rfc3339(),
+            run_id: if working {
+                msg.run_id.clone()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        };
+        let store = tc::Dynamo {
+            client: &state.dynamo,
+            table: &state.config.settings_table_name,
+        };
+        let new = tc::Store::record(&store, &msg.team_id, &comment).await;
+        let new = new.map_err(comes_again)?;
+        if working && new {
+            let note = tc::received_note(&comment, tc::Ack::None);
+            super::add_progress_note(state, &msg.team_id, &msg.run_id, &note).await;
+        }
+        if working {
+            super::ticket_comments::on_comment(state, msg).await;
+        }
+        info!(ticket_id = %msg.ticket_id, run_id = %msg.run_id, "The comment is kept for the run that goes on");
+        return Ok(false);
+    }
+    let pr_open = msg.pr_number > 0
+        && matches!(status, "completed" | "success")
+        && !matches!(field("pr_outcome").as_str(), "closed" | "merged");
+    if pr_open {
+        let round = crate::models::FeedbackMessage {
+            team_id: msg.team_id.clone(),
+            installation_id: msg.installation_id,
+            run_id: msg.run_id.clone(),
+            repo_owner: msg.repo_owner.clone(),
+            repo_name: msg.repo_name.clone(),
+            pr_number: msg.pr_number,
+            review_body: format!("Comment on the ticket by {}: {}", msg.author, msg.comment),
+            ..Default::default()
+        };
+        msg.action = Some(Box::new(WorkerMessage::Feedback(round)));
+        return Ok(true);
+    }
+    let (resumes, waiting_for) = common::run_wake::comment_wakes(&run);
+    start.resume_from = if resumes {
+        common::run_wake::resumed_from(&run)
+    } else {
+        None
+    };
+    (msg.resumes, msg.waiting_for) = (Some(resumes), waiting_for);
+    Ok(true)
+}
+
 pub async fn run(
     state: &WorkerState,
     mut msg: JiraCommentMessage,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if msg.model_retries > 0 && !as_written_now(state, &mut msg).await? {
+        return Ok(());
+    }
     // Comments kept while a run worked on the ticket (see
     // `ticket_comments`) are read first: a request to stop ends the run
     // now, and what a run that has ended never read is acted on here.
@@ -562,7 +671,8 @@ pub async fn run(
     .await?;
     let mut usage = TokenUsage::default();
     let kind = action_kind(msg.action.as_deref());
-    let plan_waits = kind == ActionKind::Run && waits_for_plan_yes(state, &msg).await?;
+    let plan_waits =
+        kind == ActionKind::Run && waits_for_plan_yes(state, &msg).await.map_err(comes_again)?;
     let as_it_came = serde_json::to_value(&msg)?;
     if plan_waits {
         msg.waiting_for = PLAN_WAITS.to_string();

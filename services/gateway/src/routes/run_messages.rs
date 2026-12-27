@@ -443,7 +443,11 @@ pub async fn say(
                 &person.name,
             )
             .await?;
-            "CoderHelm goes on in a new run with it, from where this one stopped.".to_string()
+            if super::run_wake::waits_for_plan_yes(&item) {
+                "CoderHelm plans again in a new run, with what you wrote.".to_string()
+            } else {
+                "CoderHelm goes on in a new run with it, from where this one stopped.".to_string()
+            }
         }
     };
     info!(
@@ -655,12 +659,20 @@ async fn retry(
         .await
         .map_err(|code| refuse(code, "Where the run goes on couldn't be decided."))?;
     let error = format!("{} {}", s(item, "error_message"), s(item, "error"));
-    if common::run_status::retry_resumes_stop(
-        &s(item, "current_pass"),
-        &s(item, common::run_recovery::FIELD_ERROR_KIND),
-        &error,
-    ) {
+    // A plan that waits for a yes is final: the message is for a new one.
+    let same_plan = !super::run_wake::waits_for_plan_yes(item)
+        && common::run_status::retry_resumes_stop(
+            &s(item, "current_pass"),
+            &s(item, common::run_recovery::FIELD_ERROR_KIND),
+            &error,
+        );
+    if same_plan {
         ticket.resume_from = Some(run_id.to_string());
+    } else {
+        // The run plans again, and its planner reads the message.
+        let id = format!("run-message-{}", message.id);
+        let told = common::ticket_comments::told(&id, by, &message.text, &message.at);
+        ticket.answers.push(told);
     }
     if status == common::run_status::MERGED {
         ticket.after_merge = true;
