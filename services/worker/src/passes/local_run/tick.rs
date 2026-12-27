@@ -295,7 +295,12 @@ async fn given_back(
         // A fix round goes on from its pull request's branch by itself.
         // Work that was finished on that branch before is not coded again,
         // but everything after the coding runs on what is there now.
-        if !is_fix(rec.kind) {
+        if rec.kind == RoundKind::Plan {
+            // Nothing is planned yet, and the plan builds on their commits.
+            use crate::passes::kept_work::{FIELD, HEAD};
+            let kept = [(FIELD, s(branch)), (HEAD, s(""))];
+            t.set_run(team, run_id, &kept).await?;
+        } else if !is_fix(rec.kind) {
             use crate::passes::steps;
             let done = crate::passes::load_checkpoint(state, team, run_id)
                 .await
@@ -332,6 +337,11 @@ async fn given_back(
                     warn!(run_id, error = %e, "Local runs: the given-back round wasn't sent");
                     stopped(NOT_SENT)
                 }
+            }
+        } else if rec.kind == RoundKind::Plan {
+            match super::plan_here::after_round(state, t, team, run_id, rec, why).await {
+                Ok(()) => Went::On,
+                Err(why) => Went::Stopped(why),
             }
         } else if let Err(e) = t.set_run(team, run_id, &[("local_trust", s(""))]).await {
             // It moved before, so no move sets aside what the machine
@@ -696,9 +706,15 @@ async fn go_on(state: &WorkerState, t: &Tables, mv: Moving<'_>) -> Went {
         // A plan round: the run goes on from the machine's plan, or the
         // cloud plans it (`plan_here`).
         RoundKind::Plan => {
-            super::plan_here::after_round(state, t, team, run_id, rec, mv.reason).await;
-            super::fix_route::release_or_later(state, team, run_id, rec.round).await;
-            Went::On
+            let went = super::plan_here::after_round(state, t, team, run_id, rec, mv.reason).await;
+            // Its given-back start comes again, and what waited after it.
+            if went.is_ok() || rec.given_branch.is_empty() {
+                super::fix_route::release_or_later(state, team, run_id, rec.round).await;
+            }
+            match went {
+                Ok(()) => Went::On,
+                Err(why) => Went::Stopped(why),
+            }
         }
         // It sends what waited for the round itself.
         k if is_fix(k) => match super::fix_route::to_cloud(state, team, run_id, mv.reason).await {

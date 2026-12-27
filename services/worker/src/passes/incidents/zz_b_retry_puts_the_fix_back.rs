@@ -988,7 +988,9 @@ impl Shop {
             self.taken = self.aws.store.sent().len();
             let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
             let why = RouteReason::AssigneeRunner;
-            after_round(&self.state, &t, TEAM, &self.run, &rec, why).await;
+            after_round(&self.state, &t, TEAM, &self.run, &rec, why)
+                .await
+                .unwrap();
             self.go_on(1).await;
             if self.brief(1).await.is_some() {
                 return;

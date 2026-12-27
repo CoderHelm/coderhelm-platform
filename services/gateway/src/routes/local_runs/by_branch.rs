@@ -257,6 +257,51 @@ pub(super) async fn page_says(
     }
 }
 
+/// Whether a run that is still planned takes changes back, or why not, from
+/// its record alone: said before the person takes it over. `None` when it
+/// isn't being planned.
+pub(super) fn says_first(rec: &RunRecord, item: &Item) -> Option<Result<(), NoPush>> {
+    let planned = plan_open(item) || (rec.kind == RoundKind::Plan && !waits(rec));
+    planned.then(|| plan_says(item).map_or(Ok(()), Err))
+}
+
+/// Whether the run's round waits for a machine to claim it. The run's kind of
+/// round is still the one before it: only the plan's state says whether a
+/// plan or the code waits.
+fn waits(rec: &RunRecord) -> bool {
+    use LocalState::{AwaitingStart, Offered, Queued, WaitingForMachine};
+    let unclaimed = [Queued, AwaitingStart, Offered, WaitingForMachine];
+    rec.state.is_some_and(|s| unclaimed.contains(&s))
+}
+
+/// The plan waits for a machine, or one had it: a plan that was interrupted
+/// waits for its person, and once more for the machine, as "running".
+fn plan_open(item: &Item) -> bool {
+    ["waiting", "running"].contains(&text(item, "plan_state"))
+}
+
+/// The plan is there and a coding round waits for a machine.
+pub(super) fn code_waits(rec: &RunRecord, item: &Item) -> bool {
+    waits(rec) && !plan_open(item)
+}
+
+fn plan_says(item: &Item) -> Option<NoPush> {
+    if text(item, "run_repos").contains(',') {
+        return Some(several_repositories());
+    }
+    let why = "This run is still being planned, and CoderHelm can't take changes back for it.";
+    text(item, given::PLAN_BRANCH)
+        .is_empty()
+        .then(|| none("planning", why))
+}
+
+/// One branch says nothing of the others.
+fn several_repositories() -> NoPush {
+    let why =
+        "This run changes several repositories, and CoderHelm can only take back a run in one.";
+    none("several_repositories", why)
+}
+
 /// The one branch the run's work is on, or goes on first.
 pub(super) async fn branch_of(
     t: &Tables,
@@ -265,26 +310,21 @@ pub(super) async fn branch_of(
     item: &Item,
 ) -> Result<Branch, String> {
     let run = &rec.run_id;
-    // One branch says nothing of the others.
-    let several_repositories = || {
-        let why =
-            "This run changes several repositories, and CoderHelm can only take back a run in one.";
-        Ok(Err(none("several_repositories", why)))
-    };
+    if rec.kind == RoundKind::Plan {
+        if let Some(why) = plan_says(item) {
+            return Ok(Err(why));
+        }
+    }
     if text(item, "run_repos").contains(',') {
-        return several_repositories();
+        return Ok(Err(several_repositories()));
     }
     if rec.round > 0 {
         let key = Tables::blob_key(team, run, rec.round, "brief");
         if t.blob::<Brief>(&key).await?.is_some_and(|b| several(&b)) {
-            return several_repositories();
+            return Ok(Err(several_repositories()));
         }
     }
     let branch = match rec.kind {
-        RoundKind::Plan => {
-            let why = "This run was still planning, so it has no branch yet.";
-            return Ok(Err(none("planning", why)));
-        }
         RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix | RoundKind::Conflict => {
             text(item, "local_pr_branch")
         }
@@ -292,6 +332,7 @@ pub(super) async fn branch_of(
             // The cloud goes on from the run's ticket.
             let key = Tables::blob_key(team, run, 0, "ticket");
             match t.blob::<serde_json::Value>(&key).await? {
+                Some(_) if rec.kind == RoundKind::Plan => text(item, given::PLAN_BRANCH),
                 Some(_) => text(item, "local_branch"),
                 None => {
                     let why = "CoderHelm no longer has the ticket this run started from, so it can't go on with it.";

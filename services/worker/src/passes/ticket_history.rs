@@ -46,8 +46,10 @@ pub struct PriorRun {
     /// A person asked for the run after the ticket's pull request merged
     /// (`common::merged_ticket`).
     pub after_merge: bool,
-    /// The branch the run worked on, as its record names it.
-    pub branch: String,
+    /// The branches its work may be on, as its record names them: the one it
+    /// worked on, the one a person gave it back with, and, once a person had
+    /// it, the one its plan named for them.
+    pub branches: Vec<String>,
     /// A person has the run now: they took it over.
     pub with_person: bool,
     /// A person had the run at some time: they took it over.
@@ -761,9 +763,20 @@ fn prior_run(item: &Item) -> PriorRun {
             .and_then(|v| v.as_bool().ok())
             .copied()
             .unwrap_or(false),
-        branch: match s(item, super::kept_work::FIELD) {
-            b if b.is_empty() || b == super::kept_work::NOTHING => s(item, "local_branch"),
-            b => b,
+        branches: {
+            use common::local_runs::given;
+            let kept = super::kept_work::FIELD;
+            let mut fields = vec![kept, "local_branch", given::BRANCH];
+            // Every plan a machine is offered names one. When nobody took it
+            // over that is a free name, and work there is somebody else's.
+            if !s(item, "local_taken_over_by").is_empty() {
+                fields.push(given::PLAN_BRANCH);
+            }
+            fields
+                .iter()
+                .map(|k| s(item, k))
+                .filter(|b| !b.is_empty() && b != super::kept_work::NOTHING)
+                .collect()
         },
         with_person: common::local_runs::store::person_of(item).is_some(),
         had_person: !s(item, "local_taken_over_by").is_empty(),

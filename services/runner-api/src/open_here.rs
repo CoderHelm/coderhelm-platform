@@ -196,8 +196,8 @@ pub struct ClaudeHere {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub back_again: bool,
     pub give_back: GiveBackWay,
-    /// It has no plan yet, so code written now can't go back. The page asks
-    /// before it takes such a run over.
+    /// It has no plan yet. The page asks before it takes such a run over, and
+    /// says there when changes can't go back (`no_push`).
     #[serde(default)]
     pub planning: bool,
     /// Why it can't go back by its branch, when the server can say.
