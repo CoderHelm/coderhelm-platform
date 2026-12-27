@@ -3212,6 +3212,62 @@ fn work_that_did_not_land_is_there_when_the_move_is_tried_again() {
     });
 }
 
+/// Somebody sends the run to the cloud, and a machine takes it before the
+/// move: the page says who has it. A move nobody asked for says nothing.
+#[test]
+fn a_move_to_the_cloud_that_came_too_late_says_who_has_the_run() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let look = r.sleeps_over_the_checks().await;
+        let common::local_runs::Tick::Check { epoch } = look.tick else {
+            panic!("{look:?}")
+        };
+        let until = chrono::Utc::now().timestamp() + 120;
+        let on = [
+            ("lease_until", num(until)),
+            ("runner_machine", text("Ana's MacBook")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &on).await.unwrap();
+        let said = |r: &Replay| r.row()["progress_notes"].to_string();
+        let before = said(&r);
+        tick::run(&r.state, r.moves_at(epoch - 1)).await.unwrap();
+        assert_eq!(said(&r), before);
+        let asked = common::local_runs::TickMessage {
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::OverrideCloud.as_str().into(),
+                epoch: Some(epoch - 1),
+            },
+            ..look.clone()
+        };
+        tick::run(&r.state, asked).await.unwrap();
+        assert_eq!(r.row()["executor"], json!("local"), "{}", r.whole_story());
+        let now = said(&r);
+        assert!(
+            now.contains("Ana's MacBook had just started on it"),
+            "{now}"
+        );
+        assert!(now.contains("Send it to the cloud again"), "{now}");
+    });
+}
+
+/// A machine that went quiet: the run says when the cloud takes it, and
+/// counts as alive until then.
+#[test]
+fn a_quiet_machines_run_says_when_the_cloud_takes_it() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let look = r.sleeps_over_the_checks().await;
+        let lease = chrono::Utc::now().timestamp() - 5;
+        let on = [("lease_until", num(lease)), ("local_fallback_at", num(0))];
+        r.tables().set_run(TEAM, &r.run, &on).await.unwrap();
+        tick::run(&r.state, look).await.unwrap();
+        let at = r.row()["local_fallback_at"].as_i64().unwrap();
+        assert!(at > lease, "{at} {}", r.whole_story());
+    });
+}
+
 /// A look at a run that can't be read now comes again as it was, by the
 /// queue it came from when no other takes it.
 #[test]
@@ -3337,6 +3393,10 @@ fn a_run_taken_over_while_its_round_is_offered_has_its_branch() {
         assert!(!kept.contains("Say it shorter."), "{kept}");
         assert_eq!(reviews_sent(&r, r.taken), Vec::<u64>::new());
     });
+}
+
+fn num(v: i64) -> aws_sdk_dynamodb::types::AttributeValue {
+    aws_sdk_dynamodb::types::AttributeValue::N(v.to_string())
 }
 
 fn text(v: &str) -> aws_sdk_dynamodb::types::AttributeValue {

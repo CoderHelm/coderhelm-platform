@@ -1063,37 +1063,83 @@ fn about_access(q: &str) -> bool {
 }
 
 /// The run waits for the AWS access its question asks for, as a cloud run
-/// does (`needs_input`, missing access, through the one status gate), only
-/// while this machine still holds its lease: the access page's check and
-/// the worker's sweep start it again once the account grants it.
+/// does (`needs_input`, missing access): the access page's check and the
+/// worker's sweep start it again once the account grants it.
 async fn wait_for_grant(
     state: &AppState,
     c: &RunClaims,
     g: &common::aws_access::Grant,
 ) -> Result<(), String> {
-    use common::run_wait::{NeedsInput, WaitingOn};
     let question = g.question();
-    let wait = WaitingOn::fixed(
+    let wait = common::run_wait::WaitingOn::fixed(
         "Grant CoderHelm's AWS read",
         &question,
         &format!("/runs/detail/?id={}", c.run),
     );
     let why = common::handback::HandBack::aws_access(&question);
+    let held = (local_holder(&c.device), c.epoch);
+    needs_person(state, &c.team_id, &c.run, held, &wait, &why).await
+}
+
+/// The run `rec`, whose round ends on its question ([`ask`]), waits for the
+/// answer as a cloud run does. Nothing to do when it waits already.
+pub(super) async fn wait_for_answer(
+    state: &AppState,
+    c: &super::runner::Caller,
+    rec: &RunRecord,
+) -> Result<(), String> {
+    use common::handback::{HandBack, HumanOnly};
+    if rec.status == common::run_status::NEEDS_INPUT {
+        return Ok(());
+    }
+    let team = &c.device.team_id;
+    let item = super::dash::run_item(state, team, &rec.run_id)
+        .await
+        .map_err(|_| "the run's question couldn't be read".to_string())?;
+    let text = |k: &str| item.get(k).and_then(|v| v.as_s().ok()).map(String::as_str);
+    let asked: common::run_questions::Asked = text(common::run_questions::FIELD_QUESTIONS)
+        .and_then(|q| serde_json::from_str(q).ok())
+        .unwrap_or_default();
+    let page = format!("/runs/detail/?id={}", rec.run_id);
+    let wait = common::run_wait::WaitingOn::answer_or(
+        &asked.questions,
+        Some(&page),
+        common::run_wait::WaitingOn::fixed("Look at the run's page", "", &page),
+    );
+    let kind = text("local_handback").and_then(HumanOnly::from_code);
+    let kind = kind.unwrap_or(HumanOnly::AmbiguousTicket);
+    let need = asked.questions.first().map_or("", |q| q.question.as_str());
+    let why = HandBack::new(kind, need).unwrap_or_else(|| HandBack::of(kind));
+    let held = (c.holder(), rec.lease.epoch);
+    needs_person(state, team, &rec.run_id, held, &wait, &why).await
+}
+
+/// Writes that the run waits for a person, through the one status gate, only
+/// while the machine that asks still holds its lease (`held`: holder, epoch).
+async fn needs_person(
+    state: &AppState,
+    team: &str,
+    run: &str,
+    held: (String, u64),
+    wait: &common::run_wait::WaitingOn,
+    why: &common::handback::HandBack,
+) -> Result<(), String> {
+    use common::run_wait::NeedsInput;
     // The lease fence (`lease::FENCE_CONDITION`), written out so the status
     // gate's check reads every value the expressions use.
     state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
-        .key("team_id", AttributeValue::S(c.team_id.clone()))
-        .key("run_id", AttributeValue::S(c.run.clone()))
+        .key("team_id", AttributeValue::S(team.to_string()))
+        .key("run_id", AttributeValue::S(run.to_string()))
         .update_expression("SET #s = :s, status_run_id = :sri, waiting_on = :wo, updated_at = :t")
         .condition_expression("lease_epoch = :lease_e AND lease_holder = :lease_h")
         .expression_attribute_names("#s", "status")
         .expression_attribute_values(":t", AttributeValue::S(chrono::Utc::now().to_rfc3339()))
-        .expression_attribute_values(":lease_e", AttributeValue::N(c.epoch.to_string()))
-        .expression_attribute_values(":lease_h", AttributeValue::S(local_holder(&c.device)))
-        .needs_input(&c.run, &wait, &why)
+        .expression_attribute_values(":lease_e", AttributeValue::N(held.1.to_string()))
+        .expression_attribute_values(":lease_h", AttributeValue::S(held.0))
+        .needs_input(run, wait, why)
         .send()
         .await
         .map(|_| ())

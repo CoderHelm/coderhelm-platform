@@ -110,35 +110,124 @@ pub fn taken_in(status: &str) -> &'static str {
     }
 }
 
-/// How long after its time is up a wait for a machine still counts: the
-/// move to the cloud is on its way.
+/// How long after its time is up a wait still counts: the move to the cloud
+/// is on its way.
 const LATE_MOVE_SECS: i64 = 10 * 60;
 
-/// Whether the run `item` waits for a machine to start on it, and the time
-/// it may wait isn't over.
-pub fn waits_for_machine(item: &HashMap<String, AttributeValue>, now: i64) -> bool {
-    waits_until(item) > now
+/// How long a run waits for a person when nothing moves it on before
+/// (`LOCAL_PERSON_WAIT_HOURS` in `lambda/stuck-run-cleanup`, which ends it).
+pub const PERSON_WAIT_SECS: i64 = 72 * 3600;
+
+/// The field of [`RunRecord::wait_ended`].
+pub const WAIT_ENDED: &str = "local_wait_ended";
+
+/// What a run on a person's machine waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// A machine that takes it.
+    Machine,
+    /// The person's Claude plan to reset.
+    PlanReset,
+    /// The person to start it, also after they interrupted it.
+    Start,
+    /// The person, in the session they interrupted.
+    Interrupted,
+    /// The person to keep or drop files.
+    Files,
 }
 
-/// Until when the run `item` counts as waiting for a machine to start on it
-/// (Unix seconds). 0 for one that doesn't wait for one.
-pub fn waits_until(item: &HashMap<String, AttributeValue>) -> i64 {
+impl Wait {
+    fn of(state: &str) -> Option<Wait> {
+        use LocalState as L;
+        let of = [
+            (L::Queued, Wait::Machine),
+            (L::Offered, Wait::Machine),
+            (L::WaitingForMachine, Wait::Machine),
+            (L::Limit, Wait::PlanReset),
+            (L::AwaitingStart, Wait::Start),
+            (L::Interrupted, Wait::Interrupted),
+            (L::HeldFiles, Wait::Files),
+        ];
+        of.into_iter()
+            .find(|(s, _)| state == state_str(*s))
+            .map(|(_, w)| w)
+    }
+
+    /// As a sentence.
+    pub fn said(self) -> &'static str {
+        match self {
+            Wait::Machine => "It waits for a machine.",
+            Wait::PlanReset => "It waits for its person's Claude plan to reset.",
+            Wait::Start => "It waits for its person to start it.",
+            Wait::Interrupted => "Its person interrupted it, and it waits for them.",
+            Wait::Files => "It waits for its person to keep or drop files.",
+        }
+    }
+}
+
+/// What the run `item` waits for, while the time it may wait isn't over.
+pub fn waits_for(item: &Item, now: i64) -> Option<Wait> {
+    Wait::of(&gs(item, "local_state")).filter(|_| waits_until(item) > now)
+}
+
+/// Until when the run `item` counts as alive though nothing changes on it
+/// (Unix seconds): it waits, or a machine works on it. 0 for any other run.
+///
+/// Each wait ends: at its time the worker moves the run to the cloud
+/// (`LocalTick`), and one without a time is ended by the stuck-run sweep.
+pub fn waits_until(item: &Item) -> i64 {
+    use LocalState as L;
     let state = gs(item, "local_state");
-    let waits = [
-        LocalState::Queued,
-        LocalState::AwaitingStart,
-        LocalState::Offered,
-        LocalState::WaitingForMachine,
+    let is = |of: &[L]| of.iter().any(|s| state == state_str(*s));
+    let to_cloud = gn(item, "local_fallback_at");
+    let person = || {
+        chrono::DateTime::parse_from_rfc3339(&gs(item, "updated_at"))
+            .map_or(0, |t| t.timestamp() + PERSON_WAIT_SECS)
+    };
+    if is(&[
+        L::Queued,
+        L::Offered,
+        L::WaitingForMachine,
+        L::AwaitingStart,
+        L::Limit,
+    ]) {
+        return match to_cloud {
+            0 => person(),
+            at => at + LATE_MOVE_SECS,
+        };
+    }
+    // A machine holds these while it is there. Once it is quiet, the worker
+    // writes down when the cloud takes the run.
+    let leased = [
+        L::Running,
+        L::Uploading,
+        L::Checking,
+        L::Interrupted,
+        L::NeedsAnswer,
+        L::HeldFiles,
     ];
-    match waits.iter().any(|s| state == state_str(*s)) {
-        true => gn(item, "local_fallback_at") + LATE_MOVE_SECS,
-        false => 0,
+    if is(&leased) {
+        return match gn(item, "lease_until") {
+            0 if is(&[L::HeldFiles]) => person(),
+            0 => 0,
+            lease => lease.max(to_cloud) + LATE_MOVE_SECS,
+        };
+    }
+    0
+}
+
+/// How long the team waits for a machine that went quiet before the cloud
+/// takes its run, in seconds.
+pub fn lapse_wait_secs(p: &runner_api::policy::LocalRunsPolicy) -> i64 {
+    match p.wait_minutes() {
+        Some(m) => i64::from(m) * 60,
+        None => i64::from(p.max_hold_hours.max(1)) * 3600,
     }
 }
 
 /// Hours since the run `item` last changed, to tell a run that died from one
-/// that works. One that waits for its machine isn't idle: nothing changes on
-/// it until the machine is there.
+/// that works. One that waits, or that a machine works on, isn't idle
+/// ([`waits_until`]).
 pub fn idle_hours(
     item: &HashMap<String, AttributeValue>,
     now: chrono::DateTime<chrono::Utc>,
@@ -146,8 +235,8 @@ pub fn idle_hours(
     idle_since(&gs(item, "updated_at"), waits_until(item), now)
 }
 
-/// [`idle_hours`] of a run that changed at `updated_at` and waits for a
-/// machine until `waits_until`.
+/// [`idle_hours`] of a run that changed at `updated_at` and counts as alive
+/// until `waits_until`.
 pub fn idle_since(updated_at: &str, waits_until: i64, now: chrono::DateTime<chrono::Utc>) -> i64 {
     if waits_until > now.timestamp() {
         return 0;
@@ -2055,6 +2144,9 @@ pub struct RunRecord {
     pub person_name: String,
     pub machine_name: String,
     pub fallback_at: i64,
+    /// The stuck-run sweep ended it because nobody did what it waited for
+    /// (`local_wait_ended`): Retry goes on with it.
+    pub wait_ended: bool,
     pub resets_at: String,
     /// How the last round ended on the machine (`local_end_code`, the
     /// runner's stable code, as `R-CLAUDE-SIGNED-OUT`), for the run page.
@@ -2134,6 +2226,16 @@ pub struct RunRecord {
 }
 
 impl RunRecord {
+    /// Whether it waits to be started again while CoderHelm has the work its
+    /// machine sent before, which only the cloud goes on from. A round on an
+    /// open pull request starts from that in both places.
+    pub fn work_waits(&self) -> bool {
+        use RoundKind::{CiFix, Conflict, HumanReview, ReviewFix};
+        self.state == Some(LocalState::AwaitingStart)
+            && !self.checkpoint.is_empty()
+            && !matches!(self.kind, ReviewFix | HumanReview | CiFix | Conflict)
+    }
+
     /// "Team work": Security fix for ..., routed by ...", for team work.
     pub fn team_line(&self) -> Option<String> {
         self.team_kind
@@ -2184,6 +2286,7 @@ impl RunRecord {
             person_name: gs(i, "runner_person_name"),
             machine_name: gs(i, "runner_machine"),
             fallback_at: gn(i, "local_fallback_at"),
+            wait_ended: !gs(i, WAIT_ENDED).is_empty(),
             resets_at: gs(i, "local_resets_at"),
             end_code: gs(i, "local_end_code"),
             trust: gs(i, "local_trust"),
@@ -2288,16 +2391,17 @@ mod settings_read {
 }
 
 #[cfg(test)]
-mod run_repo_read {
+mod run_rows {
     use super::*;
+
+    fn row(f: &[(&str, &str)]) -> Item {
+        f.iter()
+            .map(|(k, v)| (k.to_string(), AttributeValue::S(v.to_string())))
+            .collect()
+    }
 
     #[test]
     fn a_run_works_in_the_repository_it_is_in_now() {
-        let row = |f: &[(&str, &str)]| -> Item {
-            f.iter()
-                .map(|(k, v)| (k.to_string(), AttributeValue::S(v.to_string())))
-                .collect()
-        };
         // CoderHelm chose it: the ticket named none.
         let chosen = row(&[
             ("repo", "fernway/shop"),
@@ -2318,5 +2422,70 @@ mod run_repo_read {
         ]);
         assert_eq!(RunRecord::from_item(&plain).repo, "fernway/shop");
         assert_eq!(RunRecord::from_item(&row(&[])).repo, "");
+    }
+
+    /// A run that waits, or that a machine works on, holds its ticket until
+    /// its time is up, and never for good.
+    #[test]
+    fn a_run_that_waits_is_alive_until_its_time_is_up() {
+        let at: chrono::DateTime<chrono::Utc> = "2026-12-22T09:00:00Z".parse().unwrap();
+        let began = at.timestamp();
+        let person = PERSON_WAIT_SECS / 3600;
+        for (state, to_cloud, lease, hours, waits) in [
+            ("waiting_for_machine", 5, 0, 5, Some(Wait::Machine)),
+            ("offered", 0, 0, person, Some(Wait::Machine)),
+            ("limit", 9, 0, 9, Some(Wait::PlanReset)),
+            // Interrupted, and its session is gone.
+            ("awaiting_start", 0, 0, person, Some(Wait::Start)),
+            // Interrupted, and its session is there, or was until the cloud's
+            // time.
+            ("interrupted", 1, 6, 6, Some(Wait::Interrupted)),
+            ("interrupted", 22, 6, 22, Some(Wait::Interrupted)),
+            ("held_files", 1, 0, person, Some(Wait::Files)),
+            ("running", 1, 6, 6, None),
+        ] {
+            let mut i = row(&[
+                ("updated_at", "2026-12-22T09:00:00Z"),
+                ("local_state", state),
+            ]);
+            for (k, h) in [("local_fallback_at", to_cloud), ("lease_until", lease)] {
+                let v = if h == 0 { 0 } else { began + h * 3600 };
+                i.insert(k.into(), n(v));
+            }
+            let then = |m: i64| at + chrono::Duration::minutes(hours * 60 + m);
+            assert_eq!(idle_hours(&i, then(-1)), 0, "{state} {hours}");
+            assert_eq!(waits_for(&i, then(-1).timestamp()), waits, "{state}");
+            assert_eq!(idle_hours(&i, then(11)), hours, "{state} {hours}: it ends");
+            assert_eq!(waits_for(&i, then(11).timestamp()), None, "{state}");
+        }
+        // Nobody has it: only what it did itself counts.
+        for state in ["running", "checking", "pushed", "moved_to_cloud", ""] {
+            assert_eq!(waits_until(&row(&[("local_state", state)])), 0, "{state}");
+        }
+    }
+
+    /// The sweep ends what waits for a person, after the same time.
+    #[test]
+    fn the_sweep_waits_for_a_person_as_long() {
+        let sweep = include_str!("../../../../lambda/stuck-run-cleanup/handler.py");
+        let hours = PERSON_WAIT_SECS / 3600;
+        let line = format!("LOCAL_PERSON_WAIT_HOURS = {hours}\n");
+        assert!(sweep.contains(&line), "{line}");
+        let field = format!("WAIT_ENDED_FIELD = \"{WAIT_ENDED}\"\n");
+        assert!(sweep.contains(&field), "{field}");
+    }
+
+    /// What it ends so stays ended until its person says go on: the sweep of
+    /// failed runs takes the words for no error it gets past by itself.
+    #[test]
+    fn a_wait_that_ended_is_not_resumed_by_itself() {
+        for said in [
+            "This run waited 3 days for someone to start it again on its machine or in the cloud, and nobody did. Nothing was removed: the work it sent from the machine is kept, and Retry goes on from it in CoderHelm's cloud.",
+            "This run waited 3 days for someone to keep or drop its files, and nobody did. Nothing was removed: its work is kept, and Retry asks about the files again.",
+            "This run waited 3 days for someone to start it again on its machine or in the cloud, and nobody did. It had sent no work from the machine yet, and Retry goes on in CoderHelm's cloud.",
+        ] {
+            let kind = crate::run_recovery::classify(said).kind;
+            assert!(!kind.resumable(), "{kind:?}: {said}");
+        }
     }
 }

@@ -1488,6 +1488,36 @@ fn a_move_to_the_cloud_that_stopped_goes_on() {
     });
 }
 
+/// An interrupted run nobody started again ended, and its person pressed
+/// Retry (`retry_wait` in the gateway): the cloud goes on from the work the
+/// machine had sent, also when no round waits for a machine any more.
+#[test]
+fn a_run_that_waited_too_long_goes_on_from_its_machines_work() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let r = Shop::left("failed").await;
+        let gone = r.machine_goes_away().await;
+        let t = r.tables();
+        t.delete_work(TEAM, ANA, &r.run).await.unwrap();
+        let waits = AttributeValue::S("awaiting_start".into());
+        let sets = [("local_state", waits)];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        let steps = r.next_steps();
+        let epoch = r.on_run("lease_epoch").as_u64().unwrap_or(0);
+        let asked = common::local_runs::TickMessage {
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::OverrideCloud.as_str().into(),
+                epoch: Some(epoch),
+            },
+            ..gone
+        };
+        tick::run(&r.state, asked).await.unwrap();
+        assert!(r.footer().is_some(), "the work is lost\n{}", r.story());
+        assert_eq!(r.next_steps(), steps + 1, "{}", r.story());
+        assert_eq!(r.on_run("executor"), json!("cloud"));
+    });
+}
+
 /// The machine's work couldn't be put on its branch: the cloud doesn't go on
 /// without it, and the next try carries it.
 #[test]

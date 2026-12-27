@@ -1701,6 +1701,7 @@ pub(crate) async fn run_view(
         epoch: rec.lease.epoch,
         lease_until,
         fallback_at: fallback,
+        work_sent: rec.work_waits(),
         resets_at: rec.resets_at.clone(),
         end_code: rec.end_code.clone(),
         progress,
@@ -1919,7 +1920,7 @@ pub(crate) async fn where_as(
                     &team,
                     &run_id,
                     &format!(
-                        "Moving to CoderHelm's cloud, asked by {}.",
+                        "Asked to move to CoderHelm's cloud, by {}.",
                         if name.trim().is_empty() {
                             "a teammate"
                         } else {
@@ -2492,6 +2493,7 @@ pub async fn foryou(State(state): State<Shared>, Extension(claims): Extension<Cl
                 String::new()
             },
             awaiting_start: rec.state == Some(LocalState::AwaitingStart),
+            work_sent: rec.work_waits(),
         });
     }
     // A round parked on a question leaves the queue; the run still waits
@@ -2517,6 +2519,7 @@ pub async fn foryou(State(state): State<Shared>, Extension(claims): Extension<Cl
             machine_name: rec.machine_name.clone(),
             fallback_at: String::new(),
             awaiting_start: false,
+            work_sent: false,
         });
     }
     for i in &runs {
@@ -2549,6 +2552,7 @@ pub async fn foryou(State(state): State<Shared>, Extension(claims): Extension<Cl
             machine_name: String::new(),
             fallback_at: String::new(),
             awaiting_start: false,
+            work_sent: false,
         });
     }
     ok(out)

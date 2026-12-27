@@ -1217,6 +1217,11 @@ pub struct LocalForYouRun {
     /// Held for the person's yes (Start on the dashboard).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_start: bool,
+    /// It waits to be started again, and CoderHelm has the work its machine
+    /// sent before: the cloud goes on from that work, and a start on the
+    /// machine begins the round again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_sent: bool,
 }
 
 /// Where a pool stands against the other.
@@ -1369,6 +1374,11 @@ pub struct RunLocal {
     /// When the cloud takes over, while waiting for the machine.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fallback_at: String,
+    /// It waits to be started again, and CoderHelm has the work its machine
+    /// sent before: the cloud goes on from that work, and a start on the
+    /// machine begins the round again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_sent: bool,
     /// When the person's Claude plan resets, while on a limit.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub resets_at: String,

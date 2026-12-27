@@ -862,7 +862,7 @@ async fn give_up(
 /// Whether a person ended the run (a run that can't be read isn't).
 async fn ended(t: &Tables, team: &str, run: &str) -> bool {
     matches!(t.run_local(team, run).await,
-        Ok(Some(r)) if common::run_status::ended_by_person(&r.status))
+        Ok(Some(r)) if r.wait_ended || common::run_status::ended_by_person(&r.status))
 }
 
 async fn renew_held(
@@ -2551,10 +2551,41 @@ pub async fn finish(
         Outcome::NotReady => ("cloud", LocalState::MovedToCloud, Some("runner_not_ready")),
         Outcome::Failed => ("cloud", LocalState::MovedToCloud, Some("failed")),
     };
+    // Parked on its question: it waits as any run that asks does, so it can be
+    // answered. Before the lease goes, so a failure here is tried again.
+    if req.outcome == Outcome::Parked {
+        if let Err(e) = super::mcp::wait_for_answer(&state, &c, &rec).await {
+            return unavailable("The wait for an answer not kept", e);
+        }
+    }
     let mut sets = vec![(
         "local_state",
         s(common::local_runs::store::state_str(local_state)),
     )];
+    if next == "waiting" {
+        // The wait counts from now (`store::waits_until`).
+        sets.push(("updated_at", s(&chrono::Utc::now().to_rfc3339())));
+    }
+    // A plan's limit: until the reset, and then as long as the team waits for
+    // a machine.
+    let reset = plan_reset(&req.resets_at, now());
+    let mut to_cloud_at = 0;
+    match local_state {
+        LocalState::Limit => {
+            let wait = match super::team_policy(&state, &team_id).await {
+                Ok(p) => common::local_runs::store::lapse_wait_secs(&p.local_runs),
+                Err(e) => {
+                    warn!(error = %e, "Team policy not read at a plan limit");
+                    600
+                }
+            };
+            to_cloud_at = reset + wait;
+            sets.push(("local_fallback_at", n(to_cloud_at)));
+        }
+        // Nothing moves it: its person starts it, or sends it to the cloud.
+        LocalState::AwaitingStart => sets.push(("local_fallback_at", n(0))),
+        _ => {}
+    }
     if !req.resets_at.is_empty() {
         sets.push((
             "local_resets_at",
@@ -2587,6 +2618,20 @@ pub async fn finish(
                 if let Err(e) = t.put_work(&w).await {
                     return unavailable("Interrupted round not kept", e);
                 }
+                let on = match c.device.machine_name.trim() {
+                    "" => "the machine",
+                    name => name,
+                };
+                let sent = common::local_runs::store::RunRecord {
+                    state: Some(local_state),
+                    ..rec.clone()
+                };
+                let how = match sent.work_waits() {
+                    true => "In CoderHelm's cloud it goes on from the work it sent. A start on the machine begins this round again.",
+                    false => "Start it again there, or run it in the cloud.",
+                };
+                let said = format!("Interrupted on {on}. It waits up to 3 days for someone to go on with it, and then it ends. {how}");
+                let _ = t.note(&team_id, &run_id, &said).await;
             }
             Ok(None) => {}
             Err(e) => return unavailable("Interrupted round not read", e),
@@ -2596,9 +2641,8 @@ pub async fn finish(
             if let Ok(Some(mut w)) = t.work(&team_id, &person, &run_id).await {
                 w.state = "queued".into();
                 w.device.clear();
-                w.hold_until = chrono::DateTime::parse_from_rfc3339(&req.resets_at)
-                    .map(|d| d.timestamp() + 120)
-                    .unwrap_or(now() + 3600);
+                w.hold_until = reset;
+                w.fallback_at = to_cloud_at;
                 let _ = t.put_work(&w).await;
             }
             super::dash::notify(
@@ -2646,6 +2690,14 @@ pub async fn finish(
     )
     .await;
     ok(Finished { next: next.into() })
+}
+
+/// When a round stopped by its person's Claude plan goes on: two minutes
+/// after the reset the machine named, at most 8 days from now.
+fn plan_reset(resets_at: &str, now: i64) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(resets_at)
+        .map_or(now + 3600, |d| d.timestamp() + 120)
+        .clamp(now, now + 8 * 86_400)
 }
 
 /// The finish code of a round the person interrupted.

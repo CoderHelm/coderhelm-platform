@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::steer::{self, Which};
 use super::tables;
-use super::tests::{bearer, beat, enrol, poll, read, seed_run, setup, PRIYA, SAM, TEAM};
+use super::tests::{bearer, beat, claims, enrol, poll, read, seed_run, setup, PRIYA, SAM, TEAM};
 use crate::fake_aws;
 
 type AppState = std::sync::Arc<crate::AppState>;
@@ -356,6 +356,125 @@ async fn a_ticket_starts_from_the_terminal_and_one_at_work_is_shown() {
     assert_eq!(counted(), 1);
 }
 
+/// Retry on an older run while another run of the ticket works or waits: it
+/// names that run, and starts nothing.
+#[tokio::test]
+async fn retry_beside_another_run_of_the_ticket_names_it() {
+    use crate::routes::api::{retry_run, RetryWhere};
+    let (f, state) = setup().await;
+    let now = chrono::Utc::now();
+    let old = (now - chrono::Duration::hours(4)).to_rfc3339();
+    let put = |id: &str, status: &str, local: &str, at: &str| {
+        put_run(
+            &f,
+            id,
+            status,
+            &[
+                ("repo", json!("larkspur/checkout")),
+                ("ticket_source", json!("jira")),
+                ("installation_id", json!(7)),
+                ("local_state", json!(local)),
+                ("local_fallback_at", json!(now.timestamp() + 7200)),
+                ("updated_at", json!(at)),
+            ],
+        )
+    };
+    let press = || async {
+        let r = retry_run(
+            State(state.clone()),
+            axum::Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path("RUNR1".into()),
+            Query(RetryWhere { run_where: None }),
+        );
+        let no = r.await.err()?;
+        Some((no.run_id.unwrap_or_default(), no.why.unwrap_or_default()))
+    };
+    put("RUNR1", "failed", "", &old);
+    let sent = f.store.sent().len();
+    for (status, local, at, says) in [
+        ("running", "", now.to_rfc3339(), "Another run works"),
+        ("running", "limit", old.clone(), "Claude plan to reset"),
+        ("needs_input", "", old.clone(), "Answer it, or close it"),
+    ] {
+        put("RUNR2", status, local, &at);
+        let said = press().await;
+        let (run, why) = said.clone().unwrap_or_default();
+        assert_eq!(run, "RUNR2", "{status} {local}: {said:?}");
+        assert!(why.contains(says), "{status} {local}: {why}");
+    }
+    assert_eq!(f.store.sent().len(), sent, "nothing started");
+    // One that ended, or died long ago, stands in nobody's way.
+    put("RUNR2", "running", "", &old);
+    assert_eq!(press().await, None);
+    assert_eq!(f.store.sent().len(), sent + 1);
+}
+
+/// A run that ended because nobody did what it waited for: Retry goes on with
+/// the same run and what its machine sent, once.
+#[tokio::test]
+async fn retry_goes_on_with_a_run_that_waited_too_long() {
+    use crate::routes::api::{retry_run, RetryWhere};
+    let (f, state) = setup().await;
+    let at = chrono::Utc::now().to_rfc3339();
+    for (id, status, local, moves) in [
+        ("RUNW1", "failed", "awaiting_start", 1),
+        ("RUNW2", "failed", "held_files", 0),
+        ("RUNW3", "completed", "awaiting_start", 1),
+    ] {
+        seed_run(&f, &state, id, id).await;
+        let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+        let sets = [
+            ("status", text(status)),
+            ("executor", text("local")),
+            ("local_state", text(local)),
+            ("local_checkpoint", text("the work")),
+            ("local_wait_ended", text(&at)),
+            ("error_message", text("waited")),
+        ];
+        tables(&state).set_run(TEAM, id, &sets).await.unwrap();
+        let press = || {
+            retry_run(
+                State(state.clone()),
+                axum::Extension(claims(PRIYA, "member", Some("priya-raman"))),
+                Path(id.into()),
+                Query(RetryWhere { run_where: None }),
+            )
+        };
+        let before = f.store.sent().len();
+        let said = press().await;
+        assert!(said.is_ok(), "{id}: {:?}", said.err());
+        let run = row(&f, id);
+        assert_eq!(run["status"], "running", "{run}");
+        assert_eq!(run["local_state"], local, "{run}");
+        assert_eq!(run["local_checkpoint"], "the work", "{run}");
+        assert!(run["error_message"].is_null(), "{run}");
+        let sent = f.store.sent()[before..].to_vec();
+        assert_eq!(sent.len(), moves, "{id}: {sent:?}");
+        for m in sent {
+            assert!(m.contains("override_cloud") && m.contains(id), "{m}");
+        }
+        assert!(press().await.is_err(), "{id}: it goes on already");
+        assert_eq!(f.store.sent().len(), before + moves, "{id}");
+    }
+}
+
+/// No machine is offered a run whose wait ended.
+#[tokio::test]
+async fn a_run_whose_wait_ended_is_offered_to_nobody() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUNW4", "SHOP-504").await;
+    let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+    let sets = [
+        ("status", text("failed")),
+        ("local_wait_ended", text("then")),
+    ];
+    tables(&state).set_run(TEAM, "RUNW4", &sets).await.unwrap();
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let none = v["offers"].as_array().is_none_or(Vec::is_empty);
+    assert!(none, "{v}");
+}
+
 /// `coderhelm retry` is the page's Retry: the same checks, and the old run
 /// becomes the one tried again, once.
 #[tokio::test]
@@ -501,6 +620,155 @@ async fn an_interrupted_run_waits_on_its_machine_and_never_goes_on_by_itself() {
         rec.state,
         Some(runner_api::machines::LocalState::AwaitingStart)
     );
+    // Its page names no time at which the cloud takes it, and it holds its
+    // ticket for 3 days.
+    let run = row(&f, "RUNS3");
+    assert_eq!(run["local_fallback_at"], 0, "{run}");
+    let notes = run["progress_notes"].to_string();
+    assert!(notes.contains("It waits up to 3 days"), "{notes}");
+    assert_eq!(idle_in(&state, "RUNS3", 71).await, 0);
+    assert_eq!(idle_in(&state, "RUNS3", 73).await, 73);
+}
+
+/// The machine sent work before its round was interrupted: a start there
+/// begins the round again, so the page and the Activity say that only the
+/// cloud goes on from that work.
+#[tokio::test]
+async fn an_interrupted_run_says_that_its_work_goes_on_in_the_cloud() {
+    let (f, state) = setup().await;
+    let me = || axum::Extension(claims(PRIYA, "member", Some("priya-raman")));
+    let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+    for (run, sent) in [("RUNI1", "the work"), ("RUNI2", "")] {
+        let sets = [("local_checkpoint", text(sent))];
+        let stopped = runner_api::run::Outcome::Stopped;
+        let tok = ends(&f, &state, run, &sets, stopped, String::new()).await;
+        let has = !sent.is_empty();
+        let notes = row(&f, run)["progress_notes"].to_string();
+        assert_eq!(notes.contains("from the work it sent"), has, "{notes}");
+        let (s, v) =
+            read(super::dash::run_local(State(state.clone()), me(), Path(run.into())).await).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["work_sent"] == true, has, "{v}");
+        let (_, v) = poll(&state, &tok, beat()).await;
+        let offers = v["offers"].as_array().unwrap();
+        let mine = offers.iter().find(|o| o["run_id"] == run).unwrap();
+        let claim = super::runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path(run.into()),
+            Json(ClaimRequest {
+                offer_id: mine["offer_id"].as_str().unwrap().into(),
+            }),
+        );
+        let (s, v) = read(claim.await).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        // It begins from the commit the round began from, and nothing in
+        // what it gets names the work.
+        assert_eq!(v["brief"]["base_sha"], super::tests::BASE, "{v}");
+        assert!(!v.to_string().contains("the work"), "{v}");
+    }
+}
+
+fn row(f: &fake_aws::Fake, run: &str) -> Value {
+    let mut rows = f.store.rows("runs").into_iter();
+    rows.find(|r| r["run_id"] == run).unwrap()
+}
+
+/// How long the run will count as idle in `hours` hours.
+async fn idle_in(state: &std::sync::Arc<crate::AppState>, run: &str, hours: i64) -> i64 {
+    let Ok(item) = super::dash::run_item(state, TEAM, run).await else {
+        panic!("{run} is gone")
+    };
+    let then = chrono::Utc::now() + chrono::Duration::hours(hours) + chrono::Duration::minutes(1);
+    common::local_runs::store::idle_hours(&item, then)
+}
+
+/// The run's first round, claimed by Priya's machine and ended so.
+async fn ends(
+    f: &fake_aws::Fake,
+    state: &std::sync::Arc<crate::AppState>,
+    run: &str,
+    sets: &[(&str, aws_sdk_dynamodb::types::AttributeValue)],
+    outcome: runner_api::run::Outcome,
+    resets_at: String,
+) -> String {
+    let (tok, _, _) = enrol(state, "Priya's MacBook").await;
+    seed_run(f, state, run, run).await;
+    let t = tables(state);
+    let mut w = t.work(TEAM, PRIYA, run).await.unwrap().unwrap();
+    // The hand-off's own wait is nearly over.
+    w.fallback_at = super::now() + 60;
+    t.put_work(&w).await.unwrap();
+    let (_, v) = poll(state, &tok, beat()).await;
+    let offer_id = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let claim = super::runner::claim(
+        State(state.clone()),
+        bearer(&tok),
+        Path(run.into()),
+        Json(ClaimRequest { offer_id }),
+    );
+    assert_eq!(read(claim.await).await.0, StatusCode::OK);
+    t.set_run(TEAM, run, sets).await.unwrap();
+    let done = super::runner::finish(
+        State(state.clone()),
+        bearer(&tok),
+        Path(run.into()),
+        Json(runner_api::run::FinishRequest {
+            round: 1,
+            epoch: 1,
+            code: match outcome {
+                runner_api::run::Outcome::Stopped => "R-INTERRUPTED".into(),
+                _ => String::new(),
+            },
+            outcome,
+            resets_at,
+            readiness: None,
+        }),
+    );
+    let (s, v) = read(done.await).await;
+    assert_eq!((s, &v["next"]), (StatusCode::OK, &json!("waiting")), "{v}");
+    tok
+}
+
+/// Its person chose to wait for their plan's reset: the cloud takes the run
+/// only when no machine did after that, and the ticket is held until then.
+#[tokio::test]
+async fn a_run_at_its_plans_limit_waits_for_the_reset() {
+    let (f, state) = setup().await;
+    let resets = chrono::Utc::now() + chrono::Duration::hours(5);
+    let limit = runner_api::run::Outcome::Limit;
+    ends(&f, &state, "RUNL5", &[], limit, resets.to_rfc3339()).await;
+    let work = tables(&state).work(TEAM, PRIYA, "RUNL5").await;
+    let w = work.unwrap().unwrap();
+    assert!(w.hold_until >= resets.timestamp(), "{w:?}");
+    assert!(w.due_at() > w.hold_until, "the cloud comes after: {w:?}");
+    assert_eq!(row(&f, "RUNL5")["local_fallback_at"], json!(w.due_at()));
+    assert_eq!(idle_in(&state, "RUNL5", 5).await, 0);
+    assert!(idle_in(&state, "RUNL5", 24 * 9).await > 2, "never for good");
+}
+
+/// A round that ended on its question waits as any run that asks: it can be
+/// answered.
+#[tokio::test]
+async fn a_run_that_asked_on_a_machine_can_be_answered() {
+    let (f, state) = setup().await;
+    let asked =
+        json!({"questions": [{"id": "q1", "question": "Which currency does the total use?"}]});
+    let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+    let sets = [
+        ("questions", text(&asked.to_string())),
+        ("local_handback", text("product_decision")),
+        ("local_state", text("needs_answer")),
+    ];
+    let parked = runner_api::run::Outcome::Parked;
+    ends(&f, &state, "RUNQ5", &sets, parked, String::new()).await;
+    let run = row(&f, "RUNQ5");
+    let status = run["status"].as_str().unwrap();
+    let no = crate::routes::run_answer::not_answerable(status, true);
+    assert_eq!(no, None, "{run}");
+    assert_eq!(run["local_state"], "needs_answer");
+    let on = run["waiting_on"].to_string();
+    assert!(on.contains("Which currency"), "{on}");
 }
 
 /// A command typed, or a key pressed on the screen, is the person using
