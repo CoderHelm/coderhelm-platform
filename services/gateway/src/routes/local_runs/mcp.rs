@@ -372,7 +372,7 @@ pub fn tools_list() -> Value {
     out.push(json!({
         "name": "ask",
         "title": "Ask a person",
-        "description": "Ask the person questions only they can answer (a product choice, a ticket that reads two ways). At most 8. The round ends after asking; it goes on once they answer.",
+        "description": "Ask the person questions only they can answer (a product choice, a ticket that reads two ways). At most 8. Ask as soon as you know that you need the answer, and never guess at one to keep your work. The round ends after asking, and a new run starts with the answer. It begins from the ticket, or from the pull request when one is open, and doesn't have what you wrote in this round.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -389,7 +389,7 @@ pub fn tools_list() -> Value {
                         "required": ["question"]
                     }
                 },
-                "kind": { "type": "string", "enum": ["product_decision", "ambiguous_ticket", "access"], "description": "access: the work needs access this run lacks (an AWS read was refused); CoderHelm asks for it in plain words with a grant button, and the run goes on by itself once it is granted" }
+                "kind": { "type": "string", "enum": ["product_decision", "ambiguous_ticket", "access"], "description": "access: the work needs access this run lacks (an AWS read was refused); CoderHelm asks for it in plain words with a grant button, and a new run starts by itself once it is granted" }
             },
             "required": ["questions"]
         }
@@ -1012,9 +1012,9 @@ async fn ask(state: &AppState, call: &RunCall, id: &Value, args: &Value) -> Resp
     )
     .await;
     let next = if grant.is_some() {
-        "End the round now: the run goes on by itself once the AWS access is granted."
+        "End the round now: a new run starts by itself once the AWS access is granted."
     } else {
-        "End the round now: the run goes on once the person answers."
+        "End the round now: a new run starts with the person's answer."
     };
     text_ok(id, json!({ "asked": questions.len(), "next": next }))
 }

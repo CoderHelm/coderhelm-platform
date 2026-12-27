@@ -5130,12 +5130,12 @@ async fn run_passes(
         let list_plain = stop_judge::stop_text(&judged, &common::run_questions::plain(&questions));
         let raw_github = format!(
             "❓ **Clarification needed**\n\n{list_md}\n\nReply here, or answer on the run page in \
-             CoderHelm, and I'll continue."
+             CoderHelm, and a new run starts with your answer."
         );
         let github_comment =
             formatter::format_with_voice(state, &voice, &raw_github, &provider, usage).await;
         let raw_jira = format!(
-            "{list_plain}\n\nReply here, or answer on the run page in CoderHelm, and I'll continue."
+            "{list_plain}\n\nReply here, or answer on the run page in CoderHelm, and a new run starts with your answer."
         );
         let jira_comment =
             formatter::format_with_voice(state, &voice, &raw_jira, &provider, usage).await;

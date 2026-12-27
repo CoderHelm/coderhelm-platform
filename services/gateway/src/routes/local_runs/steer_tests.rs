@@ -429,6 +429,7 @@ async fn retry_goes_on_with_a_run_that_waited_too_long() {
             ("local_checkpoint", text("the work")),
             ("local_wait_ended", text(&at)),
             ("error_message", text("waited")),
+            ("pr_outcome", text("")),
         ];
         tables(&state).set_run(TEAM, id, &sets).await.unwrap();
         let inc = aws_sdk_dynamodb::types::AttributeValue::M(Default::default());
@@ -556,8 +557,23 @@ async fn a_round_its_run_ended_with_is_offered_to_nobody() {
         let offers = v["offers"].as_array().cloned().unwrap_or_default();
         let got = offers.iter().any(|o| o["run_id"] == id);
         assert_eq!(got, offered, "{id} {status}: {v}");
+        // Off the queue, what Retry goes on with stays on the run.
+        let left = t.work(TEAM, PRIYA, id).await.unwrap();
+        assert_eq!(left.is_some(), offered, "{id}");
+        let kept = !row(&f, id)["local_ended_round"].is_null();
+        assert_eq!(kept, ["RUNW5", "RUNW7"].contains(&id), "{id}");
         t.delete_work(TEAM, PRIYA, id).await.unwrap();
     }
+    // One that a review began after Retry had started another run is.
+    seed_run(&f, &state, "RUNX4", "SHOP-505").await;
+    let mut w = t.work(TEAM, PRIYA, "RUNX4").await.unwrap().unwrap();
+    (w.follow_up, w.since_retry) = (true, true);
+    t.put_work(&w).await.unwrap();
+    let sets = [("status", text("retried")), ("updated_at", text(&hence(1)))];
+    t.set_run(TEAM, "RUNX4", &sets).await.unwrap();
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"][0]["run_id"], "RUNX4", "{v}");
+    t.delete_work(TEAM, PRIYA, "RUNX4").await.unwrap();
     // Nor does one that was offered begin.
     seed_run(&f, &state, "RUNX3", "SHOP-504").await;
     let (_, v) = poll(&state, &tok, beat()).await;
@@ -572,6 +588,62 @@ async fn a_round_its_run_ended_with_is_offered_to_nobody() {
     );
     let (s, v) = read(claim.await).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
+}
+
+/// A round that was changed or replaced since it was read is neither offered,
+/// taken nor removed as it was.
+#[tokio::test]
+async fn a_round_that_changed_since_it_was_read_is_left_alone() {
+    use common::local_runs::store::Write;
+    let (f, state) = setup().await;
+    let t = tables(&state);
+    seed_run(&f, &state, "RUNZ1", "SHOP-506").await;
+    let read = || async { t.work(TEAM, PRIYA, "RUNZ1").await.unwrap().unwrap() };
+    let was = read().await;
+    let mut more = was.clone();
+    more.triggers = vec!["review:2".into()];
+    assert_eq!(t.renew_work(&more).await.unwrap(), Write::Done);
+    let at = super::now();
+    let offered = t.offer(&was, "dev-1", "O1", at + 60, at).await.unwrap();
+    assert_eq!(offered, Write::Refused);
+    let offered = t.offer(&read().await, "dev-1", "O1", at + 60, at).await;
+    assert_eq!(offered.unwrap(), Write::Done);
+    let taken = t.take_offer(&more, "dev-1", "O1", at).await.unwrap();
+    assert_eq!(taken, Write::Refused);
+    assert_eq!(t.renew_work(&more).await.unwrap(), Write::Refused);
+    let replaced = t.replace_work(&more, Some(&was)).await.unwrap();
+    assert_eq!(replaced, Write::Refused);
+    assert_eq!(t.replace_work(&more, None).await.unwrap(), Write::Refused);
+    assert_eq!(t.drop_work(&was).await.unwrap(), Write::Refused);
+    let now = read().await;
+    assert_eq!((now.state.as_str(), now.triggers.len()), ("offered", 1));
+    assert_eq!(t.drop_work(&now).await.unwrap(), Write::Done);
+    assert!(t.work(TEAM, PRIYA, "RUNZ1").await.unwrap().is_none());
+}
+
+/// A pull request closed and opened again holds nothing up any more.
+#[tokio::test]
+async fn a_pull_request_opened_again_is_not_over() {
+    use crate::routes::github_webhook::open_again;
+    let (f, state) = setup().await;
+    for (id, repo, outcome) in [
+        ("RUNY1", "larkspur/checkout", "closed"),
+        ("RUNY2", "larkspur/billing", "merged"),
+    ] {
+        let more = [
+            ("repo", json!(repo)),
+            ("team_repo", json!(format!("{TEAM}#{repo}"))),
+            ("pr_number", json!(7)),
+            ("pr_outcome", json!(outcome)),
+        ];
+        put_run(&f, id, "completed", &more);
+        let (owner, name) = repo.split_once('/').unwrap();
+        let payload = json!({"repository": {"name": name, "owner": {"login": owner}},
+            "pull_request": {"number": 7, "user": {"login": "coderhelm[bot]"}}});
+        open_again(&state, TEAM, &payload).await;
+    }
+    assert!(row(&f, "RUNY1")["pr_outcome"].is_null());
+    assert_eq!(row(&f, "RUNY2")["pr_outcome"], "merged");
 }
 
 /// Whatever goes on with a run takes away that its wait ended.

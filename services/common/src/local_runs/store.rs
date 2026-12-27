@@ -45,6 +45,8 @@ pub const RUNNER_PREFIX: &str = "RUNNER#";
 pub const ENROL_PREFIX: &str = "RUNNER_ENROL#";
 pub const PERSON_PREFIX: &str = "LOCAL_PERSON#";
 pub const WORK_PREFIX: &str = "LOCAL_WORK#";
+/// Who may change which round of a run is open ([`Tables::lock_rounds`]).
+const ROUNDS_LOCK: &str = "LOCAL_ROUNDS#";
 pub const EVENT_PREFIX: &str = "LOCAL#";
 
 /// The tables and bucket local runs use.
@@ -120,6 +122,8 @@ pub const PERSON_WAIT_SECS: i64 = 72 * 3600;
 
 /// The field of [`RunRecord::wait_ended`].
 pub const WAIT_ENDED: &str = "local_wait_ended";
+/// The field of [`RunRecord::ended_round`].
+pub const ENDED_ROUND: &str = "local_ended_round";
 
 /// The field of [`RunRecord::interrupted_at`].
 pub const INTERRUPTED_AT: &str = "local_interrupted_at";
@@ -799,6 +803,129 @@ impl Tables {
             .map_err(err)
     }
 
+    /// [`Tables::put_work`] for a round read before with something added to
+    /// it: refused when the round was offered, taken or removed since.
+    pub async fn renew_work(&self, w: &Work) -> Result<Write, String> {
+        self.put_work_if(w, "#d = :was", &w.raw).await
+    }
+
+    /// [`Tables::put_work`] for a new round in the place of `there`, the one
+    /// read before it was made: refused when another stands there now.
+    pub async fn replace_work(&self, w: &Work, there: Option<&Work>) -> Result<Write, String> {
+        let was = there.map(|t| t.raw.as_str()).unwrap_or_default();
+        self.put_work_if(w, "attribute_not_exists(pk) OR #d = :was", was)
+            .await
+    }
+
+    async fn put_work_if(&self, w: &Work, cond_is: &str, was: &str) -> Result<Write, String> {
+        let data = serde_json::to_string(w).map_err(err)?;
+        let q = self
+            .dynamo
+            .put_item()
+            .table_name(&self.settings)
+            .item("pk", s(&w.team_id))
+            .item("sk", s(&w.key()))
+            .item("data", s(&data))
+            .item("offer_id", s(&w.offer_id))
+            .item("offer_device", s(&w.offer_device))
+            .item("offer_until", n(w.offer_until))
+            .item("work_state", s(&w.state))
+            .condition_expression(cond_is)
+            .expression_attribute_names("#d", "data")
+            .expression_attribute_values(":was", s(was));
+        cond(q.send().await)
+    }
+
+    /// Moves the round `w` from its person's queue to its run, which ended
+    /// with it ([`RunRecord::ended_round`]). A run that went on since doesn't
+    /// take it, and a round that took its place stays.
+    pub async fn end_work(&self, w: &Work) -> Result<Write, String> {
+        let data = serde_json::to_string(w).map_err(err)?;
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(&w.team_id))
+            .key("run_id", s(&w.run_id))
+            .update_expression("SET #round = :round")
+            .condition_expression("attribute_exists(#ended)")
+            .expression_attribute_names("#round", ENDED_ROUND)
+            .expression_attribute_names("#ended", WAIT_ENDED)
+            .expression_attribute_values(":round", s(&data));
+        match cond(q.send().await)? {
+            Write::Done => self.drop_work(w).await,
+            Write::Refused => Ok(Write::Refused),
+        }
+    }
+
+    /// Lets go of what [`Tables::end_work`] kept on the run.
+    pub async fn drop_ended(&self, team: &str, run: &str) -> Result<Write, String> {
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression("REMOVE #round")
+            .condition_expression("attribute_exists(run_id)")
+            .expression_attribute_names("#round", ENDED_ROUND);
+        cond(q.send().await)
+    }
+
+    /// Takes the round `w` off its person's queue, unless another stands
+    /// there by now.
+    pub async fn drop_work(&self, w: &Work) -> Result<Write, String> {
+        let q = self
+            .dynamo
+            .delete_item()
+            .table_name(&self.settings)
+            .key("pk", s(&w.team_id))
+            .key("sk", s(&w.key()))
+            .condition_expression("attribute_not_exists(pk) OR #d = :was")
+            .expression_attribute_names("#d", "data")
+            .expression_attribute_values(":was", s(&w.raw));
+        cond(q.send().await)
+    }
+
+    /// Takes the right to change which round of `run` is open, for `secs` at
+    /// most: a round's files and its row are several writes. `None` while
+    /// somebody else has it.
+    pub async fn lock_rounds(
+        &self,
+        team: &str,
+        run: &str,
+        now: i64,
+        secs: i64,
+    ) -> Result<Option<String>, String> {
+        let mine = ulid::Ulid::new().to_string();
+        let q = self
+            .dynamo
+            .put_item()
+            .table_name(&self.settings)
+            .item("pk", s(team))
+            .item("sk", s(&format!("{ROUNDS_LOCK}{run}")))
+            .item("owner_token", s(&mine))
+            .item("ttl", n(now + secs))
+            .condition_expression("attribute_not_exists(pk) OR #ttl < :now")
+            .expression_attribute_names("#ttl", "ttl")
+            .expression_attribute_values(":now", n(now));
+        Ok((cond(q.send().await)? == Write::Done).then_some(mine))
+    }
+
+    /// Gives back what [`Tables::lock_rounds`] took, unless it ran out and
+    /// somebody else has it.
+    pub async fn unlock_rounds(&self, team: &str, run: &str, mine: &str) -> Result<Write, String> {
+        let q = self
+            .dynamo
+            .delete_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{ROUNDS_LOCK}{run}")))
+            .condition_expression("owner_token = :mine")
+            .expression_attribute_values(":mine", s(mine));
+        cond(q.send().await)
+    }
+
     /// The person's waiting, offered and held rounds, oldest first.
     pub async fn works(&self, team: &str, person: &str) -> Result<Vec<Work>, String> {
         let mut v: Vec<Work> = self
@@ -836,7 +963,7 @@ impl Tables {
     }
 
     /// Offer a waiting round to a device, unless a live offer or a claim
-    /// stands.
+    /// stands, or it isn't the round that was read any more.
     pub async fn offer(
         &self,
         w: &Work,
@@ -858,8 +985,11 @@ impl Tables {
             .key("pk", s(&w.team_id))
             .key("sk", s(&w.key()))
             .update_expression("SET #d = :d, offer_id = :o, offer_device = :dev, offer_until = :u, work_state = :st")
-            .condition_expression("work_state = :queued OR (work_state = :offered AND offer_until < :now)")
+            .condition_expression(
+                "(work_state = :queued OR (work_state = :offered AND offer_until < :now)) AND #d = :was",
+            )
             .expression_attribute_names("#d", "data")
+            .expression_attribute_values(":was", s(&w.raw))
             .expression_attribute_values(":d", s(&data))
             .expression_attribute_values(":o", s(offer_id))
             .expression_attribute_values(":dev", s(device))
@@ -893,9 +1023,10 @@ impl Tables {
             .key("sk", s(&w.key()))
             .update_expression("SET #d = :d, work_state = :claimed")
             .condition_expression(
-                "work_state = :offered AND offer_id = :o AND offer_device = :dev AND offer_until >= :now",
+                "work_state = :offered AND offer_id = :o AND offer_device = :dev AND offer_until >= :now AND #d = :was",
             )
             .expression_attribute_names("#d", "data")
+            .expression_attribute_values(":was", s(&w.raw))
             .expression_attribute_values(":d", s(&data))
             .expression_attribute_values(":claimed", s("claimed"))
             .expression_attribute_values(":offered", s("offered"))
@@ -1029,17 +1160,17 @@ impl Tables {
                 .update_expression(
                     "SET executor = :x, route_reason = :r, local_state = :st, \
                      local_landing = :none, local_landing_built = :none \
-                     REMOVE #given, local_wait_ended",
+                     REMOVE #given, local_wait_ended, local_ended_round",
                 )
                 .expression_attribute_values(":st", s(state_str(st))),
             Some(st) => q
                 .update_expression(
                     "SET executor = :x, route_reason = :r, local_state = :st \
-                     REMOVE #given, local_wait_ended",
+                     REMOVE #given, local_wait_ended, local_ended_round",
                 )
                 .expression_attribute_values(":st", s(state_str(st))),
             None => q.update_expression(
-                "SET executor = :x, route_reason = :r REMOVE local_state, #given, local_wait_ended",
+                "SET executor = :x, route_reason = :r REMOVE local_state, #given, local_wait_ended, local_ended_round",
             ),
         };
         match q.send().await {
@@ -1535,7 +1666,7 @@ impl Tables {
     ) -> Result<Write, String> {
         let (more, names, values) = set_parts(sets);
         let mut expr =
-            "SET lease_holder = :h, lease_until = :u ADD lease_epoch :one REMOVE local_wait_ended"
+            "SET lease_holder = :h, lease_until = :u ADD lease_epoch :one REMOVE local_wait_ended, local_ended_round"
                 .to_string();
         if !sets.is_empty() {
             expr = expr.replacen(
@@ -2100,6 +2231,13 @@ pub struct Work {
     /// on when they say so, never by itself, here or in the cloud.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ask: bool,
+    /// A review or a red check began it after Retry had started another run
+    /// in its run's place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub since_retry: bool,
+    /// The row as it was read, which a write in its place is held against.
+    #[serde(skip)]
+    pub raw: String,
 }
 
 impl Work {
@@ -2125,6 +2263,7 @@ impl Work {
         w.offer_id = gs(i, "offer_id");
         w.offer_device = gs(i, "offer_device");
         w.offer_until = gn(i, "offer_until");
+        w.raw = gs(i, "data");
         Some(w)
     }
 }
@@ -2155,6 +2294,10 @@ pub struct RunRecord {
     /// for (`local_wait_ended`, empty otherwise): Retry goes on with it.
     /// Whatever else goes on with the run takes it away.
     pub wait_ended: String,
+    /// The follow-up round it ended with, off its person's queue since: Retry
+    /// or the next review goes on with what it was for. It goes when either
+    /// does, and with the pull request.
+    pub ended_round: Option<Box<Work>>,
     /// Since when the round waits for its person, who interrupted it at the
     /// machine (Unix seconds); 0 while it works.
     pub interrupted_at: i64,
@@ -2263,7 +2406,17 @@ impl RunRecord {
         ended_by_person(&self.status)
             || !self.wait_ended.is_empty() && made_before(&self.wait_ended)
             || self.status == FAILED && !w.follow_up
-            || self.status == RETRIED && (!w.follow_up || made_before(&self.updated_at))
+            || self.status == RETRIED && !w.since_retry
+    }
+
+    /// Whether Retry, or the next review, goes on with the follow-up `w` that
+    /// it ended with.
+    pub fn keeps_round(&self, w: &Work) -> bool {
+        use crate::run_status::{ended_by_person, RETRIED};
+        w.follow_up
+            && !self.wait_ended.is_empty()
+            && !ended_by_person(&self.status)
+            && self.status != RETRIED
     }
 
     /// Whether its person left the round interrupted as long as a run waits
@@ -2323,6 +2476,7 @@ impl RunRecord {
             machine_name: gs(i, "runner_machine"),
             fallback_at: gn(i, "local_fallback_at"),
             wait_ended: gs(i, WAIT_ENDED),
+            ended_round: serde_json::from_str(&gs(i, ENDED_ROUND)).ok(),
             interrupted_at: gn(i, INTERRUPTED_AT),
             updated_at: gs(i, "updated_at"),
             resets_at: gs(i, "local_resets_at"),

@@ -3303,7 +3303,7 @@ async fn retry_wait(
         .key("run_id", attr_s(run_id))
         .condition_expression(format!(
             "#s = :from AND attribute_exists(local_wait_ended) \
-             AND attribute_not_exists(pr_outcome) AND {NOT_TAKEN}"
+             AND (attribute_not_exists(pr_outcome) OR pr_outcome = :open) AND {NOT_TAKEN}"
         ))
         .update_expression(
             "SET #s = :s, status_run_id = :sri, updated_at = :t \
@@ -3312,6 +3312,7 @@ async fn retry_wait(
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD)
         .expression_attribute_values(":taken", attr_s(TAKEN))
+        .expression_attribute_values(":open", attr_s(""))
         .expression_attribute_values(":from", attr_s(&rec.status))
         .expression_attribute_values(":s", attr_s("running"))
         .expression_attribute_values(

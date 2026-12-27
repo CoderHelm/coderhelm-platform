@@ -185,9 +185,10 @@ pub(crate) fn chosen_machine(pending: &str) -> Option<super::team::CiRow> {
 /// it goes where the run started, by the order there. A trigger a waiting
 /// round already covers adds nothing; one that arrives while a round waits
 /// joins it; one that arrives while a round works waits for the round after
-/// it (never sent again on a timer). `asker`: the login whose words asked
-/// for it ("" for CoderHelm's reviewer and CI). `again`: the message that
-/// runs it in the cloud if no machine does.
+/// it (never sent again on a timer). A round its run ended with takes nothing
+/// more: a new one takes its place and what it was for. `asker`: the login
+/// whose words asked for it ("" for CoderHelm's reviewer and CI). `again`:
+/// the message that runs it in the cloud if no machine does.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn route_round(
     state: &WorkerState,
@@ -200,6 +201,141 @@ pub(crate) async fn route_round(
     scope: Vec<String>,
     asker: &str,
     again: &WorkerMessage,
+) -> Routed {
+    let t = tables(state);
+    let team = &ticket.team_id;
+    // One trigger of the run at a time: of two that come together, the
+    // second finds the round the first one made.
+    let mine = match lock_rounds(&t, team, run_id).await {
+        Ok(mine) => mine,
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: another trigger of the run is being placed; this comes again");
+            later(state, run_id, again).await;
+            return Routed::Busy;
+        }
+    };
+    let mut ended = None;
+    let routed = place_round(
+        state, github, ticket, run_id, pr_branch, kind, src, scope, asker, again, &mut ended,
+    )
+    .await;
+    if let (Routed::Cloud, Some(old)) = (&routed, &ended) {
+        old.to_the_cloud(state, &t, again).await;
+    }
+    if let Err(e) = t.unlock_rounds(team, run_id, &mine).await {
+        warn!(run_id, error = %e, "Local runs: the run's rounds stay locked for a few minutes");
+    }
+    routed
+}
+
+/// How long placing one trigger may take before another may begin, in
+/// seconds, and how often another looks whether it can.
+const PLACING_SECS: i64 = 300;
+const LOOKS: usize = 40;
+const LOOK_EVERY_MS: u64 = 500;
+
+async fn lock_rounds(t: &Tables, team: &str, run_id: &str) -> Result<String, String> {
+    for look in 0..LOOKS {
+        if look > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(LOOK_EVERY_MS)).await;
+        }
+        if let Some(mine) = t
+            .lock_rounds(team, run_id, super::now(), PLACING_SECS)
+            .await?
+        {
+            return Ok(mine);
+        }
+    }
+    Err("it takes long".into())
+}
+
+/// Has the message come again in a minute.
+async fn later(state: &WorkerState, run_id: &str, again: &WorkerMessage) {
+    if let Err(e) = comes_again(state, again, 60).await {
+        warn!(run_id, error = %e, "Local runs: this message comes again");
+    }
+}
+
+/// A round its run ended with before a machine took it, or finished it: what
+/// it was for is still to do.
+struct Ended {
+    row: common::local_runs::store::Work,
+    parts: Parts,
+    /// Whether it takes more parts: not a conflict's round, nor one that only
+    /// checks what lands.
+    takes_more: bool,
+}
+
+impl Ended {
+    async fn read(t: &Tables, row: common::local_runs::store::Work) -> Result<Self, String> {
+        let key = |name: &str| Tables::blob_key(&row.team_id, &row.run_id, row.round, name);
+        let mut parts: Parts = t.blob(&key("parts")).await?.unwrap_or_default();
+        if parts.messages.is_empty() {
+            let one: Option<serde_json::Value> = t.blob(&key("message")).await?;
+            parts.messages.extend(one);
+        }
+        let takes_more = row.kind() != RoundKind::Conflict
+            && !parts.sources.is_empty()
+            && takes_more(t, &row).await;
+        Ok(Ended {
+            row,
+            parts,
+            takes_more,
+        })
+    }
+
+    /// Its messages other than `again`.
+    fn others(&self, again: &WorkerMessage) -> Vec<&serde_json::Value> {
+        let again = serde_json::to_value(again).ok();
+        let all = self.parts.messages.iter();
+        all.filter(|m| Some(*m) != again.as_ref()).collect()
+    }
+
+    /// Keeps what it was for, for the round after the one that takes its
+    /// place.
+    async fn after_this(&self, state: &WorkerState, again: &WorkerMessage) {
+        for m in self.others(again) {
+            if let Ok(m) = serde_json::from_value::<WorkerMessage>(m.clone()) {
+                next_or_again(state, &self.row.team_id, &self.row.run_id, &[], &m).await;
+            }
+        }
+    }
+
+    /// The cloud does what came now, and what this round was for after it.
+    /// The row goes once all of that is on its way.
+    async fn to_the_cloud(&self, state: &WorkerState, t: &Tables, again: &WorkerMessage) {
+        let run_id = &self.row.run_id;
+        for (i, m) in self.others(again).into_iter().enumerate() {
+            if !resend(state, m, 60 * (i as i32 + 1)).await {
+                warn!(run_id, "Local runs: what an ended round was for wasn't sent on; the next trigger takes it along");
+                return;
+            }
+        }
+        let (queue, run) = tokio::join!(
+            t.drop_work(&self.row),
+            t.drop_ended(&self.row.team_id, run_id)
+        );
+        for e in [queue.err(), run.err()].into_iter().flatten() {
+            warn!(run_id, error = %e, "Local runs: an ended round wasn't removed");
+        }
+    }
+}
+
+/// [`route_round`] while nobody else places a round of the run. `ended`: the
+/// round it found that its run had ended with, unless that is taken care of.
+#[allow(clippy::too_many_arguments)]
+async fn place_round(
+    state: &WorkerState,
+    github: &GitHubClient,
+    ticket: &TicketMessage,
+    run_id: &str,
+    pr_branch: &str,
+    kind: RoundKind,
+    src: FixSource,
+    scope: Vec<String>,
+    asker: &str,
+    again: &WorkerMessage,
+    ended: &mut Option<Ended>,
 ) -> Routed {
     let t = tables(state);
     let team = &ticket.team_id;
@@ -315,12 +451,29 @@ pub(crate) async fn route_round(
     );
     let what = follow::what_of(kind, src.findings.len(), src.comments.len(), asker);
     // The round already open for this run, if one is.
-    let open = t
-        .work(team, &person_id, run_id)
-        .await
-        .ok()
-        .flatten()
-        .filter(|w| w.follow_up);
+    let there = match t.work(team, &person_id, run_id).await {
+        Ok(there) => there,
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: the run's waiting round couldn't be read; this comes again");
+            later(state, run_id, again).await;
+            return Routed::Busy;
+        }
+    };
+    let follows = there.clone().filter(|w| w.follow_up);
+    let (over, open): (Vec<_>, Vec<_>) = follows.into_iter().partition(|w| rec.round_over(w));
+    let open = open.into_iter().next();
+    // The one it ended with may be off its person's queue by now.
+    let kept = (rec.ended_round.as_deref().cloned()).filter(|_| open.is_none());
+    if let Some(row) = over.into_iter().next().or(kept) {
+        match Ended::read(&t, row).await {
+            Ok(old) => *ended = Some(old),
+            Err(e) => {
+                warn!(run_id, error = %e, "Local runs: the round the run ended with couldn't be read; this comes again");
+                later(state, run_id, again).await;
+                return Routed::Busy;
+            }
+        }
+    }
     let conflict = RoundKind::Conflict;
     let joined = follow::merge(
         Round::Code(kind),
@@ -551,10 +704,34 @@ pub(crate) async fn route_round(
             .await;
     }
     let round = rec.round.max(super::hand_off::FIRST_ROUND) + 1;
-    let parts = Parts {
+    let mut parts = Parts {
         sources: vec![(kind, src)],
         messages: serde_json::to_value(again).into_iter().collect(),
     };
+    let (mut triggers, mut whats) = (ids.clone(), vec![what]);
+    // The round takes over what the one its run ended with was for.
+    let takes_over = |old: &&Ended| old.takes_more && kind != conflict;
+    if let Some(old) = ended.as_ref().filter(takes_over) {
+        let known = !ids.is_empty() && ids.iter().all(|i| old.row.triggers.contains(i));
+        let new = std::mem::replace(&mut parts, old.parts.clone());
+        triggers = old.row.triggers.clone();
+        if known {
+            whats = old.row.what.clone();
+        } else {
+            // A try before this one may have got as far as these.
+            if !new.messages.iter().all(|m| parts.messages.contains(m)) {
+                parts.sources.extend(new.sources);
+                parts.messages.extend(new.messages);
+            }
+            triggers.extend(
+                ids.iter()
+                    .filter(|i| !old.row.triggers.contains(i))
+                    .cloned(),
+            );
+            whats.splice(0..0, old.row.what.iter().cloned());
+        }
+    }
+    let what = whats.join(" and ");
     let mut brief = match brief_for(
         state, &t, github, ticket, run_id, round, kind, &parts, &head, scope, &policy,
     )
@@ -595,12 +772,26 @@ pub(crate) async fn route_round(
         warn!(run_id, error = %e, "Local runs: the round's branch wasn't kept; the cloud runs it");
         return Routed::Cloud;
     }
+    // An assignee's row is another one than that of the run's person.
+    let there = if person.user_id == person_id {
+        there
+    } else {
+        match t.work(team, &person.user_id, run_id).await {
+            Ok(there) => there,
+            Err(e) => {
+                warn!(run_id, error = %e, "Local runs: the person's waiting round couldn't be read; this comes again");
+                later(state, run_id, again).await;
+                return Routed::Busy;
+            }
+        }
+    };
     let follow_work = super::hand_off::FollowWork {
         target_device: target,
         late_reason: late,
-        triggers: ids,
-        what: vec![what.clone()],
+        triggers,
+        what: whats,
         approved: false,
+        there: Some(there),
     };
     if let Err(e) = super::hand_off::write_round(
         state,
@@ -617,6 +808,11 @@ pub(crate) async fn route_round(
     )
     .await
     {
+        if e == super::hand_off::MOVED_ON {
+            warn!(run_id, error = %e, "Local runs: the round wasn't offered; this comes again");
+            later(state, run_id, again).await;
+            return Routed::Busy;
+        }
         // The person took the run over while the round was made, or the
         // machine's finished work came in. Taken over with this round, the
         // run has its message already.
@@ -625,10 +821,22 @@ pub(crate) async fn route_round(
             return Routed::Busy;
         }
         if held(state, team, run_id, again).await {
+            if let Some(old) = ended.take() {
+                old.after_this(state, again).await;
+            }
             return Routed::Busy;
         }
         warn!(run_id, error = %e, "Local runs: the fix round wasn't offered; the cloud runs it");
         return Routed::Cloud;
+    }
+    if let Some(old) = ended.take() {
+        // One look at a conflict is enough.
+        if !takes_over(&&old) && !(kind == conflict && old.row.kind() == conflict) {
+            old.after_this(state, again).await;
+        }
+        if old.row.person_id != person.user_id {
+            let _ = t.drop_work(&old.row).await;
+        }
     }
     let _ = t
         .set_run(team, run_id, &[("local_fix_pending", s("local"))])
@@ -766,7 +974,19 @@ async fn join(
         }
     }
     w.what.push(what.to_string());
-    t.put_work(&w).await?;
+    // Offered to a machine meanwhile, it still takes the part; one that a
+    // machine began, or that is gone, doesn't.
+    while t.renew_work(&w).await? == Write::Refused {
+        let now = t.work(team, &w.person_id, run_id).await?;
+        let Some(now) = now.filter(|n| n.round == w.round && n.state != "claimed") else {
+            return Err("a machine began the round, or it is gone".into());
+        };
+        w = common::local_runs::store::Work {
+            triggers: w.triggers,
+            what: w.what,
+            ..now
+        };
+    }
     let _ = t
         .set_run(team, run_id, &[(WHAT_FIELD, s(&w.what.join(" and ")))])
         .await;

@@ -10,7 +10,7 @@
 use common::local_runs::api::machines::{Executor, LocalState, RouteReason, WhereWhy};
 use common::local_runs::api::run::{Brief, Limits, PlanTask, RoundKind};
 use common::local_runs::route::{Decision, Override};
-use common::local_runs::store::{action, Tables, Work};
+use common::local_runs::store::{action, Tables, Work, Write};
 use common::local_runs::{Tick, TickMessage};
 use tracing::{info, warn};
 
@@ -537,7 +537,13 @@ pub(crate) struct FollowWork {
     pub what: Vec<String>,
     /// The person's yes to the round before it holds for this one.
     pub approved: bool,
+    /// The row it was decided on, which it takes the place of; `None` when
+    /// it goes there whatever stands there.
+    pub there: Option<Option<Work>>,
 }
+
+/// Another round took the place of the one a new round was decided on.
+pub(crate) const MOVED_ON: &str = "another round took its place meanwhile";
 
 /// Writes a round for the person's machines: the brief, the message the
 /// cloud goes on from, the waiting round, the route and the first check.
@@ -579,7 +585,13 @@ pub(crate) async fn write_round(
     }
     let at = now();
     let (fallback_at, hold_until) = wait_until(d, policy.local_runs.max_hold_hours, at);
+    // Retry may have started another run in this one's place, with the pull
+    // request still open: the round is this run's all the same.
+    let since_retry = follow.is_some()
+        && (t.run_local(team, run_id).await?)
+            .is_some_and(|r| r.status == common::run_status::RETRIED);
     let w = Work {
+        since_retry,
         team_id: team.clone(),
         person_id: person.user_id.clone(),
         run_id: run_id.to_string(),
@@ -605,7 +617,14 @@ pub(crate) async fn write_round(
         Some(tw) => super::team::tag_work(w, tw),
         None => w,
     };
-    t.put_work(&w).await?;
+    match follow.and_then(|f| f.there.as_ref()) {
+        Some(there) => {
+            if t.replace_work(&w, there.as_ref()).await? == Write::Refused {
+                return Err(MOVED_ON.into());
+            }
+        }
+        None => t.put_work(&w).await?,
+    }
     let st = if waits_for_machine(d) {
         LocalState::WaitingForMachine
     } else {

@@ -821,10 +821,16 @@ pub fn services_grants(
         .collect()
 }
 
-/// Takes an ended run's round off the person's queue.
-async fn forget_work(t: &Tables, team: &str, person: &str, run: &str) {
-    if let Err(e) = t.delete_work(team, person, run).await {
-        warn!(error = %e, run, "Round of an ended run not removed");
+/// Takes an ended run's round off the person's queue. What it was for stays
+/// on the run while Retry goes on with it, and one that a review began in its
+/// place meanwhile stays where it is.
+async fn forget_work(t: &Tables, w: &Work, run: &RunRecord) {
+    let gone = match run.keeps_round(w) {
+        true => t.end_work(w).await,
+        false => t.drop_work(w).await,
+    };
+    if let Err(e) = gone {
+        warn!(error = %e, run = %w.run_id, "Round of an ended run not removed");
     }
 }
 
@@ -849,7 +855,10 @@ async fn give_up(
             warn!(error = %e, run, "Lease of a cancelled run not released");
         }
     }
-    forget_work(t, &c.device.team_id, &c.device.person_id, run).await;
+    let (team, person) = (&c.device.team_id, &c.device.person_id);
+    if let Err(e) = t.delete_work(team, person, run).await {
+        warn!(error = %e, run, "Round of a cancelled run not removed");
+    }
     common::run_cancel::settle_if_idle(
         &state.dynamo,
         &state.config.runs_table_name,
@@ -860,10 +869,11 @@ async fn give_up(
     .await;
 }
 
-/// Whether the waiting round's run ended with it (a run that can't be read
+/// The waiting round's run when it ended with it (one that can't be read
 /// didn't).
-async fn ended(t: &Tables, w: &Work) -> bool {
-    matches!(t.run_local(&w.team_id, &w.run_id).await, Ok(Some(r)) if r.round_over(w))
+async fn ended(t: &Tables, w: &Work) -> Option<RunRecord> {
+    let run = t.run_local(&w.team_id, &w.run_id).await.ok().flatten()?;
+    run.round_over(w).then_some(run)
 }
 
 async fn renew_held(
@@ -1123,8 +1133,8 @@ async fn make_offers(
     // A run that ended while it waited isn't offered to anyone.
     let mut gone = Vec::new();
     for w in works.iter().filter(|w| w.state != "claimed") {
-        if ended(&t, w).await {
-            forget_work(&t, &w.team_id, &w.person_id, &w.run_id).await;
+        if let Some(run) = ended(&t, w).await {
+            forget_work(&t, w, &run).await;
             gone.push(w.run_id.clone());
         }
     }
@@ -1215,7 +1225,9 @@ async fn make_offers(
                 if let Ok(Write::Refused) = said {
                     // Its person took it over just now: nothing waits for a
                     // machine any more.
-                    forget_work(&t, &w.team_id, &w.person_id, &w.run_id).await;
+                    if let Err(e) = t.delete_work(&w.team_id, &w.person_id, &w.run_id).await {
+                        warn!(error = %e, run = %w.run_id, "A taken over run's round not removed");
+                    }
                     continue;
                 }
                 t.audit(
@@ -1590,8 +1602,8 @@ pub async fn claim(
         }
         Err(e) => return unavailable("Waiting round not read", e),
     };
-    if ended(&t, &w).await {
-        forget_work(&t, &team_id, &c.device.person_id, &run_id).await;
+    if let Some(run) = ended(&t, &w).await {
+        forget_work(&t, &w, &run).await;
         return fail(
             StatusCode::CONFLICT,
             ErrorCode::OfferGone,

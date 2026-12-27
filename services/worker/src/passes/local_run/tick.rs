@@ -503,7 +503,7 @@ async fn to_cloud_at(
     }
     // The round that waits: taken for none, what started it would be lost.
     let work = match t.work(team, &rec.person, run_id).await {
-        Ok(work) => work,
+        Ok(work) => work.or_else(|| rec.ended_round.as_deref().cloned()),
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the run's round couldn't be read to move it");
             return not_now("the run's round couldn't be read", false);
