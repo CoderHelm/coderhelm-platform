@@ -41,9 +41,16 @@ pub async fn run(
     );
 
     let openspec_block = super::format_openspec_summary(plan);
+    // What was asked for after the plan is right where it differs from it.
+    let asked = match common::steer::beside_plan(&msg.answers) {
+        asked if asked.is_empty() => asked,
+        asked => format!(
+            "{asked}\nWhat these ask for is never an issue, a missed task or out of scope.\n"
+        ),
+    };
     let prompt = format!(
         r#"Review the implementation for issue #{number}: {title}
-{openspec}
+{openspec}{asked}
 Use the `get_diff` tool to see all changes compared to main. Then review for:
 
 1. **Task completeness** — Verify every task in the Tasks section is addressed by the diff. Flag any missed tasks.

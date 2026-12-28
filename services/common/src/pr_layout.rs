@@ -34,8 +34,7 @@ const FOLD_OPEN: &str = "<details><!-- fold -->";
 const FOLD_CLOSE: &str = "</details><!-- fold -->";
 
 /// The blocks of CoderHelm's that stay in sight: each exists only when
-/// something is wrong, or (`stack`) when another pull request goes first, or
-/// (`asked-after`) when the change follows words its plan doesn't have. A
+/// something is wrong, or (`stack`) when another pull request goes first. A
 /// stack block can also hold the pull request as a draft
 /// (`worker::passes::stack::hold`), so it is never left out.
 const VISIBLE_BLOCKS: &[&str] = &[
@@ -45,7 +44,6 @@ const VISIBLE_BLOCKS: &[&str] = &[
     "objections",
     "open-findings",
     "unfinished",
-    "asked-after",
 ];
 
 /// CoderHelm's blocks that stay in the description, collapsed, under

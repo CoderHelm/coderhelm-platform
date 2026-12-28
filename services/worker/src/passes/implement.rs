@@ -1087,6 +1087,7 @@ pub async fn run(
                 deadline,
             )),
             commits: (conventions, tokens),
+            told: common::steer::told_in(&msg.answers),
         },
         mcp_plugins: &loaded_mcp_plugins,
         lambda: &state.lambda,
@@ -2539,6 +2540,8 @@ struct WriteToolExecutor<'a> {
         common::git_conventions::GitConventions,
         common::git_conventions::Tokens,
     ),
+    /// What people wrote to the run: no commit message quotes it.
+    told: Vec<(String, String)>,
 }
 
 /// How many times the generated-file guard rejects edits to the SAME path
@@ -2691,7 +2694,8 @@ impl<'a> WriteToolExecutor<'a> {
     /// The commit message for the agent's own `message`, in the team's
     /// commit template when it set one.
     fn commit_message(&self, message: &str) -> String {
-        self.commits.0.commit_message(&self.commits.1, message)
+        let message = common::steer::in_own_words(message, &self.told);
+        self.commits.0.commit_message(&self.commits.1, &message)
     }
 
     async fn execute_tool(

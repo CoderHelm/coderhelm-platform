@@ -2032,6 +2032,38 @@ pub struct FeedbackMessage {
     /// ticket's fix run (`crate::security_fixes`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub security_ticket: String,
+    /// The messages on the run this round was started with or found
+    /// (`crate::steer::Message::id`): noted as answered when it is done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<String>,
+    /// What people wrote, when the round is for that and it isn't kept on the
+    /// run yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<Said>,
+}
+
+/// One comment a round on an open pull request is for.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct Said {
+    pub by: String,
+    pub text: String,
+    /// When CoderHelm received it (RFC 3339).
+    pub at: String,
+    /// Written on the pull request, not on the ticket.
+    #[serde(default)]
+    pub on_pull: bool,
+}
+
+impl Said {
+    /// Written on the ticket just now.
+    pub fn now(by: &str, text: &str) -> Said {
+        Said {
+            on_pull: false,
+            by: by.trim().to_string(),
+            text: text.trim().to_string(),
+            at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -2047,6 +2079,9 @@ pub struct ReviewComment {
     /// When true, this comment is prior thread context — not a comment to reply to.
     #[serde(default)]
     pub is_context: bool,
+    /// When it was written (RFC 3339); empty when that isn't known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub at: String,
 }
 
 // --- Onboard types ---

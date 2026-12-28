@@ -386,6 +386,7 @@ mod tests {
                 comment_id: None,
                 node_id: None,
                 is_context: false,
+                at: String::new(),
             }],
             trigger_author: "alice".into(),
             defer_count: 2,
@@ -393,6 +394,8 @@ mod tests {
             security_ticket: String::new(),
             round_attempt: 1,
             checks_only: String::new(),
+            asked: vec![],
+            said: vec![],
         });
         let json = serde_json::to_string(&msg).unwrap();
         let parsed: WorkerMessage = serde_json::from_str(&json).unwrap();

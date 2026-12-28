@@ -454,7 +454,7 @@ pub fn answers_note(answers: &[Answer]) -> String {
 }
 
 /// The answers from the oldest to the newest; those without a time first.
-fn by_time(answers: &[Answer]) -> Vec<&Answer> {
+pub(crate) fn by_time(answers: &[Answer]) -> Vec<&Answer> {
     let at = |a: &&Answer| chrono::DateTime::parse_from_rfc3339(a.answered_at.trim()).ok();
     let mut out: Vec<&Answer> = answers.iter().collect();
     out.sort_by_key(at);

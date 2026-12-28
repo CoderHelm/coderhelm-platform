@@ -847,6 +847,7 @@ async fn process_jira_payload(
                         pr_number: pr.pr_number,
                         review_id: 0,
                         review_body: format!("Jira ticket edited by {sender}: {note}"),
+                        said: vec![common::messages::Said::now(&sender, &note)],
                         comments: vec![],
                         trigger_author: String::new(),
                         ..Default::default()
@@ -1537,6 +1538,7 @@ async fn handle_jira_comment(
             pr_number,
             review_id: 0,
             review_body: format!("Jira comment by {comment_author}: {comment_body}"),
+            said: vec![common::messages::Said::now(comment_author, comment_body)],
             comments: vec![],
             // Not a GitHub comment: nobody to address on the PR.
             trigger_author: String::new(),

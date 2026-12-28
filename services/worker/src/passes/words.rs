@@ -14,7 +14,12 @@
 //! Every coder reads the ticket's answers (the cloud's prompt, a machine's
 //! brief, the checks after coding), so the words go there, under a line that
 //! says they count over the plan ([`common::steer::give`]). The run's record
-//! keeps them until a pull request has the work ([`common::steer::Message`]).
+//! keeps them, with what people asked on its pull request, as one list for
+//! every later round ([`common::steer::asked_since`]).
+//!
+//! A coder that has them says nothing about its work: they count as coded
+//! once that work was taken ([`coded`]), and until then the next step gets
+//! them again.
 
 use common::steer::{self, Message};
 use tracing::{info, warn};
@@ -79,9 +84,7 @@ pub(crate) async fn open(
 /// Whether some of `words` still have to reach a coder of this run: finished
 /// code is taken up again then.
 pub(crate) fn unread(words: &[Message]) -> bool {
-    words
-        .iter()
-        .any(|m| m.is_carried() && m.picked_at.is_empty())
+    words.iter().any(Message::unread)
 }
 
 /// Whether the finished `plan` is planned again because of `words`. An error
@@ -167,16 +170,19 @@ pub(crate) async fn planned(
     steer::mark_planned(db(state), run).await.map(|_| ())
 }
 
-/// What the run's pull request has beside its plan, for a round that works on
-/// that pull request: its coder keeps it, and so do the checks.
-pub(crate) async fn in_the_pull_request(
-    state: &WorkerState,
-    team: &str,
-    run_id: &str,
-) -> Vec<common::run_questions::Answer> {
+/// All that was asked for since the run's plan was made, for a round on its
+/// pull request: its coder keeps it, and so do the checks.
+pub(crate) async fn asked_since(state: &WorkerState, team: &str, run_id: &str) -> Vec<Message> {
+    let mut words = asked_and_read(state, team, run_id).await;
+    words.retain(Message::beside_the_plan);
+    words
+}
+
+/// Every message the run keeps.
+async fn asked_and_read(state: &WorkerState, team: &str, run_id: &str) -> Vec<Message> {
     let (dynamo, table) = db(state);
     match steer::read(dynamo, table, team, run_id).await {
-        Ok(words) => steer::in_the_pull_request(&words.unwrap_or_default()),
+        Ok(words) => words.unwrap_or_default(),
         Err(e) => {
             warn!(run_id, error = %e, "What was written after the run's plan wasn't read for a round");
             Vec::new()
@@ -184,11 +190,81 @@ pub(crate) async fn in_the_pull_request(
     }
 }
 
+/// `text` for GitHub without what people wrote to the run word for word.
+pub(crate) async fn in_own_words(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    text: &str,
+) -> String {
+    let words = asked_and_read(state, team, run_id).await;
+    steer::in_own_words(text, &steer::told_by(&words))
+}
+
 /// A coder of the run has them.
 pub(crate) async fn given(state: &WorkerState, team: &str, run_id: &str, by: &str) {
     if let Err(e) = steer::mark_given(db(state), (team, run_id), by).await {
         warn!(run_id, error = %e, "Not noted that the coder has what was written to the run");
     }
+}
+
+/// The work of the coder that had them was taken.
+pub(crate) async fn coded(state: &WorkerState, team: &str, run_id: &str) {
+    if let Err(e) = steer::mark_coded(db(state), (team, run_id)).await {
+        warn!(run_id, error = %e, "Not noted that the run's work follows what was written to it");
+    }
+}
+
+/// A round on the pull request is done with the requests `ids`.
+pub(crate) async fn answered(state: &WorkerState, team: &str, run_id: &str, ids: &[String]) {
+    if let Err(e) = steer::mark_answered(db(state), (team, run_id), ids).await {
+        warn!(run_id, error = %e, "Not noted that the round answered what was asked");
+    }
+}
+
+/// Keeps what a round was asked on the ticket, and the review comments it
+/// found on the pull request, with the run's other requests, and answers with
+/// their ids.
+pub(crate) async fn keep_asked(
+    state: &WorkerState,
+    msg: &crate::models::FeedbackMessage,
+    comments: &[crate::models::ReviewComment],
+) -> Vec<String> {
+    let mut asked = Vec::new();
+    let route = steer::Route::PrRound;
+    for (i, s) in msg.said.iter().enumerate() {
+        let source = match s.on_pull {
+            true => steer::Source::Review,
+            false => steer::Source::Ticket,
+        };
+        let mut m = Message::new("", &s.by, source, &s.text, route);
+        m.id = format!("said-{}-{i}", s.at);
+        m.at.clone_from(&s.at);
+        asked.push(m);
+    }
+    for c in comments.iter().filter(|c| !c.is_context) {
+        let Some(id) = c.comment_id else { continue };
+        let line = c.line.map(|l| format!(" line {l}")).unwrap_or_default();
+        let text = format!("On {}{line}: {}", c.path, c.body.trim());
+        let mut m = Message::new("", "", steer::Source::Review, &text, route);
+        m.id = format!("review-comment-{id}");
+        if !c.at.is_empty() {
+            m.at.clone_from(&c.at);
+        }
+        asked.push(m);
+    }
+    if asked.is_empty() {
+        return Vec::new();
+    }
+    for m in &mut asked {
+        m.picked_at = chrono::Utc::now().to_rfc3339();
+        m.picked_by = route.as_str().to_string();
+    }
+    let run = (msg.team_id.as_str(), msg.run_id.as_str());
+    if let Err(e) = steer::keep_review(db(state), run, &asked).await {
+        warn!(run_id = %msg.run_id, error = ?e, "The review's requests weren't kept on the run");
+    }
+    asked.into_iter().map(|m| m.id).collect()
 }
 
 /// The work is in pull request `number`.

@@ -5641,14 +5641,22 @@ async fn run_once(
         dismiss_stale,
     } = decision
     {
+        // A review is on GitHub: what people wrote to the run isn't in it.
+        let (mut said, mut inline) = (full_body.clone(), postable.inline.clone());
+        if let Some(run_id) = &own_run {
+            said = super::words::in_own_words(state, &msg.team_id, run_id, &said).await;
+            for c in &mut inline {
+                c.body = super::words::in_own_words(state, &msg.team_id, run_id, &c.body).await;
+            }
+        }
         match super::review_verdict::post(
             &github,
             &msg,
             &head_sha,
             event,
             dismiss_stale,
-            &full_body,
-            &postable.inline,
+            &said,
+            &inline,
             &final_verdict,
             review_judged.as_ref(),
         )
@@ -7200,6 +7208,10 @@ async fn forward_ask_to_fix_loop(state: &WorkerState, msg: &ReviewMessage, ask: 
         "review_body": ask,
         "comments": [],
         "trigger_author": msg.requested_by,
+        "said": [common::messages::Said {
+            on_pull: true,
+            ..common::messages::Said::now(&msg.requested_by, ask)
+        }],
     });
     match state
         .sqs

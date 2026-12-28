@@ -48,8 +48,9 @@ impl<'a> Live<'a> {
         v: &Voyage,
         item_id: &str,
         direction: &str,
-        // A person's own note, not what CoderHelm tells the round itself.
-        theirs: bool,
+        // Who wrote it, their id and name; nobody when CoderHelm tells the
+        // round itself.
+        theirs: Option<(&str, &str)>,
         keep_plan: bool,
     ) -> Result<(), String> {
         let it = v
@@ -82,12 +83,12 @@ impl<'a> Live<'a> {
         ));
         // The run's planner reads it, or its coder beside the plan.
         use common::steer::{Message, Route, Source};
-        let (who, name) = match theirs {
-            true => self.pressed(team, &v.id, item_id).await,
-            false => Default::default(),
+        let source = match theirs {
+            Some(_) => Source::Voyage,
+            None => Source::Own,
         };
-        let source = if theirs { Source::Voyage } else { Source::Own };
-        let word = Message::new(&who, &name, source, direction, Route::Carried);
+        let (who, name) = theirs.unwrap_or_default();
+        let word = Message::new(who, name, source, direction, Route::Carried);
         msg.words.push(word);
         if !keep_plan {
             msg.resume_from = None;
@@ -99,22 +100,6 @@ impl<'a> Live<'a> {
             msg.route_override = Some("cloud".into());
         }
         self.send(crate::models::WorkerMessage::Ticket(msg)).await
-    }
-
-    /// Who last decided something about the item, which a press writes down
-    /// before its round starts: their id and name. Nobody when that was
-    /// CoderHelm.
-    async fn pressed(&self, team: &str, voyage_id: &str, item_id: &str) -> (String, String) {
-        let made = store::decisions(&self.store, team, voyage_id, None, 20).await;
-        let made = made.unwrap_or_else(|e| {
-            warn!(voyage = voyage_id, error = %e, "Who pressed isn't known");
-            Vec::new()
-        });
-        let of_item = |d: &common::voyage::Decision| d.affects.iter().any(|a| a == item_id);
-        let last = made.into_iter().find(of_item);
-        last.filter(|d| d.by != "coderhelm")
-            .map(|d| (d.by, d.by_name))
-            .unwrap_or_default()
     }
 
     fn rules(&self) -> common::order_rules::DynamoRules {
@@ -670,13 +655,18 @@ impl Ports for Live<'_> {
                 ))
                 .await
             }
-            Effect::FixRound { item_id, note } => {
+            Effect::FixRound {
+                item_id,
+                note,
+                by,
+                by_name,
+            } => {
                 let direction = if note.trim().is_empty() {
                     "Fix what made the checks fail, from the failing check's evidence.".to_string()
                 } else {
                     note.clone()
                 };
-                let theirs = !note.trim().is_empty();
+                let theirs = (!note.trim().is_empty()).then_some((by.as_str(), by_name.as_str()));
                 self.round_again(team, v, item_id, &direction, theirs, true)
                     .await
             }
@@ -686,12 +676,17 @@ impl Ports for Live<'_> {
                     v,
                     item_id,
                     common::voyage_run::replan::FLAKY_DIRECTION,
-                    false,
+                    None,
                     true,
                 )
                 .await
             }
-            Effect::NewApproach { item_id, note } => {
+            Effect::NewApproach {
+                item_id,
+                note,
+                by,
+                by_name,
+            } => {
                 // A new plan: it waits for a yes whatever the voyage's
                 // approval setting says (`rows::force_yes`).
                 common::voyage_run::rows::put_force(&self.store, team, &v.id, item_id).await?;
@@ -699,7 +694,7 @@ impl Ports for Live<'_> {
                     "Plan a different approach from the last run's. {}",
                     note.trim()
                 );
-                let theirs = !note.trim().is_empty();
+                let theirs = (!note.trim().is_empty()).then_some((by.as_str(), by_name.as_str()));
                 self.round_again(team, v, item_id, direction.trim(), theirs, false)
                     .await
             }

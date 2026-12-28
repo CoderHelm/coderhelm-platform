@@ -1310,5 +1310,6 @@ async fn a_claim_notes_what_was_written_before_the_run() {
         };
         assert_eq!(kept[0].picked_by, by);
         assert!(!kept[0].waiting() && kept[0].open());
+        assert!(kept[0].unread(), "taking the round is no work yet");
     }
 }

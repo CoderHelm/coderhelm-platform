@@ -306,7 +306,7 @@ pub fn conversation_of(run_id: &str, item: &Item, after: Option<&str>) -> Conver
         .unwrap_or_default();
     notes.sort_by(|a, b| a.at.cmp(&b.at));
     let mut messages = steer::of_item(item);
-    messages.retain(|m| !m.is_own());
+    messages.retain(|m| !m.is_own() && !m.is_quiet());
     let mut cursor = after.clone();
     for t in notes
         .iter()
@@ -535,6 +535,7 @@ async fn fix_round(
         comments: vec![],
         // Not a GitHub comment: the reply is on the run.
         trigger_author: String::new(),
+        asked: vec![message.id.clone()],
         ..Default::default()
     });
     let body = serde_json::to_string(&feedback).map_err(|_| {
@@ -798,10 +799,17 @@ async fn retry(
 
 /// A pull request comment that mentions CoderHelm, kept in the run's
 /// conversation. Its own feedback round carries it, so it is kept as taken.
-pub async fn keep_pr_comment(state: &AppState, team: &str, run_id: &str, login: &str, body: &str) {
+/// Answers with its id there.
+pub async fn keep_pr_comment(
+    state: &AppState,
+    team: &str,
+    run_id: &str,
+    login: &str,
+    body: &str,
+) -> Option<String> {
     let text: String = body.trim().chars().take(steer::MAX_CHARS).collect();
     if text.is_empty() {
-        return;
+        return None;
     }
     let mut m = Message::new(
         login,
@@ -822,7 +830,40 @@ pub async fn keep_pr_comment(state: &AppState, team: &str, run_id: &str, login: 
     .await
     {
         warn!(run_id, error = ?e, "PR comment not kept in the run's conversation");
+        return None;
     }
+    Some(m.id)
+}
+
+/// What somebody asked for on the pull request without a word to CoderHelm: a
+/// review's text, or a comment beside it. A round does it, and the rounds
+/// after it read it with the run's other requests; the conversation people
+/// read doesn't show it. `id` is GitHub's, `at` when it was written.
+pub async fn keep_pr_request(
+    state: &AppState,
+    (team, run_id): (&str, &str),
+    login: &str,
+    body: &str,
+    id: &str,
+    at: &str,
+) -> Option<String> {
+    if body.trim().is_empty() {
+        return None;
+    }
+    let (source, route) = (Source::Review, Route::PrRound);
+    let mut m = Message::new(login, &format!("@{login}"), source, body, route);
+    m.id = id.to_string();
+    if !at.is_empty() {
+        m.at = at.to_string();
+    }
+    m.picked_at.clone_from(&m.at);
+    m.picked_by = route.as_str().into();
+    let db = (&state.dynamo, state.config.runs_table_name.as_str());
+    if let Err(e) = steer::keep_review(db, (team, run_id), std::slice::from_ref(&m)).await {
+        warn!(run_id, error = ?e, "A request on the pull request wasn't kept on the run");
+        return None;
+    }
+    Some(m.id)
 }
 
 #[cfg(test)]

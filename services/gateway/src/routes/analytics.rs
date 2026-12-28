@@ -227,7 +227,7 @@ impl RunRow {
             answers: answers_on(i),
             messages: common::steer::of_item(i)
                 .iter()
-                .filter(|m| !m.is_carried())
+                .filter(|m| !m.is_carried() && !m.is_quiet())
                 .count() as u64,
         }
     }

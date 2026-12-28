@@ -205,6 +205,11 @@ impl Git {
         Some(self.text(sha))
     }
 
+    /// The message of a commit.
+    pub fn message(&self, sha: &str) -> String {
+        self.commits[sha].message.clone()
+    }
+
     /// The author's name of a commit.
     pub fn author(&self, sha: &str) -> String {
         self.commits

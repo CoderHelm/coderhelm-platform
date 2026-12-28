@@ -146,11 +146,13 @@ const HOW: &str = "(only how)";
 
 /// The model's stand-in: answers each step, and keeps every call. The plan it
 /// answers can be changed.
-async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>) {
+async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>, Coder) {
     let calls: Arc<Mutex<Vec<Call>>> = Default::default();
     let kept = calls.clone();
     let plan = Arc::new(Mutex::new(good_plan()));
     let planned = plan.clone();
+    let coder = Coder::default();
+    let codes = coder.clone();
     let reply = move |req: &Value| {
         let step = step_of(&req["system"].to_string());
         kept.lock().unwrap().push(Call {
@@ -158,6 +160,12 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>) {
             model: req["model"].as_str().unwrap_or("").to_string(),
             asked: req["messages"].to_string(),
         });
+        let writes = codes.lock().unwrap().clone();
+        if let Some(text) = writes.filter(|_| can_write(req)) {
+            let file = json!({"path": "src/cart/summary.ts", "content": text,
+                "message": "Show the note", "reason": "The ticket asks for it."});
+            return asks_for_tools(&[("write_file", file)]);
+        }
         streamed(&match step {
             "plan" => planned.lock().unwrap().clone(),
             "triage" => json!({"complexity": "simple", "summary": "Show the gift note.",
@@ -177,7 +185,38 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>) {
         })
     };
     serve_model(key, Arc::new(reply)).await;
-    (calls, plan)
+    (calls, plan, coder)
+}
+
+/// What the cloud's coder writes into the cart's summary; nothing at first.
+type Coder = Arc<Mutex<Option<String>>>;
+
+/// A coder's first turn.
+fn can_write(req: &Value) -> bool {
+    let tools = req["tools"].as_array();
+    tools.is_some_and(|t| t.iter().any(|t| t["name"] == "write_file"))
+        && !req["messages"].to_string().contains("tool_result")
+}
+
+/// What a model streams back when it uses these tools.
+pub(crate) fn asks_for_tools(calls: &[(&str, Value)]) -> String {
+    let mut events = vec![
+        json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"x",
+        "content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+    ];
+    for (i, (name, input)) in calls.iter().enumerate() {
+        events.push(json!({"type":"content_block_start","index":i,
+            "content_block":{"type":"tool_use","id":format!("t{i}"),"name":name,"input":{}}}));
+        events.push(json!({"type":"content_block_delta","index":i,
+            "delta":{"type":"input_json_delta","partial_json":input.to_string()}}));
+        events.push(json!({"type":"content_block_stop","index":i}));
+    }
+    events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}));
+    events.push(json!({"type":"message_stop"}));
+    events
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect()
 }
 
 /// What a model's stand-in streams back for a request.
@@ -402,6 +441,8 @@ struct Replay {
     calls: Arc<Mutex<Vec<Call>>>,
     /// What the cloud's planner answers.
     plan: Arc<Mutex<String>>,
+    /// What its coder writes.
+    coder: Coder,
     run: String,
     /// Queue messages already taken.
     taken: usize,
@@ -413,7 +454,7 @@ impl Replay {
         let aws = crate::fake_aws::start().await;
         let git = Arc::new(Mutex::new(Git::new()));
         let key = format!("replay-{}", ulid::Ulid::new());
-        let (calls, plan) = model(&key).await;
+        let (calls, plan, coder) = model(&key).await;
         let state = crate::fake_aws_state::state_with(
             &aws.url,
             github({
@@ -467,6 +508,7 @@ impl Replay {
             git,
             calls,
             plan,
+            coder,
             run: ulid::Ulid::new().to_string(),
             taken: 0,
         }
@@ -6882,6 +6924,8 @@ fn changes_asked_to_a_voyages_plan_reach_the_planner() {
         let asks = Effect::NewApproach {
             item_id: "a".into(),
             note: "Show it above the price".into(),
+            by: ANA.into(),
+            by_name: "Ana Moreau".into(),
         };
         live.effect(TEAM, &v, &asks).await.unwrap();
         drop(live);
@@ -7140,14 +7184,32 @@ fn a_message_reaches_a_machines_coder_and_the_pull_request() {
         assert!(!r.messages()[0].waiting(), "a lease would give it again");
 
         r.machine_reads_the_brief().await;
-        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        assert!(r.messages()[0].unread(), "taking the round is no work yet");
+        // The machine's text quotes it all the same.
+        let quoted = "Ana Moreau asked for \"Show it in italics\".";
+        let mut found = all_passed();
+        found.description = format!("{}\n\n{quoted}", found.description);
+        let landing = r.machine_uploads(1, NOTED, Some(found), None).await;
+        let t = r.tables();
+        let work: Option<Accepted> = t.blob(&landing.upload_key).await.unwrap();
+        let mut work = work.unwrap();
+        work.commits[0].message = format!("Show the note\n\n{quoted}");
+        t.put_blob(&landing.upload_key, &work).await.unwrap();
+        crate::passes::local_run::land::run(&r.state, landing)
+            .await
+            .unwrap();
+        assert!(!r.messages()[0].unread(), "{}", r.story());
         r.go_on().await;
-        let body = {
+        let on_github = {
             let git = r.git.lock().unwrap();
-            git.pull.as_ref().expect("a pull request").body.clone()
+            let body = &git.pull.as_ref().expect("a pull request").body;
+            assert!(body.contains("gift note under its name"), "{body}");
+            [body.clone(), git.message(&git.head())]
         };
-        assert!(body.contains("Asked after the plan"), "{body}");
-        assert!(body.contains("Ana Moreau: `Show it in italics`"), "{body}");
+        for text in on_github {
+            assert!(!text.contains("italics"), "{text}");
+            assert!(!text.contains("Ana Moreau asked"), "{text}");
+        }
         let m = r.messages().remove(0);
         assert!(!m.done_at.is_empty(), "{}", r.story());
         assert_eq!(m.reply, "Pull request #1 was written with it.");
@@ -7235,11 +7297,255 @@ fn a_message_on_an_open_pull_request_reaches_its_fix_round() {
             r.whole_story()
         );
         let plan = &brief.plan_summary;
-        assert!(plan.contains("the pull request has it already"), "{plan}");
+        assert!(plan.contains("Keep what the pull request has"), "{plan}");
         assert!(plan.contains("Show it in italics"), "{plan}");
         assert!(!plan.contains("Do what it says"), "{plan}");
-        let has = crate::passes::words::in_the_pull_request(&r.state, TEAM, &r.run).await;
-        assert!(has[0].question.contains("keep it that way"), "{has:?}");
+    });
+}
+
+impl Replay {
+    /// A run whose pull request was made with `first`, and a round on it that
+    /// did `then`, which Ana wrote on the run's page.
+    async fn asked_twice(first: &str, then: &str) -> Replay {
+        use common::steer::{Message, Route, Source};
+        let mut r = Replay::new().await;
+        r.reach_the_code_with(first).await;
+        r.machine_reads_the_brief().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        r.go_on().await;
+        r.waits_for_ci().await;
+        let mut m = Message::new(ANA, "Ana Moreau", Source::Page, then, Route::FixRound);
+        m.picked_at.clone_from(&m.at);
+        m.picked_by = "fix_round".into();
+        let runs = r.state.config.runs_table_name.as_str();
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &m);
+        kept.await.unwrap();
+        let mut round = comment_on(&r, 0);
+        round.review_body = format!("Ana Moreau wrote on the run page:\n{then}");
+        round.trigger_author = String::new();
+        round.asked = vec![m.id];
+        crate::passes::feedback::run(&r.state, round).await.unwrap();
+        assert!(r.messages()[1].done_at.is_empty(), "{}", r.story());
+        r.machine_sends(2, SHORTER, Some(all_passed())).await;
+        assert!(!r.messages()[1].done_at.is_empty(), "{}", r.whole_story());
+        r.waits_for_ci().await;
+        r
+    }
+
+    /// Nothing of its last round is left, and its pull request is checked.
+    async fn waits_for_ci(&self) {
+        let t = self.tables();
+        t.delete_work(TEAM, ANA, &self.run).await.unwrap();
+        let sets = [
+            ("status", text("awaiting_ci")),
+            ("local_state", text("pushed")),
+        ];
+        t.set_run(TEAM, &self.run, &sets).await.unwrap();
+    }
+}
+
+const SHORTER: &str = "export function summary(cart: Cart): string[] {\n  return cart.lines.flatMap((l) => [l.name, l.note].filter(Boolean));\n}\n";
+
+/// Blue, and then red: every later round and review reads both in the order
+/// they were asked for, and that the later one counts.
+fn blue_then_red(text: &str) {
+    let at = |t: &str| text.find(t).unwrap_or_else(|| panic!("no {t:?} in {text}"));
+    assert!(at("Make it blue") < at("Make it red after all"), "{text}");
+    assert!(text.contains("the later one counts"), "{text}");
+}
+
+#[test]
+fn a_message_on_the_pull_request_counts_over_an_earlier_one() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        // CI's round on her machine.
+        let r = Replay::asked_twice("Make it blue", "Make it red after all").await;
+        let routed = r.is_routed_by(3, RoundKind::CiFix, &r.resume()).await;
+        assert!(matches!(routed, Routed::Local), "{}", r.whole_story());
+        let round = r.offered_round().await.round;
+        let brief = r.brief(round).await.unwrap();
+        blue_then_red(&brief.plan_summary);
+        // The Reviewer of its pull request.
+        let item = r.state.dynamo.get_item();
+        let item = item.table_name(&r.state.config.runs_table_name);
+        let item = item.key("team_id", text(TEAM)).key("run_id", text(&r.run));
+        let item = item.send().await.unwrap().item.unwrap();
+        let ledger = crate::passes::own_review_ledger::ticket_text(&r.state, TEAM, &item);
+        blue_then_red(&crate::passes::review_pr::own_ticket_section(&ledger.await));
+    });
+}
+
+/// The same in the cloud: CI's round there, and the run's own review.
+#[test]
+fn a_message_on_the_pull_request_counts_in_the_clouds_rounds() {
+    deep(|| async {
+        for ci in ["failure", "success"] {
+            let mut r = Replay::asked_twice("Make it blue", "Make it red after all").await;
+            // The cloud checks and reviews its last work itself.
+            let cloud = [
+                ("local_follow_choice", text("cloud")),
+                ("local_trust", text("")),
+            ];
+            r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+            r.git.lock().unwrap().ci = Some(ci);
+            let from = r.called();
+            r.taken = r.aws.store.sent().len();
+            let WorkerMessage::Resume(resume) = r.resume() else {
+                unreachable!()
+            };
+            Box::pin(crate::passes::resume::run(&r.state, resume))
+                .await
+                .unwrap();
+            r.go_on().await;
+            let calls = r.calls.lock().unwrap()[from..].to_vec();
+            let what = match ci {
+                "failure" => "Implement",
+                _ => "Review the implementation",
+            };
+            let asked = calls.iter().find(|c| c.asked.contains(what));
+            let asked = asked.unwrap_or_else(|| panic!("{ci}: {}", r.whole_story()));
+            blue_then_red(&asked.asked);
+        }
+    });
+}
+
+/// Finished code is taken up again in the cloud: a machine would start from
+/// the base. The step that ended right after it was given them, or a machine
+/// that took the round and went away, leaves them to be coded.
+#[test]
+fn a_message_nobody_coded_yet_is_coded_by_the_next_step() {
+    for (by, left) in [("cloud", "implement"), ("local:mbp", "implement_started")] {
+        deep(move || async move {
+            let mut r = Replay::new().await;
+            r.step(r.ticket(None)).await;
+            let branch = r.branches().first().cloned().expect("a branch");
+            let summary = "src/cart/summary.ts";
+            let made = (summary, NOTED);
+            let said = "Show the gift note";
+            let mut git = r.git.lock().unwrap();
+            git.coderhelm_writes(&branch, made, said);
+            drop(git);
+            let usage = crate::models::TokenUsage::default();
+            let (run, next) = (r.run.clone(), ulid::Ulid::new().to_string());
+            crate::passes::save_checkpoint(&r.state, TEAM, &run, "implement", &branch, 0, &usage)
+                .await;
+            r.ready_machine().await;
+            // The run as that step or machine left it.
+            let mut word = wrote("Show it in italics");
+            word.picked_at = "2026-12-27T14:00:00Z".into();
+            word.picked_by = by.into();
+            let words = serde_json::to_string(&[word]).unwrap();
+            r.aws.store.put(
+                "runs",
+                &[
+                    ("team_id", json!(TEAM)),
+                    ("run_id", json!(next)),
+                    ("ticket_id", json!("SHOP-42")),
+                    ("status", json!("running")),
+                    ("steer", json!(words)),
+                    ("steer_v", json!(1)),
+                    ("plan_on_branch", json!(branch)),
+                ],
+            );
+            crate::passes::save_checkpoint(&r.state, TEAM, &next, left, &branch, 0, &usage).await;
+            let from = r.called();
+            r.retries_in("failed", |m| {
+                m.new_run_id = Some(next.clone());
+                m.continuation_run_id = Some(next.clone());
+                m.model_retries = 1;
+                m.assignee_id = Some(ANA.into());
+            })
+            .await;
+            r.run = next;
+            assert!(r.brief(1).await.is_none(), "{by}: {}", r.whole_story());
+            let asked = r.coder_asked(from).join("\n");
+            assert!(asked.contains("Show it in italics"), "{by}: {}", r.story());
+            let on = r.row()["plan_on_branch"].clone();
+            assert_eq!(on, json!(branch), "{by}: {}", r.story());
+            let kept = r.git.lock().unwrap().read(&branch, summary);
+            assert_eq!(kept.as_deref(), Some(NOTED), "the code is gone");
+        });
+    }
+}
+
+/// The fix of an open pull request that doesn't land leaves the message to
+/// be followed; the one that lands follows it.
+#[test]
+fn a_message_counts_as_followed_once_the_fix_landed() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        let branch = r.branches().first().cloned().expect("a branch");
+        let pulls = [
+            ("branch", text(&branch)),
+            ("pr_url", text("https://github.com/fernway/shop/pull/1")),
+            (
+                "pr_number",
+                aws_sdk_dynamodb::types::AttributeValue::N("1".into()),
+            ),
+        ];
+        r.tables().set_run(TEAM, &r.run, &pulls).await.unwrap();
+        let usage = crate::models::TokenUsage::default();
+        let done = crate::passes::save_checkpoint(&r.state, TEAM, &r.run, "pr", &branch, 0, &usage);
+        done.await;
+        let to: &'static str = format!("/git/refs/heads/{branch}").leak();
+        {
+            let mut g = r.git.lock().unwrap();
+            let made = ("src/cart/summary.ts", NOTED);
+            g.coderhelm_writes(&branch, made, "Show the gift note");
+            g.pull = Some(pull("Show the gift note", &branch, false));
+            g.ci = Some("failure");
+            g.refuses = Some(to);
+        }
+        *r.coder.lock().unwrap() = Some(SHORTER.into());
+        let from = r.called();
+        r.retries_in("failed", |m| m.words = vec![wrote("Show it in italics")])
+            .await;
+        let asked = r.coder_asked(from).join("\n");
+        assert!(asked.contains("Show it in italics"), "{}", r.whole_story());
+        let word = r.messages().remove(0);
+        assert!(word.unread(), "{word:?}\n{}", r.whole_story());
+
+        r.git.lock().unwrap().refuses = None;
+        r.retries("failed").await;
+        let word = r.messages().remove(0);
+        assert!(word.coded, "{word:?}\n{}", r.whole_story());
+        assert!(!word.done_at.is_empty(), "{word:?}");
+        let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept.as_deref(), Some(SHORTER), "{}", r.whole_story());
+    });
+}
+
+/// The new plan ended in a question before it was there: the Retry still
+/// makes it on the code there is, and says why it asks.
+#[test]
+fn a_message_that_changes_the_plan_keeps_the_code_when_planning_stops() {
+    deep(|| async {
+        let mut r = Replay::waits_for_a_yes().await;
+        r.says_yes().await;
+        let branch = r.branches().first().cloned().expect("a branch");
+        let mut git = r.git.lock().unwrap();
+        let made = ("src/cart/summary.ts", NOTED);
+        git.coderhelm_writes(&branch, made, "Show the gift note");
+        drop(git);
+        let usage = crate::models::TokenUsage::default();
+        let (at_code, started) = (at(&r, &branch), "implement_started");
+        crate::passes::save_checkpoint(&r.state, TEAM, &r.run, started, &branch, 0, &usage).await;
+        r.planner_asks();
+        r.retries_in("failed", |m| {
+            m.words = vec![wrote("Show it above the price")]
+        })
+        .await;
+        assert_eq!(r.row()["plan_on_branch"], json!(branch), "{}", r.story());
+        *r.plan.lock().unwrap() = good_plan();
+        r.retries("failed").await;
+        assert_eq!(r.row()["status"], json!("needs_input"), "{}", r.story());
+        let asked: Value = serde_json::from_str(r.row()["questions"].as_str().unwrap()).unwrap();
+        let why = &asked["questions"][0]["why"];
+        assert_eq!(why, common::foryou::PLAN_CHANGED, "{asked}");
+        let read = r.planner_asked();
+        assert!(read.contains(ON_BRANCH), "{read}");
+        still_on(&r, &branch, &at_code);
     });
 }
 
@@ -7276,14 +7582,16 @@ fn a_voyages_fix_round_is_told_what_to_do() {
                 false => Effect::FixRound {
                     item_id: "a".into(),
                     note: "The currency is wrong in the snapshot".into(),
+                    by: ANA.into(),
+                    by_name: "Ana Moreau".into(),
                 },
             };
             let before = r.aws.store.sent().len();
             let live = crate::passes::voyage_run_live::Live::new(&r.state);
-            // The log, oldest first: the press is the item's newest line.
+            // Somebody decided something else about the item since.
             for (at, by, name, item) in [
-                ("2026-12-27T10:00:00Z", "USER#bo", "Bo Lindqvist", "a"),
-                ("2026-12-27T11:00:00Z", ANA, "Ana Moreau", "a"),
+                ("2026-12-27T10:00:00Z", ANA, "Ana Moreau", "a"),
+                ("2026-12-27T11:00:00Z", "USER#bo", "Bo Lindqvist", "a"),
                 ("2026-12-27T12:00:00Z", "USER#cy", "Cy Park", "b"),
             ] {
                 let d = json!({"id": "", "kind": "setting", "text": "SHOP-42: pressed",

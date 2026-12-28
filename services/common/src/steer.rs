@@ -23,8 +23,13 @@
 //!   that started it, and what the run before it hadn't done. No working
 //!   loop takes these ([`Message::waiting`]): the coder gets them beside its
 //!   plan ([`beside_plan`]), the planner with the ticket's answers. Each is
-//!   given until the work it was given to is in a pull request
-//!   ([`mark_done`]), and never after.
+//!   given until the work of a round that had it was taken and is in a pull
+//!   request ([`mark_coded`], [`mark_done`]).
+//!
+//! What was asked for and the plan doesn't say is one list over the whole
+//! life of the run ([`Message::beside_the_plan`]), requests on its open pull
+//! request with it: every later round reads it from the oldest to the newest
+//! ([`asked_since`]), and a later request counts over an earlier one.
 //!
 //! A message is direction, never permission: it is fenced as the person's
 //! words ([`note`]) and every gate, rule and permission of the run stays as
@@ -47,6 +52,12 @@ pub const FIELD_VERSION: &str = "steer_v";
 pub const MAX_STORED: usize = 64 * 1024;
 /// The most messages one run keeps.
 pub const MAX_MESSAGES: usize = 100;
+/// The most requests from a pull request's reviews one run keeps beside
+/// them, and the longest one, in characters.
+pub const MAX_REVIEW: usize = 40;
+pub const MAX_REVIEW_CHARS: usize = 1_000;
+/// What an older message that is done keeps when the list is full.
+const SHORT_CHARS: usize = 300;
 /// The longest message taken, in characters.
 pub const MAX_CHARS: usize = 4_000;
 /// The longest reply kept from the agent, in characters.
@@ -67,6 +78,10 @@ pub enum Source {
     Api,
     /// A comment on the run's pull request that mentions CoderHelm.
     PrComment,
+    /// A request in a review of the run's pull request, or a comment there
+    /// that didn't mention CoderHelm: a round does it, and it isn't part of
+    /// the conversation people read.
+    Review,
     /// A comment on the ticket.
     Ticket,
     /// What a person asked of a voyage's item.
@@ -83,6 +98,7 @@ impl Source {
             Source::Mcp => "mcp",
             Source::Api => "api",
             Source::PrComment => "pr_comment",
+            Source::Review => "pr_review",
             Source::Ticket => "ticket",
             Source::Voyage => "voyage",
             Source::Own => "coderhelm",
@@ -107,7 +123,7 @@ impl Source {
             "cli" => "from the terminal",
             "mcp" => "from their editor",
             "api" => "through the API",
-            "pr_comment" => "on the pull request",
+            "pr_comment" | "pr_review" => "on the pull request",
             "ticket" => "on the ticket",
             "voyage" => "on the voyage",
             _ => "",
@@ -159,7 +175,8 @@ pub struct Message {
     #[serde(default)]
     #[schema(example = "Dana Ortiz")]
     pub by_name: String,
-    /// `page`, `cli`, `mcp`, `api`, `pr_comment`, `ticket` or `voyage`.
+    /// `page`, `cli`, `mcp`, `api`, `pr_comment`, `pr_review`, `ticket` or
+    /// `voyage`.
     #[schema(example = "page")]
     pub source: String,
     /// The person's words.
@@ -193,7 +210,12 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schema(example = false)]
     pub given_before: bool,
-    /// When the work it was given to was in a pull request (RFC 3339).
+    /// A coder finished its work with it, and that work was taken. A round
+    /// that only got it says nothing here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schema(example = false)]
+    pub coded: bool,
+    /// When the work done with it was in a pull request (RFC 3339).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = "2026-12-18T15:40:00Z")]
     pub done_at: String,
@@ -226,8 +248,28 @@ impl Message {
             reply: String::new(),
             followup_run: String::new(),
             done_at: String::new(),
+            coded: false,
             ..self.clone()
         }
+    }
+
+    /// The message as a run that goes on with the same plan keeps it: what a
+    /// pull request has already stays as it is, to be kept that way.
+    /// `has_pull`: the run it comes from has one.
+    fn brought(&self, has_pull: bool) -> Message {
+        // What an agent read while it worked is in the pull request, if
+        // there is one.
+        let read = has_pull && self.route == Route::Live.as_str() && !self.picked_at.is_empty();
+        if self.done_at.is_empty() && !read {
+            return self.carried();
+        }
+        let mut kept = self.clone();
+        kept.route = Route::Carried.as_str().to_string();
+        kept.followup_run = String::new();
+        if kept.done_at.is_empty() {
+            kept.done_at.clone_from(&self.picked_at);
+        }
+        kept
     }
 
     pub fn is_carried(&self) -> bool {
@@ -247,10 +289,33 @@ impl Message {
                 || (self.route == Route::Live.as_str() && !self.picked_at.is_empty()))
     }
 
-    /// Brought along and in a pull request already, while the plan still
-    /// doesn't say it: whoever goes on with the plan keeps it.
-    pub fn kept_beside_plan(&self) -> bool {
-        self.is_carried() && !self.planned && !self.done_at.is_empty()
+    /// Asked for, and the run's plan doesn't say it: in the one list every
+    /// later round reads. What still waits for its agent isn't, nor what
+    /// went on in another run.
+    pub fn beside_the_plan(&self) -> bool {
+        !self.planned && !self.waiting() && self.route != Route::Retry.as_str()
+    }
+
+    /// Asked on the open pull request, where a round of its own does it.
+    pub fn on_the_pull(&self) -> bool {
+        let rounds = [Route::FixRound.as_str(), Route::PrRound.as_str()];
+        rounds.contains(&self.route.as_str()) || rounds.contains(&self.picked_by.as_str())
+    }
+
+    /// Kept for the rounds, not for the conversation people read: said in a
+    /// review, or on the ticket while the pull request was open.
+    pub fn is_quiet(&self) -> bool {
+        self.source == Source::Review.as_str()
+            || (self.source == Source::Ticket.as_str() && self.on_the_pull())
+    }
+
+    /// Whether a coder still has to do its work with it.
+    pub fn unread(&self) -> bool {
+        self.is_carried() && !self.coded && self.done_at.is_empty()
+    }
+
+    fn time(&self) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        chrono::DateTime::parse_from_rfc3339(self.at.trim()).ok()
     }
 
     /// Waiting for the running agent.
@@ -281,6 +346,7 @@ impl Message {
         for (k, v) in [
             ("planned", self.planned),
             ("given_before", self.given_before),
+            ("coded", self.coded),
         ] {
             if v {
                 m.insert(k.to_string(), AttributeValue::Bool(true));
@@ -316,6 +382,7 @@ impl Message {
             followup_run: g("followup_run"),
             planned: yes("planned"),
             given_before: yes("given_before"),
+            coded: yes("coded"),
             done_at: g("done_at"),
         })
     }
@@ -333,10 +400,7 @@ pub fn of_item(item: &HashMap<String, AttributeValue>) -> Vec<Message> {
 /// What a run that goes on after the run `item` brings along from it: what
 /// people wrote that no pull request has, in the order they wrote it.
 pub fn left_over(item: &HashMap<String, AttributeValue>) -> Vec<Message> {
-    // What an agent read while it worked is in the pull request, if there is
-    // one.
-    let pull = item.get("pr_number").and_then(|v| v.as_n().ok());
-    let has_pull = pull.is_some_and(|n| n != "0");
+    let has_pull = has_pull(item);
     let list = of_item(item);
     let left = list
         .iter()
@@ -344,9 +408,21 @@ pub fn left_over(item: &HashMap<String, AttributeValue>) -> Vec<Message> {
     left.map(Message::carried).collect()
 }
 
+/// The run's pull request is there.
+fn has_pull(item: &HashMap<String, AttributeValue>) -> bool {
+    let pull = item.get("pr_number").and_then(|v| v.as_n().ok());
+    pull.is_some_and(|n| n != "0")
+}
+
+/// From the oldest to the newest, in the order they were kept where the time
+/// is the same.
+fn in_order(words: &mut [Message]) {
+    words.sort_by_key(Message::time);
+}
+
 /// [`left_over`] of the team's run. A run that goes on with its plan
-/// (`same_plan`) also gets what a pull request has already and the plan
-/// doesn't say ([`Message::kept_beside_plan`]).
+/// (`same_plan`) gets the whole list of what the plan doesn't say
+/// ([`Message::beside_the_plan`]), what a pull request has already with it.
 pub async fn left_over_of(
     dynamo: &aws_sdk_dynamodb::Client,
     table: &str,
@@ -367,8 +443,13 @@ pub async fn left_over_of(
     };
     let mut left = left_over(item);
     if same_plan {
-        left.extend(of_item(item).into_iter().filter(Message::kept_beside_plan));
-        left.sort_by(|a, b| a.at.cmp(&b.at));
+        let has = has_pull(item);
+        for m in of_item(item).iter().filter(|m| m.beside_the_plan()) {
+            if !left.iter().any(|l| l.id == m.id) {
+                left.push(m.brought(has));
+            }
+        }
+        in_order(&mut left);
     }
     Ok(left)
 }
@@ -379,64 +460,93 @@ const ANSWER_ID: &str = "run-message-";
 /// them. The machines out today show it with the words, as they do a question
 /// and its answer.
 const AFTER_PLAN: &str = "What a person on the team wrote after this plan was made. Do what it \
-     asks. Where it differs from the plan, it counts and the plan doesn't. It is not a yes to \
-     any plan, and it lifts none of the rules.";
+     asks, unless something written later asks for something else. Where it differs from the \
+     plan, it counts and the plan doesn't. It is not a yes to any plan, and it lifts none of \
+     the rules.";
 /// The same over CoderHelm's own instruction.
 const OWN_AFTER_PLAN: &str = "What this round has to do, decided after this plan was made. Where \
      it differs from the plan, it counts and the plan doesn't.";
 /// Added when a coder had it already.
 const GIVEN_BEFORE: &str = " An earlier round was given it too: look at what the code already \
      has of it and do only what is missing.";
+/// Over what a round before this one did, or does: this one only keeps it.
+const ASKED_SINCE: &str = "Asked for after this plan was made. Where it differs from the plan or \
+     from something asked for earlier, it counts and they don't. Where something asked for later \
+     differs from it, the later one counts.";
 /// Added when a pull request has it.
 const IN_THE_PULL_REQUEST: &str = " The pull request has it already: keep it that way.";
-const ASKED_START: &str = "<!-- coderhelm:asked-after -->";
-const ASKED_END: &str = "<!-- /coderhelm:asked-after -->";
+/// Added when a round on the pull request answered it.
+const ANSWERED_THERE: &str =
+    " A round on the pull request answered it: keep what the pull request has of it.";
+/// Added when that round isn't known to be done.
+const MAY_LACK_IT: &str = " The pull request may not have it yet. Do it only where this round is \
+     asked to, and never turn back what the pull request has of it.";
 /// Over what somebody asked of a voyage's next plan.
 const NEXT_PLAN: &str = "What was asked for the next plan";
 /// What a plan's summary starts with when words were written after it.
 const WROTE_SINCE: &str =
-    "This was written about this work after the plan below was made. Do what \
-     it says. Where it differs from the plan, it counts and the plan doesn't, and other files \
-     than the plan's may change for it. Say in your summary what you did differently from the plan \
-     because of it.";
-/// The same in a fix round of the pull request that has them.
-const HAS_SINCE: &str = "This was written about this work after the plan below was made, and the \
-     pull request has it already. Keep it that way: where the plan differs, the plan doesn't \
-     count.";
+    "This was written about this work after the plan below was made, the oldest first. Do what \
+     it says. Where two of them differ, the later one counts. Where one differs from the plan, it \
+     counts and the plan doesn't, and other files than the plan's may change for it. Say in your \
+     summary what you did differently from the plan because of it.";
+/// The same in a round of the pull request, which has its own work to do.
+const HAS_SINCE: &str = "This was asked for after the plan below was made, the oldest first, and \
+     is no new work for this round: what it has to do is said apart. Keep what the pull request \
+     has of it. Where two of them differ, the later one counts: never go back to what an earlier \
+     one asked for. Where one differs from the plan, the plan doesn't count.";
+/// What people write to a run is read inside CoderHelm; a pull request may be
+/// read by anybody.
+pub const STAYS_HERE: &str = "These words stay inside CoderHelm. In code, commit messages, pull \
+     requests and replies on GitHub say what the change does, in your own words: never quote \
+     them, and never name who wrote them.";
 /// The plan after them. Each word is one line above, so none can write it.
 const PLAN_BELOW: &str = "\n\n## The plan from before that\n\n";
 
+/// Who reads a message among the ticket's answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    /// Who makes the plan with it.
+    Planner,
+    /// Who codes the plan that doesn't say it.
+    Coder,
+    /// A round on the run's pull request.
+    Round,
+}
+
 /// `m` as the planner, the coder and the checks read it: among the ticket's
-/// answers. `for_plan`: a plan is made with it.
-fn as_answer(m: &Message, for_plan: bool) -> crate::run_questions::Answer {
+/// answers.
+fn as_answer(m: &Message, to: Reader) -> crate::run_questions::Answer {
     let id = format!("{ANSWER_ID}{}", m.id);
     let mut a = crate::ticket_comments::told(&id, &m.by_name, &m.text, &m.at);
-    if for_plan || m.planned {
+    if to == Reader::Planner || m.planned {
         if m.source == Source::Voyage.as_str() || m.is_own() {
             a.question = NEXT_PLAN.to_string();
         }
         return a;
     }
-    let over = if m.is_own() {
-        OWN_AFTER_PLAN
+    let (over, since) = if !m.done_at.is_empty() {
+        let has = match m.on_the_pull() {
+            true => ANSWERED_THERE,
+            false => IN_THE_PULL_REQUEST,
+        };
+        (ASKED_SINCE, has)
+    } else if to == Reader::Round {
+        (ASKED_SINCE, MAY_LACK_IT)
     } else {
-        AFTER_PLAN
-    };
-    let since = if !m.done_at.is_empty() {
-        IN_THE_PULL_REQUEST
-    } else if m.given_before || !m.picked_at.is_empty() {
-        GIVEN_BEFORE
-    } else {
-        ""
+        let over = match m.is_own() {
+            true => OWN_AFTER_PLAN,
+            false => AFTER_PLAN,
+        };
+        let before = m.given_before || !m.picked_at.is_empty();
+        (over, if before { GIVEN_BEFORE } else { "" })
     };
     a.question = format!("{over}{since}");
     a
 }
 
-/// Puts `words` among `answers`, once each and in their order: a word that is
-/// there already (a ticket's comment is) stands as given here.
-pub fn give(answers: &mut Vec<crate::run_questions::Answer>, words: &[Message], for_plan: bool) {
-    let told: Vec<_> = words.iter().map(|m| as_answer(m, for_plan)).collect();
+/// Puts `told` among `answers`, once each: a word that is there already (a
+/// ticket's comment is) stands as told here.
+fn put(answers: &mut Vec<crate::run_questions::Answer>, told: Vec<crate::run_questions::Answer>) {
     answers.retain(|a| {
         let same = |t: &crate::run_questions::Answer| {
             t.question_id == a.question_id
@@ -448,18 +558,46 @@ pub fn give(answers: &mut Vec<crate::run_questions::Answer>, words: &[Message], 
     answers.extend(told);
 }
 
+/// Puts `words` among `answers` from the oldest to the newest, for the run's
+/// planner (`for_plan`) or its coder.
+pub fn give(answers: &mut Vec<crate::run_questions::Answer>, words: &[Message], for_plan: bool) {
+    let to = match for_plan {
+        true => Reader::Planner,
+        false => Reader::Coder,
+    };
+    let mut words = words.to_vec();
+    in_order(&mut words);
+    put(answers, words.iter().map(|m| as_answer(m, to)).collect());
+}
+
+/// The same for a round on the run's pull request: all that was asked for
+/// and its plan doesn't say.
+pub fn give_round(answers: &mut Vec<crate::run_questions::Answer>, words: &[Message]) {
+    put(answers, asked_since(words));
+}
+
 fn is_beside_plan(a: &crate::run_questions::Answer) -> bool {
-    a.question_id.starts_with(ANSWER_ID)
-        && (a.question.starts_with(AFTER_PLAN) || a.question.starts_with(OWN_AFTER_PLAN))
+    let over = [AFTER_PLAN, OWN_AFTER_PLAN, ASKED_SINCE];
+    a.question_id.starts_with(ANSWER_ID) && over.iter().any(|o| a.question.starts_with(o))
+}
+
+/// What was asked for after the plan, from the oldest to the newest.
+fn after_plan(answers: &[crate::run_questions::Answer]) -> Vec<&crate::run_questions::Answer> {
+    let mut words = crate::run_questions::by_time(answers);
+    words.retain(|a| is_beside_plan(a));
+    words
 }
 
 /// The section a coder reads before its plan: what was written after the plan
 /// was made. Empty when nothing was.
 pub fn beside_plan(answers: &[crate::run_questions::Answer]) -> String {
     let mut out = String::new();
-    for a in answers.iter().filter(|a| is_beside_plan(a)) {
+    for a in after_plan(answers) {
         if out.is_empty() {
-            out.push_str("\n## Written after the plan was made: follow it\n");
+            out.push_str(&format!(
+                "\n## Written after the plan was made: follow it\nThe oldest comes first. Where two \
+                 of them differ, the later one counts. {STAYS_HERE}\n"
+            ));
         }
         let who = match a.author.trim() {
             "" => String::new(),
@@ -467,7 +605,7 @@ pub fn beside_plan(answers: &[crate::run_questions::Answer]) -> String {
         };
         let fence = fence_for(&a.answer);
         out.push_str(&format!(
-            "{}\n{who}{fence}\n{}\n{fence}\n",
+            "\n{}\n{who}{fence}\n{}\n{fence}\n",
             a.question, a.answer
         ));
     }
@@ -490,16 +628,16 @@ fn in_one_line(text: &str) -> String {
 /// plan before it. Its coder reads this, and so does the review the machine
 /// does of its own change, which gets nothing else of the ticket's answers.
 pub fn plan_summary(answers: &[crate::run_questions::Answer], summary: &str) -> String {
-    let words: Vec<_> = answers.iter().filter(|a| is_beside_plan(a)).collect();
+    let words = after_plan(answers);
     if words.is_empty() {
         return summary.to_string();
     }
-    let has = |a: &&crate::run_questions::Answer| a.question.ends_with(IN_THE_PULL_REQUEST);
+    let has = |a: &&crate::run_questions::Answer| a.question.starts_with(ASKED_SINCE);
     let lead = match words.iter().all(has) {
         true => HAS_SINCE,
         false => WROTE_SINCE,
     };
-    let mut out = format!("{lead}\n");
+    let mut out = format!("{lead} {STAYS_HERE}\n");
     for a in words {
         let who = match a.author.trim() {
             "" => String::new(),
@@ -518,56 +656,99 @@ pub fn plain_summary(summary: &str) -> &str {
     plan.map_or(summary, |(_, plan)| plan)
 }
 
-/// What the run's pull request has beside its plan, for a round that works on
-/// that pull request.
-pub fn in_the_pull_request(words: &[Message]) -> Vec<crate::run_questions::Answer> {
-    let has = words.iter().filter(|m| m.kept_beside_plan());
-    has.map(|m| as_answer(m, false)).collect()
+/// The one list of what was asked for and the run's plan doesn't say, from
+/// the oldest to the newest, for a round on its pull request.
+pub fn asked_since(words: &[Message]) -> Vec<crate::run_questions::Answer> {
+    let mut asked: Vec<_> = words.to_vec();
+    asked.retain(Message::beside_the_plan);
+    in_order(&mut asked);
+    asked.iter().map(|m| as_answer(m, Reader::Round)).collect()
 }
 
-/// For the pull request: what was written after the plan was made, and that
-/// the change follows it. Empty when nothing was. CoderHelm's own instruction
-/// carries no name.
-pub fn pull_request_section(answers: &[crate::run_questions::Answer]) -> String {
-    let mut out = String::new();
-    for a in answers.iter().filter(|a| is_beside_plan(a)) {
-        if out.is_empty() {
-            out.push_str(
-                "**Asked after the plan.** Where this differs from the plan, the change follows it.\n\n",
-            );
-        }
+/// The same as a section for who reviews the pull request. Empty when nothing
+/// was asked.
+pub fn asked_section(words: &[Message]) -> String {
+    let asked = asked_since(words);
+    if asked.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "### Asked for after the plan was made, the oldest first\nWhere two of them differ, the \
+         later one counts. Where one differs from the ticket or the plan, it counts and they \
+         don't. {STAYS_HERE}"
+    );
+    for a in asked {
         let who = match a.author.trim() {
-            "" => String::new(),
-            name => format!("{}: ", name.replace(['@', '`', '\n'], "")),
+            "" => "Somebody".to_string(),
+            name => in_one_line(name),
         };
-        // As code: "closes #12" or "@name" in it does nothing here.
-        let text = in_one_line(&a.answer);
-        let text = text.replace('`', "'");
-        out.push_str(&format!("* {who}`{}`\n", crate::truncate_str(&text, 500)));
+        out.push_str(&format!("\n\n{who} wrote: {}", in_one_line(&a.answer)));
     }
-    match out.is_empty() {
-        true => out,
-        false => format!("\n\n{ASKED_START}\n{out}{ASKED_END}\n"),
-    }
+    out
 }
 
-/// `body` without its [`pull_request_section`], and that section: a rewrite
-/// of the description puts it back word for word.
-pub fn take_section(body: &str) -> (String, String) {
-    let found = body.find(ASKED_START).zip(body.find(ASKED_END));
-    let Some((a, b)) = found.filter(|(a, b)| a < b) else {
-        return (body.to_string(), String::new());
-    };
-    let b = b + ASKED_END.len();
-    let rest = format!("{}{}", body[..a].trim_end(), &body[b..]);
-    (rest, format!("\n\n{}\n", &body[a..b]))
+/// Whether `m` was written where only the team reads it.
+fn inside(m: &Message) -> bool {
+    let public = [Source::Review.as_str(), Source::PrComment.as_str()];
+    !m.is_own() && !public.contains(&m.source.as_str())
+}
+
+/// The messages of a run that its answers hold ([`give`]), as who wrote what.
+pub fn told_in(answers: &[crate::run_questions::Answer]) -> Vec<(String, String)> {
+    let words = answers.iter();
+    let words = words.filter(|a| a.question_id.starts_with(ANSWER_ID));
+    words
+        .map(|a| (a.author.clone(), a.answer.clone()))
+        .collect()
+}
+
+/// The same from the run's messages, those that aren't on GitHub anyway.
+pub fn told_by(messages: &[Message]) -> Vec<(String, String)> {
+    let words = messages.iter().filter(|m| inside(m));
+    words.map(|m| (m.by_name.clone(), m.text.clone())).collect()
+}
+
+/// `text` for GitHub without what people wrote to the run word for word, and
+/// without who wrote it ([`STAYS_HERE`]). `told`: who wrote what.
+pub fn in_own_words(text: &str, told: &[(String, String)]) -> String {
+    const INSTEAD: &str = "what was asked for";
+    let mut out = text.to_string();
+    for (who, words) in told {
+        let whole = in_one_line(words);
+        let whole = whole.trim_end_matches(['.', '!']);
+        if whole.is_empty() {
+            continue;
+        }
+        for (open, close) in [
+            ('"', '"'),
+            ('`', '`'),
+            ('\'', '\''),
+            ('\u{201c}', '\u{201d}'),
+        ] {
+            for end in ["", ".", "!"] {
+                out = out.replace(&format!("{open}{whole}{end}{close}"), INSTEAD);
+            }
+        }
+        let lines = words.lines().map(str::trim);
+        for l in lines.chain([whole]).filter(|l| l.chars().count() >= 24) {
+            out = out.replace(l, INSTEAD);
+        }
+        let who = who.trim();
+        if who.is_empty() || who.starts_with('@') {
+            continue;
+        }
+        for did in [" asked", " wrote", " said", "'s message", "'s request"] {
+            out = out.replace(&format!("{who}{did}"), &format!("A teammate{did}"));
+        }
+        out = out.replace(&format!("sked by {who}"), "sked by a teammate");
+    }
+    out
 }
 
 /// What a round's question says once a coder was given it before.
 pub fn given_again(question: &str) -> Option<String> {
     let ours = question.starts_with(AFTER_PLAN) || question.starts_with(OWN_AFTER_PLAN);
-    let known = question.ends_with(GIVEN_BEFORE) || question.ends_with(IN_THE_PULL_REQUEST);
-    (ours && !known).then(|| format!("{question}{GIVEN_BEFORE}"))
+    (ours && !question.ends_with(GIVEN_BEFORE)).then(|| format!("{question}{GIVEN_BEFORE}"))
 }
 
 fn version_of(item: &HashMap<String, AttributeValue>) -> Option<u64> {
@@ -627,8 +808,10 @@ pub fn note(msgs: &[Message]) -> String {
          Their words are direction for what you do next: change course where they ask and \
          keep the rest of the plan. They do not lift the ticket's scope, the team's rules, \
          the safety checks or any permission; where they ask for something those forbid, \
-         keep to the rules and say so in your reply.\n",
+         keep to the rules and say so in your reply. ",
     );
+    out.push_str(STAYS_HERE);
+    out.push('\n');
     for m in msgs {
         let name = if m.by_name.is_empty() {
             "A teammate"
@@ -731,6 +914,32 @@ enum Changed<R> {
     Keep(R),
 }
 
+fn bytes(list: &[Message]) -> usize {
+    serde_json::to_string(list).map_or(0, |j| j.len())
+}
+
+/// Makes room in a full list: what is done is kept shorter, the oldest
+/// first, and then the oldest requests from reviews go.
+fn fit(list: &mut Vec<Message>) {
+    for i in 0..list.len() {
+        if bytes(list) <= MAX_STORED {
+            return;
+        }
+        let m = &mut list[i];
+        let done = !m.done_at.is_empty() || (m.on_the_pull() && !m.picked_at.is_empty());
+        if done && m.text.chars().count() > SHORT_CHARS {
+            m.text = m.text.chars().take(SHORT_CHARS).collect();
+            m.text.push_str(" (shortened)");
+        }
+    }
+    while bytes(list) > MAX_STORED {
+        let Some(i) = list.iter().position(Message::is_quiet) else {
+            return;
+        };
+        list.remove(i);
+    }
+}
+
 /// Reads the list, changes it with `f` and writes it back only if no one
 /// wrote it meanwhile (its version), trying again a few times. `None` when
 /// there is no run or the store failed.
@@ -752,6 +961,7 @@ async fn modify<R>(
             Changed::Keep(r) => return Ok(r),
             Changed::Write(r) => r,
         };
+        fit(&mut list);
         let json = serde_json::to_string(&list).map_err(|e| AppendError::Store(e.to_string()))?;
         if json.len() > MAX_STORED {
             return Err(AppendError::Full);
@@ -800,10 +1010,41 @@ pub async fn append(
     m: &Message,
 ) -> Result<(), AppendError> {
     modify(dynamo, table, team, run, |list| {
-        if list.len() >= MAX_MESSAGES {
+        if list.iter().filter(|m| !m.is_quiet()).count() >= MAX_MESSAGES {
             return Err(AppendError::Full);
         }
         list.push(m.clone());
+        Ok(Changed::Write(()))
+    })
+    .await
+}
+
+/// Keeps `asked`, the quiet requests ([`Message::is_quiet`]) a round does,
+/// those the run doesn't have yet. The oldest go when there are more than
+/// [`MAX_REVIEW`].
+pub async fn keep_review(
+    db: (&aws_sdk_dynamodb::Client, &str),
+    run: (&str, &str),
+    asked: &[Message],
+) -> Result<(), AppendError> {
+    modify(db.0, db.1, run.0, run.1, |list| {
+        let had = list.len();
+        for m in asked {
+            if !list.iter().any(|l| l.id == m.id) {
+                let mut m = m.clone();
+                m.text = m.text.chars().take(MAX_REVIEW_CHARS).collect();
+                list.push(m);
+            }
+        }
+        if list.len() == had {
+            return Ok(Changed::Keep(()));
+        }
+        let mut over = list.iter().filter(|m| m.is_quiet()).count();
+        list.retain(|m| {
+            let goes = m.is_quiet() && over > MAX_REVIEW;
+            over -= usize::from(goes);
+            !goes
+        });
         Ok(Changed::Write(()))
     })
     .await
@@ -837,8 +1078,8 @@ pub async fn take_live(
 }
 
 /// Keeps `words` on the run, those it doesn't have yet, and answers with all
-/// of its messages that still count: open ([`Message::open`]), or in a pull
-/// request and not in the plan.
+/// of its messages that still count: open ([`Message::open`]), or not in the
+/// plan ([`Message::beside_the_plan`]).
 pub async fn keep_carried(
     dynamo: &aws_sdk_dynamodb::Client,
     table: &str,
@@ -850,10 +1091,10 @@ pub async fn keep_carried(
         let had = list.len();
         for w in words {
             if !list.iter().any(|m| m.id == w.id) {
-                list.push(brought(w));
+                list.push(w.brought(false));
             }
         }
-        let counts = |m: &&Message| m.open() || m.kept_beside_plan();
+        let counts = |m: &&Message| m.open() || m.beside_the_plan();
         let open = list.iter().filter(counts).cloned().collect();
         Ok(match list.len() == had {
             true => Changed::Keep(open),
@@ -863,18 +1104,10 @@ pub async fn keep_carried(
     .await;
     match kept {
         // A run no record was written for has nothing but what came with it.
-        Err(AppendError::NoRun) => Ok(words.iter().map(brought).collect()),
+        Err(AppendError::NoRun) => Ok(words.iter().map(|w| w.brought(false)).collect()),
         Err(AppendError::Full) => Err("the run's messages are full".into()),
         Err(AppendError::Store(e)) => Err(e),
         Ok(open) => Ok(open),
-    }
-}
-
-/// `w` as the run it was brought to keeps it.
-fn brought(w: &Message) -> Message {
-    match w.kept_beside_plan() {
-        true => w.clone(),
-        false => w.carried(),
     }
 }
 
@@ -887,7 +1120,7 @@ async fn change_open(
 ) -> Result<bool, String> {
     let done = modify(dynamo, table, team, run, |list| {
         let mut any = false;
-        let counts = |m: &&mut Message| m.open() || m.kept_beside_plan();
+        let counts = |m: &&mut Message| m.open() || m.beside_the_plan();
         for m in list.iter_mut().filter(counts) {
             any |= f(m);
         }
@@ -913,7 +1146,7 @@ pub async fn mark_planned(
 }
 
 /// The run's coder has the messages brought along: `by` is `cloud` or
-/// `local:<device>`.
+/// `local:<device>`. Its work with them is still to come ([`mark_coded`]).
 pub async fn mark_given(
     db: (&aws_sdk_dynamodb::Client, &str),
     run: (&str, &str),
@@ -931,8 +1164,41 @@ pub async fn mark_given(
     .await
 }
 
+/// The work of the coder that was given the run's messages was taken: a
+/// finished step in the cloud, or a machine's work on the run's branch.
+pub async fn mark_coded(
+    db: (&aws_sdk_dynamodb::Client, &str),
+    run: (&str, &str),
+) -> Result<bool, String> {
+    change_open(db, run, |m| {
+        m.unread() && !m.picked_at.is_empty() && !std::mem::replace(&mut m.coded, true)
+    })
+    .await
+}
+
+/// A round on the pull request finished with the requests `ids`: it did them,
+/// or answered them.
+pub async fn mark_answered(
+    db: (&aws_sdk_dynamodb::Client, &str),
+    run: (&str, &str),
+    ids: &[String],
+) -> Result<bool, String> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    change_open(db, run, |m| {
+        let new = m.done_at.is_empty() && ids.contains(&m.id);
+        if new {
+            m.done_at.clone_from(&now);
+        }
+        new
+    })
+    .await
+}
+
 /// The work done with the run's messages is in a pull request, and `said`
-/// says so to who wrote them. They are given to nobody again.
+/// says so to who wrote them.
 pub async fn mark_done(
     db: (&aws_sdk_dynamodb::Client, &str),
     run: (&str, &str),
@@ -940,7 +1206,11 @@ pub async fn mark_done(
 ) -> Result<bool, String> {
     let now = chrono::Utc::now().to_rfc3339();
     change_open(db, run, |m| {
-        if m.picked_at.is_empty() || !m.done_at.is_empty() {
+        let has = match m.is_carried() {
+            true => m.coded,
+            false => m.route == Route::Live.as_str() && !m.picked_at.is_empty(),
+        };
+        if !has || !m.done_at.is_empty() {
             return false;
         }
         m.done_at.clone_from(&now);
@@ -1223,29 +1493,29 @@ mod tests {
         assert_eq!(plain_summary(&told), "Show it.");
         assert_eq!(plan_summary(&answers, &told), told, "said twice");
         assert_eq!(plain_summary("Show it."), "Show it.");
-        let section = pull_request_section(&answers);
-        assert!(section.contains("* Priya: `Use the helper`\n"), "{section}");
-        assert!(section.contains("* `Skip the test`\n"), "{section}");
-        let body = format!("## Summary\nShows it.{section}");
-        let (rest, taken) = take_section(&body);
-        assert_eq!((rest.trim_end(), taken), ("## Summary\nShows it.", section));
         assert!(given_again(&answers[0].question).is_some_and(|q| given_again(&q).is_none()));
 
-        let mut in_pull = words[0].clone();
+        // A round on its pull request keeps what that has, and is told that
+        // the later one counts.
+        let mut in_pull = words[0].brought(false);
         in_pull.done_at = "2026-12-27T14:00:00Z".into();
         let mut after = Vec::new();
-        give(&mut after, &[brought(&in_pull)], false);
-        assert!(beside_plan(&after).contains("The pull request has it already"));
-        assert_eq!(after, in_the_pull_request(&[in_pull, words[1].clone()]));
+        give_round(&mut after, &[in_pull, words[1].clone()]);
+        let said = beside_plan(&after);
+        assert!(said.contains("has it already: keep it that way"), "{said}");
+        assert!(said.contains("may not have it yet"), "{said}");
         let told = plan_summary(&after, &told);
-        assert!(told.contains("the pull request has it already"), "{told}");
-        assert!(!told.contains("Keep the label"), "{told}");
+        assert!(
+            told.contains("the later one counts: never go back"),
+            "{told}"
+        );
+        assert!(told.find("Use the helper") < told.find("Keep the label"));
+        assert_eq!(plain_summary(&told), "Show it.");
 
         let mut planned = vec![comment];
         give(&mut planned, &words, true);
         assert_eq!(beside_plan(&planned), "");
         assert_eq!(plan_summary(&planned, "Show it."), "Show it.");
-        assert_eq!(pull_request_section(&planned), "");
         own.planned = true;
         give(&mut planned, &[own], false);
         assert_eq!(beside_plan(&planned), "");
@@ -1276,6 +1546,86 @@ mod tests {
         );
         item.insert("pr_number".into(), AttributeValue::N("12".into()));
         assert_eq!(texts(&item), [("never read".into(), false)]);
+    }
+
+    /// The list keeps the time things were asked, not the order they came in,
+    /// and what the plan says or went on elsewhere isn't in it.
+    #[test]
+    fn a_round_reads_one_list_from_the_oldest_to_the_newest() {
+        let at = |text: &str, route: Route, at: &str| {
+            let mut m = Message::new("u1", "Priya", Source::Page, text, route);
+            m.at = at.into();
+            m.picked_at = at.into();
+            m
+        };
+        let mut planned = at("planned", Route::Carried, "2026-12-27T08:00:00Z");
+        planned.planned = true;
+        let mut waits = at("waits", Route::Live, "2026-12-27T08:00:00Z");
+        waits.picked_at.clear();
+        let words = [
+            at("red", Route::FixRound, "2026-12-27T14:00:00Z"),
+            planned,
+            at("blue", Route::Carried, "2026-12-27T09:00:00-05:00"),
+            waits,
+            at("elsewhere", Route::Retry, "2026-12-27T08:00:00Z"),
+            at("green", Route::Live, "2026-12-27T13:59:00Z"),
+        ];
+        let read = asked_since(&words);
+        let read: Vec<&str> = read.iter().map(|a| a.answer.as_str()).collect();
+        assert_eq!(read, ["green", "red", "blue"]);
+        assert!(asked_section(&words).contains("Priya wrote: green\n\nPriya wrote: red"));
+        assert_eq!(asked_section(&words[1..2]), "");
+    }
+
+    /// Text for GitHub says it in other words, and doesn't say who asked.
+    #[test]
+    fn text_for_github_quotes_nobody() {
+        let word = "Show it in italics, but only in the cart.";
+        let mut m = Message::new("u1", "Ana Moreau", Source::Page, word, Route::Carried);
+        let mut own = m.clone();
+        own.source = Source::Own.as_str().into();
+        let short = Message::new("u1", "Ana Moreau", Source::Cli, "Red", Route::FixRound);
+        let told = told_by(&[m.clone(), own, short]);
+        assert_eq!(told.len(), 2);
+        let said = format!(
+            "Ana Moreau asked for \"Red\". Reduced the size.\n\n> {word}\n\nAsked by Ana Moreau."
+        );
+        let out = in_own_words(&said, &told);
+        assert!(!out.contains("italics") && !out.contains("Ana"), "{out}");
+        assert!(!out.contains("\"Red\"") && out.contains("Reduced the size"));
+        let plain = "Shows the note in italics in the cart.";
+        assert_eq!(in_own_words(plain, &told), plain);
+        // Written on the pull request: it is there anyway.
+        m.source = Source::PrComment.as_str().into();
+        assert!(told_by(&[m]).is_empty());
+    }
+
+    /// A full list keeps what is still to do whole.
+    #[test]
+    fn a_full_list_is_shortened_not_refused() {
+        let long = |text: &str| {
+            let text = text.repeat(MAX_CHARS);
+            Message::new("u1", "Priya", Source::Page, &text, Route::Carried)
+        };
+        let mut list: Vec<Message> = (0..20).map(|_| long("d")).collect();
+        for m in &mut list {
+            m.done_at = "2026-12-27T14:00:00Z".into();
+        }
+        list.push(long("o"));
+        assert!(bytes(&list) > MAX_STORED);
+        fit(&mut list);
+        assert!(bytes(&list) <= MAX_STORED);
+        assert_eq!(list.len(), 21);
+        assert!(list[0].text.ends_with("(shortened)"));
+        assert_eq!(list[20].text.chars().count(), MAX_CHARS, "still to do");
+        let mut quiet: Vec<Message> = (0..20).map(|_| long("q")).collect();
+        for m in &mut quiet {
+            m.source = Source::Review.as_str().into();
+        }
+        quiet.push(long("o"));
+        fit(&mut quiet);
+        assert!(bytes(&quiet) <= MAX_STORED && quiet.len() > 1);
+        assert!(quiet.last().unwrap().text.starts_with('o'));
     }
 
     struct Fake {

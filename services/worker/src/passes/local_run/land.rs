@@ -1092,6 +1092,13 @@ async fn same_there(
     !paths.is_empty()
 }
 
+/// No commit message of the machine's quotes what people wrote to the run.
+async fn in_own_words(state: &WorkerState, team: &str, run_id: &str, work: &mut Accepted) {
+    for c in work.commits.iter_mut() {
+        c.message = crate::passes::words::in_own_words(state, team, run_id, &c.message).await;
+    }
+}
+
 async fn land(
     state: &WorkerState,
     t: &Tables,
@@ -1100,10 +1107,11 @@ async fn land(
     hold: &mut Hold,
 ) -> Result<Option<check_there::Ask>, String> {
     let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
-    let accepted: Accepted = t
+    let mut accepted: Accepted = t
         .blob(&m.upload_key)
         .await?
         .ok_or("the accepted upload is gone")?;
+    in_own_words(state, team, run_id, &mut accepted).await;
     let ticket: TicketMessage = t
         .blob(&Tables::blob_key(team, run_id, 0, "ticket"))
         .await?
@@ -1389,6 +1397,7 @@ async fn land(
             )
             .await?;
             t.set_run(team, run_id, &sets).await?;
+            crate::passes::words::coded(state, team, run_id).await;
             super::notice(
                 state,
                 team,
@@ -1611,10 +1620,11 @@ async fn land_parts(
         Vec<common::local_runs::api::upload::GateNote>,
     )> = vec![(own, m.regenerate.clone(), m.flags.clone())];
     for p in &brief.parts {
-        if let Some(up) = t
+        if let Some(mut up) = t
             .blob::<PartUpload>(&Tables::part_key(team, run_id, m.round, &p.repo))
             .await?
         {
+            in_own_words(state, team, run_id, &mut up.accepted).await;
             work.push((up.accepted, up.regenerate, up.flags));
         }
     }
@@ -1788,6 +1798,7 @@ async fn land_parts(
         ],
     )
     .await?;
+    crate::passes::words::coded(state, team, run_id).await;
     super::notice(
         state,
         team,

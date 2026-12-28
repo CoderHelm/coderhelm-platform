@@ -612,6 +612,11 @@ pub async fn run(
     }
 
     let formatted = format_review_comments(&msg.review_body, &comments);
+    // With what else was asked of this run, for the rounds after this one.
+    if msg.round_attempt == 0 {
+        let found = super::words::keep_asked(state, &msg, &comments).await;
+        msg.asked.extend(found);
+    }
 
     // What the person asked CoderHelm not to do ("don't comment", "don't
     // merge", "one push"), read from the ticket and this thread by the
@@ -837,12 +842,17 @@ Rules:
         &[],
     )
     .await;
-    ticket_answers
-        .extend(super::words::in_the_pull_request(state, &msg.team_id, &msg.run_id).await);
+    let asked_since = super::words::asked_since(state, &msg.team_id, &msg.run_id).await;
+    common::steer::give_round(&mut ticket_answers, &asked_since);
     let prompt = format!(
         "{prompt}{}",
         common::run_questions::answers_note(&ticket_answers)
     );
+    let told = common::steer::told_by(&asked_since);
+    let prompt = match asked_since.is_empty() {
+        true => prompt,
+        false => format!("{prompt}\n{}\n", common::steer::STAYS_HERE),
+    };
     // The branch update was done before this round and its answer is added
     // to the reply for the agent.
     let prompt = match &update_reply {
@@ -1524,6 +1534,7 @@ Rules:
                 .await
                 .map(|r| super::review_fix::approvals::approvers(&r))
                 .unwrap_or_default();
+            let message = common::steer::in_own_words(&message, &told);
             // The round's own landing: one commit, one push.
             match super::round::land(
                 &land_pr,
@@ -1663,6 +1674,7 @@ Rules:
         )
         .await;
     }
+    let response = common::steer::in_own_words(&response, &told);
     // A held round's replies say so, first.
     let response = super::review_fix::held_replies(&response, &held);
     // What a person asked for and CoderHelm pushed teaches the repository's
@@ -2080,6 +2092,12 @@ Rules:
             msg.pr_number,
         )
         .await;
+    }
+
+    // What it was asked is answered; a held round's requests wait for it to
+    // land.
+    if held.is_empty() {
+        super::words::answered(state, &msg.team_id, &msg.run_id, &msg.asked).await;
     }
 
     // Update run record in runs table (including status_run_id for GSI)
@@ -2588,6 +2606,10 @@ fn review_requests(comments: &[ReviewComment]) -> Vec<super::review_fix::scope::
         .collect()
 }
 
+fn written_at(comment: &serde_json::Value) -> String {
+    comment["created_at"].as_str().unwrap_or("").to_string()
+}
+
 /// Fetch review comments from GitHub API for a given review.
 /// Also collects prior thread context (earlier comments on the same file+line)
 /// so the LLM sees the full conversation, not just the latest comment.
@@ -2643,6 +2665,7 @@ async fn fetch_review_comments(github: &GitHubClient, msg: &FeedbackMessage) -> 
                         comment_id: c["id"].as_u64(),
                         node_id: c["node_id"].as_str().map(|s| s.to_string()),
                         is_context: true,
+                        at: written_at(c),
                     }
                 })
                 .collect();
@@ -2657,6 +2680,7 @@ async fn fetch_review_comments(github: &GitHubClient, msg: &FeedbackMessage) -> 
                     comment_id: c["id"].as_u64(),
                     node_id: c["node_id"].as_str().map(|s| s.to_string()),
                     is_context: false,
+                    at: written_at(c),
                 })
                 .collect();
 
@@ -2700,6 +2724,7 @@ async fn fetch_all_human_comments(
                 comment_id: c["id"].as_u64(),
                 node_id: c["node_id"].as_str().map(|s| s.to_string()),
                 is_context: false,
+                at: written_at(c),
             })
             .collect(),
         Err(e) => {
@@ -4843,6 +4868,7 @@ mod review_request_tests {
             comment_id: Some(line),
             node_id: None,
             is_context: context,
+            at: String::new(),
         }
     }
 
@@ -4990,6 +5016,7 @@ async fn finish_branch_update(
         .filter(|c| !c.is_context)
         .find_map(|c| c.comment_id);
     let replier = super::conversation::Replier::new(state, &msg.team_id);
+    super::words::answered(state, &msg.team_id, &msg.run_id, &msg.asked).await;
     // The update's line is the whole answer: posted as written.
     let facts = reply_facts(msg, ticket)
         .state(if pushed {

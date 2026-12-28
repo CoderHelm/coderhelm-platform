@@ -659,6 +659,7 @@ async fn as_written_now(
             repo_name: msg.repo_name.clone(),
             pr_number: msg.pr_number,
             review_body: format!("Comment on the ticket by {}: {}", msg.author, msg.comment),
+            said: vec![common::messages::Said::now(&msg.author, &msg.comment)],
             ..Default::default()
         };
         msg.action = Some(Box::new(WorkerMessage::Feedback(round)));

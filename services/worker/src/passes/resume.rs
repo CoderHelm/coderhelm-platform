@@ -5494,6 +5494,19 @@ async fn fix_context(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
+    let mut answers = super::ticket_comments::know_decisions(
+        state,
+        msg.installation_id,
+        &msg.team_id,
+        t.ticket_id,
+        &format!("{}/{}", t.owner, t.repo),
+        "",
+        &[],
+    )
+    .await;
+    let asked = super::words::asked_since(state, &msg.team_id, &msg.run_id).await;
+    common::steer::give_round(&mut answers, &asked);
+
     // Build a minimal TicketMessage for the implement/review passes
     let ticket_msg = TicketMessage {
         github_wait: Default::default(),
@@ -5534,21 +5547,8 @@ async fn fix_context(
         words: Vec::new(),
         // What people answered on the ticket: every fix and review round
         // builds with it, and the description never lists it as pending.
-        // With what the pull request has beside its plan.
-        answers: [
-            super::ticket_comments::know_decisions(
-                state,
-                msg.installation_id,
-                &msg.team_id,
-                t.ticket_id,
-                &format!("{}/{}", t.owner, t.repo),
-                "",
-                &[],
-            )
-            .await,
-            super::words::in_the_pull_request(state, &msg.team_id, &msg.run_id).await,
-        ]
-        .concat(),
+        // With what was asked for since the plan was made.
+        answers,
         related: Vec::new(),
         new_run_id: None,
         assignee_id: None,

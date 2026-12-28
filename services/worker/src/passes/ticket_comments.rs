@@ -518,7 +518,8 @@ async fn read(
     // about it.
     let planned = effects(&settled, pr.as_deref());
     if let Some(body) = &planned.round {
-        if !send_round(state, t, &facts, body).await {
+        let said = settled.with(Action::Round);
+        if !send_round(state, t, &facts, body, &said).await {
             reopen(&store, t.team_id, &settled.with(Action::Round)).await;
             settled.done.retain(|(a, _)| *a != Action::Round);
         }
@@ -642,7 +643,13 @@ async fn stop_run(state: &WorkerState, t: &Ticket<'_>, by: &str) {
 
 /// Sends the feedback round for the comments onto the run's open pull
 /// request. `false` when it couldn't be sent.
-async fn send_round(state: &WorkerState, t: &Ticket<'_>, facts: &RunFacts, body: &str) -> bool {
+async fn send_round(
+    state: &WorkerState,
+    t: &Ticket<'_>,
+    facts: &RunFacts,
+    body: &str,
+    comments: &[tc::Comment],
+) -> bool {
     let Some((owner, name)) = facts.repo.split_once('/') else {
         warn!(
             run_id = t.run_id,
@@ -663,6 +670,15 @@ async fn send_round(state: &WorkerState, t: &Ticket<'_>, facts: &RunFacts, body:
         // Written on the ticket, not the pull request: nobody to address
         // there. The round says what changed in the pull request itself.
         trigger_author: String::new(),
+        said: comments
+            .iter()
+            .map(|c| common::messages::Said {
+                by: c.author.clone(),
+                text: c.text.clone(),
+                at: c.at.clone(),
+                on_pull: false,
+            })
+            .collect(),
         ..Default::default()
     });
     send(state, &state.config.feedback_queue_url, &message).await

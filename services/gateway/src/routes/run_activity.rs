@@ -143,7 +143,7 @@ fn carried_lines(
         ),
     };
     out.push((m.at.clone(), "said", said));
-    if !m.picked_at.is_empty() {
+    if !m.picked_at.is_empty() && !m.on_the_pull() {
         let who = match m.picked_by.starts_with("local:") {
             true => "The coder on the machine has it, with the plan",
             false => "The coder has it, with the plan",
@@ -151,7 +151,11 @@ fn carried_lines(
         out.push((m.picked_at.clone(), "heard", who.to_string()));
     }
     if !m.done_at.is_empty() {
-        out.push((m.done_at.clone(), "replied", m.reply.clone()));
+        let has = match m.reply.is_empty() {
+            true => "The pull request has it.".to_string(),
+            false => m.reply.clone(),
+        };
+        out.push((m.done_at.clone(), "replied", has));
         return out;
     }
     let goes_on = matches!(
@@ -381,6 +385,9 @@ pub fn from_run(item: &Item, trigger: &RunTrigger, run_id: &str) -> Vec<Entry> {
     // What people told the run (the run page, the CLI, their editor, a PR
     // comment), and when and how it took each message (`common::steer`).
     for m in common::steer::of_item(item) {
+        if m.is_quiet() {
+            continue;
+        }
         if m.is_carried() {
             for (at, kind, text) in carried_lines(&m, s(item, "status"), s(item, "updated_at")) {
                 let by = (kind == "said" && !m.is_own()).then(|| m.by_name.clone());

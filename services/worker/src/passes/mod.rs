@@ -3699,10 +3699,28 @@ async fn run_passes(
     let mut aside = false;
     if let Some(prev) = &takes_up {
         let mut taken = load_run_plan(state, msg, prev).await;
+        let theirs = PlanYes::of_run(state, &msg.team_id, prev).await?;
+        if taken.is_none() {
+            // It stopped before its new plan was there: the code that plan
+            // was to be made on stays, and so does why there is a new one.
+            let on = local_run::land::read_text(state, &msg.team_id, prev, PLAN_ON).await?;
+            if !on.is_empty() {
+                plan_on = on;
+            }
+            if theirs == PlanYes::Changed {
+                plan_yes = PlanYes::Changed;
+            }
+            let sets = [
+                (PLAN_ON, attr_s(&plan_on)),
+                (PLAN_YES, attr_s(plan_yes.as_str())),
+            ];
+            local_run::tables(state)
+                .set_run(&msg.team_id, run_id, &sets)
+                .await?;
+        }
         if let Some(p) = &taken {
             // Before the plan is this run's: a step that ends here leaves no
             // plan that nothing is said of.
-            let theirs = PlanYes::of_run(state, &msg.team_id, prev).await?;
             let yes = yes_here || PlanYes::answered(state, &msg.team_id, prev).await?;
             plan_yes = theirs.taken_up(yes, ticket_yes);
             plan_yes.keep(state, &msg.team_id, run_id).await?;
@@ -3743,8 +3761,10 @@ async fn run_passes(
     }
     // The planner reads them, or the coder and the checks after it do.
     common::steer::give(&mut msg.answers, &words, own_plan.is_none());
-    // Finished code is taken up again while nobody wrote it with them; a new
-    // plan starts before any code.
+    // Finished code is taken up again until a coder's work with them was
+    // taken; a new plan starts before any code. That is written down before
+    // anything else happens, and the cloud does it: a machine starts from
+    // the base, and this code is on the run's branch.
     let checkpoint = match checkpoint {
         Some(_) if aside => {
             checkpoint_back_to_plan(state, &msg.team_id, run_id).await;
@@ -3753,7 +3773,13 @@ async fn run_passes(
         Some((_, branch, cycle))
             if can_skip_implement && own_plan.is_some() && words::unread(&words) =>
         {
-            Some(("implement_started".to_string(), branch, cycle))
+            let started = "implement_started";
+            plan_on.clone_from(&branch);
+            local_run::tables(state)
+                .set_run(&msg.team_id, run_id, &[(PLAN_ON, attr_s(&plan_on))])
+                .await?;
+            save_checkpoint(state, &msg.team_id, run_id, started, &branch, cycle, usage).await;
+            Some((started.to_string(), branch, cycle))
         }
         other => other,
     };
@@ -6294,6 +6320,8 @@ false,
                 // With nothing else asked (no review comments), that is the
                 // whole fix and CI decides.
                 let mut fixed_by_code = false;
+                // A coder still has to do what was written to the run.
+                let for_a_coder = has_review_feedback || words::unread(&words);
                 if let Some(cause) =
                     common::lockfile_sync::cause(&common::lockfile_sync::mismatches(&feedback))
                 {
@@ -6321,7 +6349,7 @@ false,
                         &resume::lock_repair_note(&cause, &repair),
                     )
                     .await;
-                    fixed_by_code = !repair.written.is_empty() && !has_review_feedback;
+                    fixed_by_code = !repair.written.is_empty() && !for_a_coder;
                 } else if let Some(cause) = format_fix::cause(&feedback) {
                     let done = format_fix::repair(
                         &generators::LockWork {
@@ -6343,7 +6371,7 @@ false,
                         &format_fix::repair_note(&cause, &done),
                     )
                     .await;
-                    fixed_by_code = !done.written.is_empty() && !has_review_feedback;
+                    fixed_by_code = !done.written.is_empty() && !for_a_coder;
                 }
                 let fix_base =
                     round::branch_head(&github, &msg.repo_owner, &msg.repo_name, &branch_name)
@@ -6425,6 +6453,10 @@ false,
                                 &format!("The fix for PR #{pr_number} didn't land ({why}); its work is kept on `{fix_wip}`"),
                             )
                             .await;
+                        } else if result.is_some() {
+                            // On the pull request: only now were they followed.
+                            words::coded(state, &msg.team_id, run_id).await;
+                            words::done(state, &msg.team_id, run_id, pr_number).await;
                         }
                         write_pass_trace(
                             state,
@@ -7489,6 +7521,11 @@ false,
             // request says so at its top and stays a draft.
             infra_repo::write_elsewhere(&github, &siblings, &unnamed_repos).await;
 
+            // Every repository's part is coded and in its pull request.
+            words::coded(state, &msg.team_id, run_id).await;
+            let first = pr_results.first().map_or(0, |p| p.pr_number);
+            words::done(state, &msg.team_id, run_id, first).await;
+
             // Save checkpoint + set awaiting_ci with all PRs. The run's own
             // checkpoint names a branch of the run's repository only: the
             // others' are on their own checkpoints.
@@ -7870,6 +7907,7 @@ false,
             None,
         )
         .await;
+        words::coded(state, &msg.team_id, run_id).await;
         save_checkpoint(
             state,
             &msg.team_id,

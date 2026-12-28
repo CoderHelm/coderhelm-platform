@@ -345,7 +345,7 @@ pub async fn run(
     let asked_after = match common::steer::beside_plan(&msg.answers) {
         note if note.is_empty() => note,
         note => format!(
-            "{note}\nUnder Changes, say in one bullet what the diff does differently from the plan because of this, or that nothing differs.\n\n"
+            "{note}\nUnder Changes, say in one bullet and in your own words what the diff does differently from the plan because of this, or that nothing differs.\n\n"
         ),
     };
     let prompt = format!(
@@ -655,8 +655,9 @@ Return ONLY the markdown body text."#,
 
     // A change the diff does not contain never opens a pull request.
     let full_body = crate::passes::description::checked_for_diff(&full_body, &diff);
-    // What was asked after the plan, in the words it was asked in.
-    let full_body = full_body + &common::steer::pull_request_section(&msg.answers);
+    // What people wrote to the run stays inside CoderHelm: the description
+    // says what the change does.
+    let full_body = super::words::in_own_words(state, &msg.team_id, run_id, &full_body).await;
     // A change touching contracts other repositories of the installation
     // use, which neither changes them nor says how it stays compatible,
     // says so in its description (`xrepo`).
@@ -2988,8 +2989,6 @@ pub async fn refresh_description(
     // writer's text and put back as they are.
     let release_section = super::release_plan::current_section(&rest);
     let rest = super::release_plan::put_section(&rest, "");
-    // So are the words asked after the plan.
-    let (rest, asked_after) = common::steer::take_section(&rest);
     // What the run did before and after the code is a record of checks
     // that ran: the writer may move it, never reword or drop it.
     let habits_section = super::habits_check::current_section(&rest);
@@ -3123,7 +3122,14 @@ Return ONLY the markdown body text, then a line `{CHANGES_MARK}` and one bullet 
         super::completeness::assemble(&rest, &kept)
     };
     let body = super::release_plan::put_section(&body, &release_section);
-    let body = common::steer::take_section(&body).0 + &asked_after;
+    // A text somebody asked for in the description is theirs, word for word.
+    let body = match requests.is_empty() {
+        true => {
+            let run = super::review_pr::lookup_run_by_pr(state, team.0, owner, repo, pr_number);
+            super::words::in_own_words(state, team.0, &run.await.unwrap_or_default(), &body).await
+        }
+        false => body,
+    };
     // The reviewer's section follows this diff and this head's recorded
     // check results, like everything else in the description.
     let body = super::reviewer_guide::put(

@@ -44,7 +44,7 @@ use serde_json::{json, Value};
 use crate::models::{TicketMessage, TicketSource, TokenUsage};
 use crate::passes::local_run::plan_here::{after_round, Draft};
 use crate::replay_git::{Git, Pull, BASE};
-use crate::replay_local::{self, deep, good_plan, streamed, ANA, TEAM};
+use crate::replay_local::{self, asks_for_tools, deep, good_plan, streamed, ANA, TEAM};
 use crate::WorkerState;
 
 const REPO: &str = "/repos/fernway/shop";
@@ -259,26 +259,6 @@ fn github(
 }
 
 // ── The model: it always wants the old value ───────────────────────────
-
-fn asks_for_tools(calls: &[(&str, Value)]) -> String {
-    let mut events = vec![
-        json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"x",
-        "content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
-    ];
-    for (i, (name, input)) in calls.iter().enumerate() {
-        events.push(json!({"type":"content_block_start","index":i,
-            "content_block":{"type":"tool_use","id":format!("t{i}"),"name":name,"input":{}}}));
-        events.push(json!({"type":"content_block_delta","index":i,
-            "delta":{"type":"input_json_delta","partial_json":input.to_string()}}));
-        events.push(json!({"type":"content_block_stop","index":i}));
-    }
-    events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}));
-    events.push(json!({"type":"message_stop"}));
-    events
-        .iter()
-        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
-        .collect()
-}
 
 fn model(req: &Value, shade: String, merges: &mut Vec<String>) -> String {
     if req["system"].to_string().contains(MERGE) {

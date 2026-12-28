@@ -963,6 +963,8 @@ async fn own_pr_failures(
             round_attempt: 0,
             checks_only: String::new(),
             security_ticket: String::new(),
+            asked: vec![],
+            said: vec![],
         };
         let queue = if state.config.feedback_queue_url.is_empty() {
             &state.config.ticket_queue_url

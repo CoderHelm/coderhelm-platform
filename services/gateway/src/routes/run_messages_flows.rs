@@ -219,6 +219,8 @@ async fn a_finished_run_with_its_pull_request_open_starts_a_round_on_it() {
                 ("larkspur", "checkout")
             );
             assert!(m.review_body.contains(SAID), "{}", m.review_body);
+            let kept = &w.messages(RUN).await[0];
+            assert_eq!(m.asked, [kept.id.clone()], "the round says when it is done");
         }
         other => panic!("not a feedback round: {other:?}"),
     }
@@ -540,4 +542,37 @@ async fn a_message_goes_along_until_a_pull_request_has_it() {
         assert_eq!(shown.len(), 3, "{shown:?}");
         assert_eq!(shown[2], "Pull request #12 was written with it.");
     }
+}
+
+/// What a reviewer asks for is kept for the rounds after it, once, and the
+/// run's conversation doesn't show it.
+#[tokio::test]
+async fn a_request_in_a_review_is_kept_for_the_rounds() {
+    let w = World::with_run(&[("status", json!("completed")), ("pr_number", json!(18))]).await;
+    for _ in 0..2 {
+        let kept = super::run_messages::keep_pr_request(
+            &w.state,
+            (TEAM, RUN),
+            "sam-okafor",
+            "Make it red after all",
+            "review-9",
+            "2026-12-27T15:00:00Z",
+        );
+        assert_eq!(kept.await.as_deref(), Some("review-9"));
+    }
+    let all = w.messages(RUN).await;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].beside_the_plan() && all[0].is_quiet());
+    assert_eq!(all[0].at, "2026-12-27T15:00:00Z");
+    let kept = serde_json::to_string(&all).unwrap();
+    let item = [
+        ("run_id", RUN),
+        ("status", "completed"),
+        (steer::FIELD, &kept),
+    ];
+    let item = item.map(|(k, v)| (k.to_string(), AttributeValue::S(v.into())));
+    let item = std::collections::HashMap::from(item);
+    let trigger = super::run_trigger::trigger(&item, &Default::default());
+    let shown = super::run_activity::from_run(&item, &trigger, RUN);
+    assert!(shown.iter().all(|e| !e.text.contains("red after all")));
 }
