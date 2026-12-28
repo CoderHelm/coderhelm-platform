@@ -29,7 +29,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::{Extension, Json};
 use common::local_runs::gate;
-use common::local_runs::store::{Accepted, Device, RunRecord, Tables};
+use common::local_runs::store::{Accepted, Device, RunRecord, Tables, BEGAN_WITHOUT};
 use common::run_status::EndedValues;
 use runner_api::handed::{HandedAnswer, HandedKind, HandedPost, TakeoverPost, TakeoverStatus};
 use runner_api::machines::LocalState;
@@ -207,8 +207,11 @@ pub(super) fn kept_here(
     team: &str,
     rec: &RunRecord,
 ) -> bool {
-    let kept = item.get("local_checkpoint").and_then(|v| v.as_s().ok());
-    kept.is_some_and(|k| kept_in(k, team, &rec.run_id, rec.round))
+    let text = |k: &str| item.get(k).and_then(|v| v.as_s().ok());
+    text("local_checkpoint").is_some_and(|k| {
+        // What the round began without is no work of its copy.
+        text(BEGAN_WITHOUT) != Some(k) && kept_in(k, team, &rec.run_id, rec.round)
+    })
 }
 
 /// Whether the brief's round has a copy of more than one repository.
@@ -649,7 +652,7 @@ async fn give_back_unchanged(
             .and_then(|v| v.as_s().ok())
             .map_or("", |v| v.as_str())
     };
-    let kept = kept_in(text("local_checkpoint"), team, run, rec.round);
+    let kept = kept_here(&item, team, rec);
     let device = text("local_handed_device");
     let another = !device.is_empty() && (device != c.device.device_id || round != rec.round);
     let more = match brief {
@@ -970,11 +973,13 @@ async fn without_a_machine(
     no_copy: Option<&NoCopy>,
 ) -> Result<String, Response> {
     let (t, team) = (tables(state), claims.team_id.as_str());
-    let checked = match try_field(state, team, run_id, "local_checkpoint").await {
-        Ok(k) => k,
+    let run = match item(state, team, run_id).await {
+        Ok(i) => i,
         Err(e) => return Err(unavailable("Kept work not read for a give-back", e)),
     };
-    let kept = kept_in(&checked, team, run_id, rec.round);
+    let checked = run.get("local_checkpoint").and_then(|v| v.as_s().ok());
+    let checked = checked.cloned().unwrap_or_default();
+    let kept = kept_here(&run, team, rec);
     let brief: Option<Brief> = match t
         .blob(&Tables::blob_key(team, run_id, rec.round, "brief"))
         .await

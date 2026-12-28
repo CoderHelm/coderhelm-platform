@@ -159,10 +159,7 @@ async fn claimed(state: &Arc<AppState>, f: &fake_aws::Fake) -> token::RunClaims 
             State(state.clone()),
             bearer(&tok),
             Path("RUN1".into()),
-            Json(ClaimRequest {
-                offer_id: offer,
-                begin_again: false,
-            }),
+            Json(ClaimRequest { offer_id: offer }),
         )
         .await,
     )
@@ -395,10 +392,7 @@ async fn a_failed_sources_read_never_claims_without_the_fields_to_hide() {
             State(state.clone()),
             bearer(&tok),
             Path("RUN1".into()),
-            Json(ClaimRequest {
-                offer_id: offer,
-                begin_again: false,
-            }),
+            Json(ClaimRequest { offer_id: offer }),
         )
         .await,
     )

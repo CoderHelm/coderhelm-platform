@@ -109,10 +109,6 @@ impl RoundKind {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ClaimRequest {
     pub offer_id: String,
-    /// The round starts without the work CoderHelm has of it, which it keeps:
-    /// the person picked the changes kept on this machine instead.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub begin_again: bool,
 }
 
 /// One task of the server's plan.

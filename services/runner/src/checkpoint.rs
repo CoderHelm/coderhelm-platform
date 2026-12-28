@@ -70,6 +70,7 @@ pub fn send(
     api: &Api,
     dev: &str,
     run_id: &str,
+    repo: &str,
     round: u32,
     epoch: u64,
     base_sha: &str,
@@ -116,6 +117,9 @@ pub fn send(
     );
     ob.flush(|p| api.events(dev, run_id, p))?;
     let a = api.upload(dev, run_id, &req)?;
+    if a.verdict != Verdict::Refused {
+        crate::kept::sent(run_id, repo, worktree, &tip);
+    }
     crate::runlog::write(
         run_id,
         "upload",
@@ -296,6 +300,7 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
                     api,
                     dev,
                     &j.run_id,
+                    &j.repo,
                     j.round,
                     j.epoch,
                     &j.base_sha,

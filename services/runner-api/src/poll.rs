@@ -206,10 +206,6 @@ pub struct Offer {
     /// ([`PersonState::team_work`]), even with their own tickets off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_kind: Option<crate::team_work::WorkKind>,
-    /// CoderHelm has work that a machine sent of it before, and the round
-    /// goes on from that ([`crate::goes_on`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sent: Option<crate::goes_on::SentBefore>,
 }
 
 impl Offer {

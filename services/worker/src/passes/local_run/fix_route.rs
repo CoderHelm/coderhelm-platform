@@ -1833,12 +1833,16 @@ pub(crate) async fn to_cloud(
         record_pr_line(state, team, run_id, "", "", &line).await;
     }
     // What its machine sent of it first: the cloud goes on from there.
-    let sent = match super::sent_work::before_the_cloud(state, &t, team, &rec).await {
-        Ok(()) => send_round(state, &t, team, run_id, rec.round).await,
-        Err(why) => Err(why),
-    };
+    // The round goes whether or not that could be put there.
+    super::sent_work::before_the_cloud(state, &t, team, &rec).await;
+    // Until it went, the move's lease stays: the move is asked for again, and
+    // nothing takes the round's place.
+    let sent = send_round(state, &t, team, run_id, rec.round).await?;
+    if rec.lease.holder == landing::MOVER && rec.landing.is_none() {
+        super::land::end_as(&t, team, run_id, (landing::MOVER, rec.lease.epoch), &[]).await;
+    }
     release_after_fix(state, team, run_id, rec.round).await;
-    sent
+    Ok(sent)
 }
 
 /// Sends what a fix round started from to the cloud. `Ok(false)` when that is

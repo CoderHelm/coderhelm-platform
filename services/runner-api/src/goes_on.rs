@@ -18,9 +18,6 @@ pub const CAN_GO_ON: &str = "go_on_from_sent";
 pub const CLASHES: &str = "R-SENT-CLASHES";
 /// The work sent before couldn't be got or put into the copy.
 pub const NOT_GOT: &str = "R-SENT-NOT-GOT";
-/// The changes kept on the machine, which its person picked over the work
-/// sent before, clash with what the round starts from now.
-pub const KEPT_CLASHES: &str = "R-KEPT-CLASHES";
 
 /// Which work it is, in words for a person.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,9 +29,6 @@ pub struct SentBefore {
     /// The name of the machine that sent it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub machine: String,
-    /// It is the machine that asks.
-    #[serde(default)]
-    pub here: bool,
 }
 
 /// `POST /api/runner/runs/{run_id}/sent`: the round as it was claimed.
@@ -43,6 +37,10 @@ pub struct SentBefore {
 pub struct SentPost {
     pub round: u32,
     pub epoch: u64,
+    /// When the machine last kept changes of the run that were never sent
+    /// (RFC 3339), if it still has any. The round doesn't go on from those.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kept_at: String,
 }
 
 /// The work itself: `commits` on top of `base_sha`, as they were accepted.

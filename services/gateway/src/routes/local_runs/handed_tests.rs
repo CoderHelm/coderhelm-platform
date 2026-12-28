@@ -50,10 +50,7 @@ pub(super) async fn claimed(
                 State(state.clone()),
                 bearer(&tok),
                 Path(run.into()),
-                Json(ClaimRequest {
-                    offer_id: offer,
-                    begin_again: false,
-                }),
+                Json(ClaimRequest { offer_id: offer }),
             )
         })
         .await,

@@ -288,6 +288,7 @@ pub(crate) async fn to_cloud(
         ("local_state", s(state_str(LocalState::Checking))),
         // Its work stays the run's, whatever fails.
         ("local_checkpoint", s(&first.upload_key)),
+        (common::local_runs::store::SENT_AT, n(now())),
         // The round goes from the queue below: only the run names it then.
         ("local_round", n(round)),
     ];

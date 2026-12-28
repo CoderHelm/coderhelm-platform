@@ -4782,10 +4782,6 @@
         "properties": {
           "offer_id": {
             "type": "string"
-          },
-          "begin_again": {
-            "type": "boolean",
-            "description": "The round starts without the work CoderHelm has of it, which it keeps:\nthe person picked the changes kept on this machine instead."
           }
         }
       },
@@ -8674,17 +8670,6 @@
                 "description": "Team work an admin routed to this machine (\"Where work runs\"): its\nkind. Claimed only while the person allows that kind here\n([`PersonState::team_work`]), even with their own tickets off."
               }
             ]
-          },
-          "sent": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/SentBefore",
-                "description": "CoderHelm has work that a machine sent of it before, and the round\ngoes on from that ([`crate::goes_on`])."
-              }
-            ]
           }
         }
       },
@@ -11415,6 +11400,10 @@
             "type": "string",
             "description": "Why it waits for its person instead of moving to the cloud, when the\nmachine couldn't go on from the work it sent before."
           },
+          "stays_until": {
+            "type": "string",
+            "description": "When the cloud can take it again, where a token limit is why."
+          },
           "resets_at": {
             "type": "string",
             "description": "When the person's Claude plan resets, while on a limit."
@@ -12061,10 +12050,6 @@
           "machine": {
             "type": "string",
             "description": "The name of the machine that sent it."
-          },
-          "here": {
-            "type": "boolean",
-            "description": "It is the machine that asks."
           }
         }
       },
@@ -12085,6 +12070,10 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "kept_at": {
+            "type": "string",
+            "description": "When the machine last kept changes of the run that were never sent\n(RFC 3339), if it still has any. The round doesn't go on from those."
           }
         }
       },

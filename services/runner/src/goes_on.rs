@@ -50,8 +50,11 @@ pub fn put(
         git::out(worktree, &["reset", "-q", "--hard", &tip])?;
         return Ok(Put::There(n));
     }
-    // The setup command may have changed files the work changes too.
+    // The setup command may have changed files the work changes too, or made
+    // one that the work adds: such a file goes with the way over the work.
+    let cleared = git::out(worktree, &["reset", "-q", "--hard", &tip]);
     git::out(worktree, &["reset", "-q", "--hard", base])?;
+    cleared?;
     let range = format!("{from}..{tip}");
     let mut pick = git::committing(worktree);
     pick.args(["-c", "commit.gpgSign=false", "cherry-pick"])
@@ -59,9 +62,15 @@ pub fn put(
     if git::run(pick).is_ok() {
         return Ok(Put::There(n));
     }
+    // Only lines that two sides changed are a clash. Whatever else stopped
+    // git says nothing about newer commits.
+    let clash = git::out(worktree, &["ls-files", "-u"]);
     let _ = git::out(worktree, &["cherry-pick", "--abort"]);
     git::out(worktree, &["reset", "-q", "--hard", base])?;
-    Ok(Put::Clashes)
+    match clash?.trim().is_empty() {
+        true => Err(GitError { class: "failed" }),
+        false => Ok(Put::Clashes),
+    }
 }
 
 /// The commits again on `from`, without touching the copy: the last one, and
@@ -210,6 +219,31 @@ mod tests {
         assert_eq!(sh(&dir, &["rev-parse", "HEAD"]), base);
         assert_eq!(sh(&dir, &["status", "--porcelain"]), "");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The setup command made what the work adds, too: no clash with newer
+    /// commits, and the work's own is there.
+    #[test]
+    fn what_setup_made_in_the_way_is_no_clash() {
+        for folder in [false, true] {
+            let (dir, from) = repo("way");
+            let (commits, _) = sent(&dir, &from);
+            let base = commit(&dir, &[("later.ts", "later\n")]);
+            let way = dir.join("run.sh");
+            let way = if folder {
+                std::fs::create_dir(&way).unwrap();
+                way.join("cache")
+            } else {
+                way
+            };
+            std::fs::write(way, "made by setup\n").unwrap();
+            let r = put(&dir, &from, &base, &commits, &std::env::temp_dir());
+            assert_eq!(r, Ok(Put::There(3)), "{folder}");
+            let run = std::fs::read_to_string(dir.join("run.sh")).unwrap();
+            assert_eq!(run, "#!/bin/sh\n");
+            assert!(dir.join("later.ts").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

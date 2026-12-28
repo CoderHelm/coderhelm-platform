@@ -1383,6 +1383,9 @@ pub struct RunLocal {
     /// machine couldn't go on from the work it sent before.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stays_because: String,
+    /// When the cloud can take it again, where a token limit is why.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stays_until: String,
     /// When the person's Claude plan resets, while on a limit.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub resets_at: String,

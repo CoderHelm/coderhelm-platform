@@ -88,6 +88,10 @@ pub struct Entry {
     /// How the round ended (`R-...`), when it did.
     #[serde(default)]
     pub code: String,
+    /// Changes of the run kept here that were never sent (`crate::kept`),
+    /// which its round doesn't go on from.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kept: String,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -273,6 +277,20 @@ pub fn preparing(run_id: &str, what: &str) {
     update(run_id, |e| e.action = runlog::clean(what));
 }
 
+/// A round goes on from the work sent before while changes of its run that
+/// were never sent are kept here too, in `file`: its log and its row say so.
+pub fn also_kept(run_id: &str, file: &std::path::Path) {
+    let file = file.display().to_string();
+    runlog::write(run_id, "kept", &kept_words(&file));
+    update(run_id, |e| e.kept = file);
+}
+
+pub fn kept_words(file: &str) -> String {
+    format!(
+        "Changes that were never sent are kept on this machine. The run doesn't use them: {file}"
+    )
+}
+
 /// The state a round's end leaves its row in.
 pub fn end_state(outcome: runner_api::run::Outcome) -> &'static str {
     use runner_api::run::Outcome;
@@ -344,6 +362,7 @@ pub fn awaiting(o: &runner_api::poll::Offer) {
         tokens_before: known.tokens,
         reread: known.reread,
         reread_before: known.reread,
+        kept: known.kept,
         ..Default::default()
     });
 }
@@ -463,6 +482,9 @@ pub struct Row {
     pub group: Group,
     /// What happened, or what it does now, in words.
     pub outcome: String,
+    /// [`Entry::kept`], while the file is there.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub kept: String,
     #[serde(skip)]
     pub said: Said,
     /// What it does right now, or asks.
@@ -565,11 +587,8 @@ fn why(code: &str) -> &'static str {
         "R-SECRET-IN-CHANGE" => "a change held one of your local values",
         "R-WORKTREE" => "the run's copy couldn't be made",
         "R-CLONE-URL" | "R-CLONE-FAILED" => "the repository couldn't be fetched",
-        "R-SENT-NOT-GOT" => "the work sent before couldn't be fetched",
+        "R-SENT-NOT-GOT" => "the work sent before couldn't be got into the run's copy",
         "R-SENT-CLASHES" => "newer commits change the same lines as the work sent before",
-        "R-KEPT-CLASHES" => {
-            "newer commits change the same lines as the changes kept on this machine"
-        }
         "R-DISK" | "R-DISK-LOW-MIDRUN" => "the disk is almost full",
         "R-CLAUDE-MISSING" => "Claude Code isn't installed",
         "R-CLAUDE-SIGNED-OUT" => "Claude is signed out",
@@ -913,6 +932,7 @@ pub fn rows(
                 kind: e.kind,
                 group,
                 outcome: said.words.clone(),
+                kept: e.kept.clone(),
                 said,
                 action: if running {
                     e.action.clone()
@@ -1279,6 +1299,9 @@ pub fn rows_with(known: &Known) -> Vec<Row> {
     );
     for r in &mut out {
         r.logged = r.logged && runlog::path(&r.run_id).exists();
+        if !std::path::Path::new(&r.kept).exists() {
+            r.kept.clear();
+        }
     }
     let mine = crate::handover::waiting();
     with_you(&mut out, &mine, &cfg.server(), &changed_in);

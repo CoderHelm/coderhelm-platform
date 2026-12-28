@@ -1046,6 +1046,7 @@ pub(crate) async fn run(state: &WorkerState, mut m: LandMessage) -> Result<(), B
                     ("local_state", s(state_str(LocalState::CheckFailed))),
                     // Whenever it moves, the cloud goes on from this work.
                     ("local_checkpoint", s(&m.upload_key)),
+                    (common::local_runs::store::SENT_AT, n(now())),
                 ],
             )
             .await;

@@ -430,7 +430,6 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
             Path("RUN1".into()),
             Json(ClaimRequest {
                 offer_id: offer["offer_id"].as_str().unwrap().into(),
-                begin_again: false,
             }),
         )
         .await,
@@ -460,7 +459,6 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
             Path("RUN1".into()),
             Json(ClaimRequest {
                 offer_id: offer["offer_id"].as_str().unwrap().into(),
-                begin_again: false,
             }),
         )
         .await,
@@ -705,10 +703,7 @@ async fn a_machines_tokens_are_counted_once_and_never_as_the_clouds() {
             State(state.clone()),
             bearer(&tok),
             Path("RUN1".into()),
-            Json(ClaimRequest {
-                offer_id,
-                begin_again: false,
-            }),
+            Json(ClaimRequest { offer_id }),
         )
         .await,
     )
@@ -789,10 +784,7 @@ async fn a_renewed_token_keeps_the_one_repository_coderhelm_chose() {
             State(state.clone()),
             bearer(&tok),
             Path("RUN3".into()),
-            Json(ClaimRequest {
-                offer_id: offer,
-                begin_again: false,
-            }),
+            Json(ClaimRequest { offer_id: offer }),
         )
         .await,
     )
@@ -835,10 +827,7 @@ async fn a_stale_epoch_is_refused_everywhere_after_a_take_over() {
             State(state.clone()),
             bearer(&tok),
             Path("RUN2".into()),
-            Json(ClaimRequest {
-                offer_id: offer,
-                begin_again: false,
-            }),
+            Json(ClaimRequest { offer_id: offer }),
         )
         .await,
     )
@@ -917,10 +906,7 @@ async fn the_kill_switch_stops_every_machine_and_refuses_uploads() {
             State(state.clone()),
             bearer(&tok),
             Path("RUN3".into()),
-            Json(ClaimRequest {
-                offer_id: offer,
-                begin_again: false,
-            }),
+            Json(ClaimRequest { offer_id: offer }),
         )
         .await,
     )
@@ -1498,10 +1484,7 @@ async fn people_rate_a_local_run_once_each() {
             State(state.clone()),
             bearer(&tok),
             Path("RUN5".into()),
-            Json(ClaimRequest {
-                offer_id: offer,
-                begin_again: false,
-            }),
+            Json(ClaimRequest { offer_id: offer }),
         )
         .await,
     )

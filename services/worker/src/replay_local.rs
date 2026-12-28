@@ -4577,7 +4577,12 @@ impl Replay {
         }
         let state = r.row()["local_state"].as_str().unwrap().to_string();
         keeps(&r, kind.as_str(), path, half).await;
-        let sets = [("local_state", text(&state)), ("status", text("running"))];
+        let at = aws_sdk_dynamodb::types::AttributeValue::N("1766600000".into());
+        let sets = [
+            ("local_state", text(&state)),
+            ("status", text("running")),
+            (common::local_runs::store::SENT_AT, at),
+        ];
         r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
         r
     }
@@ -4622,6 +4627,194 @@ fn the_cloud_goes_on_from_half_a_fix_a_machine_sent() {
             if kind != RoundKind::HumanReview {
                 assert_eq!(row["round"]["wip_branch"], json!(wip), "{row}");
             }
+        });
+    }
+}
+
+impl Replay {
+    /// The rounds that went to the cloud since `from`.
+    fn rounds_sent(&self, from: usize) -> usize {
+        let sent = self.aws.store.sent();
+        let round = |b: &&String| {
+            let m = serde_json::from_str(b);
+            matches!(m, Ok(WorkerMessage::Resume(_) | WorkerMessage::Feedback(_)))
+        };
+        sent[from..].iter().filter(round).count()
+    }
+
+    /// The worker that moved round 2 to the cloud stopped before it sent it.
+    async fn its_mover_stopped(&self) {
+        let long_ago = aws_sdk_dynamodb::types::AttributeValue::N("1".into());
+        let sets = [
+            ("executor", text("cloud")),
+            ("local_state", text("moved_to_cloud")),
+            ("lease_holder", text(common::local_runs::landing::MOVER)),
+            ("lease_until", long_ago),
+        ];
+        self.tables().set_run(TEAM, &self.run, &sets).await.unwrap();
+    }
+}
+
+/// GitHub fails while the machine's work is put on a branch. The round goes
+/// to the cloud all the same: with the work when that was for a moment, else
+/// without it, and the run says so. So does a comment on a run that is done.
+#[test]
+fn a_fix_round_goes_to_the_cloud_also_when_github_fails() {
+    use crate::passes::local_run::tick;
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    for (kind, status) in [
+        (RoundKind::ReviewFix, "running"),
+        (RoundKind::HumanReview, "completed"),
+    ] {
+        for always in [false, true] {
+            deep(move || async move {
+                let r = Replay::half_a_fix_was_sent(kind, path, half).await;
+                let sets = [("status", text(status))];
+                r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+                let branch = r.row()["branch"].as_str().unwrap().to_string();
+                let key = r.row()["local_checkpoint"].clone();
+                let fails: &'static str = format!("git/ref/heads/{branch}").leak();
+                match always {
+                    true => r.git.lock().unwrap().refuses = Some(fails),
+                    false => r.git.lock().unwrap().refuses_once = Some(fails),
+                }
+                let from = r.aws.store.sent().len();
+                let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+                tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+                let story = r.whole_story();
+                assert_eq!(r.rounds_sent(from), 1, "{kind:?} {always}: {story}");
+                assert_eq!(r.row()["lease_holder"], json!(""), "{story}");
+                assert_eq!(r.row()["local_checkpoint"], key, "still kept");
+                assert_eq!(r.row()["local_work_went"], key, "{story}");
+                let there = r.holds(&common::run_round::wip_branch(&branch), path);
+                assert_eq!(there.is_some(), !always, "{story}");
+                let said = story.contains("the cloud's round starts without it");
+                assert_eq!(said, always, "{story}");
+            });
+        }
+    }
+}
+
+/// The queue refuses the round, or the worker that moves it stops halfway:
+/// the same move goes on later, once, from the same branch.
+#[test]
+fn a_fix_round_that_stopped_on_its_way_to_the_cloud_goes_on() {
+    use crate::passes::local_run::tick;
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    for clash in [false, true] {
+        deep(move || async move {
+            let mut r = Replay::half_a_fix_was_sent(RoundKind::ReviewFix, path, half).await;
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            if clash {
+                let newer = (path, "export const half = 2;\n");
+                let mut g = r.git.lock().unwrap();
+                g.coderhelm_writes(&branch, newer, "SHOP-42: Newer");
+            }
+            let from = r.aws.store.sent().len();
+            let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+            let queue = std::mem::take(&mut r.state.config.ci_fix_queue_url);
+            tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+            assert_eq!(r.rounds_sent(from), 0, "{}", r.whole_story());
+            r.state.config.ci_fix_queue_url = queue;
+            // Somebody may still be at it.
+            tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+            assert_eq!(r.rounds_sent(from), 0, "{}", r.whole_story());
+            // Where the work went was never written.
+            r.its_mover_stopped().await;
+            let sets = [("local_work_went", text("")), ("local_work_on", text(""))];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            let refs = |r: &Replay| r.git.lock().unwrap().refs.clone();
+            let before = refs(&r);
+            for _ in 0..2 {
+                tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+            }
+            let story = r.whole_story();
+            assert_eq!(r.rounds_sent(from), 1, "{story}");
+            assert_eq!(refs(&r), before, "no second branch: {story}");
+            let on = match clash {
+                true => format!("{branch}-machine-2"),
+                false => common::run_round::wip_branch(&branch),
+            };
+            assert_eq!(r.holds(&on, path).as_deref(), Some(half), "{story}");
+            assert_eq!(r.row()["lease_holder"], json!(""), "{story}");
+        });
+    }
+}
+
+/// A run from before runs kept when work was sent: only a round's own work is
+/// put for the cloud, never what an earlier round left there, and nothing the
+/// cloud had before.
+#[test]
+fn an_older_run_gives_the_cloud_only_the_rounds_own_work() {
+    use crate::passes::local_run::{sent_work, tick};
+    use common::local_runs::store::SENT_AT;
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    for (own, had) in [(false, false), (true, false), (true, true)] {
+        deep(move || async move {
+            let kind = RoundKind::HumanReview;
+            let r = Replay::half_a_fix_was_sent(kind, path, half).await;
+            let t = r.tables();
+            let zero = aws_sdk_dynamodb::types::AttributeValue::N("0".into());
+            let mut sets = vec![(SENT_AT, zero)];
+            if own {
+                let key = r.row()["local_checkpoint"].as_str().unwrap().to_string();
+                let work: Accepted = t.blob(&key).await.unwrap().unwrap();
+                let key = Tables::blob_key(TEAM, &r.run, 2, "checkpoint");
+                t.put_blob(&key, &work).await.unwrap();
+                sets.push(("local_checkpoint", text(&key)));
+            }
+            t.set_run(TEAM, &r.run, &sets).await.unwrap();
+            let from = r.aws.store.sent().len();
+            if had {
+                r.its_mover_stopped().await;
+                let again = WorkerMessage::Feedback(comment_on(&r, 2));
+                let now = (kind, "Say it shorter.");
+                let on = sent_work::for_round(&r.state, (TEAM, &r.run), &again, now).await;
+                assert_eq!(on, "", "{}", r.whole_story());
+            } else {
+                let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+                tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+                assert_eq!(r.rounds_sent(from), 1, "{}", r.whole_story());
+            }
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let there = r.holds(&common::run_round::wip_branch(&branch), path);
+            assert_eq!(there.is_some(), own && !had, "{}", r.whole_story());
+        });
+    }
+}
+
+/// Nothing of the machine's work can be put for the cloud: the run says why,
+/// and the round goes.
+#[test]
+fn work_that_is_gone_or_empty_is_said_on_the_run() {
+    use crate::passes::local_run::tick;
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    for (what, says) in [
+        ("gone", "CoderHelm doesn't have it any more"),
+        ("empty", "nothing is in it"),
+        ("no branch", "the pull request's branch isn't known"),
+    ] {
+        deep(move || async move {
+            let r = Replay::half_a_fix_was_sent(RoundKind::HumanReview, path, half).await;
+            let t = r.tables();
+            let key = r.row()["local_checkpoint"].as_str().unwrap().to_string();
+            let sets = match what {
+                "gone" => ("local_checkpoint", text(&format!("{key}.gone"))),
+                "empty" => {
+                    let mut work: Accepted = t.blob(&key).await.unwrap().unwrap();
+                    work.commits.clear();
+                    t.put_blob(&key, &work).await.unwrap();
+                    ("local_checkpoint", text(&key))
+                }
+                _ => ("local_pr_branch", text("")),
+            };
+            t.set_run(TEAM, &r.run, &[sets]).await.unwrap();
+            let from = r.aws.store.sent().len();
+            let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+            tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+            let story = r.whole_story();
+            assert!(story.contains(says), "{what}: {story}");
+            assert_eq!(r.rounds_sent(from), 1, "{what}: {story}");
         });
     }
 }

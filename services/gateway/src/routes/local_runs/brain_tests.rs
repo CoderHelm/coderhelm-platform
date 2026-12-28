@@ -63,10 +63,7 @@ async fn claimed(f: &fake_aws::Fake, state: &Arc<AppState>) -> token::RunClaims 
             State(state.clone()),
             bearer(&tok),
             Path("RUN1".into()),
-            Json(ClaimRequest {
-                offer_id: offer,
-                begin_again: false,
-            }),
+            Json(ClaimRequest { offer_id: offer }),
         )
         .await,
     )

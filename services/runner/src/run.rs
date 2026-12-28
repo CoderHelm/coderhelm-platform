@@ -526,9 +526,15 @@ fn sent_before(
     clone: &Path,
     pass: &git::Askpass,
 ) -> Option<runner_api::goes_on::SentWork> {
+    let kept = crate::kept::newest(&c.run_id, &c.brief.ticket_key, &c.brief.repo);
+    if let Some((_, file)) = &kept {
+        crate::runs::also_kept(&c.run_id, file);
+    }
+    let kept_at = kept.map(|(at, _)| chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339());
     let req = runner_api::goes_on::SentPost {
         round: c.round,
         epoch: shared.epoch.load(Ordering::SeqCst),
+        kept_at: kept_at.unwrap_or_default(),
     };
     for i in 0..3u64 {
         std::thread::sleep(Duration::from_secs(5 * i));
@@ -664,6 +670,9 @@ fn upload_work(
                         ("notes", &a.notes.len().to_string()),
                     ],
                 );
+                if a.verdict != Verdict::Refused {
+                    crate::kept::sent(&c.run_id, &c.brief.repo, worktree, "HEAD");
+                }
                 return Ok(Some(a.verdict));
             }
             Err(e) if shared.handed_over() => return Err(e),
@@ -732,6 +741,9 @@ fn upload_parts(
         if a.verdict == Verdict::Refused {
             log::event("part_refused", &[("run", &c.run_id), ("repo", &repo)]);
             return Ok(None);
+        }
+        if let Some(p) = copies.iter().find(|p| p.repo == repo) {
+            crate::kept::sent(&c.run_id, &repo, &p.worktree, "HEAD");
         }
         sent += 1;
     }
@@ -1006,13 +1018,13 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     // The work CoderHelm has of this round, while GitHub can still be asked.
     let mut before = None;
-    let kept_here = !plan_round && crate::two_works::from_here(&c.run_id);
-    if let (Some(_), false, Ok(dir)) = (&c.sent, kept_here, &clone) {
+    if let (Some(_), Ok(dir)) = (&c.sent, &clone) {
         match sent_before(ctx, c, shared, dir, &pass) {
             Some(w) => before = Some(w),
             None => {
                 home::remove(&pass.script);
                 let e = End::new(Outcome::NotReady, runner_api::goes_on::NOT_GOT, None);
+                cleanup(&worktree);
                 finish(ctx, c, shared, &e);
                 return e;
             }
@@ -1147,7 +1159,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     // "Continue from my current work": the person's snapshot, when they
     // asked for this ticket to start from it here.
-    if plan_round || b.check_only.is_some() || before.is_some() || kept_here {
+    if plan_round || b.check_only.is_some() || before.is_some() {
         // A plan reads the main line, never anyone's current work; checks
         // read the code that lands. And this round has work already.
     } else if let Some(n) = crate::handover::apply_from_here(&b.ticket_key, &worktree) {
@@ -1412,6 +1424,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         );
         let e = match put {
             Ok(Put::There(n)) => {
+                crate::kept::sent(&c.run_id, &b.repo, &worktree, "HEAD");
                 let commits = if n == 1 { "commit" } else { "commits" };
                 crate::runlog::write(
                     &c.run_id,
@@ -1434,7 +1447,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             }
             Err(err) => {
                 log::event("sent_not_put", &[("run", &c.run_id), ("class", err.class)]);
-                Some(End::new(Outcome::Failed, "R-WORKTREE", None))
+                Some(End::new(
+                    Outcome::NotReady,
+                    runner_api::goes_on::NOT_GOT,
+                    None,
+                ))
             }
         };
         if let Some(e) = e {
@@ -1442,33 +1459,6 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             finish(ctx, c, shared, &e);
             return e;
         }
-    }
-    if kept_here {
-        let own = std::iter::once((b.repo.clone(), worktree.clone()));
-        let parts = part_copies.borrow();
-        let copies = own.chain(parts.iter().map(|p| (p.repo.clone(), p.worktree.clone())));
-        let missed = copies
-            .into_iter()
-            .find(|(repo, at)| crate::two_works::put(&c.run_id, &b.ticket_key, repo, at).is_err());
-        drop(parts);
-        if let Some((repo, _)) = missed {
-            crate::runlog::write(
-                &c.run_id,
-                "guard",
-                &format!("The changes kept on this machine in {repo} don't fit on the newer code. They stay in {}.", crate::kept::dir().display()),
-            );
-            cleanup(&worktree);
-            crate::two_works::ask_again(&c.run_id);
-            let e = End::new(Outcome::NotReady, runner_api::goes_on::KEPT_CLASHES, None);
-            finish(ctx, c, shared, &e);
-            return e;
-        }
-        crate::two_works::used(&c.run_id);
-        crate::runlog::write(
-            &c.run_id,
-            "start",
-            "Going on from the changes kept on this machine, as you picked",
-        );
     }
     // The run page says where the round works from the start.
     ob.push(
@@ -1731,7 +1721,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         if choice.is_some() {
             text.push_str(&ready.prompt_tail());
         }
-        if before.is_some() || kept_here {
+        if before.is_some() {
             text.push_str(crate::goes_on::PROMPT);
         }
         text
@@ -2243,6 +2233,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 &ctx.api,
                 &ctx.device_id,
                 &c.run_id,
+                &b.repo,
                 c.round,
                 shared.epoch.load(Ordering::SeqCst),
                 &b.base_sha,

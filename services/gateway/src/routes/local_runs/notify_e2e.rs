@@ -306,7 +306,6 @@ async fn every_moment_reaches_each_machine_once_and_email_and_digest_as_chosen()
             Path("RUN1".into()),
             Json(ClaimRequest {
                 offer_id: offer["offer_id"].as_str().unwrap().into(),
-                begin_again: false,
             }),
         )
         .await,

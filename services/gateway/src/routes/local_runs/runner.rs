@@ -20,10 +20,9 @@ use common::local_runs::gate;
 use common::local_runs::lease::local_holder;
 use common::local_runs::store::{
     action, Accepted, AcceptedCommit, Device, Enrol, PartUpload, RunRecord, Tables, Work, Write,
-    INTERRUPTED_AT, SENT_AT, SENT_DEVICE, SENT_MACHINE, WORK_WENT,
+    BEGAN_WITHOUT, INTERRUPTED_AT, SENT_AT, SENT_MACHINE, WORK_WENT,
 };
 use runner_api::enrol::{EnrolStart, EnrolStarted, EnrolToken, Refresh, Tokens};
-use runner_api::goes_on::KEPT_CLASHES;
 use runner_api::machines::{LocalState, Notice};
 use runner_api::poll::{
     Command, LeaseAnswer, LeaseVerdict, Offer, PersonState, PollRequest, PollResponse, WipeReason,
@@ -1149,14 +1148,6 @@ async fn make_offers(
         beat: Some(req.clone()),
         ..c.device.clone()
     });
-    let offer_of = |w: &Work| {
-        let run = runs.get(&w.run_id);
-        let sent = run.filter(|r| !w.begin_again && r.sent_for(w).is_some());
-        Offer {
-            sent: sent.map(|r| r.sent_before(&c.device.device_id)),
-            ..offer_of(w)
-        }
-    };
     works.retain(|w| !gone.contains(&w.run_id));
     // Follow-ups on open pull requests first, then new tickets, oldest
     // first in each (`follow::queue_order`).
@@ -1279,7 +1270,6 @@ fn offer_of(w: &Work) -> Offer {
         ask: w.ask,
         link: common::local_runs::links::Page::Run(&w.run_id).url(),
         team_kind: w.team_kind,
-        sent: None,
     }
 }
 
@@ -1611,7 +1601,7 @@ pub async fn claim(
             "Runs on people's machines are paused for your team.",
         );
     }
-    let mut w = match t.work(&team_id, &c.device.person_id, &run_id).await {
+    let w = match t.work(&team_id, &c.device.person_id, &run_id).await {
         Ok(Some(w)) => w,
         Ok(None) => {
             return fail(
@@ -1631,7 +1621,6 @@ pub async fn claim(
         );
     }
     // Where the round goes on from work sent before.
-    w.begin_again |= req.begin_again;
     let before = match t.run_local(&team_id, &run_id).await {
         Ok(Some(r)) => r,
         Ok(None) => RunRecord::default(),
@@ -1928,7 +1917,7 @@ pub async fn claim(
         sent: before
             .sent_for(&w)
             .filter(|_| !w.begin_again)
-            .map(|_| before.sent_before(&c.device.device_id)),
+            .map(|_| before.sent_before()),
     })
 }
 
@@ -2453,10 +2442,10 @@ pub async fn upload(
     if req.kind == UploadKind::Checkpoint {
         sets.push(("local_checkpoint", s(&key)));
         sets.push((SENT_AT, n(now())));
-        sets.push((SENT_DEVICE, s(&c.device.device_id)));
         sets.push((SENT_MACHINE, s(&c.device.machine_name)));
         // The same name again, with more in it.
         sets.push((WORK_WENT, s("")));
+        sets.push((BEGAN_WITHOUT, s("")));
     }
     // Finished work is kept on the run until it is on its branch, in the
     // write that takes it: a lost message or a landing that stops halfway
@@ -2677,10 +2666,9 @@ pub async fn finish(
     sets.push((INTERRUPTED_AT, n(0)));
     let because = not_put.as_ref().and_then(|n| n.because.as_deref());
     sets.push((goes_on::STAYS, s(because.unwrap_or_default())));
-    // The round never began: what it was to begin without counts again.
-    if req.code == KEPT_CLASHES && rec.checkpoint.is_empty() {
-        sets.push(("local_checkpoint", s(&rec.began_without)));
-    }
+    let until = not_put.as_ref().and_then(|n| n.until).unwrap_or(0);
+    sets.push((goes_on::STAYS_UNTIL, n(until)));
+    sets.push((BEGAN_WITHOUT, s("")));
     // A plan's limit: until the reset, and then as long as the team waits for
     // a machine.
     let reset = plan_reset(&req.resets_at, now());
@@ -2746,8 +2734,8 @@ pub async fn finish(
                         ..rec.clone()
                     };
                     let how = match sent.sent_for(&w).is_some() {
-                    true if goes_on::can(&c.device) => "Started again there or in CoderHelm's cloud, it goes on from the work it sent.",
-                    true => "In CoderHelm's cloud it goes on from the work it sent. So it does on the machine once CoderHelm is updated there.",
+                    true if goes_on::can(&c.device) => "Started again there or in CoderHelm's cloud, it goes on from the work it sent, if that still fits.",
+                    true => "In CoderHelm's cloud it goes on from the work it sent, if that still fits. So it does on the machine once CoderHelm is updated there.",
                     false => "Start it again there, or run it in the cloud.",
                 };
                     let said = match (&not_put, left) {

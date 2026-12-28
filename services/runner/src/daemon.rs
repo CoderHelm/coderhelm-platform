@@ -1040,8 +1040,7 @@ fn daemon_run(once: bool) -> i32 {
             {
                 continue;
             }
-            // Two pieces of work: its person picks one first.
-            if crate::two_works::waits(offer) || !may_claim(offer, person.ask_before_start) {
+            if !may_claim(offer, person.ask_before_start) {
                 crate::runs::awaiting(offer);
                 if person.notify.show_now(Moment::AskStart)
                     && cfg.first_showing(&format!("offer:{}", offer.offer_id))
@@ -1058,8 +1057,7 @@ fn daemon_run(once: bool) -> i32 {
             if !picture.readiness.is_empty() {
                 break;
             }
-            let from_kept = crate::two_works::from_here(&offer.run_id);
-            match api.claim(&cfg.device_id, &offer.run_id, &offer.offer_id, from_kept) {
+            match api.claim(&cfg.device_id, &offer.run_id, &offer.offer_id) {
                 Ok(claimed) => {
                     let shared = Arc::new(Shared {
                         run_id: claimed.run_id.clone(),
@@ -1550,7 +1548,6 @@ mod tests {
             approved,
             link: String::new(),
             team_kind: None,
-            sent: None,
         }
     }
 

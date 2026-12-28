@@ -6,7 +6,9 @@
 //! never dropped without a word. It never leaves the machine, and goes with
 //! everything else when the machine is removed.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::{git, home, runlog};
 
@@ -18,9 +20,16 @@ pub fn dir() -> PathBuf {
 }
 
 /// Everything `worktree` has beyond `base`, committed or not, as a patch;
-/// `None` when it has nothing.
-fn patch(worktree: &Path, base: &str) -> Result<Option<Vec<u8>>, git::GitError> {
+/// `None` when it has nothing, or CoderHelm has all of it (`sent`, a tree).
+fn patch(
+    worktree: &Path,
+    base: &str,
+    sent: Option<&String>,
+) -> Result<Option<Vec<u8>>, git::GitError> {
     let tip = git::snapshot(worktree, &home::state_dir(), "Work kept")?;
+    if sent.is_some() && tree_of(worktree, &tip).as_ref() == sent {
+        return Ok(None);
+    }
     let p = git::out_bytes(worktree, &["diff", "--binary", "--no-ext-diff", base, &tip])?;
     Ok((!p.is_empty()).then_some(p))
 }
@@ -47,12 +56,43 @@ fn names(run: &str, ticket: &str, repo: &str) -> impl Iterator<Item = PathBuf> {
         .map(|n| dir().join(n))
 }
 
-/// The newest patch kept of this run's `repo`.
-pub fn newest(run: &str, ticket: &str, repo: &str) -> Option<PathBuf> {
+/// The newest patch kept of this run's `repo`, and when it was.
+pub fn newest(run: &str, ticket: &str, repo: &str) -> Option<(SystemTime, PathBuf)> {
     names(run, ticket, repo)
         .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
         .max()
-        .map(|(_, p)| p)
+}
+
+/// The tree of each repository's work as CoderHelm took it last.
+fn sent_file(run: &str) -> PathBuf {
+    home::runs_state_dir().join(run).join("sent.json")
+}
+
+fn sent_trees(run: &str) -> BTreeMap<String, String> {
+    let b = std::fs::read(sent_file(run)).unwrap_or_default();
+    serde_json::from_slice(&b).unwrap_or_default()
+}
+
+fn tree_of(copy: &Path, commit: &str) -> Option<String> {
+    let tree = git::out(copy, &["rev-parse", &format!("{commit}^{{tree}}")]).ok()?;
+    Some(tree.trim().to_string())
+}
+
+/// CoderHelm has `repo` as it is at `commit` in `copy`: nothing of that is
+/// kept here as work nobody has.
+pub fn sent(run: &str, repo: &str, copy: &Path, commit: &str) {
+    let mut trees = sent_trees(run);
+    match tree_of(copy, commit) {
+        Some(t) => trees.insert(repo.to_string(), t),
+        None => trees.remove(repo),
+    };
+    let made = serde_json::to_vec(&trees).map_err(std::io::Error::other);
+    if made
+        .and_then(|b| home::write_private(&sent_file(run), &b))
+        .is_err()
+    {
+        crate::log::event("sent_not_noted", &[("run", run)]);
+    }
 }
 
 /// Keeps the work of `run`, one patch for each `(repo, copy, base)` that
@@ -60,6 +100,7 @@ pub fn newest(run: &str, ticket: &str, repo: &str) -> Option<PathBuf> {
 /// kept whole. Answers what was kept.
 pub fn keep(run: &str, ticket: &str, copies: &[(&str, &Path, &str)]) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let had = sent_trees(run);
     for (repo, copy, base) in copies {
         let name = repo.rsplit('/').next().unwrap_or(repo);
         let stem = stem(run, ticket, repo);
@@ -69,12 +110,12 @@ pub fn keep(run: &str, ticket: &str, copies: &[(&str, &Path, &str)]) -> Vec<Path
         let to = to.unwrap_or(first);
         let made = home::private_dir(&dir())
             .map_err(|_| "folder")
-            .and_then(|()| patch(copy, base).map_err(|e| e.class))
+            .and_then(|()| patch(copy, base, had.get(*repo)).map_err(|e| e.class))
             .and_then(|p| match p {
                 None => Ok(false),
                 Some(b)
                     if newest(run, ticket, repo)
-                        .and_then(|p| std::fs::read(p).ok())
+                        .and_then(|(_, p)| std::fs::read(p).ok())
                         .is_some_and(|had| had == b) =>
                 {
                     Ok(false)
@@ -138,7 +179,7 @@ fn trim() {
     let Ok(d) = std::fs::read_dir(dir()) else {
         return;
     };
-    let mut all: Vec<(std::time::SystemTime, PathBuf)> = d
+    let mut all: Vec<(SystemTime, PathBuf)> = d
         .flatten()
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
@@ -203,6 +244,31 @@ mod tests {
         let now = std::fs::read_to_string(clone.join("cart.ts")).unwrap();
         assert_eq!(now, "one\ntwo\nthree\n");
         assert_eq!(std::fs::read(clone.join("icon.bin")).unwrap().len(), 4);
+    }
+
+    /// What CoderHelm took is no work that was never sent, however the copy
+    /// got to it. One more change makes it that.
+    #[test]
+    fn work_that_was_sent_is_not_kept() {
+        let _h = home::testenv::home("kept-sent");
+        let repo = home::root().join("copy");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("cart.ts"), "one\n").unwrap();
+        sh(&repo, &["add", "-A"]);
+        sh(&repo, &["commit", "-qm", "base"]);
+        let base = sh(&repo, &["rev-parse", "HEAD"]);
+        let copies = [("fernway/shop", repo.as_path(), base.as_str())];
+        std::fs::write(repo.join("cart.ts"), "one\ntwo\n").unwrap();
+        let tip = git::snapshot(&repo, &home::state_dir(), "sent").unwrap();
+        sent("r1", "fernway/shop", &repo, &tip);
+        assert!(keep("r1", "FERN-12", &copies).is_empty());
+        sh(&repo, &["commit", "-qam", "the same, committed"]);
+        assert!(keep("r1", "FERN-12", &copies).is_empty());
+        // Another run's word doesn't count, and neither does an older one.
+        assert_eq!(keep("r2", "FERN-12", &copies).len(), 1);
+        std::fs::write(repo.join("cart.ts"), "one\ntwo\nthree\n").unwrap();
+        assert_eq!(keep("r1", "FERN-12", &copies).len(), 1);
     }
 
     /// A clone whose person set their name and email globally, on a machine

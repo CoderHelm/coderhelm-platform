@@ -405,19 +405,12 @@ impl Api {
         self.call(dev, "/api/runner/poll", b)
     }
 
-    pub fn claim(
-        &self,
-        dev: &str,
-        run_id: &str,
-        offer_id: &str,
-        begin_again: bool,
-    ) -> Result<Claimed, ApiError> {
+    pub fn claim(&self, dev: &str, run_id: &str, offer_id: &str) -> Result<Claimed, ApiError> {
         self.call(
             dev,
             &format!("/api/runner/runs/{}/claim", seg(run_id)),
             &ClaimRequest {
                 offer_id: offer_id.to_string(),
-                begin_again,
             },
         )
     }

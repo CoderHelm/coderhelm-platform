@@ -12,11 +12,12 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use common::local_runs::store::{
-    Accepted, Device, RunRecord, Tables, Work, BEGAN_WITHOUT, GOES_ON_FROM,
+    Accepted, Device, RunRecord, Tables, Work, Write, BEGAN_WITHOUT, GOES_ON_FROM,
 };
-use runner_api::goes_on::{SentPost, SentWork, CAN_GO_ON, CLASHES, KEPT_CLASHES, NOT_GOT};
+use runner_api::goes_on::{SentPost, SentWork, CAN_GO_ON, CLASHES, NOT_GOT};
 use runner_api::machines::LocalState;
 use runner_api::policy::Fallback;
+use runner_api::run::RoundKind;
 use runner_api::upload::UploadCommit;
 use runner_api::{ErrorBody, ErrorCode};
 
@@ -26,12 +27,25 @@ use crate::AppState;
 
 /// The run's field for [`NotPut::because`].
 pub(super) const STAYS: &str = "local_stays_because";
+/// The run's field for [`NotPut::until`] (Unix seconds).
+pub(super) const STAYS_UNTIL: &str = "local_stays_until";
 
 /// What a person is told whose machine would begin the round from nothing.
 pub(super) const TOO_OLD: &str = "CoderHelm has the work this run sent from a machine, and the CoderHelm on your machine is too old to go on from it. Update it (coderhelm update), run it in the cloud, or begin again without that work.";
 
 /// The same where that work clashes with what came since.
 const DOESNT_FIT: &str = "Newer commits change the same lines as the work this run sent before. Run it in the cloud, which goes on from that work, or begin again without it.";
+
+/// The same in a fix round: the cloud works on the pull request as it is.
+const DOESNT_FIT_FIX: &str = "Newer commits change the same lines as the work this run sent before. Run it in the cloud, which starts from the pull request and puts that work on a branch of its own, or begin again on your machine without it.";
+
+/// Whether the cloud starts from the pull request when newer commits clash
+/// with the sent work (the worker's `sent_work`): in a fix round. Any other
+/// goes on from the work on the run's branch.
+fn fixes(kind: RoundKind) -> bool {
+    use RoundKind::{CiFix, HumanReview, ReviewFix};
+    matches!(kind, ReviewFix | HumanReview | CiFix)
+}
 
 pub(super) fn can(d: &Device) -> bool {
     let has = |b: &runner_api::poll::PollRequest| b.can.iter().any(|c| c == CAN_GO_ON);
@@ -59,6 +73,8 @@ pub(super) async fn begins_again(t: &Tables, team: &str, rec: &RunRecord) -> Opt
         (Ok(Some(w)), Ok(Some(d))) if rec.sent_for(&w).is_some() => {
             if !can(&d) {
                 Some(TOO_OLD)
+            } else if rec.end_code == CLASHES && fixes(rec.kind) {
+                Some(DOESNT_FIT_FIX)
             } else if rec.end_code == CLASHES {
                 Some(DOESNT_FIT)
             } else {
@@ -75,6 +91,8 @@ pub(super) struct NotPut {
     /// Why it waits for its person instead of moving to the cloud; `None`
     /// when it moves.
     pub because: Option<String>,
+    /// Until when that holds, where it is known.
+    pub until: Option<i64>,
     pub said: String,
 }
 
@@ -87,37 +105,43 @@ pub(super) async fn not_put(
     rec: &RunRecord,
     code: &str,
 ) -> Option<NotPut> {
-    if code == KEPT_CLASHES {
-        // Its person picked those changes: only they pick something else.
-        return Some(NotPut {
-            because: Some("its person picked the changes kept on the machine, and newer commits change the same lines".into()),
-            said: "Waiting for its person: newer commits change the same lines as the changes kept on the machine, which they picked. Those stay there. Started again there, it asks once more which work to go on from. The cloud goes on from the work sent before.".into(),
-        });
-    }
     if rec.goes_on_from.is_empty() {
         return None;
     }
     let why = match code {
         CLASHES => "newer commits change the same lines as the work sent before",
-        NOT_GOT => "the machine couldn't fetch the work sent before",
+        NOT_GOT => "the machine couldn't get the work sent before into its copy",
         _ => return None,
     };
     let waits = match (rec.follow_choice.as_str(), rec.route_choice.as_str()) {
         ("cloud", _) | (_, "cloud") => None,
-        _ => stays(state, c).await,
+        _ => stays(state, c).await.map(|why| (why, None)),
     };
     let waits = match waits {
         Some(w) => Some(w),
         None => no_tokens(state, &c.device.team_id).await,
     };
+    let cloud = match (fixes(rec.kind), code) {
+        (true, CLASHES) => "The cloud starts from the pull request and puts that work on a branch of its own",
+        // Whether it clashes isn't known yet.
+        (true, _) => "The cloud goes on from that work if it fits on the pull request, and else puts it on a branch of its own",
+        _ => "The cloud goes on from that work",
+    };
     Some(match waits {
-        Some(because) => NotPut {
-            said: format!("Waiting for its person: {why}. It didn't move to CoderHelm's cloud, because {because}. Run it in the cloud, or begin again without that work. CoderHelm keeps it either way."),
-            because: Some(because),
-        },
+        Some((because, until)) => {
+            let time = until.and_then(|at| chrono::DateTime::from_timestamp(at, 0));
+            let time = time.map(|d| format!(" until {}", d.format("%B %-d, %H:%M UTC")));
+            let time = time.unwrap_or_default();
+            NotPut {
+                said: format!("Waiting for its person: {why}. It didn't move to CoderHelm's cloud, because {because}{time}. Run it in the cloud, or begin again without that work. CoderHelm keeps it until the machine sends something newer."),
+                because: Some(because),
+                until,
+            }
+        }
         None => NotPut {
             because: None,
-            said: format!("Moved to CoderHelm's cloud, because {why}. The cloud goes on from that work and uses the team's tokens."),
+            until: None,
+            said: format!("Moved to CoderHelm's cloud, because {why}. {cloud}, and it uses the team's tokens."),
         },
     })
 }
@@ -141,12 +165,12 @@ async fn stays(state: &AppState, c: &Caller) -> Option<String> {
     (choice == Fallback::Wait).then(|| "its runs stay on the machine".into())
 }
 
-/// Why the team's cloud can't take the run now, when it can't.
-async fn no_tokens(state: &AppState, team: &str) -> Option<String> {
+/// Why the team's cloud can't take the run now, when it can't, and until when.
+async fn no_tokens(state: &AppState, team: &str) -> Option<(String, Option<i64>)> {
     use common::token_limits::{load, load_month_usage, LimitKind};
     let (db, cfg) = (&state.dynamo, &state.config);
     let Ok(limits) = load(db, &cfg.settings_table_name, team).await else {
-        return Some("the team's token limit couldn't be read".into());
+        return Some(("the team's token limit couldn't be read".into(), None));
     };
     if limits.is_empty() {
         return None;
@@ -159,18 +183,17 @@ async fn no_tokens(state: &AppState, team: &str) -> Option<String> {
                 kind => kind.label(),
             };
             let next = common::knowledge::sources::next_month_start(super::now());
-            let until = chrono::DateTime::from_timestamp(next, 0)
-                .map(|d| format!(" until {}", d.format("%B %-d, %H:%M UTC")))
-                .unwrap_or_default();
-            format!("the team's monthly limit for {what} is reached{until}")
+            let why = format!("the team's monthly limit for {what} is reached");
+            (why, Some(next))
         }),
-        Err(_) => Some("the team's tokens couldn't be read".into()),
+        Err(_) => Some(("the team's tokens couldn't be read".into(), None)),
     }
 }
 
 /// What the claimed round `w` starts with: the run's fields for that. A round
-/// that begins again leaves the work where it was, under a name of its own,
-/// so no later checkpoint is written over it.
+/// that begins again keeps the work, also under a name of its own, so no later
+/// checkpoint is written over it. It stays the run's until the machine sends
+/// something newer: whatever ends the round before, nothing is lost.
 pub(super) async fn at_claim(
     t: &Tables,
     w: &Work,
@@ -196,7 +219,6 @@ pub(super) async fn at_claim(
     Ok(vec![
         (GOES_ON_FROM, String::new()),
         (BEGAN_WITHOUT, sent.to_string()),
-        ("local_checkpoint", String::new()),
     ])
 }
 
@@ -210,7 +232,7 @@ pub(super) async fn say(t: &Tables, w: &Work, rec: &RunRecord, several: bool, c:
         name => name,
     };
     let said = match (w.begin_again, several) {
-        (true, _) => format!("Begun again on {on}, without the work sent before, as its person chose."),
+        (true, _) => format!("Begun again on {on}, without the work sent before, as its person chose. CoderHelm keeps that work until this machine sends something newer."),
         (false, false) => format!("Going on from the work sent before, on {on}."),
         (false, true) => format!("Going on from the work sent before in {}, on {on}. What was done in the other repositories hadn't been sent, so that begins again.", w.repo),
     };
@@ -266,6 +288,7 @@ pub async fn sent(
         }
         Err(e) => return unavailable("GitHub access not checked", e),
     }
+    also_kept(&t, &c, &rec, &req.kept_at).await;
     let commits = work.commits.into_iter().map(|c| UploadCommit {
         message: c.message,
         files: c.files,
@@ -274,4 +297,29 @@ pub async fn sent(
         base_sha: work.base_sha,
         commits: commits.collect(),
     })
+}
+
+/// The machine also has changes of the run that were never sent. Said once on
+/// the run for each time it kept some.
+async fn also_kept(t: &Tables, c: &Caller, rec: &RunRecord, at: &str) {
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(at) else {
+        return;
+    };
+    let (team, run) = (c.device.team_id.as_str(), rec.run_id.as_str());
+    match t.kept_there(team, run, &c.holder(), at.timestamp()).await {
+        Ok(Write::Done) => {}
+        Ok(Write::Refused) => return,
+        Err(e) => {
+            tracing::warn!(run, error = %e, "Changes kept on a machine weren't noted");
+            return;
+        }
+    }
+    let on = match c.device.machine_name.trim() {
+        "" => "The machine",
+        name => name,
+    };
+    let said = format!("{on} also has changes of this run from {} that were never sent. The run doesn't use them, and they stay there. coderhelm runs shows where.", at.format("%B %-d, %H:%M UTC"));
+    if let Err(e) = t.note(team, run, &said).await {
+        tracing::warn!(run, error = %e, "Changes kept on a machine weren't noted");
+    }
 }

@@ -211,11 +211,11 @@ Already started on a ticket yourself? `coderhelm start <ticket> --from-here`, in
 
 ### A round that stopped halfway
 
-While Claude works, the machine sends what it has so far. A round that stops halfway (you interrupted it, the machine went to sleep) goes on from that work, on any of your machines or in CoderHelm's cloud, with the earlier commits in its copy. When newer commits change the same lines, the machine leaves the round to the cloud, and the work goes on a branch of its own that the run names.
+While Claude works, the machine sends what it has so far. A round that stops halfway (you interrupted it, the machine went to sleep) goes on from that work, on any of your machines or in CoderHelm's cloud, with the earlier commits in its copy. When newer commits change the same lines, the machine leaves the round to the cloud. A first round goes on from the work there. A fix round starts from the pull request, and the work goes on a branch of its own that the run names.
 
-A machine whose CoderHelm is too old for that isn't given the round. Update it (`coderhelm update`), run it in the cloud, or choose to begin again: the round then starts without the earlier work, which CoderHelm keeps.
+A machine whose CoderHelm is too old for that isn't given the round. Update it (`coderhelm update`), run it in the cloud, or choose to begin again: the round then starts without the earlier work. CoderHelm keeps that work until your machine sends something newer.
 
-A machine that was offline may still have changes nobody got while another one sent newer work. They stay in `~/.coderhelm/kept`, and the round waits there for your choice: `coderhelm start <ticket>` shows both, each with its time and machine. In a script, `--from-sent` takes the work CoderHelm has and `--from-kept` the changes on this machine. The two are never merged, and the one you leave stays where it is.
+A machine that was offline may still have changes nobody got while another one sent newer work. They stay in `~/.coderhelm/kept`. The round goes on from the work that was sent, and the run's page and `coderhelm runs` say once that those changes are there. Nothing merges them.
 
 ## Notifications
 

@@ -7,6 +7,7 @@
 //! work goes on a branch of its own instead, and the run says which. The copy
 //! CoderHelm keeps stays until the round has landed.
 
+use common::local_runs::api::machines::Executor;
 use common::local_runs::api::run::RoundKind;
 use common::local_runs::store::{RunRecord, Tables, WORK_WENT};
 use common::run_round;
@@ -19,18 +20,67 @@ use crate::WorkerState;
 
 /// Where the round's work was put for the cloud: the round and the branch.
 const WORK_ON: &str = "local_work_on";
+/// The commit made of it, before that is put on any branch, and which work it
+/// is of: a try that stopped halfway goes on with it.
+const WORK_AT: &str = "local_work_at";
 
 /// Puts what the machine sent of `rec`'s round where the cloud goes on from
 /// it. The branch the cloud's round works on, empty when it starts from the
-/// pull request. `Err` when that can be tried again; nothing is lost then.
-pub(super) async fn for_the_cloud(
+/// pull request. `Err` when that couldn't be told, in several tries; nothing
+/// is lost then.
+async fn for_the_cloud(
+    state: &WorkerState,
+    t: &Tables,
+    team: &str,
+    rec: &RunRecord,
+) -> Result<String, String> {
+    let mut on = once(state, t, team, rec).await;
+    for secs in land::TRY_AGAIN_SECS {
+        if on.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        on = once(state, t, team, rec).await;
+    }
+    on
+}
+
+/// The same when GitHub, or what the run keeps, can't be reached: the round
+/// goes without the work, and the run says so. No later round takes the work
+/// for its own then.
+async fn or_without(
+    state: &WorkerState,
+    t: &Tables,
+    team: &str,
+    rec: &RunRecord,
+    on: Result<String, String>,
+) -> String {
+    let e = match on {
+        Ok(on) => return on,
+        Err(e) => e,
+    };
+    let run_id = rec.run_id.as_str();
+    warn!(run_id, error = %e, "Local runs: a machine's work wasn't put for the cloud's round");
+    let line = "The machine's work of this round couldn't be put on a branch, so the cloud's round starts without it. CoderHelm keeps it.";
+    crate::passes::add_progress_note(state, team, run_id, line).await;
+    if rec.checkpoint.is_empty() {
+        return String::new();
+    }
+    let went = [(WORK_WENT, s(&rec.checkpoint))];
+    if let Err(e) = t.set_run(team, run_id, &went).await {
+        warn!(run_id, error = %e, "Local runs: that the round went without the work wasn't kept");
+    }
+    String::new()
+}
+
+async fn once(
     state: &WorkerState,
     t: &Tables,
     team: &str,
     rec: &RunRecord,
 ) -> Result<String, String> {
     let run_id = rec.run_id.as_str();
-    let Some(key) = rec.sent_work(rec.kind) else {
+    let Some(key) = rec.sent_work() else {
         // An earlier try of this very move put it there.
         let on = land::read_text(state, team, run_id, WORK_ON).await?;
         let mine = format!("{}:", rec.round);
@@ -64,6 +114,15 @@ impl Put {
             ..Default::default()
         }
     }
+
+    fn gone(why: &str) -> Put {
+        Put {
+            said: vec![format!(
+                "The cloud's round starts without the machine's work: {why}."
+            )],
+            ..Default::default()
+        }
+    }
 }
 
 async fn put(
@@ -75,15 +134,22 @@ async fn put(
 ) -> Result<Put, String> {
     let run_id = rec.run_id.as_str();
     let Some(acc) = t.blob::<land::Accepted>(key).await? else {
-        return Ok(Put::default());
+        return Ok(Put::gone("CoderHelm doesn't have it any more"));
     };
     let branch = land::read_text(state, team, run_id, "local_pr_branch").await?;
-    let Some((owner, name)) = acc.repo.split_once('/') else {
-        return Ok(Put::default());
-    };
-    if acc.commits.is_empty() || acc.base_sha.is_empty() || branch.is_empty() {
-        return Ok(Put::default());
+    if acc.commits.is_empty() {
+        return Ok(Put::gone("nothing is in it"));
     }
+    if branch.is_empty() {
+        return Ok(Put::stays("the pull request's branch isn't known"));
+    }
+    let Some((owner, name)) = acc
+        .repo
+        .split_once('/')
+        .filter(|_| !acc.base_sha.is_empty())
+    else {
+        return Ok(Put::stays("it doesn't say where it was made"));
+    };
     let Some(person) = super::find_member(state, team, &acc.person_id).await? else {
         return Ok(Put::stays("its author left the team"));
     };
@@ -104,26 +170,36 @@ async fn put(
         &state.http,
     )
     .map_err(|e| e.to_string())?;
-    let author = land::person_identity(&github, &person).await?;
-    let committer = land::bot_identity(&github).await?;
-    let made = land::rebuild_kept(
-        &github,
-        rec.kind,
-        (owner, name, &branch),
-        &acc.base_sha,
-        &acc.commits,
-        (&author, &committer),
-    );
-    let (sha, left) = match made.await {
-        Ok(x) => x,
-        Err(e) if e.starts_with(common::push_gate::outgoing::STOP_LEAD) => {
-            return Ok(Put::stays(&e))
+    let of = format!("{} {key} ", rec.sent_at);
+    let before = land::read_text(state, team, run_id, WORK_AT).await?;
+    let (sha, left) = match before.strip_prefix(&of).and_then(|b| b.split_once(' ')) {
+        Some((sha, left)) => (sha.to_string(), left.to_string()),
+        None => {
+            let author = land::person_identity(&github, &person).await?;
+            let committer = land::bot_identity(&github).await?;
+            let made = land::rebuild_kept(
+                &github,
+                rec.kind,
+                (owner, name, &branch),
+                &acc.base_sha,
+                &acc.commits,
+                (&author, &committer),
+            );
+            let (sha, left) = match made.await {
+                Ok(x) => x,
+                Err(e) if e.starts_with(common::push_gate::outgoing::STOP_LEAD) => {
+                    return Ok(Put::stays(&e))
+                }
+                Err(e) => return Err(e),
+            };
+            let at = [(WORK_AT, s(&format!("{of}{sha} {left}")))];
+            t.set_run(team, run_id, &at).await?;
+            (sha, left)
         }
-        Err(e) => return Err(e),
     };
     let mut said: Vec<String> = Some(left).filter(|l| !l.is_empty()).into_iter().collect();
     let wip = run_round::wip_branch(&branch);
-    let why = match free(&github, owner, name, &branch, &wip).await? {
+    let why = match free(&github, (owner, name, &branch), &wip, &sha).await? {
         false => format!("`{wip}` has work of an unfinished round in the cloud"),
         true => {
             let paths = land::touched(&acc.commits);
@@ -145,7 +221,7 @@ async fn put(
     };
     let aside = aside(&github, (owner, name, &branch), rec.round, &sha).await?;
     said.push(format!(
-        "The machine's work of this round is on `{aside}`, because {why}. CoderHelm's cloud begins from the pull request."
+        "The machine's work of this round is on `{aside}`, because {why}. The cloud's round doesn't start from it."
     ));
     Ok(Put {
         on: String::new(),
@@ -154,13 +230,13 @@ async fn put(
 }
 
 /// Has `wip` at the pull request's head, unless it holds changes the pull
-/// request lacks.
+/// request lacks: those of the work `sha` itself, put there by an earlier
+/// try, are no others.
 async fn free(
     github: &GitHubClient,
-    owner: &str,
-    name: &str,
-    branch: &str,
+    (owner, name, branch): (&str, &str, &str),
     wip: &str,
+    sha: &str,
 ) -> Result<bool, String> {
     let text = |e: Box<dyn std::error::Error + Send + Sync>| e.to_string();
     let head = github.get_ref(owner, name, branch).await.map_err(text)?;
@@ -181,7 +257,10 @@ async fn free(
                 false => Err(format!("`{wip}` moved meanwhile")),
             }
         }
-        _ => Ok(false),
+        _ => {
+            let has = github.compare_status(owner, name, sha, wip).await;
+            Ok(matches!(has.map_err(text)?.as_str(), "identical" | "ahead"))
+        }
     }
 }
 
@@ -197,6 +276,15 @@ async fn aside(
     for on in names {
         match github.new_branch_at(owner, name, &on, sha).await {
             Ok(true) => return Ok(on),
+            // An earlier try made it.
+            Ok(false)
+                if github
+                    .get_ref(owner, name, &on)
+                    .await
+                    .is_ok_and(|at| at == sha) =>
+            {
+                return Ok(on)
+            }
             Ok(false) => {}
             Err(e) => {
                 warn!(branch = %on, error = %e, "Local runs: a machine's work wasn't put aside");
@@ -209,17 +297,36 @@ async fn aside(
 
 /// [`for_the_cloud`], with the branch on the run's parked round when the
 /// cloud's round starts from that. A comment's round finds the branch by its
-/// name, and so does a fresh look at a red check.
-pub(super) async fn before_the_cloud(
+/// name, and so does a fresh look at a red check. Nothing here stops the
+/// round: what can't be done is said on the run.
+pub(super) async fn before_the_cloud(state: &WorkerState, t: &Tables, team: &str, rec: &RunRecord) {
+    let on = for_the_cloud(state, t, team, rec).await;
+    let on = or_without(state, t, team, rec, on).await;
+    if on.is_empty() || !matches!(rec.kind, RoundKind::ReviewFix | RoundKind::CiFix) {
+        return;
+    }
+    let mut named = name_on_round(state, team, rec, &on).await;
+    for secs in land::TRY_AGAIN_SECS {
+        if named.is_ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        named = name_on_round(state, team, rec, &on).await;
+    }
+    if let Err(e) = named {
+        warn!(run_id = %rec.run_id, error = %e, "Local runs: the round's branch wasn't named");
+        let line =
+            format!("The cloud's round may start without the machine's work, which is on `{on}`.");
+        crate::passes::add_progress_note(state, team, &rec.run_id, &line).await;
+    }
+}
+
+async fn name_on_round(
     state: &WorkerState,
-    t: &Tables,
     team: &str,
     rec: &RunRecord,
+    on: &str,
 ) -> Result<(), String> {
-    let on = for_the_cloud(state, t, team, rec).await?;
-    if on.is_empty() || !matches!(rec.kind, RoundKind::ReviewFix | RoundKind::CiFix) {
-        return Ok(());
-    }
     let r = state
         .dynamo
         .update_item()
@@ -232,7 +339,7 @@ pub(super) async fn before_the_cloud(
         )
         .expression_attribute_names("#round", run_round::FIELD)
         .expression_attribute_names("#st", "state")
-        .expression_attribute_values(":on", s(&on))
+        .expression_attribute_values(":on", s(on))
         .expression_attribute_values(":none", s(""))
         .expression_attribute_values(":parked", s(run_round::State::Pending.as_str()))
         .send()
@@ -254,25 +361,27 @@ pub(crate) async fn for_round(
     now: (RoundKind, &str),
 ) -> String {
     let t = super::tables(state);
-    let on = async {
-        let Some(rec) = t.run_local(team, run_id).await? else {
-            return Ok(String::new());
-        };
-        if rec.checkpoint.is_empty() || !is_of(&t, team, &rec, again, now).await? {
-            return Ok(String::new());
-        }
-        for_the_cloud(state, &t, team, &rec).await
-    };
-    match on.await {
-        Ok(on) => on,
+    let rec = match t.run_local(team, run_id).await {
+        Ok(Some(rec)) if !rec.checkpoint.is_empty() => rec,
+        Ok(_) => return String::new(),
         Err(e) => {
-            let e: String = e;
-            warn!(run_id, error = %e, "Local runs: a machine's work wasn't put for the cloud's round");
-            let line = "The machine's work of this round couldn't be put on a branch. CoderHelm keeps it, and its cloud begins from the pull request.";
-            crate::passes::add_progress_note(state, team, run_id, line).await;
-            String::new()
+            let rec = RunRecord {
+                run_id: run_id.into(),
+                ..Default::default()
+            };
+            return or_without(state, &t, team, &rec, Err(e)).await;
         }
+    };
+    // An older record of a round the cloud took before: it has that work.
+    if rec.sent_at == 0 && rec.executor == Executor::Cloud && rec.sent_work().is_some() {
+        return String::new();
     }
+    let on = match is_of(&t, team, &rec, again, now).await {
+        Ok(false) => return String::new(),
+        Ok(true) => for_the_cloud(state, &t, team, &rec).await,
+        Err(e) => Err(e),
+    };
+    or_without(state, &t, team, &rec, on).await
 }
 
 /// Whether the run's last round on a machine was for `again`. All resumes of

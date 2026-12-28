@@ -1708,6 +1708,12 @@ pub(crate) async fn run_view(
             Some(LocalState::AwaitingStart) => gs(&item, super::goes_on::STAYS),
             _ => String::new(),
         },
+        stays_until: item
+            .get(super::goes_on::STAYS_UNTIL)
+            .and_then(|v| v.as_n().ok()?.parse().ok())
+            .filter(|at| *at > 0 && rec.state == Some(LocalState::AwaitingStart))
+            .map(rfc)
+            .unwrap_or_default(),
         resets_at: rec.resets_at.clone(),
         end_code: rec.end_code.clone(),
         progress,
