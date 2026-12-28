@@ -480,6 +480,13 @@ pub fn with_preview(f: &mut Facts, preview: Option<&common::preview::State>) {
             why: "it covers this change and hasn't run yet; CoderHelm starts it on the preview and reads its result".into(),
         });
     }
+    if !p.skipped.is_empty() {
+        let names: Vec<String> = p.skipped.iter().map(|n| format!("`{n}`")).collect();
+        f.unverified.push(Unverified {
+            what: format!("{} on this head", names.join(", ")),
+            why: p.why.clone(),
+        });
+    }
     if p.e2e_required && !p.e2e_covered {
         f.unverified.push(Unverified {
             what: "an end-to-end spec for the change a person sees".into(),

@@ -25,11 +25,14 @@
 //!   CoderHelm can't tell who took off, stays off ([`KeptOff`]), and the
 //!   description says so. This holds for every label CoderHelm adds, the
 //!   preview plan's too, and in the auto-merge gate.
+//! - [`skipped`]: a check the repository's own workflow skipped although its
+//!   label is on (a first job that takes the label only from a person, say)
+//!   is an answer: nothing runs, so nothing is waited for.
 
 use serde::{Deserialize, Serialize};
 
 use crate::e2e::workflow_gate::{self, WorkflowGate};
-use crate::preview::{self as pv, Covering};
+use crate::preview::{self as pv, CheckResult, Covering, Outcome};
 
 /// After a deploy label is added, how long a "green" result is not trusted
 /// unless a check has started since (label-triggered workflows take a
@@ -260,6 +263,201 @@ pub fn put_back(
     (add, off)
 }
 
+/// What the pull request and its head say of the checks a label starts, as
+/// [`skipped`] reads it.
+pub struct SkipFacts<'a> {
+    /// The workflow files, `(path, text)`.
+    pub workflows: &'a [(String, String)],
+    /// Covering checks that skip drafts: they run once it is ready.
+    pub draft_gated: &'a [String],
+    /// The labels on the pull request, with those CoderHelm added on this
+    /// head (a workflow may take its own label off again).
+    pub labels: &'a [String],
+    /// The pull request's events, oldest first; `None` when unread.
+    pub events: Option<&'a serde_json::Value>,
+    /// The head's workflow runs; `None` when unread.
+    pub runs: Option<&'a [serde_json::Value]>,
+    /// When this head was first waited on, and now (unix seconds).
+    pub waiting_since: i64,
+    pub now: i64,
+}
+
+/// What [`skipped`] finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Skipped {
+    /// Nothing skipped, or no label that is on explains it.
+    No,
+    /// These were skipped so far, and the label's own run is unfinished
+    /// (`known_at` is `None`) or may still be to come: known at that time
+    /// (unix seconds).
+    Pending {
+        names: Vec<String>,
+        known_at: Option<i64>,
+    },
+    /// The repository's workflow skipped these checks on the head.
+    Answer(Vec<String>),
+}
+
+fn unix(v: &serde_json::Value) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(v.as_str()?)
+        .ok()
+        .map(|t| t.timestamp())
+}
+
+/// The labels on the pull request that start a covering check: the one it
+/// names, else those a label combination of its job is met by.
+fn starting_labels(c: &Covering, f: &SkipFacts<'_>) -> Vec<String> {
+    let on = |p: &str| f.labels.iter().find(|l| workflow_gate::matches(p, l));
+    if !c.label.is_empty() {
+        return f
+            .labels
+            .iter()
+            .filter(|l| l.eq_ignore_ascii_case(&c.label))
+            .cloned()
+            .collect();
+    }
+    let gates = f.workflows.iter().filter(|(path, _)| *path == c.workflow);
+    gates
+        .filter_map(|(_, text)| {
+            let gate = workflow_gate::read(text);
+            let way = gate.job_for(&c.check)?.ways.iter().find(|w| {
+                w.need.iter().all(|p| on(p).is_some()) && !w.forbid.iter().any(|p| on(p).is_some())
+            })?;
+            Some(way.need.iter().filter_map(|p| on(p).cloned()).collect())
+        })
+        .next()
+        .unwrap_or_default()
+}
+
+/// When the last of `labels` was put on, from the pull request's events.
+fn put_on_at(labels: &[String], events: Option<&serde_json::Value>) -> Option<i64> {
+    events?
+        .as_array()?
+        .iter()
+        .filter(|e| e["event"].as_str() == Some("labeled"))
+        .filter(|e| {
+            e["label"]["name"]
+                .as_str()
+                .is_some_and(|n| labels.iter().any(|l| l.eq_ignore_ascii_case(n)))
+        })
+        .filter_map(|e| unix(&e["created_at"]))
+        .max()
+}
+
+/// Whether the repository's own workflow skipped the checks a label starts
+/// (`covers`, with their `results` on the head) although the label is on.
+///
+/// The proof is the workflow's own run: one made for this head since the
+/// label was put on has completed, and none of that workflow is unfinished.
+/// GitHub doesn't say which event a run is for, so for [`GRACE_SECS`] after
+/// the label a completed run may be another label's, with the label's own
+/// still to be listed. With no such run (or the runs or events unread) the
+/// skip stands after `preview_find::GRACE_MINS`.
+///
+/// A check that skips drafts is never one of these: it runs once the pull
+/// request is marked ready.
+pub fn skipped(covers: &[Covering], results: &[CheckResult], f: &SkipFacts<'_>) -> Skipped {
+    if results
+        .iter()
+        .any(|r| !matches!(r.outcome, Outcome::Passed | Outcome::Skipped))
+    {
+        return Skipped::No;
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut known_at = f.now;
+    let mut unfinished = false;
+    for c in covers {
+        let mine: Vec<&CheckResult> = results
+            .iter()
+            .filter(|r| pv::is_covering(std::slice::from_ref(c), &r.name))
+            .collect();
+        if mine.iter().any(|r| r.outcome == Outcome::Passed) {
+            continue;
+        }
+        let labels = starting_labels(c, f);
+        if labels.is_empty() || f.draft_gated.contains(&c.check) {
+            return Skipped::No;
+        }
+        let runs: Option<Vec<&serde_json::Value>> = f.runs.map(|all| {
+            all.iter()
+                .filter(|r| r["path"].as_str() == Some(c.workflow.as_str()))
+                .collect()
+        });
+        unfinished |= runs
+            .iter()
+            .flatten()
+            .any(|r| r["status"].as_str() != Some("completed"));
+        let put_on = put_on_at(&labels, f.events);
+        let ran_since = put_on.is_some_and(|at| {
+            runs.iter()
+                .flatten()
+                .any(|r| unix(&r["created_at"]).is_some_and(|t| t >= at))
+        });
+        if !ran_since && mine.is_empty() {
+            // Nothing of it reported and no run explains that: its own
+            // budget bounds the wait.
+            unfinished = true;
+        }
+        let at = match put_on {
+            Some(at) if ran_since => at + GRACE_SECS,
+            at => at.unwrap_or(0).max(f.waiting_since) + crate::preview_find::GRACE_MINS * 60,
+        };
+        known_at = known_at.max(at);
+        for r in mine {
+            if !names.contains(&r.name) {
+                names.push(r.name.clone());
+            }
+        }
+    }
+    if names.is_empty() {
+        Skipped::No
+    } else if unfinished || known_at > f.now {
+        Skipped::Pending {
+            names,
+            known_at: (!unfinished).then_some(known_at),
+        }
+    } else {
+        Skipped::Answer(names)
+    }
+}
+
+/// Whether a deploy, preview or end-to-end check is among the skipped
+/// `names`: the change can't be called checked on what else passed (the
+/// first job that refused the label passed too).
+pub fn unproven(names: &[String]) -> bool {
+    names.iter().any(|n| {
+        n.to_ascii_lowercase().contains("deploy")
+            || matches!(pv::role_of(n), pv::Role::Preview | pv::Role::E2e)
+    })
+}
+
+/// One plain reason for checks the repository's workflow skipped
+/// ([`skipped`]). Says the change wasn't deployed only when a deploy is
+/// among them and no deploy passed.
+pub fn skipped_line(names: &[String], results: &[CheckResult]) -> String {
+    let deploy = |n: &str| n.to_ascii_lowercase().contains("deploy");
+    let undeployed = names.iter().any(|n| deploy(n))
+        && !results
+            .iter()
+            .any(|r| r.outcome == Outcome::Passed && deploy(&r.name));
+    let list: Vec<String> = names
+        .iter()
+        .map(|n| format!("`{}`", n.replace('`', "'")))
+        .collect();
+    let one = list.len() == 1;
+    format!(
+        "{} {} skipped by the repository's own workflow, so {}. If the workflow accepts the label \
+         only from a person, remove the label and add it again",
+        list.join(", "),
+        if one { "was" } else { "were" },
+        match (undeployed, one) {
+            (true, _) => "this change was not deployed",
+            (false, true) => "it did not run on this commit",
+            (false, false) => "they did not run on this commit",
+        }
+    )
+}
+
 /// Pure: may a green result be trusted yet, given when deploy labels were
 /// added? Until a check has started since (or [`GRACE_SECS`] passed) green
 /// means "not yet".
@@ -468,5 +666,170 @@ jobs:
         assert!(settled(Some(added), Some(added + 10), added + 30));
         assert!(settled(Some(added), None, added + GRACE_SECS));
         assert!(settled(None, None, added));
+    }
+
+    const GUARDED: &str = r#"
+on:
+  pull_request:
+    types: [labeled, synchronize]
+jobs:
+  who:
+    name: Who added the label
+    if: contains(github.event.pull_request.labels.*.name, 'CI:DEPLOY_PREVIEW')
+    runs-on: x
+  deploy:
+    name: Deploy app
+    needs: who
+    if: needs.who.outputs.allowed == 'true'
+    runs-on: x
+"#;
+    const LABELED: &str = "2026-11-17T10:00:00Z";
+
+    fn at(hms: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(&format!("2026-11-17T{hms}Z"))
+            .unwrap()
+            .timestamp()
+    }
+    fn result(name: &str, outcome: Outcome) -> CheckResult {
+        CheckResult {
+            name: name.into(),
+            outcome,
+            url: String::new(),
+            environment: String::new(),
+            no_jobs: false,
+        }
+    }
+    fn wf_run(status: &str, created: &str) -> serde_json::Value {
+        json!({"path": "deploy.yml", "event": "pull_request", "status": status, "created_at": created})
+    }
+
+    fn pending(known_at: Option<&str>) -> Skipped {
+        Skipped::Pending {
+            names: vec!["Deploy app".into()],
+            known_at: known_at.map(at),
+        }
+    }
+
+    /// [`skipped`] on the guarded workflow, first waited on at 10:00:00.
+    fn read_skip(
+        deploy: Outcome,
+        runs: Option<&[serde_json::Value]>,
+        on: &[String],
+        gated: &[String],
+        now: &str,
+    ) -> Skipped {
+        let wfs = vec![("deploy.yml".to_string(), GUARDED.to_string())];
+        let events = json!([{"event": "labeled", "label": {"name": "CI:DEPLOY_PREVIEW"}, "created_at": LABELED}]);
+        let results = [
+            result("Who added the label", Outcome::Passed),
+            result("Deploy app", deploy),
+        ];
+        skipped(
+            &covers(&wfs, &labels()),
+            &results,
+            &SkipFacts {
+                workflows: &wfs,
+                draft_gated: gated,
+                labels: on,
+                events: Some(&events),
+                runs,
+                waiting_since: at("10:00:00"),
+                now: at(now),
+            },
+        )
+    }
+
+    #[test]
+    fn a_deploy_its_workflow_skipped_with_the_label_on_is_an_answer() {
+        let done = [wf_run("completed", "2026-11-17T10:00:02Z")];
+        let answer = Skipped::Answer(vec!["Deploy app".into()]);
+        let on = labels();
+        let read = |o, r: &[serde_json::Value], now| read_skip(o, Some(r), &on, &[], now);
+        assert_eq!(read(Outcome::Skipped, &done, "10:03:00"), answer);
+        // Right after the label the completed run may be another label's.
+        assert_eq!(
+            read(Outcome::Skipped, &done, "10:01:00"),
+            pending(Some("10:03:00"))
+        );
+        // Its own run is listed and not finished: a wait, however long.
+        let queued = [done[0].clone(), wf_run("queued", "2026-11-17T10:00:03Z")];
+        assert_eq!(read(Outcome::Skipped, &queued, "10:30:00"), pending(None));
+        // Running, failed or held for an approval: never this.
+        for o in [Outcome::Running, Outcome::Failed, Outcome::Waiting] {
+            assert_eq!(read(o, &done, "10:30:00"), Skipped::No);
+        }
+        assert_eq!(read(Outcome::Passed, &done, "10:30:00"), Skipped::No);
+    }
+
+    #[test]
+    fn a_skip_from_before_the_label_waits_out_the_short_grace() {
+        let before = [wf_run("completed", "2026-11-17T09:59:00Z")];
+        let on = labels();
+        let known = pending(Some("10:06:00"));
+        let answer = Skipped::Answer(vec!["Deploy app".into()]);
+        // No run since the label, or the runs unread: the same grace.
+        for runs in [Some(&before[..]), None] {
+            assert_eq!(
+                read_skip(Outcome::Skipped, runs, &on, &[], "10:05:00"),
+                known
+            );
+            assert_eq!(
+                read_skip(Outcome::Skipped, runs, &on, &[], "10:06:00"),
+                answer
+            );
+        }
+    }
+
+    #[test]
+    fn a_check_that_skips_drafts_or_lacks_its_label_keeps_its_path() {
+        let done = [wf_run("completed", "2026-11-17T10:00:02Z")];
+        let gated = ["Deploy app".to_string()];
+        assert_eq!(
+            read_skip(Outcome::Skipped, Some(&done), &labels(), &gated, "10:30:00"),
+            Skipped::No
+        );
+        assert_eq!(
+            read_skip(Outcome::Skipped, Some(&done), &[], &[], "10:30:00"),
+            Skipped::No
+        );
+    }
+
+    #[test]
+    fn a_label_the_preview_plan_chose_is_read_from_the_workflow() {
+        let wfs = vec![("deploy.yml".to_string(), GUARDED.to_string())];
+        let mut c = covers(&wfs, &labels());
+        c.iter_mut().for_each(|c| c.label.clear());
+        let on = labels();
+        let f = |labels| SkipFacts {
+            workflows: &wfs,
+            draft_gated: &[],
+            labels,
+            events: None,
+            runs: None,
+            waiting_since: at("10:00:00"),
+            now: at("10:30:00"),
+        };
+        let results = [result("Deploy app", Outcome::Skipped)];
+        assert_eq!(
+            skipped(&c[1..], &results, &f(&on)),
+            Skipped::Answer(vec!["Deploy app".into()])
+        );
+        assert_eq!(skipped(&c[1..], &results, &f(&[])), Skipped::No);
+    }
+
+    #[test]
+    fn the_reason_never_says_more_than_was_seen() {
+        let guard = result("Who added the label", Outcome::Passed);
+        let line = skipped_line(&["Deploy app".into()], &[guard]);
+        assert_eq!(
+            line,
+            "`Deploy app` was skipped by the repository's own workflow, so this change was not \
+             deployed. If the workflow accepts the label only from a person, remove the label and \
+             add it again"
+        );
+        // Something deployed: only the skipped check is spoken of.
+        let up = [result("Deploy app", Outcome::Passed)];
+        let line = skipped_line(&["Device tests".into()], &up);
+        assert!(line.contains("so it did not run on this commit"), "{line}");
     }
 }

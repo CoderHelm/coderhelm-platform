@@ -2059,6 +2059,11 @@ pub async fn run(
     if let Some(pending) =
         run_round::Round::from_item(&run_record).filter(|r| r.state == run_round::State::Pending)
     {
+        if super::pull_ended::settle(state, &msg, &run_record).await
+            == super::pull_ended::Pull::Ended
+        {
+            return Ok(());
+        }
         return run_pending_round(state, &msg, &run_record, pending, created_at, &start).await;
     }
 
@@ -2127,6 +2132,21 @@ pub async fn run(
     // must not be "fixed" again (that replayed failures a later push had
     // already fixed). A failed lookup filters by recency only.
     let branch_head = current_branch_head(state, &msg, &run_record).await;
+    // A pull request that merged or closed has no checks left to fix: no
+    // round starts on it, and a branch that can't be read is when to ask.
+    if branch_head.is_none() || events.iter().any(|e| e.event_type == "ci_failed") {
+        use super::pull_ended::{settle, Pull};
+        match settle(state, &msg, &run_record).await {
+            Pull::Ended => return Ok(()),
+            // Neither the branch nor the pull request could be read: what
+            // the events say is no reason for a round now.
+            Pull::Unread if branch_head.is_none() => {
+                send_delayed_resume(state, &msg, 120).await;
+                return Ok(());
+            }
+            Pull::Unread | Pull::Open => {}
+        }
+    }
     let (events, stale_events) = split_stale_ci_events(events, branch_head.as_deref());
     if !stale_events.is_empty() {
         info!(
@@ -8841,7 +8861,8 @@ async fn set_run_awaiting_ci(
     let now = chrono::Utc::now().to_rfc3339();
     let delta = usage.unrecorded();
 
-    // Conditional on the run NOT being cancelled: a user cancel must be
+    // Conditional on the run NOT having ended meanwhile (cancelled, closed,
+    // or its pull request merged): a user cancel must be
     // durable — a racing CI-fix/resume invocation used to blindly overwrite
     // "cancelled" with "awaiting_ci" and resurrect the loop. Returns
     // Ok(false) when the run was cancelled so the caller stops rescheduling.
@@ -8892,8 +8913,9 @@ async fn set_run_awaiting_ci(
         {
             info!(
                 run_id,
-                "Run is cancelled — not restoring awaiting_ci; stopping loop"
+                "Run is cancelled, closed or merged — not restoring awaiting_ci; stopping loop"
             );
+            record_usage(state, &msg.team_id, run_id, usage).await;
             Ok(false)
         }
         Err(e) => Err(e.into()),
@@ -12117,7 +12139,8 @@ pub(crate) async fn record_usage(
 /// Why the condition of a run's ending refused the write ([`end_refused`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EndRefused {
-    /// A person cancelled or closed the run: their ending stands.
+    /// A person cancelled or closed the run, or its pull request merged:
+    /// that ending stands.
     EndedByPerson,
     /// The run's plan still has tasks in a repository it can write to
     /// (`run_ending::PLAN_GATE`): it isn't ended, and the owed step runs.
@@ -12134,6 +12157,8 @@ pub(crate) fn end_refused(status: &str, plan_owed: u64) -> EndRefused {
         EndRefused::EndedByPerson
     } else if plan_owed > 0 {
         EndRefused::PlanOwes
+    } else if status == common::run_status::MERGED {
+        EndRefused::EndedByPerson
     } else {
         EndRefused::Unknown
     }
@@ -13977,8 +14002,8 @@ async fn send_delayed_resume(state: &WorkerState, msg: &ResumeMessage, delay_sec
         hand_off_after_ci_wait(state, msg).await;
         return;
     }
-    // Final backstop: never re-arm the resume loop for a run a person ended
-    // (cancelled or closed).
+    // Final backstop: never re-arm the resume loop for a run that ended
+    // meanwhile (cancelled, closed, or its pull request merged).
     let cancelled = state
         .dynamo
         .get_item()
@@ -13993,12 +14018,12 @@ async fn send_delayed_resume(state: &WorkerState, msg: &ResumeMessage, delay_sec
         .ok()
         .and_then(|r| r.item)
         .and_then(|i| i.get("status").and_then(|v| v.as_s().ok()).cloned())
-        .map(|st| common::run_status::ended_by_person(&st))
+        .map(|st| common::run_status::ended_elsewhere(&st))
         .unwrap_or(false);
     if cancelled {
         info!(
             run_id = msg.run_id,
-            "Run cancelled or closed — not scheduling delayed resume"
+            "Run cancelled, closed or merged — not scheduling delayed resume"
         );
         return;
     }
@@ -14107,7 +14132,7 @@ async fn set_run_complete(
         run_id,
         &common::run_ending::delivered(status, pr_number, &pr_url),
     );
-    let _ = state
+    let res = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -14117,6 +14142,8 @@ async fn set_run_complete(
             "SET #s = :s, updated_at = :t, current_pass = :cp, status_run_id = :sri, duration_s = :d \
              REMOVE error_message, #err",
         )
+        .condition_expression(common::run_status::not_ended("#s"))
+        .ended_values()
         .expression_attribute_names("#err", "error")
         .expression_attribute_names("#s", "status")
         // "completed" — the single terminal-success status. This path used
@@ -14128,6 +14155,16 @@ async fn set_run_complete(
         .expression_attribute_values(":d", attr_n(duration))
         .send()
         .await;
+    if res
+        .as_ref()
+        .is_err_and(common::run_fail::is_condition_failed)
+    {
+        let (now, owed) = ending_record(state, team_id, run_id).await;
+        if end_refused(&now, owed) == EndRefused::EndedByPerson {
+            info!(run_id, status = %now, "The run ended meanwhile: its ending is left as it is");
+            return;
+        }
+    }
     super::webhooks::emit_run(state, team_id, run_id, status).await;
     info!(
         run_id,

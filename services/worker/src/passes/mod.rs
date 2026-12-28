@@ -1685,6 +1685,7 @@ pub mod pr_watch;
 pub mod preview;
 mod proof;
 pub(crate) mod proof_routes;
+pub(crate) mod pull_ended;
 mod push_checks;
 pub mod push_stop;
 pub mod quarantine;
@@ -6408,8 +6409,11 @@ false,
                             .expression_attribute_values(":d", attr_n(duration))
                             .send()
                             .await;
-                        if usage_res.is_ok() {
-                            usage.mark_recorded(&delta);
+                        match usage_res {
+                            Ok(_) => usage.mark_recorded(&delta),
+                            Err(_) => {
+                                resume::record_usage(state, &msg.team_id, run_id, usage).await
+                            }
                         }
                         run_files::record_for(state, &github, msg, run_id, &branch_name).await;
 
@@ -7482,6 +7486,7 @@ false,
                         run_id,
                         "Multi-repo run cancelled during orchestration — not setting awaiting_ci"
                     );
+                    resume::record_usage(state, &msg.team_id, run_id, usage).await;
                     return Ok(());
                 }
                 return Err(e.into());
@@ -9463,17 +9468,18 @@ false,
         None
     };
     if let Some(round) = &planned_round {
-        round::record(state, &msg.team_id, run_id, round).await;
-        add_progress_note(
-            state,
-            &msg.team_id,
-            run_id,
-            &format!(
-                "{} planned task(s) are still not done: CoderHelm keeps working them on the pull request in rounds of its own",
-                planned_now
-            ),
-        )
-        .await;
+        if round::record(state, &msg.team_id, run_id, round).await {
+            add_progress_note(
+                state,
+                &msg.team_id,
+                run_id,
+                &format!(
+                    "{} planned task(s) are still not done: CoderHelm keeps working them on the pull request in rounds of its own",
+                    planned_now
+                ),
+            )
+            .await;
+        }
     }
 
     // The security fix there wasn't time for: a round of its own on the PR,
@@ -9516,7 +9522,8 @@ false,
              repo = :repo, team_repo = :tr, mcp_servers = :mcp",
         )
         .expression_attribute_names("#status", "status")
-        // Never flip a cancelled run back to awaiting_ci (would resume it).
+        // Never flip a run that ended meanwhile (cancelled, closed, merged)
+        // back to awaiting_ci: a late check result would resume it.
         .condition_expression(common::run_status::not_ended("#status"))
         .ended_values()
         .expression_attribute_values(":s", attr_s("awaiting_ci"))
@@ -9554,8 +9561,9 @@ false,
         if format!("{e:?}").contains("ConditionalCheckFailed") {
             info!(
                 run_id,
-                "Run cancelled during orchestration — not setting awaiting_ci"
+                "Run cancelled, closed or merged during orchestration — not setting awaiting_ci"
             );
+            resume::record_usage(state, &msg.team_id, run_id, usage).await;
             return Ok(());
         }
         return Err(e.into());

@@ -48,7 +48,7 @@ pub const BEFORE_FIRST_PASS: &str = "before its first pass";
 const MAX_REASON_CHARS: usize = 500;
 
 /// Statuses a failure never overwrites: the run already ended another way.
-const FINAL_STATUSES: [&str; 2] = ["cancelled", "merged"];
+const FINAL_STATUSES: [&str; 3] = ["cancelled", "closed", "merged"];
 
 /// What ends the run: see the module comment.
 #[derive(Debug, Clone)]
@@ -577,9 +577,11 @@ mod tests {
     #[test]
     fn a_cancelled_or_merged_run_is_never_overwritten() {
         let u = update("R1", &RunFailure::default(), "now");
-        assert!(u.condition.contains("NOT (#s IN (:final0, :final1))"));
-        assert_eq!(sv(&u, ":final0"), "cancelled");
-        assert_eq!(sv(&u, ":final1"), "merged");
+        assert!(u
+            .condition
+            .contains("NOT (#s IN (:final0, :final1, :final2))"));
+        let kept = [":final0", ":final1", ":final2"].map(|v| sv(&u, v));
+        assert_eq!(kept, ["cancelled", "closed", "merged"]);
         // No record, no write: a failure never creates a phantom run.
         assert!(u.condition.starts_with("attribute_exists(run_id)"));
     }

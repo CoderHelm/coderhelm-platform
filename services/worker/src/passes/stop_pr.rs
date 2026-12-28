@@ -902,6 +902,8 @@ async fn ship(
         if !format!("{e:?}").contains("ConditionalCheckFailed") {
             return Err(e.into());
         }
+        // The run ended meanwhile: nothing carries it on.
+        return Ok(Stopped::Opened { number, url });
     }
     super::add_progress_note(
         state,
