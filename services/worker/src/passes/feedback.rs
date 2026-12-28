@@ -827,7 +827,7 @@ Rules:
     );
     // What people answered on the ticket is settled for this round too, and
     // the description it may rewrite never lists it as pending.
-    let ticket_answers = super::ticket_comments::know_decisions(
+    let mut ticket_answers = super::ticket_comments::know_decisions(
         state,
         msg.installation_id,
         &msg.team_id,
@@ -837,6 +837,8 @@ Rules:
         &[],
     )
     .await;
+    ticket_answers
+        .extend(super::words::in_the_pull_request(state, &msg.team_id, &msg.run_id).await);
     let prompt = format!(
         "{prompt}{}",
         common::run_questions::answers_note(&ticket_answers)

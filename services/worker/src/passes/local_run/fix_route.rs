@@ -974,6 +974,8 @@ async fn brief_for(
     // The fixer reads the plan and the rules the first round and the
     // reviewer read, and may run the repository's own check commands.
     let (plan_summary, plan) = fix_brief::plan_for_fix(state, t, ticket, run_id).await;
+    let has = crate::passes::words::in_the_pull_request(state, &ticket.team_id, run_id).await;
+    let plan_summary = common::steer::plan_summary(&has, &plan_summary);
     let (commands, recheck) = fix_brief::commands(github, ticket, head, &scope).await;
     Some(Brief {
         run_id: run_id.to_string(),

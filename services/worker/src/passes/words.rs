@@ -167,6 +167,23 @@ pub(crate) async fn planned(
     steer::mark_planned(db(state), run).await.map(|_| ())
 }
 
+/// What the run's pull request has beside its plan, for a round that works on
+/// that pull request: its coder keeps it, and so do the checks.
+pub(crate) async fn in_the_pull_request(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+) -> Vec<common::run_questions::Answer> {
+    let (dynamo, table) = db(state);
+    match steer::read(dynamo, table, team, run_id).await {
+        Ok(words) => steer::in_the_pull_request(&words.unwrap_or_default()),
+        Err(e) => {
+            warn!(run_id, error = %e, "What was written after the run's plan wasn't read for a round");
+            Vec::new()
+        }
+    }
+}
+
 /// A coder of the run has them.
 pub(crate) async fn given(state: &WorkerState, team: &str, run_id: &str, by: &str) {
     if let Err(e) = steer::mark_given(db(state), (team, run_id), by).await {

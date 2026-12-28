@@ -393,11 +393,18 @@ const ASKED_START: &str = "<!-- coderhelm:asked-after -->";
 const ASKED_END: &str = "<!-- /coderhelm:asked-after -->";
 /// Over what somebody asked of a voyage's next plan.
 const NEXT_PLAN: &str = "What was asked for the next plan";
-/// What a plan's summary starts with for a coder who gets words as well.
-const PLAN_COMES_SECOND: &str = "Something was written about this work after the plan below was \
-     made. It is with the questions and answers further down: do what it says. Where it differs \
-     from the plan, it counts and the plan doesn't, and other files than the plan's may change \
-     for it. Say in your summary what you did differently from the plan because of it.";
+/// What a plan's summary starts with when words were written after it.
+const WROTE_SINCE: &str =
+    "This was written about this work after the plan below was made. Do what \
+     it says. Where it differs from the plan, it counts and the plan doesn't, and other files \
+     than the plan's may change for it. Say in your summary what you did differently from the plan \
+     because of it.";
+/// The same in a fix round of the pull request that has them.
+const HAS_SINCE: &str = "This was written about this work after the plan below was made, and the \
+     pull request has it already. Keep it that way: where the plan differs, the plan doesn't \
+     count.";
+/// The plan after them. Each word is one line above, so none can write it.
+const PLAN_BELOW: &str = "\n\n## The plan from before that\n\n";
 
 /// `m` as the planner, the coder and the checks read it: among the ticket's
 /// answers. `for_plan`: a plan is made with it.
@@ -475,13 +482,47 @@ pub fn other_answers(
     others.cloned().collect()
 }
 
-/// A machine's plan summary, which says first that `answers` hold words that
-/// count over it.
+fn in_one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A machine's plan summary with the words in `answers` that count over the
+/// plan before it. Its coder reads this, and so does the review the machine
+/// does of its own change, which gets nothing else of the ticket's answers.
 pub fn plan_summary(answers: &[crate::run_questions::Answer], summary: &str) -> String {
-    match answers.iter().any(is_beside_plan) {
-        true => format!("{PLAN_COMES_SECOND}\n\nThe plan:\n\n{summary}"),
-        false => summary.to_string(),
+    let words: Vec<_> = answers.iter().filter(|a| is_beside_plan(a)).collect();
+    if words.is_empty() {
+        return summary.to_string();
     }
+    let has = |a: &&crate::run_questions::Answer| a.question.ends_with(IN_THE_PULL_REQUEST);
+    let lead = match words.iter().all(has) {
+        true => HAS_SINCE,
+        false => WROTE_SINCE,
+    };
+    let mut out = format!("{lead}\n");
+    for a in words {
+        let who = match a.author.trim() {
+            "" => String::new(),
+            name => format!("{}: ", in_one_line(name)),
+        };
+        let text = in_one_line(&a.answer);
+        out.push_str(&format!("\n- {who}{}", crate::truncate_str(&text, 2000)));
+    }
+    format!("{out}{PLAN_BELOW}{}", plain_summary(summary))
+}
+
+/// The plan's own summary, without the words [`plan_summary`] put before it.
+pub fn plain_summary(summary: &str) -> &str {
+    let ours = summary.starts_with(WROTE_SINCE) || summary.starts_with(HAS_SINCE);
+    let plan = summary.split_once(PLAN_BELOW).filter(|_| ours);
+    plan.map_or(summary, |(_, plan)| plan)
+}
+
+/// What the run's pull request has beside its plan, for a round that works on
+/// that pull request.
+pub fn in_the_pull_request(words: &[Message]) -> Vec<crate::run_questions::Answer> {
+    let has = words.iter().filter(|m| m.kept_beside_plan());
+    has.map(|m| as_answer(m, false)).collect()
 }
 
 /// For the pull request: what was written after the plan was made, and that
@@ -500,7 +541,7 @@ pub fn pull_request_section(answers: &[crate::run_questions::Answer]) -> String 
             name => format!("{}: ", name.replace(['@', '`', '\n'], "")),
         };
         // As code: "closes #12" or "@name" in it does nothing here.
-        let text = a.answer.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = in_one_line(&a.answer);
         let text = text.replace('`', "'");
         out.push_str(&format!("* {who}`{}`\n", crate::truncate_str(&text, 500)));
     }
@@ -1177,7 +1218,11 @@ mod tests {
         assert!(said.find("Use the helper") < said.find("Keep the label"));
         assert!(other_answers(&answers).is_empty());
         assert!(!crate::foryou::plan_approved(&answers));
-        assert!(plan_summary(&answers, "Show it.").ends_with("Show it."));
+        let told = plan_summary(&answers, "Show it.");
+        assert!(told.contains("- Priya: Use the helper\n"), "{told}");
+        assert_eq!(plain_summary(&told), "Show it.");
+        assert_eq!(plan_summary(&answers, &told), told, "said twice");
+        assert_eq!(plain_summary("Show it."), "Show it.");
         let section = pull_request_section(&answers);
         assert!(section.contains("* Priya: `Use the helper`\n"), "{section}");
         assert!(section.contains("* `Skip the test`\n"), "{section}");
@@ -1191,6 +1236,10 @@ mod tests {
         let mut after = Vec::new();
         give(&mut after, &[brought(&in_pull)], false);
         assert!(beside_plan(&after).contains("The pull request has it already"));
+        assert_eq!(after, in_the_pull_request(&[in_pull, words[1].clone()]));
+        let told = plan_summary(&after, &told);
+        assert!(told.contains("the pull request has it already"), "{told}");
+        assert!(!told.contains("Keep the label"), "{told}");
 
         let mut planned = vec![comment];
         give(&mut planned, &words, true);

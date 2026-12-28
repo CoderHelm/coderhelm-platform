@@ -5534,16 +5534,21 @@ async fn fix_context(
         words: Vec::new(),
         // What people answered on the ticket: every fix and review round
         // builds with it, and the description never lists it as pending.
-        answers: super::ticket_comments::know_decisions(
-            state,
-            msg.installation_id,
-            &msg.team_id,
-            t.ticket_id,
-            &format!("{}/{}", t.owner, t.repo),
-            "",
-            &[],
-        )
-        .await,
+        // With what the pull request has beside its plan.
+        answers: [
+            super::ticket_comments::know_decisions(
+                state,
+                msg.installation_id,
+                &msg.team_id,
+                t.ticket_id,
+                &format!("{}/{}", t.owner, t.repo),
+                "",
+                &[],
+            )
+            .await,
+            super::words::in_the_pull_request(state, &msg.team_id, &msg.run_id).await,
+        ]
+        .concat(),
         related: Vec::new(),
         new_run_id: None,
         assignee_id: None,

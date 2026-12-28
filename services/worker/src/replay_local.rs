@@ -7134,9 +7134,9 @@ fn a_message_reaches_a_machines_coder_and_the_pull_request() {
             .find(|a| a.answer == "Show it in italics");
         let word = word.unwrap_or_else(|| panic!("{:?}", brief.answers));
         assert!(word.question.contains("it counts and the plan doesn't"));
-        assert!(brief
-            .plan_summary
-            .starts_with("Something was written about this work"));
+        let told = &brief.plan_summary;
+        assert!(told.contains("Do what it says"), "{told}");
+        assert!(told.contains("- Ana Moreau: Show it in italics"), "{told}");
         assert!(!r.messages()[0].waiting(), "a lease would give it again");
 
         r.machine_reads_the_brief().await;
@@ -7204,7 +7204,7 @@ fn a_message_goes_along_when_a_run_is_given_back() {
 }
 
 /// A message to a run whose pull request is open: the fix round gets it, and
-/// not again what the pull request has already.
+/// keeps what the pull request has already of an earlier one.
 #[test]
 fn a_message_on_an_open_pull_request_reaches_its_fix_round() {
     deep(|| async {
@@ -7221,27 +7221,25 @@ fn a_message_on_an_open_pull_request_reaches_its_fix_round() {
             ("local_state", text("pushed")),
         ];
         t.set_run(TEAM, &r.run, &sets).await.unwrap();
-        let from = r.called();
         // As the run page's message sends it.
         let mut round = comment_on(&r, 0);
         round.review_body = "Ana Moreau wrote on the run page:\nUse the Note component".into();
         round.trigger_author = String::new();
         crate::passes::feedback::run(&r.state, round).await.unwrap();
         let brief = r.brief(2).await;
-        let given = match &brief {
-            Some(b) => serde_json::to_string(b).unwrap(),
-            None => {
-                let calls = r.calls.lock().unwrap();
-                let since = calls.iter().skip(from).map(|c| c.asked.clone());
-                since.collect::<Vec<_>>().join("\n")
-            }
-        };
+        let brief = brief.unwrap_or_else(|| panic!("{}", r.whole_story()));
+        let given = serde_json::to_string(&brief.fix).unwrap();
         assert!(
             given.contains("Use the Note component"),
             "{}",
             r.whole_story()
         );
-        assert!(!given.contains("it counts and the plan doesn't"), "{given}");
+        let plan = &brief.plan_summary;
+        assert!(plan.contains("the pull request has it already"), "{plan}");
+        assert!(plan.contains("Show it in italics"), "{plan}");
+        assert!(!plan.contains("Do what it says"), "{plan}");
+        let has = crate::passes::words::in_the_pull_request(&r.state, TEAM, &r.run).await;
+        assert!(has[0].question.contains("keep it that way"), "{has:?}");
     });
 }
 
