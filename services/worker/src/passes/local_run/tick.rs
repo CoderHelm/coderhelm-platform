@@ -245,8 +245,9 @@ async fn move_on(state: &WorkerState, t: &Tables, m: &TickMessage, rec: &RunReco
     if tries > MOVE_MOST {
         let by = (landing::MOVER, rec.lease.epoch);
         super::land::end_as(t, team, run_id, by, &[]).await;
-        let line = "This round couldn't be started in CoderHelm's cloud. Nothing was removed. The next comment, review or check on the pull request starts it again.";
+        let line = "This round couldn't be started in CoderHelm's cloud. Nothing was removed. A new comment on the pull request starts a new round.";
         crate::passes::add_progress_note(state, team, run_id, line).await;
+        super::fix_route::release_after_fix(state, team, run_id, rec.round).await;
         return;
     }
     let seen = rec.lease.epoch;
@@ -453,7 +454,10 @@ async fn given_back(
             // It moved before, and that is said and told: only its start is
             // left.
             match super::fix_route::send_round(state, t, team, run_id, rec.round).await {
-                Ok(true) => Went::On,
+                Ok(true) => {
+                    super::fix_route::move_over(t, team, run_id, rec).await;
+                    Went::On
+                }
                 Ok(false) => stopped(NOT_SENT),
                 Err(e) => {
                     warn!(run_id, error = %e, "Local runs: the given-back round wasn't sent");

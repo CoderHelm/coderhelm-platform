@@ -105,6 +105,8 @@ impl Shared {
 
     /// Waits before a message is tried again; not when the round stops.
     fn wait_again(&self, secs: u64) {
+        #[cfg(test)]
+        let secs = secs.min(1);
         let until = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < until && !self.stops() {
             std::thread::sleep(Duration::from_millis(200));
@@ -742,9 +744,8 @@ fn upload_parts(
             log::event("part_refused", &[("run", &c.run_id), ("repo", &repo)]);
             return Ok(None);
         }
-        if let Some(p) = copies.iter().find(|p| p.repo == repo) {
-            crate::kept::sent(&c.run_id, &repo, &p.worktree, "HEAD");
-        }
+        // Not `kept::sent` yet: a part lands only with the round's own upload,
+        // and the next round begins it again when that doesn't come.
         sent += 1;
     }
     Ok(Some(sent))

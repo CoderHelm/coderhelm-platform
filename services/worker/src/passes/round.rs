@@ -900,8 +900,16 @@ pub(crate) fn plan_for_fault(kind: Kind, error: &str, next: AfterFault) -> Fault
 
 /// A clean state for a round's next try: its work branch goes, and the
 /// round starts from the pull request's head as it is now.
-pub(crate) async fn start_clean(pr: &Pr<'_>, round: &mut Round) {
+pub(crate) async fn start_clean(
+    state: &WorkerState,
+    (team, run_id): (&str, &str),
+    pr: &Pr<'_>,
+    round: &mut Round,
+) {
     if !round.wip_branch.is_empty() && round.wip_branch != pr.branch {
+        // Work of a person's machine on it stays, on a branch of its own.
+        let run = (team, run_id);
+        super::local_run::sent_work::before_it_goes(state, run, pr, &round.wip_branch).await;
         let _ = pr
             .github
             .delete_branch(pr.owner, pr.repo, &round.wip_branch)

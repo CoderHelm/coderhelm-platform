@@ -299,7 +299,7 @@ pub async fn sent(
     })
 }
 
-/// The machine also has changes of the run that were never sent. Said once on
+/// The machine also keeps changes of the run that may not have been sent. Said once on
 /// the run for each time it kept some.
 async fn also_kept(t: &Tables, c: &Caller, rec: &RunRecord, at: &str) {
     let Ok(at) = chrono::DateTime::parse_from_rfc3339(at) else {
@@ -318,7 +318,7 @@ async fn also_kept(t: &Tables, c: &Caller, rec: &RunRecord, at: &str) {
         "" => "The machine",
         name => name,
     };
-    let said = format!("{on} also has changes of this run from {} that were never sent. The run doesn't use them, and they stay there. coderhelm runs shows where.", at.format("%B %-d, %H:%M UTC"));
+    let said = format!("{on} also keeps changes of this run from {} that may not have been sent. The run doesn't use them, and they stay there. coderhelm runs shows where.", at.format("%B %-d, %H:%M UTC"));
     if let Err(e) = t.note(team, run, &said).await {
         tracing::warn!(run, error = %e, "Changes kept on a machine weren't noted");
     }

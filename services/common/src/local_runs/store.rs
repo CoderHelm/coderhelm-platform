@@ -1437,6 +1437,22 @@ impl Tables {
         cond(q.send().await)
     }
 
+    /// Nothing goes on from the work at `key` any more: `Refused` when the
+    /// run has other work now.
+    pub async fn work_over(&self, team: &str, run: &str, key: &str) -> Result<Write, String> {
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression("SET local_checkpoint = :e")
+            .condition_expression("local_checkpoint = :key")
+            .expression_attribute_values(":key", s(key))
+            .expression_attribute_values(":e", s(""));
+        cond(q.send().await)
+    }
+
     /// The run names the changes that a machine kept `at`: `Refused` when it
     /// did before.
     pub async fn kept_there(

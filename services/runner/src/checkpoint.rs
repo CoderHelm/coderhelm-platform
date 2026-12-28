@@ -405,6 +405,17 @@ pub fn delete(j: &Journal) {
         &crate::project::owner_clone(wt).unwrap_or_else(|| home::clone_dir(&j.repo)),
         wt,
     );
+    // The copies of a round across repositories, and the folder they were in.
+    for p in &j.parts {
+        let copy = Path::new(&p.worktree);
+        let clone = crate::project::owner_clone(copy);
+        let clone = clone.unwrap_or_else(|| home::clone_dir(&p.repo));
+        crate::project::remove_worktree_of(&clone, copy);
+    }
+    if let Some(folder) = wt.parent().filter(|_| !j.parts.is_empty()) {
+        // Only when nothing is left in it.
+        let _ = std::fs::remove_dir(folder);
+    }
     crate::run::clean_session(&j.session_id);
     home::remove(&home::runs_state_dir().join(&j.run_id));
     home::remove_run_files(&j.run_id);

@@ -88,7 +88,7 @@ pub struct Entry {
     /// How the round ended (`R-...`), when it did.
     #[serde(default)]
     pub code: String,
-    /// Changes of the run kept here that were never sent (`crate::kept`),
+    /// Changes of the run kept here that may not have been sent (`crate::kept`),
     /// which its round doesn't go on from.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kept: String,
@@ -286,9 +286,7 @@ pub fn also_kept(run_id: &str, file: &std::path::Path) {
 }
 
 pub fn kept_words(file: &str) -> String {
-    format!(
-        "Changes that were never sent are kept on this machine. The run doesn't use them: {file}"
-    )
+    format!("Changes kept on this machine may not have been sent. The run doesn't use them: {file}")
 }
 
 /// The state a round's end leaves its row in.

@@ -1119,7 +1119,8 @@ async fn a_round_started_again_goes_on_from_the_work_it_sent() {
         "{notes}"
     );
     // What the machine kept beside it is named once, however often it asks.
-    let kept = "also has changes of this run from December 24, 09:30 UTC that were never sent";
+    let kept =
+        "also keeps changes of this run from December 24, 09:30 UTC that may not have been sent";
     assert_eq!(notes.matches(kept).count(), 1, "{notes}");
 }
 

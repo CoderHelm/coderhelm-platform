@@ -1065,7 +1065,7 @@ pub(crate) async fn run(state: &WorkerState, mut m: LandMessage) -> Result<(), B
         match left_alone(&why) {
             Some(line) => say_left_alone(state, team, run_id, &line).await,
             None => {
-                let line = format!("The work from the machine didn't pass CoderHelm's checks ({why}); CoderHelm's cloud goes on from it.");
+                let line = format!("The work from the machine didn't pass CoderHelm's checks ({why}). The round goes on in CoderHelm's cloud.");
                 crate::passes::add_progress_note(state, team, run_id, &line).await;
             }
         }
@@ -1287,6 +1287,7 @@ async fn land(
                 hold.still_here(t, m).await?;
                 let on = (owner.as_str(), repo.as_str(), wip.as_str());
                 put_on_branch(&github, on, &sha, Earlier::All, &changed).await?;
+                super::sent_work::on_wip(t, team, run_id, &wip, &m.upload_key).await;
             }
             let pr = crate::passes::round::Pr {
                 github: &github,

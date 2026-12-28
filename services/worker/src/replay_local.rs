@@ -4783,6 +4783,239 @@ fn an_older_run_gives_the_cloud_only_the_rounds_own_work() {
     }
 }
 
+/// The machine's finished work can't land, because somebody changed the same
+/// file, and the cloud's round takes it up on its branch. No later round goes
+/// on from it a second time. When the cloud can't land it either, it stays on
+/// a branch of its own.
+#[test]
+fn finished_work_the_cloud_took_up_is_no_later_rounds() {
+    use crate::passes::local_run::land;
+    let path = "src/cart/summary.ts";
+    let shorter = "export const summary = () => \"\";\n";
+    for lands in [false, true] {
+        deep(move || async move {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            r.is_routed(2, RoundKind::HumanReview).await;
+            let up = r.machine_uploads(2, shorter, Some(all_passed()), None);
+            let landing = up.await;
+            let branch = r.row()["local_pr_branch"].as_str().unwrap().to_string();
+            let head = format!("heads/{branch}");
+            let was = r.git.lock().unwrap().refs[&head].clone();
+            r.git
+                .lock()
+                .unwrap()
+                .somebody_writes(&branch, path, "// Newer\n");
+            let from = r.aws.store.sent().len();
+            land::run(&r.state, landing.clone()).await.unwrap();
+            let story = r.whole_story();
+            assert_eq!(reviews_sent(&r, from), [2], "{story}");
+            let wip = common::run_round::wip_branch(&branch);
+            assert_eq!(r.holds(&wip, path).as_deref(), Some(shorter), "{story}");
+            let key = json!(landing.upload_key);
+            assert_eq!(r.row()["local_checkpoint"], key, "{story}");
+
+            if lands {
+                // They took it back, so the cloud's round can land it.
+                r.git.lock().unwrap().refs.insert(head, was);
+            }
+            let again = comment_on(&r, 2);
+            crate::passes::feedback::run(&r.state, again).await.unwrap();
+            let story = r.whole_story();
+            assert_eq!(r.row()["local_work_went"], key, "{story}");
+            let there = r.holds(&branch, path);
+            assert_eq!(there.as_deref() == Some(shorter), lands, "{story}");
+            let aside = format!("{branch}-machine-2");
+            if lands {
+                assert_eq!(r.row()["local_checkpoint"], json!(""), "{story}");
+            } else {
+                // The cloud's round begins again without it, and says where it
+                // is.
+                assert_eq!(r.row()["local_checkpoint"], key, "still kept: {story}");
+                assert_eq!(r.holds(&wip, path), None, "{story}");
+                assert_eq!(r.holds(&aside, path).as_deref(), Some(shorter), "{story}");
+                assert!(story.contains(&format!("is on `{aside}` now")), "{story}");
+            }
+            let next = common::local_runs::store::Work {
+                round: 3,
+                kind: Some(RoundKind::CiFix),
+                ..Default::default()
+            };
+            let rec = r.tables().run_local(TEAM, &r.run).await.unwrap().unwrap();
+            assert_eq!(rec.sent_for(&next), None, "{story}");
+        });
+    }
+}
+
+/// A round of the cloud landed: work of a machine that nobody took is over
+/// then too, and the run says that. Not while its own round still waits.
+#[test]
+fn a_landed_round_ends_what_a_machine_sent_before() {
+    use crate::passes::local_run::sent_work;
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    deep(move || async move {
+        let r = Replay::half_a_fix_was_sent(RoundKind::HumanReview, path, half).await;
+        let key = r.row()["local_checkpoint"].clone();
+        let said = |r: &Replay| r.story().contains("without the work a machine sent");
+        sent_work::landed(&r.state, TEAM, &r.run).await;
+        assert_eq!(r.row()["local_checkpoint"], key, "its round waits");
+        assert!(!said(&r));
+        r.tables().delete_work(TEAM, ANA, &r.run).await.unwrap();
+        sent_work::landed(&r.state, TEAM, &r.run).await;
+        assert_eq!(r.row()["local_checkpoint"], json!(""), "{}", r.story());
+        assert!(said(&r), "{}", r.story());
+    });
+    // Wherever a round of the cloud lands.
+    for (file, sites) in [
+        (include_str!("passes/feedback.rs"), 1),
+        (include_str!("passes/resume.rs"), 2),
+    ] {
+        let lands: Vec<&str> = file.split("round::Landed::Pushed {").skip(1).collect();
+        assert_eq!(lands.len(), sites);
+        for after in lands {
+            let near: String = after.chars().take(400).collect();
+            assert!(near.contains("sent_work::landed("), "{near}");
+        }
+    }
+}
+
+/// Another worker took the move over while GitHub was slow: this one sends
+/// nothing any more.
+#[test]
+fn a_move_that_somebody_took_over_sends_no_round() {
+    use crate::passes::local_run::fix_route;
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    deep(move || async move {
+        let r = Replay::half_a_fix_was_sent(RoundKind::HumanReview, path, half).await;
+        r.its_mover_stopped().await;
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+        r.git.lock().unwrap().refuses_once = Some(format!("git/ref/heads/{branch}").leak());
+        let from = r.aws.store.sent().len();
+        let why = RouteReason::RunnerNotReady;
+        let other = async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let now = chrono::Utc::now().timestamp();
+            let mover = common::local_runs::landing::MOVER;
+            let t = r.tables();
+            t.take_over(TEAM, &r.run, epoch, mover, now, &[])
+                .await
+                .unwrap()
+        };
+        let (went, took) = tokio::join!(fix_route::to_cloud(&r.state, TEAM, &r.run, why), other);
+        assert_eq!(took, common::local_runs::store::Write::Done);
+        assert!(went.is_err(), "{}", r.whole_story());
+        assert_eq!(r.rounds_sent(from), 0, "{}", r.whole_story());
+    });
+}
+
+/// A given-back fix round whose first send failed is sent once: its move is
+/// over then, and a look that comes late finds nothing left to do.
+#[test]
+fn a_given_back_round_that_was_refused_first_is_sent_once() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::given;
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    deep(move || async move {
+        let mut r = Replay::half_a_fix_was_sent(RoundKind::HumanReview, path, half).await;
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        r.tables().delete_work(TEAM, ANA, &r.run).await.unwrap();
+        let two = aws_sdk_dynamodb::types::AttributeValue::N("2".into());
+        let sets = [
+            ("local_round", two),
+            ("local_state", text("running")),
+            ("local_checkpoint", text("")),
+            (given::BRANCH, text(&branch)),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let from = r.aws.store.sent().len();
+        let queue = std::mem::take(&mut r.state.config.feedback_queue_url);
+        assert!(tick::run(&r.state, r.given()).await.is_err());
+        assert_eq!(r.rounds_sent(from), 0, "{}", r.whole_story());
+        r.state.config.feedback_queue_url = queue;
+        // Its next start, minutes later. The run's step was queued long before.
+        let long_ago = aws_sdk_dynamodb::types::AttributeValue::N("1".into());
+        let sets = [
+            (given::START_AT, long_ago),
+            ("step_queued_at", text("1969-12-31T00:00:00Z")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        tick::run(&r.state, r.given()).await.unwrap();
+        assert_eq!(reviews_sent(&r, from), [2], "{}", r.whole_story());
+        assert_eq!(r.row()["lease_holder"], json!(""), "{}", r.whole_story());
+        tick::run(&r.state, r.moves()).await.unwrap();
+        assert_eq!(reviews_sent(&r, from), [2], "{}", r.whole_story());
+    });
+}
+
+/// A move that never gets its round sent ends, and what waited for the round
+/// comes then.
+#[test]
+fn a_move_that_never_ends_lets_the_next_round_come() {
+    use crate::passes::local_run::tick;
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    deep(move || async move {
+        let r = Replay::half_a_fix_was_sent(RoundKind::ReviewFix, path, half).await;
+        let round = r.tables().work(TEAM, ANA, &r.run).await.unwrap().unwrap();
+        let key = Tables::blob_key(TEAM, &r.run, round.round, "parts");
+        r.aws.store.fail_object_reads(&key);
+        r.a_comment_is_routed(3).await;
+        r.aws.store.works_again();
+        r.tables().delete_work(TEAM, ANA, &r.run).await.unwrap();
+        assert_eq!(r.waits_for_the_round_after(), [3], "{}", r.whole_story());
+        r.its_mover_stopped().await;
+        let sets = [("local_move_tries", text("10"))];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let from = r.aws.store.sent().len();
+        let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+        tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+        let story = r.whole_story();
+        assert!(
+            story.contains("A new comment on the pull request"),
+            "{story}"
+        );
+        assert_eq!(r.row()["lease_holder"], json!(""), "{story}");
+        assert_eq!(reviews_sent(&r, from), [3], "{story}");
+    });
+}
+
+/// The cloud begins a round and can't read what a machine sent, or for which
+/// round: nothing is called gone to the cloud, and nothing is claimed that
+/// isn't known.
+#[test]
+fn work_that_cannot_be_read_stays_with_its_round() {
+    use crate::passes::local_run::sent_work;
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    for run_read in [false, true] {
+        deep(move || async move {
+            let r = Replay::half_a_fix_was_sent(RoundKind::HumanReview, path, half).await;
+            let two = aws_sdk_dynamodb::types::AttributeValue::N("2".into());
+            let sets = [("local_round", two)];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            if run_read {
+                let key = Tables::blob_key(TEAM, &r.run, 2, "parts");
+                r.aws.store.fail_object_reads(&key);
+            } else {
+                r.aws.store.fail_reads("runs", TEAM);
+            }
+            let again = WorkerMessage::Feedback(comment_on(&r, 2));
+            let now = (RoundKind::HumanReview, "Say it shorter.");
+            let on = sent_work::for_round(&r.state, (TEAM, &r.run), &again, now).await;
+            r.aws.store.works_again();
+            assert_eq!(on, "", "{}", r.whole_story());
+            assert_ne!(r.row()["local_checkpoint"], json!(""));
+            assert_ne!(r.row()["local_work_went"], r.row()["local_checkpoint"]);
+            let story = r.story();
+            assert!(
+                !story.contains("The machine's work of this round"),
+                "{story}"
+            );
+            let said = story.contains("couldn't read whether a machine sent work");
+            assert_eq!(said, run_read, "{story}");
+        });
+    }
+}
+
 /// Nothing of the machine's work can be put for the cloud: the run says why,
 /// and the round goes.
 #[test]

@@ -210,6 +210,8 @@ pub async fn run(
     if let Some(w) = &held_work {
         info!(run_id = %msg.run_id, wip_branch = %w.wip_branch, held = w.held, "Resuming the round's outstanding work first");
         msg.review_body = w.round_body(&msg.review_body);
+        super::local_run::sent_work::taken_up(state, &msg.team_id, &msg.run_id, &w.wip_branch)
+            .await;
     }
 
     // Whether the pre-feedback conflict resolution pushed a merge commit —
@@ -1547,6 +1549,7 @@ Rules:
             {
                 super::round::Landed::Pushed { .. } => {
                     fix_pushed = true;
+                    super::local_run::sent_work::landed(state, &msg.team_id, &msg.run_id).await;
                     dismissed = super::review_fix::dismissed_after_push(
                         &github,
                         &msg.repo_owner,
@@ -1584,7 +1587,8 @@ Rules:
                     if plan.next != super::round::AfterFault::Supervisor {
                         let mut again = feedback_round.clone();
                         if plan.clean {
-                            super::round::start_clean(&land_pr, &mut again).await;
+                            let run = (msg.team_id.as_str(), msg.run_id.as_str());
+                            super::round::start_clean(state, run, &land_pr, &mut again).await;
                         }
                         super::round::record(state, &msg.team_id, &msg.run_id, &again).await;
                         let mut next = msg.clone();

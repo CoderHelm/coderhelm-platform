@@ -14,6 +14,9 @@ use crate::mainline::tests::{commit, git_in, put};
 
 const REPO: &str = "larkspur/checkout";
 const URL: &str = "https://github.com/larkspur/checkout.git";
+/// The other repository of a round across two, the same folder.
+const PART: &str = "larkspur/payments";
+const PART_URL: &str = "https://github.com/larkspur/payments.git";
 
 /// What the server was sent, and how it answers.
 #[derive(Default)]
@@ -27,6 +30,8 @@ struct Heard {
     /// with the word, or that has it in it; from then on every message is
     /// told to try again. `checking`: once the round is that far.
     taken: Mutex<Option<(&'static str, Arc<Shared>)>>,
+    /// How the upload of the round's own repository is refused, when it is.
+    own_refused: Mutex<Option<u16>>,
     /// Requests for it the registry refused.
     refused: AtomicU64,
 }
@@ -108,10 +113,13 @@ fn reply(mut s: TcpStream, heard: &Heard, at: &str) -> Option<()> {
             }
             matches!(shared.current(), Some(Signal::HandedOver))
         });
-        let status = if taken && !path.ends_with("/takeover") {
-            503
-        } else {
-            200
+        let own = path.ends_with("/upload") && body["repo"].as_str().unwrap_or("").is_empty();
+        let own_refused = *heard.own_refused.lock().unwrap();
+        let (status, a) = match own_refused.filter(|_| own) {
+            _ if taken && !path.ends_with("/takeover") => (503, a),
+            Some(409) => (409, json!({"code": "epoch_moved", "message": "Moved on"})),
+            Some(other) => (other, a),
+            None => (200, a),
         };
         heard.posts.lock().unwrap().push((path, body));
         (status, a.to_string().into_bytes())
@@ -257,6 +265,8 @@ impl World {
         home::remove(&claude.join("did.json"));
         std::env::set_var("CODERHELM_CLAUDE_BIN", claude.join("claude"));
         git::stand_in::set(URL, &self.origin);
+        let part = format!("url.file://{}.insteadOf={PART_URL}", self.origin.display());
+        git::stand_in::more(&[part]);
         self.heard.posts.lock().unwrap().clear();
         *self.heard.answer.lock().unwrap() = answer.into();
 
@@ -271,6 +281,13 @@ impl World {
                 "limits": {"max_turns": 4, "wall_minutes": 15, "stall_minutes": 15}}
         }))
         .unwrap();
+        if steps["in"].is_array() {
+            let part = json!([{"repo": PART, "base_branch": "main", "base_sha": base}]);
+            claimed.brief.parts = serde_json::from_value(part).unwrap();
+            let mut grant = claimed.clone.clone();
+            grant.url = PART_URL.into();
+            claimed.part_clones = vec![grant];
+        }
         let mut ctx = Ctx {
             api: Arc::new(Api::signed_in(&self.server)),
             device_id: "dev_maple".into(),
@@ -384,6 +401,34 @@ impl Round {
 
     fn notes(&self) -> String {
         self.used["notes"].to_string()
+    }
+}
+
+/// The run moved on before the round's own upload, which lands what another
+/// repository's brought: that work stays here, also when it is the upload
+/// after a restart that hears it.
+#[test]
+fn another_repositorys_work_is_kept_until_the_round_landed_it() {
+    let w = World::new("round-parts");
+    for (run, first) in [("run_1", 409), ("run_2", 503)] {
+        *w.heard.own_refused.lock().unwrap() = Some(first);
+        let both = json!({"in": ["checkout", "payments"]});
+        let r = w.round(run, &w.main, "", both, "");
+        let sent = |repo: &str| r.uploads.iter().filter(|u| u["repo"] == repo).count();
+        assert_eq!(sent(PART), 1, "{:?}", r.uploads);
+        if first == 503 {
+            assert!(journal_path(run).exists(), "it is sent later");
+            *w.heard.own_refused.lock().unwrap() = Some(409);
+            let api = Api::signed_in(&w.server);
+            crate::checkpoint::salvage_all(&api, "dev_maple", &[], false);
+        }
+        assert!(!home::work_dir().join(run).exists(), "{run}: a copy stayed");
+        for repo in [REPO, PART] {
+            let kept = crate::kept::newest(run, "SHOP-412", repo);
+            let (_, kept) = kept.unwrap_or_else(|| panic!("{run}: {repo} is gone"));
+            let kept = std::fs::read_to_string(kept).unwrap();
+            assert!(kept.contains("+changed"), "{kept}");
+        }
     }
 }
 

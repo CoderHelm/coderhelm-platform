@@ -2468,12 +2468,12 @@ async fn goes_on_from_sent(name: &str, run: &str, moved: bool) {
     let list = String::from_utf8_lossy(&list.stdout).to_string();
     let named = kept.file_name().unwrap().to_str().unwrap();
     assert!(
-        list.contains("never sent") && list.contains(named),
+        list.contains("may not have been sent") && list.contains(named),
         "{list}"
     );
     let mut runs = w.f.store.rows("runs").into_iter();
     let notes = runs.find(|r| r["run_id"] == run).unwrap()["progress_notes"].to_string();
-    assert!(notes.contains("that were never sent"), "{notes}");
+    assert!(notes.contains("that may not have been sent"), "{notes}");
     assert_eq!(std::fs::read(&kept).unwrap(), b"never sent");
     let log = w.runner(&["logs", run]).output().unwrap();
     let log = String::from_utf8_lossy(&log.stdout).to_string();
