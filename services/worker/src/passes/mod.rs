@@ -6263,9 +6263,15 @@ false,
                 let fix_base =
                     round::branch_head(&github, &msg.repo_owner, &msg.repo_name, &branch_name)
                         .await;
-                let fix_wip =
-                    round::open_wip(&github, &msg.repo_owner, &msg.repo_name, &branch_name, "")
-                        .await?;
+                let fix_pr = round::Pr {
+                    state,
+                    run: (&msg.team_id, run_id),
+                    github: &github,
+                    owner: &msg.repo_owner,
+                    repo: &msg.repo_name,
+                    branch: &branch_name,
+                };
+                let fix_wip = round::open_wip(&fix_pr, "").await?;
 
                 let ran = if fixed_by_code {
                     Ok(None)
@@ -6313,12 +6319,7 @@ false,
                 match ran {
                     Ok(result) => {
                         let landed = round::land(
-                            &round::Pr {
-                                github: &github,
-                                owner: &msg.repo_owner,
-                                repo: &msg.repo_name,
-                                branch: &branch_name,
-                            },
+                            &fix_pr,
                             &fix_wip,
                             &fix_base,
                             &conventions.commit_message(

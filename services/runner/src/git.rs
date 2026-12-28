@@ -411,7 +411,7 @@ pub fn add_worktree(
     branch: &str,
     base_sha: &str,
 ) -> Result<(), GitError> {
-    if crate::handover::keeps(worktree) {
+    if crate::handover::keeps(worktree) || !crate::kept::let_go(worktree) {
         return Err(GitError { class: "failed" });
     }
     let _ = remove_worktree(clone, worktree);
@@ -427,7 +427,7 @@ pub fn add_worktree(
 }
 
 pub fn remove_worktree(clone: &Path, worktree: &Path) -> Result<(), GitError> {
-    if crate::handover::keeps(worktree) {
+    if crate::handover::keeps(worktree) || !crate::kept::let_go(worktree) {
         return Err(GitError { class: "failed" });
     }
     let wt = worktree.to_string_lossy().to_string();

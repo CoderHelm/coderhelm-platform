@@ -85,12 +85,12 @@ pub fn make(c: &Claimed, run_root: &Path) -> Result<Vec<Copy>, &'static str> {
 }
 
 /// Removes the parts' copies, and their clones unless the team keeps
-/// clones.
+/// clones. A copy that stays keeps its clone.
 pub fn remove(copies: &[Copy], keep_clones: bool) {
     for c in copies {
-        crate::project::remove_worktree_of(&home::clone_dir(&c.repo), &c.worktree);
-        if !keep_clones {
-            home::remove(&home::clone_dir(&c.repo));
+        let clone = home::clone_dir(&c.repo);
+        if crate::project::remove_worktree_of(&clone, &c.worktree) && !keep_clones {
+            home::remove(&clone);
         }
     }
 }

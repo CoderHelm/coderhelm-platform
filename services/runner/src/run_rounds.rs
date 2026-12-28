@@ -432,6 +432,94 @@ fn another_repositorys_work_is_kept_until_the_round_landed_it() {
     }
 }
 
+fn kept_of(run: &str, repo: &str) -> Option<String> {
+    let (_, at) = crate::kept::newest(run, "SHOP-412", repo)?;
+    std::fs::read_to_string(at).ok()
+}
+
+/// A round over two repositories that ends before its own final upload: the
+/// other repository's work went nowhere, and stays here. So it is after a
+/// session that stopped, and after a restart, which sends a checkpoint of the
+/// round's own repository only. A round that landed leaves nothing here.
+#[test]
+fn another_repositorys_work_stays_when_the_round_ends_early() {
+    let w = World::new("round-parts-early");
+    for (run, ends) in [
+        ("run_1", "done"),
+        ("run_2", "stopped"),
+        ("run_3", "restart"),
+    ] {
+        let mut steps = json!({"in": ["checkout", "payments"]});
+        if ends == "stopped" {
+            steps["ends"] = "error_max_turns".into();
+        }
+        *w.heard.own_refused.lock().unwrap() = (ends == "restart").then_some(503);
+        let r = w.round(run, &w.main, "", steps, "");
+        if ends == "restart" {
+            // As a runner that was killed leaves it.
+            let read = std::fs::read(journal_path(run)).unwrap();
+            let mut j: Journal = serde_json::from_slice(&read).unwrap();
+            j.pending = None;
+            write_journal(&j);
+            *w.heard.own_refused.lock().unwrap() = None;
+            let api = Api::signed_in(&w.server);
+            crate::checkpoint::salvage_all(&api, "dev_maple", &[], true);
+            assert!(!journal_path(run).exists());
+        }
+        let kinds: Vec<_> = r.uploads.iter().map(|u| u["kind"].clone()).collect();
+        let part = kept_of(run, PART);
+        assert_eq!(part.is_some(), ends != "done", "{ends}: {kinds:?}");
+        assert!(part.is_none_or(|p| p.contains("+changed")), "{ends}");
+        assert_eq!(kept_of(run, REPO), None, "{ends}: CoderHelm has it");
+        assert!(
+            !home::work_dir().join(run).exists(),
+            "{ends}: a copy stayed"
+        );
+    }
+}
+
+/// Neither a patch nor the copy itself can go where work is kept: every copy
+/// stays as it is, whoever wants it gone, and goes once its work is kept.
+#[test]
+fn a_copy_whose_work_cannot_be_kept_stays() {
+    let w = World::new("round-not-kept");
+    home::remove(&crate::kept::dir());
+    std::fs::write(crate::kept::dir(), "a file").unwrap();
+    *w.heard.own_refused.lock().unwrap() = Some(409);
+    let both = json!({"in": ["checkout", "payments"]});
+    w.round("run_1", &w.main, "", both, "");
+    let root = home::work_dir().join("run_1");
+    let there = |what: &str| {
+        for repo in ["checkout", "payments"] {
+            let text = std::fs::read_to_string(root.join(repo).join("change.txt"));
+            assert_eq!(text.unwrap_or_default(), "changed\n", "{repo}: {what}");
+            assert!(root.join(repo).join(".git").exists(), "{repo}: {what}");
+        }
+    };
+    there("the round ended");
+    let old = Command::new("touch")
+        .args(["-t", "202601010000"])
+        .arg(&root)
+        .status();
+    assert!(old.unwrap().success());
+    assert_eq!(crate::project::sweep_copies(&[]), 0);
+    there("a day later");
+    assert_eq!(crate::handover::folder_for("run_1").unwrap(), "run_1.2");
+    let clone = home::clone_dir(REPO);
+    assert!(git::add_worktree(&clone, &root.join("checkout"), "x", &w.main).is_err());
+    there("another round's copy");
+    let (log, _) = crate::runlog::read_from("run_1", 0);
+    let said = log.iter().filter(|l| l.text.contains("so its copy stays"));
+    assert_eq!(said.count(), 2, "{log:?}");
+
+    home::remove(&crate::kept::dir());
+    assert_eq!(crate::project::sweep_copies(&[]), 1);
+    assert!(!root.exists());
+    for repo in [REPO, PART] {
+        assert!(kept_of("run_1", repo).unwrap().contains("+changed"));
+    }
+}
+
 #[test]
 fn a_first_round_runs_setup_as_it_is() {
     let w = World::new("round-first");

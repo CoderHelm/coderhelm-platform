@@ -674,6 +674,9 @@ fn upload_work(
                 );
                 if a.verdict != Verdict::Refused {
                     crate::kept::sent(&c.run_id, &c.brief.repo, worktree, "HEAD");
+                    if kind == UploadKind::Final {
+                        crate::kept::all_sent(&c.run_id);
+                    }
                 }
                 return Ok(Some(a.verdict));
             }
@@ -744,8 +747,11 @@ fn upload_parts(
             log::event("part_refused", &[("run", &c.run_id), ("repo", &repo)]);
             return Ok(None);
         }
-        // Not `kept::sent` yet: a part lands only with the round's own upload,
-        // and the next round begins it again when that doesn't come.
+        // A part lands only with the round's own upload, and the next round
+        // begins it again when that doesn't come.
+        if let Some(copy) = copies.iter().find(|p| p.repo == repo) {
+            crate::kept::part_sent(&c.run_id, &repo, &copy.worktree);
+        }
         sent += 1;
     }
     Ok(Some(sent))
@@ -815,28 +821,26 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // CoderHelm's); the person's clone itself is never removed.
         let owner =
             crate::project::owner_clone(worktree).unwrap_or_else(|| home::clone_dir(&b.repo));
-        crate::project::remove_worktree_of(&owner, worktree);
-        crate::project::remember_brought(&c.run_id, &[]);
-        home::remove_run_files(&c.run_id);
-        home::remove(&home::runs_state_dir().join(&c.run_id));
-        if !ctx.team.keep_clones {
+        // A copy whose work is nowhere else stays, with its clone
+        // (`kept::let_go`). What was sent is read for that: the round's
+        // folder goes after.
+        let gone = crate::project::remove_worktree_of(&owner, worktree);
+        if gone && !ctx.team.keep_clones {
             home::remove(&home::clone_dir(&b.repo));
         }
         crate::parts::remove(&part_copies.borrow(), ctx.team.keep_clones);
-        if plan_round || multi {
+        if (plan_round || multi) && crate::kept::let_go(&run_root) {
             home::remove(&run_root);
         }
+        crate::project::remember_brought(&c.run_id, &[]);
+        home::remove_run_files(&c.run_id);
+        home::remove(&home::runs_state_dir().join(&c.run_id));
     };
-    // What the round did, before its copies go for good.
-    let keep_unsent = |worktree: &Path| {
-        let mut copies = vec![(b.repo.as_str(), worktree, b.base_sha.as_str())];
-        let parts = part_copies.borrow();
-        copies.extend(
-            parts
-                .iter()
-                .map(|p| (p.repo.as_str(), p.worktree.as_path(), p.base_sha.as_str())),
-        );
-        crate::kept::keep(&c.run_id, &b.ticket_key, &copies);
+    // The machine is being wiped: nothing of the round stays on it.
+    let nothing_stays = || {
+        for (copy, _) in crate::copies::with_work(&run_root) {
+            crate::copies::set_work(&copy, None);
+        }
     };
     if !git::url_ok(&c.clone.url, &b.repo)
         || b.repo.split('/').count() != 2
@@ -1825,6 +1829,20 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
         Some((child, line_rx, stderr_buf, input))
     };
+    // A plan round writes nothing in its copies.
+    if !plan_round {
+        let parts = part_copies.borrow();
+        let parts = parts.iter();
+        let parts = parts.map(|p| (p.repo.as_str(), p.worktree.as_path(), p.base_sha.as_str()));
+        let own = (b.repo.as_str(), worktree.as_path(), b.base_sha.as_str());
+        let copies: Vec<_> = std::iter::once(own).chain(parts).collect();
+        if !crate::kept::begins(&c.run_id, &b.ticket_key, &copies) {
+            cleanup(&worktree);
+            let e = End::new(Outcome::NotReady, "R-DISK", None);
+            finish(ctx, c, shared, &e);
+            return e;
+        }
+    }
     let Some((mut child, mut line_rx, mut stderr_buf, mut input)) = start(&ladder[rung]) else {
         cleanup(&worktree);
         let mut e = End::new(Outcome::NotReady, "R-CLAUDE-MISSING", None);
@@ -2425,8 +2443,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     if matches!(end.code, "R-EPOCH-MOVED" | "R-WIPE") {
         ob.buffer.delete();
-        if end.code == "R-EPOCH-MOVED" && !plan_round {
-            keep_unsent(&worktree);
+        if end.code == "R-WIPE" {
+            nothing_stays();
         }
         cleanup(&worktree);
         return end;
@@ -2781,16 +2799,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 end = End::new(Outcome::Failed, "R-UPLOAD-REFUSED", None);
             }
             Ok(None) if kind == UploadKind::Final => {
-                // Changes that couldn't be committed are still changes.
-                if git::uncommitted(&worktree) {
-                    keep_unsent(&worktree);
-                }
                 end = End::new(Outcome::Failed, "R-NO-CHANGES", None);
             }
             Ok(_) => {}
             Err(ApiError::EpochMoved) | Err(ApiError::Wipe(_)) => {
                 ob.buffer.delete();
-                keep_unsent(&worktree);
                 cleanup(&worktree);
                 return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
             }

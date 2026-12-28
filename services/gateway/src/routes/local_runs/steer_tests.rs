@@ -248,6 +248,44 @@ async fn a_cancelled_run_ends_on_the_machine_too_and_is_never_offered_again() {
     assert!(v["message"].as_str().unwrap().contains("nothing to cancel"));
 }
 
+/// The machine's beat reads the run between the cancel's two writes, the
+/// status and the lease's epoch: the lease is given back all the same, since
+/// the machine asks no more. A run that goes on again keeps its lease.
+#[tokio::test]
+async fn a_beat_in_the_middle_of_a_cancel_leaves_no_lease() {
+    for (status, given_back) in [("cancelled", true), ("running", false)] {
+        let (f, state) = setup().await;
+        let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+        let c = super::runner::caller(&state, &bearer(&tok)).await.unwrap();
+        let until = chrono::Utc::now().timestamp() + runner_api::LEASE_SECS;
+        put_run(
+            &f,
+            "RUNS3",
+            status,
+            &[
+                ("executor", json!("local")),
+                ("cancel_asked_at", json!(until - runner_api::LEASE_SECS)),
+                ("lease_holder", json!(c.holder())),
+                ("lease_epoch", json!(2)),
+                ("lease_until", json!(until)),
+            ],
+        );
+        let read_before = common::local_runs::lease::Lease {
+            epoch: 1,
+            holder: c.holder(),
+            until,
+        };
+        let t = tables(&state);
+        super::runner::give_up(&state, &t, &c, "RUNS3", &read_before).await;
+        let rec = t.run_local(TEAM, "RUNS3").await.unwrap().unwrap();
+        assert_eq!(rec.lease.holder.is_empty(), given_back, "{:?}", rec.lease);
+        let row = f.store.rows("runs");
+        let row = row.iter().find(|r| r["run_id"] == "RUNS3").unwrap();
+        let stopped = row.get("cancel_stopped_at").is_some_and(|v| !v.is_null());
+        assert_eq!(stopped, given_back, "{row}");
+    }
+}
+
 #[tokio::test]
 async fn a_run_cancelled_while_it_waits_leaves_the_queue() {
     let (f, state) = setup().await;

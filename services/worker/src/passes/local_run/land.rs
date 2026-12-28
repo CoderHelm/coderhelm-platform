@@ -1279,22 +1279,32 @@ async fn land(
                 return Err("the pull request's branch isn't on the run".into());
             }
             let wip = common::run_round::wip_branch(&pr_branch);
+            let pr = crate::passes::round::Pr {
+                state,
+                run: (team, run_id),
+                github: &github,
+                owner: &owner,
+                repo: &repo,
+                branch: &pr_branch,
+            };
             // A try that stopped after its push: the round is on the pull
             // request, and only what follows is still to do.
             let there = hold.again
                 && same_there(&github, (&owner, &repo, &pr_branch), &sha, &changed).await;
             if !there {
                 hold.still_here(t, m).await?;
+                let has = [m.upload_key.as_str(), rec.goes_on_from.as_str()];
+                crate::passes::round::make_room(&pr, &wip, &has).await?;
                 let on = (owner.as_str(), repo.as_str(), wip.as_str());
                 put_on_branch(&github, on, &sha, Earlier::All, &changed).await?;
                 super::sent_work::on_wip(t, team, run_id, &wip, &m.upload_key).await;
             }
-            let pr = crate::passes::round::Pr {
-                github: &github,
-                owner: &owner,
-                repo: &repo,
-                branch: &pr_branch,
-            };
+            // Other work, which the cloud took and which is on no branch the run
+            // names, is the next round's.
+            if super::sent_work::is_nowhere(state, team, rec, &sent).await? {
+                sets.retain(|(field, _)| *field != "local_checkpoint");
+                sets.push((common::local_runs::store::WORK_WENT, s("")));
+            }
             let message = accepted
                 .commits
                 .last()

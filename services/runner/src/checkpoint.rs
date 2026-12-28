@@ -119,6 +119,9 @@ pub fn send(
     let a = api.upload(dev, run_id, &req)?;
     if a.verdict != Verdict::Refused {
         crate::kept::sent(run_id, repo, worktree, &tip);
+        if kind == UploadKind::Final {
+            crate::kept::all_sent(run_id);
+        }
     }
     crate::runlog::write(
         run_id,
@@ -250,17 +253,15 @@ fn taken_over(api: &Api, dev: &str, j: &Journal) -> bool {
     true
 }
 
-/// The run goes on elsewhere: what nobody was sent stays as patches.
-fn keep_unsent(j: &Journal) {
+/// Writes down whose work the copies of `j` have, when an older runner made
+/// them: they go only by `kept::let_go`. `false` when that can't be written.
+fn whose_copies(j: &Journal) -> bool {
     let own = (j.repo.as_str(), j.worktree.as_str(), j.base_sha.as_str());
     let parts = j.parts.iter();
     let parts = parts.map(|p| (p.repo.as_str(), p.worktree.as_str(), p.base_sha.as_str()));
-    let copies: Vec<_> = std::iter::once(own)
-        .chain(parts)
-        .map(|(repo, copy, base)| (repo, Path::new(copy), base))
-        .filter(|(_, copy, base)| copy.is_dir() && !base.is_empty())
-        .collect();
-    crate::kept::keep(&j.run_id, &j.ticket_key, &copies);
+    std::iter::once(own).chain(parts).all(|(repo, copy, base)| {
+        crate::kept::is_of(&j.run_id, &j.ticket_key, (repo, Path::new(copy), base))
+    })
 }
 
 /// Salvages one kept round; answers what became of it.
@@ -276,7 +277,6 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
             return Next::Leave;
         }
         log::event("salvage_expired", &[("run", &j.run_id)]);
-        keep_unsent(j);
         return Next::Delete;
     }
     let worktree = Path::new(&j.worktree);
@@ -332,9 +332,6 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
             let reached = matches!(uploaded, Err(ApiError::Refused { .. } | ApiError::Bad(_)));
             if n == Next::Keep && reached && taken_over(api, dev, j) {
                 return Next::Leave;
-            }
-            if n == Next::Delete {
-                keep_unsent(j);
             }
             return n;
         }
@@ -392,13 +389,21 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
 
 /// Forgets a kept round (its buffer and journal) and leaves its copy.
 pub fn forget(j: &Journal) {
+    if !whose_copies(j) {
+        return;
+    }
     crate::run::clean_session(&j.session_id);
     home::remove(&home::runs_state_dir().join(&j.run_id));
     home::remove_run_files(&j.run_id);
 }
 
-/// Deletes a kept round's copy, buffer and journal.
+/// Deletes a kept round's copy, buffer and journal. Work in a copy that
+/// CoderHelm doesn't have stays on this machine (`kept::let_go`).
 pub fn delete(j: &Journal) {
+    if !whose_copies(j) {
+        // The next look tries it again.
+        return;
+    }
     // From the clone the copy belongs to (the person's or CoderHelm's).
     let wt = Path::new(&j.worktree);
     crate::project::remove_worktree_of(

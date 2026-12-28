@@ -38,6 +38,23 @@ pub struct Copy {
     /// Git's folders as they were made: device and inode ([`Copy::moved`]).
     #[serde(default)]
     pub folders: Vec<(PathBuf, u64, u64)>,
+    /// The round's work that is in it, from when Claude starts there: it goes
+    /// only by [`crate::kept::let_go`].
+    #[serde(default)]
+    pub work: Option<Work>,
+}
+
+/// Whose work a copy has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Work {
+    pub run: String,
+    pub ticket: String,
+    pub repo: String,
+    /// The commit the round started from.
+    pub base: String,
+    /// That it couldn't be kept was said.
+    #[serde(default)]
+    pub said: bool,
 }
 
 /// A folder's device and inode; nothing for a symlink.
@@ -110,6 +127,7 @@ fn read(worktree: &Path) -> Option<Copy> {
         on_branch: head.starts_with("ref: refs/heads/coderhelm/"),
         links: Vec::new(),
         folders: Vec::new(),
+        work: None,
     })
 }
 
@@ -138,6 +156,35 @@ fn save(c: &Copy) -> Option<()> {
     let f = file(&c.worktree);
     home::private_dir(f.parent()?).ok()?;
     home::write_private(&f, &serde_json::to_vec(c).ok()?).ok()
+}
+
+/// Writes down whose work is in the copy at `worktree` from now on, or that
+/// none is any more: whether that could be written.
+pub fn set_work(worktree: &Path, work: Option<Work>) -> bool {
+    let known = of(worktree).filter(|c| c.worktree == worktree);
+    // One git doesn't know any more has files all the same.
+    let mut c = known.unwrap_or_else(|| Copy {
+        worktree: worktree.to_path_buf(),
+        own: PathBuf::new(),
+        common: PathBuf::new(),
+        base: String::new(),
+        on_branch: false,
+        links: Vec::new(),
+        folders: Vec::new(),
+        work: None,
+    });
+    c.work = work;
+    let saved = save(&c).is_some();
+    if !saved {
+        crate::log::event("copy_not_written_down", &[]);
+    }
+    saved
+}
+
+/// The copies in `root`, or that one itself, that have a round's work in them.
+pub fn with_work(root: &Path) -> Vec<(PathBuf, Work)> {
+    let inside = all().into_iter().filter(|c| c.worktree.starts_with(root));
+    inside.filter_map(|c| Some((c.worktree, c.work?))).collect()
 }
 
 /// Writes down the submodules just fetched into a new copy.

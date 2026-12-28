@@ -4685,7 +4685,9 @@ fn a_fix_round_goes_to_the_cloud_also_when_github_fails() {
                 assert_eq!(r.rounds_sent(from), 1, "{kind:?} {always}: {story}");
                 assert_eq!(r.row()["lease_holder"], json!(""), "{story}");
                 assert_eq!(r.row()["local_checkpoint"], key, "still kept");
-                assert_eq!(r.row()["local_work_went"], key, "{story}");
+                // What couldn't be put is the next round's to go on from.
+                let went = r.row()["local_work_went"] == key;
+                assert_eq!(went, !always, "{story}");
                 let there = r.holds(&common::run_round::wip_branch(&branch), path);
                 assert_eq!(there.is_some(), !always, "{story}");
                 let said = story.contains("the cloud's round starts without it");
@@ -4847,36 +4849,338 @@ fn finished_work_the_cloud_took_up_is_no_later_rounds() {
     }
 }
 
-/// A round of the cloud landed: work of a machine that nobody took is over
-/// then too, and the run says that. Not while its own round still waits.
+impl Replay {
+    fn github(&self) -> crate::clients::github::GitHubClient {
+        let secrets = &self.state.secrets;
+        crate::clients::github::GitHubClient::new(
+            &secrets.github_app_id,
+            &secrets.github_private_key,
+            7,
+            &self.state.http,
+        )
+        .unwrap()
+    }
+
+    /// `f` on the pull request, as a round of the cloud has it.
+    fn on_the_pull<'a>(
+        &'a self,
+        github: &'a crate::clients::github::GitHubClient,
+        branch: &'a str,
+    ) -> crate::passes::round::Pr<'a> {
+        crate::passes::round::Pr {
+            state: &self.state,
+            run: (TEAM, &self.run),
+            github,
+            owner: "fernway",
+            repo: "shop",
+            branch,
+        }
+    }
+
+    /// A round of the cloud with nothing of its own yet writes `text` and is
+    /// on the pull request.
+    async fn the_cloud_lands(&self, branch: &str, text: &str) {
+        use crate::passes::round;
+        let github = self.github();
+        let pr = self.on_the_pull(&github, branch);
+        let from = round::branch_head(&github, "fernway", "shop", branch).await;
+        let wip = round::open_wip(&pr, "").await.unwrap();
+        let file = ("src/cart/other.ts", text);
+        {
+            let mut g = self.git.lock().unwrap();
+            g.coderhelm_writes(&wip, file, "SHOP-42: Other");
+        }
+        let landed = round::land(&pr, &wip, &from, "SHOP-42: Other").await;
+        let story = self.whole_story();
+        assert!(matches!(landed, round::Landed::Pushed { .. }), "{story}");
+        assert_eq!(self.holds(branch, file.0).as_deref(), Some(text), "{story}");
+        assert_eq!(self.holds(&wip, file.0), None, "{story}");
+    }
+
+    /// Whether a machine's next fix round goes on from what was sent.
+    async fn the_next_goes_on_from(&self, key: &Value) -> bool {
+        let next = common::local_runs::store::Work {
+            round: 4,
+            kind: Some(RoundKind::CiFix),
+            ..Default::default()
+        };
+        let rec = self.tables().run_local(TEAM, &self.run).await;
+        rec.unwrap().unwrap().sent_for(&next) == key.as_str()
+    }
+}
+
+const OTHER: &str = "export const other = 1;\n";
+
+/// The run ended while a review fix waited that a machine had half done, and
+/// a red check's round goes first, in the cloud. The review fix comes after it
+/// and goes on from that half.
 #[test]
-fn a_landed_round_ends_what_a_machine_sent_before() {
+fn a_waiting_fixs_work_outlives_another_rounds_landing() {
+    use crate::passes::local_run::{fix_route::Routed, sent_work};
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    deep(move || async move {
+        let r = Replay::half_a_fix_was_sent(RoundKind::ReviewFix, path, half).await;
+        let key = r.row()["local_checkpoint"].clone();
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let ended = [
+            ("status", text("completed")),
+            ("local_wait_ended", text(&chrono::Utc::now().to_rfc3339())),
+            ("local_follow_choice", text("cloud")),
+            (
+                "local_round",
+                aws_sdk_dynamodb::types::AttributeValue::N("2".into()),
+            ),
+        ];
+        r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
+        let routed = r.is_routed_by(3, RoundKind::CiFix, &r.resume()).await;
+        assert!(matches!(routed, Routed::Cloud), "{}", r.whole_story());
+        let waits = r.row()["local_follow_next"].to_string();
+        assert!(waits.contains("review_fix"), "{waits}");
+        let run = (TEAM, r.run.as_str());
+        let red = (RoundKind::CiFix, "Say it shorter.");
+        let on = sent_work::for_round(&r.state, run, &r.resume(), red).await;
+        assert_eq!(on, "", "{}", r.whole_story());
+        r.the_cloud_lands(&branch, OTHER).await;
+        assert_eq!(r.row()["local_checkpoint"], key, "{}", r.whole_story());
+        assert_eq!(r.holds(&format!("{branch}-machine-2"), path), None);
+        let fix = (RoundKind::ReviewFix, "Say it shorter.");
+        let on = sent_work::for_round(&r.state, run, &r.resume(), fix).await;
+        assert_eq!(
+            r.holds(&on, path).as_deref(),
+            Some(half),
+            "{}",
+            r.whole_story()
+        );
+    });
+}
+
+/// The cloud's round starts clean, or another comment's round starts first.
+/// The machine's work on the branch gets one of its own, and is over once a
+/// round landed. When that branch can't be made, the same round's landing
+/// leaves the work to the next one, and another round doesn't start yet.
+#[test]
+fn a_machines_work_is_never_written_over_on_the_rounds_branch() {
+    use crate::passes::{local_run::tick, round};
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    for (clean, fails) in [(true, false), (true, true), (false, false), (false, true)] {
+        deep(move || async move {
+            let r = Replay::half_a_fix_was_sent(RoundKind::ReviewFix, path, half).await;
+            let key = r.row()["local_checkpoint"].clone();
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let wip = common::run_round::wip_branch(&branch);
+            let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+            tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+            assert_eq!(r.holds(&wip, path).as_deref(), Some(half));
+            let github = r.github();
+            let pr = r.on_the_pull(&github, &branch);
+            r.git.lock().unwrap().refuses = fails.then_some("/git/refs");
+            if clean {
+                let now = chrono::Utc::now();
+                let kind = common::run_round::Kind::ReviewFix;
+                let mut same = common::run_round::Round::start(kind, 1, "", "", true, now);
+                same.wip_branch = wip.clone();
+                round::start_clean(&pr, &mut same).await;
+            } else {
+                let on = round::open_wip(&pr, "").await;
+                let on = on.map_err(|e| e.to_string());
+                assert_eq!(on.is_err(), fails, "{on:?}");
+                assert_eq!(r.holds(&wip, path).is_some(), fails);
+            }
+            r.git.lock().unwrap().refuses = None;
+            let aside = format!("{branch}-machine-2");
+            let story = r.whole_story();
+            let there = r.holds(&aside, path);
+            assert_eq!(there.as_deref(), (!fails).then_some(half), "{story}");
+            assert_eq!(story.contains(&aside), !fails, "{story}");
+            let named = r.row()["local_work_on"].to_string().contains(&wip);
+            assert_eq!(named, fails && !clean, "{story}");
+            r.the_cloud_lands(&branch, OTHER).await;
+            let story = r.whole_story();
+            let only_kept = clean && fails;
+            let next = r.the_next_goes_on_from(&key).await;
+            assert_eq!(next, only_kept, "{story}");
+            let kept = r.row()["local_checkpoint"] == key;
+            assert_eq!(kept, only_kept, "{story}");
+            let there = r.holds(&aside, path);
+            assert_eq!(there.is_none(), only_kept, "{story}");
+        });
+    }
+}
+
+/// Work that is only on the round's branch keeps that branch until it has one
+/// of its own. A branch that somebody deleted stops no round, and the work
+/// CoderHelm has of it is the next round's.
+#[test]
+fn the_rounds_branch_stays_while_a_machines_work_is_only_there() {
+    use crate::passes::{local_run::tick, round};
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    for gone in [false, true] {
+        deep(move || async move {
+            let r = Replay::half_a_fix_was_sent(RoundKind::ReviewFix, path, half).await;
+            let key = r.row()["local_checkpoint"].clone();
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let wip = common::run_round::wip_branch(&branch);
+            let aside = format!("{branch}-machine-2");
+            let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+            tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+            let github = r.github();
+            let pr = r.on_the_pull(&github, &branch);
+            if gone {
+                let refs = &mut r.git.lock().unwrap().refs;
+                refs.remove(&format!("heads/{wip}")).unwrap();
+            } else {
+                // Newer work took its place in the run.
+                let newer = [("local_checkpoint", text("newer"))];
+                r.tables().set_run(TEAM, &r.run, &newer).await.unwrap();
+                r.git.lock().unwrap().refuses = Some("/git/refs");
+                round::drop_wip(&pr, &wip).await;
+                r.git.lock().unwrap().refuses = None;
+                assert_eq!(r.holds(&wip, path).as_deref(), Some(half));
+            }
+            let on = round::open_wip(&pr, "").await;
+            let story = r.whole_story();
+            assert_eq!(on.map_err(|e| e.to_string()), Ok(wip.clone()), "{story}");
+            assert_eq!(r.holds(&wip, path), None, "{story}");
+            let there = r.holds(&aside, path);
+            assert_eq!(there.as_deref(), (!gone).then_some(half), "{story}");
+            assert_eq!(r.the_next_goes_on_from(&key).await, gone, "{story}");
+        });
+    }
+}
+
+/// A machine's round lands on the branch where the cloud left the unfinished
+/// work of an earlier one: that work isn't in it, and goes on a branch of its
+/// own. While that can't be made, nothing lands and the branch stays as it is
+/// until a round can make it. When somebody deleted the branch, the work is
+/// the next round's.
+#[test]
+fn a_machines_landing_keeps_what_the_cloud_had_of_an_earlier_round() {
+    use crate::passes::{
+        local_run::{land, tick},
+        round,
+    };
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    // It only adds a line: the first round's own lines are their person's.
+    let more = format!("{NOTED}export const notes = true;\n");
+    for (fails, gone) in [(false, false), (true, false), (false, true)] {
+        let more = more.clone();
+        deep(move || async move {
+            let r = Replay::half_a_fix_was_sent(RoundKind::HumanReview, path, half).await;
+            let key = r.row()["local_checkpoint"].clone();
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let wip = common::run_round::wip_branch(&branch);
+            let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+            tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+            assert_eq!(r.row()["local_work_went"], key, "{}", r.whole_story());
+            // The cloud took its round and stopped, with the work still on its
+            // branch.
+            assert_eq!(r.row()["local_fix_pending"], json!("cloud"));
+            let over = [
+                ("local_fix_pending", text("")),
+                ("status", text("awaiting_ci")),
+                ("local_state", text("pushed")),
+                ("executor", text("local")),
+            ];
+            r.tables().set_run(TEAM, &r.run, &over).await.unwrap();
+            r.is_routed(3, RoundKind::HumanReview).await;
+            let third = r.offered_round().await.round;
+            let landing = r.machine_uploads(third, &more, Some(all_passed()), None);
+            let landing = landing.await;
+            if gone {
+                let refs = &mut r.git.lock().unwrap().refs;
+                refs.remove(&format!("heads/{wip}")).unwrap();
+            }
+            if fails {
+                r.git.lock().unwrap().refuses = Some("/git/refs");
+                land::run(&r.state, landing.clone()).await.unwrap();
+                r.git.lock().unwrap().refuses = None;
+                let story = r.whole_story();
+                assert_eq!(r.holds(&wip, path).as_deref(), Some(half), "{story}");
+                // The finished work is the run's; the earlier is on the branch.
+                assert_eq!(r.row()["local_checkpoint"], landing.upload_key.as_str());
+                let github = r.github();
+                let pr = r.on_the_pull(&github, &branch);
+                round::open_wip(&pr, "").await.unwrap();
+                assert_eq!(r.holds(&wip, path), None);
+                let aside = format!("{branch}-machine-3");
+                let story = r.whole_story();
+                assert_eq!(r.holds(&aside, path).as_deref(), Some(half), "{story}");
+                return;
+            }
+            land::run(&r.state, landing).await.unwrap();
+            let story = r.whole_story();
+            let summary = r.holds(&branch, "src/cart/summary.ts");
+            assert_eq!(summary.as_deref(), Some(more.as_str()), "{story}");
+            let g = r.git.lock().unwrap().refs.clone();
+            let aside = g.keys().find(|b| b.contains("-machine-"));
+            assert_eq!(aside.is_some(), !gone, "{g:?} {story}");
+            if let Some(on) = aside {
+                let on = on.trim_start_matches("heads/");
+                assert_eq!(r.holds(on, path).as_deref(), Some(half), "{story}");
+            }
+            assert_eq!(r.the_next_goes_on_from(&key).await, gone, "{story}");
+        });
+    }
+}
+
+/// The cloud answers a new comment while work of an earlier one is kept that
+/// nobody waits for: that work gets a branch of its own, once.
+#[test]
+fn work_nobody_waits_for_gets_a_branch_of_its_own() {
     use crate::passes::local_run::sent_work;
     let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
     deep(move || async move {
         let r = Replay::half_a_fix_was_sent(RoundKind::HumanReview, path, half).await;
-        let key = r.row()["local_checkpoint"].clone();
-        let said = |r: &Replay| r.story().contains("without the work a machine sent");
-        sent_work::landed(&r.state, TEAM, &r.run).await;
-        assert_eq!(r.row()["local_checkpoint"], key, "its round waits");
-        assert!(!said(&r));
-        r.tables().delete_work(TEAM, ANA, &r.run).await.unwrap();
-        sent_work::landed(&r.state, TEAM, &r.run).await;
-        assert_eq!(r.row()["local_checkpoint"], json!(""), "{}", r.story());
-        assert!(said(&r), "{}", r.story());
-    });
-    // Wherever a round of the cloud lands.
-    for (file, sites) in [
-        (include_str!("passes/feedback.rs"), 1),
-        (include_str!("passes/resume.rs"), 2),
-    ] {
-        let lands: Vec<&str> = file.split("round::Landed::Pushed {").skip(1).collect();
-        assert_eq!(lands.len(), sites);
-        for after in lands {
-            let near: String = after.chars().take(400).collect();
-            assert!(near.contains("sent_work::landed("), "{near}");
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let two = aws_sdk_dynamodb::types::AttributeValue::N("2".into());
+        r.tables()
+            .set_run(TEAM, &r.run, &[("local_round", two)])
+            .await
+            .unwrap();
+        let new = WorkerMessage::Feedback(comment_on(&r, 3));
+        let now = (RoundKind::HumanReview, "Say it shorter.");
+        let aside = format!("{branch}-machine-2");
+        for waits in [true, false] {
+            if !waits {
+                r.tables().delete_work(TEAM, ANA, &r.run).await.unwrap();
+            }
+            let on = sent_work::for_round(&r.state, (TEAM, &r.run), &new, now).await;
+            assert_eq!(on, "", "{}", r.whole_story());
+            let there = r.holds(&aside, path);
+            assert_eq!(there.is_some(), !waits, "{}", r.whole_story());
         }
+        assert!(r.whole_story().contains(&aside), "{}", r.whole_story());
+        r.the_cloud_lands(&branch, OTHER).await;
+        assert_eq!(r.row()["local_checkpoint"], json!(""));
+        assert_eq!(r.holds(&aside, path).as_deref(), Some(half));
+    });
+}
+
+/// Work that a machine sent and that is on no branch stays the run's when a
+/// round of the cloud lands. A round's work branch is deleted or written over
+/// in one place, which looks for a machine's work on it first.
+#[test]
+fn a_landing_never_ends_work_that_is_on_no_branch() {
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    deep(move || async move {
+        let r = Replay::half_a_fix_was_sent(RoundKind::HumanReview, path, half).await;
+        let key = r.row()["local_checkpoint"].clone();
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        r.tables().delete_work(TEAM, ANA, &r.run).await.unwrap();
+        r.the_cloud_lands(&branch, OTHER).await;
+        assert_eq!(r.row()["local_checkpoint"], key, "{}", r.story());
+        assert!(r.the_next_goes_on_from(&key).await, "{}", r.story());
+    });
+    for file in [
+        include_str!("passes/feedback.rs"),
+        include_str!("passes/resume.rs"),
+        include_str!("passes/local_run/land.rs"),
+    ] {
+        assert!(!file.contains(".delete_branch("));
     }
+    let round = include_str!("passes/round.rs");
+    assert_eq!(round.matches(".delete_branch(").count(), 1);
+    assert_eq!(round.matches(".create_branch(").count(), 1);
 }
 
 /// Another worker took the move over while GitHub was slow: this one sends

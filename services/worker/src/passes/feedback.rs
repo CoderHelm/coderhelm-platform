@@ -1167,11 +1167,16 @@ Rules:
     }
     // The round writes its checkpoints to its own WIP branch; the pull
     // request gets one commit when the round is done.
+    let round_pr = super::round::Pr {
+        state,
+        run: (&msg.team_id, &msg.run_id),
+        github: &github,
+        owner: &msg.repo_owner,
+        repo: &msg.repo_name,
+        branch: &branch,
+    };
     feedback_round.wip_branch = super::round::open_wip(
-        &github,
-        &msg.repo_owner,
-        &msg.repo_name,
-        &branch,
+        &round_pr,
         &prior
             .map(|r| r.wip_branch)
             .or_else(|| held_work.as_ref().map(|w| w.wip_branch.clone()))
@@ -1292,6 +1297,8 @@ Rules:
             }
         }
         let land_pr = super::round::Pr {
+            state,
+            run: (&msg.team_id, &msg.run_id),
             github: &github,
             owner: &msg.repo_owner,
             repo: &msg.repo_name,
@@ -1386,6 +1393,8 @@ Rules:
         .collect::<Vec<_>>()
         .join("\n\n");
     let land_pr = super::round::Pr {
+        state,
+        run: (&msg.team_id, &msg.run_id),
         github: &github,
         owner: &msg.repo_owner,
         repo: &msg.repo_name,
@@ -1549,7 +1558,6 @@ Rules:
             {
                 super::round::Landed::Pushed { .. } => {
                     fix_pushed = true;
-                    super::local_run::sent_work::landed(state, &msg.team_id, &msg.run_id).await;
                     dismissed = super::review_fix::dismissed_after_push(
                         &github,
                         &msg.repo_owner,
@@ -1587,8 +1595,7 @@ Rules:
                     if plan.next != super::round::AfterFault::Supervisor {
                         let mut again = feedback_round.clone();
                         if plan.clean {
-                            let run = (msg.team_id.as_str(), msg.run_id.as_str());
-                            super::round::start_clean(state, run, &land_pr, &mut again).await;
+                            super::round::start_clean(&land_pr, &mut again).await;
                         }
                         super::round::record(state, &msg.team_id, &msg.run_id, &again).await;
                         let mut next = msg.clone();

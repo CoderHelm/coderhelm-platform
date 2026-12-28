@@ -841,22 +841,39 @@ async fn forget_work(t: &Tables, w: &Work, run: &RunRecord) {
 /// machine's epoch would be refused), only while this machine still holds
 /// it, and the run leaves the person's queue. Nothing the machine sends
 /// for it lands after this, so the cancel's work counts as stopped.
-async fn give_up(
+///
+/// The cancel moves the epoch right after the status, so `lease` may be from
+/// before that. This is the machine's last beat for the run: a refused
+/// release reads the run again, or the lease would stay until it runs out.
+pub(super) async fn give_up(
     state: &AppState,
     t: &Tables,
     c: &Caller,
     run: &str,
     lease: &common::local_runs::lease::Lease,
 ) {
-    if lease.holder == c.holder() {
-        if let Err(e) = t
-            .release(&c.device.team_id, run, &c.holder(), lease.epoch, &[])
-            .await
-        {
-            warn!(error = %e, run, "Lease of a cancelled run not released");
+    let (team, person) = (&c.device.team_id, &c.device.person_id);
+    let mut lease = lease.clone();
+    for _ in 0..3 {
+        if lease.holder != c.holder() {
+            break;
+        }
+        let gave = t.release(team, run, &c.holder(), lease.epoch, &[]).await;
+        let read = match gave {
+            Ok(Write::Done) => break,
+            Ok(Write::Refused) => t.run_local(team, run).await,
+            Err(e) => Err(e),
+        };
+        match read {
+            Ok(Some(rec)) if common::run_status::ended_by_person(&rec.status) => lease = rec.lease,
+            // It goes on meanwhile: the lease is that round's.
+            Ok(_) => break,
+            Err(e) => {
+                warn!(error = %e, run, "Lease of a cancelled run not released");
+                break;
+            }
         }
     }
-    let (team, person) = (&c.device.team_id, &c.device.person_id);
     if let Err(e) = t.delete_work(team, person, run).await {
         warn!(error = %e, run, "Round of a cancelled run not removed");
     }

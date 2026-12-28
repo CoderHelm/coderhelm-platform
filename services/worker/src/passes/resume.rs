@@ -3665,14 +3665,21 @@ pub async fn run(
             .await?;
             return Ok(());
         }
+        let round_pr = super::round::Pr {
+            state,
+            run: (&msg.team_id, &msg.run_id),
+            github: &github,
+            owner: &repo_owner,
+            repo: &repo_name,
+            branch: &branch,
+        };
         // The fix writes its checkpoints to its own WIP branch; the pull
         // request gets one commit when it's done.
         // (Each attempt below makes sure the branch is there before it
         // writes; one that can't be made here is that attempt's fault.)
-        ci_round.wip_branch =
-            super::round::open_wip(&github, &repo_owner, &repo_name, &branch, &carried)
-                .await
-                .unwrap_or_default();
+        ci_round.wip_branch = super::round::open_wip(&round_pr, &carried)
+            .await
+            .unwrap_or_default();
         super::round::record(state, &msg.team_id, &msg.run_id, &ci_round).await;
 
         // The tree before the fix: compared with the tree after it to tell a
@@ -3700,15 +3707,7 @@ pub async fn run(
             // that changed nothing had it cleaned up when it landed, and the
             // next one used to write to a branch that no longer existed
             // (every write a 404, then "its changes couldn't be read").
-            let ran = match super::round::open_wip(
-                &github,
-                &repo_owner,
-                &repo_name,
-                &branch,
-                &ci_round.wip_branch,
-            )
-            .await
-            {
+            let ran = match super::round::open_wip(&round_pr, &ci_round.wip_branch).await {
                 Ok(wip) => {
                     ci_round.wip_branch = wip;
                     // Where its WIP branch stands before this step: a step
@@ -3772,6 +3771,8 @@ pub async fn run(
             let ran = match ran {
                 Ok(mut result) if result.timed_out => {
                     let gh = super::round::Pr {
+                        state,
+                        run: (&msg.team_id, &msg.run_id),
                         github: &github,
                         owner: &repo_owner,
                         repo: &repo_name,
@@ -3917,6 +3918,8 @@ pub async fn run(
                     }
                     Ok(mut result) => {
                         let gh = super::round::Pr {
+                            state,
+                            run: (&msg.team_id, &msg.run_id),
                             github: &github,
                             owner: &repo_owner,
                             repo: &repo_name,
@@ -4079,12 +4082,6 @@ pub async fn run(
                         .await
                         {
                             super::round::Landed::Pushed { .. } => {
-                                super::local_run::sent_work::landed(
-                                    state,
-                                    &msg.team_id,
-                                    &msg.run_id,
-                                )
-                                .await;
                                 // One more pushed fix for each failing test.
                                 super::push_checks::record_push(
                                     state,
@@ -4448,23 +4445,7 @@ pub async fn run(
                         // parked round takes, `RoundEnd::Limited`).
                         if let Some(why) = limit_refused(&*e) {
                             warn!(run_id = msg.run_id, reason = %why, "CI fix attempt refused by the usage limit: it never ran, the run waits on the limit");
-                            if !ci_round.wip_branch.is_empty() && ci_round.wip_branch != branch {
-                                let on = super::round::Pr {
-                                    github: &github,
-                                    owner: &repo_owner,
-                                    repo: &repo_name,
-                                    branch: &branch,
-                                };
-                                let (run, wip) = (
-                                    (msg.team_id.as_str(), msg.run_id.as_str()),
-                                    &ci_round.wip_branch,
-                                );
-                                super::local_run::sent_work::before_it_goes(state, run, &on, wip)
-                                    .await;
-                                let _ = github
-                                    .delete_branch(&repo_owner, &repo_name, &ci_round.wip_branch)
-                                    .await;
-                            }
+                            super::round::drop_wip(&round_pr, &ci_round.wip_branch).await;
                             super::round::clear(state, &msg.team_id, &msg.run_id).await;
                             mark_events_processed(state, &msg.run_id, &events).await;
                             return super::end_at_usage_limit(
@@ -4520,19 +4501,8 @@ pub async fn run(
                 // WIP branch and the round's starting point for the next try
                 // (`round::keeps_work`): deleting it threw the work away.
                 let clean = fault_plan.clean || next != super::round::AfterFault::RetryClean;
-                if clean && !ci_round.wip_branch.is_empty() && ci_round.wip_branch != branch {
-                    let on = super::round::Pr {
-                        github: &github,
-                        owner: &repo_owner,
-                        repo: &repo_name,
-                        branch: &branch,
-                    };
-                    let run = (msg.team_id.as_str(), msg.run_id.as_str());
-                    let wip = &ci_round.wip_branch;
-                    super::local_run::sent_work::before_it_goes(state, run, &on, wip).await;
-                    let _ = github
-                        .delete_branch(&repo_owner, &repo_name, &ci_round.wip_branch)
-                        .await;
+                if clean {
+                    super::round::drop_wip(&round_pr, &ci_round.wip_branch).await;
                 }
                 match next {
                     super::round::AfterFault::RetryClean => {
@@ -5912,9 +5882,15 @@ async fn run_fix_round(
     // The round writes to its own WIP branch, never the pull request's: a
     // continuing round picks up the one it has.
     let continuing = !round.wip_branch.is_empty();
-    round.wip_branch =
-        super::round::open_wip(&ctx.github, pr.owner, pr.repo, pr.branch, &round.wip_branch)
-            .await?;
+    let round_pr = super::round::Pr {
+        state,
+        run: (&msg.team_id, &msg.run_id),
+        github: &ctx.github,
+        owner: pr.owner,
+        repo: pr.repo,
+        branch: pr.branch,
+    };
+    round.wip_branch = super::round::open_wip(&round_pr, &round.wip_branch).await?;
     // Where its WIP branch stands before this step: a step that leaves it
     // there saved nothing new.
     if round.last_head.is_empty() {
@@ -6006,6 +5982,8 @@ async fn run_fix_round(
     )
     .await;
     let gh = super::round::Pr {
+        state,
+        run: (&msg.team_id, &msg.run_id),
         github: &ctx.github,
         owner: pr.owner,
         repo: pr.repo,
@@ -6299,10 +6277,6 @@ async fn run_fix_round(
             {
                 super::round::Landed::Pushed { files } => {
                     super::round::clear(state, &msg.team_id, &msg.run_id).await;
-                    // What a machine sent waits for the round after a conflict.
-                    if round.kind != run_round::Kind::Conflict {
-                        super::local_run::sent_work::landed(state, &msg.team_id, &msg.run_id).await;
-                    }
                     if round.kind == run_round::Kind::CiFix && files > 0 {
                         // One more pushed fix for each failing test.
                         let keys = super::held_fix::load(state, &msg.team_id, &msg.run_id)
@@ -6432,8 +6406,7 @@ async fn run_fix_round(
                             &why,
                         )
                         .await;
-                        let run = (msg.team_id.as_str(), msg.run_id.as_str());
-                        super::round::start_clean(state, run, &gh, &mut round).await;
+                        super::round::start_clean(&gh, &mut round).await;
                         super::round::clear(state, &msg.team_id, &msg.run_id).await;
                         return Ok(RoundEnd::Done { files: 0 });
                     }
@@ -6570,8 +6543,7 @@ async fn round_fault(
     }
     super::add_progress_note(state, &msg.team_id, &msg.run_id, &plan.note).await;
     if plan.clean {
-        let run = (msg.team_id.as_str(), msg.run_id.as_str());
-        super::round::start_clean(state, run, gh, &mut round).await;
+        super::round::start_clean(gh, &mut round).await;
     }
     // A change refused for undoing an earlier review fix: the next step is
     // told why, so it keeps that fix or says why it must go
@@ -7191,6 +7163,8 @@ async fn run_conflict_round(
         Err(e) => e,
     };
     let gh = super::round::Pr {
+        state,
+        run: (&msg.team_id, &msg.run_id),
         github: &ctx.github,
         owner: pr.owner,
         repo: pr.repo,

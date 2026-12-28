@@ -1169,6 +1169,7 @@ async fn carry(
     let (team, run_id) = (mv.team, mv.run_id);
     let (parts, several) = parts_of(state, t, ticket, l, branch).await?;
     let mut resumed = false;
+    let mut everywhere = true;
     let mut failed: Option<String> = None;
     // The clashes, and what else there is to say.
     let (mut clashes, mut notes) = (Vec::new(), Vec::new());
@@ -1201,7 +1202,10 @@ async fn carry(
                 notes.push(format!("{work} is on `{on}`."));
             }
             // It would be refused every time: the cloud writes it itself.
-            Ok(Carried::Never(why)) => notes.push(format!("{work} isn't carried over: {why}.")),
+            Ok(Carried::Never(why)) => {
+                everywhere = false;
+                notes.push(format!("{work} isn't carried over: {why}."));
+            }
             Err(e) => {
                 failed.get_or_insert(named(e));
             }
@@ -1217,6 +1221,10 @@ async fn carry(
     }
     for note in &notes {
         crate::passes::add_progress_note(state, team, run_id, note).await;
+    }
+    // Every part of it is on a branch: no later round needs what is kept.
+    if everywhere {
+        super::sent_work::stays_on(t, team, run_id, branch, &l.upload_key).await;
     }
     Ok(resumed)
 }
