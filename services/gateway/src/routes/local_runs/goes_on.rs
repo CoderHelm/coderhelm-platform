@@ -200,13 +200,18 @@ pub(super) async fn at_claim(
     rec: &RunRecord,
 ) -> Result<Vec<(&'static str, String)>, String> {
     let Some(sent) = rec.sent_for(w) else {
-        return Ok(vec![
+        let mut starts = vec![
             (GOES_ON_FROM, String::new()),
             (BEGAN_WITHOUT, String::new()),
-        ]);
+        ];
+        if !w.checks {
+            starts.push(common::local_runs::sent::codes());
+        }
+        return Ok(starts);
     };
     if !w.begin_again {
         return Ok(vec![
+            common::local_runs::sent::codes(),
             (GOES_ON_FROM, sent.to_string()),
             (BEGAN_WITHOUT, String::new()),
         ]);
@@ -217,6 +222,7 @@ pub(super) async fn at_claim(
         t.put_blob(&key, &work).await?;
     }
     Ok(vec![
+        common::local_runs::sent::codes(),
         (GOES_ON_FROM, String::new()),
         (BEGAN_WITHOUT, sent.to_string()),
     ])

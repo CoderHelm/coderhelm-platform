@@ -29,6 +29,9 @@ const TO_LAND: &str = "local_work_on_wip";
 const OPEN: &str = "local_work_open";
 /// Where work stays: its key and the branch (a set).
 const NAMED: &str = "local_work_stays_on";
+/// The round that only checks, the finished work it checks, and what that was
+/// known to have ([`checks`]).
+const CHECKS: &str = "local_work_checks";
 /// Empties [`CHECKPOINT`] in an update of its own; `:e` is empty.
 pub const EMPTIED: &str = "local_checkpoint = :e";
 
@@ -45,6 +48,7 @@ pub struct Kept {
     to_land: String,
     open: Vec<String>,
     named: Vec<String>,
+    checks: String,
 }
 
 impl Kept {
@@ -56,7 +60,29 @@ impl Kept {
             to_land: text(TO_LAND).unwrap_or_default(),
             open: all(OPEN).unwrap_or_default(),
             named: all(NAMED).unwrap_or_default(),
+            checks: text(CHECKS).unwrap_or_default(),
         }
+    }
+
+    /// What a round that only checks found in the work at `newer`, which is
+    /// that round's or the very work it checks: each key, and whether the work
+    /// was begun from it.
+    fn checked(&self, newer: &str) -> Vec<(&str, bool)> {
+        let mut words = self.checks.split(' ');
+        let round = words.next().and_then(|r| r.parse().ok());
+        let Some(first) = words.next().filter(|_| round.is_some()) else {
+            return Vec::new();
+        };
+        if newer != first && round_of(newer) != round {
+            return Vec::new();
+        }
+        let of = |w| match str::strip_prefix(w, '+') {
+            Some(from) => (from, true),
+            None => (w, false),
+        };
+        std::iter::once((first, true))
+            .chain(words.map(of))
+            .collect()
     }
 
     /// The branch the work of `round` was put on for the cloud.
@@ -164,14 +190,45 @@ pub fn after_landing(rec: &RunRecord, key: &str) -> Sets {
     }
 }
 
-/// The cloud has the work at `key`: on `wip`, for `round`, when it has a
-/// branch.
-pub fn went(round: u32, key: &str, wip: &str) -> Sets {
+/// The cloud has the work at `key`: on `wip`, for the run's round, when it has
+/// a branch. What was there to land before isn't on it then.
+pub fn went(rec: &RunRecord, key: &str, wip: &str) -> Sets {
     let mut sets = vec![(WORK_WENT, s(key))];
     if !wip.is_empty() {
-        sets.push((ON, s(&format!("{round}:{wip} {key}"))));
+        sets.push((ON, s(&format!("{}:{wip} {key}", rec.round))));
+        if rec.kept.to_land(wip).is_some_and(|k| k != key) {
+            sets.push((TO_LAND, s("")));
+        }
     }
     sets
+}
+
+/// `round` only checks the finished work at `key`: it begins from the code
+/// that lands of it, so what it sends has that work, and all that is in it.
+/// Its claim says nothing of that, and the run goes on to its number.
+pub fn checks(rec: &RunRecord, round: u32, key: &str) -> Sets {
+    let mut has = format!("{round} {key}");
+    let begun = round_of(key) == Some(rec.round) && !rec.goes_on_from.is_empty();
+    if begun {
+        has.push_str(&format!(" +{}", rec.goes_on_from));
+    }
+    let known = rec
+        .work_in(key)
+        .into_iter()
+        .chain([rec.checkpoint.as_str()]);
+    for k in known {
+        let new = k != key && !(begun && k == rec.goes_on_from);
+        if !k.is_empty() && new && rec.has(key, k) {
+            has.push_str(&format!(" {k}"));
+        }
+    }
+    vec![(CHECKS, s(&has))]
+}
+
+/// The same for a round that a machine claims and that codes: it has what its
+/// claim says, also when it has the number of one that was to check.
+pub fn codes() -> (&'static str, String) {
+    (CHECKS, String::new())
 }
 
 /// The finished work at `key` is on `wip`, where its round lands from.
@@ -208,6 +265,17 @@ impl RunRecord {
         key == newer
             || is_final(newer) && round_of(key) == round_of(newer)
             || begun && (key == self.goes_on_from || key == self.began_without)
+            || self.kept.checked(newer).iter().any(|(k, _)| *k == key)
+    }
+
+    /// The work that the finished work at `key` was begun from, and itself:
+    /// where one of these is on a branch, `key` may take its place.
+    pub fn begun_from<'a>(&'a self, key: &'a str) -> Vec<&'a str> {
+        let checked = self.kept.checked(key);
+        let from = checked.into_iter().filter(|(_, begun)| *begun);
+        let mut all = vec![key, self.goes_on_from.as_str()];
+        all.extend(from.map(|(k, _)| k));
+        all
     }
 
     /// Whether it is known where the work at `key` is, once the work at
@@ -392,9 +460,56 @@ mod tests {
         let sets = left(&r, "wip");
         assert!(has(&sets, OPEN, A) && !has(&sets, WORK_WENT, ""));
         assert!(
-            went(3, B, "").iter().all(|(f, _)| *f != ON),
+            went(&r, B, "").iter().all(|(f, _)| *f != ON),
             "it is on no branch"
         );
+        // Other work was there to land, and its branch went unseen.
+        r.kept.to_land = format!("wip {DONE}");
+        assert!(has(&went(&r, B, "wip"), TO_LAND, ""));
+        assert!(!has(&went(&r, DONE, "wip"), TO_LAND, ""), "the same work");
+        assert!(!has(&went(&r, B, ""), TO_LAND, ""));
+    }
+
+    /// Round 3 went on from A and finished, and round 4 only checks that.
+    #[test]
+    fn a_round_that_only_checks_has_the_work_it_checks() {
+        let next = "local-runs/1/R/4/upload-1.json";
+        let half = "local-runs/1/R/4/checkpoint-7.json";
+        for (from, without) in [(A, ""), ("", A), ("", "")] {
+            let known = !(from.is_empty() && without.is_empty());
+            let mut r = RunRecord {
+                goes_on_from: from.into(),
+                began_without: without.into(),
+                ..rec()
+            };
+            r.kept.open.push(DONE.into());
+            let sets = checks(&r, 4, DONE);
+            let item = sets.into_iter().map(|(f, v)| (f.to_string(), v));
+            r.kept.checks = Kept::from_item(&item.collect()).checks;
+            // Its claim, and the round is the run's.
+            r.round = 4;
+            r.goes_on_from = String::new();
+            r.began_without = String::new();
+            for newer in [next, half, DONE] {
+                let mut all = r.work_in(newer);
+                all.sort();
+                let mut want = vec![B, DONE];
+                want.extend(known.then_some(A));
+                want.sort();
+                assert_eq!(all, want, "{newer}");
+                let over = has(&after_landing(&r, newer), CHECKPOINT, "");
+                assert_eq!(over, known, "{newer}");
+                assert_eq!(has(&goes_on_from(&r, newer), OPEN, A), !known);
+                // Work it was begun without stays apart on its branch.
+                let begun = r.begun_from(newer);
+                assert!(begun.contains(&DONE) && !begun.contains(&B));
+                assert_eq!(begun.contains(&A), !from.is_empty());
+            }
+            assert_eq!(r.work_in("local-runs/1/R/5/upload-1.json"), [""; 0]);
+            // A round that codes took the number instead.
+            r.kept.checks = codes().1;
+            assert_eq!(r.work_in(next), [""; 0]);
+        }
     }
 
     /// The fields that name a machine's work are written in this file alone.
@@ -414,7 +529,7 @@ mod tests {
                 }
             }
         }
-        let fields = [CHECKPOINT, ON, TO_LAND, OPEN, NAMED];
+        let fields = [CHECKPOINT, ON, TO_LAND, OPEN, NAMED, CHECKS];
         let writes = |code: &str| {
             let flat: String = code.split_whitespace().collect();
             let set = |f: &str| {

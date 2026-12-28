@@ -4995,7 +4995,11 @@ fn a_machines_work_is_never_written_over_on_the_rounds_branch() {
             assert_eq!(r.holds(&wip, path).as_deref(), Some(half));
             let github = r.github();
             let pr = r.on_the_pull(&github, &branch);
-            r.git.lock().unwrap().refuses = fails.then_some("/git/refs");
+            let last = {
+                let mut g = r.git.lock().unwrap();
+                g.refuses = fails.then_some("/git/refs");
+                g.refs[&format!("heads/{wip}")].clone()
+            };
             if clean {
                 let now = chrono::Utc::now();
                 let kind = common::run_round::Kind::ReviewFix;
@@ -5013,6 +5017,9 @@ fn a_machines_work_is_never_written_over_on_the_rounds_branch() {
             let story = r.whole_story();
             let there = r.holds(&aside, path);
             assert_eq!(there.as_deref(), (!fails).then_some(half), "{story}");
+            // What the cloud wrote on top can be found by its commit.
+            let went = story.contains(&format!("`{wip}`, whose last commit was `{last}`"));
+            assert_eq!(went, fails, "{story}");
             assert_eq!(story.contains(&aside), !fails, "{story}");
             let named = r.row()["local_work_on"].to_string().contains(&wip);
             assert!(!named, "{story}");
@@ -5290,6 +5297,68 @@ fn a_whole_run_leaves_one_branch_and_nothing_open() {
     });
 }
 
+/// A fix whose machine checks the code that lands once more, after it had sent
+/// half of it. It lands from the round that checked, or in the cloud when the
+/// machine took that round and went away: with one branch either way.
+#[test]
+fn a_fix_that_is_checked_again_leaves_one_branch_and_nothing_open() {
+    use crate::passes::local_run::{check_there, land, tick};
+    let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+    for moved in [false, true] {
+        deep(move || async move {
+            let r = Replay::half_a_fix_was_sent(RoundKind::HumanReview, path, half).await;
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let more = format!("{NOTED}export const notes = true;\n");
+            let done = r.machine_uploads(2, &more, Some(all_passed()), None).await;
+            let t = r.tables();
+            let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
+            let ask = check_there::Ask {
+                commit: r.git.lock().unwrap().refs[&format!("heads/{branch}")].clone(),
+                description: "Shows the notes.".into(),
+                files: vec!["src/cart/summary.ts".into()],
+                device: "mbp".into(),
+            };
+            // As the landing asks, and ends.
+            t.delete_work(TEAM, ANA, &r.run).await.unwrap();
+            let offered = check_there::offer(&r.state, &t, &done, &rec, &ask).await;
+            assert_eq!(offered, Ok(()), "{}", r.whole_story());
+            let over = common::local_runs::landing::done();
+            t.release(TEAM, &r.run, "device:mbp", done.epoch, &over)
+                .await
+                .unwrap();
+            let landing = if moved {
+                let now = chrono::Utc::now().timestamp();
+                let kind = RoundKind::HumanReview;
+                let lease = t.claim_lease(TEAM, &r.run, "device:mbp", 3, kind, now, &[]);
+                let epoch = lease.await.unwrap().unwrap().epoch;
+                let before = r.aws.store.sent().len();
+                let moves = common::local_runs::TickMessage {
+                    round: 3,
+                    ..r.moves_at(epoch)
+                };
+                tick::run(&r.state, moves).await.unwrap();
+                let sent = r.aws.store.sent();
+                let first = sent.get(before).map(|b| serde_json::from_str(b));
+                let Some(Ok(WorkerMessage::LocalLand(m))) = first else {
+                    panic!("it wasn't landed\n{}", r.whole_story());
+                };
+                assert_eq!(m.upload_key, done.upload_key);
+                m
+            } else {
+                r.machine_uploads(3, &more, Some(all_passed()), None).await
+            };
+            land::run(&r.state, landing).await.unwrap();
+            let story = r.whole_story();
+            let summary = r.holds(&branch, "src/cart/summary.ts");
+            assert_eq!(summary.as_deref(), Some(more.as_str()), "{story}");
+            let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
+            assert_eq!(rec.kept.open(), [""; 0], "{story}");
+            assert_eq!(rec.checkpoint, "", "{story}");
+            assert_eq!(r.branches(), [branch], "{story}");
+        });
+    }
+}
+
 /// A person ends the run while the work of two rounds is kept: the older gets
 /// its branch then, and the run says that the newer is kept. Work whose copy
 /// is gone is on no branch, and the run says that too. When it is the pull
@@ -5310,13 +5379,23 @@ fn a_run_that_ends_says_where_its_machines_work_is() {
             let ended = [("status", text(status))];
             r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
             let epoch = r.row()["lease_epoch"].as_u64().unwrap();
-            for _ in 0..2 {
+            for step in 0..2 {
                 let mut tick = r.moves_at(epoch);
+                let fails = closed && step == 0;
                 if closed {
                     tick.tick = common::local_runs::Tick::PullClosed;
                 }
+                if fails {
+                    r.git.lock().unwrap().refuses_once = Some("/git/refs");
+                }
                 let ran = crate::passes::local_run::tick::run(&r.state, tick).await;
                 ran.unwrap();
+                if fails {
+                    // One piece got no branch, and the other did.
+                    let all = r.branches();
+                    let aside = all.iter().filter(|b| b.contains("-machine-")).count();
+                    assert_eq!(aside, 1, "{all:?}\n{}", r.whole_story());
+                }
             }
             let story = r.whole_story();
             let aside = format!("{branch}-machine-2");

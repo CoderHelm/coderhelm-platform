@@ -10,7 +10,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::{Extension, Json};
-use common::local_runs::store::{Tables, Work, Write};
+use common::local_runs::store::{RunRecord, Tables, Work, Write};
 use runner_api::enrol::{ConsentAnswer, EnrolStart, EnrolToken, Refresh};
 use runner_api::poll::{ClaudeInfo, PollRequest, RepoReadiness};
 use runner_api::progress::{Event, EventsPost, Summary};
@@ -441,6 +441,46 @@ async fn work_that_is_replaced_stays_open_until_newer_work_has_it() {
     let done = kept.iter().filter(|k| k.contains("/1/upload-")).count();
     assert_eq!((kept.len(), done), (2, 1), "{kept:?}");
     assert!(kept.contains(&earlier), "{kept:?}");
+}
+
+/// A round that only checks has the finished work it checks, and what that
+/// was begun from: what its machine sends takes the place of both. A claim to
+/// code ends that, also when the round has the same number.
+#[tokio::test]
+async fn what_a_round_that_only_checks_sends_has_the_work_it_checks() {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    use common::local_runs::sent;
+    let (f, state) = setup().await;
+    let (tok, _) = super::handed_tests::claimed(&f, &state, "RUN9").await;
+    let t = tables(&state);
+    let of = |name: &str| Tables::blob_key(TEAM, "RUN9", 0, name);
+    let (first, from) = (of("upload-1"), of("checkpoint-1"));
+    let asked = RunRecord {
+        goes_on_from: from.clone(),
+        ..Default::default()
+    };
+    let mut sets = sent::checks(&asked, 1, &first);
+    sets.push(("local_checkpoint", AttributeValue::S(from.clone())));
+    sets.push(sent::opened(&[&first, &from]));
+    t.set_run(TEAM, "RUN9", &sets).await.unwrap();
+    let good = commit("src/cart.ts", "export const total = 2;\n");
+    post_events(&state, &tok, "RUN9", 1, vec![diff_event(5, &good)]).await;
+    let (_, v) = upload(&state, &tok, "RUN9", 1, good, None).await;
+    assert_eq!(v["verdict"], "accepted", "{v}");
+    let rec = t.run_local(TEAM, "RUN9").await.unwrap().unwrap();
+    let [done] = rec.kept.open() else {
+        panic!("{:?}", rec.kept.open());
+    };
+    assert!(done.contains("/1/upload-"), "{done}");
+    let claims = |checks| Work {
+        checks,
+        ..Default::default()
+    };
+    for checks in [true, false] {
+        let starts = super::goes_on::at_claim(&t, &claims(checks), &rec).await;
+        let ends = starts.unwrap().contains(&sent::codes());
+        assert_eq!(ends, !checks);
+    }
 }
 
 #[tokio::test]

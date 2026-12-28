@@ -1275,7 +1275,7 @@ async fn land(
                 && same_there(&github, (&owner, &repo, &pr_branch), &sha, &changed).await;
             if !there {
                 hold.still_here(t, m).await?;
-                let has = [m.upload_key.as_str(), rec.goes_on_from.as_str()];
+                let has = rec.begun_from(&m.upload_key);
                 crate::passes::round::make_room(&pr, &wip, &has).await?;
                 let on = (owner.as_str(), repo.as_str(), wip.as_str());
                 put_on_branch(&github, on, &sha, Earlier::All, &changed).await?;

@@ -145,6 +145,9 @@ pub(crate) async fn offer(
         description: ask.description.clone(),
     });
     t.put_blob(&key(round, FIRST), m).await?;
+    // Before anyone can take the round: what it has, nobody says later.
+    let has = sent::checks(rec, round, &m.upload_key);
+    t.set_run(team, run_id, &has).await?;
     // What a fix round goes on from in the cloud.
     for name in ["message", "parts"] {
         if let Some(v) = t.blob::<serde_json::Value>(&key(m.round, name)).await? {

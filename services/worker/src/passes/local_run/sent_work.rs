@@ -111,7 +111,7 @@ async fn was_put(
         let ends = with_its_round(rec, key);
         t.work_ends(team, &rec.run_id, &ends, &put.aside).await?;
     }
-    let sets = sent::went(rec.round, key, &put.on);
+    let sets = sent::went(rec, key, &put.on);
     t.set_run(team, &rec.run_id, &sets).await
 }
 
@@ -480,8 +480,7 @@ pub(crate) async fn taken_up(state: &WorkerState, team: &str, run_id: &str, wip:
         if key.is_empty() || rec.kept.to_land(wip) != Some(key) {
             return Ok(());
         }
-        t.set_run(team, run_id, &sent::went(rec.round, key, ""))
-            .await
+        t.set_run(team, run_id, &sent::went(&rec, key, "")).await
     };
     let taken: Result<(), String> = taken.await;
     if let Err(e) = taken {
@@ -508,29 +507,34 @@ pub(crate) async fn is_in_the_way(pr: &Pr<'_>, wip: &str, has: &[&str]) -> Resul
 
 /// The round's work branch `wip` is about to be deleted. What a machine sent
 /// that is on it gets a branch of its own, and the run names it. When GitHub
-/// doesn't make one, in three tries, the work is still kept as it was sent.
+/// doesn't make one, in three tries, the work is still kept as it was sent:
+/// then the last commit of `wip` is returned, when there is one.
 /// `Err`: that isn't so, and `wip` has to stay.
-pub(crate) async fn before_it_goes(pr: &Pr<'_>, wip: &str) -> Result<(), String> {
+pub(crate) async fn before_it_goes(pr: &Pr<'_>, wip: &str) -> Result<String, String> {
+    let none = Ok(String::new());
     let (t, Some(rec)) = read(pr).await? else {
-        return Ok(());
+        return none;
     };
     let Some(key) = rec.kept.on(wip).filter(|k| !rec.kept.is_named(k)) else {
-        return Ok(());
+        return none;
     };
     let mut put = put_aside(pr, &t, &rec, wip, key).await;
     for secs in land::TRY_AGAIN_SECS {
         if put.is_ok() {
-            return Ok(());
+            return none;
         }
         tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
         put = put_aside(pr, &t, &rec, wip, key).await;
     }
     let Err(e) = put else {
-        return Ok(());
+        return none;
     };
     warn!(run_id = pr.run.1, error = %e, "Local runs: a machine's work wasn't put aside");
     match t.blob::<land::Accepted>(key).await? {
-        Some(_) => Ok(()),
+        Some(_) => {
+            let last = pr.github.get_ref(pr.owner, pr.repo, wip).await;
+            Ok(last.unwrap_or_default())
+        }
         None => Err(e),
     }
 }
@@ -562,16 +566,22 @@ async fn put_aside(
 }
 
 /// `wip` is gone. Work that was on it and got no branch is the next round's to
-/// go on from, or gets a branch later ([`others_aside`]).
-pub(crate) async fn it_went(pr: &Pr<'_>, wip: &str) -> Result<(), String> {
+/// go on from, or gets a branch later ([`others_aside`]). `last`: the commit
+/// that `wip` ended at then ([`before_it_goes`]).
+pub(crate) async fn it_went(pr: &Pr<'_>, wip: &str, last: &str) -> Result<(), String> {
     let (t, Some(rec)) = read(pr).await? else {
         return Ok(());
     };
     let (team, run_id) = pr.run;
     t.set_run(team, run_id, &sent::left(&rec, wip)).await?;
     if rec.kept.on(wip).is_some_and(|k| !rec.kept.is_named(k)) {
-        let line = "The machine's work of an unfinished round isn't on a branch yet. CoderHelm keeps it for the next round.";
-        crate::passes::add_progress_note(pr.state, team, run_id, line).await;
+        let mut line = "The machine's work of an unfinished round isn't on a branch yet. CoderHelm keeps it for the next round.".to_string();
+        if !last.is_empty() {
+            line.push_str(&format!(
+                " Anything the cloud wrote after it went with the branch `{wip}`, whose last commit was `{last}`."
+            ));
+        }
+        crate::passes::add_progress_note(pr.state, team, run_id, &line).await;
     }
     Ok(())
 }
@@ -648,22 +658,9 @@ async fn beside_the_run(
                 true => "the pull request is closed",
                 false => "newer work took its place",
             };
-            let put = put(state, &t, team, &rec, key, Some(why)).await?;
-            if put.missing {
-                let line = format!(
-                    "CoderHelm doesn't have the machine's work of round {} any more, so it is on no branch.",
-                    its_round(&rec, key)
-                );
-                crate::passes::add_progress_note(state, team, run_id, &line).await;
-            }
-            if !put.aside.is_empty() {
-                for line in &put.said {
-                    crate::passes::add_progress_note(state, team, run_id, line).await;
-                }
-            }
-            if !put.kept {
-                let ends = with_its_round(&rec, key);
-                t.work_ends(team, run_id, &ends, &put.aside).await?;
+            // One that can't be put now keeps no other from its branch.
+            if let Err(e) = one_aside(state, &t, team, &rec, key, why).await {
+                warn!(run_id, key, error = %e, "Local runs: earlier work of a machine waits for a branch");
             }
         }
         Ok(())
@@ -680,6 +677,35 @@ async fn beside_the_run(
             "Local runs: earlier work of a machine took too long to put"
         ),
     }
+}
+
+async fn one_aside(
+    state: &WorkerState,
+    t: &Tables,
+    team: &str,
+    rec: &RunRecord,
+    key: &str,
+    why: &str,
+) -> Result<(), String> {
+    let run_id = rec.run_id.as_str();
+    let put = put(state, t, team, rec, key, Some(why)).await?;
+    if put.missing {
+        let line = format!(
+            "CoderHelm doesn't have the machine's work of round {} any more, so it is on no branch.",
+            its_round(rec, key)
+        );
+        crate::passes::add_progress_note(state, team, run_id, &line).await;
+    }
+    if !put.aside.is_empty() {
+        for line in &put.said {
+            crate::passes::add_progress_note(state, team, run_id, line).await;
+        }
+    }
+    if put.kept {
+        return Ok(());
+    }
+    let ends = with_its_round(rec, key);
+    t.work_ends(team, run_id, &ends, &put.aside).await
 }
 
 /// The round that sent the work at `key`.

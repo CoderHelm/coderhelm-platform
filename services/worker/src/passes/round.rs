@@ -595,7 +595,7 @@ async fn goes(pr: &Pr<'_>, wip: &str) -> Result<(), String> {
     if wip.is_empty() || wip == pr.branch {
         return Ok(());
     }
-    sent_work::before_it_goes(pr, wip).await?;
+    let last = sent_work::before_it_goes(pr, wip).await?;
     if let Err(e) = pr.github.delete_branch(pr.owner, pr.repo, wip).await {
         // It may never have been there, or somebody deleted it.
         let there = pr.github.ref_exists(pr.owner, pr.repo, wip).await;
@@ -603,7 +603,7 @@ async fn goes(pr: &Pr<'_>, wip: &str) -> Result<(), String> {
             return Err(e.to_string());
         }
     }
-    sent_work::it_went(pr, wip).await
+    sent_work::it_went(pr, wip, &last).await
 }
 
 /// How the errors of [`make_room`] start.
