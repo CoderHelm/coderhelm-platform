@@ -59,6 +59,7 @@ fn merge_call() -> &'static str {
 fn gate(head: &str, ci: CheckSummary) -> GateView {
     GateView {
         draft: false,
+        by_app: false,
         require_human: false,
         bot_verdict: Some("APPROVE".into()),
         bot_holding: vec![],

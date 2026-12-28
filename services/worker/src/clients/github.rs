@@ -5846,10 +5846,12 @@ impl GitHubClient {
         }
     }
 
-    /// The customer details guard holds every merge CoderHelm makes, the
-    /// armed auto-merge, a merge queue entry and any other: a failing or
-    /// running guard on the head, or none yet on a public repository, and
-    /// nothing is merged or queued. A failed read is an error, never a merge.
+    /// What holds every merge CoderHelm makes, the armed auto-merge, a merge
+    /// queue entry and any other. First, a pull request an app opened that no
+    /// person has approved (`review_actions::person_refusal`). Then the
+    /// customer details guard: a failing or running guard on the head, or
+    /// none yet on a public repository. A failed read is an error, never a
+    /// merge.
     async fn guard_refusal(
         &self,
         owner: &str,
@@ -5857,6 +5859,11 @@ impl GitHubClient {
         pr: &serde_json::Value,
         sha: &str,
     ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(why) =
+            crate::passes::review_actions::person_refusal(self, owner, repo, pr, sha).await?
+        {
+            return Ok(Some(why));
+        }
         let public = pr["base"]["repo"]["private"].as_bool() == Some(false);
         let guarded = public && self.customer_guard_checks(owner).await?;
         let runs = self.customer_guard_runs(owner, repo, sha).await?;

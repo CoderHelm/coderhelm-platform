@@ -202,10 +202,9 @@ pub const DEFAULTS_VERSION: u64 = 2;
 /// Settings whose value follows CoderHelm's current default until someone
 /// chooses one: (field, the default before choices were recorded, now).
 ///
-/// - `auto_merge`: CoderHelm merges once the repo's own rules are met (the
-///   approvals the branch requires and every check green); it never
-///   bypasses branch protection, and waits for a person where the repo
-///   needs one (`worker::passes::await_merge`).
+/// - `auto_merge`: CoderHelm merges once a person approved, every check is
+///   green and the repo's own rules are met. Its own pull requests never
+///   merge without a person's approval (`worker::passes::await_merge`).
 /// - `reminders_enabled`: reminders post only to a chat channel connected
 ///   for the repo; with none, nothing is sent.
 /// - `retarget_stacked`: when a person's pull request merges, the open pull

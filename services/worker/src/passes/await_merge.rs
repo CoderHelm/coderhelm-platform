@@ -1,8 +1,9 @@
 //! Armed auto-merge gate. Merges a PR only once BOTH keys are present —
 //! CoderHelm's own latest verdict for this head is APPROVE (verified here, not
 //! assumed, and withdrawn when that review is dismissed) and a person approved
-//! (when the repo requires it: on CoderHelm's own PRs, exactly when the
-//! branch's rules need one, `needs_person`) — AND every CI
+//! (on CoderHelm's own PRs always, whatever the settings and the branch's
+//! rules say; on people's when the repo asks for it, `needs_person`) — AND
+//! every CI
 //! check is green. If the repo configures an (operator-set, never hardcoded)
 //! deploy label, it is added once per commit after both keys are in and the
 //! gate waits for that deploy's CI. It NEVER merges on failing, still-running
@@ -281,6 +282,8 @@ impl Mark {
 #[derive(Debug, Clone)]
 pub(crate) struct GateView {
     pub draft: bool,
+    /// CoderHelm's own pull request, or another app's.
+    pub by_app: bool,
     pub require_human: bool,
     /// CoderHelm's own latest verdict recorded for this head.
     pub bot_verdict: Option<String>,
@@ -374,34 +377,29 @@ pub(crate) fn review_rules(
 
 /// Pure: whether the merge waits for a person's approval.
 ///
+/// - CoderHelm's own pull request, and any other app's (`by_app`): always.
+///   No setting and no branch without rules lets code that no person wrote
+///   merge without a person having approved it.
 /// - A person's pull request: when the repo's setting asks for one
-///   (`require_human_approval`), or the branch's rules require reviews.
-/// - CoderHelm's own pull request: exactly when the repo's own rules need
-///   one: GitHub reports required reviews (`reviewDecision` is set), or it
-///   couldn't be read (never guessed as "not required"), or a person asked
-///   for changes. Otherwise it merges on its own approval and green checks,
-///   as the branch's rules allow; GitHub's merge refuses anything they don't.
+///   (`require_human_approval`, on unless a person turned it off), when the
+///   branch's rules require reviews, or when they couldn't be read (never
+///   guessed as "not required").
 pub(crate) fn needs_person(
     setting: bool,
-    own: bool,
+    by_app: bool,
     review_decision: Option<&str>,
     decision_read: bool,
-    changes_requested: bool,
 ) -> bool {
-    let repo_requires = review_decision.is_some() || !decision_read || changes_requested;
-    if own {
-        repo_requires
-    } else {
-        setting || review_decision.is_some()
-    }
+    by_app || setting || review_decision.is_some() || !decision_read
 }
 
 /// Pure: the person key. Nobody's standing request for changes, and either
 /// a person approved this very commit, or a person's approval of an earlier
 /// commit still counts: GitHub's own required-review rule keeps it
 /// (`reviewDecision` is `APPROVED`), or every commit since only brought the
-/// base in. GitHub saying reviews are still required, or changes requested,
-/// is never outvoted.
+/// base in. On an app's pull request only the second counts: commits it
+/// pushed after the approval are code no person has seen. GitHub saying
+/// reviews are still required, or changes requested, is never outvoted.
 pub(crate) fn person_key(v: &GateView) -> bool {
     let a = &v.approvals;
     if !a.blocking_by.is_empty() {
@@ -409,7 +407,7 @@ pub(crate) fn person_key(v: &GateView) -> bool {
     }
     match v.review_decision.as_deref() {
         Some("REVIEW_REQUIRED") | Some("CHANGES_REQUESTED") => false,
-        Some("APPROVED") => !a.approved_by.is_empty(),
+        Some("APPROVED") if !v.by_app => !a.approved_by.is_empty(),
         _ => {
             !a.approved_at_head.is_empty()
                 || (!a.approved_by.is_empty() && v.earlier_approval_holds)
@@ -1763,6 +1761,7 @@ async fn evaluate(
         }
     }
     let approvals = fetch_approvals(github, owner, repo, msg.pr_number, &msg.head_sha).await?;
+    let by_app = msg.self_authored || super::review_actions::by_app(&pr["user"]);
     // GitHub's own required-review rule decides whether an approval of an
     // earlier commit still counts; unreadable, the gate's own rule does.
     let (review_decision, decision_read) = match github
@@ -1776,8 +1775,16 @@ async fn evaluate(
         }
     };
     let earlier_approval_holds = approvals.approved_at_head.is_empty()
-        && review_decision.is_none()
-        && earlier_approval_holds(github, msg, &approvals).await;
+        && (by_app || review_decision.is_none())
+        && super::review_actions::earlier_approval_holds(
+            github,
+            owner,
+            repo,
+            &msg.base_branch,
+            &msg.head_sha,
+            &approvals,
+        )
+        .await;
     let requested: Vec<String> = pr["requested_reviewers"]
         .as_array()
         .map(|a| {
@@ -1788,12 +1795,12 @@ async fn evaluate(
         .unwrap_or_default();
     let mut view = GateView {
         draft: pr["draft"].as_bool().unwrap_or(false),
+        by_app,
         require_human: needs_person(
             cfg.require_human_approval,
-            msg.self_authored,
+            by_app,
             review_decision.as_deref(),
             decision_read,
-            !approvals.blocking_by.is_empty(),
         ),
         bot_verdict,
         bot_holding,
@@ -3118,32 +3125,6 @@ async fn claim_conflict_round(state: &WorkerState, msg: &AwaitMergeMessage) -> b
         .is_ok()
 }
 
-/// Whether a person's approval of an earlier commit still covers the PR:
-/// every commit since only brought the base in, so the PR's own change is
-/// the one they approved (the reviewer's comparison). Read only when GitHub
-/// has no required-review rule to say.
-async fn earlier_approval_holds(
-    github: &GitHubClient,
-    msg: &AwaitMergeMessage,
-    approvals: &Approvals,
-) -> bool {
-    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
-    let Ok(now) = github
-        .get_diff(owner, repo, &msg.base_branch, &msg.head_sha)
-        .await
-    else {
-        return false;
-    };
-    for (_, commit) in approvals.approved_on.iter().take(3) {
-        if let Ok(then) = github.get_diff(owner, repo, &msg.base_branch, commit).await {
-            if super::review_scope::same_own_change(&then, &now) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Why GitHub holds a merge with green checks: the branch's rules, whether
 /// CoderHelm pushed the head (its recorded base merge, or a commit its app
 /// made) and the approvals on it (`common::own_push::blocked`).
@@ -3214,6 +3195,7 @@ async fn declined_blocked_line(
     let bot = bot_verdict_at_head(state, msg).await.ok().flatten();
     let v = GateView {
         draft: false,
+        by_app: false,
         require_human: false,
         bot_verdict: bot.map(|b| b.verdict),
         bot_holding: vec![],
@@ -4143,6 +4125,7 @@ mod ci_tests {
     fn view() -> GateView {
         GateView {
             draft: false,
+            by_app: false,
             require_human: true,
             bot_verdict: Some("APPROVE".into()),
             bot_holding: vec![],
@@ -4260,9 +4243,8 @@ mod ci_tests {
             .lines
             .iter()
             .any(|(m, l)| *m == Mark::Waiting && l.contains("on an earlier commit")));
-        // A repo that turned off requiring a person merges on CoderHelm's
-        // approval and green CI alone; so does CoderHelm's own PR where the
-        // branch requires no review (`needs_person`).
+        // A repo that turned off requiring a person merges people's pull
+        // requests on CoderHelm's approval and green CI alone.
         let mut no_human = view();
         no_human.require_human = false;
         no_human.approvals = Approvals::default();
@@ -4273,27 +4255,28 @@ mod ci_tests {
     }
 
     #[test]
-    fn own_pull_requests_wait_for_a_person_only_when_the_repo_needs_one() {
-        // Own PR, branch requires no review, nobody asked for changes: no wait.
-        assert!(!needs_person(true, true, None, true, false));
-        // The branch requires reviews (any decision GitHub reports): wait.
-        for d in ["REVIEW_REQUIRED", "APPROVED", "CHANGES_REQUESTED"] {
-            assert!(needs_person(false, true, Some(d), true, false), "{d}");
+    fn an_apps_pull_request_always_waits_for_a_person() {
+        // No setting, no branch without rules and no read lets it through.
+        for setting in [false, true] {
+            for d in [
+                None,
+                Some("REVIEW_REQUIRED"),
+                Some("APPROVED"),
+                Some("CHANGES_REQUESTED"),
+            ] {
+                for read in [false, true] {
+                    assert!(
+                        needs_person(setting, true, d, read),
+                        "{setting} {d:?} {read}"
+                    );
+                }
+            }
         }
-        // Unreadable is never taken as "not required".
-        assert!(needs_person(false, true, None, false, false));
-        // A person's standing request for changes always holds.
-        assert!(needs_person(false, true, None, true, true));
-        // A person's PR keeps the repo's setting.
-        assert!(needs_person(true, false, None, true, false));
-        assert!(!needs_person(false, false, None, true, false));
-        assert!(needs_person(
-            false,
-            false,
-            Some("REVIEW_REQUIRED"),
-            true,
-            false
-        ));
+        // A person's PR keeps the repo's setting, and the branch's rules.
+        assert!(needs_person(true, false, None, true));
+        assert!(!needs_person(false, false, None, true));
+        assert!(needs_person(false, false, Some("REVIEW_REQUIRED"), true));
+        assert!(needs_person(false, false, None, false));
     }
 
     #[test]

@@ -89,6 +89,7 @@ fn checks(scanner: (&str, Option<&str>)) -> Vec<Value> {
 fn view(bot: Option<&str>, dismissed: bool, ci: Option<Vec<Value>>) -> GateView {
     GateView {
         draft: false,
+        by_app: false,
         require_human: false,
         bot_verdict: bot.map(str::to_string),
         bot_holding: vec![],

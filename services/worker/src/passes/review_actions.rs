@@ -5,10 +5,12 @@
 //! The safety model:
 //!   - `auto_merge` only runs on a bot APPROVE verdict, and never past the
 //!     repo's own rules: required reviews and every check.
-//!   - `require_human_approval` (default TRUE) is a two-key rule for people's
-//!     pull requests: a human must also have approved. CoderHelm's own pull
-//!     requests wait for a person exactly when the branch's rules require a
-//!     review (`await_merge::needs_person`).
+//!   - A pull request CoderHelm or another app opened merges only once a
+//!     person approved it. No setting and no branch without rules changes
+//!     that (`await_merge::needs_person`), and the merge call itself reads
+//!     the approval again (`person_refusal`).
+//!   - `require_human_approval` (default TRUE) asks the same of people's
+//!     pull requests.
 //!   - the merge is SHA-guarded — GitHub 409s (→ no-op) if a commit landed after
 //!     the review, so unreviewed code can never be merged.
 //!   - after a merge, the health guard watches CI on the base branch (and, when
@@ -297,6 +299,11 @@ pub fn approval_state(reviews: &serde_json::Value, head_sha: &str) -> Approvals 
             }
             continue;
         }
+        // Another app's approval is no person's; its objection still counts.
+        if state == "APPROVED" && by_app(&r["user"]) {
+            latest.remove(login);
+            continue;
+        }
         if matches!(state, "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED") {
             latest.insert(
                 login.to_string(),
@@ -344,6 +351,74 @@ pub(crate) async fn fetch_approvals(
 ) -> Result<Approvals, Box<dyn std::error::Error + Send + Sync>> {
     let reviews = github.list_pr_reviews(owner, repo, pr).await?;
     Ok(approval_state(&reviews, head_sha))
+}
+
+/// Whether a pull request's or review's `user` is an app, not a person.
+pub fn by_app(user: &serde_json::Value) -> bool {
+    let login = user["login"].as_str().unwrap_or("").to_ascii_lowercase();
+    user["type"].as_str() == Some("Bot") || login.ends_with("[bot]") || login.contains("coderhelm")
+}
+
+/// Every commit since a person's approval only brought the base in: the
+/// change is the one they approved.
+pub(crate) async fn earlier_approval_holds(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    base: &str,
+    head_sha: &str,
+    approvals: &Approvals,
+) -> bool {
+    let Ok(now) = github.get_diff(owner, repo, base, head_sha).await else {
+        return false;
+    };
+    for (_, commit) in approvals.approved_on.iter().take(3) {
+        if let Ok(then) = github.get_diff(owner, repo, base, commit).await {
+            if super::review_scope::same_own_change(&then, &now) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// What a merge of a pull request no person wrote says when no person has
+/// approved it.
+pub const NO_PERSON: &str =
+    "No person has approved this change yet. CoderHelm never merges its own pull request, or \
+     another app's, without a person's approval.";
+
+/// The last look before GitHub is asked to merge or queue a pull request:
+/// why it may not, when an app opened it and no person approved this change
+/// as it is. Reads the reviews again and trusts no caller: no setting, gate
+/// or branch without rules gets past it. An unreadable list is an error.
+pub(crate) async fn person_refusal(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    pr: &serde_json::Value,
+    head_sha: &str,
+) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+    // An author GitHub doesn't name is never taken for a person.
+    if !by_app(&pr["user"]) && pr["user"]["login"].as_str().is_some_and(|l| !l.is_empty()) {
+        return Ok(None);
+    }
+    let number = pr["number"]
+        .as_u64()
+        .ok_or("the pull request has no number")?;
+    let a = fetch_approvals(github, owner, repo, number, head_sha).await?;
+    if a.human_key_at_head() {
+        return Ok(None);
+    }
+    let base = pr["base"]["ref"].as_str().unwrap_or("");
+    if a.blocking_by.is_empty()
+        && !a.approved_by.is_empty()
+        && !base.is_empty()
+        && earlier_approval_holds(github, owner, repo, base, head_sha, &a).await
+    {
+        return Ok(None);
+    }
+    Ok(Some(NO_PERSON.to_string()))
 }
 
 /// On an APPROVE verdict, ARM the async auto-merge gate (if the repo enabled it).
