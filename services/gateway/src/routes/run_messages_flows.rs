@@ -220,7 +220,11 @@ async fn a_finished_run_with_its_pull_request_open_starts_a_round_on_it() {
             );
             assert!(m.review_body.contains(SAID), "{}", m.review_body);
             let kept = &w.messages(RUN).await[0];
-            assert_eq!(m.asked, [kept.id.clone()], "the round says when it is done");
+            assert_eq!(
+                m.asked,
+                std::slice::from_ref(&kept.id),
+                "the round says when it is done"
+            );
         }
         other => panic!("not a feedback round: {other:?}"),
     }

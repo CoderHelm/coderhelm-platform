@@ -8,9 +8,6 @@ use std::collections::{BTreeMap, HashMap};
 use base64::Engine;
 use serde_json::{json, Value};
 
-/// The commit the default branch starts on.
-pub(crate) const BASE: &str = "1111111111111111111111111111111111111111";
-
 pub(crate) const FILES: &[(&str, &str)] = &[
     (
         "src/cart/summary.ts",
@@ -54,6 +51,9 @@ pub(crate) struct Git {
     name: &'static str,
     /// The ticket's second repository, when it has one.
     pub mail: Option<Box<Git>>,
+    /// The commit the default branch starts on: its own id in every
+    /// stand-in, as the client keeps what it read by id ([`Git::sha`]).
+    base: String,
     commits: HashMap<String, Commit>,
     trees: HashMap<String, Files>,
     blobs: HashMap<String, Vec<u8>>,
@@ -99,6 +99,7 @@ impl Git {
             name,
             nth: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             mail: None,
+            base: String::new(),
             commits: HashMap::new(),
             trees: HashMap::new(),
             blobs: HashMap::new(),
@@ -116,6 +117,8 @@ impl Git {
             at_commit: None,
             published: BTreeMap::new(),
         };
+        g.base = format!("1111111{:09x}{:024x}", g.nth, 0);
+        let base = g.base.clone();
         let mut files = Files::new();
         for (p, t) in FILES {
             let sha = g.blob(t.as_bytes().to_vec());
@@ -123,7 +126,7 @@ impl Git {
         }
         let tree = g.tree(files);
         g.commits.insert(
-            BASE.into(),
+            base.clone(),
             Commit {
                 tree,
                 parents: vec![],
@@ -132,7 +135,7 @@ impl Git {
                 committer: json!({"name": "Devon Li", "date": "2030-01-01T00:00:00Z"}),
             },
         );
-        g.refs.insert("heads/main".into(), BASE.into());
+        g.refs.insert("heads/main".into(), base);
         g
     }
 
@@ -723,6 +726,18 @@ impl Git {
                     json!({"path": file, "type": "file", "encoding": "base64", "size": b.len(), "sha": sha, "content": b64(b)}),
                 ))
             }
+            ("PUT", ["contents", file @ ..]) => {
+                let file = urlencoding::decode(&file.join("/")).ok()?.to_string();
+                let name = format!("heads/{}", s("branch"));
+                let at = self.refs.get(&name)?.clone();
+                let mut files = self.files(&at).cloned().unwrap_or_default();
+                let text = base64::engine::general_purpose::STANDARD.decode(s("content"));
+                let blob = self.blob(text.ok()?);
+                files.insert(file, (crate::clients::git_mode::FILE.into(), blob));
+                let sha = self.commit_files(files, vec![at], &s("message"), "coderhelm[bot]");
+                self.refs.insert(name, sha.clone());
+                Some((200, json!({"content": {}, "commit": {"sha": sha}})))
+            }
             ("POST", ["merges"]) => {
                 // Only what a branch has is merged.
                 if !self.refs.contains_key(&format!("heads/{}", s("head")))
@@ -835,10 +850,10 @@ impl Git {
             }
             ("GET", ["pulls", "1", "files"]) => {
                 let head = self.head();
-                Some((200, json!(self.changed(BASE, &head))))
+                Some((200, json!(self.changed(&self.base, &head))))
             }
             ("GET", ["pulls", "1", "commits"]) => {
-                let of = self.between(BASE, &self.head());
+                let of = self.between(&self.base, &self.head());
                 Some((
                     200,
                     json!(of.iter().map(|c| self.commit_json(c)).collect::<Vec<_>>()),

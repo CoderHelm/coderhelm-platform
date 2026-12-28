@@ -5282,8 +5282,15 @@
             ],
             "type": "string"
           },
+          "coded": {
+            "description": "A coder finished its work with it, and that work was taken. A round\nthat only got it says nothing here.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
           "done_at": {
-            "description": "When the work it was given to was in a pull request (RFC 3339).",
+            "description": "When the work done with it was in a pull request (RFC 3339).",
             "examples": [
               "2026-12-18T15:40:00Z"
             ],
@@ -5346,7 +5353,7 @@
             "type": "string"
           },
           "source": {
-            "description": "`page`, `cli`, `mcp`, `api`, `pr_comment`, `ticket` or `voyage`.",
+            "description": "`page`, `cli`, `mcp`, `api`, `pr_comment`, `pr_review`, `ticket` or\n`voyage`.",
             "examples": [
               "page"
             ],

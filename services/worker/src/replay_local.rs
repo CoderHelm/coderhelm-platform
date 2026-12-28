@@ -7326,10 +7326,37 @@ impl Replay {
         round.asked = vec![m.id];
         crate::passes::feedback::run(&r.state, round).await.unwrap();
         assert!(r.messages()[1].done_at.is_empty(), "{}", r.story());
-        r.machine_sends(2, SHORTER, Some(all_passed())).await;
+        // The first round is Ana's own commit: the second adds to it.
+        let more = format!("{NOTED}export const NO_NOTE = \"\";\n");
+        r.machine_sends(2, &more, Some(all_passed())).await;
         assert!(!r.messages()[1].done_at.is_empty(), "{}", r.whole_story());
         r.waits_for_ci().await;
         r
+    }
+
+    /// CI ended on the pull request's head, and GitHub said so.
+    async fn ci_ended(&self, conclusion: &'static str) {
+        use aws_sdk_dynamodb::types::AttributeValue;
+        let head = {
+            let mut g = self.git.lock().unwrap();
+            g.ci = Some(conclusion);
+            g.head()
+        };
+        let kind = match conclusion {
+            "success" => "ci_passed",
+            _ => "ci_failed",
+        };
+        let said = json!({"head_sha": head, "workflow_name": "tests",
+            "conclusion": conclusion, "check_names": ["tests"]});
+        let events = &self.state.config.events_table_name;
+        let sk = format!("EVENT#20300101T000100.000Z#{kind}");
+        common::run_events::put(&self.state.dynamo, events, TEAM, &self.run, &sk)
+            .item("event_type", text(kind))
+            .item("payload", text(&said.to_string()))
+            .item("processed", AttributeValue::Bool(false))
+            .send()
+            .await
+            .unwrap();
     }
 
     /// Nothing of its last round is left, and its pull request is checked.
@@ -7387,7 +7414,7 @@ fn a_message_on_the_pull_request_counts_in_the_clouds_rounds() {
                 ("local_trust", text("")),
             ];
             r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
-            r.git.lock().unwrap().ci = Some(ci);
+            r.ci_ended(ci).await;
             let from = r.called();
             r.taken = r.aws.store.sent().len();
             let WorkerMessage::Resume(resume) = r.resume() else {
@@ -7422,41 +7449,32 @@ fn a_message_nobody_coded_yet_is_coded_by_the_next_step() {
             let summary = "src/cart/summary.ts";
             let made = (summary, NOTED);
             let said = "Show the gift note";
-            let mut git = r.git.lock().unwrap();
-            git.coderhelm_writes(&branch, made, said);
-            drop(git);
+            {
+                let mut git = r.git.lock().unwrap();
+                git.coderhelm_writes(&branch, made, said);
+            }
             let usage = crate::models::TokenUsage::default();
-            let (run, next) = (r.run.clone(), ulid::Ulid::new().to_string());
-            crate::passes::save_checkpoint(&r.state, TEAM, &run, "implement", &branch, 0, &usage)
-                .await;
+            let run = r.run.clone();
             r.ready_machine().await;
             // The run as that step or machine left it.
             let mut word = wrote("Show it in italics");
             word.picked_at = "2026-12-27T14:00:00Z".into();
             word.picked_by = by.into();
             let words = serde_json::to_string(&[word]).unwrap();
-            r.aws.store.put(
-                "runs",
-                &[
-                    ("team_id", json!(TEAM)),
-                    ("run_id", json!(next)),
-                    ("ticket_id", json!("SHOP-42")),
-                    ("status", json!("running")),
-                    ("steer", json!(words)),
-                    ("steer_v", json!(1)),
-                    ("plan_on_branch", json!(branch)),
-                ],
-            );
-            crate::passes::save_checkpoint(&r.state, TEAM, &next, left, &branch, 0, &usage).await;
+            let one = aws_sdk_dynamodb::types::AttributeValue::N("1".into());
+            let sets = [
+                ("status", text("running")),
+                ("steer", text(&words)),
+                ("steer_v", one),
+                ("plan_on_branch", text(&branch)),
+            ];
+            r.tables().set_run(TEAM, &run, &sets).await.unwrap();
+            crate::passes::save_checkpoint(&r.state, TEAM, &run, left, &branch, 0, &usage).await;
             let from = r.called();
-            r.retries_in("failed", |m| {
-                m.new_run_id = Some(next.clone());
-                m.continuation_run_id = Some(next.clone());
-                m.model_retries = 1;
-                m.assignee_id = Some(ANA.into());
-            })
-            .await;
-            r.run = next;
+            let mut goes_on = r.ticket(Some(ANA));
+            goes_on.continuation_run_id = Some(run);
+            goes_on.model_retries = 1;
+            r.step(goes_on).await;
             assert!(r.brief(1).await.is_none(), "{by}: {}", r.whole_story());
             let asked = r.coder_asked(from).join("\n");
             assert!(asked.contains("Show it in italics"), "{by}: {}", r.story());
@@ -7524,10 +7542,11 @@ fn a_message_that_changes_the_plan_keeps_the_code_when_planning_stops() {
         let mut r = Replay::waits_for_a_yes().await;
         r.says_yes().await;
         let branch = r.branches().first().cloned().expect("a branch");
-        let mut git = r.git.lock().unwrap();
-        let made = ("src/cart/summary.ts", NOTED);
-        git.coderhelm_writes(&branch, made, "Show the gift note");
-        drop(git);
+        {
+            let mut git = r.git.lock().unwrap();
+            let made = ("src/cart/summary.ts", NOTED);
+            git.coderhelm_writes(&branch, made, "Show the gift note");
+        }
         let usage = crate::models::TokenUsage::default();
         let (at_code, started) = (at(&r, &branch), "implement_started");
         crate::passes::save_checkpoint(&r.state, TEAM, &r.run, started, &branch, 0, &usage).await;

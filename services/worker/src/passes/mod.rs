@@ -6453,8 +6453,14 @@ false,
                                 &format!("The fix for PR #{pr_number} didn't land ({why}); its work is kept on `{fix_wip}`"),
                             )
                             .await;
-                        } else if result.is_some() {
-                            // On the pull request: only now were they followed.
+                        }
+                        // On the pull request, or nothing had to change: only
+                        // now were they followed. A round whose files never
+                        // got there followed nothing.
+                        let followed = result
+                            .as_ref()
+                            .is_some_and(|r| landed.followed(!r.files_modified.is_empty()));
+                        if followed {
                             words::coded(state, &msg.team_id, run_id).await;
                             words::done(state, &msg.team_id, run_id, pr_number).await;
                         }
