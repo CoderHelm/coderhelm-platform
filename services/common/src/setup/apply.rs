@@ -232,7 +232,11 @@ pub async fn apply_repo(
         now: now.clone(),
     };
     let items = doc.items.clone();
-    for item in &items {
+    // Auto-merge and a person's approval hold each other back (merging
+    // unreviewed takes its own yes): one refused before the other changed is
+    // tried once more after everything else.
+    let mut todo: std::collections::VecDeque<_> = items.iter().map(|i| (i, true)).collect();
+    while let Some((item, first)) = todo.pop_front() {
         let Some(e) = registry::get(&item.setting_id) else {
             continue;
         };
@@ -302,6 +306,10 @@ pub async fn apply_repo(
         }
         match registry::write(store, e, &ctx, &target).await {
             Ok(fx) => effects.extend(fx),
+            Err(_) if first && e.id.starts_with("auto_merge.") => {
+                todo.push_back((item, false));
+                continue;
+            }
             Err(err) => {
                 failed.push(ItemError {
                     setting_id: e.id.into(),
@@ -890,12 +898,22 @@ pub async fn undo(
                     }
                 }
             } else {
-                for i in waiting {
-                    let c = &doc.changes[i];
-                    if let Some(e) = registry::get(&c.setting_id) {
-                        registry::write(store, e, &ctx, &c.before.value)
-                            .await
-                            .map_err(|x| x.to_string())?;
+                // Newest first, like every other change taken back.
+                for i in waiting.into_iter().rev() {
+                    let c = doc.changes[i].clone();
+                    let Some(e) = registry::get(&c.setting_id) else {
+                        continue;
+                    };
+                    // One refused value never stops the rest.
+                    if let Err(err) = registry::write(store, e, &ctx, &c.before.value).await {
+                        doc.changes[i].undone = false;
+                        applied.values.insert(e.id.into(), c.after.clone());
+                        report.restored -= 1;
+                        report.skipped.push(Skipped {
+                            repo: repo.clone(),
+                            setting_id: c.setting_id.clone(),
+                            reason: format!("Couldn't restore it: {err}"),
+                        });
                     }
                 }
             }

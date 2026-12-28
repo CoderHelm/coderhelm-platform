@@ -22,6 +22,7 @@ use common::local_runs::store::{Accepted, AcceptedCommit};
 use common::local_runs::LandMessage;
 use common::messages::{AwaitMergeMessage, WorkerMessage};
 
+use crate::clients::github::MergeOutcome;
 use crate::models::{TicketMessage, TicketSource};
 use crate::passes::local_run::plan_here::{after_round, Draft, BEFORE_PLANNING};
 use crate::replay_git::Git;
@@ -796,6 +797,9 @@ impl Replay {
                 ("pk", json!(TEAM)),
                 ("sk", json!("REVIEW_CONFIG#REPO#fernway/shop")),
                 ("auto_merge", json!(true)),
+                // Even turned off, CoderHelm's own pull request waits for a
+                // person.
+                ("require_human_approval", json!(false)),
             ],
         );
         let head = self.git.lock().unwrap().head();
@@ -1271,9 +1275,32 @@ fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
         r.git.lock().unwrap().approved_by = vec!["devon-li"];
         r.merge_gate().await;
         assert!(!r.merged(), "CI is still running\n{}", r.whole_story());
+        r.git.lock().unwrap().approved_by = vec![];
         r.git.lock().unwrap().ci = Some("success");
         r.go_on().await;
         r.git.lock().unwrap().pull.as_mut().unwrap().draft = false;
+        r.merge_gate().await;
+        assert!(!r.merged(), "no person approved\n{}", r.whole_story());
+        // Another app's approval is no person's.
+        r.git.lock().unwrap().approved_by = vec!["lint-helper[bot]"];
+        r.merge_gate().await;
+        assert!(!r.merged(), "only an app approved\n{}", r.whole_story());
+        // Nor does the merge call itself trust whoever makes it.
+        r.git.lock().unwrap().approved_by = vec![];
+        let head = r.git.lock().unwrap().head();
+        let gh = r.github();
+        let direct = gh
+            .merge_pull_request("fernway", "shop", 1, &head, "squash", None)
+            .await
+            .unwrap();
+        assert!(matches!(direct, MergeOutcome::NeedsPerson), "{direct:?}");
+        let queued = gh
+            .enqueue_pull_request("fernway", "shop", 1, &head)
+            .await
+            .unwrap();
+        assert!(matches!(queued, MergeOutcome::NeedsPerson), "{queued:?}");
+        assert!(!r.merged(), "{}", r.whole_story());
+        r.git.lock().unwrap().approved_by = vec!["devon-li"];
         r.merge_gate().await;
         assert!(r.merged(), "{}", r.whole_story());
         assert_eq!(

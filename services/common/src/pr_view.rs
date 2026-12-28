@@ -253,6 +253,8 @@ pub fn facts_of(
     if let Some(r) = review {
         f.reviewing = r.reviewing;
         f.coderhelm_merges = r.gate_armed;
+        // The gate merges no app's pull request without a person.
+        f.team_requires_approval = r.gate_armed && pr_record::is_bot(&f.author);
     }
     if let Some(run) = run {
         f.own = Some(Own {
