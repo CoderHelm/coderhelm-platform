@@ -615,6 +615,12 @@ fn build_app(state: Arc<AppState>) -> Router {
                 .delete(routes::preview_access::delete),
         )
         .route(
+            "/repos/:owner/:name/expo-proof",
+            get(routes::expo_proof::get)
+                .put(routes::expo_proof::put)
+                .delete(routes::expo_proof::delete),
+        )
+        .route(
             "/repos/:owner/:name/staging-cms",
             get(routes::staging_cms::get)
                 .put(routes::staging_cms::put)
@@ -2691,6 +2697,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runs/:run_id/finish",
             post(routes::local_runs::runner::finish),
+        )
+        .route(
+            "/runs/:run_id/sent",
+            post(routes::local_runs::goes_on::sent),
         )
         .route(
             "/runs/:run_id/plan",

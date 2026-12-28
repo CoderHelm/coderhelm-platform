@@ -57,6 +57,7 @@ pub mod commands;
 pub mod data;
 pub mod enrol;
 pub mod evidence;
+pub mod goes_on;
 pub mod handed;
 pub mod machines;
 pub mod mcp_shown;

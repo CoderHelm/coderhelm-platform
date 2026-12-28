@@ -369,7 +369,9 @@ impl Copying {
 pub fn remove_siblings(made: &[(PathBuf, PathBuf, Made)]) {
     for (clone, at, how) in made {
         match how {
-            Made::Worktree => project::remove_worktree_of(clone, at),
+            Made::Worktree => {
+                project::remove_worktree_of(clone, at);
+            }
             _ => home_remove(at),
         }
     }

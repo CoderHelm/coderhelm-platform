@@ -386,6 +386,10 @@ pub struct Claimed {
     /// it here. Absent (an older server): no.
     #[serde(default)]
     pub owners_ticket: bool,
+    /// The round goes on from work a machine sent of it before
+    /// ([`crate::goes_on`]), which the machine gets first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<crate::goes_on::SentBefore>,
 }
 
 /// How a round ended on the machine.

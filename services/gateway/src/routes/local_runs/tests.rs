@@ -3,13 +3,14 @@
 //! epoch is refused everywhere; the kill switch stops every machine; a
 //! removed machine or member is wiped. Invented data only.
 
+use crate::behind::on_heap;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::{Extension, Json};
-use common::local_runs::store::{Tables, Work, Write};
+use common::local_runs::store::{RunRecord, Tables, Work, Write};
 use runner_api::enrol::{ConsentAnswer, EnrolStart, EnrolToken, Refresh};
 use runner_api::poll::{ClaudeInfo, PollRequest, RepoReadiness};
 use runner_api::progress::{Event, EventsPost, Summary};
@@ -212,10 +213,22 @@ pub(super) async fn upload(
     commits: Vec<UploadCommit>,
     hash: Option<String>,
 ) -> (StatusCode, Value) {
+    upload_as(UploadKind::Final, state, tok, run, epoch, commits, hash).await
+}
+
+async fn upload_as(
+    kind: UploadKind,
+    state: &Arc<AppState>,
+    tok: &str,
+    run: &str,
+    epoch: u64,
+    commits: Vec<UploadCommit>,
+    hash: Option<String>,
+) -> (StatusCode, Value) {
     let req = UploadRequest {
         round: 1,
         epoch,
-        kind: UploadKind::Final,
+        kind,
         base_sha: BASE.into(),
         diff_hash: hash.unwrap_or_else(|| diff_hash(&commits)),
         commits,
@@ -239,7 +252,7 @@ pub(super) async fn poll(
     tok: &str,
     req: PollRequest,
 ) -> (StatusCode, Value) {
-    read(runner::poll(State(state.clone()), bearer(tok), Json(req)).await).await
+    read(on_heap(|| runner::poll(State(state.clone()), bearer(tok), Json(req))).await).await
 }
 
 /// Enrol a machine for Priya: start, consent, token. Answers (access,
@@ -368,6 +381,106 @@ pub(super) async fn setup() -> (fake_aws::Fake, Arc<AppState>) {
         Write::Done
     );
     (f, state)
+}
+
+/// Work of an earlier round that nobody went on from stays the run's, in the
+/// very write that takes newer work. What the round sent before is in its
+/// finished work.
+#[tokio::test]
+async fn work_that_is_replaced_stays_open_until_newer_work_has_it() {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    use common::local_runs::sent;
+    let (f, state) = setup().await;
+    let (tok, _) = super::handed_tests::claimed(&f, &state, "RUN9").await;
+    let good = commit("src/cart.ts", "export const total = 2;\n");
+    let earlier = Tables::blob_key(TEAM, "RUN9", 0, "checkpoint");
+    let of = |claim| Tables::blob_key(TEAM, "RUN9", 1, &sent::checkpoint(claim));
+    let so_far = of(1);
+    let had = AttributeValue::S(earlier.clone());
+    let t = tables(&state);
+    t.set_run(TEAM, "RUN9", &[("local_checkpoint", had)])
+        .await
+        .unwrap();
+    let open = || async {
+        let rec = t.run_local(TEAM, "RUN9").await.unwrap().unwrap();
+        (rec.checkpoint.clone(), rec.kept.open().to_vec())
+    };
+    let half = UploadKind::Checkpoint;
+    // The run moves on while the work is on its way: neither is written, and
+    // what the next claim sent stays as it is.
+    t.put_blob(&of(9), &json!("newer")).await.unwrap();
+    let epoch = |n: &str| [("lease_epoch", AttributeValue::N(n.into()))];
+    post_events(&state, &tok, "RUN9", 1, vec![diff_event(5, &good)]).await;
+    let held = f.store.stop_update(&so_far);
+    let moves = async {
+        held.came.notified().await;
+        t.set_run(TEAM, "RUN9", &epoch("9")).await.unwrap();
+        held.go.notify_one();
+    };
+    let late = upload_as(half, &state, &tok, "RUN9", 1, good.clone(), None);
+    let ((s, v), ()) = tokio::join!(late, moves);
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(open().await, (earlier.clone(), vec![]));
+    let newer: Option<Value> = t.blob(&of(9)).await.unwrap();
+    assert_eq!(newer, Some(json!("newer")));
+    t.set_run(TEAM, "RUN9", &epoch("1")).await.unwrap();
+    // However often a long round sends its work, it is one piece.
+    for seq in 6..9 {
+        post_events(&state, &tok, "RUN9", 1, vec![diff_event(seq, &good)]).await;
+        let sent = upload_as(half, &state, &tok, "RUN9", 1, good.clone(), None);
+        let (_, v) = sent.await;
+        assert_eq!(v["verdict"], "accepted", "{v}");
+        let (now, kept) = open().await;
+        assert_eq!(now, so_far);
+        assert_eq!(kept, [so_far.clone(), earlier.clone()]);
+    }
+    post_events(&state, &tok, "RUN9", 1, vec![diff_event(9, &good)]).await;
+    let (_, v) = upload(&state, &tok, "RUN9", 1, good, None).await;
+    assert_eq!(v["verdict"], "accepted", "{v}");
+    let (_, kept) = open().await;
+    let done = kept.iter().filter(|k| k.contains("/1/upload-")).count();
+    assert_eq!((kept.len(), done), (2, 1), "{kept:?}");
+    assert!(kept.contains(&earlier), "{kept:?}");
+}
+
+/// A round that only checks has the finished work it checks, and what that
+/// was begun from: what its machine sends takes the place of both. A claim to
+/// code ends that, also when the round has the same number.
+#[tokio::test]
+async fn what_a_round_that_only_checks_sends_has_the_work_it_checks() {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    use common::local_runs::sent;
+    let (f, state) = setup().await;
+    let (tok, _) = super::handed_tests::claimed(&f, &state, "RUN9").await;
+    let t = tables(&state);
+    let of = |name: &str| Tables::blob_key(TEAM, "RUN9", 0, name);
+    let (first, from) = (of("upload-1"), of("checkpoint-1"));
+    let asked = RunRecord {
+        goes_on_from: from.clone(),
+        ..Default::default()
+    };
+    let mut sets = sent::checks(&asked, 1, &first);
+    sets.push(("local_checkpoint", AttributeValue::S(from.clone())));
+    sets.push(sent::opened(&[&first, &from]));
+    t.set_run(TEAM, "RUN9", &sets).await.unwrap();
+    let good = commit("src/cart.ts", "export const total = 2;\n");
+    post_events(&state, &tok, "RUN9", 1, vec![diff_event(5, &good)]).await;
+    let (_, v) = upload(&state, &tok, "RUN9", 1, good, None).await;
+    assert_eq!(v["verdict"], "accepted", "{v}");
+    let rec = t.run_local(TEAM, "RUN9").await.unwrap().unwrap();
+    let [done] = rec.kept.open() else {
+        panic!("{:?}", rec.kept.open());
+    };
+    assert!(done.contains("/1/upload-"), "{done}");
+    let claims = |checks| Work {
+        checks,
+        ..Default::default()
+    };
+    for checks in [true, false] {
+        let starts = super::goes_on::at_claim(&t, &claims(checks), &rec).await;
+        let ends = starts.unwrap().contains(&sent::codes());
+        assert_eq!(ends, !checks);
+    }
 }
 
 #[tokio::test]
@@ -1444,6 +1557,7 @@ async fn a_held_round_starts_when_its_person_says_yes() {
             State(state.clone()),
             Extension(claims(SAM, "member", None)),
             Path("RUN4".into()),
+            Default::default(),
         )
         .await,
     )
@@ -1454,6 +1568,7 @@ async fn a_held_round_starts_when_its_person_says_yes() {
             State(state.clone()),
             Extension(claims(PRIYA, "member", Some("priya-raman"))),
             Path("RUN4".into()),
+            Default::default(),
         )
         .await,
     )
@@ -1839,4 +1954,56 @@ async fn what_a_server_would_start_is_shown_only_to_the_machines_person() {
         .unwrap()
         .beat
         .is_none());
+}
+
+/// Under "wait for the machine" a round says how long it may wait, not when
+/// it may start: a ready machine gets it with its next poll. A round that
+/// waits for a Claude plan's reset isn't offered before it.
+#[tokio::test]
+async fn a_round_that_waits_for_the_machine_is_offered_as_soon_as_it_is_ready() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let t = tables(&state);
+    let set = |run: &'static str, fallback_at: i64, hold_until: i64| {
+        let t = tables(&state);
+        async move {
+            let mut w = t.work(TEAM, PRIYA, run).await.unwrap().unwrap();
+            (w.fallback_at, w.hold_until) = (fallback_at, hold_until);
+            t.put_work(&w).await.unwrap();
+        }
+    };
+    let now = super::now();
+    // The plan's reset in an hour, and the cloud an hour after it.
+    seed_run(&f, &state, "RUNH1", "SHOP-701").await;
+    set("RUNH1", now + 7200, now + 3600).await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"].as_array().map_or(0, Vec::len), 0, "{v}");
+    // As the hand-off writes a wait of up to 16 hours.
+    seed_run(&f, &state, "RUNH2", "SHOP-702").await;
+    let (cloud, hold) = Work::longest_wait(16, now);
+    set("RUNH2", cloud, hold).await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"].as_array().map_or(0, Vec::len), 1, "{v}");
+    assert_eq!(v["offers"][0]["run_id"], "RUNH2");
+    // The person's own choices on the run page hold it back neither, and
+    // its wait still ends.
+    for to in ["local", "wait_for_machine"] {
+        set("RUNH2", cloud, hold).await;
+        let body = serde_json::from_value(json!({ "where": to })).unwrap();
+        let r = super::dash::run_where(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path("RUNH2".into()),
+            Json(body),
+        );
+        let (s, v) = read(r.await).await;
+        assert_eq!(s, StatusCode::OK, "{to}: {v}");
+        let w = t.work(TEAM, PRIYA, "RUNH2").await.unwrap().unwrap();
+        assert!(w.not_before() == 0 && w.due_at() >= hold, "{to}: {w:?}");
+    }
+    // Once the reset is past, the other one too.
+    set("RUNH1", now + 7200, now - 1).await;
+    t.delete_work(TEAM, PRIYA, "RUNH2").await.unwrap();
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"][0]["run_id"], "RUNH1", "{v}");
 }

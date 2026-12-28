@@ -68,6 +68,16 @@ mod tests {
         assert_eq!(asked(Some(&of(300, 0)), 300), Asked::Late);
         assert_eq!(asked(Some(&of(0, 900)), 300), Asked::Until(900));
         assert_eq!(asked(Some(&of(300, 900)), 300), Asked::Late);
+        // A wait's end holds no machine back; a plan's reset does.
+        assert_eq!((of(0, 900).not_before(), of(300, 0).not_before()), (0, 0));
+        assert_eq!(of(300, 200).not_before(), 200);
+        let waits = |fallback_at, hold_until| {
+            let mut w = of(fallback_at, hold_until);
+            w.wait_longer(2, 1000);
+            (w.fallback_at, w.hold_until)
+        };
+        assert_eq!(waits(0, 9000), (8200, 0));
+        assert_eq!(waits(9500, 9000), (16_200, 9000), "from the reset");
         // Nobody says how long, or nothing asks the machine: that would wait
         // for ever.
         assert_eq!(asked(Some(&of(0, 0)), 300), Asked::Late);

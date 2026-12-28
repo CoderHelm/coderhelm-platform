@@ -3513,7 +3513,8 @@ impl GitHubClient {
 
     /// Merge one branch into another via the GitHub Merges API.
     /// Returns Ok(true) if merge succeeded or was already up-to-date,
-    /// Ok(false) if there are merge conflicts (HTTP 409).
+    /// Ok(false) if there are merge conflicts (HTTP 409). The commit says it
+    /// is GitHub's own merge ([`CLEAN_MERGE`]).
     pub async fn merge_branch(
         &self,
         owner: &str,
@@ -3534,7 +3535,7 @@ impl GitHubClient {
             &serde_json::json!({
                 "base": base,
                 "head": head,
-                "commit_message": message,
+                "commit_message": format!("{message}\n\n{CLEAN_MERGE}"),
             }),
         ));
         for (k, v) in &headers {
@@ -5056,7 +5057,7 @@ impl GitHubClient {
             .post(
                 &new_commit_url,
                 &serde_json::json!({
-                    "message": git_mode::with_trailer(message, &modes),
+                    "message": git_mode::with_trailer(&message.replace(CLEAN_MERGE, ""), &modes),
                     "tree": tree_sha,
                     "parents": [branch_sha, base_sha],
                 }),
@@ -5787,6 +5788,11 @@ impl GitHubClient {
             );
         }
         let pr = self.get_pull_request(owner, repo, pr_number).await?;
+        // First of all, a person approved what CoderHelm or another app
+        // wrote, whoever asks for this merge.
+        if crate::passes::review_actions::lacks_person(self, owner, repo, &pr, sha).await? {
+            return Ok(MergeOutcome::NeedsPerson);
+        }
         if let Some(why) = self.guard_refusal(owner, repo, &pr, sha).await? {
             return Ok(MergeOutcome::NotMergeable(why));
         }
@@ -5889,6 +5895,11 @@ impl GitHubClient {
             );
         }
         let pr = self.get_pull_request(owner, repo, pr_number).await?;
+        // First of all, a person approved what CoderHelm or another app
+        // wrote, whoever asks for this merge.
+        if crate::passes::review_actions::lacks_person(self, owner, repo, &pr, sha).await? {
+            return Ok(MergeOutcome::NeedsPerson);
+        }
         if let Some(why) = self.guard_refusal(owner, repo, &pr, sha).await? {
             return Ok(MergeOutcome::NotMergeable(why));
         }
@@ -8196,10 +8207,19 @@ mod rebase_tests {
     }
 }
 
+/// The last line of a merge GitHub made itself, with no conflict, for
+/// CoderHelm. GitHub names the same author and committer on a merge whose
+/// conflicts CoderHelm resolved, so only this line tells them apart
+/// (`review_actions::has_own_commit`).
+pub const CLEAN_MERGE: &str = "CoderHelm-Merge: no conflicts";
+
 /// Result of a SHA-guarded merge attempt.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MergeOutcome {
     Merged,
+    /// CoderHelm or another app wrote the change and no person approved it.
+    /// GitHub was not asked.
+    NeedsPerson,
     /// GitHub refused the merge (405); carries GitHub's message.
     NotMergeable(String),
     /// The head moved past the reviewed SHA (409); carries GitHub's message.

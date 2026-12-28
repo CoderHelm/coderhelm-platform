@@ -210,6 +210,8 @@ pub async fn run(
     if let Some(w) = &held_work {
         info!(run_id = %msg.run_id, wip_branch = %w.wip_branch, held = w.held, "Resuming the round's outstanding work first");
         msg.review_body = w.round_body(&msg.review_body);
+        super::local_run::sent_work::taken_up(state, &msg.team_id, &msg.run_id, &w.wip_branch)
+            .await;
     }
 
     // Whether the pre-feedback conflict resolution pushed a merge commit —
@@ -1136,6 +1138,7 @@ Rules:
     // A fresh round may run on the assignee's machine
     // (`local_run::fix_route`); while a machine works on this run's round,
     // the feedback waits its turn.
+    let mut sent = String::new();
     if msg.round_attempt == 0 && prior.is_none() && held_work.is_none() {
         let kind = if ci_only {
             common::local_runs::api::run::RoundKind::CiFix
@@ -1157,7 +1160,16 @@ Rules:
         )
         .await
         {
-            super::local_run::fix_route::Routed::Cloud => {}
+            super::local_run::fix_route::Routed::Cloud => {
+                // What a machine sent of this round before.
+                sent = super::local_run::sent_work::for_round(
+                    state,
+                    (&msg.team_id, &msg.run_id),
+                    &crate::models::WorkerMessage::Feedback(msg.clone()),
+                    (kind, &formatted),
+                )
+                .await;
+            }
             super::local_run::fix_route::Routed::Local => return Ok(()),
             // A round works on the machine now: this feedback waits for the
             // round after it (`fix_route::release_next`), never re-sent on a
@@ -1167,15 +1179,20 @@ Rules:
     }
     // The round writes its checkpoints to its own WIP branch; the pull
     // request gets one commit when the round is done.
+    let round_pr = super::round::Pr {
+        state,
+        run: (&msg.team_id, &msg.run_id),
+        github: &github,
+        owner: &msg.repo_owner,
+        repo: &msg.repo_name,
+        branch: &branch,
+    };
     feedback_round.wip_branch = super::round::open_wip(
-        &github,
-        &msg.repo_owner,
-        &msg.repo_name,
-        &branch,
+        &round_pr,
         &prior
             .map(|r| r.wip_branch)
             .or_else(|| held_work.as_ref().map(|w| w.wip_branch.clone()))
-            .unwrap_or_default(),
+            .unwrap_or_else(|| sent.clone()),
     )
     .await?;
     if feedback_round.last_head.is_empty() {
@@ -1208,6 +1225,10 @@ Rules:
         commits: (conventions, tokens),
     };
 
+    let prompt = match sent.is_empty() {
+        true => prompt,
+        false => format!("{prompt}\n\n{}", super::round::CONTINUING),
+    };
     let mut messages = vec![(
         "user".to_string(),
         vec![serde_json::json!({"type": "text", "text": prompt})],
@@ -1288,6 +1309,8 @@ Rules:
             }
         }
         let land_pr = super::round::Pr {
+            state,
+            run: (&msg.team_id, &msg.run_id),
             github: &github,
             owner: &msg.repo_owner,
             repo: &msg.repo_name,
@@ -1382,6 +1405,8 @@ Rules:
         .collect::<Vec<_>>()
         .join("\n\n");
     let land_pr = super::round::Pr {
+        state,
+        run: (&msg.team_id, &msg.run_id),
         github: &github,
         owner: &msg.repo_owner,
         repo: &msg.repo_name,
@@ -4987,6 +5012,11 @@ async fn outstanding_work(
         .await
         .ok()?;
     let mut w = common::held_work::Outstanding::from_wip_compare(&wip, &compare)?;
+    if super::local_run::sent_work::is_on(&item, &wip) {
+        w.held = false;
+        w.reason = "it began on a person's machine".into();
+        return Some(w);
+    }
     if let Ok(reviews) = github
         .list_pr_reviews(&msg.repo_owner, &msg.repo_name, msg.pr_number)
         .await

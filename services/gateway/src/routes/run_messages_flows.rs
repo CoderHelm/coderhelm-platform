@@ -617,11 +617,12 @@ async fn what_an_app_writes_is_no_persons_request() {
 #[tokio::test]
 async fn a_request_in_a_review_is_kept_for_the_rounds() {
     let w = World::with_run(&[("status", json!("completed")), ("pr_number", json!(18))]).await;
+    let person = json!({"login": "sam-okafor", "type": "User"});
     for _ in 0..2 {
         let kept = super::run_messages::keep_pr_request(
             &w.state,
             (TEAM, RUN),
-            &json!({"login": "sam-okafor", "type": "User"}),
+            &person,
             "> Make it green\n\nMake it red after all",
             "review-9",
             "2026-12-27T15:00:00Z",

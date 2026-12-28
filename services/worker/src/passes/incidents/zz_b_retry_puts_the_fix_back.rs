@@ -36,6 +36,7 @@ use common::local_runs::api::machines::RouteReason;
 use common::local_runs::api::plan_here::PLAN_ROUND;
 use common::local_runs::api::run::{Brief, RoundKind};
 use common::local_runs::api::upload::FileChange;
+use common::local_runs::sent;
 use common::local_runs::store::{Accepted, AcceptedCommit, Tables};
 use common::local_runs::LandMessage;
 use common::messages::{ResumeMessage, WorkerMessage};
@@ -1010,8 +1011,17 @@ impl Shop {
         let t = self.tables();
         let round = brief.round;
         let now = chrono::Utc::now().timestamp();
+        let starts = self.starts(brief).await;
         let lease = t
-            .claim_lease(TEAM, &self.run, "device:mbp", round, brief.kind, now, &[])
+            .claim_lease(
+                TEAM,
+                &self.run,
+                "device:mbp",
+                round,
+                brief.kind,
+                now,
+                &starts,
+            )
             .await
             .unwrap()
             .expect("the machine takes the round");
@@ -1053,7 +1063,51 @@ impl Shop {
             tries: 0,
         };
         self.keep(&landing, lease.epoch).await;
+        // It is kept until it is known where it is, and what it has isn't.
+        let open = [sent::opened(&[&landing.upload_key])];
+        t.set_run(TEAM, &self.run, &open).await.unwrap();
+        let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
+        let mut older = rec.work_in(&landing.upload_key);
+        older.retain(|k| *k != landing.upload_key);
+        t.work_ends(TEAM, &self.run, &older, "").await.unwrap();
         landing
+    }
+
+    /// What the claim of a round says it starts with.
+    async fn starts(&self, brief: &Brief) -> Vec<(&'static str, AttributeValue)> {
+        let text = |v: &str| AttributeValue::S(v.into());
+        let from = common::local_runs::store::GOES_ON_FROM;
+        if brief.check_only.is_some() {
+            return vec![(from, text(""))];
+        }
+        let rec = self.tables().run_local(TEAM, &self.run).await;
+        let rec = rec.unwrap().unwrap();
+        let (codes, none) = sent::codes();
+        vec![(from, text(&rec.checkpoint)), (codes, text(&none))]
+    }
+
+    /// Its machine sent half of `round` and went away.
+    async fn sends_half(&self, round: u32) {
+        let t = self.tables();
+        let key = Tables::blob_key(TEAM, &self.run, round, &sent::checkpoint(1));
+        t.put_blob(&key, &json!("half")).await.unwrap();
+        let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
+        let mut sets = sent::goes_on_from(&rec, &key);
+        sets.push(sent::sent_now(1_766_600_000));
+        t.set_run(TEAM, &self.run, &sets).await.unwrap();
+    }
+
+    /// The run landed: none of its machine's work waits for anything, and the
+    /// only branch is its own.
+    async fn nothing_is_left(&self) {
+        let rec = self.tables().run_local(TEAM, &self.run).await;
+        let rec = rec.unwrap().unwrap();
+        assert_eq!(rec.kept.open(), [""; 0], "{}", self.story());
+        assert_eq!(rec.checkpoint, "", "{}", self.story());
+        let g = self.git.lock().unwrap();
+        let heads = g.refs.keys().filter_map(|r| r.strip_prefix("heads/"));
+        let more: Vec<_> = heads.filter(|b| !["main", BRANCH].contains(b)).collect();
+        assert!(more.is_empty(), "{more:?}");
     }
 
     /// The landing kept on the run, for the lease at `epoch`.
@@ -1922,11 +1976,20 @@ impl Shop {
     /// Ana's machine, on `runner`, sent work that took the fix out and had
     /// checked it: it landed without those files.
     async fn left_out_on(runner: &str) -> Shop {
+        Shop::left_out_after(runner, true).await
+    }
+
+    /// `half`: the machine had sent half of the round before, and went on from
+    /// that.
+    async fn left_out_after(runner: &str, half: bool) -> Shop {
         let r = Shop::left("failed").await;
         replay_local::ready_machine_with(&r.tables(), runner).await;
         r.step(r.retry(Some(ANA))).await;
         let brief = r.brief(1).await;
         let brief = brief.unwrap_or_else(|| panic!("no round to code\n{}", r.story()));
+        if half {
+            r.sends_half(1).await;
+        }
         let found = Some(replay_local::all_passed());
         r.machine_sends_as(&brief, hero(60), spec(NOTE), found)
             .await;
@@ -1984,6 +2047,25 @@ fn the_machine_checks_the_code_that_lands_without_some_of_its_files() {
         let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
         let is = t.check_asked(TEAM, &rec, None, now).await;
         assert_eq!(is, Ok(None), "it landed\n{}", r.story());
+        r.nothing_is_left().await;
+    });
+}
+
+/// The same when nothing was sent before the finished work.
+#[test]
+fn a_round_that_was_checked_again_leaves_nothing_open() {
+    deep(|| async {
+        let runner = common::local_runs::api::run::CHECK_ONLY_RUNNER;
+        let r = Shop::left_out_after(runner, false).await;
+        let brief = r.brief(2).await.expect("a round to check");
+        let (shade, check) = {
+            let g = r.git.lock().unwrap();
+            (g.read(BRANCH, HERO).unwrap(), g.read(BRANCH, SPEC).unwrap())
+        };
+        let found = Some(replay_local::all_passed());
+        r.machine_sends_as(&brief, shade, check, found).await;
+        assert!(r.footer().is_some(), "{}", r.story());
+        r.nothing_is_left().await;
     });
 }
 
@@ -2023,6 +2105,7 @@ fn the_cloud_checks_it_when_the_machine_went_away() {
         r.still_there("the work the cloud checked");
         assert!(r.footer().is_some(), "the rest is lost\n{}", r.story());
         assert!(r.says("didn't take the new checks"), "{}", r.story());
+        r.nothing_is_left().await;
     });
 }
 
@@ -2074,8 +2157,9 @@ fn a_machine_that_sleeps_in_the_checks_is_not_waited_for() {
         // Its lease ended six minutes ago; the team waits longer.
         let ended = chrono::Utc::now().timestamp() - 360;
         let taken = ended - common::local_runs::api::LEASE_SECS;
+        let starts = r.starts(&brief).await;
         let lease = t
-            .claim_lease(TEAM, &r.run, "device:mbp", 2, brief.kind, taken, &[])
+            .claim_lease(TEAM, &r.run, "device:mbp", 2, brief.kind, taken, &starts)
             .await
             .unwrap()
             .expect("the machine takes the round");
@@ -2095,6 +2179,11 @@ fn a_machine_that_sleeps_in_the_checks_is_not_waited_for() {
             panic!("still waiting for the machine\n{}", r.story());
         };
         assert!(m.cloud.contains("went to sleep"), "{}", m.cloud);
+        crate::passes::local_run::land::run(&r.state, m)
+            .await
+            .unwrap();
+        assert!(r.footer().is_some(), "{}", r.story());
+        r.nothing_is_left().await;
     });
 }
 

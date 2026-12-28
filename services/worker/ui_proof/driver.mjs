@@ -616,7 +616,7 @@ async function startLocal(env, side) {
 
 // ── redaction ─────────────────────────────────────────────────────────────
 
-async function makeOcr() {
+export async function makeOcr() {
   try {
     const req = createRequire(join(process.cwd(), 'package.json'));
     const data = join(dirname(req.resolve('@tesseract.js-data/eng/package.json')), '4.0.0_best_int');

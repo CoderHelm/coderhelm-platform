@@ -1410,13 +1410,15 @@ async fn take_as_read(
     }
     let mut sets = sets.to_vec();
     // The machine sent its finished work a moment ago. Its landing ends with
-    // this takeover, so the work is kept as the round's own for their copy.
+    // this takeover, so the work is kept as the round's own for their copy. A
+    // settled conflict is no work to go on from: what the run has stays.
     let sent =
         |l: &&common::local_runs::LandMessage| l.round == rec.round && l.epoch == rec.lease.epoch;
-    let sent = rec.landing.as_ref().filter(sent);
-    let sent = sent.map(|l| s(&l.upload_key));
+    let sent = rec.landing.clone().filter(|l| sent(&l));
+    let settled = sent.is_some() && !common::local_runs::sent::goes_on(rec.kind);
+    let sent = sent.filter(|_| !settled).map(|l| l.upload_key);
     if let Some(key) = &sent {
-        sets.push(("local_checkpoint", key.clone()));
+        sets.extend(common::local_runs::sent::goes_on_from(&rec, key));
     }
     if round.is_some() {
         sets.push(("local_round", AttributeValue::N(number.to_string())));
@@ -1445,6 +1447,10 @@ async fn take_as_read(
     if let Err(e) = waits {
         tracing::warn!(run_id, error = %e, "A taken-over run's wait wasn't written");
     }
+    if settled {
+        let line = "The machine had settled the conflict with the base branch, and that wasn't on the pull request yet. Only the copy on that machine has it: a copy made anywhere else starts from the pull request.";
+        crate::routes::ticket_comments::note(state, &team, &run_id, line).await;
+    }
     t.audit(
         &team,
         &claims.email,
@@ -1458,7 +1464,7 @@ async fn take_as_read(
     item.insert("local_handed_device".into(), s(&copy_device));
     // Kept with this takeover, so a copy made elsewhere needs it too.
     if let Some(key) = sent {
-        item.insert("local_checkpoint".into(), key);
+        item.insert("local_checkpoint".into(), s(&key));
     }
     super::kept::before_a_copy(state, &team, &rec, &item, on).await;
     let (push_to, no_push) = super::by_branch::named(state, &team, &rec, &item, device).await;

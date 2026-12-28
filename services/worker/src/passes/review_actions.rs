@@ -5,10 +5,12 @@
 //! The safety model:
 //!   - `auto_merge` only runs on a bot APPROVE verdict, and never past the
 //!     repo's own rules: required reviews and every check.
-//!   - `require_human_approval` (default TRUE) is a two-key rule for people's
-//!     pull requests: a human must also have approved. CoderHelm's own pull
-//!     requests wait for a person exactly when the branch's rules require a
-//!     review (`await_merge::needs_person`).
+//!   - A pull request CoderHelm or another app opened merges only once a
+//!     person approved it. No setting and no branch without rules changes
+//!     that (`await_merge::needs_person`), and the merge call itself reads
+//!     the approval again (`lacks_person`).
+//!   - `require_human_approval` (default TRUE) asks the same of people's
+//!     pull requests.
 //!   - the merge is SHA-guarded — GitHub 409s (→ no-op) if a commit landed after
 //!     the review, so unreviewed code can never be merged.
 //!   - after a merge, the health guard watches CI on the base branch (and, when
@@ -16,7 +18,7 @@
 //!     loud alert if the deploy looks broken. It reports; it never auto-reverts a
 //!     shared branch (that is itself dangerous — a human decides the rollback).
 
-use crate::clients::github::GitHubClient;
+use crate::clients::github::{GitHubClient, CLEAN_MERGE};
 use crate::WorkerState;
 use tracing::{info, warn};
 
@@ -297,6 +299,11 @@ pub fn approval_state(reviews: &serde_json::Value, head_sha: &str) -> Approvals 
             }
             continue;
         }
+        // Another app's approval is no person's; its objection still counts.
+        if state == "APPROVED" && by_app(&r["user"]) {
+            latest.remove(login);
+            continue;
+        }
         if matches!(state, "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED") {
             latest.insert(
                 login.to_string(),
@@ -344,6 +351,110 @@ pub(crate) async fn fetch_approvals(
 ) -> Result<Approvals, Box<dyn std::error::Error + Send + Sync>> {
     let reviews = github.list_pr_reviews(owner, repo, pr).await?;
     Ok(approval_state(&reviews, head_sha))
+}
+
+/// Whether a pull request's or review's `user` is an app, not a person.
+pub fn by_app(user: &serde_json::Value) -> bool {
+    let login = user["login"].as_str().unwrap_or("").to_ascii_lowercase();
+    user["type"].as_str() == Some("Bot") || login.ends_with("[bot]") || login.contains("coderhelm")
+}
+
+/// Every commit since a person's approval only brought the base in: the
+/// change is the one they approved.
+pub(crate) async fn earlier_approval_holds(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    base: &str,
+    head_sha: &str,
+    approvals: &Approvals,
+) -> bool {
+    let Ok(now) = github.get_diff(owner, repo, base, head_sha).await else {
+        return false;
+    };
+    for (_, commit) in approvals.approved_on.iter().take(3) {
+        if let Ok(then) = github.get_diff(owner, repo, base, commit).await {
+            if super::review_scope::same_own_change(&then, &now) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// What a refused merge says when no person has approved the change.
+pub const NO_PERSON: &str = "A person approves this change before CoderHelm merges it";
+
+/// Whether CoderHelm wrote part of the pull request: any commit its app
+/// made, but for a merge GitHub made itself ([`CLEAN_MERGE`]). A merge
+/// with conflicts CoderHelm resolved is its own code. A list as long as
+/// GitHub gives at most counts as one.
+pub(crate) async fn has_own_commit(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let commits = github.list_pr_commits_all(owner, repo, number).await?;
+    let bot = github.app_bot_login().await?;
+    Ok(own_commit_in(&commits, &bot))
+}
+
+/// Pure: [`has_own_commit`].
+fn own_commit_in(commits: &[serde_json::Value], bot: &str) -> bool {
+    commits.len() >= 250
+        || commits.iter().any(|c| {
+            // A merge without the line counts as CoderHelm's own code.
+            let clean_merge = c["parents"].as_array().map_or(0, |p| p.len()) > 1
+                && c["commit"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.lines().last() == Some(CLEAN_MERGE));
+            !clean_merge && common::person_lines::is_bot_commit(c, Some(bot))
+        })
+}
+
+/// Whether a person's approval covers the change at `head_sha`: given on
+/// this very commit, or on an earlier one with only the base brought in
+/// since, and nobody's request for changes stands.
+pub(crate) async fn person_approved(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    base: &str,
+    head_sha: &str,
+    a: &Approvals,
+) -> bool {
+    a.human_key_at_head()
+        || (a.blocking_by.is_empty()
+            && !a.approved_by.is_empty()
+            && !base.is_empty()
+            && earlier_approval_holds(github, owner, repo, base, head_sha, a).await)
+}
+
+/// The last look before GitHub is asked to merge or queue a pull request:
+/// whether an app opened it, or CoderHelm wrote part of it, and no person
+/// approved. Reads everything again and trusts no caller: no setting, gate
+/// or branch without rules gets past it. What can't be read is an error,
+/// never a merge.
+pub(crate) async fn lacks_person(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    pr: &serde_json::Value,
+    head_sha: &str,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let number = pr["number"]
+        .as_u64()
+        .ok_or("the pull request has no number")?;
+    // An author GitHub doesn't name is never taken for a person.
+    let person =
+        !by_app(&pr["user"]) && pr["user"]["login"].as_str().is_some_and(|l| !l.is_empty());
+    if person && !has_own_commit(github, owner, repo, number).await? {
+        return Ok(false);
+    }
+    let a = fetch_approvals(github, owner, repo, number, head_sha).await?;
+    let base = pr["base"]["ref"].as_str().unwrap_or("");
+    Ok(!person_approved(github, owner, repo, base, head_sha, &a).await)
 }
 
 /// On an APPROVE verdict, ARM the async auto-merge gate (if the repo enabled it).
@@ -1499,6 +1610,35 @@ mod tests {
             rv("alice", "DISMISSED", "h1"),
         ]);
         assert!(!approval_state(&dismissed, "h1").human_key_at_head());
+    }
+
+    #[test]
+    fn coderhelm_s_commit_on_a_person_s_pull_request_is_seen() {
+        // GitHub names `web-flow` as the committer of whatever an app writes
+        // through its API, a merge or not.
+        let c = |login: &str, message: &str, parents: usize| {
+            serde_json::json!({"author": {"login": login, "type": "User"},
+                "committer": {"login": "web-flow"},
+                "commit": {"author": {"email": "x@acme.dev"}, "message": message},
+                "parents": vec![serde_json::json!({"sha": "p"}); parents]})
+        };
+        let bot = "coderhelm[bot]";
+        let dana = || c("dana", "Add the export", 1);
+        let clean = format!("Merge main into export\n\n{CLEAN_MERGE}");
+        assert!(!own_commit_in(&[dana()], bot));
+        assert!(own_commit_in(&[dana(), c(bot, "Fix the test", 1)], bot));
+        // Only the base brought in, by GitHub.
+        assert!(!own_commit_in(&[dana(), c(bot, &clean, 2)], bot));
+        // Brought in with conflicts CoderHelm resolved, or from before the
+        // line was written.
+        assert!(own_commit_in(
+            &[dana(), c(bot, "Merge main into export", 2)],
+            bot
+        ));
+        // The line on a commit that is no merge says nothing.
+        assert!(own_commit_in(&[dana(), c(bot, &clean, 1)], bot));
+        // Cut off: what isn't listed is never taken for a person's.
+        assert!(own_commit_in(&vec![dana(); 250], bot));
     }
 
     #[test]

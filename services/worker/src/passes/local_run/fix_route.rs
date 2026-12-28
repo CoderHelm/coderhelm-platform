@@ -1835,9 +1835,30 @@ pub(crate) async fn to_cloud(
     if crate::passes::add_progress_note_once(state, team, run_id, CLOUD_LINE, &line).await {
         record_pr_line(state, team, run_id, "", "", &line).await;
     }
-    let sent = send_round(state, &t, team, run_id, rec.round).await;
+    // What its machine sent of it first: the cloud goes on from there.
+    // The round goes whether or not that could be put there.
+    super::sent_work::before_the_cloud(state, &t, team, &rec).await;
+    // Until it went, the move's lease stays: the move is asked for again, and
+    // nothing takes the round's place.
+    let moves = rec.lease.holder == landing::MOVER;
+    if moves {
+        let mine = t.renew(team, run_id, landing::MOVER, rec.lease.epoch, super::now());
+        if mine.await? == Write::Refused {
+            return Err("something else moves the round now".into());
+        }
+    }
+    let sent = send_round(state, &t, team, run_id, rec.round).await?;
+    move_over(&t, team, run_id, &rec).await;
     release_after_fix(state, team, run_id, rec.round).await;
-    sent
+    Ok(sent)
+}
+
+/// The round `rec` moved for is sent: its mover's lease is over, unless
+/// finished work is still on its way with it.
+pub(super) async fn move_over(t: &Tables, team: &str, run_id: &str, rec: &RunRecord) {
+    if rec.lease.holder == landing::MOVER && rec.landing.is_none() {
+        super::land::end_as(t, team, run_id, (landing::MOVER, rec.lease.epoch), &[]).await;
+    }
 }
 
 /// Sends what a fix round started from to the cloud. `Ok(false)` when that is
@@ -1993,7 +2014,7 @@ async fn asked_in(state: &WorkerState, team: &str, run_id: &str, round: u32) -> 
 
 /// What waited for a fix round comes right after it: those rounds take the
 /// run's writer slot in turn.
-async fn release_after_fix(state: &WorkerState, team: &str, run_id: &str, round: u32) {
+pub(super) async fn release_after_fix(state: &WorkerState, team: &str, run_id: &str, round: u32) {
     if let Err(e) = release_next(state, team, run_id, false).await {
         warn!(run_id, error = %e, "Local runs: what waited for the round comes later");
         look_soon(state, team, run_id, round).await;

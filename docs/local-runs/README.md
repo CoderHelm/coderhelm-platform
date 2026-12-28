@@ -209,6 +209,14 @@ Changes can't be given back yet while a run is still planning (you're told befor
 
 Already started on a ticket yourself? `coderhelm start <ticket> --from-here`, inside your clone, starts the run from your branch and uncommitted changes after a yes. Your branch and files are never touched.
 
+### A round that stopped halfway
+
+While Claude works, the machine sends what it has so far. A round that stops halfway (you interrupted it, the machine went to sleep) goes on from that work, on any of your machines or in CoderHelm's cloud, with the earlier commits in its copy. When newer commits change the same lines, the machine leaves the round to the cloud. A first round goes on from the work there. A fix round starts from the pull request, and the work goes on a branch of its own that the run names.
+
+A machine whose CoderHelm is too old for that isn't given the round. Update it (`coderhelm update`), run it in the cloud, or choose to begin again: the round then starts without the earlier work. CoderHelm keeps that work until your machine sends something newer.
+
+A machine that was offline may still have changes nobody got while another one sent newer work. They stay in `~/.coderhelm/kept`. The round goes on from the work that was sent, and the run's page and `coderhelm runs` say once that those changes are there. Nothing merges them.
+
 ## Notifications
 
 Every moment of a run on your machine (a question, an ask, a pull request, a failed check, a move to the cloud) lands under the bell in the dashboard for 30 days. On a Mac it also shows as a notification from the small CoderHelm app the runner installs, with CoderHelm's icon on the notification and on macOS's question to allow them, and a click opens the run. Since runner 0.1.4 the app carries that icon; an older install shows a blank app icon until it updates, which it does by itself between runs (or `coderhelm update`). You choose in the dashboard's notification settings what also goes to your browser or phone, email or a daily digest.

@@ -4,8 +4,8 @@
   },
   "dependencies": {
     "@forge/api": "^7.1.1",
-    "@forge/bridge": "^7.4.0",
-    "@forge/react": "^12.6.0",
+    "@forge/bridge": "^7.5.1",
+    "@forge/react": "^12.6.2",
     "@forge/resolver": "^1.8.0",
     "@forge/ui": "^1.11.4",
     "react": "^18.3.1"

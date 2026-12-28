@@ -105,6 +105,8 @@ impl Shared {
 
     /// Waits before a message is tried again; not when the round stops.
     fn wait_again(&self, secs: u64) {
+        #[cfg(test)]
+        let secs = secs.min(1);
         let until = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < until && !self.stops() {
             std::thread::sleep(Duration::from_millis(200));
@@ -517,6 +519,39 @@ pub struct Ctx {
     pub person: runner_api::poll::PersonState,
 }
 
+/// The work a round goes on from, with the commit it was made on in `clone`.
+/// Asked for again when the network is away for a moment.
+fn sent_before(
+    ctx: &Ctx,
+    c: &Claimed,
+    shared: &Shared,
+    clone: &Path,
+    pass: &git::Askpass,
+) -> Option<runner_api::goes_on::SentWork> {
+    let kept = crate::kept::newest(&c.run_id, &c.brief.ticket_key, &c.brief.repo);
+    if let Some((_, file)) = &kept {
+        crate::runs::also_kept(&c.run_id, file);
+    }
+    let kept_at = kept.map(|(at, _)| chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339());
+    let req = runner_api::goes_on::SentPost {
+        round: c.round,
+        epoch: shared.epoch.load(Ordering::SeqCst),
+        kept_at: kept_at.unwrap_or_default(),
+    };
+    for i in 0..3u64 {
+        std::thread::sleep(Duration::from_secs(5 * i));
+        let class = match ctx.api.sent(&ctx.device_id, &c.run_id, &req) {
+            Err(_) => "answer",
+            Ok(w) => match git::fetch_commit(clone, &c.clone.url, pass, &w.base_sha) {
+                Ok(()) => return Some(w),
+                Err(e) => e.class,
+            },
+        };
+        log::event("sent_not_got", &[("run", &c.run_id), ("class", class)]);
+    }
+    None
+}
+
 /// Runs one claimed round to its finish. Never panics the daemon.
 pub fn run(ctx: Ctx, claimed: Claimed, shared: Arc<Shared>) {
     let run_id = claimed.run_id.clone();
@@ -637,6 +672,12 @@ fn upload_work(
                         ("notes", &a.notes.len().to_string()),
                     ],
                 );
+                if a.verdict != Verdict::Refused {
+                    crate::kept::sent(&c.run_id, &c.brief.repo, worktree, "HEAD");
+                    if kind == UploadKind::Final {
+                        crate::kept::all_sent(&c.run_id);
+                    }
+                }
                 return Ok(Some(a.verdict));
             }
             Err(e) if shared.handed_over() => return Err(e),
@@ -705,6 +746,11 @@ fn upload_parts(
         if a.verdict == Verdict::Refused {
             log::event("part_refused", &[("run", &c.run_id), ("repo", &repo)]);
             return Ok(None);
+        }
+        // A part lands only with the round's own upload, and the next round
+        // begins it again when that doesn't come.
+        if let Some(copy) = copies.iter().find(|p| p.repo == repo) {
+            crate::kept::part_sent(&c.run_id, &repo, &copy.worktree);
         }
         sent += 1;
     }
@@ -775,28 +821,26 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // CoderHelm's); the person's clone itself is never removed.
         let owner =
             crate::project::owner_clone(worktree).unwrap_or_else(|| home::clone_dir(&b.repo));
-        crate::project::remove_worktree_of(&owner, worktree);
-        crate::project::remember_brought(&c.run_id, &[]);
-        home::remove_run_files(&c.run_id);
-        home::remove(&home::runs_state_dir().join(&c.run_id));
-        if !ctx.team.keep_clones {
+        // A copy whose work is nowhere else stays, with its clone
+        // (`kept::let_go`). What was sent is read for that: the round's
+        // folder goes after.
+        let gone = crate::project::remove_worktree_of(&owner, worktree);
+        if gone && !ctx.team.keep_clones {
             home::remove(&home::clone_dir(&b.repo));
         }
         crate::parts::remove(&part_copies.borrow(), ctx.team.keep_clones);
-        if plan_round || multi {
+        if (plan_round || multi) && crate::kept::let_go(&run_root) {
             home::remove(&run_root);
         }
+        crate::project::remember_brought(&c.run_id, &[]);
+        home::remove_run_files(&c.run_id);
+        home::remove(&home::runs_state_dir().join(&c.run_id));
     };
-    // What the round did, before its copies go for good.
-    let keep_unsent = |worktree: &Path| {
-        let mut copies = vec![(b.repo.as_str(), worktree, b.base_sha.as_str())];
-        let parts = part_copies.borrow();
-        copies.extend(
-            parts
-                .iter()
-                .map(|p| (p.repo.as_str(), p.worktree.as_path(), p.base_sha.as_str())),
-        );
-        crate::kept::keep(&c.run_id, &b.ticket_key, &copies);
+    // The machine is being wiped: nothing of the round stays on it.
+    let nothing_stays = || {
+        for (copy, _) in crate::copies::with_work(&run_root) {
+            crate::copies::set_work(&copy, None);
+        }
     };
     if !git::url_ok(&c.clone.url, &b.repo)
         || b.repo.split('/').count() != 2
@@ -977,6 +1021,20 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             clone = Err(e);
         }
     }
+    // The work CoderHelm has of this round, while GitHub can still be asked.
+    let mut before = None;
+    if let (Some(_), Ok(dir)) = (&c.sent, &clone) {
+        match sent_before(ctx, c, shared, dir, &pass) {
+            Some(w) => before = Some(w),
+            None => {
+                home::remove(&pass.script);
+                let e = End::new(Outcome::NotReady, runner_api::goes_on::NOT_GOT, None);
+                cleanup(&worktree);
+                finish(ctx, c, shared, &e);
+                return e;
+            }
+        }
+    }
     // Where the default branch is, asked of GitHub here: what runs outside
     // Claude's sandbox takes its files from there (`crate::mainline`).
     let begin = match &clone {
@@ -1106,9 +1164,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     // "Continue from my current work": the person's snapshot, when they
     // asked for this ticket to start from it here.
-    if plan_round || b.check_only.is_some() {
+    if plan_round || b.check_only.is_some() || before.is_some() {
         // A plan reads the main line, never anyone's current work; checks
-        // read the code that lands.
+        // read the code that lands. And this round has work already.
     } else if let Some(n) = crate::handover::apply_from_here(&b.ticket_key, &worktree) {
         crate::runlog::write(
             &c.run_id,
@@ -1356,6 +1414,55 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 }
             };
             ready.used.setup = Some(run);
+        }
+    }
+    // Only now: what runs above, outside Claude's sandbox, never runs files a
+    // machine's Claude wrote.
+    if let Some(w) = &before {
+        use crate::goes_on::{put, Put};
+        let put = put(
+            &worktree,
+            &w.base_sha,
+            &b.base_sha,
+            &w.commits,
+            &home::state_dir(),
+        );
+        let e = match put {
+            Ok(Put::There(n)) => {
+                crate::kept::sent(&c.run_id, &b.repo, &worktree, "HEAD");
+                let commits = if n == 1 { "commit" } else { "commits" };
+                crate::runlog::write(
+                    &c.run_id,
+                    "start",
+                    &format!("Going on from the work sent before ({n} {commits})"),
+                );
+                None
+            }
+            Ok(Put::Clashes) => {
+                crate::runlog::write(
+                    &c.run_id,
+                    "guard",
+                    "The work sent before changes the same lines as newer commits. CoderHelm keeps it.",
+                );
+                Some(End::new(
+                    Outcome::NotReady,
+                    runner_api::goes_on::CLASHES,
+                    None,
+                ))
+            }
+            Err(err) => {
+                log::event("sent_not_put", &[("run", &c.run_id), ("class", err.class)]);
+                Some(End::new(
+                    Outcome::NotReady,
+                    runner_api::goes_on::NOT_GOT,
+                    None,
+                ))
+            }
+        };
+        if let Some(e) = e {
+            cleanup(&worktree);
+            finish(ctx, c, shared, &e);
+            return e;
         }
     }
     // The run page says where the round works from the start.
@@ -1619,6 +1726,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         if choice.is_some() {
             text.push_str(&ready.prompt_tail());
         }
+        if before.is_some() {
+            text.push_str(crate::goes_on::PROMPT);
+        }
         text
     };
     type Input = Arc<Mutex<Option<std::process::ChildStdin>>>;
@@ -1719,6 +1829,20 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
         Some((child, line_rx, stderr_buf, input))
     };
+    // A plan round writes nothing in its copies.
+    if !plan_round {
+        let parts = part_copies.borrow();
+        let parts = parts.iter();
+        let parts = parts.map(|p| (p.repo.as_str(), p.worktree.as_path(), p.base_sha.as_str()));
+        let own = (b.repo.as_str(), worktree.as_path(), b.base_sha.as_str());
+        let copies: Vec<_> = std::iter::once(own).chain(parts).collect();
+        if !crate::kept::begins(&c.run_id, &b.ticket_key, &copies) {
+            cleanup(&worktree);
+            let e = End::new(Outcome::NotReady, "R-DISK", None);
+            finish(ctx, c, shared, &e);
+            return e;
+        }
+    }
     let Some((mut child, mut line_rx, mut stderr_buf, mut input)) = start(&ladder[rung]) else {
         cleanup(&worktree);
         let mut e = End::new(Outcome::NotReady, "R-CLAUDE-MISSING", None);
@@ -2128,6 +2252,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 &ctx.api,
                 &ctx.device_id,
                 &c.run_id,
+                &b.repo,
                 c.round,
                 shared.epoch.load(Ordering::SeqCst),
                 &b.base_sha,
@@ -2318,8 +2443,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     if matches!(end.code, "R-EPOCH-MOVED" | "R-WIPE") {
         ob.buffer.delete();
-        if end.code == "R-EPOCH-MOVED" && !plan_round {
-            keep_unsent(&worktree);
+        if end.code == "R-WIPE" {
+            nothing_stays();
         }
         cleanup(&worktree);
         return end;
@@ -2674,16 +2799,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 end = End::new(Outcome::Failed, "R-UPLOAD-REFUSED", None);
             }
             Ok(None) if kind == UploadKind::Final => {
-                // Changes that couldn't be committed are still changes.
-                if git::uncommitted(&worktree) {
-                    keep_unsent(&worktree);
-                }
                 end = End::new(Outcome::Failed, "R-NO-CHANGES", None);
             }
             Ok(_) => {}
             Err(ApiError::EpochMoved) | Err(ApiError::Wipe(_)) => {
                 ob.buffer.delete();
-                keep_unsent(&worktree);
                 cleanup(&worktree);
                 return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
             }

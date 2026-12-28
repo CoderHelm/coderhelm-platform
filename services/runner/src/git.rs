@@ -132,7 +132,7 @@ pub struct GitError {
     pub class: &'static str,
 }
 
-fn run(mut c: Command) -> Result<Output, GitError> {
+pub(crate) fn run(mut c: Command) -> Result<Output, GitError> {
     let out = c.output().map_err(|e| GitError {
         // Only a git that isn't there is "missing"; one that didn't start
         // for another reason is a plain failure.
@@ -148,6 +148,27 @@ fn run(mut c: Command) -> Result<Output, GitError> {
         let class = classify(&String::from_utf8_lossy(&out.stderr));
         Err(GitError { class })
     }
+}
+
+/// [`run`] for a command that reads `sent`: its output. In a copy, git can't
+/// open a file of the runner's own folder ([`copies::command`]).
+pub(crate) fn fed(mut c: Command, sent: &[u8]) -> Result<Vec<u8>, GitError> {
+    use std::io::Write;
+    let failed = |_| GitError { class: "failed" };
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = c.spawn().map_err(failed)?;
+    let wrote = match child.stdin.take() {
+        Some(mut to) => to.write_all(sent),
+        None => Ok(()),
+    };
+    let out = child.wait_with_output().map_err(failed)?;
+    wrote.map_err(failed)?;
+    if !out.status.success() {
+        return Err(GitError { class: "failed" });
+    }
+    Ok(out.stdout)
 }
 
 /// How long GitHub may send nothing before a fetch is given up.
@@ -390,7 +411,7 @@ pub fn add_worktree(
     branch: &str,
     base_sha: &str,
 ) -> Result<(), GitError> {
-    if crate::handover::keeps(worktree) {
+    if crate::handover::keeps(worktree) || !crate::kept::let_go(worktree) {
         return Err(GitError { class: "failed" });
     }
     let _ = remove_worktree(clone, worktree);
@@ -406,7 +427,7 @@ pub fn add_worktree(
 }
 
 pub fn remove_worktree(clone: &Path, worktree: &Path) -> Result<(), GitError> {
-    if crate::handover::keeps(worktree) {
+    if crate::handover::keeps(worktree) || !crate::kept::let_go(worktree) {
         return Err(GitError { class: "failed" });
     }
     let wt = worktree.to_string_lossy().to_string();
@@ -421,7 +442,7 @@ pub fn remove_worktree(clone: &Path, worktree: &Path) -> Result<(), GitError> {
 /// for one, and a copy of the person's own clone has neither here: theirs
 /// are in the global configuration [`cmd`] leaves out. Whichever of the two
 /// the clone doesn't set itself is the runner's.
-fn committing(dir: &Path) -> Command {
+pub(crate) fn committing(dir: &Path) -> Command {
     let mut c = cmd(Some(dir));
     for (key, ours) in [
         ("user.name", "CoderHelm run"),

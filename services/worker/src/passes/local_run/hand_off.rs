@@ -108,7 +108,7 @@ pub(crate) fn limits(
 pub(crate) fn wait_until(d: &Decision, max_hold_hours: u32, now: i64) -> (i64, i64) {
     match d.wait_minutes {
         Some(Some(m)) => (now + i64::from(m) * 60, 0),
-        Some(None) => (0, now + i64::from(max_hold_hours.max(1)) * 3600),
+        Some(None) => Work::longest_wait(max_hold_hours, now),
         // A ready machine: offered now, and the team's default wait for
         // it to claim.
         None => (now + 10 * 60, 0),
@@ -613,6 +613,7 @@ pub(crate) async fn write_round(
         triggers: follow.map(|f| f.triggers.clone()).unwrap_or_default(),
         what: follow.map(|f| f.what.clone()).unwrap_or_default(),
         start_approved: follow.is_some_and(|f| f.approved),
+        checks: brief.check_only.is_some(),
         ..Default::default()
     };
     // Team work goes only to the machine it was routed to, as that kind.

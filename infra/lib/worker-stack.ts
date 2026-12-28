@@ -408,6 +408,7 @@ export class WorkerStack extends cdk.Stack {
       // Into the storage stack's log bucket (this stack depends on it: app.ts).
       logAccessTo(sandboxBucket, cfg, "sandbox");
 
+      const keepsDownloads = cfg.layout === "single-origin";
       const sandboxProject = new codebuild.Project(this, "SandboxProject", {
         projectName: `${prefix}-sandbox`,
         timeout: cdk.Duration.minutes(15),
@@ -423,10 +424,10 @@ export class WorkerStack extends cdk.Stack {
         },
         logging: { cloudWatch: { logGroup: sandboxLogGroup } },
         // Playwright's browsers and the package managers' downloads, kept on
-        // the build host between builds (the buildspec's `cache.paths`): an
-        // end-to-end run, page check or probe reuses the last browser
-        // download, and an install the last packages fetched.
-        cache: codebuild.Cache.local(codebuild.LocalCacheMode.CUSTOM),
+        // the build host between builds (the buildspec's `cache.paths`) on a
+        // self-hosted install. On the hosted deployment (split layout) builds
+        // don't share a download cache: each downloads what it needs.
+        cache: keepsDownloads ? codebuild.Cache.local(codebuild.LocalCacheMode.CUSTOM) : undefined,
         // NO_SOURCE: the worker passes a presigned URL for the tarball + the
         // derived check command as env overrides. The buildspec fetches, extracts, runs the
         // checks, and emits a parseable verdict marker. The verdict is read from
@@ -505,10 +506,13 @@ export class WorkerStack extends cdk.Stack {
                   "# What it writes to $CODERHELM_OUT goes back through the presigned PUT.",
                   'if [ -n "$SCRIPT_CMD" ]; then',
                   '  export CODERHELM_OUT="$PWD/.coderhelm-out"; mkdir -p "$CODERHELM_OUT"',
-                  '  if [ -n "$SANDBOX_SECRET_URL" ]; then GH_TOKEN="$(curl -fsS --retry 3 --noproxy "*" "$SANDBOX_SECRET_URL")"; export GH_TOKEN; export GITHUB_TOKEN="$GH_TOKEN"; fi',
-                  "  unset SANDBOX_SECRET_URL",
                   '  echo "===CODERHELM_SCRIPT_START==="',
-                  '  bash -c "$SCRIPT_CMD"; CODE=$?',
+                  "  # $SCRIPT_SETUP, when set, installs what the script needs before its",
+                  "  # secret is fetched, and isn't given the secret's address.",
+                  '  CODE=0; if [ -n "$SCRIPT_SETUP" ]; then env -u SANDBOX_SECRET_URL bash -c "$SCRIPT_SETUP"; CODE=$?; fi',
+                  '  if [ "$CODE" = 0 ] && [ -n "$SANDBOX_SECRET_URL" ]; then GH_TOKEN="$(curl -fsS --retry 3 --noproxy "*" "$SANDBOX_SECRET_URL")"; export GH_TOKEN; export GITHUB_TOKEN="$GH_TOKEN"; fi',
+                  "  unset SANDBOX_SECRET_URL",
+                  '  if [ "$CODE" = 0 ]; then bash -c "$SCRIPT_CMD"; CODE=$?; else echo "The script\'s setup failed (exit $CODE)"; fi',
                   "  unset GH_TOKEN GITHUB_TOKEN",
                   '  echo "===CODERHELM_SCRIPT_END exit=$CODE==="',
                   '  ( cd "$CODERHELM_OUT" && find . -type f | sed "s|^\\./||" | head -400 > /tmp/outs.txt',
@@ -555,9 +559,7 @@ export class WorkerStack extends cdk.Stack {
           },
           // The package managers' downloads too (`review_verify::PM_CACHE`):
           // a workspace install fetches only what changed since the last build.
-          cache: {
-            paths: ["/root/.cache/ms-playwright/**/*", "/root/.cache/coderhelm-pm/**/*"],
-          },
+          ...(keepsDownloads ? { cache: { paths: ["/root/.cache/ms-playwright/**/*", "/root/.cache/coderhelm-pm/**/*"] } } : {}),
         }),
       });
 

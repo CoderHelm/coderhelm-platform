@@ -52,6 +52,8 @@ pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     "resume",
     "review",
     "customer_guard",
+    // A pull request proved on a hosted simulator.
+    "expo_proof",
     "review_reminder",
     "review_sweep",
     // CoderHelm's own reviews and threads on one pull request tidied.

@@ -70,6 +70,9 @@ fn lines(r: &Row, files: Option<&str>) -> Vec<String> {
     }
     fact("pull", &r.pr_url);
     fact("page", &r.link);
+    if !r.kept.is_empty() {
+        fact("kept", &runs::kept_words(&r.kept));
+    }
     if !r.plan.is_empty() {
         fact("plan", &r.progress);
         for t in &r.plan {

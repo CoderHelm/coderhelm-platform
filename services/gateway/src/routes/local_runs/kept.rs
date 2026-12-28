@@ -69,10 +69,12 @@ pub(super) async fn before_a_copy(
         Ok(Ok(b)) => put(state, team, run, kept, b, true).await,
         _ => false,
     };
-    let wrote = if there {
-        t.kept_is_on_branch(team, run, kept).await.map(|_| ())
-    } else {
-        t.set_run(team, run, &[(KEPT_LEFT_OUT, s(kept))]).await
+    let wrote = match &branch {
+        Ok(Ok(b)) if there => {
+            let on = t.kept_is_on_branch(team, run, kept, b).await;
+            on.map(|_| ())
+        }
+        _ => t.set_run(team, run, &[(KEPT_LEFT_OUT, s(kept))]).await,
     };
     if let Err(e) = wrote {
         tracing::warn!(run, there, error = %e, "What became of a run's kept work wasn't written");

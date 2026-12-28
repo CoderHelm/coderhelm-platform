@@ -1454,6 +1454,12 @@ pub fn worktree_from_clone(
     if let Some(parent) = worktree.parent() {
         home::private_dir(parent).map_err(|_| "No room for the run's copy.".to_string())?;
     }
+    if !crate::kept::let_go(worktree) {
+        return Err(format!(
+            "An earlier copy of this run has work that couldn't be kept anywhere else: {}",
+            worktree.display()
+        ));
+    }
     home::remove(worktree);
     let mut c = person_git(clone, env);
     if !lfs {
@@ -1478,15 +1484,17 @@ pub fn worktree_from_clone(
 }
 
 /// Removes a worktree from the clone it belongs to (the person's or
-/// CoderHelm's), never the clone.
-pub fn remove_worktree_of(clone: &Path, worktree: &Path) {
-    if crate::handover::keeps(worktree) {
-        return;
+/// CoderHelm's), never the clone. Answers whether it is gone: a copy stays
+/// when its person took it over, or when a round's work in it is nowhere else
+/// ([`crate::kept::let_go`]).
+pub fn remove_worktree_of(clone: &Path, worktree: &Path) -> bool {
+    if crate::handover::keeps(worktree) || !crate::kept::let_go(worktree) {
+        return false;
     }
     crate::copies::forget(worktree);
     if !clone.join(".git").is_dir() {
         home::remove(worktree);
-        return;
+        return true;
     }
     let _lock = CloneLock::take(clone, Duration::from_secs(60));
     let mut c = git::cmd(Some(clone));
@@ -1494,6 +1502,7 @@ pub fn remove_worktree_of(clone: &Path, worktree: &Path) {
     let _ = run_for(c, 60);
     home::remove(worktree);
     crate::copies::drop_entry(&clone.join(".git"), worktree);
+    true
 }
 
 /// The git folders a worktree of the person's clone writes to when it
@@ -2020,9 +2029,16 @@ pub fn sweep_copies(held: &[String]) -> u32 {
         if !old {
             continue;
         }
-        let clone = owner_clone(&e.path());
-        remove_worktree_of(&clone.unwrap_or_default(), &e.path());
-        n += 1;
+        // A round over several repositories has one copy of each in there.
+        let root = e.path();
+        for (_, c) in crate::copies::under(std::slice::from_ref(&root)) {
+            if c.worktree != root {
+                let clone = c.common.parent().unwrap_or(&c.common);
+                remove_worktree_of(clone, &c.worktree);
+            }
+        }
+        let clone = owner_clone(&root);
+        n += u32::from(remove_worktree_of(&clone.unwrap_or_default(), &root));
     }
     let more = [work.join(".scratch"), home::root().join("fresh")];
     let more = more.iter().filter_map(|d| std::fs::read_dir(d).ok());

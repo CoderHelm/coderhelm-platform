@@ -2183,6 +2183,12 @@ pub(super) async fn handle_pull_request(
         queue_customer_guard(state, payload, installation_id, team_id).await;
     }
 
+    // The simulator proof's label was added, or a pull request carrying it was
+    // pushed to: it runs now, not at the next look.
+    if action == "labeled" || action == "synchronize" {
+        super::expo_proof::on_pull_request(state, payload, installation_id, team_id).await;
+    }
+
     // A security fix's pull request closed or reopened (CoderHelm's, or a
     // bot's it adopted): its findings follow at once, before any return
     // below. The worker's sweep catches a delivery that never arrives.
@@ -2493,6 +2499,9 @@ pub(super) async fn handle_pull_request(
             .cloned()
             .unwrap_or_default();
 
+        if !run_id.is_empty() && is_primary {
+            crate::routes::local_runs::handed::pull_closed(state, team_id, &run_id).await;
+        }
         if !run_id.is_empty() && !merged {
             // Closed without merging: the run keeps its status; analytics
             // record the outcome so merge rate counts it honestly.

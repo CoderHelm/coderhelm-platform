@@ -479,9 +479,10 @@ fn header(n: usize) -> String {
     format!("--- verify step {n} output ---")
 }
 
-/// Where the package managers keep their downloads in the sandbox: the
-/// sandbox keeps this folder between builds (the buildspec's cache paths),
-/// so a workspace install fetches only what changed.
+/// Where the package managers keep their downloads in the sandbox. A
+/// self-hosted install's sandbox keeps this folder between builds (the
+/// buildspec's cache paths), so a workspace install fetches only what
+/// changed; the hosted service starts each build without it.
 pub const PM_CACHE: &str = "/root/.cache/coderhelm-pm";
 
 /// The line that points npm, pnpm and yarn at [`PM_CACHE`], unless the
