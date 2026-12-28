@@ -1207,7 +1207,7 @@ async fn make_offers(
         if machine.busy >= machine.free_slots {
             break;
         }
-        if w.hold_until > t_now {
+        if w.not_before() > t_now {
             continue;
         }
         if !offer_of(w).allowed_by(person) || !goes_on::may_have(runs.get(&w.run_id), w, goes_on) {

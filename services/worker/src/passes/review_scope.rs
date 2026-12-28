@@ -334,18 +334,35 @@ pub fn code_files(since: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The most files GitHub lists in one compare.
+const COMPARE_FILES_MAX: usize = 300;
+
 /// Whether the PR's own change (its base...head compare) is the same at two
 /// heads: the same files, each with the same status and the same added and
 /// removed lines. After pushes that only merge the base branch in (work
 /// already merged there), the PR's change is the one approved even though
 /// the commits since the approval change code. Line numbers and context
 /// lines may move with the base and don't count. A file whose patch GitHub
-/// didn't send, or a compare without its file list, is never the same.
+/// didn't send (an image, a large lockfile) is the same only when its
+/// content is: the same blob. A compare without its file list, or with as
+/// many files as GitHub lists at most (the rest is cut off), is never the
+/// same.
 pub fn same_own_change(at_approval: &Value, now: &Value) -> bool {
     fn changes(compare: &Value) -> Option<Vec<(String, String, Vec<String>)>> {
+        let files = compare["files"].as_array()?;
+        if files.len() >= COMPARE_FILES_MAX {
+            return None;
+        }
         let mut out = Vec::new();
-        for f in compare["files"].as_array()? {
+        for f in files {
             let (name, status, lines) = own_file_change(f);
+            let blob = || {
+                f["sha"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| vec![format!("blob {s}")])
+            };
+            let lines = lines.or_else(blob);
             out.push((name?, status, lines?));
         }
         out.sort();
@@ -905,6 +922,24 @@ mod tests {
         let no_patch = since(vec![file("src/orders.rs", "modified", None)]);
         assert!(!same_own_change(&no_patch, &no_patch));
         assert!(!same_own_change(&json!({}), &json!({})));
+        // Unless its content is the same.
+        let picture = |blob: &str| {
+            let mut f = file("logo.png", "modified", None);
+            f["sha"] = json!(blob);
+            since(vec![f])
+        };
+        assert!(same_own_change(&picture("b1"), &picture("b1")));
+        assert!(!same_own_change(&picture("b1"), &picture("b2")));
+        // A list as long as GitHub gives at most hides what comes after it.
+        let many = |n: usize| {
+            since(
+                (0..n)
+                    .map(|i| file(&format!("src/f{i}.rs"), "modified", Some("@@\n-a\n+b")))
+                    .collect(),
+            )
+        };
+        assert!(same_own_change(&many(299), &many(299)));
+        assert!(!same_own_change(&many(300), &many(300)));
     }
 
     #[test]

@@ -2233,6 +2233,9 @@ pub struct Work {
     /// Epoch seconds the cloud takes it if no machine has; 0 under `wait`
     /// (then `hold_until`).
     pub fallback_at: i64,
+    /// Alone, the longest it waits for a machine, which may take it any
+    /// time before. Beside a later `fallback_at`, a Claude plan's reset:
+    /// nothing takes it before ([`Work::not_before`]).
     pub hold_until: i64,
     /// The person pressed Start on the dashboard (they ask before each
     /// start): offers carry `approved`.
@@ -2291,6 +2294,27 @@ impl Work {
         match self.fallback_at {
             0 => self.hold_until,
             at => at,
+        }
+    }
+
+    /// `(fallback_at, hold_until)` of a round that waits for a machine, for
+    /// `hours` at most: one that is ready takes it at once.
+    pub fn longest_wait(hours: u32, now: i64) -> (i64, i64) {
+        (0, now + i64::from(hours.max(1)) * 3600)
+    }
+
+    /// Its person waits for the machine: `hours` more, counted from a plan's
+    /// reset when one is still to come.
+    pub fn wait_longer(&mut self, hours: u32, now: i64) {
+        self.hold_until = self.not_before();
+        self.fallback_at = now.max(self.hold_until) + i64::from(hours) * 3600;
+    }
+
+    /// The first moment a machine may take it; 0 when it may now.
+    pub fn not_before(&self) -> i64 {
+        match self.fallback_at {
+            0 => 0,
+            _ => self.hold_until,
         }
     }
 
