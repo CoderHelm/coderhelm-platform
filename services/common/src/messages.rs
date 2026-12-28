@@ -278,6 +278,10 @@ pub enum WorkerMessage {
     /// CoderHelm's PR closed: score what happened to it (`crate::rewards`).
     #[serde(rename = "reward_outcome")]
     RewardOutcome(crate::rewards::RewardOutcomeMessage),
+    /// Prove a run's pull request on a simulator (`crate::ui_proof::expo`):
+    /// its label was added, or the watch found the head without a proof.
+    #[serde(rename = "expo_proof")]
+    ExpoProof(ExpoProofMessage),
     /// A repository's team memory is still in the file an older release
     /// wrote, or that release changed it since: move it over.
     #[serde(rename = "memory_move")]
@@ -619,6 +623,7 @@ impl WorkerMessage {
             WorkerMessage::Ticket(_)
             | WorkerMessage::Resume(_)
             | WorkerMessage::MarkReady(_)
+            | WorkerMessage::ExpoProof(_)
             | WorkerMessage::Restack(_) => f::RUN,
             WorkerMessage::Feedback(_) | WorkerMessage::JiraComment(_) => f::FEEDBACK,
             WorkerMessage::Lesson(_)
@@ -739,6 +744,9 @@ impl WorkerMessage {
             WorkerMessage::Resume(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
             WorkerMessage::LocalLand(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
             WorkerMessage::LocalTick(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
+            WorkerMessage::ExpoProof(m) => {
+                (!m.run_id.is_empty()).then_some((m.team_id.as_str(), m.run_id.as_str()))
+            }
             WorkerMessage::LocalNotice(_) => None,
             WorkerMessage::ToolProposals(_)
             | WorkerMessage::HiddenSuggest(_)
@@ -936,6 +944,35 @@ pub struct ReviewTidyMessage {
     pub pr_number: u64,
     /// What sent it: `push`, `checks`, `merged`, `closed`.
     pub reason: String,
+}
+
+/// One pull request proved on a simulator: a run's (`run_id`), or one a
+/// person opened (`run_id` empty, `person` set).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExpoProofMessage {
+    pub team_id: String,
+    pub run_id: String,
+    /// The label was just added: a head already proved is proved again.
+    #[serde(default)]
+    pub asked: bool,
+    /// How many times it already waited for the head's checks.
+    #[serde(default)]
+    pub waited: u32,
+    /// How many times its update wasn't published yet.
+    #[serde(default)]
+    pub missed: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<PersonPr>,
+}
+
+/// A pull request a person opened, at the head its event was about.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct PersonPr {
+    pub installation_id: u64,
+    /// `owner/name`.
+    pub repo: String,
+    pub pr: u64,
+    pub head: String,
 }
 
 /// One pull request the customer details guard reads (`crate::customer_guard`).

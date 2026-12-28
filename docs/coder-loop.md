@@ -159,6 +159,29 @@ The causes were in the loop, not only in prompt wording:
    preview's own host (`preview_access`); a sign-in wall is said with where
    to give that access.
 
+   **An Expo app, on a hosted simulator.** An app has no preview address, so
+   its UI proof opens EAS Updates instead: the pull request's and the base
+   branch's, one after the other, on the same finished development build, on
+   an iOS simulator Expo hosts (`ui_proof::expo`, `passes::ui_proof_expo`).
+   A team connects it per repository (`/repos/:owner/:name/expo-proof`): the
+   EAS project, its build profile, how its update branches are named (`{pr}`
+   or `{branch}`; the base's is the branch the pull request merges into
+   unless the team names one), an Expo access token, a test account
+   when the app needs one, and when it runs (`off`; `label`, the default; or
+   `always`). The model writes the steps and CoderHelm's driver
+   (`services/worker/ui_proof/expo.mjs`) runs them; no model key goes to
+   Expo. It waits for the head's other checks, since one of them publishes
+   the update, and opens only an update published from the head commit (or
+   GitHub's test merge of it); with none yet it tries again every 5 minutes,
+   3 times. A check on a blank screen proves nothing. One session a proof and
+   one proof at a time on a pull request, stopped at the end and limited to
+   the minutes the team set (3 to 8), fewer when the install left less of the
+   sandbox's time. The packages are installed before the token and the test
+   account are fetched. A pull request
+   a person opened gets one too, only while it carries the label: what to
+   show comes from its description, its Jira ticket or its title, the frames
+   go on the "CoderHelm UI proof" check, and one comment says how it went.
+
    **Two ways, end to end.** Before the pull request is called done, once
    its preview is up and its own end-to-end checks passed, the pull request
    watch runs each criterion's test (the one the criteria map names, else a
