@@ -33,7 +33,9 @@ pub async fn run(
     // pull request: the whole message waits until the run goes on.
     let asked = msg.clone();
     let again = crate::models::WorkerMessage::Feedback(msg.clone());
-    if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await? {
+    if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await?
+        || super::local_run::fix_route::after_the_fix(state, &asked).await?
+    {
         return Ok(());
     }
 
@@ -191,6 +193,11 @@ pub async fn run(
         }
     };
 
+    // A fix may have been parked while this waited for the slot.
+    if super::local_run::fix_route::after_the_fix(state, &asked).await? {
+        return Ok(());
+    }
+
     // The run's ticket and what its requester said not to do in earlier
     // rounds: a stored "one push" skips the extra update push below.
     let ticket_info = super::review_fix::Ticket::load(state, &msg.team_id, &msg.run_id).await;
@@ -215,6 +222,9 @@ pub async fn run(
         msg.review_body = w.round_body(&msg.review_body);
         super::local_run::sent_work::taken_up(state, &msg.team_id, &msg.run_id, &w.wip_branch)
             .await;
+    } else if let Some(ask) = ask_of_a_parked_fix(state, &msg).await {
+        // This round takes its place on the run.
+        msg.review_body = format!("{ask}\n\n## The new comment\n{}", msg.review_body);
     }
 
     // Whether the pre-feedback conflict resolution pushed a merge commit —
@@ -4956,6 +4966,20 @@ mod write_schema_tests {
     }
 }
 
+/// What a parked fix that nothing else would ask for again was asked, when it
+/// has no work yet (`outstanding_work`) and its run doesn't go on by itself.
+async fn ask_of_a_parked_fix(state: &WorkerState, msg: &FeedbackMessage) -> Option<String> {
+    use common::run_round::{Kind, Round, State};
+    if msg.round_attempt > 0 {
+        return None;
+    }
+    let item = super::token_room::run_item(state, &msg.team_id, &msg.run_id).await;
+    let round = Round::from_item(&item.ok()?)?;
+    let only_here = matches!(round.kind, Kind::SecurityFix | Kind::PlannedWork);
+    let waits = round.state == State::Pending && only_here;
+    waits.then(|| format!("## Still to do from before\n{}", round.feedback.trim()))
+}
+
 /// The reply of a comment round whose last step was cut off before it gave
 /// its own account: what it changed is on the pull request's commit.
 const CUT_ACCOUNT: &str = "The changes for these comments are in the commit pushed to this pull \
@@ -4972,25 +4996,26 @@ async fn outstanding_work(
     github: &GitHubClient,
     msg: &FeedbackMessage,
 ) -> Option<common::held_work::Outstanding> {
-    let item = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.runs_table_name)
-        .key(
-            "team_id",
-            aws_sdk_dynamodb::types::AttributeValue::S(msg.team_id.clone()),
-        )
-        .key(
-            "run_id",
-            aws_sdk_dynamodb::types::AttributeValue::S(msg.run_id.clone()),
-        )
-        .send()
+    let item = super::token_room::run_item(state, &msg.team_id, &msg.run_id)
         .await
-        .ok()?
-        .item?;
-    // A round being worked or parked owns its WIP branch.
-    if common::run_round::Round::from_item(&item).is_some() {
-        return None;
+        .ok()?;
+    // This round has the run's writer slot, so nobody works on the one that is
+    // on the record: its work and its ask are taken up, never written over.
+    if let Some(round) = common::run_round::Round::from_item(&item) {
+        let pr = super::round::Pr {
+            state,
+            run: (&msg.team_id, &msg.run_id),
+            github,
+            owner: &msg.repo_owner,
+            repo: &msg.repo_name,
+            branch: item.get("branch")?.as_s().ok()?,
+        };
+        if !super::round::has_work(&pr, &round.wip_branch).await {
+            return None;
+        }
+        let why = "another comment came first";
+        let left = common::run_round::Incomplete::of(&round, why, &round.started_at);
+        return common::held_work::Outstanding::from_incomplete(&left);
     }
     if let Some(w) = common::run_round::Incomplete::from_item(&item)
         .as_ref()

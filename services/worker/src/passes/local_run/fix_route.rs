@@ -1160,6 +1160,51 @@ pub(crate) async fn hold(
     Ok(true)
 }
 
+/// Keeps the comment `m` for later while a parked fix of its run goes first
+/// (`round::a_fix_goes_first`): whether it did.
+pub(crate) async fn after_the_fix(
+    state: &WorkerState,
+    m: &common::messages::FeedbackMessage,
+) -> Result<bool, NotKept> {
+    use crate::passes::{round, token_room};
+    // On a person's pull request the comment's round takes the fix's work up.
+    if crate::clients::kept::current().is_some() {
+        return Ok(false);
+    }
+    let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
+    let again = WorkerMessage::Feedback(m.clone());
+    let item = match token_room::run_item(state, team, run_id).await {
+        Ok(item) => item,
+        Err(e) => {
+            warn!(run_id, error = %e, "The run's round couldn't be read; the comment comes again");
+            return comes_again(state, &again, 60).await;
+        }
+    };
+    if !round::a_fix_goes_first(&item) {
+        return Ok(false);
+    }
+    match keep_for_later(state, team, run_id, &again).await {
+        Ok(true) => {
+            let line = "A fix on the pull request is under way. What was said there is looked at right after it.";
+            crate::passes::add_progress_note(state, team, run_id, line).await;
+        }
+        Ok(false) => {}
+        Err(e) => {
+            warn!(run_id, error = %e, "The comment wasn't kept; it comes again");
+            return comes_again(state, &again, 300).await;
+        }
+    }
+    if token_room::is_token_wait(&item) {
+        // The limit may allow the fix by now.
+        token_room::wake_team(state, team, &[&item]).await;
+    }
+    // The fix may have ended in the same moment, and nobody else sends this.
+    let round = tables(state).run_local(team, run_id).await;
+    let round = round.ok().flatten().map_or(0, |r| r.round);
+    release_or_later(state, team, run_id, round).await;
+    Ok(true)
+}
+
 /// Keeps `again` on the run until [`release_waiting`] sends it. Whether it is
 /// new.
 pub(crate) async fn keep_for_later(
@@ -1546,7 +1591,10 @@ pub(crate) async fn release_waiting(
     if let Some(m) = rec.landing.as_ref().filter(|_| landing::on_its_way(&rec)) {
         return tell_not_landed(state, team, run_id, m, &rec.status).await;
     }
-    if [PENDING, QUEUED, RUNNING].contains(&rec.status.as_str()) {
+    // Or when a parked fix has gone on: a comment never takes its branch.
+    let item = crate::passes::token_room::run_item(state, team, run_id).await?;
+    let fix_first = crate::passes::round::a_fix_goes_first(&item);
+    if fix_first || [PENDING, QUEUED, RUNNING].contains(&rec.status.as_str()) {
         return match look_again(state, team, run_id, rec.round, LOOK_SECS).await {
             true => Ok(()),
             false => Err("the next look couldn't be queued".into()),
