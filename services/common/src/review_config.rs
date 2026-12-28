@@ -104,6 +104,10 @@ pub const MAX_INSTRUCTIONS: usize = 20_000;
 pub enum Reject {
     /// The instructions are longer than [`MAX_INSTRUCTIONS`].
     TooLarge,
+    /// The save would let auto-merge merge people's pull requests that no
+    /// person approved, and nobody said yes to exactly that
+    /// ([`MERGE_UNREVIEWED_YES`]).
+    UnreviewedMerges,
     /// A value is not one the setting takes; the text says which.
     Bad(&'static str),
 }
@@ -115,9 +119,26 @@ impl std::fmt::Display for Reject {
                 f,
                 "The review instructions are longer than {MAX_INSTRUCTIONS} characters."
             ),
+            Reject::UnreviewedMerges => write!(
+                f,
+                "With auto-merge on and a person's approval off, people's pull requests merge \
+                 without anyone's review. Make this change in the reviewer settings, which ask \
+                 you to confirm."
+            ),
             Reject::Bad(why) => write!(f, "{why}"),
         }
     }
+}
+
+/// The extra yes of a save that turns a person's approval off while
+/// auto-merge is on (or the other way round). Never stored: each such change
+/// is asked again.
+pub const MERGE_UNREVIEWED_YES: &str = "confirm_merge_without_approval";
+
+/// Whether these settings merge people's pull requests no person approved.
+pub fn merges_unreviewed(view: &Value) -> bool {
+    view["auto_merge"].as_bool().unwrap_or(false)
+        && !view["require_human_approval"].as_bool().unwrap_or(true)
 }
 
 fn item_bool(item: &Item, k: &str, d: bool) -> bool {
@@ -202,10 +223,9 @@ pub const DEFAULTS_VERSION: u64 = 2;
 /// Settings whose value follows CoderHelm's current default until someone
 /// chooses one: (field, the default before choices were recorded, now).
 ///
-/// - `auto_merge`: CoderHelm merges once the repo's own rules are met (the
-///   approvals the branch requires and every check green); it never
-///   bypasses branch protection, and waits for a person where the repo
-///   needs one (`worker::passes::await_merge`).
+/// - `auto_merge`: CoderHelm merges once a person approved, every check is
+///   green and the repo's own rules are met. Its own pull requests never
+///   merge without a person's approval (`worker::passes::await_merge`).
 /// - `reminders_enabled`: reminders post only to a chat channel connected
 ///   for the repo; with none, nothing is sent.
 /// - `retarget_stacked`: when a person's pull request merges, the open pull
@@ -420,6 +440,16 @@ pub fn build(
     let instructions = body["instructions"].as_str().unwrap_or("");
     if instructions.len() > MAX_INSTRUCTIONS {
         return Err(Reject::TooLarge);
+    }
+    let after = serde_json::json!({
+        "auto_merge": body["auto_merge"].as_bool().unwrap_or(now_default("auto_merge")),
+        "require_human_approval": body["require_human_approval"].as_bool().unwrap_or(true),
+    });
+    if merges_unreviewed(&after)
+        && !prior.is_some_and(|p| merges_unreviewed(&view(p)))
+        && body[MERGE_UNREVIEWED_YES].as_bool() != Some(true)
+    {
+        return Err(Reject::UnreviewedMerges);
     }
     let label = {
         let l = body["label"].as_str().unwrap_or(DEFAULT_LABEL).trim();
@@ -647,6 +677,7 @@ mod tests {
             "reminders_enabled": true, "reminder_cooldown_hours": 12,
             "health_log_groups": ["/aws/lambda/x"],
             "after_deploy": "every", "after_deploy_hours": 72, "after_deploy_auto_fix": true,
+            MERGE_UNREVIEWED_YES: true,
         });
         let item = build("T", "o/r", &body, None, "now", W).unwrap();
         let v = view(&item);
@@ -880,5 +911,57 @@ mod tests {
         assert_eq!(ch["verify_tests"].how, How::Setup);
         assert_eq!(ch.len(), 1);
         assert_eq!(view(&item)["auto_merge"], true);
+    }
+}
+
+#[cfg(test)]
+mod unreviewed_merges {
+    use super::*;
+    use serde_json::json;
+
+    fn save(prior: Option<&Item>, body: Value) -> Result<Item, Reject> {
+        build(
+            "TEAM#acme",
+            "acme/web",
+            &body,
+            prior,
+            "2030-01-01T00:00:00Z",
+            Who {
+                by: "dana@acme.dev",
+                how: How::Person,
+                field: None,
+            },
+        )
+    }
+
+    #[test]
+    fn merging_without_a_person_takes_its_own_yes() {
+        let off = json!({"auto_merge": true, "require_human_approval": false});
+        assert!(matches!(
+            save(None, off.clone()),
+            Err(Reject::UnreviewedMerges)
+        ));
+        // From either side: auto-merge turned on where the approval is off.
+        let apart = save(
+            None,
+            json!({"auto_merge": false, "require_human_approval": false}),
+        );
+        let apart = apart.unwrap();
+        assert!(matches!(
+            save(Some(&apart), off.clone()),
+            Err(Reject::UnreviewedMerges)
+        ));
+        let mut yes = off.clone();
+        yes[MERGE_UNREVIEWED_YES] = json!(true);
+        let on = save(Some(&apart), yes).unwrap();
+        assert!(!on.contains_key(MERGE_UNREVIEWED_YES));
+        // Said once: other settings of the repo save without asking again.
+        assert!(save(Some(&on), off.clone()).is_ok());
+        // Turned back on, then off: asked again.
+        let back = save(Some(&on), json!({"auto_merge": true})).unwrap();
+        assert!(matches!(
+            save(Some(&back), off),
+            Err(Reject::UnreviewedMerges)
+        ));
     }
 }
