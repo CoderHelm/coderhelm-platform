@@ -2420,7 +2420,8 @@ pub(super) async fn send_feedback_message(
 async fn held_by_the_limit(state: &WorkerState, asked: &FeedbackMessage) -> bool {
     use super::token_room;
     let (team, run_id) = (asked.team_id.as_str(), asked.run_id.as_str());
-    let why = super::over_limit(state, team, run_id).await;
+    // The round is the cloud's, also on a run whose code a machine wrote.
+    let why = super::check_budget_exceeded(state, team).await;
     let waits = matches!(token_room::waits(state, team, run_id).await, Ok(Some(_)));
     (why.is_some() || waits) && token_room::comment_waits(state, asked, why.as_deref(), None).await
 }

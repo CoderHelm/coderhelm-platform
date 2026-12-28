@@ -1210,8 +1210,13 @@ mod continuation_tests {
         // Offered, not started: like any run.
         assert!(!super::on_a_machine(&r, "mac"));
         r.lease.epoch = 1;
+        r.kind = common::local_runs::api::run::RoundKind::Plan;
         assert!(super::on_a_machine(&r, "mac"));
         assert!(!super::on_a_machine(&r, "cloud"));
+        // Its code round moved to the cloud, which hasn't begun.
+        r.kind = common::local_runs::api::run::RoundKind::Initial;
+        assert!(!super::on_a_machine(&r, "mac"));
+        r.kind = common::local_runs::api::run::RoundKind::Plan;
         // Its code went to the cloud.
         r.cloud_code_started_at = 1;
         assert!(!super::on_a_machine(&r, "mac"));
@@ -2111,7 +2116,7 @@ pub async fn orchestrate_ticket(
             fail_run(state, &msg, &run_id, &reason, &usage, 0).await;
         } else {
             // No record to fail: the ticket still hears why.
-            notify_ticket_failed(state, &msg, &run_id, &reason).await;
+            notify_ticket_failed(state, &msg, &run_id, &reason, None).await;
         }
         release_ticket_lock(state, &msg.team_id, &msg.ticket_id).await;
         return Err(reason.into());
@@ -5689,6 +5694,17 @@ async fn run_passes(
         // In the cloud: a person may still move it to a machine until the
         // cloud's coder first writes (`local_run::move_run`).
         local_run::hand_off::keep_for_move(state, msg, run_id, &branch_name, only).await;
+    }
+    // A machine planned it and the cloud writes its code: the limit, which
+    // didn't hold the plan, holds the run from here.
+    if !can_skip_implement {
+        if let Some(reason) = limit_after_a_machines_plan(state, &msg.team_id, run_id).await {
+            info!(run_id, team_id = %msg.team_id, %reason, "Run paused before its code: the token limit is reached");
+            close_memory(state, agent_memory.take()).await;
+            let duration = start.elapsed().as_secs();
+            let _ = end_at_usage_limit(state, msg, run_id, &reason, usage, duration).await;
+            return Ok(());
+        }
     }
     record_coder_memory_use(state, msg, run_id, &coder_memory_ids).await;
 
@@ -13553,12 +13569,27 @@ async fn over_limit(state: &WorkerState, team_id: &str, run_id: &str) -> Option<
     Some(reason)
 }
 
-/// Whether a person's machine is doing the run: it codes there, or it planned
-/// it and the cloud hasn't started its code.
+/// The refusal for a run that a machine planned and the cloud is to code.
+async fn limit_after_a_machines_plan(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Option<String> {
+    let plan_on = local_run::land::rec_text(state, team_id, run_id, "plan_on").await;
+    if plan_on != common::local_runs::api::plan_here::PlanOn::Mac.as_str() {
+        return None;
+    }
+    check_budget_exceeded(state, team_id).await
+}
+
+/// Whether a person's machine is doing the run: it codes there, or its plan
+/// was the last thing done and the cloud hasn't started its code. A run whose
+/// code round moved, or was given back, is the cloud's.
 fn on_a_machine(r: &common::local_runs::store::RunRecord, plan_on: &str) -> bool {
     use common::local_runs::api::machines::Executor;
     r.executor == Executor::Local
         || (plan_on == common::local_runs::api::plan_here::PlanOn::Mac.as_str()
+            && r.kind == common::local_runs::api::run::RoundKind::Plan
             && r.cloud_code_started_at == 0
             && r.lease.epoch > 0)
 }
@@ -13808,28 +13839,33 @@ async fn end_with(
     // Check token usage against limit and send warning if needed
     check_token_usage_warning(state, &msg.team_id, usage).await;
 
-    notify_ticket_failed(state, msg, run_id, &decided.said).await;
+    notify_ticket_failed(state, msg, run_id, &decided.said, decided.waits.as_deref()).await;
 }
 
 /// Tells the ticket the run failed and why: a GitHub issue comment or a Jira
-/// comment, with a link to the run.
+/// comment, with a link to the run. `waits`: said instead for a run that only
+/// waits and goes on by itself.
 async fn notify_ticket_failed(
     state: &WorkerState,
     msg: &TicketMessage,
     run_id: &str,
     error_msg: &str,
+    waits: Option<&str>,
 ) {
     // One live comment per ticket for the run: the failure rewrites the
     // run's earlier comment (saying what it said before), says what
     // happened in plain words, and gives the one next step for its cause.
-    use common::conversation::{cause_of, failure_comment, Say};
+    use common::conversation::{cause_of, failure_comment, waiting_comment, Say};
     let run_url = format!(
         "{}/runs/detail?id={run_id}",
         common::public_urls::app_url(&state.config.stage)
     );
-    let say = |markdown: bool| {
-        Say::status("run", failure_comment(error_msg, &run_url, markdown))
-            .meaning(format!("failed {:?} {error_msg}", cause_of(error_msg)))
+    let say = |markdown: bool| match waits {
+        // The same wait again changes nothing on the ticket.
+        Some(words) => Say::status("run", waiting_comment(words, &run_url, markdown))
+            .meaning(format!("waits {words}")),
+        None => Say::status("run", failure_comment(error_msg, &run_url, markdown))
+            .meaning(format!("failed {:?} {error_msg}", cause_of(error_msg))),
     };
     // Someone who asked since (a retry, "why did it stop?") is answered
     // with the recorded reason; with nobody asking, the status stands.
@@ -13841,10 +13877,14 @@ async fn notify_ticket_failed(
                 .to_string(),
             common::truncate_str(msg.body.trim(), 1_500).to_string(),
         )
-        .state("the run failed and stopped")
-        .stopped(common::truncate_str(error_msg, 1_200))
-        .decision(common::conversation::next_step(cause_of(error_msg)))
         .link(&run_url);
+    let facts = match waits {
+        Some(words) => facts.state(format!("the run waits and goes on by itself: {words}")),
+        None => facts
+            .state("the run failed and stopped")
+            .stopped(common::truncate_str(error_msg, 1_200))
+            .decision(common::conversation::next_step(cause_of(error_msg))),
+    };
     if matches!(msg.source, TicketSource::Github) && msg.issue_number > 0 {
         if let Ok(gh) = GitHubClient::new(
             &state.secrets.github_app_id,
@@ -13867,13 +13907,17 @@ async fn notify_ticket_failed(
             }
         }
     } else if matches!(msg.source, TicketSource::Jira) && !msg.ticket_id.is_empty() {
+        let (look, title) = match waits {
+            Some(_) => ("status", "Waiting"),
+            None => ("error", "Run failed"),
+        };
         if let Err(e) = Box::pin(conversation::reply_jira(
             &replier,
             &msg.ticket_id,
             say(false),
             &facts,
-            "error",
-            "Run failed",
+            look,
+            title,
         ))
         .await
         {

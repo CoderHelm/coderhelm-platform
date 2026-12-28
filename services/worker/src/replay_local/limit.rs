@@ -23,6 +23,16 @@ fn refuses(calls: &FixedLimit, on: bool) {
     *calls.reason.lock().unwrap() = on.then(|| REFUSED.to_string());
 }
 
+/// Runs `test` for all of `ways`, and names those that failed.
+fn each<const N: usize>(ways: [&'static str; N], test: impl Fn(&'static str)) {
+    let fails = |way: &&'static str| {
+        let t = std::panic::AssertUnwindSafe(|| test(way));
+        std::panic::catch_unwind(t).is_err()
+    };
+    let failed: Vec<_> = ways.into_iter().filter(fails).collect();
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
 impl Replay {
     /// The team's monthly limit is `max` new tokens, and 5,000 are used.
     fn limit_is(&self, max: u64) {
@@ -47,7 +57,7 @@ impl Replay {
         let story = self.whole_story();
         let row = self.row();
         assert_eq!(row["status"], json!("needs_input"), "{story}");
-        let line = row["waiting_on"]["pause"]["line"].as_str().unwrap_or("");
+        let line = row["error_message"].as_str().unwrap_or("");
         assert!(line.contains("token limit is used up"), "{line}\n{story}");
         assert!(line.contains("Resumes by itself on"), "{line}");
         let from = self.aws.store.sent().len();
@@ -63,6 +73,16 @@ impl Replay {
         let (a, b) = tokio::join!(wake_limit_waits(&self.state), wake_limit_waits(&self.state));
         let c = wake_limit_waits(&self.state).await;
         assert_eq!(a + b + c, 1, "{}", self.whole_story());
+    }
+
+    /// A machine takes the plan round and ends it.
+    async fn a_machine_has_planned(&self) {
+        let (t, now) = (self.tables(), chrono::Utc::now().timestamp());
+        let kind = RoundKind::Plan;
+        let lease = t.claim_lease(TEAM, &self.run, "device:mbp", PLAN_ROUND, kind, now, &[]);
+        let epoch = lease.await.unwrap().expect("the plan waits").epoch;
+        let over = t.release(TEAM, &self.run, "device:mbp", epoch, &[]).await;
+        assert_eq!(over.unwrap(), common::local_runs::store::Write::Done);
     }
 
     async fn delivers(&self, m: common::messages::FeedbackMessage) {
@@ -90,7 +110,7 @@ impl Replay {
 /// work there is.
 #[test]
 fn a_run_that_comes_to_the_cloud_waits_for_the_limit() {
-    for way in ["asked", "asleep", "landing", "given back"] {
+    each(["asked", "asleep", "landing", "given back"], |way| {
         deep(move || async move {
             let mut r = Replay::new().await;
             let mut kept = false;
@@ -115,9 +135,13 @@ fn a_run_that_comes_to_the_cloud_waits_for_the_limit() {
                 }
                 "given back" => tick::run(&r.state, r.given()).await.unwrap(),
                 _ => {
-                    let long_ago = chrono::Utc::now().timestamp() - 7200;
+                    // Past the longest a team can hold a run for a machine.
+                    let long_ago = chrono::Utc::now().timestamp() - 100 * 3600;
                     let kind = RoundKind::Initial;
                     let t = r.tables();
+                    let mut has = t.work(TEAM, ANA, &r.run).await.unwrap().unwrap();
+                    has.state = "claimed".into();
+                    t.put_work(&has).await.unwrap();
                     let lease = t.claim_lease(TEAM, &r.run, "device:mbp", 1, kind, long_ago, &[]);
                     let epoch = lease.await.unwrap().expect("the round is free").epoch;
                     let check = common::local_runs::TickMessage {
@@ -148,7 +172,7 @@ fn a_run_that_comes_to_the_cloud_waits_for_the_limit() {
             assert_eq!(there.as_deref() == Some(NOTED), kept, "{way}: {story}");
             assert!(r.branches().len() < 2, "{way}: {story}");
         });
-    }
+    });
 }
 
 /// The plan comes to the cloud as well: with nothing sent it is planned after
@@ -161,6 +185,7 @@ fn a_plan_that_comes_to_the_cloud_waits_for_the_limit() {
             r.ready_machine().await;
             r.step(r.ticket(Some(ANA))).await;
             r.limit_is(1000);
+            r.a_machine_has_planned().await;
             let asked = r.steps().len();
             let (plan, why) = match planned {
                 true => (good_plan(), RouteReason::AssigneeRunner),
@@ -183,6 +208,38 @@ fn a_plan_that_comes_to_the_cloud_waits_for_the_limit() {
             assert!(steps.contains(&"plan"), "{steps:?}\n{}", r.whole_story());
         });
     }
+}
+
+/// A machine plans, and the code is the cloud's by a person's choice: the run
+/// waits before its code is begun, and goes on from the machine's plan.
+#[test]
+fn a_machines_plan_waits_for_the_limit_before_the_cloud_codes_it() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        r.a_machine_has_planned().await;
+        let cloud = [("route_choice", text("cloud"))];
+        r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+        r.limit_is(1000);
+        let asked = r.steps().len();
+        let why = RouteReason::AssigneeRunner;
+        let next = r.machine_ends_plan(&good_plan(), why).await;
+        r.step(next).await;
+        assert_eq!(r.steps().len(), asked, "{}", r.whole_story());
+        r.waits_for_the_limit().await;
+        assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+
+        r.taken = r.aws.store.sent().len();
+        r.the_limit_is_raised().await;
+        assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
+        let next = r.next();
+        r.step(next).await;
+        let (steps, story) = (r.steps()[asked..].to_vec(), r.whole_story());
+        assert!(!steps.is_empty(), "{story}");
+        assert!(!steps.contains(&"plan"), "planned again: {steps:?} {story}");
+        assert_ne!(r.row()["status"], json!("needs_input"), "{story}");
+    });
 }
 
 /// Limits that are raised and used up again pause the run again, from the same
@@ -220,45 +277,64 @@ fn a_run_waits_each_time_the_limit_is_used_up() {
 /// the wake both are worked on, before the checks are looked at.
 #[test]
 fn comments_wait_for_the_limit_with_the_run() {
-    deep(|| async {
-        for status in ["awaiting_ci", "completed"] {
-            let r = Replay::first_round_landed().await;
-            r.has_a_pull_request().await;
-            let sets = [
-                ("status", text(status)),
-                ("local_follow_choice", text("cloud")),
-                ("ticket_source", text("github")),
-                (
-                    "issue_number",
-                    aws_sdk_dynamodb::types::AttributeValue::N("42".into()),
-                ),
-            ];
-            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
-            r.limit_is(1000);
-            for id in [2, 3, 2] {
-                r.delivers(comment_on(&r, id)).await;
-            }
-            r.waits_for_the_limit().await;
-            let story = r.whole_story();
-            let branch = r.row()["branch"].as_str().unwrap().to_string();
-            assert_eq!(r.branches(), [branch], "{story}");
-            let said = r.git.lock().unwrap().said.clone();
-            let told = said.iter().filter(|s| s.contains("token limit")).count();
-            assert_eq!(told, 1, "{said:#?}");
+    if alone("limit::comments_wait_for_the_limit_with_the_run") {
+        comments_wait("awaiting_ci");
+    }
+}
 
-            let from = r.aws.store.sent().len();
-            r.the_limit_is_raised().await;
-            let story = r.whole_story();
-            assert_eq!(reviews_sent(&r, from), [2, 3], "{status}: {story}");
-            assert_eq!(r.rounds_sent(from), 3, "one look at the checks: {story}");
-            assert_eq!(r.row()["status"], json!("awaiting_ci"), "{story}");
-            assert_eq!(r.row()["local_follow_next"], json!(""), "{story}");
-            // They work now, and nothing waits.
-            r.delivers(comment_on(&r, 2)).await;
-            let story = r.whole_story();
-            assert_ne!(r.row()["status"], json!("needs_input"), "{story}");
-            assert_eq!(r.row()["local_follow_next"], json!(""), "{story}");
+/// The same on a run that had ended with its pull request open.
+#[test]
+fn comments_on_a_completed_run_wait_for_the_limit_with_it() {
+    if alone("limit::comments_on_a_completed_run_wait_for_the_limit_with_it") {
+        comments_wait("completed");
+    }
+}
+
+/// In a process of its own: the worker keeps what it read of a ticket's
+/// thread for a while, and every replay has the same ticket.
+fn comments_wait(status: &'static str) {
+    deep(move || async move {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let sets = [
+            ("status", text(status)),
+            ("local_follow_choice", text("cloud")),
+            ("ticket_source", text("github")),
+            (
+                "issue_number",
+                aws_sdk_dynamodb::types::AttributeValue::N("7".into()),
+            ),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        r.limit_is(1000);
+        for id in [2, 3, 2] {
+            r.delivers(comment_on(&r, id)).await;
         }
+        r.waits_for_the_limit().await;
+        let story = r.whole_story();
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        assert_eq!(r.branches(), [branch], "{story}");
+        let said = r.git.lock().unwrap().said.clone();
+        let told = said.iter().filter(|s| s.contains("token limit")).count();
+        assert_eq!(told, 1, "{said:#?}");
+        let told = said.iter().find(|s| s.contains("token limit")).unwrap();
+        let words = "**CoderHelm is waiting:** this month's token limit is used up. \
+                It goes on by itself on ";
+        assert!(told.contains(words), "{told}");
+        assert!(!told.contains("couldn't finish"), "{told}");
+
+        let from = r.aws.store.sent().len();
+        r.the_limit_is_raised().await;
+        let story = r.whole_story();
+        assert_eq!(reviews_sent(&r, from), [2, 3], "{status}: {story}");
+        assert_eq!(r.rounds_sent(from), 3, "one look at the checks: {story}");
+        assert_eq!(r.row()["status"], json!("awaiting_ci"), "{story}");
+        assert_eq!(r.row()["local_follow_next"], json!(""), "{story}");
+        // They work now, and nothing waits.
+        r.delivers(comment_on(&r, 2)).await;
+        let story = r.whole_story();
+        assert_ne!(r.row()["status"], json!("needs_input"), "{story}");
+        assert_eq!(r.row()["local_follow_next"], json!(""), "{story}");
     });
 }
 
