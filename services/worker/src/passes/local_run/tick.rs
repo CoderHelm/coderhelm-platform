@@ -1004,8 +1004,8 @@ pub(crate) async fn put_kept(state: &WorkerState, m: &PutKept) -> Result<bool, S
 /// The accepted work `acc`, kept at `key`, written on the run's branch
 /// (from the base it was made on), with the person as its author. `false`
 /// when there is nothing to write, or when the run isn't with the person who
-/// took it over any more. The run's lease is theirs, so nothing about the
-/// commit is kept on the run.
+/// took it over any more. The run's lease is theirs, so the run keeps only
+/// that the commit is CoderHelm's, when a machine made the work.
 async fn write_kept(
     state: &WorkerState,
     t: &Tables,
@@ -1046,6 +1046,15 @@ async fn write_kept(
             let (sha, left) = made.await?;
             if !left.is_empty() {
                 crate::passes::add_progress_note_once(state, team, run_id, LEFT_OUT, &left).await;
+            }
+            let made = land::Built {
+                sha: sha.clone(),
+                base: acc.base_sha.clone(),
+                ..Default::default()
+            };
+            let own = land::own_commit(t, (team, run_id), key, &acc.repo, &made).await?;
+            if let Some(own) = own {
+                t.set_run(team, run_id, &[own]).await?;
             }
             sha
         }
@@ -1317,16 +1326,21 @@ async fn carry_work(
             if !left.is_empty() {
                 crate::passes::add_progress_note(state, &ticket.team_id, mv.run_id, &left).await;
             }
-            built.insert(
-                full,
-                land::Built {
-                    sha: sha.clone(),
-                    left,
-                    ..Default::default()
-                },
-            );
+            let made = land::Built {
+                sha: sha.clone(),
+                base: base.clone(),
+                left,
+                ..Default::default()
+            };
+            let run = (mv.team, mv.run_id);
+            let own = match mv.reason {
+                RouteReason::HandedBack => None,
+                _ => land::own_commit(t, run, &l.upload_key, &full, &made).await?,
+            };
+            built.insert(full, made);
             let text = serde_json::to_string(&built).unwrap_or_default();
-            let sets = [(landing::BUILT, s(&text))];
+            let mut sets = vec![(landing::BUILT, s(&text))];
+            sets.extend(own);
             let by = (landing::MOVER, mv.epoch);
             match t
                 .fenced(mv.team, mv.run_id, by.0, by.1, &sets, None)

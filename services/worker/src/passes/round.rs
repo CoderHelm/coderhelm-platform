@@ -569,6 +569,7 @@ pub(crate) async fn open_wip(
     reuse: &str,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
+    super::local_run::land::knows_own_commits(pr.state, github, pr.run).await;
     if !reuse.is_empty() && github.get_ref(owner, repo, reuse).await.is_ok() {
         return Ok(reuse.to_string());
     }
@@ -603,7 +604,7 @@ async fn goes(pr: &Pr<'_>, wip: &str) -> Result<(), String> {
             return Err(e.to_string());
         }
     }
-    sent_work::it_went(pr, wip, &last).await
+    sent_work::it_went(pr, wip, last.as_deref()).await
 }
 
 /// How the errors of [`make_room`] start.
@@ -1148,6 +1149,7 @@ pub(crate) async fn land_agreeing(
 /// pull request's head as it is then.
 pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) -> Landed {
     let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
+    super::local_run::land::knows_own_commits(pr.state, github, pr.run).await;
     if wip.is_empty() || wip == pr.branch || base_sha.is_empty() {
         return Landed::Refused("the round has no WIP branch to land".into());
     }

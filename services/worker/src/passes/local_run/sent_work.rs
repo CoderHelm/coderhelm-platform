@@ -248,8 +248,14 @@ async fn put(
                 }
                 Err(e) => return Err(e),
             };
-            let at = [(WORK_AT, s(&format!("{of}{sha} {left}")))];
-            t.set_run(team, run_id, &at).await?;
+            let made = land::Built {
+                sha: sha.clone(),
+                base: acc.base_sha.clone(),
+                ..Default::default()
+            };
+            let mut sets = vec![(WORK_AT, s(&format!("{of}{sha} {left}")))];
+            sets.extend(land::own_commit(t, (team, run_id), key, &acc.repo, &made).await?);
+            t.set_run(team, run_id, &sets).await?;
             (sha, left)
         }
     };
@@ -508,10 +514,11 @@ pub(crate) async fn is_in_the_way(pr: &Pr<'_>, wip: &str, has: &[&str]) -> Resul
 /// The round's work branch `wip` is about to be deleted. What a machine sent
 /// that is on it gets a branch of its own, and the run names it. When GitHub
 /// doesn't make one, in three tries, the work is still kept as it was sent:
-/// then the last commit of `wip` is returned, when there is one.
+/// then what the cloud wrote on `wip` goes with it, and the last commit of
+/// `wip` is returned, empty when it couldn't be read.
 /// `Err`: that isn't so, and `wip` has to stay.
-pub(crate) async fn before_it_goes(pr: &Pr<'_>, wip: &str) -> Result<String, String> {
-    let none = Ok(String::new());
+pub(crate) async fn before_it_goes(pr: &Pr<'_>, wip: &str) -> Result<Option<String>, String> {
+    let none = Ok(None);
     let (t, Some(rec)) = read(pr).await? else {
         return none;
     };
@@ -533,7 +540,7 @@ pub(crate) async fn before_it_goes(pr: &Pr<'_>, wip: &str) -> Result<String, Str
     match t.blob::<land::Accepted>(key).await? {
         Some(_) => {
             let last = pr.github.get_ref(pr.owner, pr.repo, wip).await;
-            Ok(last.unwrap_or_default())
+            Ok(Some(last.unwrap_or_default()))
         }
         None => Err(e),
     }
@@ -566,9 +573,9 @@ async fn put_aside(
 }
 
 /// `wip` is gone. Work that was on it and got no branch is the next round's to
-/// go on from, or gets a branch later ([`others_aside`]). `last`: the commit
-/// that `wip` ended at then ([`before_it_goes`]).
-pub(crate) async fn it_went(pr: &Pr<'_>, wip: &str, last: &str) -> Result<(), String> {
+/// go on from, or gets a branch later ([`others_aside`]). `last`: what
+/// [`before_it_goes`] said of the commit that `wip` ended at.
+pub(crate) async fn it_went(pr: &Pr<'_>, wip: &str, last: Option<&str>) -> Result<(), String> {
     let (t, Some(rec)) = read(pr).await? else {
         return Ok(());
     };
@@ -576,10 +583,13 @@ pub(crate) async fn it_went(pr: &Pr<'_>, wip: &str, last: &str) -> Result<(), St
     t.set_run(team, run_id, &sent::left(&rec, wip)).await?;
     if rec.kept.on(wip).is_some_and(|k| !rec.kept.is_named(k)) {
         let mut line = "The machine's work of an unfinished round isn't on a branch yet. CoderHelm keeps it for the next round.".to_string();
-        if !last.is_empty() {
-            line.push_str(&format!(
-                " Anything the cloud wrote after it went with the branch `{wip}`, whose last commit was `{last}`."
-            ));
+        if let Some(last) = last {
+            let went = format!(" Anything the cloud wrote after it went with the branch `{wip}`");
+            line.push_str(&went);
+            line.push_str(&match last {
+                "" => ".".to_string(),
+                last => format!(", whose last commit was `{last}`."),
+            });
         }
         crate::passes::add_progress_note(pr.state, team, run_id, &line).await;
     }

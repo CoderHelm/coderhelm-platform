@@ -566,8 +566,8 @@ pub async fn handed(
             });
         }
         let name = match req.kind {
-            HandedKind::Copy => "handed-copy",
-            HandedKind::GiveBack | HandedKind::Stays => "given-back",
+            HandedKind::Copy => common::local_runs::landing::HANDED_COPY,
+            HandedKind::GiveBack | HandedKind::Stays => common::local_runs::landing::GIVEN_BACK,
         };
         key = Tables::blob_key(&team_id, &run_id, req.round, name);
         let kept = Accepted {

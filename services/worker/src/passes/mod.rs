@@ -2917,6 +2917,7 @@ async fn run_passes(
         msg.installation_id,
         &state.http,
     )?;
+    local_run::land::knows_own_commits(state, &github, (&msg.team_id, run_id)).await;
 
     // Load must-rules (global + repo-specific)
     let rules = load_rules(state, msg).await;

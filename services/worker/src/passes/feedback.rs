@@ -58,6 +58,8 @@ pub async fn run(
         msg.installation_id,
         &state.http,
     )?;
+    let run = (msg.team_id.as_str(), msg.run_id.as_str());
+    super::local_run::land::knows_own_commits(state, &github, run).await;
 
     // Re-review on a run whose PR was closed (branch superseded, manual
     // close): silently working against a closed PR confused users. Reattach

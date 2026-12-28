@@ -5572,6 +5572,8 @@ async fn fix_context(
         msg.installation_id,
         &state.http,
     )?;
+    let run = (msg.team_id.as_str(), msg.run_id.as_str());
+    super::local_run::land::knows_own_commits(state, &github, run).await;
 
     // This invocation's calls only: every run write adds them to what the
     // record holds. (Restoring a running total from the checkpoint and SETting
