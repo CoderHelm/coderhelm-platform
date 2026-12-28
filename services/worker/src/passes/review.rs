@@ -16,6 +16,13 @@ pub struct ReviewResult {
     pub summary: String,
 }
 
+/// What a request changes for the reviewer: which plan the diff is held to,
+/// and nothing else.
+const ASKED_RULE: &str = "These change the plan and its scope: where the diff follows them and \
+     not the plan, that is no missed task and not out of scope. Everything else is checked as \
+     always, in what they ask for too: correctness, security, the must-rules and the rest of \
+     the list below.";
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     state: &WorkerState,
@@ -44,9 +51,7 @@ pub async fn run(
     // What was asked for after the plan is right where it differs from it.
     let asked = match common::steer::beside_plan(&msg.answers) {
         asked if asked.is_empty() => asked,
-        asked => format!(
-            "{asked}\nWhat these ask for is never an issue, a missed task or out of scope.\n"
-        ),
+        asked => format!("{asked}\n{ASKED_RULE}\n"),
     };
     let prompt = format!(
         r#"Review the implementation for issue #{number}: {title}
@@ -329,5 +334,24 @@ impl<'a> ToolExecutor for ReviewToolExecutor<'a> {
             }
             _ => Err(format!("Unknown tool: {name}").into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request changes the plan and its scope for the reviewer, and lifts
+    /// no other check.
+    #[test]
+    fn a_request_lifts_the_plan_and_no_other_check() {
+        let (lifts, stays) = ASKED_RULE.split_once(". ").unwrap();
+        for word in ["plan", "scope", "missed task"] {
+            assert!(lifts.contains(word), "{lifts}");
+        }
+        for word in ["correctness", "security", "must-rules"] {
+            assert!(stays.contains(word) && !lifts.contains(word), "{stays}");
+        }
+        assert!(stays.contains("checked") && !stays.contains("never"));
     }
 }

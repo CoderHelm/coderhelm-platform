@@ -548,6 +548,70 @@ async fn a_message_goes_along_until_a_pull_request_has_it() {
     }
 }
 
+/// The answer said that the message is kept: once the person gave the run
+/// back, a Retry takes it along.
+#[tokio::test]
+async fn a_message_kept_while_a_person_had_the_run_goes_along() {
+    let w = World::with_run(&[
+        ("status", json!("failed")),
+        ("local_state", json!("taken_over")),
+        ("local_taken_over_by", json!("USER#sam")),
+    ])
+    .await;
+    let refused = w.say("member", SAID).await.err();
+    assert_eq!(refused, Some(StatusCode::CONFLICT));
+    let all = w.messages(RUN).await;
+    assert!(all.len() == 1 && all[0].unstarted(), "{all:?}");
+
+    let kept = serde_json::to_string(&all).unwrap();
+    let mut item: std::collections::HashMap<String, AttributeValue> = [
+        ("run_id", RUN),
+        ("status", "failed"),
+        ("repo", "larkspur/checkout"),
+        (steer::FIELD, kept.as_str()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), AttributeValue::S(v.into())))
+    .collect();
+    item.insert("installation_id".into(), AttributeValue::N("4242".into()));
+    let next = super::api::retry_message_as(&w.state, TEAM, "priya".into(), None, &item);
+    let words = next.await.unwrap().words;
+    assert_eq!(words.len(), 1, "{words:?}");
+    assert_eq!(
+        (words[0].text.as_str(), words[0].is_carried()),
+        (SAID, true)
+    );
+}
+
+/// An app's review or comment is its own round's alone: it never counts over
+/// what a person asked for. An account without a known type counts as one.
+#[tokio::test]
+async fn what_an_app_writes_is_no_persons_request() {
+    let w = World::with_run(&[("status", json!("completed")), ("pr_number", json!(18))]).await;
+    let run = (TEAM, RUN);
+    let person = json!({"login": "sam-okafor", "type": "User"});
+    let red = "Make it red";
+    let at = "2026-12-27T15:00:00Z";
+    let kept = super::run_messages::keep_pr_request(&w.state, run, &person, red, "review-9", at);
+    assert!(kept.await.is_some());
+    for (id, app) in [
+        ("review-10", json!({"login": "lint[bot]", "type": "Bot"})),
+        ("review-11", json!({"login": "lint"})),
+    ] {
+        let later = "2026-12-27T16:00:00Z";
+        let kept =
+            super::run_messages::keep_pr_request(&w.state, run, &app, "Make it blue", id, later);
+        assert_eq!(kept.await, None);
+        let said = "@coderhelm make it blue";
+        super::run_messages::keep_pr_comment(&w.state, TEAM, RUN, &app, said).await;
+    }
+    let all = w.messages(RUN).await;
+    assert_eq!(all.len(), 3, "the conversation shows them: {all:?}");
+    let asked = steer::asked_since(&all);
+    let asked: Vec<&str> = asked.iter().map(|a| a.answer.as_str()).collect();
+    assert_eq!(asked, [red]);
+}
+
 /// What a reviewer asks for is kept for the rounds after it, once, and the
 /// run's conversation doesn't show it.
 #[tokio::test]
@@ -557,8 +621,8 @@ async fn a_request_in_a_review_is_kept_for_the_rounds() {
         let kept = super::run_messages::keep_pr_request(
             &w.state,
             (TEAM, RUN),
-            "sam-okafor",
-            "Make it red after all",
+            &json!({"login": "sam-okafor", "type": "User"}),
+            "> Make it green\n\nMake it red after all",
             "review-9",
             "2026-12-27T15:00:00Z",
         );
@@ -566,6 +630,7 @@ async fn a_request_in_a_review_is_kept_for_the_rounds() {
     }
     let all = w.messages(RUN).await;
     assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].text, "Make it red after all");
     assert!(all[0].beside_the_plan() && all[0].is_quiet());
     assert_eq!(all[0].at, "2026-12-27T15:00:00Z");
     let kept = serde_json::to_string(&all).unwrap();

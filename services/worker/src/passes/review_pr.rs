@@ -6471,6 +6471,7 @@ pub async fn review_for_run(
         thread_root_id: None,
         mentioned: false,
         requested_by: String::new(),
+        by_person: false,
         check_head: String::new(),
         attempt: 0,
         wait_secs: 0,
@@ -7173,6 +7174,16 @@ pub(crate) fn keeps_job_claim<E>(out: &Result<Outcome, E>) -> bool {
     )
 }
 
+/// What `msg` asks, for the run's later rounds too. An app's ask is its own
+/// round's alone.
+fn persons_ask(msg: &ReviewMessage, ask: &str) -> Vec<common::messages::Said> {
+    let said = msg.by_person.then(|| common::messages::Said {
+        on_pull: true,
+        ..common::messages::Said::comment(&msg.requested_by, ask)
+    });
+    said.into_iter().collect()
+}
+
 /// Hand a person's fix request on CoderHelm's own PR to the run's fix loop,
 /// addressed to them so the loop replies on the PR. False when there is no
 /// run or no queue (the caller answers the person itself).
@@ -7208,10 +7219,7 @@ async fn forward_ask_to_fix_loop(state: &WorkerState, msg: &ReviewMessage, ask: 
         "review_body": ask,
         "comments": [],
         "trigger_author": msg.requested_by,
-        "said": [common::messages::Said {
-            on_pull: true,
-            ..common::messages::Said::now(&msg.requested_by, ask)
-        }],
+        "said": persons_ask(msg, ask),
     });
     match state
         .sqs
@@ -7557,7 +7565,8 @@ pub(crate) fn own_ticket_section(text: &str) -> String {
          raise a finding that asks for something these rule out: where the code follows the \
          ticket, a comment on it or the plan, that is the work asked for, not a defect. Where \
          they disagree with each other, the newest comment wins. When you think the ticket is \
-         wrong, say so in a note naming the words; it never holds the merge.\n",
+         wrong, say so in a note, which never holds the merge. Say in your own words what was \
+         asked, and never quote a message somebody wrote to CoderHelm.\n",
         common::truncate_str(text.trim(), 12_000)
     )
 }
@@ -9202,6 +9211,7 @@ mod superseded_tests {
             thread_root_id: None,
             mentioned: false,
             requested_by: String::new(),
+            by_person: false,
             check_head: String::new(),
             attempt: 0,
             wait_secs: 0,
@@ -9607,6 +9617,7 @@ mod failure_tests {
             thread_root_id: None,
             mentioned: false,
             requested_by: String::new(),
+            by_person: false,
             check_head: String::new(),
             attempt: 0,
             wait_secs: 0,

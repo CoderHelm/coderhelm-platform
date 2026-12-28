@@ -219,6 +219,10 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = "2026-12-18T15:40:00Z")]
     pub done_at: String,
+    /// An app wrote it, not a person: its own round reads it, and no other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schema(example = false)]
+    pub by_bot: bool,
 }
 
 impl Message {
@@ -289,11 +293,22 @@ impl Message {
                 || (self.route == Route::Live.as_str() && !self.picked_at.is_empty()))
     }
 
+    /// Kept on the run, but the round or the run it asked for never started:
+    /// a person had the run, say. Whoever goes on with the run gets it.
+    pub fn unstarted(&self) -> bool {
+        let starts = [Route::Retry.as_str(), Route::FixRound.as_str()];
+        starts.contains(&self.route.as_str())
+            && self.picked_at.is_empty()
+            && self.followup_run.is_empty()
+            && self.done_at.is_empty()
+    }
+
     /// Asked for, and the run's plan doesn't say it: in the one list every
     /// later round reads. What still waits for its agent isn't, nor what
-    /// went on in another run.
+    /// went on in another run, nor what an app wrote.
     pub fn beside_the_plan(&self) -> bool {
-        !self.planned && !self.waiting() && self.route != Route::Retry.as_str()
+        let went_on = self.route == Route::Retry.as_str() && !self.unstarted();
+        !self.planned && !self.waiting() && !went_on && !self.by_bot
     }
 
     /// Asked on the open pull request, where a round of its own does it.
@@ -347,6 +362,7 @@ impl Message {
             ("planned", self.planned),
             ("given_before", self.given_before),
             ("coded", self.coded),
+            ("by_bot", self.by_bot),
         ] {
             if v {
                 m.insert(k.to_string(), AttributeValue::Bool(true));
@@ -384,6 +400,7 @@ impl Message {
             given_before: yes("given_before"),
             coded: yes("coded"),
             done_at: g("done_at"),
+            by_bot: yes("by_bot"),
         })
     }
 }
@@ -404,7 +421,7 @@ pub fn left_over(item: &HashMap<String, AttributeValue>) -> Vec<Message> {
     let list = of_item(item);
     let left = list
         .iter()
-        .filter(|m| m.waiting() || (m.open() && (m.is_carried() || !has_pull)));
+        .filter(|m| m.waiting() || m.unstarted() || (m.open() && (m.is_carried() || !has_pull)));
     left.map(Message::carried).collect()
 }
 
@@ -497,8 +514,8 @@ const HAS_SINCE: &str = "This was asked for after the plan below was made, the o
 /// What people write to a run is read inside CoderHelm; a pull request may be
 /// read by anybody.
 pub const STAYS_HERE: &str = "These words stay inside CoderHelm. In code, commit messages, pull \
-     requests and replies on GitHub say what the change does, in your own words: never quote \
-     them, and never name who wrote them.";
+     requests, reviews and replies on GitHub say what the change does, in your own words: point at \
+     what was asked without quoting it, and never name who wrote it.";
 /// The plan after them. Each word is one line above, so none can write it.
 const PLAN_BELOW: &str = "\n\n## The plan from before that\n\n";
 
@@ -1088,17 +1105,23 @@ pub async fn keep_carried(
     words: &[Message],
 ) -> Result<Vec<Message>, String> {
     let kept = modify(dynamo, table, team, run, |list| {
-        let had = list.len();
+        let mut new = false;
         for w in words {
             if !list.iter().any(|m| m.id == w.id) {
                 list.push(w.brought(false));
+                new = true;
             }
+        }
+        // The run goes on itself: it does what it kept.
+        for m in list.iter_mut().filter(|m| m.unstarted()) {
+            *m = m.carried();
+            new = true;
         }
         let counts = |m: &&Message| m.open() || m.beside_the_plan();
         let open = list.iter().filter(counts).cloned().collect();
-        Ok(match list.len() == had {
-            true => Changed::Keep(open),
-            false => Changed::Write(open),
+        Ok(match new {
+            false => Changed::Keep(open),
+            true => Changed::Write(open),
         })
     })
     .await;
@@ -1530,7 +1553,14 @@ mod tests {
         done.done_at = "2026-12-27T14:00:00Z".into();
         let mut retried = live("went on elsewhere");
         retried.route = Route::Retry.as_str().into();
-        let list = [read, live("never read"), done, retried];
+        // Refused: the run was told so, and nothing started.
+        let mut refused = retried.clone();
+        refused.text = "nothing started".into();
+        assert!(refused.unstarted() && refused.beside_the_plan());
+        retried.picked_at = "2026-12-27T14:00:00Z".into();
+        retried.followup_run = "01NEXT".into();
+        assert!(!retried.unstarted() && !retried.beside_the_plan());
+        let list = [read, live("never read"), done, retried, refused];
         let mut item =
             HashMap::from([(FIELD.to_string(), s(&serde_json::to_string(&list).unwrap()))]);
         let texts = |item: &HashMap<String, AttributeValue>| -> Vec<(String, bool)> {
@@ -1541,11 +1571,18 @@ mod tests {
             texts(&item),
             [
                 ("read while it worked".into(), true),
-                ("never read".into(), false)
+                ("never read".into(), false),
+                ("nothing started".into(), false)
             ]
         );
         item.insert("pr_number".into(), AttributeValue::N("12".into()));
-        assert_eq!(texts(&item), [("never read".into(), false)]);
+        assert_eq!(
+            texts(&item),
+            [
+                ("never read".into(), false),
+                ("nothing started".into(), false)
+            ]
+        );
     }
 
     /// The list keeps the time things were asked, not the order they came in,
@@ -1569,6 +1606,10 @@ mod tests {
             waits,
             at("elsewhere", Route::Retry, "2026-12-27T08:00:00Z"),
             at("green", Route::Live, "2026-12-27T13:59:00Z"),
+            Message {
+                by_bot: true,
+                ..at("an app's", Route::PrRound, "2026-12-27T15:00:00Z")
+            },
         ];
         let read = asked_since(&words);
         let read: Vec<&str> = read.iter().map(|a| a.answer.as_str()).collect();

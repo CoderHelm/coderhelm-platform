@@ -222,9 +222,25 @@ pub(crate) async fn answered(state: &WorkerState, team: &str, run_id: &str, ids:
     }
 }
 
-/// Keeps what a round was asked on the ticket, and the review comments it
-/// found on the pull request, with the run's other requests, and answers with
-/// their ids.
+/// The work of a plan's repositories is in its pull requests, `first` among
+/// them. While one of them is still owed nothing is said: its coder has yet to
+/// follow what was written.
+pub(crate) async fn followed_in_all(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    plan: &common::plan_repos::PlanRepos,
+    first: u64,
+) {
+    if plan.owed().is_empty() {
+        coded(state, team, run_id).await;
+        done(state, team, run_id, first).await;
+    }
+}
+
+/// Keeps what a round was asked on the ticket, and the review comments people
+/// wrote that it found on the pull request, with the run's other requests, and
+/// answers with their ids. An app's comments are this round's alone.
 pub(crate) async fn keep_asked(
     state: &WorkerState,
     msg: &crate::models::FeedbackMessage,
@@ -232,7 +248,8 @@ pub(crate) async fn keep_asked(
 ) -> Vec<String> {
     let mut asked = Vec::new();
     let route = steer::Route::PrRound;
-    for (i, s) in msg.said.iter().enumerate() {
+    let said = msg.said.iter().filter(|s| !s.text.is_empty());
+    for (i, s) in said.enumerate() {
         let source = match s.on_pull {
             true => steer::Source::Review,
             false => steer::Source::Ticket,
@@ -242,10 +259,17 @@ pub(crate) async fn keep_asked(
         m.at.clone_from(&s.at);
         asked.push(m);
     }
-    for c in comments.iter().filter(|c| !c.is_context) {
+    let theirs = |c: &&crate::models::ReviewComment| {
+        !c.is_context && c.author_type == common::standing::PERSON
+    };
+    for c in comments.iter().filter(theirs) {
         let Some(id) = c.comment_id else { continue };
+        let own = common::address::without_quotes(&c.body);
+        if own.is_empty() {
+            continue;
+        }
         let line = c.line.map(|l| format!(" line {l}")).unwrap_or_default();
-        let text = format!("On {}{line}: {}", c.path, c.body.trim());
+        let text = format!("On {}{line}: {own}", c.path);
         let mut m = Message::new("", "", steer::Source::Review, &text, route);
         m.id = format!("review-comment-{id}");
         if !c.at.is_empty() {

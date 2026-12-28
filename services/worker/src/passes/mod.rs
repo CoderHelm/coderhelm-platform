@@ -7527,10 +7527,9 @@ false,
             // request says so at its top and stays a draft.
             infra_repo::write_elsewhere(&github, &siblings, &unnamed_repos).await;
 
-            // Every repository's part is coded and in its pull request.
-            words::coded(state, &msg.team_id, run_id).await;
+            // Followed once every repository's part is in its pull request.
             let first = pr_results.first().map_or(0, |p| p.pr_number);
-            words::done(state, &msg.team_id, run_id, first).await;
+            words::followed_in_all(state, &msg.team_id, run_id, &plan_repos, first).await;
 
             // Save checkpoint + set awaiting_ci with all PRs. The run's own
             // checkpoint names a branch of the run's repository only: the

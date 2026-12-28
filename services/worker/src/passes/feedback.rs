@@ -2606,6 +2606,10 @@ fn review_requests(comments: &[ReviewComment]) -> Vec<super::review_fix::scope::
         .collect()
 }
 
+fn author_type(comment: &serde_json::Value) -> String {
+    comment["user"]["type"].as_str().unwrap_or("").to_string()
+}
+
 fn written_at(comment: &serde_json::Value) -> String {
     comment["created_at"].as_str().unwrap_or("").to_string()
 }
@@ -2666,6 +2670,7 @@ async fn fetch_review_comments(github: &GitHubClient, msg: &FeedbackMessage) -> 
                         node_id: c["node_id"].as_str().map(|s| s.to_string()),
                         is_context: true,
                         at: written_at(c),
+                        author_type: author_type(c),
                     }
                 })
                 .collect();
@@ -2681,6 +2686,7 @@ async fn fetch_review_comments(github: &GitHubClient, msg: &FeedbackMessage) -> 
                     node_id: c["node_id"].as_str().map(|s| s.to_string()),
                     is_context: false,
                     at: written_at(c),
+                    author_type: author_type(c),
                 })
                 .collect();
 
@@ -2725,6 +2731,7 @@ async fn fetch_all_human_comments(
                 node_id: c["node_id"].as_str().map(|s| s.to_string()),
                 is_context: false,
                 at: written_at(c),
+                author_type: author_type(c),
             })
             .collect(),
         Err(e) => {
@@ -4869,6 +4876,7 @@ mod review_request_tests {
             node_id: None,
             is_context: context,
             at: String::new(),
+            author_type: String::new(),
         }
     }
 

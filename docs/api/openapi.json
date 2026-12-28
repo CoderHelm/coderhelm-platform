@@ -5275,6 +5275,13 @@
             ],
             "type": "string"
           },
+          "by_bot": {
+            "description": "An app wrote it, not a person: its own round reads it, and no other.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
           "by_name": {
             "description": "The name people read.",
             "examples": [

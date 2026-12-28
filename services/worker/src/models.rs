@@ -387,6 +387,7 @@ mod tests {
                 node_id: None,
                 is_context: false,
                 at: String::new(),
+                author_type: String::new(),
             }],
             trigger_author: "alice".into(),
             defer_count: 2,

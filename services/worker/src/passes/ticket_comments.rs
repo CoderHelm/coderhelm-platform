@@ -674,7 +674,7 @@ async fn send_round(
             .iter()
             .map(|c| common::messages::Said {
                 by: c.author.clone(),
-                text: c.text.clone(),
+                text: common::address::without_quotes(&c.text),
                 at: c.at.clone(),
                 on_pull: false,
             })

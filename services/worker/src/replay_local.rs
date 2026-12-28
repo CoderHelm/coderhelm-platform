@@ -7037,6 +7037,69 @@ fn a_message_reaches_the_coder_of_a_finished_plan() {
     });
 }
 
+/// A message that was kept while a person had the run: the coder of the run
+/// that goes on gets it, once.
+#[test]
+fn a_message_that_started_nothing_reaches_the_next_coder() {
+    use common::steer::{Message, Route, Source};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        let said = "Show it in italics";
+        let m = Message::new(ANA, "Ana Moreau", Source::Page, said, Route::Retry);
+        let runs = r.state.config.runs_table_name.as_str();
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &m);
+        kept.await.unwrap();
+        let from = r.called();
+        r.retries("failed").await;
+        let asked = r.coder_asked(from);
+        let first = asked.first().expect("the coder was asked");
+        assert_eq!(first.matches(said).count(), 1, "{first}");
+        assert!(!first.contains("An earlier round was given it too"));
+        let all = r.messages();
+        assert!(all.len() == 1 && all[0].is_carried(), "{all:?}");
+    });
+}
+
+/// One of the plan's two repositories has its pull request and the limit
+/// stopped the step of the other: the message isn't followed yet, and the
+/// coder of what is left gets it as something to do.
+#[test]
+fn a_message_stays_open_while_a_repository_is_owed() {
+    use crate::passes::words;
+    use common::plan_repos::{Part, PlanRepos};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        r.retries_in("failed", |m| m.words = vec![wrote("Show it in italics")])
+            .await;
+        let part = |repo: &str, pr: u64| Part {
+            repo: repo.into(),
+            pr,
+            ..Default::default()
+        };
+        let mut plan = PlanRepos {
+            plan_repo: "fernway/shop".into(),
+            parts: vec![part("fernway/shop", 1), part("fernway/mail", 0)],
+        };
+        words::followed_in_all(&r.state, TEAM, &r.run, &plan, 1).await;
+        let word = r.messages().remove(0);
+        assert!(word.unread() && word.done_at.is_empty(), "{word:?}");
+
+        let from = r.called();
+        r.retries("failed").await;
+        let asked = r.coder_asked(from);
+        let first = asked.first().expect("the coder was asked");
+        assert!(first.contains("Do what it asks"), "{first}");
+        assert!(!first.contains("The pull request has it already"));
+
+        plan.parts[1].pr = 2;
+        words::followed_in_all(&r.state, TEAM, &r.run, &plan, 1).await;
+        let word = r.messages().remove(0);
+        assert!(!word.unread() && !word.done_at.is_empty(), "{word:?}");
+    });
+}
+
 /// Finished code is taken up again when nobody coded it with the message.
 #[test]
 fn a_message_after_the_code_was_done_is_coded_too() {
@@ -7399,6 +7462,39 @@ fn a_message_on_the_pull_request_counts_over_an_earlier_one() {
         let item = item.send().await.unwrap().item.unwrap();
         let ledger = crate::passes::own_review_ledger::ticket_text(&r.state, TEAM, &item);
         blue_then_red(&crate::passes::review_pr::own_ticket_section(&ledger.await));
+    });
+}
+
+/// An app's review after a person's message is its own round's alone: no later
+/// round reads it as something asked for. So are the words somebody quotes.
+#[test]
+fn a_bots_review_never_counts_over_a_persons_message() {
+    use common::messages::ReviewComment;
+    deep(|| async {
+        let r = Replay::asked_twice("Make it blue", "Make it red after all").await;
+        let comment = |id: u64, by: &str, body: &str| ReviewComment {
+            path: "src/cart/summary.ts".into(),
+            body: body.into(),
+            comment_id: Some(id),
+            at: "2030-01-01T00:00:00Z".into(),
+            author_type: by.into(),
+            ..Default::default()
+        };
+        let comments = [
+            comment(31, "Bot", "Make it green"),
+            comment(32, "", "Make it grey"),
+            comment(33, "User", "> Make it pink\n\nKeep it short"),
+        ];
+        let round = comment_on(&r, 9);
+        let kept = crate::passes::words::keep_asked(&r.state, &round, &comments).await;
+        assert_eq!(kept, ["review-comment-33"]);
+        let asked = crate::passes::words::asked_since(&r.state, TEAM, &r.run).await;
+        let told = common::steer::asked_section(&asked);
+        blue_then_red(&told);
+        assert!(told.contains("Keep it short"), "{told}");
+        for other in ["green", "grey", "pink"] {
+            assert!(!told.contains(other), "{told}");
+        }
     });
 }
 

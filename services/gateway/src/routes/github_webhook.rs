@@ -725,10 +725,14 @@ async fn handle_issue_event(
                 repo_name: pr.repo_name.clone(),
                 pr_number: pr.pr_number,
                 review_id: 0,
-                said: vec![common::messages::Said::now(
-                    payload["sender"]["login"].as_str().unwrap_or(""),
-                    &note,
-                )],
+                // An app's edit is this round's alone.
+                said: common::standing::is_persons(&payload["sender"])
+                    .then(|| {
+                        let by = payload["sender"]["login"].as_str().unwrap_or("");
+                        common::messages::Said::now(by, &note)
+                    })
+                    .into_iter()
+                    .collect(),
                 review_body: note,
                 comments: vec![],
                 trigger_author: String::new(),
@@ -1038,6 +1042,7 @@ async fn handle_review_comment(
                 thread_root_id: Some(root),
                 mentioned: ask.is_some(),
                 requested_by: commenter.to_string(),
+                by_person: common::standing::is_persons(&payload["comment"]["user"]),
                 // A reply that addressed CoderHelm is a command: seen, then
                 // answered. One that didn't may not be for CoderHelm.
                 ack: ask
@@ -1076,6 +1081,7 @@ async fn handle_review_comment(
                 reply_to_comment_id: Some(comment_id),
                 mentioned: true,
                 requested_by: commenter.to_string(),
+                by_person: common::standing::is_persons(&payload["comment"]["user"]),
                 ..Default::default()
             }
         }
@@ -1277,6 +1283,7 @@ async fn handle_quote_reply(
         trigger: "quote_reply".to_string(),
         dedup_key: format!("quote#{comment_id}#{}", reply_fingerprint(body)),
         requested_by: commenter.to_string(),
+        by_person: common::standing::is_persons(&payload["comment"]["user"]),
         ..Default::default()
     };
     send_review_job(state, message, "", 0).await
@@ -1600,12 +1607,13 @@ async fn handle_issue_comment(
             // The comment is part of the run's conversation too, beside
             // what people said on the run page, the CLI or their editor.
             let kept = if ask.is_some() {
-                super::run_messages::keep_pr_comment(state, team_id, &run_id, commenter, body).await
+                let user = &payload["comment"]["user"];
+                super::run_messages::keep_pr_comment(state, team_id, &run_id, user, body).await
             } else {
                 super::run_messages::keep_pr_request(
                     state,
                     (team_id, &run_id),
-                    commenter,
+                    &payload["comment"]["user"],
                     body,
                     &format!("pr-comment-{}", payload["comment"]["id"]),
                     payload["comment"]["created_at"].as_str().unwrap_or(""),
@@ -1695,6 +1703,7 @@ async fn handle_issue_comment(
                     dedup_key,
                     reply_to_comment_id: None,
                     requested_by: commenter.to_string(),
+                    by_person: common::standing::is_persons(&payload["comment"]["user"]),
                     outstanding_work: outstanding.as_ref().map(|(_, w)| w.note()),
                     // Seen (👀) before it is queued, answered (🚀) when the
                     // review posts.
@@ -3279,6 +3288,7 @@ async fn handle_pr_review(
                     dedup_key: format!("review#{review_id}"),
                     reply_to_comment_id: None,
                     requested_by: reviewer.to_string(),
+                    by_person: common::standing::is_persons(&payload["review"]["user"]),
                     ..Default::default()
                 };
                 let head = payload["pull_request"]["head"]["sha"]
@@ -3336,7 +3346,7 @@ async fn handle_pr_review(
     let kept = super::run_messages::keep_pr_request(
         state,
         (team_id, &run_id),
-        reviewer,
+        &payload["review"]["user"],
         &review_body,
         &format!("review-{review_id}"),
         payload["review"]["submitted_at"].as_str().unwrap_or(""),

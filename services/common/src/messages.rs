@@ -1403,6 +1403,9 @@ pub struct ReviewMessage {
     /// goes on to the fix loop, which answers this person on the PR.
     #[serde(default)]
     pub requested_by: String,
+    /// GitHub says `requested_by` is a person's account, not an app's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_person: bool,
     /// The commit whose "CoderHelm review" check shows this job, when the job
     /// itself resolves the head when it starts (`head_sha` empty): the gateway
     /// queued the check there. A head that moves before the job starts gets
@@ -2064,6 +2067,11 @@ impl Said {
             at: chrono::Utc::now().to_rfc3339(),
         }
     }
+
+    /// A comment on the ticket just now, without the words it quotes.
+    pub fn comment(by: &str, text: &str) -> Said {
+        Said::now(by, &crate::address::without_quotes(text))
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -2082,6 +2090,10 @@ pub struct ReviewComment {
     /// When it was written (RFC 3339); empty when that isn't known.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub at: String,
+    /// GitHub's type of who wrote it (`User`, `Bot`); empty when that isn't
+    /// known, which counts as a bot (`common::standing`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author_type: String,
 }
 
 // --- Onboard types ---

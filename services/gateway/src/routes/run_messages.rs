@@ -804,10 +804,12 @@ pub async fn keep_pr_comment(
     state: &AppState,
     team: &str,
     run_id: &str,
-    login: &str,
+    user: &serde_json::Value,
     body: &str,
 ) -> Option<String> {
-    let text: String = body.trim().chars().take(steer::MAX_CHARS).collect();
+    let login = user["login"].as_str().unwrap_or("");
+    let text = common::address::without_quotes(body);
+    let text: String = text.chars().take(steer::MAX_CHARS).collect();
     if text.is_empty() {
         return None;
     }
@@ -820,6 +822,7 @@ pub async fn keep_pr_comment(
     );
     m.picked_at.clone_from(&m.at);
     m.picked_by = "pr_round".into();
+    m.by_bot = !common::standing::is_persons(user);
     if let Err(e) = steer::append(
         &state.dynamo,
         &state.config.runs_table_name,
@@ -838,20 +841,23 @@ pub async fn keep_pr_comment(
 /// What somebody asked for on the pull request without a word to CoderHelm: a
 /// review's text, or a comment beside it. A round does it, and the rounds
 /// after it read it with the run's other requests; the conversation people
-/// read doesn't show it. `id` is GitHub's, `at` when it was written.
+/// read doesn't show it. `id` is GitHub's, `at` when it was written. Only a
+/// person's is kept: what an app wrote (`user`) is its own round's alone.
 pub async fn keep_pr_request(
     state: &AppState,
     (team, run_id): (&str, &str),
-    login: &str,
+    user: &serde_json::Value,
     body: &str,
     id: &str,
     at: &str,
 ) -> Option<String> {
-    if body.trim().is_empty() {
+    let body = common::address::without_quotes(body);
+    if body.is_empty() || !common::standing::is_persons(user) {
         return None;
     }
+    let login = user["login"].as_str().unwrap_or("");
     let (source, route) = (Source::Review, Route::PrRound);
-    let mut m = Message::new(login, &format!("@{login}"), source, body, route);
+    let mut m = Message::new(login, &format!("@{login}"), source, &body, route);
     m.id = id.to_string();
     if !at.is_empty() {
         m.at = at.to_string();
