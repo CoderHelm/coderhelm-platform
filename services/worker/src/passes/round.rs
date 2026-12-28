@@ -591,6 +591,35 @@ pub(crate) async fn drop_wip(pr: &Pr<'_>, wip: &str) {
     }
 }
 
+/// The team's token limit refused the round's model calls. A round with work
+/// on its branch stays on the run, parked as it was: what it saved, or a
+/// machine sent, is what it goes on from once the limit allows it. So does one
+/// that a look at the pull request wouldn't ask for again. Any other begins
+/// again from the pull request as it is then. Whether it stays.
+pub(crate) async fn waits_for_the_limit(pr: &Pr<'_>, round: &Round) -> bool {
+    let (team, run_id) = pr.run;
+    let only_here = matches!(round.kind, Kind::SecurityFix | Kind::PlannedWork);
+    if only_here || has_work(pr, &round.wip_branch).await {
+        record(pr.state, team, run_id, &round.parked(false)).await;
+        return true;
+    }
+    drop_wip(pr, &round.wip_branch).await;
+    clear(pr.state, team, run_id).await;
+    false
+}
+
+/// Whether `wip` has commits that the pull request doesn't. One that can't be
+/// read may have.
+async fn has_work(pr: &Pr<'_>, wip: &str) -> bool {
+    if wip.is_empty() || wip == pr.branch {
+        return false;
+    }
+    match pr.github.get_diff(pr.owner, pr.repo, pr.branch, wip).await {
+        Ok(c) => c["ahead_by"].as_u64() != Some(0),
+        Err(e) => !crate::clients::github::is_not_found(&*e),
+    }
+}
+
 async fn goes(pr: &Pr<'_>, wip: &str) -> Result<(), String> {
     use super::local_run::sent_work;
     if wip.is_empty() || wip == pr.branch {

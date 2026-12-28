@@ -4440,13 +4440,13 @@ pub async fn run(
                         // The team's daily or monthly limit refused the
                         // attempt's model calls: it never ran, and another
                         // attempt meets the same limit. Not a fix attempt
-                        // spent: the run waits on the limit and the round
-                        // starts again from the head after it (the ending a
-                        // parked round takes, `RoundEnd::Limited`).
+                        // spent: the run waits on the limit, and after it the
+                        // round goes on from its work, or starts again from
+                        // the head when it has none (the ending a parked
+                        // round takes, `RoundEnd::Limited`).
                         if let Some(why) = limit_refused(&*e) {
                             warn!(run_id = msg.run_id, reason = %why, "CI fix attempt refused by the usage limit: it never ran, the run waits on the limit");
-                            super::round::drop_wip(&round_pr, &ci_round.wip_branch).await;
-                            super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                            super::round::waits_for_the_limit(&round_pr, &ci_round).await;
                             mark_events_processed(state, &msg.run_id, &events).await;
                             return super::end_at_usage_limit(
                                 state,
@@ -5290,7 +5290,7 @@ pub async fn run(
             mark_events_processed(state, &msg.run_id, &events).await;
             match end {
                 RoundEnd::Parked => return Ok(()),
-                RoundEnd::Limited(why) => {
+                RoundEnd::Limited(why, _) => {
                     return super::end_at_usage_limit(
                         state,
                         &ctx.ticket_msg,
@@ -5617,8 +5617,8 @@ enum RoundEnd {
     Held { why: String, wip: String },
     /// The team's usage limit refused its model calls: it never ran, and no
     /// round runs until the limit is raised or the month turns. The limit's
-    /// words.
-    Limited(String),
+    /// words, and whether the round stays on the run to go on then.
+    Limited(String, bool),
 }
 
 /// Parks a round for a fresh invocation: the run waits (awaiting_ci) with
@@ -6454,10 +6454,8 @@ async fn run_fix_round(
             {
                 let why = m.to_string();
                 warn!(run_id = msg.run_id, reason = %why, "Fix round refused by the usage limit: it never ran");
-                // Nothing of it to keep: the run waits on the limit, and
-                // the round starts again from the head after it.
-                super::round::clear(state, &msg.team_id, &msg.run_id).await;
-                return Ok(RoundEnd::Limited(why));
+                let kept = super::round::waits_for_the_limit(&gh, &round).await;
+                return Ok(RoundEnd::Limited(why, kept));
             }
             warn!(run_id = msg.run_id, error = %e, "Fix round met an error; taking the way around it");
             // GitHub refusing for a while (its hourly limit, a 5xx, no
@@ -6764,7 +6762,7 @@ async fn run_pending_round(
     }
     match end {
         RoundEnd::Parked => {}
-        RoundEnd::Limited(why) => {
+        RoundEnd::Limited(why, _) => {
             super::end_at_usage_limit(
                 state,
                 &ctx.ticket_msg,
@@ -7878,7 +7876,7 @@ async fn after_planned_round(
     let ran = match end {
         RoundEnd::Done { files } => Ran::Finished { files },
         RoundEnd::Parked | RoundEnd::Incomplete | RoundEnd::Held { .. } => Ran::Unfinished,
-        RoundEnd::Limited(why) => Ran::Limited(why),
+        RoundEnd::Limited(why, _) => Ran::Limited(why),
     };
     let files = match ran {
         Ran::Finished { files } => files,
@@ -13220,8 +13218,11 @@ async fn resume_multi_repo(
             save_repo_ci(state, msg, &ledger).await;
             return Ok(());
         }
-        RoundEnd::Limited(why) => {
-            ledger.after_round(&p.url);
+        RoundEnd::Limited(why, kept) => {
+            // One that stays is still this pull request's.
+            if !kept {
+                ledger.after_round(&p.url);
+            }
             save_repo_ci(state, msg, &ledger).await;
             return super::end_at_usage_limit(
                 state,
