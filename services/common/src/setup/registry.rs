@@ -1441,7 +1441,15 @@ pub async fn unset(store: &dyn Store, e: &Entry, repo: &str) -> Result<bool, Str
     };
     if let Some(mut item) = store.get(&sk).await? {
         if matches!(e.binding, B::Reviewer(_)) {
+            let before = crate::review_config::view(&item);
             crate::review_config::forget(&mut item, attr);
+            // Back on its default, auto-merge could merge unreviewed: that
+            // takes a person's yes, so the write refuses it in words.
+            if crate::review_config::merges_unreviewed(&crate::review_config::view(&item))
+                && !crate::review_config::merges_unreviewed(&before)
+            {
+                return Ok(false);
+            }
         } else {
             item.remove(attr);
         }

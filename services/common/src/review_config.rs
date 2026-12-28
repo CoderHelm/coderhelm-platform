@@ -122,8 +122,8 @@ impl std::fmt::Display for Reject {
             Reject::UnreviewedMerges => write!(
                 f,
                 "With auto-merge on and a person's approval off, people's pull requests merge \
-                 without anyone's review. Turn it on in the reviewer settings, which ask you to \
-                 confirm."
+                 without anyone's review. Make this change in the reviewer settings, which ask \
+                 you to confirm."
             ),
             Reject::Bad(why) => write!(f, "{why}"),
         }

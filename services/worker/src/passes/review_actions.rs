@@ -385,9 +385,10 @@ pub(crate) async fn earlier_approval_holds(
 /// What a refused merge says when no person has approved the change.
 pub const NO_PERSON: &str = "A person approves this change before CoderHelm merges it";
 
-/// Whether CoderHelm wrote part of the pull request: a commit its app made
-/// that is more than a merge of the base. A list as long as GitHub gives at
-/// most counts as one.
+/// Whether CoderHelm wrote part of the pull request: any commit its app
+/// made, but for a clean merge of the base, which GitHub made itself. A merge
+/// with conflicts CoderHelm resolved is its own code. A list as long as
+/// GitHub gives at most counts as one.
 pub(crate) async fn has_own_commit(
     github: &GitHubClient,
     owner: &str,
@@ -403,8 +404,10 @@ pub(crate) async fn has_own_commit(
 fn own_commit_in(commits: &[serde_json::Value], bot: &str) -> bool {
     commits.len() >= 250
         || commits.iter().any(|c| {
-            c["parents"].as_array().map_or(0, |p| p.len()) < 2
-                && common::person_lines::is_bot_commit(c, Some(bot))
+            // GitHub commits the merges it makes itself as `web-flow`.
+            let clean_merge = c["parents"].as_array().map_or(0, |p| p.len()) > 1
+                && c["committer"]["login"].as_str() == Some("web-flow");
+            !clean_merge && common::person_lines::is_bot_commit(c, Some(bot))
         })
 }
 
@@ -448,11 +451,6 @@ pub(crate) async fn lacks_person(
         return Ok(false);
     }
     let a = fetch_approvals(github, owner, repo, number, head_sha).await?;
-    if person {
-        // Whether an earlier approval still counts on a person's pull
-        // request is the branch's own rule, which the gate read.
-        return Ok(a.approved_by.is_empty() || !a.blocking_by.is_empty());
-    }
     let base = pr["base"]["ref"].as_str().unwrap_or("");
     Ok(!person_approved(github, owner, repo, base, head_sha, &a).await)
 }
@@ -1614,18 +1612,21 @@ mod tests {
 
     #[test]
     fn coderhelm_s_commit_on_a_person_s_pull_request_is_seen() {
-        let c = |login: &str, parents: usize| {
+        let c = |login: &str, by: &str, parents: usize| {
             serde_json::json!({"author": {"login": login, "type": "User"},
-                "committer": {"login": login}, "commit": {"author": {"email": "x@acme.dev"}},
+                "committer": {"login": by}, "commit": {"author": {"email": "x@acme.dev"}},
                 "parents": vec![serde_json::json!({"sha": "p"}); parents]})
         };
         let bot = "coderhelm[bot]";
-        assert!(!own_commit_in(&[c("dana", 1)], bot));
-        assert!(own_commit_in(&[c("dana", 1), c(bot, 1)], bot));
-        // Only the base brought in.
-        assert!(!own_commit_in(&[c("dana", 1), c(bot, 2)], bot));
+        let dana = || c("dana", "dana", 1);
+        assert!(!own_commit_in(&[dana()], bot));
+        assert!(own_commit_in(&[dana(), c(bot, bot, 1)], bot));
+        // Only the base brought in, by GitHub.
+        assert!(!own_commit_in(&[dana(), c(bot, "web-flow", 2)], bot));
+        // Brought in with conflicts CoderHelm resolved.
+        assert!(own_commit_in(&[dana(), c(bot, bot, 2)], bot));
         // Cut off: what isn't listed is never taken for a person's.
-        assert!(own_commit_in(&vec![c("dana", 1); 250], bot));
+        assert!(own_commit_in(&vec![dana(); 250], bot));
     }
 
     #[test]

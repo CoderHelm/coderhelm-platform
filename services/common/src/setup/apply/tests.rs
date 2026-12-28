@@ -129,6 +129,14 @@ async fn every_entry_round_trips_through_its_own_validation() {
         let before = registry::read(&store, e, REPO).await.unwrap();
         assert_eq!(before.value, registry::default_value(e), "{} default", e.id);
         assert!(!before.stored, "{}", e.id);
+        if e.id == "auto_merge.require_human_approval" {
+            // Off beside auto-merge takes a person's own yes
+            // (`merging_unreviewed_is_never_setups_to_turn_on`).
+            let merge = registry::get("auto_merge.enabled").unwrap();
+            registry::write(&store, merge, &ctx(REPO, &all), &json!(false))
+                .await
+                .unwrap();
+        }
         for n in 0..2 {
             let v = sample(e, n);
             registry::write(&store, e, &ctx(REPO, &all), &v)
@@ -346,6 +354,74 @@ async fn use_recommended_overwrites_and_decisions_win() {
         registry::read(&store, focus, REPO).await.unwrap().value,
         "Edited focus"
     );
+}
+
+/// Auto-merge and a person's approval, as they are for the repo.
+async fn merging(store: &MemoryStore) -> (Value, Value) {
+    let v = values(store, REPO).await;
+    (
+        v["auto_merge.enabled"].value.clone(),
+        v["auto_merge.require_human_approval"].value.clone(),
+    )
+}
+
+#[tokio::test]
+async fn merging_unreviewed_is_never_setups_to_turn_on() {
+    let all = all_repos();
+    let store = MemoryStore::new(T);
+    let merge = registry::get("auto_merge.enabled").unwrap();
+    let person = registry::get("auto_merge.require_human_approval").unwrap();
+    // Auto-merge is on by default: turning the approval off is refused, in
+    // words that say where it can be done.
+    let refused = registry::write(&store, person, &ctx(REPO, &all), &json!(false))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("ask you to confirm"), "{refused}");
+    assert_eq!(merging(&store).await, (json!(true), json!(true)));
+    // The other way round too, and by going back to "never set".
+    for e in [merge, person] {
+        registry::write(&store, e, &ctx(REPO, &all), &json!(false))
+            .await
+            .unwrap();
+    }
+    assert!(
+        registry::write(&store, merge, &ctx(REPO, &all), &json!(true))
+            .await
+            .is_err()
+    );
+    assert!(!registry::unset(&store, merge, REPO).await.unwrap());
+    assert_eq!(merging(&store).await, (json!(false), json!(false)));
+}
+
+#[tokio::test]
+async fn both_merge_settings_go_on_together_and_back_off() {
+    let all = all_repos();
+    let store = MemoryStore::new(T);
+    let kv = Memory::new();
+    for id in ["auto_merge.enabled", "auto_merge.require_human_approval"] {
+        let e = registry::get(id).unwrap();
+        registry::write(&store, e, &ctx(REPO, &all), &json!(false))
+            .await
+            .unwrap();
+    }
+    let mut on = recs(0);
+    for id in ["auto_merge.enabled", "auto_merge.require_human_approval"] {
+        on.get_mut(id).unwrap().value = json!(true);
+    }
+    let run = mk_run(Choice::UseRecommended, Mode::Guided, &[REPO]);
+    runs::put_run(&kv, T, &run, crate::plugins::kv::Expect::Absent)
+        .await
+        .unwrap();
+    let mut doc = plan_repo(&store, &kv, &run, REPO, &on).await;
+    let (result, _) = apply_repo(&store, &kv, &run, &mut doc, &all, &admin()).await;
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+    assert_eq!(merging(&store).await, (json!(true), json!(true)));
+    let rep = undo(&store, &kv, &run.run_id, None, &all, &admin())
+        .await
+        .unwrap();
+    assert!(rep.skipped.is_empty(), "{:?}", rep.skipped);
+    assert_eq!(merging(&store).await, (json!(false), json!(false)));
 }
 
 #[tokio::test]

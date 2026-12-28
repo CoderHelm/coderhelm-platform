@@ -282,7 +282,8 @@ impl Mark {
 #[derive(Debug, Clone)]
 pub(crate) struct GateView {
     pub draft: bool,
-    /// CoderHelm's own pull request, or another app's.
+    /// CoderHelm's own pull request, another app's, or a person's with
+    /// commits of CoderHelm's in it.
     pub by_app: bool,
     pub require_human: bool,
     /// CoderHelm's own latest verdict recorded for this head.
@@ -377,7 +378,8 @@ pub(crate) fn review_rules(
 
 /// Pure: whether the merge waits for a person's approval.
 ///
-/// - CoderHelm's own pull request, and any other app's (`by_app`): always.
+/// - CoderHelm's own pull request, any other app's, and a person's that
+///   CoderHelm pushed its own code to (`by_app`): always.
 ///   No setting and no branch without rules lets code that no person wrote
 ///   merge without a person having approved it.
 /// - A person's pull request: when the repo's setting asks for one
@@ -1761,7 +1763,11 @@ async fn evaluate(
         }
     }
     let approvals = fetch_approvals(github, owner, repo, msg.pr_number, &msg.head_sha).await?;
-    let by_app = msg.self_authored || super::review_actions::by_app(&pr["user"]);
+    // CoderHelm's own commits on a person's pull request are code no person
+    // wrote, just like its own pull request (`review_actions::lacks_person`).
+    let by_app = msg.self_authored
+        || super::review_actions::by_app(&pr["user"])
+        || super::review_actions::has_own_commit(github, owner, repo, msg.pr_number).await?;
     // GitHub's own required-review rule decides whether an approval of an
     // earlier commit still counts; unreadable, the gate's own rule does.
     let (review_decision, decision_read) = match github
@@ -1793,20 +1799,15 @@ async fn evaluate(
                 .collect()
         })
         .unwrap_or_default();
-    // CoderHelm's own commits on a person's pull request are code no person
-    // wrote: read only when nothing else asks for a person already.
-    let asked = needs_person(
-        cfg.require_human_approval,
-        by_app,
-        review_decision.as_deref(),
-        decision_read,
-    );
-    let require_human =
-        asked || super::review_actions::has_own_commit(github, owner, repo, msg.pr_number).await?;
     let mut view = GateView {
         draft: pr["draft"].as_bool().unwrap_or(false),
         by_app,
-        require_human,
+        require_human: needs_person(
+            cfg.require_human_approval,
+            by_app,
+            review_decision.as_deref(),
+            decision_read,
+        ),
         bot_verdict,
         bot_holding,
         approvals,
@@ -4288,8 +4289,7 @@ mod ci_tests {
         no_human.ci = Some(green());
         assert_eq!(decide_gate(&no_human).action, Action::Merge);
         let src = include_str!("await_merge.rs");
-        assert!(src.contains("let asked = needs_person("));
-        assert!(src.contains("let require_human = asked"));
+        assert!(src.contains("require_human: needs_person("));
     }
 
     #[test]
