@@ -3513,7 +3513,8 @@ impl GitHubClient {
 
     /// Merge one branch into another via the GitHub Merges API.
     /// Returns Ok(true) if merge succeeded or was already up-to-date,
-    /// Ok(false) if there are merge conflicts (HTTP 409).
+    /// Ok(false) if there are merge conflicts (HTTP 409). The commit says it
+    /// is GitHub's own merge ([`CLEAN_MERGE`]).
     pub async fn merge_branch(
         &self,
         owner: &str,
@@ -3534,7 +3535,7 @@ impl GitHubClient {
             &serde_json::json!({
                 "base": base,
                 "head": head,
-                "commit_message": message,
+                "commit_message": format!("{message}\n\n{CLEAN_MERGE}"),
             }),
         ));
         for (k, v) in &headers {
@@ -5056,7 +5057,7 @@ impl GitHubClient {
             .post(
                 &new_commit_url,
                 &serde_json::json!({
-                    "message": git_mode::with_trailer(message, &modes),
+                    "message": git_mode::with_trailer(&message.replace(CLEAN_MERGE, ""), &modes),
                     "tree": tree_sha,
                     "parents": [branch_sha, base_sha],
                 }),
@@ -8205,6 +8206,12 @@ mod rebase_tests {
         assert!(replay_steps(&truncated).is_none());
     }
 }
+
+/// The last line of a merge GitHub made itself, with no conflict, for
+/// CoderHelm. GitHub names the same author and committer on a merge whose
+/// conflicts CoderHelm resolved, so only this line tells them apart
+/// (`review_actions::has_own_commit`).
+pub const CLEAN_MERGE: &str = "CoderHelm-Merge: no conflicts";
 
 /// Result of a SHA-guarded merge attempt.
 #[derive(Debug, PartialEq, Eq)]

@@ -65,7 +65,17 @@ fn the_merge_call_and_the_queue_read_the_approval_themselves() {
         &b[..b.find("\n    }\n").unwrap()]
     };
     let merge = body("pub async fn merge_pull_request(");
-    assert!(merge.find("lacks_person(self, owner, repo, &pr, sha)").unwrap() < merge.find("self.http.put(").unwrap());
+    assert!(
+        merge
+            .find("lacks_person(self, owner, repo, &pr, sha)")
+            .unwrap()
+            < merge.find("self.http.put(").unwrap()
+    );
     let queue = body("pub async fn enqueue_pull_request(");
-    assert!(queue.find("lacks_person(self, owner, repo, &pr, sha)").unwrap() < queue.find("enqueuePullRequest(").unwrap());
+    assert!(
+        queue
+            .find("lacks_person(self, owner, repo, &pr, sha)")
+            .unwrap()
+            < queue.find("enqueuePullRequest(").unwrap()
+    );
 }

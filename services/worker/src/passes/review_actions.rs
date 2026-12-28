@@ -18,7 +18,7 @@
 //!     loud alert if the deploy looks broken. It reports; it never auto-reverts a
 //!     shared branch (that is itself dangerous — a human decides the rollback).
 
-use crate::clients::github::GitHubClient;
+use crate::clients::github::{GitHubClient, CLEAN_MERGE};
 use crate::WorkerState;
 use tracing::{info, warn};
 
@@ -386,7 +386,7 @@ pub(crate) async fn earlier_approval_holds(
 pub const NO_PERSON: &str = "A person approves this change before CoderHelm merges it";
 
 /// Whether CoderHelm wrote part of the pull request: any commit its app
-/// made, but for a clean merge of the base, which GitHub made itself. A merge
+/// made, but for a merge GitHub made itself ([`CLEAN_MERGE`]). A merge
 /// with conflicts CoderHelm resolved is its own code. A list as long as
 /// GitHub gives at most counts as one.
 pub(crate) async fn has_own_commit(
@@ -404,9 +404,11 @@ pub(crate) async fn has_own_commit(
 fn own_commit_in(commits: &[serde_json::Value], bot: &str) -> bool {
     commits.len() >= 250
         || commits.iter().any(|c| {
-            // GitHub commits the merges it makes itself as `web-flow`.
+            // A merge without the line counts as CoderHelm's own code.
             let clean_merge = c["parents"].as_array().map_or(0, |p| p.len()) > 1
-                && c["committer"]["login"].as_str() == Some("web-flow");
+                && c["commit"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.lines().last() == Some(CLEAN_MERGE));
             !clean_merge && common::person_lines::is_bot_commit(c, Some(bot))
         })
 }
@@ -1612,19 +1614,29 @@ mod tests {
 
     #[test]
     fn coderhelm_s_commit_on_a_person_s_pull_request_is_seen() {
-        let c = |login: &str, by: &str, parents: usize| {
+        // GitHub names `web-flow` as the committer of whatever an app writes
+        // through its API, a merge or not.
+        let c = |login: &str, message: &str, parents: usize| {
             serde_json::json!({"author": {"login": login, "type": "User"},
-                "committer": {"login": by}, "commit": {"author": {"email": "x@acme.dev"}},
+                "committer": {"login": "web-flow"},
+                "commit": {"author": {"email": "x@acme.dev"}, "message": message},
                 "parents": vec![serde_json::json!({"sha": "p"}); parents]})
         };
         let bot = "coderhelm[bot]";
-        let dana = || c("dana", "dana", 1);
+        let dana = || c("dana", "Add the export", 1);
+        let clean = format!("Merge main into export\n\n{CLEAN_MERGE}");
         assert!(!own_commit_in(&[dana()], bot));
-        assert!(own_commit_in(&[dana(), c(bot, bot, 1)], bot));
+        assert!(own_commit_in(&[dana(), c(bot, "Fix the test", 1)], bot));
         // Only the base brought in, by GitHub.
-        assert!(!own_commit_in(&[dana(), c(bot, "web-flow", 2)], bot));
-        // Brought in with conflicts CoderHelm resolved.
-        assert!(own_commit_in(&[dana(), c(bot, bot, 2)], bot));
+        assert!(!own_commit_in(&[dana(), c(bot, &clean, 2)], bot));
+        // Brought in with conflicts CoderHelm resolved, or from before the
+        // line was written.
+        assert!(own_commit_in(
+            &[dana(), c(bot, "Merge main into export", 2)],
+            bot
+        ));
+        // The line on a commit that is no merge says nothing.
+        assert!(own_commit_in(&[dana(), c(bot, &clean, 1)], bot));
         // Cut off: what isn't listed is never taken for a person's.
         assert!(own_commit_in(&vec![dana(); 250], bot));
     }
