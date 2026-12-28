@@ -1284,10 +1284,24 @@ async fn standing(
     let human_approved = if let Some(known) = known_approval {
         known
     } else if seen.open && cfg.auto_merge {
-        super::review_actions::fetch_approvals(github, &c.owner, &c.repo, c.pr, &seen.head)
+        // The gate's own answer: an approval still counts when only the
+        // base was brought in since.
+        match super::review_actions::fetch_approvals(github, &c.owner, &c.repo, c.pr, &seen.head)
             .await
-            .map(|a| a.human_key_at_head())
-            .unwrap_or(false)
+        {
+            Ok(a) => {
+                super::review_actions::person_approved(
+                    github,
+                    &c.owner,
+                    &c.repo,
+                    &c.base_branch,
+                    &seen.head,
+                    &a,
+                )
+                .await
+            }
+            Err(_) => false,
+        }
     } else {
         false
     };

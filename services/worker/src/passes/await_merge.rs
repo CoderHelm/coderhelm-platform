@@ -1793,15 +1793,20 @@ async fn evaluate(
                 .collect()
         })
         .unwrap_or_default();
+    // CoderHelm's own commits on a person's pull request are code no person
+    // wrote: read only when nothing else asks for a person already.
+    let asked = needs_person(
+        cfg.require_human_approval,
+        by_app,
+        review_decision.as_deref(),
+        decision_read,
+    );
+    let require_human =
+        asked || super::review_actions::has_own_commit(github, owner, repo, msg.pr_number).await?;
     let mut view = GateView {
         draft: pr["draft"].as_bool().unwrap_or(false),
         by_app,
-        require_human: needs_person(
-            cfg.require_human_approval,
-            by_app,
-            review_decision.as_deref(),
-            decision_read,
-        ),
+        require_human,
         bot_verdict,
         bot_holding,
         approvals,
@@ -2195,6 +2200,7 @@ async fn merge(
         .await;
     }
     match outcome? {
+        MergeOutcome::NeedsPerson => waits_for_person(state, github, msg, record, lines).await,
         MergeOutcome::Merged => {
             after_merge(state, github, msg, record, cfg, lines, quarantined).await
         }
@@ -2362,6 +2368,34 @@ async fn queue_on(github: &GitHubClient, msg: &AwaitMergeMessage) -> Result<bool
     }
 }
 
+/// The merge call found no person's approval (it was withdrawn, or the head
+/// is not the one approved): the gate waits for one, like any other wait on
+/// a person. The review event wakes it.
+async fn waits_for_person(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    record: &mut GateRecord,
+    mut lines: Vec<(Mark, String)>,
+) -> Result<Next, BoxError> {
+    warn!(
+        pr = msg.pr_number,
+        "await-merge: no person approved this change, not merging"
+    );
+    let line = super::review_actions::NO_PERSON.to_string();
+    set_state(state, msg, STATE_WAITING_APPROVAL, &line).await;
+    lines.push((Mark::Waiting, line));
+    let body = render_status(
+        &msg.head_sha,
+        &msg.base_branch,
+        &lines,
+        None,
+        Some(&control_url(state, msg, Control::Stop)),
+    );
+    publish_status(state, github, msg, record, &body).await;
+    Ok(Next::Recheck)
+}
+
 /// The approved, green head on a base branch with a merge queue: added to
 /// the queue once per head, then the queue's answer is the gate's. Merged is
 /// merged; taken out of the queue is the reason the merge is blocked, said
@@ -2392,6 +2426,9 @@ async fn through_queue(
                     state: "QUEUED".into(),
                     position: None,
                 };
+            }
+            MergeOutcome::NeedsPerson => {
+                return waits_for_person(state, github, msg, record, lines).await
             }
             MergeOutcome::HeadMoved(reason) => {
                 info!(pr = msg.pr_number, reason = %reason, "await-merge: head moved at enqueue time — stopping");
@@ -4251,7 +4288,8 @@ mod ci_tests {
         no_human.ci = Some(green());
         assert_eq!(decide_gate(&no_human).action, Action::Merge);
         let src = include_str!("await_merge.rs");
-        assert!(src.contains("require_human: needs_person("));
+        assert!(src.contains("let asked = needs_person("));
+        assert!(src.contains("let require_human = asked"));
     }
 
     #[test]

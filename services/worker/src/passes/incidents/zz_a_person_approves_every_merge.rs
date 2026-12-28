@@ -64,9 +64,8 @@ fn the_merge_call_and_the_queue_read_the_approval_themselves() {
         let b = client.split(name).nth(1).unwrap();
         &b[..b.find("\n    }\n").unwrap()]
     };
-    assert!(body("async fn guard_refusal(").contains("person_refusal(self, owner, repo, pr, sha)"));
     let merge = body("pub async fn merge_pull_request(");
-    assert!(merge.find("guard_refusal(").unwrap() < merge.find("self.http.put(").unwrap());
+    assert!(merge.find("lacks_person(self, owner, repo, &pr, sha)").unwrap() < merge.find("self.http.put(").unwrap());
     let queue = body("pub async fn enqueue_pull_request(");
-    assert!(queue.find("guard_refusal(").unwrap() < queue.find("enqueuePullRequest(").unwrap());
+    assert!(queue.find("lacks_person(self, owner, repo, &pr, sha)").unwrap() < queue.find("enqueuePullRequest(").unwrap());
 }

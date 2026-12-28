@@ -25,7 +25,6 @@ use common::messages::{AwaitMergeMessage, WorkerMessage};
 use crate::clients::github::MergeOutcome;
 use crate::models::{TicketMessage, TicketSource};
 use crate::passes::local_run::plan_here::{after_round, Draft, BEFORE_PLANNING};
-use crate::passes::review_actions::NO_PERSON;
 use crate::replay_git::Git;
 use crate::WorkerState;
 
@@ -1294,18 +1293,12 @@ fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
             .merge_pull_request("fernway", "shop", 1, &head, "squash", None)
             .await
             .unwrap();
-        assert!(
-            matches!(&direct, MergeOutcome::NotMergeable(why) if why == NO_PERSON),
-            "{direct:?}"
-        );
+        assert!(matches!(direct, MergeOutcome::NeedsPerson), "{direct:?}");
         let queued = gh
             .enqueue_pull_request("fernway", "shop", 1, &head)
             .await
             .unwrap();
-        assert!(
-            matches!(&queued, MergeOutcome::NotMergeable(why) if why == NO_PERSON),
-            "{queued:?}"
-        );
+        assert!(matches!(queued, MergeOutcome::NeedsPerson), "{queued:?}");
         assert!(!r.merged(), "{}", r.whole_story());
         r.git.lock().unwrap().approved_by = vec!["devon-li"];
         r.merge_gate().await;
