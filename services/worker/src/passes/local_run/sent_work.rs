@@ -5,15 +5,18 @@
 //! of the pull request as it is now, and the round is told the branch. When
 //! the two clash, or an unfinished round of the cloud has that branch, the
 //! work goes on a branch of its own instead, and the run says which. The copy
-//! CoderHelm keeps stays until it is known where the work is: on the pull
-//! request, or on a branch the run names ([`landed`]). A branch that has a
-//! machine's work is deleted or written over only by `round`, which asks
-//! [`before_it_goes`] first.
+//! CoderHelm keeps stays until it is known where the work is
+//! (`common::local_runs::sent`): on the pull request, or on a branch the run
+//! names. Work that newer work took the place of gets such a branch at the
+//! next step of the cloud ([`others_aside`]). A round's branch goes only in
+//! `round`, which asks [`before_it_goes`] first.
 
 use aws_sdk_dynamodb::types::AttributeValue;
 use common::local_runs::api::machines::{Executor, LocalState};
 use common::local_runs::api::run::RoundKind;
-use common::local_runs::store::{RunRecord, Tables, WORK_WENT};
+use common::local_runs::sent;
+use common::local_runs::store::{RunRecord, Tables};
+use common::local_runs::LandMessage;
 use common::run_round;
 use tracing::warn;
 
@@ -22,17 +25,9 @@ use super::s;
 use crate::clients::github::GitHubClient;
 use crate::WorkerState;
 
-/// Where the round's work was put for the cloud: the round and the branch.
-const WORK_ON: &str = "local_work_on";
 /// The commit made of it, before that is put on any branch, and which work it
 /// is of: a try that stopped halfway goes on with it.
 const WORK_AT: &str = "local_work_at";
-/// A round's work branch that has its finished work, and that work's key: it
-/// was put there to land, which may have been refused.
-const ON_WIP: &str = "local_work_on_wip";
-/// The branch where a machine's work stays, and that work's key: one of its
-/// own, the run's, or the pull request's.
-const STAYS_ON: &str = "local_work_stays_on";
 /// How long GitHub is tried, well under the mover's lease.
 const PUT_SECS: u64 = 90;
 
@@ -91,9 +86,9 @@ async fn once(
     let run_id = rec.run_id.as_str();
     let Some(key) = rec.sent_work() else {
         // An earlier try of this very move put it there.
-        let on = land::read_text(state, team, run_id, WORK_ON).await?;
-        let mine = format!("{}:", rec.round);
-        return Ok(on.strip_prefix(&mine).unwrap_or_default().to_string());
+        let now = t.run_local(team, run_id).await?;
+        let on = now.map(|now| now.kept.put_for(rec.round).to_string());
+        return Ok(on.unwrap_or_default());
     };
     let put = put(state, t, team, rec, key, None).await?;
     was_put(state, t, team, rec, key, &put).await?;
@@ -112,13 +107,11 @@ async fn was_put(
     for line in &put.said {
         crate::passes::add_progress_note(state, team, &rec.run_id, line).await;
     }
-    let mut sets = vec![
-        (WORK_WENT, s(key)),
-        (WORK_ON, s(&format!("{}:{}", rec.round, put.on))),
-    ];
     if !put.aside.is_empty() {
-        sets.push((STAYS_ON, s(&format!("{} {key}", put.aside))));
+        let ends = with_its_round(rec, key);
+        t.work_ends(team, &rec.run_id, &ends, &put.aside).await?;
     }
+    let sets = sent::went(rec.round, key, &put.on);
     t.set_run(team, &rec.run_id, &sets).await
 }
 
@@ -154,6 +147,10 @@ struct Put {
     on: String,
     /// The branch of its own it is on instead.
     aside: String,
+    /// It can't be put anywhere, and CoderHelm keeps it.
+    kept: bool,
+    /// What CoderHelm had of it isn't there.
+    missing: bool,
     said: Vec<String>,
 }
 
@@ -163,6 +160,7 @@ impl Put {
             said: vec![format!(
                 "The machine's work isn't carried over: {why}. CoderHelm keeps it."
             )],
+            kept: true,
             ..Default::default()
         }
     }
@@ -188,7 +186,11 @@ async fn put(
 ) -> Result<Put, String> {
     let run_id = rec.run_id.as_str();
     let Some(acc) = t.blob::<land::Accepted>(key).await? else {
-        return Ok(Put::gone("CoderHelm doesn't have it any more"));
+        let gone = Put::gone("CoderHelm doesn't have it any more");
+        return Ok(Put {
+            missing: true,
+            ..gone
+        });
     };
     let branch = land::read_text(state, team, run_id, "local_pr_branch").await?;
     if acc.commits.is_empty() {
@@ -282,14 +284,14 @@ async fn put(
             }
         }
     };
-    let aside = aside(&github, (owner, name, &branch), rec.round, &sha).await?;
+    let aside = aside(&github, (owner, name, &branch), its_round(rec, key), &sha).await?;
     said.push(format!(
         "The machine's work of this round is on `{aside}`, because {why}. The cloud's round doesn't start from it."
     ));
     Ok(Put {
-        on: String::new(),
         aside,
         said,
+        ..Default::default()
     })
 }
 
@@ -459,7 +461,7 @@ pub(crate) async fn for_round(
 
 /// The finished work kept at `key` is on `wip`, where its round lands from.
 pub(super) async fn on_wip(t: &Tables, team: &str, run_id: &str, wip: &str, key: &str) {
-    let sets = [(ON_WIP, s(&format!("{wip} {key}")))];
+    let sets = sent::lands_from(wip, key);
     if let Err(e) = t.set_run(team, run_id, &sets).await {
         warn!(run_id, error = %e, "Local runs: that the work is on its branch wasn't kept");
     }
@@ -474,12 +476,12 @@ pub(crate) async fn taken_up(state: &WorkerState, team: &str, run_id: &str, wip:
         let Some(rec) = t.run_local(team, run_id).await? else {
             return Ok(());
         };
-        let on = land::read_text(state, team, run_id, ON_WIP).await?;
-        if rec.checkpoint.is_empty() || on != format!("{wip} {}", rec.checkpoint) {
+        let key = rec.checkpoint.as_str();
+        if key.is_empty() || rec.kept.to_land(wip) != Some(key) {
             return Ok(());
         }
-        let went = [(WORK_WENT, s(&rec.checkpoint))];
-        t.set_run(team, run_id, &went).await
+        t.set_run(team, run_id, &sent::went(rec.round, key, ""))
+            .await
     };
     let taken: Result<(), String> = taken.await;
     if let Err(e) = taken {
@@ -487,161 +489,230 @@ pub(crate) async fn taken_up(state: &WorkerState, team: &str, run_id: &str, wip:
     }
 }
 
-/// Where the run says that a machine's work is, in the cloud.
-struct Where {
-    /// The branch it was put on for a round ([`WORK_ON`]).
-    put: String,
-    /// The branch and the key of finished work that didn't land ([`ON_WIP`]).
-    to_land: String,
-    /// The branch where it stays, and its key ([`STAYS_ON`]).
-    stays: String,
+type Pr<'a> = crate::passes::round::Pr<'a>;
+
+/// The run as it is now.
+async fn read(pr: &Pr<'_>) -> Result<(Tables, Option<RunRecord>), String> {
+    let t = super::tables(pr.state);
+    let rec = t.run_local(pr.run.0, pr.run.1).await?;
+    Ok((t, rec))
 }
 
-impl Where {
-    async fn read(state: &WorkerState, (team, run): (&str, &str)) -> Result<Where, String> {
-        let put = land::read_text(state, team, run, WORK_ON).await?;
-        Ok(Where {
-            put: put.split_once(':').map_or("", |(_, on)| on).to_string(),
-            to_land: land::read_text(state, team, run, ON_WIP).await?,
-            stays: land::read_text(state, team, run, STAYS_ON).await?,
-        })
-    }
+/// Whether `wip` has work of a machine that isn't in `has`, the work that
+/// comes on it now (by its keys).
+pub(crate) async fn is_in_the_way(pr: &Pr<'_>, wip: &str, has: &[&str]) -> Result<bool, String> {
+    let (_, rec) = read(pr).await?;
+    let on = rec.as_ref().and_then(|rec| rec.kept.on(wip));
+    Ok(on.is_some_and(|key| !has.contains(&key)))
+}
 
-    /// The key of the work on `wip`, empty when that isn't known; `None` when
-    /// no work of a machine is there.
-    fn on<'a>(&'a self, wip: &str, rec: &'a RunRecord) -> Option<&'a str> {
-        match self.to_land.split_once(' ') {
-            Some((on, key)) if on == wip => Some(key),
-            // The run's work was replaced since, by newer work.
-            _ if self.put == wip && rec.checkpoint != rec.work_went => Some(""),
-            _ => (self.put == wip).then_some(rec.checkpoint.as_str()),
+/// The round's work branch `wip` is about to be deleted. What a machine sent
+/// that is on it gets a branch of its own, and the run names it. When GitHub
+/// doesn't make one, in three tries, the work is still kept as it was sent.
+/// `Err`: that isn't so, and `wip` has to stay.
+pub(crate) async fn before_it_goes(pr: &Pr<'_>, wip: &str) -> Result<(), String> {
+    let (t, Some(rec)) = read(pr).await? else {
+        return Ok(());
+    };
+    let Some(key) = rec.kept.on(wip).filter(|k| !rec.kept.is_named(k)) else {
+        return Ok(());
+    };
+    let mut put = put_aside(pr, &t, &rec, wip, key).await;
+    for secs in land::TRY_AGAIN_SECS {
+        if put.is_ok() {
+            return Ok(());
         }
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        put = put_aside(pr, &t, &rec, wip, key).await;
     }
-
-    /// Nothing is on `wip` any more.
-    fn emptied(&self, wip: &str) -> Vec<(&'static str, AttributeValue)> {
-        let mut sets = Vec::new();
-        if self.put == wip {
-            sets.push((WORK_ON, s("")));
-        }
-        if self
-            .to_land
-            .split_once(' ')
-            .is_some_and(|(on, _)| on == wip)
-        {
-            sets.push((ON_WIP, s("")));
-        }
-        sets
+    let Err(e) = put else {
+        return Ok(());
+    };
+    warn!(run_id = pr.run.1, error = %e, "Local runs: a machine's work wasn't put aside");
+    match t.blob::<land::Accepted>(key).await? {
+        Some(_) => Ok(()),
+        None => Err(e),
     }
 }
 
-/// The round's work branch `wip` is about to be deleted or written over. What
-/// a machine sent that is on it gets a branch of its own first, and the run
-/// names it: which one, `None` when no such work is there. `but`: the work, by
-/// its key, that a machine's finished round, which comes on `wip` now, has in
-/// it.
-pub(crate) async fn put_aside(
-    pr: &crate::passes::round::Pr<'_>,
+async fn put_aside(
+    pr: &Pr<'_>,
+    t: &Tables,
+    rec: &RunRecord,
     wip: &str,
-    but: &[&str],
-) -> Result<Option<String>, String> {
-    if wip.is_empty() || wip == pr.branch {
-        return Ok(None);
-    }
-    let (state, (team, run_id)) = (pr.state, pr.run);
-    let t = super::tables(state);
-    let Some(rec) = t.run_local(team, run_id).await? else {
-        return Ok(None);
-    };
-    let at = Where::read(state, pr.run).await?;
-    let Some(key) = at.on(wip, &rec) else {
-        return Ok(None);
-    };
-    let mut sets = at.emptied(wip);
-    if !key.is_empty() && but.contains(&key) {
-        t.set_run(team, run_id, &sets).await?;
-        return Ok(None);
-    }
+    key: &str,
+) -> Result<(), String> {
+    let (team, run_id) = pr.run;
     let there = pr.github.ref_exists(pr.owner, pr.repo, wip).await;
     if !there.map_err(|e| e.to_string())? {
-        // Somebody deleted it: what CoderHelm still has is the next round's. A
-        // landing says so itself once it is over ([`is_nowhere`]): it may be
-        // tried again.
-        if key == rec.checkpoint && !key.is_empty() && but.is_empty() {
-            sets.push((WORK_WENT, s("")));
-        }
-        t.set_run(team, run_id, &sets).await?;
-        return Ok(None);
+        // Somebody deleted it: CoderHelm has the work as it was sent.
+        return Ok(());
     }
     let head = pr.github.get_ref(pr.owner, pr.repo, wip).await;
     let head = head.map_err(|e| e.to_string())?;
     let on = (pr.owner, pr.repo, pr.branch);
-    let kept = aside(pr.github, on, rec.round, &head).await?;
-    if !key.is_empty() {
-        sets.push((STAYS_ON, s(&format!("{kept} {key}"))));
-    }
-    t.set_run(team, run_id, &sets).await?;
-    let line = match but.is_empty() {
-        true => format!("The machine's work of this round is on `{kept}` now: the cloud's round begins again without it."),
-        false => format!("The machine's work of an earlier round is on `{kept}` now: this round doesn't have it."),
-    };
-    crate::passes::add_progress_note(state, team, run_id, &line).await;
-    Ok(Some(kept))
+    let kept = aside(pr.github, on, its_round(rec, key), &head).await?;
+    t.work_ends(team, run_id, &with_its_round(rec, key), &kept)
+        .await?;
+    let line = format!(
+        "The machine's work of an unfinished round is on `{kept}` now. What comes on the pull request next doesn't have it."
+    );
+    crate::passes::add_progress_note(pr.state, team, run_id, &line).await;
+    Ok(())
 }
 
-/// [`put_aside`] for a branch that goes. When it can't be done and
-/// CoderHelm still has the work as it was sent, that is the next round's to go
-/// on from. `Err`: the work is only on `wip`, which has to stay.
-pub(crate) async fn before_it_goes(
-    pr: &crate::passes::round::Pr<'_>,
-    wip: &str,
-) -> Result<(), String> {
-    let Err(e) = put_aside(pr, wip, &[]).await else {
+/// `wip` is gone. Work that was on it and got no branch is the next round's to
+/// go on from, or gets a branch later ([`others_aside`]).
+pub(crate) async fn it_went(pr: &Pr<'_>, wip: &str) -> Result<(), String> {
+    let (t, Some(rec)) = read(pr).await? else {
         return Ok(());
     };
-    let (state, (team, run_id)) = (pr.state, pr.run);
-    warn!(run_id, error = %e, "Local runs: a machine's work wasn't put aside");
-    let t = super::tables(state);
-    let rec = t.run_local(team, run_id).await?;
-    let at = Where::read(state, pr.run).await?;
-    let has = |rec: &RunRecord| {
-        let key = at.on(wip, rec).unwrap_or_default();
-        !key.is_empty() && key == rec.checkpoint
-    };
-    if !rec.is_some_and(|rec| has(&rec)) {
-        return Err(e);
+    let (team, run_id) = pr.run;
+    t.set_run(team, run_id, &sent::left(&rec, wip)).await?;
+    if rec.kept.on(wip).is_some_and(|k| !rec.kept.is_named(k)) {
+        let line = "The machine's work of an unfinished round isn't on a branch yet. CoderHelm keeps it for the next round.";
+        crate::passes::add_progress_note(pr.state, team, run_id, line).await;
     }
-    let mut again = at.emptied(wip);
-    again.push((WORK_WENT, s("")));
-    t.set_run(team, run_id, &again).await?;
-    let line = "The cloud's round begins again without the machine's work. CoderHelm keeps that work for the next round.";
-    crate::passes::add_progress_note(state, team, run_id, line).await;
     Ok(())
+}
+
+/// Work of the run that nobody has or waits for, and that is on no branch,
+/// gets one of its own: what newer work took the place of. `has`: the work
+/// that lands now. What can't be put now is tried again at the next step.
+pub(crate) async fn others_aside(pr: &Pr<'_>, has: &[&str]) {
+    beside_the_run(pr.state, pr.run, has, false).await;
+}
+
+/// No step of the cloud comes after this: a person ended the run, or its pull
+/// request is closed (`closed`). Then nobody goes on from the last work either,
+/// and it gets a branch too. After a Cancel it waits for a Retry, and the run
+/// says that it is kept.
+pub(super) async fn run_ended(state: &WorkerState, team: &str, run_id: &str, closed: bool) {
+    beside_the_run(state, (team, run_id), &[], closed).await;
+    let kept = async {
+        let t = super::tables(state);
+        let Some(rec) = t.run_local(team, run_id).await? else {
+            return Ok(false);
+        };
+        let open = rec.kept.open().contains(&rec.checkpoint);
+        let theirs = rec.state == Some(LocalState::TakenOver);
+        Ok(open && !theirs && !is_held(&rec))
+    };
+    let kept: Result<bool, String> = kept.await;
+    if kept.unwrap_or_else(|e| {
+        warn!(run_id, error = %e, "Local runs: what an ended run keeps couldn't be read");
+        false
+    }) {
+        let line =
+            "CoderHelm keeps the unfinished work that the machine sent. It is not on a branch.";
+        let once = "local_kept_said";
+        crate::passes::add_progress_note_once(state, team, run_id, once, line).await;
+    }
+}
+
+/// Whether a machine has a round of the run now.
+fn is_held(rec: &RunRecord) -> bool {
+    !rec.lease.holder.is_empty() && rec.lease.until >= super::now()
+}
+
+/// `over`: nobody goes on from the last work.
+async fn beside_the_run(
+    state: &WorkerState,
+    (team, run_id): (&str, &str),
+    has: &[&str],
+    over: bool,
+) {
+    let all = async {
+        let t = super::tables(state);
+        let Some(rec) = t.run_local(team, run_id).await? else {
+            return Ok(());
+        };
+        if rec.state == Some(LocalState::TakenOver) {
+            return Ok(());
+        }
+        let landing = rec.landing.as_ref().map(|l| l.upload_key.as_str());
+        let branch = land::read_text(state, team, run_id, "local_pr_branch").await?;
+        let wip = run_round::wip_branch(&branch);
+        let over = over && !is_held(&rec);
+        for key in rec.kept.open() {
+            let key = key.as_str();
+            let used = key == rec.checkpoint && !over
+                || Some(key) == landing
+                || has.iter().any(|h| rec.work_in(h).contains(&key))
+                || rec.kept.on(&wip) == Some(key)
+                || !rec.lease.holder.is_empty() && key == rec.goes_on_from;
+            if used {
+                continue;
+            }
+            let why = match key == rec.checkpoint {
+                true => "the pull request is closed",
+                false => "newer work took its place",
+            };
+            let put = put(state, &t, team, &rec, key, Some(why)).await?;
+            if put.missing {
+                let line = format!(
+                    "CoderHelm doesn't have the machine's work of round {} any more, so it is on no branch.",
+                    its_round(&rec, key)
+                );
+                crate::passes::add_progress_note(state, team, run_id, &line).await;
+            }
+            if !put.aside.is_empty() {
+                for line in &put.said {
+                    crate::passes::add_progress_note(state, team, run_id, line).await;
+                }
+            }
+            if !put.kept {
+                let ends = with_its_round(&rec, key);
+                t.work_ends(team, run_id, &ends, &put.aside).await?;
+            }
+        }
+        Ok(())
+    };
+    let most = std::time::Duration::from_secs(PUT_SECS);
+    let all: Result<Result<(), String>, _> = tokio::time::timeout(most, all).await;
+    match all {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            warn!(run_id, error = %e, "Local runs: earlier work of a machine waits for a branch")
+        }
+        Err(_) => warn!(
+            run_id,
+            "Local runs: earlier work of a machine took too long to put"
+        ),
+    }
+}
+
+/// The round that sent the work at `key`.
+fn its_round(rec: &RunRecord, key: &str) -> u32 {
+    sent::round_of(key).unwrap_or(rec.round)
+}
+
+/// `key`, and the open work that is in it.
+fn with_its_round<'a>(rec: &'a RunRecord, key: &'a str) -> Vec<&'a str> {
+    let mut all = rec.work_in(key);
+    all.retain(|k| *k != key);
+    all.push(key);
+    all
 }
 
 /// The round on `wip` is on the pull request. What a machine sent is over when
 /// it is known where that is: it was on `wip`, or it stays on a branch the run
 /// names. Any other work stays the run's, for the round after this one, and so
 /// does work somebody still has or waits for.
-pub(crate) async fn landed(pr: &crate::passes::round::Pr<'_>, wip: &str) {
-    let (state, (team, run_id)) = (pr.state, pr.run);
-    let t = super::tables(state);
+pub(crate) async fn landed(pr: &Pr<'_>, wip: &str) {
+    let (team, run_id) = pr.run;
     let over = async {
-        let Some(rec) = t.run_local(team, run_id).await? else {
+        let (t, Some(rec)) = read(pr).await? else {
             return Ok(());
         };
-        let at = Where::read(state, pr.run).await?;
-        let here = at.on(wip, &rec).unwrap_or_default();
-        let mut sets = at.emptied(wip);
-        if !here.is_empty() {
-            sets.push((STAYS_ON, s(&format!("{} {here}", pr.branch))));
-        }
-        if !sets.is_empty() {
-            t.set_run(team, run_id, &sets).await?;
+        let here = rec.kept.on(wip);
+        if let Some(here) = here {
+            let ends = with_its_round(&rec, here);
+            t.work_ends(team, run_id, &ends, pr.branch).await?;
         }
         let key = rec.checkpoint.as_str();
         if key.is_empty()
-            || !(here == key || stays_there(&at.stays, key))
+            || !(here == Some(key) || rec.kept.is_named(key))
             || rec.landing.is_some()
             || rec.state == Some(LocalState::TakenOver)
             || t.work(team, &rec.person, run_id).await?.is_some()
@@ -656,29 +727,53 @@ pub(crate) async fn landed(pr: &crate::passes::round::Pr<'_>, wip: &str) {
     }
 }
 
-fn stays_there(stays: &str, key: &str) -> bool {
-    stays.split_once(' ').is_some_and(|(_, of)| of == key)
+/// What the run goes on from once the landing `m` is over, as it is now.
+pub(super) async fn after_landing(t: &Tables, m: &LandMessage) -> Result<sent::Sets, String> {
+    let rec = t.run_local(&m.team_id, &m.run_id).await?;
+    let rec = rec.ok_or("the run is gone")?;
+    Ok(sent::after_landing(&rec, &m.upload_key))
 }
 
-/// Whether the cloud took the work at `key` and the run doesn't say where it
-/// is now: a round that lands from a machine doesn't end it then.
-pub(super) async fn is_nowhere(
-    state: &WorkerState,
-    team: &str,
-    rec: &RunRecord,
-    key: &str,
-) -> Result<bool, String> {
-    if key.is_empty() || rec.work_went != key || rec.goes_on_from == key {
-        return Ok(false);
+/// The landing `m` is over: its work, and what is in it, is on its branch.
+pub(super) async fn is_in(t: &Tables, m: &LandMessage) {
+    let ends = async {
+        let Some(rec) = t.run_local(&m.team_id, &m.run_id).await? else {
+            return Ok(());
+        };
+        let ends = rec.work_in(&m.upload_key);
+        t.work_ends(&m.team_id, &m.run_id, &ends, "").await
+    };
+    let ends: Result<(), String> = ends.await;
+    if let Err(e) = ends {
+        warn!(run_id = %m.run_id, error = %e, "Local runs: work that landed stays open");
     }
-    let stays = land::read_text(state, team, &rec.run_id, STAYS_ON).await?;
-    Ok(!stays_there(&stays, key))
+}
+
+/// The landing `m` failed: whenever it moves, the cloud goes on from its work.
+/// A settled conflict is no such work, and what the run had stays.
+pub(super) async fn didnt_land(t: &Tables, m: &LandMessage, taken: &RunRecord) {
+    let now = t.run_local(&m.team_id, &m.run_id).await;
+    let rec = now.ok().flatten().unwrap_or_else(|| taken.clone());
+    let failed = common::local_runs::store::state_str(LocalState::CheckFailed);
+    let mut sets = vec![("local_state", s(failed))];
+    if sent::goes_on(rec.kind) {
+        sets.push(sent::sent_now(super::now()));
+        sets.extend(sent::goes_on_from(&rec, &m.upload_key));
+    }
+    if let Err(e) = t.set_run(&m.team_id, &m.run_id, &sets).await {
+        warn!(run_id = %m.run_id, error = %e, "Local runs: that the round didn't land wasn't kept");
+    }
 }
 
 /// The work at `key` is on `branch`, where it stays.
 pub(super) async fn stays_on(t: &Tables, team: &str, run_id: &str, branch: &str, key: &str) {
-    let sets = [(STAYS_ON, s(&format!("{branch} {key}")))];
-    if let Err(e) = t.set_run(team, run_id, &sets).await {
+    let on = async {
+        let rec = t.run_local(team, run_id).await?.unwrap_or_default();
+        let ends = with_its_round(&rec, key);
+        t.work_ends(team, run_id, &ends, branch).await
+    };
+    let on: Result<(), String> = on.await;
+    if let Err(e) = on {
         warn!(run_id, error = %e, "Local runs: where a machine's work stays wasn't kept");
     }
 }
@@ -711,7 +806,6 @@ pub(crate) fn is_on(
     item: &std::collections::HashMap<String, AttributeValue>,
     branch: &str,
 ) -> bool {
-    let on = item.get(WORK_ON).and_then(|v| v.as_s().ok());
-    on.and_then(|on| on.split_once(':'))
-        .is_some_and(|(_, on)| on == branch)
+    let kept = sent::Kept::from_item(item);
+    kept.on(branch).is_some() && kept.to_land(branch).is_none()
 }

@@ -2193,6 +2193,9 @@ pub async fn run_held(
     };
     let mut sets = vec![("local_state", s("uploading"))];
     sets.extend(common::local_runs::landing::keep(&landing, now()));
+    if common::local_runs::sent::goes_on(rec.kind) {
+        sets.push(common::local_runs::sent::opened(&[&landing.upload_key]));
+    }
     match t.decide_held(&team, &rec, &sets).await {
         Ok(Write::Done) => {}
         Ok(Write::Refused) => return conflict(DECIDED),

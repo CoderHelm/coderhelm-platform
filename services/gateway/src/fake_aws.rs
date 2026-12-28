@@ -1283,9 +1283,33 @@ fn update(item: &mut Obj, expr: &str, c: &Ctx) {
                 "ADD" => {
                     let (l, r) = part.split_once(' ').unwrap_or((part, ""));
                     let name = c.name(l);
+                    if let Some(more) = c.value(r)["SS"].as_array() {
+                        let all = item.entry(name).or_insert_with(|| json!({ "SS": [] }));
+                        let all = all["SS"].as_array_mut().expect("a set of strings");
+                        for v in more {
+                            if !all.contains(v) {
+                                all.push(v.clone());
+                            }
+                        }
+                        continue;
+                    }
                     let have = item.get(&name).map(num).unwrap_or(0.0);
                     let add = num(&c.value(r));
                     item.insert(name, json!({ "N": (have + add).to_string() }));
+                }
+                "DELETE" => {
+                    let (l, r) = part.split_once(' ').unwrap_or((part, ""));
+                    let name = c.name(l);
+                    let gone = c.value(r)["SS"].as_array().cloned().unwrap_or_default();
+                    let left = item.get_mut(&name).and_then(|v| v["SS"].as_array_mut());
+                    let empty = left.is_some_and(|all| {
+                        all.retain(|v| !gone.contains(v));
+                        all.is_empty()
+                    });
+                    // As DynamoDB: a set is never empty.
+                    if empty {
+                        item.remove(&name);
+                    }
                 }
                 other => panic!("unsupported update clause {other}"),
             }

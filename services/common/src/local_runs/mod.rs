@@ -43,6 +43,7 @@ pub mod repro;
 pub mod route;
 pub mod seen;
 pub mod send;
+pub mod sent;
 pub mod store;
 pub mod team_route;
 pub mod trust;
@@ -107,6 +108,9 @@ pub enum Tick {
     /// coding starts (the run's `move_ask`): route it again and offer the
     /// round, or say why it stays in the cloud (`move_run`).
     Move,
+    /// The run's pull request was merged or closed while work of its machine
+    /// was kept: no round goes on from it any more.
+    PullClosed,
 }
 
 /// `WorkerMessage::LocalTick`.

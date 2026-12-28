@@ -214,7 +214,11 @@ async fn a_takeover_from_the_terminal_keeps_the_copy_on_the_machine() {
     assert!(v["leases"][0].get("run_token").is_none());
 
     // The copy it sends is kept as the run's work so far, and the run stays
-    // with Priya.
+    // with Priya. It has what the round sent; an earlier round's work stays
+    // open.
+    let sent = |round| Tables::blob_key(TEAM, "RUNH1", round, "checkpoint-1");
+    let open = common::local_runs::sent::opened(&[&sent(0), &sent(1)]);
+    t.set_run(TEAM, "RUNH1", &[open]).await.unwrap();
     let (s, v) = send(
         &state,
         &tok,
@@ -229,6 +233,7 @@ async fn a_takeover_from_the_terminal_keeps_the_copy_on_the_machine() {
     );
     let rec = t.run_local(TEAM, "RUNH1").await.unwrap().unwrap();
     assert_eq!(rec.state, Some(LocalState::TakenOver));
+    assert_eq!(rec.kept.open(), [sent(0)]);
     let run = &run_item(&state, "RUNH1").await;
     assert!(
         run["local_checkpoint"]

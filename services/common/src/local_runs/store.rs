@@ -1415,44 +1415,6 @@ impl Tables {
         cond(q.send().await)
     }
 
-    /// The kept work `key` of a run somebody took over is on the run's branch
-    /// now: nothing is kept apart any more.
-    pub async fn kept_is_on_branch(
-        &self,
-        team: &str,
-        run: &str,
-        key: &str,
-    ) -> Result<Write, String> {
-        let q = self
-            .dynamo
-            .update_item()
-            .table_name(&self.runs)
-            .key("team_id", s(team))
-            .key("run_id", s(run))
-            .update_expression("SET local_checkpoint = :e")
-            .condition_expression("local_state = :taken AND local_checkpoint = :key")
-            .expression_attribute_values(":e", s(""))
-            .expression_attribute_values(":key", s(key))
-            .expression_attribute_values(":taken", s(state_str(LocalState::TakenOver)));
-        cond(q.send().await)
-    }
-
-    /// Nothing goes on from the work at `key` any more: `Refused` when the
-    /// run has other work now.
-    pub async fn work_over(&self, team: &str, run: &str, key: &str) -> Result<Write, String> {
-        let q = self
-            .dynamo
-            .update_item()
-            .table_name(&self.runs)
-            .key("team_id", s(team))
-            .key("run_id", s(run))
-            .update_expression("SET local_checkpoint = :e")
-            .condition_expression("local_checkpoint = :key")
-            .expression_attribute_values(":key", s(key))
-            .expression_attribute_values(":e", s(""));
-        cond(q.send().await)
-    }
-
     /// The run names the changes that a machine kept `at`: `Refused` when it
     /// did before.
     pub async fn kept_there(
@@ -1597,12 +1559,9 @@ impl Tables {
         now: i64,
         extra: &[(&str, AttributeValue)],
     ) -> Result<Option<Lease>, String> {
-        let mut expr = "SET lease_holder = :h, lease_until = :u, local_round = :rd, local_round_kind = :rk, local_seq = :zero, local_diff_hash = :empty, local_end_code = :empty ADD lease_epoch :one".to_string();
+        let expr = "SET lease_holder = :h, lease_until = :u, local_round = :rd, local_round_kind = :rk, local_seq = :zero, local_diff_hash = :empty, local_end_code = :empty ADD lease_epoch :one";
         let (more, names, values) = set_parts(extra);
-        if !extra.is_empty() {
-            let more = more.trim_start_matches("SET ");
-            expr = expr.replacen("SET ", &format!("SET {more}, "), 1);
-        }
+        let expr = joined(expr, &more);
         let mut q = self
             .dynamo
             .update_item()
@@ -1725,16 +1684,9 @@ impl Tables {
         sets: &[(&str, AttributeValue)],
     ) -> Result<Write, String> {
         let (more, names, values) = set_parts(sets);
-        let mut expr =
-            "SET lease_holder = :h, lease_until = :u ADD lease_epoch :one REMOVE local_wait_ended, local_ended_round"
-                .to_string();
-        if !sets.is_empty() {
-            expr = expr.replacen(
-                "SET ",
-                &format!("SET {}, ", more.trim_start_matches("SET ")),
-                1,
-            );
-        }
+        let expr =
+            "SET lease_holder = :h, lease_until = :u ADD lease_epoch :one REMOVE local_wait_ended, local_ended_round";
+        let expr = joined(expr, &more);
         let mut q = self
             .dynamo
             .update_item()
@@ -1845,8 +1797,9 @@ impl Tables {
             .table_name(&self.runs)
             .key("team_id", s(team))
             .key("run_id", s(run))
-            .update_expression(format!(
-                "{expr}, lease_holder = :h, lease_until = :u ADD lease_epoch :one"
+            .update_expression(joined(
+                "SET lease_holder = :h, lease_until = :u ADD lease_epoch :one",
+                &expr,
             ))
             .condition_expression(format!(
                 "attribute_exists(run_id) AND {}",
@@ -2099,7 +2052,7 @@ pub mod action {
     pub const EVIDENCE_REFUSED: &str = "local_evidence_refused";
 }
 
-fn cond<T, E: std::fmt::Debug + std::fmt::Display + std::error::Error + 'static>(
+pub(super) fn cond<T, E: std::fmt::Debug + std::fmt::Display + std::error::Error + 'static>(
     r: Result<
         T,
         aws_sdk_dynamodb::error::SdkError<E, aws_sdk_dynamodb::config::http::HttpResponse>,
@@ -2115,17 +2068,43 @@ fn cond<T, E: std::fmt::Debug + std::fmt::Display + std::error::Error + 'static>
 type Parts<'a> = (String, Vec<(String, String)>, Vec<(String, AttributeValue)>);
 
 /// `SET #a0 = :a0, ...` for the given fields (names always aliased, so a
-/// reserved word is safe).
+/// reserved word is safe). A set of strings is added to what is there.
 fn set_parts<'a>(sets: &[(&'a str, AttributeValue)]) -> Parts<'a> {
     let mut names = Vec::new();
     let mut values = Vec::new();
-    let mut parts = Vec::new();
+    let (mut parts, mut adds) = (Vec::new(), Vec::new());
     for (i, (k, v)) in sets.iter().enumerate() {
         names.push((format!("#a{i}"), k.to_string()));
         values.push((format!(":a{i}"), v.clone()));
-        parts.push(format!("#a{i} = :a{i}"));
+        match v {
+            AttributeValue::Ss(_) => adds.push(format!("#a{i} :a{i}")),
+            _ => parts.push(format!("#a{i} = :a{i}")),
+        }
     }
-    (format!("SET {}", parts.join(", ")), names, values)
+    let clause = |word: &str, parts: Vec<String>| match parts.is_empty() {
+        true => String::new(),
+        false => format!("{word} {}", parts.join(", ")),
+    };
+    let expr = [clause("SET", parts), clause("ADD", adds)].join(" ");
+    (expr.trim().to_string(), names, values)
+}
+
+/// `more` ([`set_parts`]) in one update with `own`, which sets fields and then
+/// raises the lease's epoch.
+fn joined(own: &str, more: &str) -> String {
+    let (sets, adds) = match more.split_once("ADD ") {
+        Some((sets, adds)) => (sets, adds),
+        None => (more, ""),
+    };
+    let mut expr = own.to_string();
+    let sets = sets.trim().trim_start_matches("SET ");
+    if !sets.is_empty() {
+        expr = expr.replacen("SET ", &format!("SET {sets}, "), 1);
+    }
+    if !adds.is_empty() {
+        expr = expr.replacen("ADD ", &format!("ADD {adds}, "), 1);
+    }
+    expr
 }
 
 pub fn executor_str(e: Executor) -> &'static str {
@@ -2334,11 +2313,6 @@ impl Work {
     }
 }
 
-/// The round a kept upload is of, by its key ([`Tables::blob_key`]).
-fn round_of(key: &str) -> Option<u32> {
-    key.rsplit('/').nth(1)?.parse().ok()
-}
-
 /// A run record's local side.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RunRecord {
@@ -2399,6 +2373,13 @@ pub struct RunRecord {
     /// The checkpoint that the claimed round goes on from
     /// ([`GOES_ON_FROM`]).
     pub goes_on_from: String,
+    /// The one it began without ([`BEGAN_WITHOUT`]).
+    pub began_without: String,
+    /// The one that somebody's copy was made without
+    /// ([`super::given::KEPT_LEFT_OUT`]).
+    pub left_out: String,
+    /// Where the work sent for the run is ([`super::sent`]).
+    pub kept: super::sent::Kept,
     /// Other repositories the round may read (`local_repos`, from its
     /// brief), for the run token's `repos` claim at each renewal.
     pub repos: Vec<String>,
@@ -2475,15 +2456,15 @@ impl RunRecord {
     /// The same for the round `round` of `kind`. A plan writes no code, and a
     /// conflict is settled by itself: the work waits for the round after it.
     fn sent_in(&self, kind: RoundKind, round: u32) -> Option<&str> {
-        use RoundKind::{CiFix, Conflict, HumanReview, Plan, ReviewFix};
+        use RoundKind::{CiFix, HumanReview, ReviewFix};
         let fixes = matches!(self.kind, ReviewFix | HumanReview | CiFix);
         // Sent before the run named when, and what went to the cloud: its coder
         // has it, or an earlier round's fix does.
         let theirs = !fixes && self.cloud_code_started_at > 0;
-        (!matches!(kind, Plan | Conflict)
+        (super::sent::goes_on(kind)
             && self.landing.is_none()
             && !theirs
-            && (self.sent_at > 0 || round_of(&self.checkpoint) == Some(round))
+            && (self.sent_at > 0 || super::sent::round_of(&self.checkpoint) == Some(round))
             && !self.checkpoint.is_empty()
             && self.checkpoint != self.work_went)
             .then_some(self.checkpoint.as_str())
@@ -2615,6 +2596,9 @@ impl RunRecord {
             sent_machine: gs(i, SENT_MACHINE),
             work_went: gs(i, WORK_WENT),
             goes_on_from: gs(i, GOES_ON_FROM),
+            began_without: gs(i, BEGAN_WITHOUT),
+            left_out: gs(i, super::given::KEPT_LEFT_OUT),
+            kept: super::sent::Kept::from_item(i),
             evidence: serde_json::from_str(&gs(i, "local_evidence")).unwrap_or_default(),
             ev_n: gn(i, "local_ev_n").max(0) as u64,
             differs: serde_json::from_str(&gs(i, "local_differs")).ok(),

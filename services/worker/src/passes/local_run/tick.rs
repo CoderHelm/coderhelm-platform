@@ -126,6 +126,11 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
         let gone = t.delete_work(&m.team_id, &rec.person, &m.run_id).await;
         super::fix_route::release_or_later(state, &m.team_id, &m.run_id, rec.round).await;
         gone?;
+        super::sent_work::run_ended(state, &m.team_id, &m.run_id, false).await;
+        return Ok(());
+    }
+    if matches!(m.tick, Tick::PullClosed) {
+        super::sent_work::run_ended(state, &m.team_id, &m.run_id, true).await;
         return Ok(());
     }
     // Given back with work on its branch: whatever moves the run goes on
@@ -161,6 +166,7 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
         Tick::Move => {
             super::move_run::run(state, &m.team_id, &m.run_id).await?;
         }
+        Tick::PullClosed => {}
         Tick::Check { epoch } => {
             let work = match t.work(&m.team_id, &rec.person, &m.run_id).await {
                 Ok(work) => work,
@@ -990,7 +996,7 @@ pub(crate) async fn put_kept(state: &WorkerState, m: &PutKept) -> Result<bool, S
         return Ok(false);
     }
     if m.own {
-        t.kept_is_on_branch(team, run, &kept).await?;
+        t.kept_is_on_branch(team, run, &kept, &m.branch).await?;
     }
     Ok(true)
 }

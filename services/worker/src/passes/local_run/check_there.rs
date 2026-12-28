@@ -11,6 +11,7 @@
 use common::local_runs::api::machines::{Executor, LocalState, RouteReason, WhereWhy};
 use common::local_runs::api::run::{Brief, CheckOnly, CHECK_ONLY_RUNNER};
 use common::local_runs::route::{ready_for, Decision, Machine, ONLINE_SECS};
+use common::local_runs::sent;
 use common::local_runs::store::{state_str, RunRecord, Tables, Write};
 use common::local_runs::LandMessage;
 use tracing::warn;
@@ -287,11 +288,11 @@ pub(crate) async fn to_cloud(
     let mut sets = vec![
         ("local_state", s(state_str(LocalState::Checking))),
         // Its work stays the run's, whatever fails.
-        ("local_checkpoint", s(&first.upload_key)),
-        (common::local_runs::store::SENT_AT, n(now())),
+        sent::sent_now(now()),
         // The round goes from the queue below: only the run names it then.
         ("local_round", n(round)),
     ];
+    sets.extend(sent::goes_on_from(rec, &first.upload_key));
     sets.extend(common::local_runs::landing::keep(&landing, now()));
     match t
         .take_over(team, run_id, rec.lease.epoch, &holder, now(), &sets)

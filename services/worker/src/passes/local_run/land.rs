@@ -46,7 +46,7 @@ pub(crate) async fn step_began(state: &WorkerState, team: &str, run_id: &str) {
 /// it any more.
 const RENEW_SECS: u64 = 45;
 /// Waits between the tries of a write a landing can't do without.
-pub(super) const TRY_AGAIN_SECS: [u64; 2] = [1, 3];
+pub(crate) const TRY_AGAIN_SECS: [u64; 2] = [1, 3];
 /// When the landing that couldn't start is sent again.
 const SEND_AGAIN_SECS: i64 = 60;
 /// How often in a row a landing that can't start is sent again.
@@ -1025,6 +1025,7 @@ pub(crate) async fn run(state: &WorkerState, mut m: LandMessage) -> Result<(), B
             super::brain::learn_from_round(state, &t, team, run_id, l.round).await;
         }
         super::brain::learn_from_round(state, &t, team, run_id, m.round).await;
+        super::sent_work::is_in(&t, &m).await;
     }
     if first.is_some() {
         check_there::settled(&t, team, run_id, m.round).await;
@@ -1038,18 +1039,7 @@ pub(crate) async fn run(state: &WorkerState, mut m: LandMessage) -> Result<(), B
     }
     if let Err(why) = landed {
         warn!(run_id, why = %why, "Local runs: the round didn't land; the cloud goes on");
-        let _ = t
-            .set_run(
-                team,
-                run_id,
-                &[
-                    ("local_state", s(state_str(LocalState::CheckFailed))),
-                    // Whenever it moves, the cloud goes on from this work.
-                    ("local_checkpoint", s(&m.upload_key)),
-                    (common::local_runs::store::SENT_AT, n(now())),
-                ],
-            )
-            .await;
+        super::sent_work::didnt_land(&t, &m, &rec).await;
         super::notice(
             state,
             team,
@@ -1062,7 +1052,7 @@ pub(crate) async fn run(state: &WorkerState, mut m: LandMessage) -> Result<(), B
             m.epoch,
         )
         .await;
-        match left_alone(&why) {
+        match left_alone(&why).or_else(|| crate::passes::round::no_room(&why)) {
             Some(line) => say_left_alone(state, team, run_id, &line).await,
             None => {
                 let line = format!("The work from the machine didn't pass CoderHelm's checks ({why}). The round goes on in CoderHelm's cloud.");
@@ -1260,14 +1250,6 @@ async fn land(
         ("local_written_by", s(&label)),
         ("local_landed_at", n(now())),
     ];
-    // The round's work is on its branch: nothing kept waits for it. A
-    // conflict is settled by itself, so work of a round before it stays.
-    let own = Tables::blob_key(team, run_id, m.round, "");
-    let own = own.trim_end_matches(".json");
-    let sent = read_text(state, team, run_id, "local_checkpoint").await?;
-    if brief.kind != RoundKind::Conflict || sent.starts_with(own) {
-        sets.push(("local_checkpoint", s("")));
-    }
     if !lock_note.is_empty() {
         crate::passes::add_progress_note(state, team, run_id, &format!("Lockfiles: {lock_note}"))
             .await;
@@ -1299,12 +1281,7 @@ async fn land(
                 put_on_branch(&github, on, &sha, Earlier::All, &changed).await?;
                 super::sent_work::on_wip(t, team, run_id, &wip, &m.upload_key).await;
             }
-            // Other work, which the cloud took and which is on no branch the run
-            // names, is the next round's.
-            if super::sent_work::is_nowhere(state, team, rec, &sent).await? {
-                sets.retain(|(field, _)| *field != "local_checkpoint");
-                sets.push((common::local_runs::store::WORK_WENT, s("")));
-            }
+            sets.extend(super::sent_work::after_landing(t, m).await?);
             let message = accepted
                 .commits
                 .last()
@@ -1406,6 +1383,7 @@ async fn land(
                 Some(LocalState::Pushed),
             )
             .await?;
+            sets.extend(super::sent_work::after_landing(t, m).await?);
             t.set_run(team, run_id, &sets).await?;
             super::notice(
                 state,
@@ -1801,9 +1779,11 @@ async fn land_parts(
             ),
             ("local_written_by", s(&label)),
             ("local_landed_at", n(now())),
-            // On the branches now: nothing kept waits for them.
-            ("local_checkpoint", s("")),
-        ],
+        ]
+        .into_iter()
+        // On the branches now: nothing kept waits for them.
+        .chain(super::sent_work::after_landing(t, m).await?)
+        .collect::<Vec<_>>(),
     )
     .await?;
     super::notice(

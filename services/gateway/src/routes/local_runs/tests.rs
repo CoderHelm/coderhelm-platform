@@ -213,10 +213,22 @@ pub(super) async fn upload(
     commits: Vec<UploadCommit>,
     hash: Option<String>,
 ) -> (StatusCode, Value) {
+    upload_as(UploadKind::Final, state, tok, run, epoch, commits, hash).await
+}
+
+async fn upload_as(
+    kind: UploadKind,
+    state: &Arc<AppState>,
+    tok: &str,
+    run: &str,
+    epoch: u64,
+    commits: Vec<UploadCommit>,
+    hash: Option<String>,
+) -> (StatusCode, Value) {
     let req = UploadRequest {
         round: 1,
         epoch,
-        kind: UploadKind::Final,
+        kind,
         base_sha: BASE.into(),
         diff_hash: hash.unwrap_or_else(|| diff_hash(&commits)),
         commits,
@@ -369,6 +381,66 @@ pub(super) async fn setup() -> (fake_aws::Fake, Arc<AppState>) {
         Write::Done
     );
     (f, state)
+}
+
+/// Work of an earlier round that nobody went on from stays the run's, in the
+/// very write that takes newer work. What the round sent before is in its
+/// finished work.
+#[tokio::test]
+async fn work_that_is_replaced_stays_open_until_newer_work_has_it() {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    use common::local_runs::sent;
+    let (f, state) = setup().await;
+    let (tok, _) = super::handed_tests::claimed(&f, &state, "RUN9").await;
+    let good = commit("src/cart.ts", "export const total = 2;\n");
+    let earlier = Tables::blob_key(TEAM, "RUN9", 0, "checkpoint");
+    let of = |claim| Tables::blob_key(TEAM, "RUN9", 1, &sent::checkpoint(claim));
+    let so_far = of(1);
+    let had = AttributeValue::S(earlier.clone());
+    let t = tables(&state);
+    t.set_run(TEAM, "RUN9", &[("local_checkpoint", had)])
+        .await
+        .unwrap();
+    let open = || async {
+        let rec = t.run_local(TEAM, "RUN9").await.unwrap().unwrap();
+        (rec.checkpoint.clone(), rec.kept.open().to_vec())
+    };
+    let half = UploadKind::Checkpoint;
+    // The run moves on while the work is on its way: neither is written, and
+    // what the next claim sent stays as it is.
+    t.put_blob(&of(9), &json!("newer")).await.unwrap();
+    let epoch = |n: &str| [("lease_epoch", AttributeValue::N(n.into()))];
+    post_events(&state, &tok, "RUN9", 1, vec![diff_event(5, &good)]).await;
+    let held = f.store.stop_update(&so_far);
+    let moves = async {
+        held.came.notified().await;
+        t.set_run(TEAM, "RUN9", &epoch("9")).await.unwrap();
+        held.go.notify_one();
+    };
+    let late = upload_as(half, &state, &tok, "RUN9", 1, good.clone(), None);
+    let ((s, v), ()) = tokio::join!(late, moves);
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(open().await, (earlier.clone(), vec![]));
+    let newer: Option<Value> = t.blob(&of(9)).await.unwrap();
+    assert_eq!(newer, Some(json!("newer")));
+    t.set_run(TEAM, "RUN9", &epoch("1")).await.unwrap();
+    // However often a long round sends its work, it is one piece.
+    for seq in 6..9 {
+        post_events(&state, &tok, "RUN9", 1, vec![diff_event(seq, &good)]).await;
+        let sent = upload_as(half, &state, &tok, "RUN9", 1, good.clone(), None);
+        let (_, v) = sent.await;
+        assert_eq!(v["verdict"], "accepted", "{v}");
+        let (now, kept) = open().await;
+        assert_eq!(now, so_far);
+        assert_eq!(kept, [so_far.clone(), earlier.clone()]);
+    }
+    post_events(&state, &tok, "RUN9", 1, vec![diff_event(9, &good)]).await;
+    let (_, v) = upload(&state, &tok, "RUN9", 1, good, None).await;
+    assert_eq!(v["verdict"], "accepted", "{v}");
+    let (_, kept) = open().await;
+    let done = kept.iter().filter(|k| k.contains("/1/upload-")).count();
+    assert_eq!((kept.len(), done), (2, 1), "{kept:?}");
+    assert!(kept.contains(&earlier), "{kept:?}");
 }
 
 #[tokio::test]

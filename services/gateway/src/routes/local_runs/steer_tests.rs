@@ -465,6 +465,7 @@ async fn retry_goes_on_with_a_run_that_waited_too_long() {
             ("executor", text("local")),
             ("local_state", text(local)),
             ("local_checkpoint", text("the work")),
+            common::local_runs::sent::opened(&["the work", "older work"]),
             ("local_wait_ended", text(&at)),
             ("error_message", text("waited")),
             ("pr_outcome", text("")),
@@ -488,6 +489,8 @@ async fn retry_goes_on_with_a_run_that_waited_too_long() {
         assert_eq!(run["status"], "running", "{run}");
         assert_eq!(run["local_state"], local, "{run}");
         assert_eq!(run["local_checkpoint"], "the work", "{run}");
+        let rec = tables(&state).run_local(TEAM, id).await.unwrap().unwrap();
+        assert_eq!(rec.kept.open(), ["the work", "older work"], "{run}");
         assert!(run["error_message"].is_null(), "{run}");
         let sent = f.store.sent()[before..].to_vec();
         assert_eq!(sent.len(), moves, "{id}: {sent:?}");
@@ -714,6 +717,11 @@ async fn a_merged_or_closed_pull_request_ends_the_round_its_run_kept() {
             .map(|(k, v)| (k.as_str(), (*v).clone()))
             .collect();
         f.store.put("runs", &item);
+        // The merged one also has work of its machine that is on no branch.
+        if merged {
+            let open = common::local_runs::sent::opened(&["the work"]);
+            t.set_run(TEAM, id, &[open]).await.unwrap();
+        }
         poll(&state, &tok, beat()).await;
         assert!(!row(&f, id)["local_ended_round"].is_null(), "{id} kept it");
 
@@ -733,6 +741,9 @@ async fn a_merged_or_closed_pull_request_ends_the_round_its_run_kept() {
             "{id}"
         );
         assert!(after["local_ended_round"].is_null(), "{id}: {after}");
+        let sent = f.store.sent();
+        let told = |m: &String| m.contains("pull_closed") && m.contains(id);
+        assert_eq!(sent.iter().any(told), merged, "{id}: {sent:?}");
     }
 }
 

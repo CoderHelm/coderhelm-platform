@@ -29,6 +29,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::{Extension, Json};
 use common::local_runs::gate;
+use common::local_runs::sent;
 use common::local_runs::store::{Accepted, Device, RunRecord, Tables, BEGAN_WITHOUT};
 use common::run_status::EndedValues;
 use runner_api::handed::{HandedAnswer, HandedKind, HandedPost, TakeoverPost, TakeoverStatus};
@@ -586,11 +587,12 @@ pub async fn handed(
         HandedKind::Copy => {
             if !key.is_empty() {
                 if let Err(e) = t
-                    .set_run(&team_id, &run_id, &[("local_checkpoint", s(&key))])
+                    .set_run(&team_id, &run_id, &sent::copied(&rec, &key))
                     .await
                 {
                     return unavailable("Hand-off copy not named on the run", e);
                 }
+                in_the_copy(&t, &team_id, &rec).await;
             }
             t.audit(
                 &team_id,
@@ -732,7 +734,7 @@ pub(super) async fn resume(
         .key("team_id", s(team))
         .key("run_id", s(run_id))
         .update_expression(
-            "SET local_state = :running, local_checkpoint = :e, local_give_back_at = :e, local_handed_device = :e, local_landing = :e, local_landing_built = :e, local_held_upload = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
+            format!("SET local_state = :running, {}, local_give_back_at = :e, local_handed_device = :e, local_landing = :e, local_landing_built = :e, local_held_upload = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on", sent::EMPTIED),
         )
         .condition_expression(format!(
             "local_state = :taken AND NOT (#s IN (:merged, :retried, :archived)) AND {} AND {same_press} AND {as_seen}",
@@ -809,7 +811,40 @@ pub(super) async fn resume(
         });
     }
     say_left_out(state, team, rec).await;
+    in_the_copy(&tables(state), team, rec).await;
     Ok(())
+}
+
+/// A person's copy has the work the round's machine sent. When that can't be
+/// written, the work only gets a branch too.
+async fn in_the_copy(t: &Tables, team: &str, rec: &RunRecord) {
+    let theirs = rec.work_in_the_copy();
+    let ends = t.work_ends(team, &rec.run_id, &theirs, "");
+    if let Err(e) = ends.await {
+        tracing::warn!(run = %rec.run_id, error = %e, "Work of a machine stays open beside a person's copy");
+    }
+}
+
+/// The run's pull request was merged or closed: work that is kept of it gets
+/// a branch, as no round goes on from it any more.
+pub(crate) async fn pull_closed(state: &AppState, team: &str, run: &str) {
+    let asked = async {
+        let rec = tables(state).run_local(team, run).await?;
+        let Some(rec) = rec.filter(|r| !r.kept.open().is_empty()) else {
+            return Ok(());
+        };
+        let tick = common::local_runs::TickMessage {
+            team_id: team.to_string(),
+            run_id: run.to_string(),
+            round: rec.round,
+            tick: common::local_runs::Tick::PullClosed,
+        };
+        super::to_worker(state, &common::messages::WorkerMessage::LocalTick(tick)).await
+    };
+    let asked: Result<(), String> = asked.await;
+    if let Err(e) = asked {
+        tracing::warn!(run, error = %e, "Kept work of a closed pull request got no branch");
+    }
 }
 
 /// Says on a run given back which finished work isn't part of it.

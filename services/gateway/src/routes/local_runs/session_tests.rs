@@ -781,12 +781,17 @@ async fn retry_lands_the_machines_finished_work() {
 
 /// Taken over right after its machine sent the finished work: the landing
 /// ends with it, and the work is kept as the round's own. An earlier round's
-/// landing changes nothing about it.
+/// landing changes nothing about it, and neither does a settled conflict's:
+/// that is no work to go on from, and the run says where it is.
 #[tokio::test]
 async fn a_takeover_keeps_the_work_its_machine_just_sent() {
     let (f, state) = setup().await;
     let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
-    for (run, epoch, keeps) in [("RUNK1", 1, true), ("RUNK2", 0, false)] {
+    for (run, epoch, kind, keeps) in [
+        ("RUNK1", 1, "ci_fix", true),
+        ("RUNK2", 0, "ci_fix", false),
+        ("RUNK3", 1, "conflict", false),
+    ] {
         let t = seed_claimed(&f, &state, run).await;
         let landing = common::local_runs::LandMessage {
             team_id: TEAM.into(),
@@ -801,6 +806,7 @@ async fn a_takeover_keeps_the_work_its_machine_just_sent() {
         };
         let mut sets = common::local_runs::landing::keep(&landing, super::now());
         sets.push(("local_checkpoint", text("earlier")));
+        sets.push(("local_round_kind", text(kind)));
         t.set_run(TEAM, run, &sets).await.unwrap();
         let c = claims(PRIYA, "member", Some("priya-raman"));
         let (s, v) = take(&state, c, run).await;
@@ -813,6 +819,12 @@ async fn a_takeover_keeps_the_work_its_machine_just_sent() {
             "earlier"
         };
         assert_eq!(row["local_checkpoint"], want, "{run}");
+        let rec = t.run_local(TEAM, run).await.unwrap().unwrap();
+        let open = rec.kept.open().iter().any(|k| k == "earlier");
+        assert_eq!(open, keeps, "{run}: nothing else names it now");
+        let said = row["progress_notes"].to_string();
+        let settled = said.contains("had settled the conflict");
+        assert_eq!(settled, kind == "conflict", "{run}: {said}");
     }
 }
 

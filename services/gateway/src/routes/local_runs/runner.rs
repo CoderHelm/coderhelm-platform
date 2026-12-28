@@ -18,9 +18,10 @@ use axum::response::Response;
 use axum::Json;
 use common::local_runs::gate;
 use common::local_runs::lease::local_holder;
+use common::local_runs::sent;
 use common::local_runs::store::{
     action, Accepted, AcceptedCommit, Device, Enrol, PartUpload, RunRecord, Tables, Work, Write,
-    BEGAN_WITHOUT, INTERRUPTED_AT, SENT_AT, SENT_MACHINE, WORK_WENT,
+    BEGAN_WITHOUT, INTERRUPTED_AT, SENT_MACHINE, WORK_WENT,
 };
 use runner_api::enrol::{EnrolStart, EnrolStarted, EnrolToken, Refresh, Tokens};
 use runner_api::machines::{LocalState, Notice};
@@ -2437,7 +2438,7 @@ pub async fn upload(
         });
     }
     let name = match req.kind {
-        UploadKind::Checkpoint => "checkpoint".to_string(),
+        UploadKind::Checkpoint => sent::checkpoint(req.epoch),
         UploadKind::Final => format!("upload-{upload_id}"),
     };
     let key = Tables::blob_key(&team_id, &run_id, req.round, &name);
@@ -2456,11 +2457,12 @@ pub async fn upload(
     if req.kind == UploadKind::Final && outcome.verdict == Verdict::Held {
         sets.push(("local_held_upload", s(&key)));
     }
-    if req.kind == UploadKind::Checkpoint {
-        sets.push(("local_checkpoint", s(&key)));
-        sets.push((SENT_AT, n(now())));
+    let goes_on = sent::goes_on(brief.kind);
+    if req.kind == UploadKind::Checkpoint && goes_on {
+        sets.extend(sent::goes_on_from(&rec, &key));
+        sets.push(sent::sent_now(now()));
         sets.push((SENT_MACHINE, s(&c.device.machine_name)));
-        // The same name again, with more in it.
+        // It may be the same name again, with more in it.
         sets.push((WORK_WENT, s("")));
         sets.push((BEGAN_WITHOUT, s("")));
     }
@@ -2483,6 +2485,10 @@ pub async fn upload(
         });
     if let Some(m) = &landing {
         sets.extend(common::local_runs::landing::keep(m, now()));
+        // Until it landed, whatever becomes of its landing.
+        if goes_on {
+            sets.push(sent::opened(&[&key]));
+        }
     }
     match t
         .fenced(&team_id, &run_id, &holder, req.epoch, &sets, None)
@@ -2491,6 +2497,15 @@ pub async fn upload(
         Ok(Write::Done) => {}
         Ok(Write::Refused) => return moved_on(&state, &c, &run_id).await,
         Err(e) => return unavailable("Upload state not written", e),
+    }
+    // What this work has in it needs no branch of its own. Left there by a
+    // failed write, it only gets one.
+    if goes_on && outcome.verdict != Verdict::Held {
+        let mut older = rec.work_in(&key);
+        older.retain(|k| *k != key);
+        if let Err(e) = t.work_ends(&team_id, &run_id, &older, "").await {
+            tracing::warn!(run_id, error = %e, "Work of a machine stays open beside newer work that has it");
+        }
     }
     if let Some(m) = landing {
         let msg = common::messages::WorkerMessage::LocalLand(m);
