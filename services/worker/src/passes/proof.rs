@@ -175,6 +175,9 @@ pub struct SandboxRecord {
     /// too little time left for a sandbox build. The check is owed: the
     /// settle stage runs it in a step with a full window (`settle`).
     pub refused_for_time: bool,
+    /// With `refused_for_time`: no build started at all, as opposed to one
+    /// the step's end stopped.
+    pub not_started: bool,
     /// Each step that reported a result, with the failures it named.
     pub steps: Vec<StepSeen>,
     /// The changed files whose package's only suite is a browser one: CI runs

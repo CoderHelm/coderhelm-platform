@@ -5674,7 +5674,7 @@ enum AtTime {
 
 /// What [`round::time_up`](super::round::time_up) reads of a step that
 /// ended at its time: `files` the round has on its WIP branch, `head` that
-/// branch's head after the step, `check_left` whether the round still has
+/// branch's head after the step, `check_left` whether that head still has
 /// its one step for checks alone. Whether steps remain is the round's own
 /// count after this step (`round_step::after_step`).
 pub(crate) fn ended_at_time(
@@ -5716,7 +5716,7 @@ async fn at_time(
     )
     .await;
     let held = super::held_fix::load(state, &msg.team_id, &msg.run_id).await;
-    let ended = ended_at_time(round, &head, result, files, held.check_left());
+    let ended = ended_at_time(round, &head, result, files, held.check_left(&head));
     let waiting = || super::held_fix::Waiting {
         head: head.clone(),
         sandbox: result.evidence.sandbox.clone(),
@@ -8796,6 +8796,8 @@ async fn fresh_ci_budget(state: &WorkerState, team_id: &str, run_id: &str) {
         .expression_attribute_names("#fresh", run_round::RETRY_RED_CI_FIELD)
         .send()
         .await;
+    let held = super::held_fix::load(state, team_id, run_id).await;
+    super::held_fix::save(state, team_id, run_id, &held.retried()).await;
     super::add_progress_note(
         state,
         team_id,

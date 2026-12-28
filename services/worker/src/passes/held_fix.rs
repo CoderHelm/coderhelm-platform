@@ -49,8 +49,11 @@ pub(crate) struct HeldFix {
     /// last edit: the round's next step runs them and the push gate alone,
     /// with no model call (`round::TimeUp::Check`).
     pub checks_owed: bool,
-    /// Steps this fix had for its checks alone: one.
+    /// Steps the code at `check_head` had for its checks alone: one.
     pub check_steps: u32,
+    /// The WIP branch's head that step was for. Newer edits get a step of
+    /// their own, in this round or after a Retry.
+    pub check_head: String,
     /// A round ran out of time before it had a fix: what the run says
     /// instead of "found no change to make" (`ci_unrelated::rounds_said`).
     pub out_of_time: bool,
@@ -149,6 +152,10 @@ impl HeldFix {
     /// the next step runs its checks and the push gate, no model call.
     pub fn owe_checks(mut self, why: &str, waiting: Waiting) -> Self {
         self.why = why.trim().to_string();
+        if self.check_head != waiting.head {
+            self.check_steps = 0;
+            self.check_head = waiting.head.clone();
+        }
         self.waiting = Some(waiting);
         self.checks_owed = true;
         self.check_steps += 1;
@@ -163,9 +170,22 @@ impl HeldFix {
         self
     }
 
-    /// The round may still take its one step for the checks alone.
-    pub fn check_left(&self) -> bool {
-        self.check_steps == 0
+    /// A person pressed Retry: the counts that end a round start again. The
+    /// kept fix, why it was held and what the rounds learned stay.
+    pub fn retried(self) -> Self {
+        Self {
+            failures: Vec::new(),
+            same: 0,
+            check_steps: 0,
+            check_head: String::new(),
+            ..self
+        }
+    }
+
+    /// The code at `head` hasn't had its one step for the checks alone. An
+    /// unread head ("") is no newer code.
+    pub fn check_left(&self, head: &str) -> bool {
+        self.check_steps == 0 || (!head.is_empty() && self.check_head != head)
     }
 
     /// A round ran out of time before it had a fix.
@@ -426,9 +446,9 @@ mod tests {
             ..Default::default()
         };
         let h = HeldFix::default();
-        assert!(h.check_left());
+        assert!(h.check_left("abc") && h.check_left(""));
         let owed = h.owe_checks("its checks hadn't run on its last edit", w.clone());
-        assert!(owed.checks_owed && !owed.check_left());
+        assert!(owed.checks_owed && !owed.check_left("abc") && !owed.check_left(""));
         let held = owed.clone().held("the unit tests fail", &fails(), None);
         assert!(!held.checks_owed);
         let pushed = owed.owe_push(w);

@@ -1133,12 +1133,11 @@ pub async fn run(
                     .lock()
                     .unwrap()
                     .clone();
-                if !sandbox.refused_for_time {
-                    executor
-                        .write_executor
-                        .compare_with_before(&mut sandbox, held)
-                        .await;
-                }
+                sandbox = super::push_checks::after_own_step(sandbox);
+                executor
+                    .write_executor
+                    .compare_with_before(&mut sandbox, held)
+                    .await;
                 let checks = executor
                     .write_executor
                     .check_results
@@ -4190,7 +4189,11 @@ impl<'a> WriteToolExecutor<'a> {
             // The check is owed, not dropped: the settle stage runs it in a
             // step with a full window before the run finishes (`settle`),
             // and a fix round continues in a fresh step that runs it first.
-            self.sandbox_record.lock().unwrap().refused_for_time = true;
+            {
+                let mut record = self.sandbox_record.lock().unwrap();
+                record.refused_for_time = true;
+                record.not_started = true;
+            }
             self.owe(OWED_CHECKS);
             return Ok(json!(
                 "This step has too little time left for a sandbox build. Finish your changes \
@@ -4327,7 +4330,17 @@ impl<'a> WriteToolExecutor<'a> {
                 note(LogOutcome::soft_fail(
                     "not finished: owed to the next step, which has its full time",
                 ));
-                self.sandbox_record.lock().unwrap().refused_for_time = true;
+                {
+                    // What had failed before the stop stands.
+                    let red = super::push_checks::red_before_stop(&plan, &steps, &changed, &o);
+                    let mut record = self.sandbox_record.lock().unwrap();
+                    if let Some((mut seen, _)) = red {
+                        seen.browser = browser;
+                        *record = seen;
+                    }
+                    record.refused_for_time = true;
+                    record.not_started = o.stall.is_none();
+                }
                 self.owe(OWED_CHECKS);
                 Ok(json!(
                     "The checks need more time than this step has left, so they have no result \
@@ -4337,6 +4350,23 @@ impl<'a> WriteToolExecutor<'a> {
                 ))
             }
             Ok(o) => {
+                if let Some((mut seen, lines)) =
+                    super::push_checks::red_before_stop(&plan, &steps, &changed, &o)
+                {
+                    seen.browser = browser;
+                    *self.sandbox_record.lock().unwrap() = seen;
+                    *self.check_results.lock().unwrap() = lines.clone();
+                    self.last_checks_passed
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    note(LogOutcome::soft_fail("stopped before they ended, red"));
+                    return Ok(json!(format!(
+                        "The checks were stopped before they ended ({}), and these had already \
+                         finished:\n{}\nFix what failed.\n\n{}",
+                        o.reason,
+                        lines.join("\n"),
+                        common::tail_str(&o.finished, 8_000)
+                    )));
+                }
                 let n = if o.broken {
                     crate::clients::sandbox::NoResults::record(run_id, &o.reason)
                 } else {

@@ -494,6 +494,16 @@ pub fn kinds_of(cmd: &str) -> Vec<CheckKind> {
 /// The output marker each step's exit code is reported under.
 const STEP_MARK: &str = "CODERHELM_STEP";
 
+/// A failed step's output, printed as the step ends: the line that opens it
+/// (`<step> <exit> <label>`) and the one that closes it. Only a run stopped
+/// before its summary is read from it ([`so_far`]).
+const SO_FAR: &str = "CODERHELM_SO_FAR";
+const SO_FAR_END: &str = "CODERHELM_SO_FAR_END";
+/// How much of a failed step's output is printed as it ends, in bytes.
+const SO_FAR_BYTES: usize = 4_000;
+/// The line between the failed steps' output and the result of each step.
+pub const SUMMARY: &str = "=== CoderHelm check summary ===";
+
 /// What a check run prints of its failing steps, in bytes: they share it,
 /// and a passing step takes none. Under `sandbox::CHECK_OUTPUT_CHARS`, with
 /// room for the headers and the summary.
@@ -524,8 +534,10 @@ const TESTS_SAID: &str = r#"ch_tests() {
 /// stops or hides the next: each step's output goes to its own log, a failed
 /// step's part of it is printed (a test step's failures with their errors,
 /// [`TESTS_SAID`]), then one `CODERHELM_STEP <n> <exit>` line per step, last,
-/// where the sandbox's output tail always keeps it. Exits non-zero when any
-/// step failed.
+/// where the sandbox's output tail always keeps it. The same line, and the
+/// end of a failed step's output, are printed as each step ends, so a run
+/// stopped later still says what came before ([`so_far`]). Exits non-zero
+/// when any step failed.
 pub fn script(steps: &[Step]) -> String {
     let tests = |s: &Step| s.kinds.contains(&CheckKind::Tests);
     let mut out = String::new();
@@ -535,8 +547,17 @@ pub fn script(steps: &[Step]) -> String {
     for (i, s) in steps.iter().enumerate() {
         let n = i + 1;
         out.push_str(&format!(
-            "( {} ) > /tmp/coderhelm-step-{n}.log 2>&1; ch_s{n}=$?\n",
-            s.cmd
+            "( {} ) > /tmp/coderhelm-step-{n}.log 2>&1; ch_s{n}=$?\n\
+             echo \"{STEP_MARK} {n} $ch_s{n}\"\n\
+             if [ $ch_s{n} -ne 0 ]; then echo \"{SO_FAR} {n} $ch_s{n} {label}\"; {print}; echo; \
+             echo \"{SO_FAR_END}\"; fi\n",
+            s.cmd,
+            label = s.label(),
+            print = if tests(s) {
+                format!("ch_tests /tmp/coderhelm-step-{n}.log {SO_FAR_BYTES}")
+            } else {
+                format!("tail -c {SO_FAR_BYTES} /tmp/coderhelm-step-{n}.log")
+            },
         ));
     }
     // Only the steps that failed share the output.
@@ -563,7 +584,7 @@ pub fn script(steps: &[Step]) -> String {
             label = s.label(),
         ));
     }
-    out.push_str("echo \"=== CoderHelm check summary ===\"\n");
+    out.push_str(&format!("echo \"{SUMMARY}\"\n"));
     for n in 1..=steps.len() {
         out.push_str(&format!("echo \"{STEP_MARK} {n} $ch_s{n}\"\n"));
     }
@@ -598,6 +619,78 @@ pub fn step_results(output: &str, steps: usize) -> Vec<Option<i32>> {
         }
     }
     codes
+}
+
+/// `output` without what [`SO_FAR`] printed, and that on its own: the parts
+/// a finished run prints again under its own headers.
+fn split_so_far(output: &str) -> (String, Vec<(String, String)>) {
+    let mut rest = String::new();
+    let mut parts: Vec<(String, String)> = Vec::new();
+    let mut open = false;
+    for line in output.lines() {
+        let mut words = line.split_whitespace();
+        match words.next() {
+            Some(SO_FAR) => {
+                let code = words.nth(1).unwrap_or_default();
+                let label = words.collect::<Vec<_>>().join(" ");
+                parts.push((
+                    format!("--- {label} failed (exit {code}), last output ---"),
+                    String::new(),
+                ));
+                open = true;
+            }
+            Some(SO_FAR_END) => open = false,
+            _ if open => {
+                if let Some((_, text)) = parts.last_mut() {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+            }
+            _ => {
+                rest.push_str(line);
+                rest.push('\n');
+            }
+        }
+    }
+    (rest, parts)
+}
+
+/// A finished run's output: a failed step's part is said once.
+pub fn said_once(output: &str) -> String {
+    if output.contains(SO_FAR) {
+        split_so_far(output).0
+    } else {
+        output.to_string()
+    }
+}
+
+/// Whether `line` is one of the script's own marks, for no person to read.
+pub fn is_mark(line: &str) -> bool {
+    matches!(
+        line.split_whitespace().next(),
+        Some(STEP_MARK | SO_FAR | SO_FAR_END)
+    )
+}
+
+/// What a run stopped before its summary had finished, in the shape a
+/// finished run has: each failed step's output under its header, then a
+/// [`STEP_MARK`] line per step that ended. Empty when none had.
+pub fn so_far(output: &str) -> String {
+    let (rest, parts) = split_so_far(output);
+    let steps: Vec<&str> = rest
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.split_whitespace().next() == Some(STEP_MARK))
+        .collect();
+    if steps.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (head, text) in &parts {
+        out.push_str(&format!("{head}\n{text}\n"));
+    }
+    out.push_str(&format!("{SUMMARY}\n{}", steps.join("\n")));
+    out
 }
 
 /// What one step came to, as a line for the agent, the judge and the PR.

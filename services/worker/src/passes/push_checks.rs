@@ -167,6 +167,51 @@ pub(crate) fn checked_of(
     }
 }
 
+/// The record of a check run the step's end stopped, when a step that holds
+/// a push had already failed, with a line per step. `None` when none had:
+/// the stop says nothing about the code then.
+pub(crate) fn red_before_stop(
+    plan: &super::review_verify::Plan,
+    steps: &[Step],
+    changed: &[String],
+    o: &crate::clients::sandbox::CheckOutcome,
+) -> Option<(super::proof::SandboxRecord, Vec<String>)> {
+    if o.ran || o.finished.is_empty() {
+        return None;
+    }
+    let judged = super::check_plan::judge(plan, steps, changed, &o.finished);
+    let mut record = super::proof::SandboxRecord::from_steps(steps, &judged.codes);
+    record.steps = super::check_plan::step_runs(steps, &judged, &o.finished);
+    (!record.holding().is_empty()).then(|| (record, judged.lines(steps)))
+}
+
+/// What a step for the checks alone came to when its time ended first.
+/// Waiting for another gives nothing: the fix goes to the gate as one the
+/// sandbox gave no result for, and the pull request's own CI, red already,
+/// is the first run of it. A step that failed before the stop
+/// ([`red_before_stop`]) still holds it.
+pub(crate) fn after_own_step(sandbox: super::proof::SandboxRecord) -> super::proof::SandboxRecord {
+    if !sandbox.refused_for_time {
+        return sandbox;
+    }
+    if !sandbox.holding().is_empty() {
+        return super::proof::SandboxRecord {
+            refused_for_time: false,
+            ..sandbox
+        };
+    }
+    let why = if sandbox.not_started {
+        "the checks couldn't be started in the time a step has"
+    } else {
+        "the checks didn't finish in a step of their own"
+    };
+    super::proof::SandboxRecord {
+        failure: Some(why.into()),
+        browser: sandbox.browser,
+        ..Default::default()
+    }
+}
+
 /// What the gate decides for a round's commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Gate {
