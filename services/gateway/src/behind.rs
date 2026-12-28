@@ -110,6 +110,15 @@ pub async fn scope<F: Future>(
         .await
 }
 
+/// The future `make` gives, on the heap. A function that waits for another
+/// holds the other's whole future, and a debug build keeps copies of it on
+/// the stack, so a deep read made of large ones can use up a thread's 2 MiB.
+/// `Box::pin(f())` still puts the future on the caller's stack first; here
+/// only this short call ever has it there.
+pub fn on_heap<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
+
 /// Starts `work` behind the current request ([`scope`]). Outside a request
 /// it runs on its own, except on Lambda, where it is dropped and said.
 pub fn start<F>(work: F)

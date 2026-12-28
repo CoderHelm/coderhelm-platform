@@ -441,7 +441,9 @@ fn the_page_the_tools_and_chat_answer_from_the_same_functions() {
     // Chat calls the very functions the routes call.
     assert!(CHAT_WORK.contains("c::overview_value(&ctx.state, &ctx.claims, &p)"));
     assert!(CHAT_WORK.contains("c::item_value(&ctx.state, &ctx.claims, &q)"));
-    assert!(COURSE.contains("overview_value(&state, &claims, &p).await.map(Json)"));
+    assert!(COURSE.contains(
+        "on_heap(|| overview_value(&state, &claims, &p))\n        .await\n        .map(Json)"
+    ));
     assert!(COURSE.contains("item_value(&state, &claims, &q).await.map(Json)"));
     // A suggestion's action comes from what CoderHelm computes, never from the request.
     assert!(COURSE.contains("let (s, answer) = suggestion_by_id(state, claims, id).await?;"));

@@ -33,6 +33,7 @@ use super::sprint_plan::{
     self as model, Applier, ChangeSet, Ctx, IssueNow, PlanError, Preview, Store, WriteError,
     Writers,
 };
+use crate::behind::on_heap;
 use crate::mcp_server::McpCaller;
 use crate::models::Claims;
 use crate::permissions::{self, Access};
@@ -600,7 +601,7 @@ pub async fn plan(
         view: Some("everyone".into()),
         refresh: None,
     };
-    let nav = super::course::overview_value(&state, &claims, &p).await?;
+    let nav = on_heap(|| super::course::overview_value(&state, &claims, &p)).await?;
     let items: Vec<Value> = nav["items"].as_array().cloned().unwrap_or_default();
     let keys: Vec<String> = items
         .iter()

@@ -34,6 +34,7 @@ use tracing::{info, warn};
 
 use super::foryou::{self, Sprint, SprintTicket};
 use super::foryou_link::user_of;
+use crate::behind::on_heap;
 use crate::models::Claims;
 use crate::AppState;
 
@@ -89,7 +90,7 @@ async fn sprint_of(
         view: Some("everyone".into()),
         refresh: None,
     };
-    let nav = super::course::overview_value(state, claims, &p).await?;
+    let nav = on_heap(|| super::course::overview_value(state, claims, &p)).await?;
     if nav["state"].as_str().is_some_and(|s| s != "ok") {
         return Err(refuse(
             StatusCode::CONFLICT,
@@ -134,20 +135,17 @@ async fn rows_of(
     // Navigator's readiness verdict per ticket: a ticket that isn't ready
     // isn't recommended, and its row says why. An older answer, or one that
     // couldn't be read, leaves the recommendation to its own signals.
-    let ready = super::readiness::sprint_value(
-        state,
-        claims,
-        &super::readiness::SprintQuery {
-            board: w.board.clone(),
-            sprint: w.sprint.clone(),
-        },
-    )
-    .await
-    .map(|v| super::readiness::give_verdicts(&v))
-    .unwrap_or_default();
+    let sprint = super::readiness::SprintQuery {
+        board: w.board.clone(),
+        sprint: w.sprint.clone(),
+    };
+    let ready = on_heap(|| super::readiness::sprint_value(state, claims, &sprint))
+        .await
+        .map(|v| super::readiness::give_verdicts(&v))
+        .unwrap_or_default();
     let proof = crate::identity::jira_proof(state, team, &user_of(claims)).await;
     let account = proof.proven().map(str::to_string);
-    let r = foryou::reads(state, claims, account.as_deref(), false).await;
+    let r = on_heap(|| foryou::reads(state, claims, account.as_deref(), false)).await;
     let mine: Vec<SprintTicket> = match (&account, &r.sprint) {
         (Some(_), Sprint::Ok(list)) => list.iter().map(foryou::sprint_ticket).collect(),
         _ => Vec::new(),
@@ -371,7 +369,7 @@ pub async fn preview(
     Query(w): Query<Where>,
 ) -> Result<Json<Value>, Refusal> {
     let (nav, sprint, name) = sprint_of(&state, &claims, &w).await?;
-    let (rows, linked) = rows_of(&state, &claims, &nav, &w).await?;
+    let (rows, linked) = on_heap(|| rows_of(&state, &claims, &nav, &w)).await?;
     // Not proven: what the sheet shows inline to prove it there.
     let proof = if linked {
         Value::Null
@@ -479,7 +477,7 @@ pub async fn status(
     // tickets CoderHelm recommends that nobody holds yet.
     let unplanned = nav["unplanned"].as_array().map_or(0, Vec::len);
     let offer = if can_give && !running && unplanned == 0 {
-        let (rows, _) = rows_of(&state, &claims, &nav, &w).await?;
+        let (rows, _) = on_heap(|| rows_of(&state, &claims, &nav, &w)).await?;
         let keys: Vec<&str> = rows
             .iter()
             .filter(|r| r.recommended)
@@ -550,7 +548,7 @@ pub async fn start(
             ));
         }
     }
-    let (rows, linked) = rows_of(&state, &claims, &nav, &w).await?;
+    let (rows, linked) = on_heap(|| rows_of(&state, &claims, &nav, &w)).await?;
     if !linked {
         let proof = crate::identity::jira_proof(&state, team, &user_of(&claims)).await;
         return Err((
