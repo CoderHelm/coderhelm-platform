@@ -225,6 +225,9 @@ async fn pushed(
 
 /// Where a round's pull request is.
 pub(crate) struct Pr<'a> {
+    pub state: &'a WorkerState,
+    /// The run it is of: the team and the run.
+    pub run: (&'a str, &'a str),
     pub github: &'a GitHubClient,
     pub owner: &'a str,
     pub repo: &'a str,
@@ -562,20 +565,80 @@ pub(crate) const CONTINUING: &str =
 /// it continues (`reuse`), else a fresh one at the pull request's head.
 /// Returns its name.
 pub(crate) async fn open_wip(
-    github: &GitHubClient,
-    owner: &str,
-    repo: &str,
-    pr_branch: &str,
+    pr: &Pr<'_>,
     reuse: &str,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
     if !reuse.is_empty() && github.get_ref(owner, repo, reuse).await.is_ok() {
         return Ok(reuse.to_string());
     }
-    let wip = run_round::wip_branch(pr_branch);
+    let wip = run_round::wip_branch(pr.branch);
     // A leftover WIP branch has no pull request, so this resets it to the
-    // pull request's head.
-    github.create_branch(owner, repo, &wip, pr_branch).await?;
+    // pull request's head. One with a machine's work goes first: it has its
+    // person's commits, and such a branch is never reset.
+    make_room(pr, &wip, &[]).await?;
+    github.create_branch(owner, repo, &wip, pr.branch).await?;
     Ok(wip)
+}
+
+/// Deletes the round's work branch `wip`: the only way one goes. Work of a
+/// person's machine on it gets a branch of its own first; when that can't be
+/// made, CoderHelm still has the work as it was sent, and the run keeps it.
+pub(crate) async fn drop_wip(pr: &Pr<'_>, wip: &str) {
+    if let Err(e) = goes(pr, wip).await {
+        warn!(run_id = pr.run.1, wip, error = %e, "The round's branch stays for now");
+    }
+}
+
+async fn goes(pr: &Pr<'_>, wip: &str) -> Result<(), String> {
+    use super::local_run::sent_work;
+    if wip.is_empty() || wip == pr.branch {
+        return Ok(());
+    }
+    let last = sent_work::before_it_goes(pr, wip).await?;
+    if let Err(e) = pr.github.delete_branch(pr.owner, pr.repo, wip).await {
+        // It may never have been there, or somebody deleted it.
+        let there = pr.github.ref_exists(pr.owner, pr.repo, wip).await;
+        if there.unwrap_or(true) {
+            return Err(e.to_string());
+        }
+    }
+    sent_work::it_went(pr, wip, &last).await
+}
+
+/// How the errors of [`make_room`] start.
+const NO_ROOM: &str = "an earlier round's work is still on ";
+
+/// Before something else begins on `wip`: work of a machine that isn't in it
+/// (`has`: the work that is, by its keys) goes, and `wip` with it. Its
+/// person's commits would keep the branch from being used for anything else.
+/// `Err`: that can't be done now, in three tries, and nothing may begin.
+pub(crate) async fn make_room(pr: &Pr<'_>, wip: &str, has: &[&str]) -> Result<(), String> {
+    use super::local_run::{land::TRY_AGAIN_SECS, sent_work};
+    let once = || async {
+        match sent_work::is_in_the_way(pr, wip, has).await? {
+            true => goes(pr, wip).await,
+            false => Ok(()),
+        }
+    };
+    let mut made = once().await;
+    for secs in TRY_AGAIN_SECS {
+        if made.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        made = once().await;
+    }
+    made.map_err(|e| format!("{NO_ROOM}`{wip}` ({e})"))?;
+    sent_work::others_aside(pr, has).await;
+    Ok(())
+}
+
+/// The run's line when a machine's finished round failed because [`make_room`]
+/// did; `None` for any other `why`.
+pub(crate) fn no_room(why: &str) -> Option<String> {
+    let (_, what) = why.split_once(NO_ROOM)?;
+    Some(format!("The machine's finished work isn't on the pull request yet: an earlier round's work couldn't be moved off {what}. CoderHelm keeps both, and the round goes on in its cloud."))
 }
 
 /// One file the round changed, from a compare of its start and its WIP head.
@@ -901,12 +964,7 @@ pub(crate) fn plan_for_fault(kind: Kind, error: &str, next: AfterFault) -> Fault
 /// A clean state for a round's next try: its work branch goes, and the
 /// round starts from the pull request's head as it is now.
 pub(crate) async fn start_clean(pr: &Pr<'_>, round: &mut Round) {
-    if !round.wip_branch.is_empty() && round.wip_branch != pr.branch {
-        let _ = pr
-            .github
-            .delete_branch(pr.owner, pr.repo, &round.wip_branch)
-            .await;
-    }
+    drop_wip(pr, &round.wip_branch).await;
     round.wip_branch = String::new();
     round.base_sha = branch_head(pr.github, pr.owner, pr.repo, pr.branch).await;
 }
@@ -1099,7 +1157,7 @@ pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) 
         Err(why) => return Landed::Refused(why),
     };
     if ours.is_empty() {
-        let _ = github.delete_branch(owner, repo, wip).await;
+        drop_wip(pr, wip).await;
         return Landed::Nothing;
     }
     match github.get_ref(owner, repo, pr.branch).await {
@@ -1189,7 +1247,10 @@ pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) 
     }
     match pushed {
         Ok(_) => {
-            let _ = github.delete_branch(owner, repo, wip).await;
+            // What a machine sent of it is on the pull request now.
+            super::local_run::sent_work::landed(pr, wip).await;
+            drop_wip(pr, wip).await;
+            super::local_run::sent_work::others_aside(pr, &[]).await;
             Landed::Pushed { files: ours.len() }
         }
         Err(e) => Landed::Refused(format!("the one commit couldn't be pushed ({e})")),

@@ -124,6 +124,21 @@ pub const PERSON_WAIT_SECS: i64 = 72 * 3600;
 pub const WAIT_ENDED: &str = "local_wait_ended";
 /// The field of [`RunRecord::ended_round`].
 pub const ENDED_ROUND: &str = "local_ended_round";
+/// When the run's `local_checkpoint` was sent (Unix seconds), and the name of
+/// the machine that did.
+pub const SENT_AT: &str = "local_sent_at";
+pub const SENT_MACHINE: &str = "local_sent_machine";
+/// The `local_checkpoint` that the cloud went on from: no machine goes on from
+/// it any more.
+pub const WORK_WENT: &str = "local_work_went";
+/// The `local_checkpoint` that the round a machine claimed goes on from.
+pub const GOES_ON_FROM: &str = "local_goes_on_from";
+/// The work sent before which the claimed round began without, until its
+/// machine sends some or the round ends.
+pub const BEGAN_WITHOUT: &str = "local_began_without";
+/// When a machine kept the changes that were never sent which the run named
+/// last (Unix seconds).
+const KEPT_SAID: &str = "local_kept_said";
 
 /// The field of [`RunRecord::interrupted_at`].
 pub const INTERRUPTED_AT: &str = "local_interrupted_at";
@@ -1016,6 +1031,8 @@ impl Tables {
         let mut next = w.clone();
         next.state = "claimed".into();
         next.device = device.to_string();
+        // Said for this start only.
+        next.begin_again = false;
         let data = serde_json::to_string(&next).map_err(err)?;
         let r = self
             .dynamo
@@ -1398,13 +1415,14 @@ impl Tables {
         cond(q.send().await)
     }
 
-    /// The kept work `key` of a run somebody took over is on the run's branch
-    /// now: nothing is kept apart any more.
-    pub async fn kept_is_on_branch(
+    /// The run names the changes that a machine kept `at`: `Refused` when it
+    /// did before.
+    pub async fn kept_there(
         &self,
         team: &str,
         run: &str,
-        key: &str,
+        holder: &str,
+        at: i64,
     ) -> Result<Write, String> {
         let q = self
             .dynamo
@@ -1412,11 +1430,13 @@ impl Tables {
             .table_name(&self.runs)
             .key("team_id", s(team))
             .key("run_id", s(run))
-            .update_expression("SET local_checkpoint = :e")
-            .condition_expression("local_state = :taken AND local_checkpoint = :key")
-            .expression_attribute_values(":e", s(""))
-            .expression_attribute_values(":key", s(key))
-            .expression_attribute_values(":taken", s(state_str(LocalState::TakenOver)));
+            .update_expression("SET #said = :at")
+            .condition_expression(
+                "lease_holder = :h AND (attribute_not_exists(#said) OR #said <> :at)",
+            )
+            .expression_attribute_names("#said", KEPT_SAID)
+            .expression_attribute_values(":h", s(holder))
+            .expression_attribute_values(":at", n(at));
         cond(q.send().await)
     }
 
@@ -1539,12 +1559,9 @@ impl Tables {
         now: i64,
         extra: &[(&str, AttributeValue)],
     ) -> Result<Option<Lease>, String> {
-        let mut expr = "SET lease_holder = :h, lease_until = :u, local_round = :rd, local_round_kind = :rk, local_seq = :zero, local_diff_hash = :empty, local_end_code = :empty ADD lease_epoch :one".to_string();
+        let expr = "SET lease_holder = :h, lease_until = :u, local_round = :rd, local_round_kind = :rk, local_seq = :zero, local_diff_hash = :empty, local_end_code = :empty ADD lease_epoch :one";
         let (more, names, values) = set_parts(extra);
-        if !extra.is_empty() {
-            let more = more.trim_start_matches("SET ");
-            expr = expr.replacen("SET ", &format!("SET {more}, "), 1);
-        }
+        let expr = joined(expr, &more);
         let mut q = self
             .dynamo
             .update_item()
@@ -1667,16 +1684,9 @@ impl Tables {
         sets: &[(&str, AttributeValue)],
     ) -> Result<Write, String> {
         let (more, names, values) = set_parts(sets);
-        let mut expr =
-            "SET lease_holder = :h, lease_until = :u ADD lease_epoch :one REMOVE local_wait_ended, local_ended_round"
-                .to_string();
-        if !sets.is_empty() {
-            expr = expr.replacen(
-                "SET ",
-                &format!("SET {}, ", more.trim_start_matches("SET ")),
-                1,
-            );
-        }
+        let expr =
+            "SET lease_holder = :h, lease_until = :u ADD lease_epoch :one REMOVE local_wait_ended, local_ended_round";
+        let expr = joined(expr, &more);
         let mut q = self
             .dynamo
             .update_item()
@@ -1787,8 +1797,9 @@ impl Tables {
             .table_name(&self.runs)
             .key("team_id", s(team))
             .key("run_id", s(run))
-            .update_expression(format!(
-                "{expr}, lease_holder = :h, lease_until = :u ADD lease_epoch :one"
+            .update_expression(joined(
+                "SET lease_holder = :h, lease_until = :u ADD lease_epoch :one",
+                &expr,
             ))
             .condition_expression(format!(
                 "attribute_exists(run_id) AND {}",
@@ -2041,7 +2052,7 @@ pub mod action {
     pub const EVIDENCE_REFUSED: &str = "local_evidence_refused";
 }
 
-fn cond<T, E: std::fmt::Debug + std::fmt::Display + std::error::Error + 'static>(
+pub(super) fn cond<T, E: std::fmt::Debug + std::fmt::Display + std::error::Error + 'static>(
     r: Result<
         T,
         aws_sdk_dynamodb::error::SdkError<E, aws_sdk_dynamodb::config::http::HttpResponse>,
@@ -2057,17 +2068,43 @@ fn cond<T, E: std::fmt::Debug + std::fmt::Display + std::error::Error + 'static>
 type Parts<'a> = (String, Vec<(String, String)>, Vec<(String, AttributeValue)>);
 
 /// `SET #a0 = :a0, ...` for the given fields (names always aliased, so a
-/// reserved word is safe).
+/// reserved word is safe). A set of strings is added to what is there.
 fn set_parts<'a>(sets: &[(&'a str, AttributeValue)]) -> Parts<'a> {
     let mut names = Vec::new();
     let mut values = Vec::new();
-    let mut parts = Vec::new();
+    let (mut parts, mut adds) = (Vec::new(), Vec::new());
     for (i, (k, v)) in sets.iter().enumerate() {
         names.push((format!("#a{i}"), k.to_string()));
         values.push((format!(":a{i}"), v.clone()));
-        parts.push(format!("#a{i} = :a{i}"));
+        match v {
+            AttributeValue::Ss(_) => adds.push(format!("#a{i} :a{i}")),
+            _ => parts.push(format!("#a{i} = :a{i}")),
+        }
     }
-    (format!("SET {}", parts.join(", ")), names, values)
+    let clause = |word: &str, parts: Vec<String>| match parts.is_empty() {
+        true => String::new(),
+        false => format!("{word} {}", parts.join(", ")),
+    };
+    let expr = [clause("SET", parts), clause("ADD", adds)].join(" ");
+    (expr.trim().to_string(), names, values)
+}
+
+/// `more` ([`set_parts`]) in one update with `own`, which sets fields and then
+/// raises the lease's epoch.
+fn joined(own: &str, more: &str) -> String {
+    let (sets, adds) = match more.split_once("ADD ") {
+        Some((sets, adds)) => (sets, adds),
+        None => (more, ""),
+    };
+    let mut expr = own.to_string();
+    let sets = sets.trim().trim_start_matches("SET ");
+    if !sets.is_empty() {
+        expr = expr.replacen("SET ", &format!("SET {sets}, "), 1);
+    }
+    if !adds.is_empty() {
+        expr = expr.replacen("ADD ", &format!("ADD {adds}, "), 1);
+    }
+    expr
 }
 
 pub fn executor_str(e: Executor) -> &'static str {
@@ -2233,6 +2270,12 @@ pub struct Work {
     /// on when they say so, never by itself, here or in the cloud.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ask: bool,
+    /// Its person chose to begin it again, without the work sent before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub begin_again: bool,
+    /// It only checks finished work, which goes along with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checks: bool,
     /// A review or a red check began it after Retry had started another run
     /// in its run's place.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2321,6 +2364,22 @@ pub struct RunRecord {
     /// The round's last accepted work, still on its way
     /// (`local_checkpoint`).
     pub checkpoint: String,
+    /// When it was sent, and by which machine; 0 when that was before runs
+    /// kept it.
+    pub sent_at: i64,
+    pub sent_machine: String,
+    /// The checkpoint that went on in the cloud ([`WORK_WENT`]).
+    pub work_went: String,
+    /// The checkpoint that the claimed round goes on from
+    /// ([`GOES_ON_FROM`]).
+    pub goes_on_from: String,
+    /// The one it began without ([`BEGAN_WITHOUT`]).
+    pub began_without: String,
+    /// The one that somebody's copy was made without
+    /// ([`super::given::KEPT_LEFT_OUT`]).
+    pub left_out: String,
+    /// Where the work sent for the run is ([`super::sent`]).
+    pub kept: super::sent::Kept,
     /// Other repositories the round may read (`local_repos`, from its
     /// brief), for the run token's `repos` claim at each renewal.
     pub repos: Vec<String>,
@@ -2383,14 +2442,44 @@ pub struct RunRecord {
 }
 
 impl RunRecord {
-    /// Whether it waits to be started again while CoderHelm has the work its
-    /// machine sent before, which only the cloud goes on from. A round on an
-    /// open pull request starts from that in both places.
-    pub fn work_waits(&self) -> bool {
-        use RoundKind::{CiFix, Conflict, HumanReview, Plan, ReviewFix};
-        self.state == Some(LocalState::AwaitingStart)
+    /// The work a machine sent and nobody went on from yet, which the waiting
+    /// round `w` goes on from.
+    pub fn sent_for(&self, w: &Work) -> Option<&str> {
+        self.sent_in(w.kind(), w.round).filter(|_| !w.checks)
+    }
+
+    /// The same for the cloud, which takes the run's own round now.
+    pub fn sent_work(&self) -> Option<&str> {
+        self.sent_in(self.kind, self.round)
+    }
+
+    /// The same for the round `round` of `kind`. A plan writes no code, and a
+    /// conflict is settled by itself: the work waits for the round after it.
+    fn sent_in(&self, kind: RoundKind, round: u32) -> Option<&str> {
+        use RoundKind::{CiFix, HumanReview, ReviewFix};
+        let fixes = matches!(self.kind, ReviewFix | HumanReview | CiFix);
+        // Sent before the run named when, and what went to the cloud: its coder
+        // has it, or an earlier round's fix does.
+        let theirs = !fixes && self.cloud_code_started_at > 0;
+        (super::sent::goes_on(kind)
+            && self.landing.is_none()
+            && !theirs
+            && (self.sent_at > 0 || super::sent::round_of(&self.checkpoint) == Some(round))
             && !self.checkpoint.is_empty()
-            && !matches!(self.kind, Plan | ReviewFix | HumanReview | CiFix | Conflict)
+            && self.checkpoint != self.work_went)
+            .then_some(self.checkpoint.as_str())
+    }
+
+    /// The same, in words.
+    pub fn sent_before(&self) -> runner_api::goes_on::SentBefore {
+        let at = chrono::DateTime::from_timestamp(self.sent_at, 0);
+        runner_api::goes_on::SentBefore {
+            at: at
+                .filter(|_| self.sent_at > 0)
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_default(),
+            machine: self.sent_machine.clone(),
+        }
     }
 
     /// Whether the run ended with the round `w` in it, so no machine may
@@ -2503,6 +2592,13 @@ impl RunRecord {
                         && gn(i, super::landing::EPOCH) == gn(i, "lease_epoch")
                 }),
             checkpoint: gs(i, "local_checkpoint"),
+            sent_at: gn(i, SENT_AT),
+            sent_machine: gs(i, SENT_MACHINE),
+            work_went: gs(i, WORK_WENT),
+            goes_on_from: gs(i, GOES_ON_FROM),
+            began_without: gs(i, BEGAN_WITHOUT),
+            left_out: gs(i, super::given::KEPT_LEFT_OUT),
+            kept: super::sent::Kept::from_item(i),
             evidence: serde_json::from_str(&gs(i, "local_evidence")).unwrap_or_default(),
             ev_n: gn(i, "local_ev_n").max(0) as u64,
             differs: serde_json::from_str(&gs(i, "local_differs")).ok(),
@@ -2660,14 +2756,59 @@ mod run_rows {
 
     /// A plan that was interrupted begins again, also in the cloud.
     #[test]
-    fn a_plan_leaves_no_work_to_go_on_from() {
-        for (kind, waits) in [("initial", true), ("plan", false), ("ci_fix", false)] {
-            let r = RunRecord::from_item(&row(&[
-                ("local_state", "awaiting_start"),
-                ("local_checkpoint", "k"),
-                ("local_round_kind", kind),
-            ]));
-            assert_eq!(r.work_waits(), waits, "{kind}");
+    fn a_round_goes_on_from_sent_work_until_somebody_did() {
+        const KEY: &str = "local-runs/1/R/2/checkpoint.json";
+        let has = |more: &[(&str, &str)], kind, checks| {
+            let mut all = vec![("local_checkpoint", KEY), ("local_round_kind", "initial")];
+            all.extend(more);
+            let w = Work {
+                round: 2,
+                kind: Some(kind),
+                checks,
+                ..Default::default()
+            };
+            RunRecord::from_item(&row(&all)).sent_for(&w).is_some()
+        };
+        for (kind, on) in [
+            (RoundKind::Initial, true),
+            (RoundKind::CiFix, true),
+            (RoundKind::Plan, false),
+            (RoundKind::Conflict, false),
+        ] {
+            assert_eq!(has(&[], kind, false), on, "{kind:?}");
+        }
+        // The round that checks finished work brings it itself.
+        assert!(!has(&[], RoundKind::Initial, true));
+        // The cloud went on from it, and then a machine sent more.
+        assert!(!has(&[(WORK_WENT, KEY)], RoundKind::CiFix, false));
+        assert!(has(&[(WORK_WENT, "")], RoundKind::CiFix, false));
+        assert!(!has(&[("local_checkpoint", "")], RoundKind::Initial, false));
+    }
+
+    /// A run from before runs kept when work was sent never took it off once
+    /// the cloud had it: what an earlier round sent isn't this one's. A round
+    /// that waits since then goes on from its own.
+    #[test]
+    fn an_older_run_goes_on_only_from_the_rounds_own_work() {
+        for (kind, sent_in, round, at, on) in [
+            ("initial", 1, 1, 0, true),
+            ("initial", 1, 2, 0, false),
+            ("ci_fix", 2, 2, 0, true),
+            ("ci_fix", 2, 3, 0, false),
+            ("ci_fix", 2, 3, 1766600000, true),
+        ] {
+            let key = Tables::blob_key("TEAM#1", "R", sent_in, "checkpoint");
+            let mut i = row(&[("local_checkpoint", &key), ("local_round_kind", kind)]);
+            i.insert("local_round".into(), n(round as i64));
+            i.insert(SENT_AT.into(), n(at));
+            let w = Work {
+                round,
+                kind: Some(RoundKind::CiFix),
+                ..Default::default()
+            };
+            let rec = RunRecord::from_item(&i);
+            assert_eq!(rec.sent_for(&w).is_some(), on, "{kind} {sent_in} {round}");
+            assert_eq!(rec.sent_work().is_some(), on, "{kind} {sent_in} {round}");
         }
     }
 

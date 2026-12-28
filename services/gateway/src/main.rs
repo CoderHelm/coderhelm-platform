@@ -2693,6 +2693,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::runner::finish),
         )
         .route(
+            "/runs/:run_id/sent",
+            post(routes::local_runs::goes_on::sent),
+        )
+        .route(
             "/runs/:run_id/plan",
             post(routes::local_runs::plan_on::plan),
         )

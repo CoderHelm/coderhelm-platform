@@ -185,9 +185,12 @@ pub fn waiting() -> Vec<Handed> {
 /// The folder a new round of `run_id` works in: the run's id, or beside it
 /// when a person took over an earlier round's copy. That one never moves (an
 /// editor, a terminal or Claude is open in it), and its name is never used
-/// again while its record is there. `None`: the records can't be looked at.
+/// again while its record is there. Beside it too when an earlier round's work
+/// in there can't be kept anywhere else (`kept::let_go`). `None`: the records
+/// can't be looked at.
 pub fn folder_for(run_id: &str) -> Option<String> {
-    names(run_id).find(|f| !recorded(f))
+    let work = home::work_dir();
+    names(run_id).find(|f| !recorded(f) && crate::kept::let_go(&work.join(f)))
 }
 
 /// Whether nothing of `run_id` is on this machine: no copy of anybody's, no

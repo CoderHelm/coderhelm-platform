@@ -292,6 +292,14 @@ impl Store {
         (StatusCode::OK, [("content-type", "application/xml")], body).into_response()
     }
 
+    /// The JSON of every object whose key holds `part`.
+    pub fn objects(&self, part: &str) -> Vec<Value> {
+        let all = self.objects.lock().unwrap();
+        let has = all.iter().filter(|(k, _)| k.contains(part));
+        has.filter_map(|(_, o)| serde_json::from_slice(&o.body).ok())
+            .collect()
+    }
+
     /// An object in the S3 stand-in.
     pub fn object(&self, bucket: &str, key: &str) -> Option<S3Object> {
         self.objects
@@ -1045,7 +1053,7 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
         return holds(&e[1..e.len() - 1], item, c);
     }
     if let Some((l, r)) = e.split_once(" IN (") {
-        let have = item.and_then(|i| i.get(&c.name(l.trim())).cloned());
+        let have = item.and_then(|i| at(i, l.trim(), c));
         let r = r.strip_suffix(')').expect("IN has a list");
         return have.is_some_and(|h| r.split(',').any(|v| c.value(v.trim()) == h));
     }
@@ -1255,9 +1263,18 @@ fn update(item: &mut Obj, expr: &str, c: &Ctx) {
                                 None => all.push(v),
                             }
                         }
-                        None => {
-                            item.insert(c.name(l), v);
-                        }
+                        // `#m.field`: a field of a map that is there.
+                        None => match l.trim().split_once('.') {
+                            Some((map, field)) => {
+                                let map = item.get_mut(&c.name(map));
+                                let map = map.and_then(|m| m["M"].as_object_mut());
+                                let map = map.expect("the update names a map");
+                                map.insert(c.name(field), v);
+                            }
+                            None => {
+                                item.insert(c.name(l), v);
+                            }
+                        },
                     }
                 }
                 "REMOVE" => {
@@ -1266,9 +1283,33 @@ fn update(item: &mut Obj, expr: &str, c: &Ctx) {
                 "ADD" => {
                     let (l, r) = part.split_once(' ').unwrap_or((part, ""));
                     let name = c.name(l);
+                    if let Some(more) = c.value(r)["SS"].as_array() {
+                        let all = item.entry(name).or_insert_with(|| json!({ "SS": [] }));
+                        let all = all["SS"].as_array_mut().expect("a set of strings");
+                        for v in more {
+                            if !all.contains(v) {
+                                all.push(v.clone());
+                            }
+                        }
+                        continue;
+                    }
                     let have = item.get(&name).map(num).unwrap_or(0.0);
                     let add = num(&c.value(r));
                     item.insert(name, json!({ "N": (have + add).to_string() }));
+                }
+                "DELETE" => {
+                    let (l, r) = part.split_once(' ').unwrap_or((part, ""));
+                    let name = c.name(l);
+                    let gone = c.value(r)["SS"].as_array().cloned().unwrap_or_default();
+                    let left = item.get_mut(&name).and_then(|v| v["SS"].as_array_mut());
+                    let empty = left.is_some_and(|all| {
+                        all.retain(|v| !gone.contains(v));
+                        all.is_empty()
+                    });
+                    // As DynamoDB: a set is never empty.
+                    if empty {
+                        item.remove(&name);
+                    }
                 }
                 other => panic!("unsupported update clause {other}"),
             }

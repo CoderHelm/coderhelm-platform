@@ -2241,6 +2241,10 @@ pub fn runs_page(rows: &[Row], team: Option<&Team>, w: usize, now: i64, p: &Pain
                 let link = r.link.clone();
                 Line::new().text(l.plain()).text("  ").text(link)
             });
+            if !r.kept.is_empty() {
+                let said = crate::runs::kept_words(&r.kept);
+                out.push(Line::new().text("   ").dim(said));
+            }
         }
     }
     out.push(Line::new());

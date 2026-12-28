@@ -1701,7 +1701,19 @@ pub(crate) async fn run_view(
         epoch: rec.lease.epoch,
         lease_until,
         fallback_at: fallback,
-        work_sent: rec.work_waits(),
+        work_sent: super::goes_on::begins_again(&tables(state), team, &rec)
+            .await
+            .is_some(),
+        stays_because: match rec.state {
+            Some(LocalState::AwaitingStart) => gs(&item, super::goes_on::STAYS),
+            _ => String::new(),
+        },
+        stays_until: item
+            .get(super::goes_on::STAYS_UNTIL)
+            .and_then(|v| v.as_n().ok()?.parse().ok())
+            .filter(|at| *at > 0 && rec.state == Some(LocalState::AwaitingStart))
+            .map(rfc)
+            .unwrap_or_default(),
         resets_at: rec.resets_at.clone(),
         end_code: rec.end_code.clone(),
         progress,
@@ -2181,6 +2193,9 @@ pub async fn run_held(
     };
     let mut sets = vec![("local_state", s("uploading"))];
     sets.extend(common::local_runs::landing::keep(&landing, now()));
+    if common::local_runs::sent::goes_on(rec.kind) {
+        sets.push(common::local_runs::sent::opened(&[&landing.upload_key]));
+    }
     match t.decide_held(&team, &rec, &sets).await {
         Ok(Write::Done) => {}
         Ok(Write::Refused) => return conflict(DECIDED),
@@ -2204,16 +2219,28 @@ pub async fn run_held(
     }
 }
 
+/// How a waiting round starts.
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct StartHow {
+    /// Without the work that was sent before. Asked for in these words only:
+    /// otherwise a round never begins from nothing while CoderHelm has work
+    /// of it.
+    #[serde(default)]
+    pub begin_again: bool,
+}
+
 /// `POST /api/runs/{run_id}/local/start`: the assignee says yes to a round
 /// held for them (they ask before each start); the next offer is claimed
 /// without asking.
 #[utoipa::path(post, path = "/api/runs/{run_id}/local/start", tag = "Local runs",
-    params(("run_id" = String, Path)),
+    params(("run_id" = String, Path), StartHow),
     responses((status = 200, body = RunLocal), (status = 409, body = ErrorBody)))]
 pub async fn run_start(
     State(state): State<Shared>,
     Extension(claims): Extension<Claims>,
     Path(run_id): Path<String>,
+    Query(how): Query<StartHow>,
 ) -> Response {
     if let Err(r) = claims.require_role(1).map_err(role_refused) {
         return r;
@@ -2242,6 +2269,12 @@ pub async fn run_start(
     if !waiting || w.state == "claimed" {
         return conflict("This run isn't waiting for your start.");
     }
+    if !how.begin_again {
+        if let Some(why) = super::goes_on::begins_again(&t, &team, &rec).await {
+            return conflict(why);
+        }
+    }
+    w.begin_again = how.begin_again;
     w.start_approved = true;
     if let Err(e) = t.put_work(&w).await {
         return unavailable("Waiting round not saved", e);
@@ -2501,7 +2534,9 @@ pub async fn foryou(State(state): State<Shared>, Extension(claims): Extension<Cl
                 String::new()
             },
             awaiting_start: rec.state == Some(LocalState::AwaitingStart),
-            work_sent: rec.work_waits(),
+            work_sent: super::goes_on::begins_again(&t, &team, &rec)
+                .await
+                .is_some(),
         });
     }
     // A round parked on a question leaves the queue; the run still waits

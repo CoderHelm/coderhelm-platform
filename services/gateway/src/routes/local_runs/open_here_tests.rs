@@ -3,6 +3,7 @@
 //! can do it now, and the press is told once, to that machine alone.
 //! Invented data only.
 
+use crate::behind::on_heap;
 use crate::fake_aws;
 use aws_sdk_dynamodb::types::AttributeValue;
 use axum::extract::{Path, State};
@@ -62,11 +63,13 @@ fn opens(v: &Value) -> Value {
 
 async fn press_as(state: &State_, who: &str, role: &str, run: &str) -> (StatusCode, Value) {
     read(
-        open_here::open(
-            State(state.clone()),
-            Extension(claims(who, role, None)),
-            Path(run.into()),
-        )
+        on_heap(|| {
+            open_here::open(
+                State(state.clone()),
+                Extension(claims(who, role, None)),
+                Path(run.into()),
+            )
+        })
         .await,
     )
     .await
@@ -78,7 +81,7 @@ async fn press(state: &State_, run: &str) -> (StatusCode, Value) {
 
 async fn page(state: &State_, who: &str, run: &str) -> Value {
     let c = claims(who, "member", None);
-    match dash::run_view(state, &c, TEAM, run).await {
+    match on_heap(|| dash::run_view(state, &c, TEAM, run)).await {
         Ok(v) => serde_json::to_value(v).unwrap(),
         Err(_) => panic!("the run page reads"),
     }

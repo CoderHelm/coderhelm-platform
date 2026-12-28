@@ -2414,6 +2414,85 @@ async fn an_interrupted_run_keeps_its_work_and_goes_on() {
     assert!(log.contains("Interrupted. Its work is kept"), "{log}");
 }
 
+/// A round whose machine sent work before: the copy starts with that work,
+/// and what this machine sends at the end has it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_goes_on_from_the_work_sent_before() {
+    goes_on_from_sent("goes_on", "run_415", false).await;
+}
+
+/// The same where the round starts from another commit than the work did:
+/// the work is brought there, in the copy the runner keeps git confined to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_work_sent_before_comes_to_the_commit_the_round_starts_from() {
+    goes_on_from_sent("goes_on_moved", "run_416", true).await;
+}
+
+async fn goes_on_from_sent(name: &str, run: &str, moved: bool) {
+    use common::local_runs::store::{Accepted, AcceptedCommit, Tables};
+    require_runner();
+    let w = World::new(name, run, Edit::Plan).await;
+    w.setup().await;
+    let from = if moved {
+        let tree = format!("{}^{{tree}}", w.gh.base_sha);
+        let bare = w.gh.projects.join("larkspur/checkout.git");
+        git(&bare, &["commit-tree", &tree, "-m", "Before it"])
+    } else {
+        w.gh.base_sha.clone()
+    };
+    let file = json!({
+        "path": "src/address/earlier.test.ts", "mode": runner_api::upload::MODE_FILE, "content_b64": "ZXhwb3J0IHt9Owo="
+    });
+    let work = Accepted {
+        base_sha: from,
+        repo: REPO.into(),
+        installation_id: 7,
+        person_id: USER.into(),
+        commits: vec![AcceptedCommit {
+            message: "SHOP-412: begin".into(),
+            files: vec![serde_json::from_value(file).unwrap()],
+        }],
+        ..Default::default()
+    };
+    let key = Tables::blob_key(TEAM, run, 1, "checkpoint");
+    w.tables().put_blob(&key, &work).await.unwrap();
+    let sets = [("local_checkpoint", s_attr(&key))];
+    w.tables().set_run(TEAM, run, &sets).await.unwrap();
+    // The machine also kept changes that were never sent, as the runner does.
+    let kept = w.home().join(".coderhelm/kept");
+    let kept = kept.join(format!("SHOP-412-checkout-{}.patch", run.replace('_', "-")));
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::write(&kept, "never sent").unwrap();
+    let states = w.daemon_once().await;
+    let list = w.runner(&["runs", "--here"]).output().unwrap();
+    let list = String::from_utf8_lossy(&list.stdout).to_string();
+    let named = kept.file_name().unwrap().to_str().unwrap();
+    assert!(
+        list.contains("may not have been sent") && list.contains(named),
+        "{list}"
+    );
+    let mut runs = w.f.store.rows("runs").into_iter();
+    let notes = runs.find(|r| r["run_id"] == run).unwrap()["progress_notes"].to_string();
+    assert!(notes.contains("that may not have been sent"), "{notes}");
+    assert_eq!(std::fs::read(&kept).unwrap(), b"never sent");
+    let log = w.runner(&["logs", run]).output().unwrap();
+    let log = String::from_utf8_lossy(&log.stdout).to_string();
+    assert!(
+        log.contains("Going on from the work sent before (1 commit)"),
+        "{log}\n{}",
+        w.dump()
+    );
+    assert!(position(&states, "checking").is_some(), "{states:?}");
+    let sent = w.f.store.objects("/upload-");
+    assert!(!sent.is_empty());
+    for up in &sent {
+        assert!(
+            up.to_string().contains("src/address/earlier.test.ts"),
+            "{up}"
+        );
+    }
+}
+
 /// A run cancelled from the terminal while its session works on Priya's
 /// machine: the session ends, nothing more is uploaded, the run stays
 /// cancelled, and what the session had written and nobody has yet stays on

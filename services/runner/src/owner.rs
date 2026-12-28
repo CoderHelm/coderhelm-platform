@@ -85,14 +85,13 @@ fn keep_unsent() -> Result<Vec<PathBuf>, String> {
             if !copy.is_dir() || base.is_empty() {
                 continue;
             }
-            let kept = kept::keep(&j.run_id, &j.ticket_key, &[(repo, copy, base)]);
-            if kept.is_empty() && !copy.join(".git").exists() {
-                return Err(format!(
+            let kept = kept::keep(&j.run_id, &j.ticket_key, (repo, copy, base));
+            out.extend(kept.map_err(|_| {
+                format!(
                     "Work a run hadn't sent couldn't be kept: {}. Move that folder somewhere else and run coderhelm setup again.",
                     copy.display()
-                ));
-            }
-            out.extend(kept);
+                )
+            })?);
         }
     }
     Ok(out)

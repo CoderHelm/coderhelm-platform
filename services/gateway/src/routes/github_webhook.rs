@@ -2470,6 +2470,9 @@ pub(super) async fn handle_pull_request(
             .cloned()
             .unwrap_or_default();
 
+        if !run_id.is_empty() && is_primary {
+            crate::routes::local_runs::handed::pull_closed(state, team_id, &run_id).await;
+        }
         if !run_id.is_empty() && !merged {
             // Closed without merging: the run keeps its status; analytics
             // record the outcome so merge rate counts it honestly.

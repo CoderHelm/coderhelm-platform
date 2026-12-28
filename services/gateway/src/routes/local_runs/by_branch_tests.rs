@@ -2,6 +2,7 @@
 //! and the test process's GitHub stand-in, a real git repository. Invented
 //! data only.
 
+use crate::behind::on_heap;
 use std::sync::Arc;
 
 use aws_sdk_dynamodb::types::AttributeValue;
@@ -41,7 +42,7 @@ impl Own {
             .config
             .worker_function_name = "worker".into();
         f.store.set_worker_takes(&[given::TAKES]);
-        let (tok, device) = claimed(&f, &state, run).await;
+        let (tok, device) = on_heap(|| claimed(&f, &state, run)).await;
         let branch = format!("shop-500-{}", run.to_lowercase());
         set(&state, run, "local_branch", &branch).await;
         set(&state, run, "base_branch", "main").await;
@@ -60,7 +61,7 @@ impl Own {
 
     /// The same, taken over by Priya.
     async fn taken(run: &'static str) -> Own {
-        let o = Own::coding(run).await;
+        let o = on_heap(|| Own::coding(run)).await;
         let v = o.take().await;
         assert_eq!(v["push_to"], json!(o.branch), "{v}");
         o
@@ -82,7 +83,7 @@ impl Own {
         body: Option<Json<TakeoverPost>>,
     ) -> (StatusCode, Value) {
         let (state, run) = (State(self.state.clone()), Path(self.run.to_string()));
-        read(handed::runner_takeover(state, bearer(tok), run, body).await).await
+        read(on_heap(|| handed::runner_takeover(state, bearer(tok), run, body)).await).await
     }
 
     /// From a machine that makes a copy for her.
@@ -105,7 +106,8 @@ impl Own {
     async fn whose(&self) -> Value {
         let before = run_item(&self.state, self.run).await;
         let (state, run) = (State(self.state.clone()), Path(self.run.to_string()));
-        let (s, v) = read(handed::runner_whose(state, bearer(&self.tok), run).await).await;
+        let (s, v) =
+            read(on_heap(|| handed::runner_whose(state, bearer(&self.tok), run)).await).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(run_item(&self.state, self.run).await, before);
         v
@@ -151,7 +153,8 @@ impl Own {
     async fn page(&self) -> (StatusCode, Value) {
         let priya = claims(PRIYA, "member", Some("priya-raman"));
         let state = State(self.state.clone());
-        read(handed::give_back(state, Extension(priya), Path(self.run.into())).await).await
+        read(on_heap(|| handed::give_back(state, Extension(priya), Path(self.run.into()))).await)
+            .await
     }
 
     /// Given back on the page, or from her copy with nothing changed in it.

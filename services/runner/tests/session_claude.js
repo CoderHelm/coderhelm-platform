@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // A stand-in for `claude` in the tests of a whole round (src/run_rounds.rs).
 // `steps.json` beside it says what the session does: `install` runs
-// `npm install` in the copy, `ask` calls `run_setup` that many times.
+// `npm install` in the copy, `ask` calls `run_setup` that many times, `in`
+// names the folders it changes something in (else the one it is in), `ends` is
+// how the session ends when that isn't well.
 // What it saw goes to `did.json`.
 const fs = require("fs");
 const net = require("net");
@@ -70,12 +72,12 @@ async function main() {
   }
   await bridge();
   did.after = packages();
-  fs.writeFileSync("change.txt", "changed\n");
+  for (const at of steps.in || ["."]) fs.writeFileSync(path.join(at, "change.txt"), "changed\n");
   fs.writeFileSync(beside("did.json"), JSON.stringify(did));
   const session_id = "5d1c7a8e-0000-4000-8000-000000000412";
   const out = [
     { type: "system", subtype: "init", session_id, model: "claude", tools: [], mcp_servers: [] },
-    { type: "result", subtype: "success", is_error: false, num_turns: 1, result: "Done.", session_id },
+    { type: "result", subtype: steps.ends || "success", is_error: Boolean(steps.ends), num_turns: 1, result: "Done.", session_id },
   ];
   fs.writeSync(1, out.map((l) => JSON.stringify(l) + "\n").join(""));
   process.exit(0);

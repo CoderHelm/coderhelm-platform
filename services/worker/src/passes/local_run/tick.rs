@@ -126,6 +126,11 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
         let gone = t.delete_work(&m.team_id, &rec.person, &m.run_id).await;
         super::fix_route::release_or_later(state, &m.team_id, &m.run_id, rec.round).await;
         gone?;
+        super::sent_work::run_ended(state, &m.team_id, &m.run_id, false).await;
+        return Ok(());
+    }
+    if matches!(m.tick, Tick::PullClosed) {
+        super::sent_work::run_ended(state, &m.team_id, &m.run_id, true).await;
         return Ok(());
     }
     // Given back with work on its branch: whatever moves the run goes on
@@ -138,6 +143,10 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
         )
     {
         return given_back(state, &t, &m, &rec).await;
+    }
+    if matches!(m.tick, Tick::ToCloud { .. } | Tick::Check { .. }) && half_moved(&rec) {
+        move_on(state, &t, &m, &rec).await;
+        return Ok(());
     }
     match &m.tick {
         // The run went on already, or ended: what was said while its person
@@ -157,6 +166,7 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
         Tick::Move => {
             super::move_run::run(state, &m.team_id, &m.run_id).await?;
         }
+        Tick::PullClosed => {}
         Tick::Check { epoch } => {
             let work = match t.work(&m.team_id, &rec.person, &m.run_id).await {
                 Ok(work) => work,
@@ -212,6 +222,60 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
         }
     }
     Ok(())
+}
+
+/// How often a fix round's move that stopped halfway goes on.
+const MOVE_MOST: u32 = 10;
+const MOVE_TRIES: &str = "local_move_tries";
+
+/// Whether the cloud took a fix round and its worker stopped before the round
+/// was sent.
+fn half_moved(rec: &RunRecord) -> bool {
+    rec.executor == Executor::Cloud
+        && rec.state == Some(LocalState::MovedToCloud)
+        && rec.lease.holder == landing::MOVER
+        && rec.landing.is_none()
+        && is_fix(rec.kind)
+}
+
+/// Goes on with such a move once whoever began it is gone.
+async fn move_on(state: &WorkerState, t: &Tables, m: &TickMessage, rec: &RunRecord) {
+    let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
+    if rec.lease.until >= now() {
+        return later(state, m, "another worker may still move it").await;
+    }
+    let tries = match super::land::read_text(state, team, run_id, MOVE_TRIES).await {
+        Ok(n) => n.parse::<u32>().unwrap_or(0) + 1,
+        Err(e) => return later(state, m, &e).await,
+    };
+    if tries > MOVE_MOST {
+        let by = (landing::MOVER, rec.lease.epoch);
+        super::land::end_as(t, team, run_id, by, &[]).await;
+        let line = "This round couldn't be started in CoderHelm's cloud. Nothing was removed. A new comment on the pull request starts a new round.";
+        crate::passes::add_progress_note(state, team, run_id, line).await;
+        super::fix_route::release_after_fix(state, team, run_id, rec.round).await;
+        return;
+    }
+    let seen = rec.lease.epoch;
+    let sets = [(MOVE_TRIES, s(&tries.to_string()))];
+    let took = t.take_over(team, run_id, seen, landing::MOVER, now(), &sets);
+    match took.await {
+        Ok(Write::Done) => {}
+        Ok(Write::Refused) => return,
+        Err(e) => return later(state, m, &e).await,
+    }
+    let mv = Moving {
+        team,
+        run_id,
+        rec,
+        reason: rec.route_reason.unwrap_or(RouteReason::RunnerNotReady),
+        kind: rec.kind,
+        landing: None,
+        epoch: seen + 1,
+    };
+    if let Went::Later { why, .. } = go_on(state, t, mv).await {
+        later(state, m, &why).await;
+    }
 }
 
 /// Whether a run goes on, and why not.
@@ -396,7 +460,10 @@ async fn given_back(
             // It moved before, and that is said and told: only its start is
             // left.
             match super::fix_route::send_round(state, t, team, run_id, rec.round).await {
-                Ok(true) => Went::On,
+                Ok(true) => {
+                    super::fix_route::move_over(t, team, run_id, rec).await;
+                    Went::On
+                }
                 Ok(false) => stopped(NOT_SENT),
                 Err(e) => {
                     warn!(run_id, error = %e, "Local runs: the given-back round wasn't sent");
@@ -604,7 +671,11 @@ async fn to_cloud_at(
     // with it.
     if codes(kind) {
         sets.push(("local_trust", s("")));
+        // No machine goes on from it after the cloud did. A fix round's is
+        // put where the cloud finds it first (`sent_work`).
+        sets.push((common::local_runs::store::WORK_WENT, s(&rec.checkpoint)));
     }
+    sets.push((MOVE_TRIES, s("")));
     // A round no machine claimed is named only where it waits: the run says
     // which one the cloud has, or its message would not be found.
     if let Some(w) = &work {
@@ -757,8 +828,9 @@ pub(super) async fn go_on_moving(state: &WorkerState, m: &LandMessage) {
 /// its branch stays on the run, and the stuck run sweep sends it again.
 async fn go_on(state: &WorkerState, t: &Tables, mv: Moving<'_>) -> Went {
     let (team, run_id, rec) = (mv.team, mv.run_id, mv.rec);
-    // Nothing to keep: the lease is over at once.
-    if mv.landing.is_none() {
+    // Nothing to keep: the lease is over at once. A fix round's is over when
+    // the round was sent (`fix_route::to_cloud`).
+    if mv.landing.is_none() && !is_fix(mv.kind) {
         let _ = t.release(team, run_id, landing::MOVER, mv.epoch, &[]).await;
     }
     // A move before coding is over once the cloud has the run again: its
@@ -787,7 +859,9 @@ async fn go_on(state: &WorkerState, t: &Tables, mv: Moving<'_>) -> Went {
             // The next event runs it, unless its person waits for it.
             Ok(false) if mv.reason != RouteReason::HandedBack => Went::On,
             Ok(false) => stopped(NOT_SENT),
-            Err(why) => Went::Stopped(why),
+            // Finished work on its way is asked for again by itself.
+            Err(why) if mv.landing.is_some() => Went::Stopped(why),
+            Err(why) => Went::Later { why, begun: true },
         },
         _ => {
             // A run no machine ever claimed started in the cloud.
@@ -922,7 +996,7 @@ pub(crate) async fn put_kept(state: &WorkerState, m: &PutKept) -> Result<bool, S
         return Ok(false);
     }
     if m.own {
-        t.kept_is_on_branch(team, run, &kept).await?;
+        t.kept_is_on_branch(team, run, &kept, &m.branch).await?;
     }
     Ok(true)
 }
@@ -1101,6 +1175,7 @@ async fn carry(
     let (team, run_id) = (mv.team, mv.run_id);
     let (parts, several) = parts_of(state, t, ticket, l, branch).await?;
     let mut resumed = false;
+    let mut everywhere = true;
     let mut failed: Option<String> = None;
     // The clashes, and what else there is to say.
     let (mut clashes, mut notes) = (Vec::new(), Vec::new());
@@ -1133,7 +1208,10 @@ async fn carry(
                 notes.push(format!("{work} is on `{on}`."));
             }
             // It would be refused every time: the cloud writes it itself.
-            Ok(Carried::Never(why)) => notes.push(format!("{work} isn't carried over: {why}.")),
+            Ok(Carried::Never(why)) => {
+                everywhere = false;
+                notes.push(format!("{work} isn't carried over: {why}."));
+            }
             Err(e) => {
                 failed.get_or_insert(named(e));
             }
@@ -1149,6 +1227,10 @@ async fn carry(
     }
     for note in &notes {
         crate::passes::add_progress_note(state, team, run_id, note).await;
+    }
+    // Every part of it is on a branch: no later round needs what is kept.
+    if everywhere {
+        super::sent_work::stays_on(t, team, run_id, branch, &l.upload_key).await;
     }
     Ok(resumed)
 }

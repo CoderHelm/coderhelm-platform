@@ -24,6 +24,7 @@ pub mod follow;
 pub mod form;
 pub mod git;
 pub mod give;
+pub mod goes_on;
 pub mod handover;
 pub mod home;
 pub mod kept;
