@@ -1294,11 +1294,25 @@ async fn standing(
         super::review_actions::OnApproveConfig::load(state, &c.team_id, &c.owner, &c.repo).await;
     let human_approved = if let Some(known) = known_approval {
         known
-    } else if seen.open && cfg.auto_merge && cfg.require_human_approval {
-        super::review_actions::fetch_approvals(github, &c.owner, &c.repo, c.pr, &seen.head)
+    } else if seen.open && cfg.auto_merge {
+        // The gate's own answer: an approval still counts when only the
+        // base was brought in since.
+        match super::review_actions::fetch_approvals(github, &c.owner, &c.repo, c.pr, &seen.head)
             .await
-            .map(|a| a.human_key_at_head())
-            .unwrap_or(false)
+        {
+            Ok(a) => {
+                super::review_actions::person_approved(
+                    github,
+                    &c.owner,
+                    &c.repo,
+                    &c.base_branch,
+                    &seen.head,
+                    &a,
+                )
+                .await
+            }
+            Err(_) => false,
+        }
     } else {
         false
     };
@@ -1306,38 +1320,37 @@ async fn standing(
     // (not on a look that kept the last one's reads).
     let blocked_by_rules = seen.blocked && seen.failing.is_empty() && !seen.checks_running;
     let mut blocked_why = None;
-    let approvals_required =
-        if known_approval.is_none() && seen.open && (cfg.require_human_approval || seen.blocked) {
-            let rules = github
-                .branch_rules(&c.owner, &c.repo, &c.base_branch)
-                .await
-                .ok();
-            let classic = github
-                .branch_protection(&c.owner, &c.repo, &c.base_branch)
-                .await
-                .ok();
-            let required = merge_standing::approvals_required(rules.as_ref(), classic.as_ref());
-            // GitHub reports the merge blocked with the checks green: the
-            // reason it can derive, never a quiet "blocked".
-            if blocked_by_rules {
-                blocked_why = Some(
-                    blocked_reason(
-                        github,
-                        c,
-                        seen,
-                        &common::own_push::push_rules(rules.as_ref(), classic.as_ref()),
-                        required,
-                    )
-                    .await,
-                );
-            }
-            required
-        } else {
-            // A look that reuses the last one's reads keeps its reason.
-            let prev = Standing::from_json(&c.standing);
-            blocked_why = merge_standing::kept_blocked_why(prev.as_ref(), blocked_by_rules);
-            prev.map_or(0, |s| s.approvals)
-        };
+    let approvals_required = if known_approval.is_none() && seen.open {
+        let rules = github
+            .branch_rules(&c.owner, &c.repo, &c.base_branch)
+            .await
+            .ok();
+        let classic = github
+            .branch_protection(&c.owner, &c.repo, &c.base_branch)
+            .await
+            .ok();
+        let required = merge_standing::approvals_required(rules.as_ref(), classic.as_ref());
+        // GitHub reports the merge blocked with the checks green: the
+        // reason it can derive, never a quiet "blocked".
+        if blocked_by_rules {
+            blocked_why = Some(
+                blocked_reason(
+                    github,
+                    c,
+                    seen,
+                    &common::own_push::push_rules(rules.as_ref(), classic.as_ref()),
+                    required,
+                )
+                .await,
+            );
+        }
+        required
+    } else {
+        // A look that reuses the last one's reads keeps its reason.
+        let prev = Standing::from_json(&c.standing);
+        blocked_why = merge_standing::kept_blocked_why(prev.as_ref(), blocked_by_rules);
+        prev.map_or(0, |s| s.approvals)
+    };
     let (plan_owed, plan_person) = match &c.plan {
         Some(p) => (
             p.owed(),
@@ -1367,7 +1380,9 @@ async fn standing(
             conflict: seen.conflict,
             conflict_refused,
             auto_merge: cfg.auto_merge,
-            require_human_approval: cfg.require_human_approval,
+            // A run's pull request is CoderHelm's own: a person always
+            // approves it (`await_merge::needs_person`).
+            require_human_approval: true,
             human_approved,
             blocked_by_rules,
             blocked_why,

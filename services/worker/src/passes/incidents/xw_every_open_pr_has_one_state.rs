@@ -193,6 +193,7 @@ fn one_state_per_pull_request_and_unknown_is_shown() {
 fn gate_view() -> GateView {
     GateView {
         draft: false,
+        by_app: false,
         require_human: true,
         bot_verdict: Some("APPROVE".into()),
         bot_holding: vec![],
