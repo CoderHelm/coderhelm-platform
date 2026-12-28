@@ -45,6 +45,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod driver;
+pub mod expo;
 pub mod present;
 pub mod redact;
 pub mod scenario;
@@ -123,6 +124,8 @@ pub enum How {
     LocalApp,
     /// The team's CI end-to-end job: its result, no scenario run.
     Ci,
+    /// An Expo app's update on a hosted simulator ([`expo`]).
+    Simulator,
 }
 
 impl How {
@@ -134,14 +137,15 @@ impl How {
             How::BasePreview => "the base branch's preview",
             How::LocalApp => "the app started in the sandbox",
             How::Ci => "the CI end-to-end job",
+            How::Simulator => "an iOS simulator",
         }
     }
 
-    /// A browser ran the scenarios there.
+    /// A browser, or a simulator, ran the scenarios there.
     pub fn browsed(self) -> bool {
         matches!(
             self,
-            How::Preview | How::Staging | How::BasePreview | How::LocalApp
+            How::Preview | How::Staging | How::BasePreview | How::LocalApp | How::Simulator
         )
     }
 }

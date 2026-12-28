@@ -57,7 +57,7 @@ pub(crate) async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Op
     State::from_json(item.get(ui::FIELD)?.as_s().ok()?)
 }
 
-async fn save(state: &WorkerState, team_id: &str, run_id: &str, st: &State) {
+pub(super) async fn save(state: &WorkerState, team_id: &str, run_id: &str, st: &State) {
     if run_id.is_empty() {
         return;
     }
@@ -182,10 +182,11 @@ async fn ci_job(gh: &GitHubClient, owner: &str, repo: &str, head: &str) -> Optio
         })
 }
 
-/// Asks the team's model for the scenarios.
-async fn write_scenarios(
+/// Asks the team's model for the scenarios, under `system`'s rules.
+pub(super) async fn write_scenarios(
     state: &WorkerState,
     team_id: &str,
+    system: &str,
     prompt: &str,
 ) -> Result<serde_json::Value, String> {
     let provider = crate::agent::provider::ModelProvider::load_for_team(
@@ -199,7 +200,7 @@ async fn write_scenarios(
     crate::agent::anthropic::converse_json(
         &provider.client(),
         provider.judgment_model_id(),
-        scenario::SYSTEM,
+        system,
         prompt,
         &scenario::schema(),
         true,
@@ -277,6 +278,10 @@ pub(crate) async fn prove(
         return (kept, false);
     }
     let repo_full = format!("{}/{}", p.owner, p.repo);
+    // An app proved on a simulator has no page for a browser to open.
+    if super::ui_proof_expo::connected(state, p.team_id, &repo_full).await {
+        return (kept, false);
+    }
     let access = super::preview::load_access(state, p.team_id, &repo_full).await;
     let required = access.as_ref().is_some_and(|(a, _)| a.ui_proof_required);
     let head = pv.head.clone();
@@ -333,7 +338,7 @@ pub(crate) async fn prove(
         .map(|(path, _, patch)| format!("--- {path}\n{patch}\n"))
         .collect();
     let prompt = scenario::prompt(&criteria, &map, &routes, &diff, MAX_DIFF);
-    let answer = match write_scenarios(state, p.team_id, &prompt).await {
+    let answer = match write_scenarios(state, p.team_id, scenario::SYSTEM, &prompt).await {
         Ok(v) => v,
         Err(why) => {
             warn!(run_id = p.run_id, %why, "UI proof: no scenarios");
@@ -687,17 +692,17 @@ pub(crate) async fn prove(
 pub const DRIVER: &str = include_str!("../../ui_proof/driver.mjs");
 
 /// Puts the "CoderHelm UI proof" check on the head, or updates the one
-/// there. A refused check (the app has no checks:write) changes nothing
-/// else.
+/// there; its id. A refused check (the app has no checks:write) changes
+/// nothing else.
 pub(crate) async fn check(
     github: &GitHubClient,
     owner: &str,
     repo: &str,
     st: &State,
     run_url: &str,
-) {
+) -> Option<u64> {
     if st.head.is_empty() || (!st.screen && !st.required) {
-        return;
+        return None;
     }
     let body = ui::present::check_body(st, run_url);
     let existing = github
@@ -712,15 +717,16 @@ pub(crate) async fn check(
             })
         });
     let r = match existing {
-        Some(id) => github.update_check_run(owner, repo, id, &body).await,
-        None => github
-            .create_check_run(owner, repo, &body)
+        Some(id) => github
+            .update_check_run(owner, repo, id, &body)
             .await
-            .map(|_| ()),
+            .map(|_| id),
+        None => github.create_check_run(owner, repo, &body).await,
     };
-    if let Err(e) = r {
+    r.map_err(|e| {
         warn!(owner, repo, error = %e, "UI proof: the check couldn't be put on the head");
-    }
+    })
+    .ok()
 }
 
 #[cfg(test)]
