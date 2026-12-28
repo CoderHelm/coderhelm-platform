@@ -1134,16 +1134,26 @@ pub async fn run(
                     .unwrap()
                     .clone();
                 sandbox = super::push_checks::after_own_step(sandbox);
+                let mut stands = false;
+                if let Some(rid) = run_id {
+                    let source = crate::clients::sandbox::source_key(rid, &head);
+                    (sandbox, stands) =
+                        super::push_checks::red_stands(sandbox, &waiting.sandbox, &source);
+                }
                 executor
                     .write_executor
                     .compare_with_before(&mut sandbox, held)
                     .await;
-                let checks = executor
-                    .write_executor
-                    .check_results
-                    .lock()
-                    .unwrap()
-                    .clone();
+                let checks = if stands {
+                    waiting.checks
+                } else {
+                    executor
+                        .write_executor
+                        .check_results
+                        .lock()
+                        .unwrap()
+                        .clone()
+                };
                 return Ok(checked_alone(waiting.notes, checks, sandbox));
             }
             if !head.is_empty() && head == waiting.head {
@@ -4265,6 +4275,7 @@ impl<'a> WriteToolExecutor<'a> {
                 record.failure = judged.unchecked_reason();
                 record.steps = super::check_plan::step_runs(&steps, &judged, &o.output);
                 record.browser = browser;
+                record.on = source.clone();
                 let known = self.remember(run_id, &record).await;
                 *self.sandbox_record.lock().unwrap() = record;
                 // Record the verdict so the finish path can catch a stop-on-red.
@@ -4336,6 +4347,7 @@ impl<'a> WriteToolExecutor<'a> {
                     let mut record = self.sandbox_record.lock().unwrap();
                     if let Some((mut seen, _)) = red {
                         seen.browser = browser;
+                        seen.on = source.clone();
                         *record = seen;
                     }
                     record.refused_for_time = true;
@@ -4354,6 +4366,7 @@ impl<'a> WriteToolExecutor<'a> {
                     super::push_checks::red_before_stop(&plan, &steps, &changed, &o)
                 {
                     seen.browser = browser;
+                    seen.on = source.clone();
                     *self.sandbox_record.lock().unwrap() = seen;
                     *self.check_results.lock().unwrap() = lines.clone();
                     self.last_checks_passed

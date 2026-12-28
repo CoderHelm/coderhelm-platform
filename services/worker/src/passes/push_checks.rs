@@ -212,6 +212,28 @@ pub(crate) fn after_own_step(sandbox: super::proof::SandboxRecord) -> super::pro
     }
 }
 
+/// A step for the checks alone that gave no result takes back nothing: a
+/// step the coder's own check saw fail on exactly this code (`source`) still
+/// holds the fix, whether this step's build never started, was cut off
+/// earlier or broke. `true`: that earlier result stands.
+pub(crate) fn red_stands(
+    now: super::proof::SandboxRecord,
+    was: &super::proof::SandboxRecord,
+    source: &str,
+) -> (super::proof::SandboxRecord, bool) {
+    let same = !source.is_empty() && was.on == source;
+    if !same || !now.ran.is_empty() || !now.holding().is_empty() || was.holding().is_empty() {
+        return (now, false);
+    }
+    let red = super::proof::SandboxRecord {
+        refused_for_time: false,
+        not_started: false,
+        failure: None,
+        ..was.clone()
+    };
+    (red, true)
+}
+
 /// What the gate decides for a round's commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Gate {

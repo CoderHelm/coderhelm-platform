@@ -1057,9 +1057,20 @@ pub fn counted(
     let prev = prev.filter(|p| !p.for_its_code_only() || p.source == source);
     match o.stall.clone() {
         Some(stall) => {
+            // A stop before anything ended takes back nothing an earlier
+            // build had finished on the same code.
+            let before = prev
+                .as_ref()
+                .filter(|p| p.source == source)
+                .map(|p| p.finished.clone())
+                .unwrap_or_default();
             let mut rec = StallRecord::after(prev, stall);
             rec.source = source.to_string();
-            rec.finished = o.finished.clone();
+            rec.finished = if o.finished.is_empty() {
+                before
+            } else {
+                o.finished.clone()
+            };
             if let Some(st) = o.stall.as_mut() {
                 st.times = rec.stall.times;
             }

@@ -188,6 +188,79 @@ fn a_red_step_stands_when_the_same_code_is_not_checked_again() {
     assert!(blocked_by(Some(second), "newer fix").is_none());
 }
 
+/// A step red on this code in the coder's own check. The step for the checks
+/// alone gives no result: its build never starts, is cut off before anything
+/// ends, or breaks. The red step holds the fix all the same, and says nothing
+/// about newer code.
+#[test]
+fn a_red_step_stands_when_the_check_step_gives_no_result() {
+    use crate::clients::sandbox::source_key;
+    use crate::passes::push_checks::red_stands;
+    let steps = steps();
+    let files = vec!["src/cart/total.test.ts".to_string()];
+    let plan = crate::passes::review_verify::Plan::default();
+    let mut o = crate::clients::sandbox::outcome_from_log("", "STOPPED", &[]);
+    o.finished = "CODERHELM_STEP 1 1".into();
+    let (mut was, _) = red_before_stop(&plan, &steps, &files, &o).expect("a red step");
+    was.refused_for_time = true;
+    was.on = source_key("run", "fix");
+    let owed = |not_started| {
+        after_own_step(SandboxRecord {
+            refused_for_time: true,
+            not_started,
+            ..Default::default()
+        })
+    };
+    let broken = SandboxRecord {
+        failure: Some("the build printed no result".into()),
+        ..Default::default()
+    };
+    for now in [owed(true), owed(false), broken] {
+        assert!(matches!(decide(&now, &[], &files), Gate::Push(_)));
+        let (held, stands) = red_stands(now.clone(), &was, &source_key("run", "fix"));
+        assert!(stands);
+        assert!(matches!(decide(&held, &[], &files), Gate::Hold(_)));
+        let (newer, stands) = red_stands(now.clone(), &was, &source_key("run", "newer"));
+        assert!(!stands);
+        assert_eq!(newer, now);
+    }
+    // A result on the code replaces the earlier one.
+    let green = SandboxRecord {
+        ran: vec![CheckKind::Tests],
+        passed: vec![CheckKind::Tests],
+        ..Default::default()
+    };
+    let (now, stands) = red_stands(green.clone(), &was, &source_key("run", "fix"));
+    assert!(!stands && now == green);
+}
+
+/// A build cut off before anything ended keeps what an earlier one had
+/// finished on the same code.
+#[test]
+fn an_empty_stop_keeps_what_had_finished() {
+    use crate::clients::sandbox::{counted, outcome_from_log, RecordChange};
+    use crate::clients::sandbox::{stall_from_log, StallKind};
+    let cut = |finished: &str| {
+        let mut o = outcome_from_log("", "STOPPED", &[]);
+        o.broken = false;
+        o.stall = Some(stall_from_log(StallKind::Deadline, ""));
+        o.finished = finished.into();
+        o
+    };
+    let red = "CODERHELM_STEP 1 1";
+    let (RecordChange::Keep(first), _) = counted(None, cut(red), "fix") else {
+        panic!("kept")
+    };
+    let (RecordChange::Keep(same), _) = counted(Some(first.clone()), cut(""), "fix") else {
+        panic!("kept")
+    };
+    assert_eq!(same.finished, red);
+    let (RecordChange::Keep(newer), _) = counted(Some(first), cut(""), "newer fix") else {
+        panic!("kept")
+    };
+    assert_eq!(newer.finished, "");
+}
+
 /// A finished run says a failed step's output once.
 #[test]
 fn a_finished_run_says_a_failure_once() {
@@ -237,6 +310,8 @@ fn retry_starts_the_counts_again_and_keeps_the_fix() {
 fn the_check_step_and_the_round_use_both() {
     let step = include_str!("../implement.rs");
     assert!(step.contains("push_checks::after_own_step(sandbox)"));
+    assert!(step.contains("push_checks::red_stands(sandbox, &waiting.sandbox, &source)"));
+    assert_eq!(step.matches(".on = source.clone();").count(), 3);
     let round = include_str!("../resume.rs");
     assert!(round.contains("held.check_left(&head)"));
     assert!(round.contains("&held.retried()"));
