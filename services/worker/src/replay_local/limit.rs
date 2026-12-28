@@ -492,9 +492,9 @@ fn a_waiting_run_that_is_closed_or_taken_over_isnt_woken() {
 /// What the machine's fix was asked, and what the comments here ask for.
 const FIX_ASKS: &str = "Say it shorter.";
 const COMMENT_ASKS: &str = "Name the constant after the cart.";
-/// The kinds of a parked fix: two with work on their branch, and one that has
-/// only what it was asked.
-const FIXES: [&str; 3] = ["ci", "review", "security"];
+/// The kinds of a parked fix: two with a machine's work on their branch, one
+/// with the cloud's own, and one that has only what it was asked.
+const FIXES: [&str; 4] = ["ci", "review", "cloud", "security"];
 
 fn asks_for_a_name(r: &Replay, id: u64) -> common::messages::FeedbackMessage {
     let mut m = comment_on(r, id);
@@ -503,6 +503,32 @@ fn asks_for_a_name(r: &Replay, id: u64) -> common::messages::FeedbackMessage {
 }
 
 impl Replay {
+    fn wip(&self) -> String {
+        common::run_round::wip_branch(self.row()["branch"].as_str().unwrap())
+    }
+
+    /// A round of `kind` that the cloud began, with half of it saved on its
+    /// branch.
+    async fn the_cloud_saved_half(
+        &self,
+        kind: common::run_round::Kind,
+    ) -> common::run_round::Round {
+        let wip = self.wip();
+        let head = {
+            let mut g = self.git.lock().unwrap();
+            let branch = wip.strip_prefix("coderhelm-wip/").unwrap();
+            let head = g.refs[&format!("heads/{branch}")].clone();
+            g.refs.insert(format!("heads/{wip}"), head.clone());
+            g.coderhelm_writes(&wip, (PATH, HALF), "SHOP-42: half");
+            head
+        };
+        let now = chrono::Utc::now();
+        let mut round = common::run_round::Round::start(kind, 1, &head, FIX_ASKS, true, now);
+        round.wip_branch = wip;
+        crate::passes::round::record(&self.state, TEAM, &self.run, &round).await;
+        round
+    }
+
     /// A fix is parked on the run, which waits for the limit.
     async fn a_parked_fix(way: &str, calls: &FixedLimit) -> Replay {
         use common::run_round::{Kind, Round};
@@ -513,6 +539,13 @@ impl Replay {
                 let now = chrono::Utc::now();
                 let ask = Round::start(Kind::SecurityFix, 1, "", FIX_ASKS, true, now);
                 crate::passes::round::record(&r.state, TEAM, &r.run, &ask.parked(false)).await;
+                r
+            }
+            "cloud" => {
+                let r = Replay::first_round_landed().await;
+                r.has_a_pull_request().await;
+                let half = r.the_cloud_saved_half(Kind::CiFix).await;
+                crate::passes::round::record(&r.state, TEAM, &r.run, &half.parked(false)).await;
                 r
             }
             _ => {
@@ -548,9 +581,11 @@ impl Replay {
         self.the_work_is_kept(way);
     }
 
+    /// The fix's work is where its round goes on from, or landed.
     fn the_work_is_kept(&self, way: &str) {
+        let branch = self.row()["branch"].as_str().unwrap().to_string();
         let has = |b: &String| self.holds(b, PATH).as_deref() == Some(HALF);
-        let there = self.branches().iter().any(has);
+        let there = [branch, self.wip()].iter().any(has);
         assert!(there || way == "security", "{way}: {}", self.whole_story());
     }
 
@@ -601,6 +636,7 @@ fn a_parked_fix_goes_on_before_a_comment_kept_while_the_run_waits() {
             let from = r.aws.store.sent().len();
             r.the_limit_is_raised().await;
             let story = r.whole_story();
+            assert!(story.contains("waits for the token limit"), "{story}");
             assert!(reviews_sent(&r, from).is_empty(), "{way}: {story}");
             assert_eq!(r.rounds_sent(from), 1, "{way}: {story}");
             assert_eq!(r.looks_queued(from), 1, "{way}: {story}");
@@ -628,7 +664,140 @@ fn a_parked_fix_goes_on_before_a_comment_that_comes_after_the_wake() {
             let story = r.whole_story();
             assert_eq!(r.steps().len(), asked, "{way}: {story}");
             assert_eq!(r.looks_queued(from), 1, "{way}: {story}");
+            assert_eq!(r.rounds_sent(from), 0, "{way}: {story}");
+            assert!(story.contains("goes first"), "{way}: {story}");
             r.goes_on_with_the_fix_and_then_the_comment(way).await;
+        });
+    });
+}
+
+/// A person takes the run over before its parked fix goes on. The look at the
+/// checks that starts the fix is kept meanwhile, and so is a comment: once
+/// they give the run back the fix goes on, and the comment after it.
+#[test]
+fn a_parked_fix_goes_on_first_after_a_give_back() {
+    if !alone("limit::a_parked_fix_goes_on_first_after_a_give_back") {
+        return;
+    }
+    let calls = calls_ask();
+    each(FIXES, |way| {
+        let calls = calls.clone();
+        deep(move || async move {
+            let r = Replay::a_parked_fix(way, &calls).await;
+            refuses(&calls, false);
+            r.the_limit_is_raised().await;
+            let before = r.row()["local_state"].as_str().unwrap_or("").to_string();
+            let taken = [("local_state", text("taken_over"))];
+            r.tables().set_run(TEAM, &r.run, &taken).await.unwrap();
+            let from = r.aws.store.sent().len();
+            r.resumes().await;
+            r.delivers(asks_for_a_name(&r, 2)).await;
+            let story = r.whole_story();
+            assert_eq!(r.rounds_sent(from), 0, "{way}: {story}");
+            let back = [("local_state", text(&before))];
+            r.tables().set_run(TEAM, &r.run, &back).await.unwrap();
+            tick::run(&r.state, r.given()).await.unwrap();
+            let story = r.whole_story();
+            assert!(reviews_sent(&r, from).is_empty(), "{way}: {story}");
+            assert_eq!(r.rounds_sent(from), 1, "the fix goes on: {way}: {story}");
+            r.the_fix_is_kept(way);
+            r.goes_on_with_the_fix_and_then_the_comment(way).await;
+        });
+    });
+}
+
+/// The message that has a parked fix go on was lost: a look that finds the
+/// fix idle sends one, once, and none while a step of the run works.
+#[test]
+fn a_parked_fix_that_sits_idle_is_sent_on_once() {
+    if !alone("limit::a_parked_fix_that_sits_idle_is_sent_on_once") {
+        return;
+    }
+    let calls = calls_ask();
+    deep(move || async move {
+        use crate::passes::local_run::fix_route::release_waiting;
+        let r = Replay::a_parked_fix("cloud", &calls).await;
+        refuses(&calls, false);
+        r.the_limit_is_raised().await;
+        r.delivers(asks_for_a_name(&r, 2)).await;
+        let from = r.aws.store.sent().len();
+        release_waiting(&r.state, TEAM, &r.run).await.unwrap();
+        assert_eq!(r.rounds_sent(from), 0, "just woken: {}", r.whole_story());
+        let long_ago = ("updated_at", text("2026-01-01T00:00:00+00:00"));
+        let n = |v: i64| aws_sdk_dynamodb::types::AttributeValue::N(v.to_string());
+        let soon = n(chrono::Utc::now().timestamp() + 600);
+        for (busy, free) in [
+            (("status", text("running")), ("status", text("awaiting_ci"))),
+            (("writer_until", soon.clone()), ("writer_until", n(0))),
+            (("ci_poll_due", soon), ("ci_poll_due", n(0))),
+        ] {
+            let sets = [long_ago.clone(), busy];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            release_waiting(&r.state, TEAM, &r.run).await.unwrap();
+            assert_eq!(r.rounds_sent(from), 0, "{}", r.whole_story());
+            r.tables().set_run(TEAM, &r.run, &[free]).await.unwrap();
+        }
+        for _ in 0..2 {
+            release_waiting(&r.state, TEAM, &r.run).await.unwrap();
+            let story = r.whole_story();
+            assert_eq!(r.rounds_sent(from), 1, "{story}");
+            assert!(reviews_sent(&r, from).is_empty(), "{story}");
+        }
+    });
+}
+
+/// Another comment between two steps of a comment's round waits for that
+/// round. When nothing of the round is left but its work, it takes it up.
+#[test]
+fn another_comment_waits_for_a_comments_round_that_goes_on() {
+    if !alone("limit::another_comment_waits_for_a_comments_round_that_goes_on") {
+        return;
+    }
+    each(["queued", "kept", "gone"], |way| {
+        deep(move || async move {
+            use common::run_round::Kind;
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let cloud = [("local_follow_choice", text("cloud"))];
+            r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+            let mut first = r.the_cloud_saved_half(Kind::Feedback).await;
+            let mut next = comment_on(&r, 2);
+            next.round_attempt = 1;
+            // That step ended long ago.
+            let long_ago = "2026-01-01T00:00:00+00:00";
+            first.deadline_at = long_ago.into();
+            crate::passes::round::record(&r.state, TEAM, &r.run, &first).await;
+            let from = r.aws.store.sent().len();
+            match way {
+                "queued" => assert!(feedback::feedback_again(&r.state, &next, 5).await),
+                "kept" => {
+                    let again = WorkerMessage::Feedback(next.clone());
+                    let list = json!([{"ids": ["review:2"], "message": again}]);
+                    let list = [("local_follow_next", text(&list.to_string()))];
+                    r.tables().set_run(TEAM, &r.run, &list).await.unwrap();
+                }
+                _ => {}
+            }
+            let asked = r.steps().len();
+            r.delivers(asks_for_a_name(&r, 3)).await;
+            let story = r.whole_story();
+            r.the_work_is_kept(way);
+            if way == "gone" {
+                for words in [FIX_ASKS, COMMENT_ASKS] {
+                    assert!(r.a_model_read(asked, words), "{words}: {story}");
+                }
+                return;
+            }
+            assert!(!r.a_model_read(asked, COMMENT_ASKS), "{way}: {story}");
+            assert_eq!(reviews_sent(&r, from), [2], "{way}: {story}");
+            assert_eq!(r.looks_queued(from), 1, "{way}: {story}");
+            r.delivers(next).await;
+            r.the_work_is_kept(way);
+            let looked =
+                crate::passes::local_run::fix_route::release_waiting(&r.state, TEAM, &r.run).await;
+            looked.unwrap();
+            let story = r.whole_story();
+            assert_eq!(reviews_sent(&r, from), [2, 3], "{way}: {story}");
         });
     });
 }

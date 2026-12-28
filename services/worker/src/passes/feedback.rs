@@ -2410,6 +2410,7 @@ pub(super) async fn send_feedback_message(
     if state.config.feedback_queue_url.is_empty() {
         return false;
     }
+    still_comes(state, msg, delay as i64).await;
     let Ok(body) = serde_json::to_string(&WorkerMessage::Feedback(msg.clone())) else {
         return false;
     };
@@ -2466,6 +2467,41 @@ pub(crate) async fn requeue_after_model_error(state: &WorkerState, msg: &Feedbac
     sent
 }
 
+/// The next step of a comment's round is queued and comes in `delay` seconds:
+/// another comment doesn't take the round for one that nobody works on
+/// (`local_run::fix_route::after_the_fix`).
+async fn still_comes(state: &WorkerState, msg: &FeedbackMessage, delay: i64) {
+    use aws_sdk_dynamodb::types::AttributeValue::S;
+    if msg.round_attempt == 0 {
+        return;
+    }
+    let due = chrono::Utc::now() + chrono::Duration::seconds(delay);
+    let noted = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", S(msg.team_id.clone()))
+        .key("run_id", S(msg.run_id.clone()))
+        .update_expression("SET #round.deadline_at = :due")
+        .condition_expression("#round.#kind = :comment AND #round.deadline_at < :due")
+        .expression_attribute_names("#round", common::run_round::FIELD)
+        .expression_attribute_names("#kind", "kind")
+        .expression_attribute_values(":due", S(due.to_rfc3339()))
+        .expression_attribute_values(
+            ":comment",
+            S(common::run_round::Kind::Feedback.as_str().to_string()),
+        )
+        .send()
+        .await;
+    match noted {
+        Ok(_) => {}
+        Err(e) if common::run_fail::is_condition_failed(&e) => {}
+        Err(e) => {
+            warn!(run_id = %msg.run_id, error = %e, "The round's next step wasn't noted on the run")
+        }
+    }
+}
+
 /// Re-enqueue a feedback message to the feedback queue with an SQS delay, so a
 /// feedback that lost the per-run writer-slot race retries once the holder
 /// releases the slot — instead of failing the run or dropping the review.
@@ -2487,6 +2523,7 @@ async fn send_delayed_feedback(
         info!(run_id = %msg.run_id, "Run cancelled — not deferring feedback");
         return true;
     }
+    still_comes(state, msg, delay_seconds.into()).await;
     // Serialize back to the tagged wire form ({"type":"feedback", ...}) the worker
     // consumes. to_value on &FeedbackMessage avoids needing the struct to be Clone.
     let mut body = match serde_json::to_value(msg) {
