@@ -616,8 +616,11 @@ async fn try_auto_continue(
     if state.config.ticket_queue_url.is_empty() {
         return Handoff::Stopped("no queue to continue on".into());
     }
-    if let Some(reason) = over_limit(state, &msg.team_id, run_id).await {
-        return Handoff::Stopped(reason);
+    // A run that comes to the cloud waits for the limit at its step's start.
+    if step != run_guard::NextStep::Moved {
+        if let Some(reason) = over_limit(state, &msg.team_id, run_id).await {
+            return Handoff::Stopped(reason);
+        }
     }
     if !steps::under_ceiling(msg.continuation) {
         return Handoff::Stopped(format!(
@@ -2784,12 +2787,16 @@ async fn run_passes(
     // progress change the approach: the plan in hand is built as it stands,
     // its open gaps going to the pull request as assumptions
     // (`steps::settle_plan_stall`); only a run with no plan at all stops.
+    // A step that only waits for the token limit is no planning step without
+    // progress.
+    let limited = over_limit(state, &msg.team_id, run_id).await;
     let plan_resume = if msg.same_run() {
         let st = steps::load(state, &msg.team_id, run_id).await;
         let mut resume = st.planning();
         let step = steps::step_number(msg.continuation);
         if let Some(ps) = resume
             .as_mut()
+            .filter(|_| limited.is_none())
             .filter(|p| msg.continuation > 0 && st.mark_step != step && !p.checked)
         {
             let stalled = steps::plan_stalled_after(st.mark.as_deref(), ps, st.stalled);
@@ -2891,7 +2898,7 @@ async fn run_passes(
     // (its continuation kept), and it goes on by itself when the month
     // turns or the limit is raised (`token_room`). The ending is written
     // here, once: nothing is returned for the error path to end again.
-    if let Some(reason) = over_limit(state, &msg.team_id, run_id).await {
+    if let Some(reason) = limited {
         info!(run_id, team_id = %msg.team_id, %reason, "Run paused: the token limit is reached");
         let duration = start.elapsed().as_secs();
         let _ = end_at_usage_limit(state, msg, run_id, &reason, usage, duration).await;

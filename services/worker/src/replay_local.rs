@@ -27,6 +27,8 @@ use crate::passes::local_run::plan_here::{after_round, Draft, BEFORE_PLANNING};
 use crate::replay_git::Git;
 use crate::WorkerState;
 
+mod limit;
+
 pub(crate) const TEAM: &str = "TEAM#fernway";
 pub(crate) const ANA: &str = "USER#ana";
 
@@ -2656,59 +2658,6 @@ fn a_run_given_back_waits_for_the_plan_and_counts_once() {
         assert_eq!(r.runs_counted(), json!(2), "{}", r.whole_story());
         let text = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
         assert_eq!(text.as_deref(), Some(NOTED), "{}", r.whole_story());
-    });
-}
-
-/// Given back while the team's tokens are used up: the run is the cloud's
-/// again, so no model is asked, it says why, and the person's work stays on
-/// its branch. Once there is room, the same message goes on from there.
-#[test]
-fn a_run_given_back_at_the_token_limit_spends_nothing() {
-    use crate::passes::local_run::tick;
-    deep(|| async {
-        let mut r = Replay::new().await;
-        let branch = r.persons_own_given_back().await;
-        let limit = |r: &Replay, max: u64| {
-            let row = [
-                ("pk", json!(TEAM)),
-                ("sk", json!(common::token_limits::SETTINGS_SK)),
-                (common::token_limits::MAX_NEW_TOKENS, json!(max)),
-            ];
-            r.aws.store.put("settings", &row);
-        };
-        limit(&r, 1000);
-        let month = chrono::Utc::now().format("%Y-%m").to_string();
-        r.aws.store.put(
-            "analytics",
-            &[
-                ("team_id", json!(TEAM)),
-                ("period", json!(month)),
-                ("total_tokens_in", json!(5000)),
-            ],
-        );
-        let (asked, jobs) = (r.steps().len(), r.sandbox_jobs());
-        // The message comes again until the run goes on.
-        let e = tick::run(&r.state, r.given()).await.unwrap_err();
-        assert!(e.to_string().contains("limit exceeded"), "{e}");
-        r.go_on().await;
-        assert_eq!(r.steps().len(), asked, "{}", r.whole_story());
-        assert_eq!(r.sandbox_jobs(), jobs, "{}", r.whole_story());
-        let story = r.whole_story();
-        assert!(story.contains("It tries again by itself"), "{story}");
-        let kept = |r: &Replay| r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
-        assert_eq!(kept(&r).as_deref(), Some(NOTED), "{story}");
-        assert_eq!(r.row()["local_given_branch"], json!(branch), "{story}");
-
-        limit(&r, 1_000_000);
-        // As when the last try is long over.
-        let over = aws_sdk_dynamodb::types::AttributeValue::N("0".into());
-        let sets = [(common::local_runs::given::START_AT, over)];
-        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
-        tick::run(&r.state, r.given()).await.unwrap();
-        let next = r.next();
-        r.step(next).await;
-        assert!(r.steps().len() > asked, "{}", r.whole_story());
-        assert_eq!(kept(&r).as_deref(), Some(NOTED), "{}", r.whole_story());
     });
 }
 

@@ -1125,16 +1125,7 @@ pub(crate) async fn hold(
             return comes_again(state, again, 60).await;
         }
     };
-    let ids = match again {
-        WorkerMessage::Feedback(m) => {
-            let comments: Vec<u64> = m.comments.iter().filter_map(|c| c.comment_id).collect();
-            follow::trigger_ids(m.review_id, &comments, &[], "")
-        }
-        // One look at the checks is enough, however often it was asked for.
-        WorkerMessage::Resume(_) => vec!["resume".to_string()],
-        _ => Vec::new(),
-    };
-    match keep_next(state, team, run_id, &ids, again, None).await {
+    match keep_for_later(state, team, run_id, again).await {
         Ok(new) => {
             info!(
                 run_id,
@@ -1167,6 +1158,26 @@ pub(crate) async fn hold(
         }
     }
     Ok(true)
+}
+
+/// Keeps `again` on the run until [`release_waiting`] sends it. Whether it is
+/// new.
+pub(crate) async fn keep_for_later(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    again: &WorkerMessage,
+) -> Result<bool, String> {
+    let ids = match again {
+        WorkerMessage::Feedback(m) => {
+            let comments: Vec<u64> = m.comments.iter().filter_map(|c| c.comment_id).collect();
+            follow::trigger_ids(m.review_id, &comments, &[], "")
+        }
+        // One look at the checks is enough, however often it was asked for.
+        WorkerMessage::Resume(_) => vec!["resume".to_string()],
+        _ => Vec::new(),
+    };
+    keep_next(state, team, run_id, &ids, again, None).await
 }
 
 /// [`hold`] where a round is routed. A message nobody could keep comes again
@@ -1518,6 +1529,18 @@ pub(crate) async fn release_waiting(
     // It comes when they give the run back.
     if with_person(&rec) {
         return Ok(());
+    }
+    // Or when the team's token limit allows it: the limit's wake looks here
+    // again, and the run it woke may not have begun yet.
+    match crate::passes::token_room::waits(state, team, run_id).await? {
+        Some(true) => {
+            return match look_again(state, team, run_id, rec.round, LOOK_SECS).await {
+                true => Ok(()),
+                false => Err("the next look couldn't be queued".into()),
+            }
+        }
+        Some(false) => return Ok(()),
+        None => {}
     }
     // Or when the finished work has landed: whoever lands it looks here.
     if let Some(m) = rec.landing.as_ref().filter(|_| landing::on_its_way(&rec)) {

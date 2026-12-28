@@ -31,6 +31,7 @@ pub async fn run(
 
     // While a person has the run, nothing here touches its branch or its
     // pull request: the whole message waits until the run goes on.
+    let asked = msg.clone();
     let again = crate::models::WorkerMessage::Feedback(msg.clone());
     if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await? {
         return Ok(());
@@ -1126,7 +1127,7 @@ Rules:
     // A fresh round may run on the assignee's machine
     // (`local_run::fix_route`); while a machine works on this run's round,
     // the feedback waits its turn.
-    let mut sent = String::new();
+    let mut from_machine = None;
     if msg.round_attempt == 0 && prior.is_none() && held_work.is_none() {
         let kind = if ci_only {
             common::local_runs::api::run::RoundKind::CiFix
@@ -1149,14 +1150,7 @@ Rules:
         .await
         {
             super::local_run::fix_route::Routed::Cloud => {
-                // What a machine sent of this round before.
-                sent = super::local_run::sent_work::for_round(
-                    state,
-                    (&msg.team_id, &msg.run_id),
-                    &crate::models::WorkerMessage::Feedback(msg.clone()),
-                    (kind, &formatted),
-                )
-                .await;
+                from_machine = Some(kind);
             }
             super::local_run::fix_route::Routed::Local => return Ok(()),
             // A round works on the machine now: this feedback waits for the
@@ -1165,6 +1159,24 @@ Rules:
             super::local_run::fix_route::Routed::Busy => return Ok(()),
         }
     }
+    // The cloud's from here on: while the team's token limit holds, it waits
+    // with the run, before anything of it began.
+    if held_by_the_limit(state, &asked).await {
+        return Ok(());
+    }
+    // What a machine sent of this round before.
+    let sent = match from_machine {
+        Some(kind) => {
+            super::local_run::sent_work::for_round(
+                state,
+                (&msg.team_id, &msg.run_id),
+                &crate::models::WorkerMessage::Feedback(msg.clone()),
+                (kind, &formatted),
+            )
+            .await
+        }
+        None => String::new(),
+    };
     // The round writes its checkpoints to its own WIP branch; the pull
     // request gets one commit when the round is done.
     let round_pr = super::round::Pr {
@@ -2399,6 +2411,31 @@ pub(super) async fn send_feedback_message(
         .await
         .map_err(|e| warn!(run_id = %msg.run_id, error = %e, "Could not send the feedback on"))
         .is_ok()
+}
+
+/// Whether the team's token limit holds the cloud's round for `asked`: the
+/// limit is reached, or the run already waits for it. It is kept then.
+async fn held_by_the_limit(state: &WorkerState, asked: &FeedbackMessage) -> bool {
+    use super::token_room;
+    let (team, run_id) = (asked.team_id.as_str(), asked.run_id.as_str());
+    let why = super::over_limit(state, team, run_id).await;
+    let waits = matches!(token_room::waits(state, team, run_id).await, Ok(Some(_)));
+    (why.is_some() || waits) && token_room::comment_waits(state, asked, why.as_deref(), None).await
+}
+
+/// The token limit refused a model call of feedback that began at `begun`:
+/// what was asked for waits with the run, and comes again once the limit
+/// allows it. False for any other error.
+pub(crate) async fn wait_for_limit(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    e: &(dyn std::error::Error + 'static),
+    begun: &str,
+) -> bool {
+    match super::resume::limit_refused(e) {
+        Some(why) => super::token_room::comment_waits(state, msg, Some(&why), Some(begun)).await,
+        None => false,
+    }
 }
 
 /// Sends feedback again after a transient model error, per

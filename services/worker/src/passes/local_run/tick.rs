@@ -962,7 +962,7 @@ async fn next_step(state: &WorkerState, t: &Tables, mv: &Moving<'_>) -> Result<(
         &ticket,
         run_id,
         &why,
-        crate::passes::run_guard::NextStep::Owed,
+        crate::passes::run_guard::NextStep::Moved,
         5,
     )
     .await

@@ -27,7 +27,7 @@ use common::usage::UsageTotals;
 use tracing::{info, warn};
 
 use super::{add_progress_note, attr_s};
-use crate::models::{TicketMessage, TicketSource, TokenUsage, WorkerMessage};
+use crate::models::{FeedbackMessage, TicketMessage, TicketSource, TokenUsage, WorkerMessage};
 use crate::WorkerState;
 
 type Item = HashMap<String, AttributeValue>;
@@ -78,6 +78,112 @@ pub fn pause_of(item: &Item) -> Option<Pause> {
 /// A wait on the hosted plan or a model key is the plan's (`plan_wake`).
 pub fn is_token_wait(item: &Item) -> bool {
     tr::waits_on_limit(item) && !pause_of(item).is_some_and(|p| p.billing_wait())
+}
+
+/// Whether the run waits on the token limit now, and then whether it was woken
+/// a moment ago (its next step is on its way).
+pub(crate) async fn waits(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Result<Option<bool>, String> {
+    let item = run_item(state, team_id, run_id).await?;
+    if !is_token_wait(&item) {
+        return Ok(None);
+    }
+    let since = chrono::Utc::now() - chrono::Duration::minutes(tr::CLAIM_STALE_MINS);
+    let woken = chrono::DateTime::parse_from_rfc3339(s(&item, tr::FIELD_WOKEN_AT));
+    Ok(Some(woken.is_ok_and(|at| at >= since)))
+}
+
+async fn run_item(state: &WorkerState, team_id: &str, run_id: &str) -> Result<Item, String> {
+    let read = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .consistent_read(true)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .send()
+        .await
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+    Ok(read.item.unwrap_or_default())
+}
+
+/// The token limit doesn't allow what `msg` asks for on an open pull request
+/// (`why`: the refusal, or `None` when the run already waits for the limit).
+/// The message is kept on the run, which waits on the limit like any other,
+/// and the wake sends it. `begun`: when this step began, for a round that got
+/// as far as its work branch: it goes on from there. False when nothing waits
+/// here (a pull request that isn't a run's, a run that is over).
+pub async fn comment_waits(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    why: Option<&str>,
+    begun: Option<&str>,
+) -> bool {
+    if crate::clients::kept::current().is_some() {
+        return false;
+    }
+    let (team_id, run_id) = (msg.team_id.as_str(), msg.run_id.as_str());
+    let item = match run_item(state, team_id, run_id).await {
+        Ok(item) => item,
+        Err(e) => {
+            warn!(run_id, error = %e, "The run wasn't read; what was asked for comes again");
+            return super::feedback::feedback_again(state, msg, 300).await;
+        }
+    };
+    if s(&item, "run_id").is_empty() || common::run_status::ended_by_person(s(&item, "status")) {
+        return false;
+    }
+    let mut kept = msg.clone();
+    let round = common::run_round::Round::from_item(&item).filter(|r| {
+        r.kind == common::run_round::Kind::Feedback
+            && begun.is_some_and(|at| r.started_at.as_str() >= at)
+    });
+    if let Some(r) = round {
+        // Its work so far is on its branch: the next step goes on from it.
+        kept.round_attempt = r.attempt.max(1);
+    }
+    let again = WorkerMessage::Feedback(kept);
+    use super::local_run::fix_route;
+    if let Err(e) = fix_route::keep_for_later(state, team_id, run_id, &again).await {
+        warn!(run_id, error = %e, "What was asked for wasn't kept; it comes again");
+        return super::feedback::feedback_again(state, msg, 300).await;
+    }
+    use common::run_status::{PENDING, QUEUED, RUNNING};
+    if [PENDING, QUEUED, RUNNING].contains(&s(&item, "status")) {
+        // A step of the run works: it meets the limit itself, and what was
+        // asked for is looked at after it.
+        let round = n(&item, "local_round") as u32;
+        fix_route::look_soon(state, team_id, run_id, round).await;
+        return true;
+    }
+    if is_token_wait(&item) {
+        // It waits already, and the page says so. The limit may allow it by
+        // now: then the run goes on at once.
+        wake_team(state, team_id, &[&item]).await;
+        return true;
+    }
+    let ticket = TicketMessage {
+        team_id: team_id.to_string(),
+        installation_id: msg.installation_id,
+        source: TicketSource::parse(s(&item, "ticket_source")),
+        ticket_id: s(&item, "ticket_id").to_string(),
+        title: s(&item, "title").to_string(),
+        body: s(&item, "ticket_body").to_string(),
+        repo_owner: msg.repo_owner.clone(),
+        repo_name: msg.repo_name.clone(),
+        issue_number: n(&item, "issue_number"),
+        ..Default::default()
+    };
+    let none = TokenUsage::default();
+    let why = why.unwrap_or_default();
+    let spent = n(&item, "duration_s");
+    if let Err(e) = super::end_at_usage_limit(state, &ticket, run_id, why, &none, spent).await {
+        warn!(run_id, error = %e, "The run wasn't set to wait for the token limit");
+    }
+    true
 }
 
 /// One run's record as the estimate reads it.
@@ -234,7 +340,8 @@ pub async fn resume_in_place(state: &WorkerState, item: &Item, what: &str) -> bo
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
-        .update_expression("SET #w = :now")
+        // Its wait is over: how long it was says nothing about its checks.
+        .update_expression("SET #w = :now, updated_at = :now")
         .condition_expression(format!(
             "#s = :waiting AND (attribute_not_exists(#w) OR #w < :stale) AND {}",
             common::local_runs::store::NOT_TAKEN
@@ -251,6 +358,8 @@ pub async fn resume_in_place(state: &WorkerState, item: &Item, what: &str) -> bo
     if !claimed {
         return false;
     }
+    let round = n(item, "local_round") as u32;
+    let mut delay = 0;
     let body = match resend {
         super::recover::Resend::Ticket(t) => serde_json::to_string(&WorkerMessage::Ticket(*t)).ok(),
         super::recover::Resend::Resume { .. } => {
@@ -278,6 +387,12 @@ pub async fn resume_in_place(state: &WorkerState, item: &Item, what: &str) -> bo
                 .expression_attribute_values(":waiting", attr_s(common::run_wake::WAITING))
                 .send()
                 .await;
+            // What people asked for meanwhile goes first; the look at the
+            // checks comes after it.
+            if something_waits(state, team_id, run_id).await {
+                super::local_run::fix_route::release_or_later(state, team_id, run_id, round).await;
+                delay = 60;
+            }
             Some(
                 serde_json::json!({
                     "type": "resume",
@@ -297,10 +412,15 @@ pub async fn resume_in_place(state: &WorkerState, item: &Item, what: &str) -> bo
         .send_message()
         .queue_url(&state.config.ticket_queue_url)
         .message_body(body)
+        .delay_seconds(delay)
         .send()
         .await
     {
         Ok(_) => {
+            // What waits while it has no pull request comes after its step.
+            if delay == 0 {
+                super::local_run::fix_route::release_or_later(state, team_id, run_id, round).await;
+            }
             add_progress_note(state, team_id, run_id, &tr::resumed_note(what)).await;
             info!(
                 run_id,
@@ -312,6 +432,16 @@ pub async fn resume_in_place(state: &WorkerState, item: &Item, what: &str) -> bo
             warn!(run_id, error = %e, "Could not send the paused run on; the next wake tries again");
             false
         }
+    }
+}
+
+/// Whether something people asked for waits on the run. One that can't be
+/// read may have it: the look at the checks comes a minute later then.
+async fn something_waits(state: &WorkerState, team_id: &str, run_id: &str) -> bool {
+    use super::local_run::{fix_route::NEXT_FIELD, land};
+    match land::read_text(state, team_id, run_id, NEXT_FIELD).await {
+        Ok(text) => !text.is_empty(),
+        Err(_) => true,
     }
 }
 

@@ -343,7 +343,7 @@ async fn cloud_reads_first(
         &next,
         run_id,
         &note,
-        crate::passes::run_guard::NextStep::Owed,
+        crate::passes::run_guard::NextStep::Moved,
         0,
     )
     .await
@@ -971,8 +971,8 @@ async fn go_on(
     run_id: &str,
     note: &str,
 ) -> Result<(), String> {
-    let owed = crate::passes::run_guard::NextStep::Owed;
-    match crate::passes::send_next_step(state, ticket, run_id, note, owed, 5).await {
+    let moved = crate::passes::run_guard::NextStep::Moved;
+    match crate::passes::send_next_step(state, ticket, run_id, note, moved, 5).await {
         crate::passes::Handoff::Continued => Ok(()),
         crate::passes::Handoff::Stopped(reason) => {
             warn!(run_id, reason = %reason, "Local runs: the run couldn't go on after its plan");
