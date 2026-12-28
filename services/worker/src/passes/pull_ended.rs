@@ -4,9 +4,9 @@
 //! still wait on its checks after that: the event was lost, or a step wrote
 //! its own status over it. A late check result then started fix rounds on a
 //! branch that was gone, and the run ended failed though the work had
-//! shipped. Before a round starts, the pull request itself is asked, and a
-//! run whose pull request is over ends as that. A read that fails says
-//! nothing: it is never taken for a merge.
+//! shipped. Before a round starts, the pull request itself is asked: a
+//! merged one ends its run, and a closed one gets no round for as long as it
+//! is closed. A read that fails says nothing: it is never taken for a merge.
 
 use std::collections::HashMap;
 
@@ -15,7 +15,6 @@ use common::messages::ResumeMessage;
 use common::pr_outcome::{outcome, Outcome};
 use common::run_ending::{self as re, EndWrite};
 use common::run_status as st;
-use serde_json::Value;
 use tracing::{info, warn};
 
 use super::attr_s;
@@ -27,26 +26,26 @@ use crate::WorkerState;
 pub(crate) enum Pull {
     /// Open, or the record names none: the run goes on.
     Open,
-    /// Merged or closed: the run is over, and nothing more starts on it.
+    /// Merged: the run is over, and nothing more starts on it.
     Ended,
+    /// Closed without a merge, and nothing else is open for its branch. No
+    /// round starts, and the run keeps its status and its events: the pull
+    /// request can be opened again, and its checks are the run's work then.
+    Closed,
+    /// Merged, and the run's record couldn't be written: look again soon.
+    Later,
     /// GitHub didn't say.
     Unread,
 }
 
-/// The status a pull request that is over ends its run with; `None` while
-/// it is open.
-pub(crate) fn ends_as(pr: &Value) -> Option<&'static str> {
-    match outcome(pr) {
-        Outcome::Merged { .. } => Some(st::MERGED),
-        Outcome::Closed { .. } => Some(st::CLOSED),
-        Outcome::Open => None,
-    }
-}
+/// Seconds until a run whose pull request is closed looks at it again.
+pub(crate) const CLOSED_LOOK_SECS: i32 = 900;
+/// Seconds until a merge that couldn't be recorded is tried again.
+pub(crate) const RETRY_SECS: i32 = 120;
 
-/// Reads the run's pull request and, when it is over, ends the run as that:
-/// merged, or closed by whoever closed it. The outcome fields analytics read
-/// are left to the webhook or its daily backfill (`pr_outcomes`), which also
-/// scores the pull request.
+/// Reads the run's pull request and, when it merged, ends the run as that.
+/// The outcome fields analytics read are left to the webhook or its daily
+/// backfill (`pr_outcomes`), which also scores the pull request.
 pub(crate) async fn settle(
     state: &WorkerState,
     msg: &ResumeMessage,
@@ -77,35 +76,24 @@ pub(crate) async fn settle(
             return Pull::Unread;
         }
     };
-    let Some(status) = ends_as(&pr) else {
-        return Pull::Open;
-    };
+    match outcome(&pr) {
+        Outcome::Open => return Pull::Open,
+        Outcome::Closed { .. } => {
+            // Another pull request may have taken the branch over.
+            let branch = text("branch").unwrap_or_default();
+            return match github.find_open_pr_for_branch(owner, name, &branch).await {
+                Ok(None) => Pull::Closed,
+                Ok(Some(_)) => Pull::Open,
+                Err(_) => Pull::Unread,
+            };
+        }
+        Outcome::Merged { .. } => {}
+    }
     let url = text("pr_url")
         .filter(|u| !u.is_empty())
         .unwrap_or_else(|| re::pr_url(owner, name, number));
     let now = chrono::Utc::now().to_rfc3339();
-    let mut closed: Option<(String, String)> = None;
-    let end = if status == st::MERGED {
-        re::delivered(st::MERGED, number, &url)
-    } else {
-        // Another pull request may have taken the branch over.
-        let branch = text("branch").unwrap_or_default();
-        match github.find_open_pr_for_branch(owner, name, &branch).await {
-            Ok(None) => {}
-            Ok(Some(_)) => return Pull::Open,
-            Err(_) => return Pull::Unread,
-        }
-        let who = github
-            .get_pr_closed_by(owner, name, number)
-            .await
-            .unwrap_or_else(|| "someone on GitHub".into());
-        let why = format!("pull request #{number} was closed without merging");
-        closed = Some((who.clone(), why.clone()));
-        re::RunEnd::Stopped(re::Stopped {
-            reason: re::Stop::ClosedBy { who, why },
-            tried: Default::default(),
-        })
-    };
+    let end = re::delivered(st::MERGED, number, &url);
     let write = state
         .dynamo
         .update_item()
@@ -132,59 +120,15 @@ pub(crate) async fn settle(
         Err(e) if common::run_fail::is_condition_failed(&e) => return Pull::Ended,
         Err(e) => {
             warn!(run_id = %msg.run_id, error = %e, "Could not end the run with its pull request");
-            return Pull::Ended;
+            return Pull::Later;
         }
     }
-    // Who closed it and why, as a close from the dashboard keeps them.
-    if let Some((who, why)) = closed {
-        let kept = state
-            .dynamo
-            .update_item()
-            .table_name(&state.config.runs_table_name)
-            .key("team_id", attr_s(&msg.team_id))
-            .key("run_id", attr_s(&msg.run_id))
-            .update_expression(
-                "SET closed_at = :t, closed_by = :by, closed_by_name = :by, closed_from = :was, \
-                 close_reason = :why",
-            )
-            .condition_expression("#s = :closed")
-            .expression_attribute_names("#s", "status")
-            .expression_attribute_values(":closed", attr_s(st::CLOSED))
-            .expression_attribute_values(":was", attr_s(st::AWAITING_CI))
-            .expression_attribute_values(":t", attr_s(&now))
-            .expression_attribute_values(":by", attr_s(&who))
-            .expression_attribute_values(":why", attr_s(&why))
-            .send()
-            .await;
-        if let Err(e) = kept {
-            warn!(run_id = %msg.run_id, error = %e, "Could not keep who closed the pull request");
-        }
-    }
-    info!(run_id = %msg.run_id, status, number, "The run's pull request is over: the run ends with it, no fix round starts");
+    info!(run_id = %msg.run_id, number, "The run's pull request merged: the run ends with it, no fix round starts");
     if let Some(ticket) = text("ticket_id").filter(|t| !t.is_empty()) {
         super::release_ticket_lock(state, &msg.team_id, &ticket).await;
     }
-    super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, status).await;
-    if status == st::MERGED {
-        // Its deploy is followed as after the webhook.
-        super::pr_watch::after_pr_closed(state, &msg.team_id, &msg.run_id).await;
-    }
+    super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, st::MERGED).await;
+    // Its deploy is followed as after the webhook.
+    super::pr_watch::after_pr_closed(state, &msg.team_id, &msg.run_id).await;
     Pull::Ended
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn a_pull_request_ends_its_run_only_when_it_is_over() {
-        let open = json!({"state": "open", "merged_at": null});
-        assert_eq!(ends_as(&open), None);
-        let merged = json!({"state": "closed", "merged_at": "2030-01-02T00:00:00Z"});
-        assert_eq!(ends_as(&merged), Some(st::MERGED));
-        let closed = json!({"state": "closed", "merged_at": null});
-        assert_eq!(ends_as(&closed), Some(st::CLOSED));
-        assert_eq!(ends_as(&json!({"message": "Not Found"})), None);
-    }
 }

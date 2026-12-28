@@ -1,5 +1,5 @@
 //! zz. A person merged a pull request while its run's last step still
-//! worked. The merge was written on the run, and a minute later the step
+//! worked. The merge was written on the run, and then the step
 //! wrote "waiting for CI" over it. A late check result of the branch then
 //! resumed the run: the branch was gone, so neither its head nor its checks
 //! could be read, fix rounds started from the event alone, and the run ended
@@ -9,8 +9,9 @@
 //! - a step writes no working, waiting or done status over a merge, unless
 //!   the run has another pull request or a repository of its plan to finish;
 //! - before a fix round starts, the pull request itself is asked: a merged
-//!   one ends its run as merged, a closed one as closed, and a read that
-//!   fails is never taken for a merge;
+//!   one ends its run as merged, a closed one gets no round until it is open
+//!   again and leaves the run's status alone, and a read that fails is never
+//!   taken for a merge;
 //! - an open pull request's failure still gets its fix rounds
 //!   (`zz_b_retry_puts_the_fix_back` replays a whole one);
 //! - a run already marked failed that way becomes merged at the next sweep.
@@ -22,6 +23,7 @@ use common::run_status as st;
 use serde_json::{json, Value};
 
 use crate::passes::{pr_watch, pull_ended, resume, run_guard};
+use crate::replay_git::Git;
 use crate::replay_local::{self, deep};
 use crate::WorkerState;
 
@@ -54,12 +56,6 @@ async fn shop(repo: &'static str, pull: (u16, Value), status: &str) -> Shop {
         }
         if path == format!("/repos/fernway/{repo}/pulls") {
             return (200, json!([]));
-        }
-        if path == format!("/repos/fernway/{repo}/issues/4") {
-            return (
-                200,
-                json!({"number": 4, "closed_by": {"login": "bo-lindqvist"}}),
-            );
         }
         (404, json!({"message": "Not Found"}))
     }))
@@ -255,17 +251,90 @@ fn a_parked_round_of_a_merged_pull_request_is_dropped() {
 }
 
 #[test]
-fn a_closed_pull_request_ends_its_run_as_closed() {
+fn a_closed_pull_request_gets_no_round_until_it_is_open_again() {
     deep(|| async {
-        let closed = json!({"number": 4, "state": "closed", "merged": false, "merged_at": null,
-            "head": {"ref": BRANCH, "sha": "a1"}, "base": {"ref": "main", "sha": "b1"}});
-        let s = shop("shop-d", (200, closed), st::AWAITING_CI).await;
+        let mut git = Git::named("shop-d");
+        git.coderhelm_writes(
+            BRANCH,
+            ("src/wishlist.ts", "export const limit = 60;\n"),
+            "SHOP-52: Wishlist",
+        );
+        git.pull = Some(crate::replay_git::Pull {
+            title: "Wishlist".into(),
+            body: String::new(),
+            branch: BRANCH.into(),
+            draft: false,
+            merged: false,
+        });
+        git.ci = Some("failure");
+        let git = Arc::new(Mutex::new(git));
+        let closed = Arc::new(Mutex::new(true));
+        let (repo, shut) = (git.clone(), closed.clone());
+        let mut s = shop(
+            "shop-d",
+            (404, json!({"message": "Not Found"})),
+            st::AWAITING_CI,
+        )
+        .await;
+        let http = replay_local::github(Arc::new(move |method, path, sent| {
+            let (status, mut said) = repo.lock().unwrap().answer(method, path, sent);
+            let shut = *shut.lock().unwrap();
+            let p = path.split('?').next().unwrap_or(path);
+            if shut && method == "GET" && p == "/repos/fernway/shop-d/pulls" {
+                said = json!([]);
+            }
+            if shut && method == "GET" && p == "/repos/fernway/shop-d/pulls/1" {
+                said["state"] = json!("closed");
+            }
+            (status, said)
+        }))
+        .await;
+        s.state =
+            crate::fake_aws_state::state_with(&s.aws.url, http, &replay_local::self_signed().0);
+        let key = "replay-shop-d";
+        replay_local::serve_model(key, Arc::new(|_: &Value| replay_local::streamed("{}"))).await;
+        s.aws.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("SETTINGS#MODEL_PROVIDER")),
+                ("api_key", json!(key)),
+            ],
+        );
+        // Work a person's machine wrote: its round is parked for a step of
+        // its own, so the test sees it start and no more.
+        s.set(&[
+            ("pr_number", json!(1)),
+            ("pr_url", json!("https://github.com/fernway/shop-d/pull/1")),
+            ("local_written_by", json!("Bo Lindqvist")),
+        ]);
+
         s.a_check_fails_late().await;
         let row = s.row();
-        assert_eq!(row["status"], json!(st::CLOSED), "{row:#}");
-        assert_eq!(row["closed_by"], json!("bo-lindqvist"));
-        assert_eq!(s.resumes(), 0);
+        assert_eq!(row["status"], json!(st::AWAITING_CI), "{row:#}");
+        assert!(row["error_message"].is_null(), "{row:#}");
+        assert!(row[common::run_round::FIELD].is_null(), "{row:#}");
+
+        *closed.lock().unwrap() = false;
+        s.a_check_fails_late().await;
+        let row = s.row();
+        assert!(!row[common::run_round::FIELD].is_null(), "{row:#}");
+        assert_eq!(row["status"], json!(st::AWAITING_CI), "{row:#}");
     });
+}
+
+/// A merge that couldn't be written on the run is tried again.
+#[test]
+fn a_merge_the_record_did_not_take_is_looked_at_again() {
+    let src = include_str!("../pull_ended.rs");
+    let refused = src
+        .find("is_condition_failed(&e) => return Pull::Ended")
+        .unwrap();
+    assert!(src[refused..].contains("return Pull::Later;"));
+    let resume = include_str!("../resume.rs");
+    assert!(resume.contains("send_delayed_resume(state, msg, RETRY_SECS).await;"));
+    let feedback = include_str!("../feedback.rs");
+    assert!(feedback.contains("if !ended && !state.config.ci_fix_queue_url.is_empty()"));
 }
 
 #[test]

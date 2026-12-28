@@ -58,7 +58,8 @@ fn check(name: &str, status: &str, conclusion: Option<&str>) -> Value {
     json!({"name": name, "status": status, "conclusion": conclusion, "started_at": time("10:00:05")})
 }
 fn wf_run(status: &str, created: &str) -> Value {
-    json!({"path": PATH, "event": "pull_request", "status": status, "created_at": time(created)})
+    let ended = (status == "completed").then_some("success");
+    json!({"path": PATH, "event": "pull_request", "status": status, "conclusion": ended, "created_at": time(created)})
 }
 
 /// The head's preview as a look at `now` reads it (`preview::advance`, its

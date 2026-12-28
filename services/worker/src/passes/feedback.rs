@@ -5092,9 +5092,10 @@ async fn finish_branch_update(
         )
         .expression_attribute_values(":t", A::S(now))
         .send()
-        .await
-        .is_ok();
-    if waits && !state.config.ci_fix_queue_url.is_empty() {
+        .await;
+    // Only a run that really ended has nothing left to look at.
+    let ended = waits.is_err_and(|e| common::run_fail::is_condition_failed(&e));
+    if !ended && !state.config.ci_fix_queue_url.is_empty() {
         let resume = serde_json::json!({
             "type": "resume",
             "team_id": msg.team_id,

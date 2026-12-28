@@ -348,7 +348,9 @@ fn put_on_at(labels: &[String], events: Option<&serde_json::Value>) -> Option<i6
 /// (`covers`, with their `results` on the head) although the label is on.
 ///
 /// The proof is the workflow's own run: one made for this head since the
-/// label was put on has completed, and none of that workflow is unfinished.
+/// label was put on has completed as success or skipped, and none of that
+/// workflow is unfinished. A run that failed says why its later jobs were
+/// skipped: that is a failure, not this.
 /// GitHub doesn't say which event a run is for, so for [`GRACE_SECS`] after
 /// the label a completed run may be another label's, with the label's own
 /// still to be listed. With no such run (or the runs or events unread) the
@@ -388,11 +390,24 @@ pub fn skipped(covers: &[Covering], results: &[CheckResult], f: &SkipFacts<'_>) 
             .flatten()
             .any(|r| r["status"].as_str() != Some("completed"));
         let put_on = put_on_at(&labels, f.events);
-        let ran_since = put_on.is_some_and(|at| {
-            runs.iter()
-                .flatten()
-                .any(|r| unix(&r["created_at"]).is_some_and(|t| t >= at))
+        let since = |r: &serde_json::Value| {
+            put_on
+                .zip(unix(&r["created_at"]))
+                .is_some_and(|(at, t)| t >= at)
+        };
+        let ended = |r: &serde_json::Value| r["conclusion"].as_str().unwrap_or("").to_string();
+        let ran_since = runs
+            .iter()
+            .flatten()
+            .any(|r| since(r) && matches!(ended(r).as_str(), "success" | "skipped"));
+        // Cancelled for a newer run of the same head: that one tells.
+        let failed = runs.iter().flatten().any(|r| {
+            (since(r) || !ran_since)
+                && !matches!(ended(r).as_str(), "" | "success" | "skipped" | "cancelled")
         });
+        if failed {
+            return Skipped::No;
+        }
         if !ran_since && mine.is_empty() {
             // Nothing of it reported and no run explains that: its own
             // budget bounds the wait.
@@ -700,7 +715,8 @@ jobs:
         }
     }
     fn wf_run(status: &str, created: &str) -> serde_json::Value {
-        json!({"path": "deploy.yml", "event": "pull_request", "status": status, "created_at": created})
+        let ended = (status == "completed").then_some("success");
+        json!({"path": "deploy.yml", "event": "pull_request", "status": status, "conclusion": ended, "created_at": created})
     }
 
     fn pending(known_at: Option<&str>) -> Skipped {
@@ -759,6 +775,26 @@ jobs:
             assert_eq!(read(o, &done, "10:30:00"), Skipped::No);
         }
         assert_eq!(read(Outcome::Passed, &done, "10:30:00"), Skipped::No);
+    }
+
+    #[test]
+    fn a_deploy_left_out_by_a_failed_job_is_no_skipped_deploy() {
+        let ended = |conclusion: &str| {
+            let mut r = wf_run("completed", "2026-11-17T10:00:02Z");
+            r["conclusion"] = json!(conclusion);
+            r
+        };
+        let on = labels();
+        let read =
+            |r: &[serde_json::Value]| read_skip(Outcome::Skipped, Some(r), &on, &[], "10:30:00");
+        for c in ["failure", "timed_out", "startup_failure"] {
+            assert_eq!(read(&[ended(c)]), Skipped::No, "{c}");
+            assert_eq!(read(&[ended("success"), ended(c)]), Skipped::No, "{c}");
+        }
+        let answer = Skipped::Answer(vec!["Deploy app".into()]);
+        assert_eq!(read(&[ended("skipped")]), answer);
+        // The run a newer one took the place of says nothing.
+        assert_eq!(read(&[ended("cancelled"), ended("success")]), answer);
     }
 
     #[test]

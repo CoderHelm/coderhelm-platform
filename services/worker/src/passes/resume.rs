@@ -2059,9 +2059,7 @@ pub async fn run(
     if let Some(pending) =
         run_round::Round::from_item(&run_record).filter(|r| r.state == run_round::State::Pending)
     {
-        if super::pull_ended::settle(state, &msg, &run_record).await
-            == super::pull_ended::Pull::Ended
-        {
+        if pull_is_over(state, &msg, &run_record).await.is_err() {
             return Ok(());
         }
         return run_pending_round(state, &msg, &run_record, pending, created_at, &start).await;
@@ -2132,19 +2130,19 @@ pub async fn run(
     // must not be "fixed" again (that replayed failures a later push had
     // already fixed). A failed lookup filters by recency only.
     let branch_head = current_branch_head(state, &msg, &run_record).await;
-    // A pull request that merged or closed has no checks left to fix: no
-    // round starts on it, and a branch that can't be read is when to ask.
+    // A pull request that merged has no checks left to fix, and a closed one
+    // has none for now: a failed check, or a branch that can't be read, is
+    // when to ask.
     if branch_head.is_none() || events.iter().any(|e| e.event_type == "ci_failed") {
-        use super::pull_ended::{settle, Pull};
-        match settle(state, &msg, &run_record).await {
-            Pull::Ended => return Ok(()),
+        match pull_is_over(state, &msg, &run_record).await {
+            Err(()) => return Ok(()),
             // Neither the branch nor the pull request could be read: what
             // the events say is no reason for a round now.
-            Pull::Unread if branch_head.is_none() => {
+            Ok(super::pull_ended::Pull::Unread) if branch_head.is_none() => {
                 send_delayed_resume(state, &msg, 120).await;
                 return Ok(());
             }
-            Pull::Unread | Pull::Open => {}
+            Ok(_) => {}
         }
     }
     let (events, stale_events) = split_stale_ci_events(events, branch_head.as_deref());
@@ -13975,6 +13973,30 @@ pub(crate) fn poll_delay(
         asked.max(LOW_BUDGET_POLL_SECS)
     } else {
         asked
+    }
+}
+
+/// Asks the run's pull request before anything is fixed on it. `Err` when no
+/// round may start and the next look, if one is due, is on its way
+/// (`pull_ended::settle`); else what it said.
+async fn pull_is_over(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    run_record: &RunRecord,
+) -> Result<super::pull_ended::Pull, ()> {
+    use super::pull_ended::{settle, Pull, CLOSED_LOOK_SECS, RETRY_SECS};
+    match settle(state, msg, run_record).await {
+        Pull::Ended => Err(()),
+        Pull::Closed => {
+            info!(run_id = %msg.run_id, "The run's pull request is closed: no fix round starts while it is");
+            send_delayed_resume(state, msg, CLOSED_LOOK_SECS).await;
+            Err(())
+        }
+        Pull::Later => {
+            send_delayed_resume(state, msg, RETRY_SECS).await;
+            Err(())
+        }
+        said => Ok(said),
     }
 }
 
