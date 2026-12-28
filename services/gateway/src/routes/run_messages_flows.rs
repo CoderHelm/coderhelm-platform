@@ -511,6 +511,7 @@ async fn a_message_goes_along_until_a_pull_request_has_it() {
         .into_iter()
         .map(|(k, v)| (k.to_string(), AttributeValue::S(v.into())))
         .collect();
+        item.insert("installation_id".into(), AttributeValue::N("4242".into()));
         let next = super::api::retry_message_as(&w.state, TEAM, "priya".into(), None, &item);
         assert_eq!(next.await.unwrap().words.len(), 1);
         let lines = |item: &std::collections::HashMap<String, AttributeValue>| -> Vec<String> {

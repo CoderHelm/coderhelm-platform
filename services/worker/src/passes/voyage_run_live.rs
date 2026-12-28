@@ -101,7 +101,9 @@ impl<'a> Live<'a> {
         self.send(crate::models::WorkerMessage::Ticket(msg)).await
     }
 
-    /// Who last decided something about the item: their id and name.
+    /// Who last decided something about the item, which a press writes down
+    /// before its round starts: their id and name. Nobody when that was
+    /// CoderHelm.
     async fn pressed(&self, team: &str, voyage_id: &str, item_id: &str) -> (String, String) {
         let made = store::decisions(&self.store, team, voyage_id, None, 20).await;
         let made = made.unwrap_or_else(|e| {
@@ -110,7 +112,9 @@ impl<'a> Live<'a> {
         });
         let of_item = |d: &common::voyage::Decision| d.affects.iter().any(|a| a == item_id);
         let last = made.into_iter().find(of_item);
-        last.map(|d| (d.by, d.by_name)).unwrap_or_default()
+        last.filter(|d| d.by != "coderhelm")
+            .map(|d| (d.by, d.by_name))
+            .unwrap_or_default()
     }
 
     fn rules(&self) -> common::order_rules::DynamoRules {

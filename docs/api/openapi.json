@@ -5282,12 +5282,26 @@
             ],
             "type": "string"
           },
+          "done_at": {
+            "description": "When the work it was given to was in a pull request (RFC 3339).",
+            "examples": [
+              "2026-12-18T15:40:00Z"
+            ],
+            "type": "string"
+          },
           "followup_run": {
             "description": "The run that goes on with it, when it started one (Retry).",
             "examples": [
               ""
             ],
             "type": "string"
+          },
+          "given_before": {
+            "description": "An earlier run's coder had it, and that work never became a pull\nrequest.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
           },
           "id": {
             "description": "Unique within the run, in time order (a ULID).",
@@ -5310,6 +5324,13 @@
             ],
             "type": "string"
           },
+          "planned": {
+            "description": "The run's plan was made with it.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
           "reply": {
             "description": "The agent's first words after it read the message.",
             "examples": [
@@ -5318,14 +5339,14 @@
             "type": "string"
           },
           "route": {
-            "description": "`live`, `fix_round`, `retry` or `pr_round` ([`Route`]).",
+            "description": "`live`, `fix_round`, `retry`, `pr_round` or `carried` ([`Route`]).",
             "examples": [
               "live"
             ],
             "type": "string"
           },
           "source": {
-            "description": "`page`, `cli`, `mcp`, `api` or `pr_comment`.",
+            "description": "`page`, `cli`, `mcp`, `api`, `pr_comment`, `ticket` or `voyage`.",
             "examples": [
               "page"
             ],

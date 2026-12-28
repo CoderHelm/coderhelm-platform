@@ -2115,6 +2115,11 @@ impl Replay {
     /// and gave the run back; the run's branch.
     async fn given_back_by_branch(&mut self, text: &str) -> String {
         self.reach_the_code().await;
+        self.gives_the_code_back(text).await
+    }
+
+    /// The same, once the round waits for the machine.
+    async fn gives_the_code_back(&mut self, text: &str) -> String {
         let branch = self.row()["local_branch"].as_str().unwrap().to_string();
         assert!(!branch.is_empty(), "{}", self.story());
         let summary = "src/cart/summary.ts";
@@ -7121,15 +7126,7 @@ fn a_message_a_step_ended_before_is_settled_by_the_next() {
 fn a_message_reaches_a_machines_coder_and_the_pull_request() {
     deep(|| async {
         let mut r = Replay::new().await;
-        r.reach_the_code().await;
-        let earlier = std::mem::replace(&mut r.run, ulid::Ulid::new().to_string());
-        let failed = [("status", text("failed")), ("local_state", text(""))];
-        r.tables().set_run(TEAM, &earlier, &failed).await.unwrap();
-        r.taken = r.aws.store.sent().len();
-        let mut again = r.ticket(Some(ANA));
-        again.resume_from = Some(earlier);
-        again.words = vec![wrote("Show it in italics")];
-        r.step(again).await;
+        r.reach_the_code_with("Show it in italics").await;
         let brief = r.brief(1).await.unwrap_or_else(|| panic!("{}", r.story()));
         let word = brief
             .answers
@@ -7161,6 +7158,90 @@ fn a_message_reaches_a_machines_coder_and_the_pull_request() {
             false,
         );
         assert_eq!(left.await.unwrap(), Vec::new());
+    });
+}
+
+impl Replay {
+    /// A run stopped while a machine had its code: Ana wrote `words` to it,
+    /// and the next run waits for her machine with the same plan.
+    async fn reach_the_code_with(&mut self, words: &str) {
+        self.reach_the_code().await;
+        let earlier = std::mem::replace(&mut self.run, ulid::Ulid::new().to_string());
+        let failed = [("status", text("failed")), ("local_state", text(""))];
+        let t = self.tables();
+        t.set_run(TEAM, &earlier, &failed).await.unwrap();
+        self.taken = self.aws.store.sent().len();
+        let mut again = self.ticket(Some(ANA));
+        again.resume_from = Some(earlier);
+        again.words = vec![wrote(words)];
+        self.step(again).await;
+        assert!(self.brief(1).await.is_some(), "{}", self.story());
+    }
+}
+
+/// The machine had the message, and its person gave the run back: the cloud's
+/// coder gets it too, told that an earlier round did.
+#[test]
+fn a_message_goes_along_when_a_run_is_given_back() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code_with("Show it in italics").await;
+        r.machine_reads_the_brief().await;
+        let branch = r.gives_the_code_back(NOTED).await;
+        tick::run(&r.state, r.given()).await.unwrap();
+        let (next, from) = (r.next(), r.called());
+        r.step(next).await;
+        let asked = r.coder_asked(from).join("\n");
+        assert!(asked.contains("Show it in italics"), "{}", r.whole_story());
+        assert!(
+            asked.contains("An earlier round was given it too"),
+            "{asked}"
+        );
+        let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept.as_deref(), Some(NOTED), "{}", r.whole_story());
+    });
+}
+
+/// A message to a run whose pull request is open: the fix round gets it, and
+/// not again what the pull request has already.
+#[test]
+fn a_message_on_an_open_pull_request_reaches_its_fix_round() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code_with("Show it in italics").await;
+        r.machine_reads_the_brief().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        r.go_on().await;
+        assert!(!r.messages()[0].done_at.is_empty(), "{}", r.story());
+        let t = r.tables();
+        t.delete_work(TEAM, ANA, &r.run).await.unwrap();
+        let sets = [
+            ("status", text("awaiting_ci")),
+            ("local_state", text("pushed")),
+        ];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        let from = r.called();
+        // As the run page's message sends it.
+        let mut round = comment_on(&r, 0);
+        round.review_body = "Ana Moreau wrote on the run page:\nUse the Note component".into();
+        round.trigger_author = String::new();
+        crate::passes::feedback::run(&r.state, round).await.unwrap();
+        let brief = r.brief(2).await;
+        let given = match &brief {
+            Some(b) => serde_json::to_string(b).unwrap(),
+            None => {
+                let calls = r.calls.lock().unwrap();
+                let since = calls.iter().skip(from).map(|c| c.asked.clone());
+                since.collect::<Vec<_>>().join("\n")
+            }
+        };
+        assert!(
+            given.contains("Use the Note component"),
+            "{}",
+            r.whole_story()
+        );
+        assert!(!given.contains("it counts and the plan doesn't"), "{given}");
     });
 }
 
@@ -7201,6 +7282,19 @@ fn a_voyages_fix_round_is_told_what_to_do() {
             };
             let before = r.aws.store.sent().len();
             let live = crate::passes::voyage_run_live::Live::new(&r.state);
+            // The log, oldest first: the press is the item's newest line.
+            for (at, by, name, item) in [
+                ("2026-12-27T10:00:00Z", "USER#bo", "Bo Lindqvist", "a"),
+                ("2026-12-27T11:00:00Z", ANA, "Ana Moreau", "a"),
+                ("2026-12-27T12:00:00Z", "USER#cy", "Cy Park", "b"),
+            ] {
+                let d = json!({"id": "", "kind": "setting", "text": "SHOP-42: pressed",
+                    "by": by, "by_name": name, "at": at, "affects": [item]});
+                let d = serde_json::from_value(d).unwrap();
+                common::voyage_store::add_decision(&live.store, TEAM, "v1", d)
+                    .await
+                    .unwrap();
+            }
             live.effect(TEAM, &v, &presses).await.unwrap();
             drop(live);
             let sent = r.aws.store.sent().split_off(before);
@@ -7226,7 +7320,10 @@ fn a_voyages_fix_round_is_told_what_to_do() {
             for t in told {
                 assert!(asked.contains(t), "{t}: {}", r.story());
             }
-            assert_eq!(r.messages()[0].is_own(), flaky);
+            let word = r.messages().remove(0);
+            assert_eq!(word.is_own(), flaky);
+            let name = if flaky { "" } else { "Ana Moreau" };
+            assert_eq!(word.by_name, name);
         });
     }
 }
