@@ -711,7 +711,7 @@ mod tests {
         assert_eq!(s.code, "needs_person_approval");
         assert!(s.needs_person);
         assert!(
-            s.text.contains("requires 1 approval from a person"),
+            s.text.contains("only after 1 approval from a person"),
             "{}",
             s.text
         );

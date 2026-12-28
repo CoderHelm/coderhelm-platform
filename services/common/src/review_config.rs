@@ -677,6 +677,7 @@ mod tests {
             "reminders_enabled": true, "reminder_cooldown_hours": 12,
             "health_log_groups": ["/aws/lambda/x"],
             "after_deploy": "every", "after_deploy_hours": 72, "after_deploy_auto_fix": true,
+            MERGE_UNREVIEWED_YES: true,
         });
         let item = build("T", "o/r", &body, None, "now", W).unwrap();
         let v = view(&item);
