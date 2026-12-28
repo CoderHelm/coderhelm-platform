@@ -108,7 +108,7 @@ pub(crate) fn limits(
 pub(crate) fn wait_until(d: &Decision, max_hold_hours: u32, now: i64) -> (i64, i64) {
     match d.wait_minutes {
         Some(Some(m)) => (now + i64::from(m) * 60, 0),
-        Some(None) => (0, now + i64::from(max_hold_hours.max(1)) * 3600),
+        Some(None) => Work::longest_wait(max_hold_hours, now),
         // A ready machine: offered now, and the team's default wait for
         // it to claim.
         None => (now + 10 * 60, 0),
