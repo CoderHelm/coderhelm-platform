@@ -513,6 +513,7 @@ impl Sim {
         }
         let mut view = GateView {
             draft: self.draft,
+            by_app: self.self_authored,
             require_human: cfg.require_human || self.self_authored,
             bot_holding: vec![],
             bot_verdict: self.bot_verdicts.get(&self.head).cloned(),

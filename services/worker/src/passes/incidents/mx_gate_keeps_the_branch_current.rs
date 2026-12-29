@@ -43,6 +43,7 @@ fn reviews(person_state: &str) -> Value {
 fn view(person_state: &str, decision: Option<&str>) -> GateView {
     GateView {
         draft: false,
+        by_app: false,
         require_human: true,
         bot_verdict: Some("APPROVE".into()),
         bot_holding: vec![],

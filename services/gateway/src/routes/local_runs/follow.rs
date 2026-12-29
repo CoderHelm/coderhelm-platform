@@ -350,9 +350,8 @@ pub async fn run_follow_up(
                 Err(e) => return unavailable("Team policy not read", e),
             };
             // Bounded by the team's longest hold, as every wait is.
-            let until = now() + i64::from(pol.max_hold_hours) * 3600;
-            w.fallback_at = until;
-            w.hold_until = 0;
+            w.wait_longer(pol.max_hold_hours, now());
+            let until = w.fallback_at;
             if let Err(e) = t.put_work(&w).await {
                 return unavailable("Waiting round not saved", e);
             }

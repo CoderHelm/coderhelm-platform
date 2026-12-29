@@ -1955,3 +1955,55 @@ async fn what_a_server_would_start_is_shown_only_to_the_machines_person() {
         .beat
         .is_none());
 }
+
+/// Under "wait for the machine" a round says how long it may wait, not when
+/// it may start: a ready machine gets it with its next poll. A round that
+/// waits for a Claude plan's reset isn't offered before it.
+#[tokio::test]
+async fn a_round_that_waits_for_the_machine_is_offered_as_soon_as_it_is_ready() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let t = tables(&state);
+    let set = |run: &'static str, fallback_at: i64, hold_until: i64| {
+        let t = tables(&state);
+        async move {
+            let mut w = t.work(TEAM, PRIYA, run).await.unwrap().unwrap();
+            (w.fallback_at, w.hold_until) = (fallback_at, hold_until);
+            t.put_work(&w).await.unwrap();
+        }
+    };
+    let now = super::now();
+    // The plan's reset in an hour, and the cloud an hour after it.
+    seed_run(&f, &state, "RUNH1", "SHOP-701").await;
+    set("RUNH1", now + 7200, now + 3600).await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"].as_array().map_or(0, Vec::len), 0, "{v}");
+    // As the hand-off writes a wait of up to 16 hours.
+    seed_run(&f, &state, "RUNH2", "SHOP-702").await;
+    let (cloud, hold) = Work::longest_wait(16, now);
+    set("RUNH2", cloud, hold).await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"].as_array().map_or(0, Vec::len), 1, "{v}");
+    assert_eq!(v["offers"][0]["run_id"], "RUNH2");
+    // The person's own choices on the run page hold it back neither, and
+    // its wait still ends.
+    for to in ["local", "wait_for_machine"] {
+        set("RUNH2", cloud, hold).await;
+        let body = serde_json::from_value(json!({ "where": to })).unwrap();
+        let r = super::dash::run_where(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path("RUNH2".into()),
+            Json(body),
+        );
+        let (s, v) = read(r.await).await;
+        assert_eq!(s, StatusCode::OK, "{to}: {v}");
+        let w = t.work(TEAM, PRIYA, "RUNH2").await.unwrap().unwrap();
+        assert!(w.not_before() == 0 && w.due_at() >= hold, "{to}: {w:?}");
+    }
+    // Once the reset is past, the other one too.
+    set("RUNH1", now + 7200, now - 1).await;
+    t.delete_work(TEAM, PRIYA, "RUNH2").await.unwrap();
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"][0]["run_id"], "RUNH1", "{v}");
+}

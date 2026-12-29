@@ -1963,11 +1963,13 @@ pub(crate) async fn where_as(
             let mut sets = vec![("route_reason", s(RouteReason::OverrideLocal.as_str()))];
             if body.to == Where::WaitForMachine {
                 // Bounded by the team's longest hold.
-                let until = now() + pol.local_runs.max_hold_hours as i64 * 3600;
-                w.fallback_at = until;
+                w.wait_longer(pol.local_runs.max_hold_hours, now());
+                let until = w.fallback_at;
                 sets.push(("local_fallback_at", AttributeValue::N(until.to_string())));
                 sets.push(("local_state", s("waiting_for_machine")));
             } else {
+                // Its wait still ends: only what held it back goes.
+                w.fallback_at = w.due_at();
                 w.hold_until = 0;
                 if w.state != "claimed" {
                     w.state = "queued".into();
