@@ -327,7 +327,7 @@ mod tests {
             logins: vec!["priya-raman".into(), "devon-li".into()],
             ..facts()
         };
-        let line = holds(&both).unwrap();
+        let line = holds(&both).unwrap_or_default();
         assert!(
             line.contains("Priya Raman") && line.contains("Devon Li"),
             "{line}"
@@ -341,7 +341,7 @@ mod tests {
             unknown: vec!["Ana Moreau".into()],
             ..third
         };
-        assert!(holds(&unknown).unwrap().contains("Ana Moreau"));
+        assert!(holds(&unknown).is_some_and(|l| l.contains("Ana Moreau")));
     }
 
     #[test]
