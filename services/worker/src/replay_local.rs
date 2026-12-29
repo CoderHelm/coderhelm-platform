@@ -8553,10 +8553,11 @@ fn a_message_stays_open_while_a_repository_is_owed() {
     });
 }
 
-/// A repository without a pull request has no coder to follow a message: it
-/// counts by those that have one, and the page names the other with its reason.
+/// A Retry may still build a repository without a pull request, and its coder
+/// has yet to follow the message: it stays open, and the page names that
+/// repository with its reason, once.
 #[test]
-fn a_message_counts_by_the_repositories_with_a_pull_request() {
+fn a_message_stays_open_for_a_repository_without_a_pull_request() {
     use crate::passes::words;
     use common::plan_repos::{Part, PlanRepos, LEFT_OUT};
     deep(|| async {
@@ -8577,7 +8578,10 @@ fn a_message_counts_by_the_repositories_with_a_pull_request() {
         };
         for (other, why) in [
             (left_out, "nothing of the plan could be built there"),
-            (not_allowed, "Allow CoderHelm's coder to open"),
+            (
+                not_allowed,
+                "CoderHelm can't open a pull request there yet. Allow CoderHelm's coder to open",
+            ),
         ] {
             let plan = PlanRepos {
                 plan_repo: "fernway/shop".into(),
@@ -8595,12 +8599,16 @@ fn a_message_counts_by_the_repositories_with_a_pull_request() {
             };
             nobody_coded_it(&r).await;
             words::had_in(&r.state, TEAM, &r.run, "fernway/shop").await;
-            words::followed_in_all(&r.state, (TEAM, &r.run), &plan, 1, &[]).await;
+            // The step runs again, with another note in between.
+            for note in ["The step starts again", "And again"] {
+                words::followed_in_all(&r.state, (TEAM, &r.run), &plan, 1, &[]).await;
+                crate::passes::add_progress_note(&r.state, TEAM, &r.run, note).await;
+            }
             let word = r.messages().remove(0);
-            assert!(!word.unread() && !word.done_at.is_empty(), "{word:?}");
-            let page = r.row().to_string();
-            assert!(page.contains("didn't reach a coder in fernway/mail: "));
-            assert!(page.contains(why), "{page}");
+            assert!(word.unread() && word.done_at.is_empty(), "{word:?}");
+            let page = r.row()["progress_notes"].to_string();
+            let line = format!("didn't reach a coder in fernway/mail: {why}");
+            assert_eq!(page.matches(&line).count(), 1, "{page}");
         }
     });
 }

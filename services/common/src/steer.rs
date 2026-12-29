@@ -1568,8 +1568,8 @@ pub async fn mark_had_in(
     .await
 }
 
-/// [`mark_coded`] once the work of a plan's `repos` is in their pull
-/// requests: only a message that none of them missed
+/// [`mark_coded`] once the work of a plan across several `repos`, all of
+/// them, is in its pull requests: only a message that none of them missed
 /// ([`Message::missed_in`]).
 pub async fn mark_coded_in_all(
     db: (&aws_sdk_dynamodb::Client, &str),

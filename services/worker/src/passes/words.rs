@@ -317,9 +317,10 @@ pub(crate) async fn had_in(state: &WorkerState, team: &str, run_id: &str, repo: 
 /// The work of a plan's repositories is in its pull requests, `first` among
 /// them. While one of them is still owed nothing is said: its coder has yet to
 /// follow what was written. A message counts as followed when the coder of
-/// each repository with a pull request had it, as nobody can tell which one it
-/// is about. The run's page names every repository that it didn't reach, and
-/// why; `merged` are those merged before this step.
+/// each of them had it, as nobody can tell which one it is about: one without
+/// a pull request may be built by a Retry, whose coder still has to do it. The
+/// run's page names every repository that it didn't reach, and why, once;
+/// `merged` are those merged before this step.
 pub(crate) async fn followed_in_all(
     state: &WorkerState,
     (team, run_id): (&str, &str),
@@ -331,23 +332,53 @@ pub(crate) async fn followed_in_all(
         return;
     }
     let words = kept(state, team, run_id).await.map_or(Vec::new(), |k| k.0);
-    let with_pull = plan.parts.iter().filter(|p| p.pr > 0);
-    let repos: Vec<String> = with_pull.map(|p| p.repo.clone()).collect();
+    let repos: Vec<String> = plan.parts.iter().map(|p| p.repo.clone()).collect();
     if let Err(e) = steer::mark_coded_in_all(db(state), (team, run_id), &repos).await {
         warn!(run_id, error = %e, "Not noted that the run's work follows what was written to it");
     }
     done(state, team, run_id, first).await;
     let theirs = |m: &&Message| m.unread() && !m.is_own() && !m.by_bot;
     let words: Vec<&Message> = words.iter().filter(theirs).collect();
+    if words.is_empty() {
+        return;
+    }
+    // A step may run again: what the page says already isn't said twice.
+    let on_the_page = notes(state, team, run_id).await;
     for part in &plan.parts {
         let mut left = words.iter().filter(|m| m.missed_in(&part.repo)).peekable();
         if left.peek().is_some() {
             let maybe = left.all(|m| m.had_somewhere());
             let is = |(r, _): &(String, u64)| r.eq_ignore_ascii_case(&part.repo);
             let line = missed(part, merged.iter().any(is), maybe);
-            crate::passes::add_progress_note(state, team, run_id, &line).await;
+            if !on_the_page.contains(&crate::passes::run_lists::note_text(&line)) {
+                crate::passes::add_progress_note(state, team, run_id, &line).await;
+            }
         }
     }
+}
+
+/// The notes on the run's page. None when they can't be read.
+async fn notes(state: &WorkerState, team: &str, run_id: &str) -> Vec<String> {
+    let (dynamo, table) = db(state);
+    let read = dynamo
+        .get_item()
+        .table_name(table)
+        .key("team_id", crate::passes::attr_s(team))
+        .key("run_id", crate::passes::attr_s(run_id))
+        .projection_expression("progress_notes")
+        .consistent_read(true)
+        .send()
+        .await;
+    let item = read.ok().and_then(|r| r.item);
+    let notes = item.and_then(|mut i| i.remove("progress_notes"));
+    let Some(aws_sdk_dynamodb::types::AttributeValue::L(notes)) = notes else {
+        return Vec::new();
+    };
+    let text = |n: &aws_sdk_dynamodb::types::AttributeValue| {
+        let m = n.as_m().ok()?.get("message")?;
+        m.as_s().ok().cloned()
+    };
+    notes.iter().filter_map(text).collect()
 }
 
 /// On the run's page when a message didn't reach a coder in the repository of
@@ -359,8 +390,8 @@ fn missed(part: &common::plan_repos::Part, merged: bool, maybe: bool) -> String 
         format!("its pull request #{pr} is merged already. {ticket}")
     } else if pr > 0 {
         format!(
-            "its pull request #{pr} was open already. If it is about {repo}, ask for it on that \
-             pull request."
+            "its code was finished before that. If it is about {repo}, ask for it on pull \
+             request #{pr}."
         )
     } else if part.held == common::plan_repos::LEFT_OUT {
         format!("nothing of the plan could be built there. {ticket}")

@@ -215,6 +215,26 @@ impl Run {
         );
     }
 
+    /// Whether the team lets CoderHelm open a pull request in `fernway/mail`.
+    async fn may_open_in_mail(&self, may: bool) {
+        use common::agent_policy::{store, Decision, TeamPolicy};
+        let db = store::DynamoStore::new(
+            self.state.dynamo.clone(),
+            self.state.config.settings_table_name.clone(),
+        );
+        let before = store::PolicyStore::load(&db, TEAM).await.unwrap().version;
+        let mut p = TeamPolicy::starting();
+        p.version = before + 1;
+        if !may {
+            let rule = json!({"id": "no-mail", "scope": "repo", "repo": "fernway/mail",
+                "tool": "open_pull_request", "decision": Decision::Deny});
+            p.rules.push(serde_json::from_value(rule).unwrap());
+        }
+        store::PolicyStore::save(&db, TEAM, &p, before)
+            .await
+            .unwrap();
+    }
+
     fn save(&self, name: &str, text: String) {
         let prefix = crate::passes::openspec_prefix(TEAM, KEY, "fernway", "shop");
         self.aws
@@ -715,10 +735,45 @@ fn a_message_beside_an_open_pull_request_is_asked_for_there() {
         let row = r.row();
         assert_eq!(r.pulls(), BOTH, "{row:#}");
         assert_eq!(followed_and_told(&r), (false, false), "{row:#}");
-        let says = "didn't reach a coder in fernway/shop: its pull request #1 was open already. \
-                    If it is about fernway/shop, ask for it on that pull request.";
+        let says = "didn't reach a coder in fernway/shop: its code was finished before that. \
+                    If it is about fernway/shop, ask for it on pull request #1.";
         assert!(row.to_string().contains(says), "{row:#}");
         assert!(!row.to_string().contains("a coder in fernway/mail"));
+    });
+}
+
+/// CoderHelm may not open a pull request in the second repository until after
+/// the first one's coder had the message: the coder a Retry starts there is
+/// asked to do it, not told that a pull request has it.
+#[test]
+fn a_message_waits_for_a_repository_that_gets_access_later() {
+    deep(|| async {
+        let mut r = Run::new().await;
+        r.may_open_in_mail(false).await;
+        r.words = vec![wrote(
+            "Wait in the summary's test too",
+            common::steer::Route::Carried,
+        )];
+        r.step(1).await;
+        let row = r.row();
+        assert_eq!(r.pulls(), ["fernway/shop"], "{row:#}");
+        assert_eq!(followed_and_told(&r), (false, false), "{row:#}");
+        let says = "didn't reach a coder in fernway/mail: CoderHelm can't open a pull request";
+        assert!(row.to_string().contains(says), "{row:#}");
+        r.may_open_in_mail(true).await;
+        r.words.clear();
+        r.asked.lock().unwrap().clear();
+        r.retry().await;
+        assert_eq!(r.pulls(), BOTH, "{:#}", r.row());
+        {
+            let asked = r.asked.lock().unwrap();
+            let mail = |q: &&Value| codes(q) && q["system"].to_string().contains("fernway/mail");
+            let first = asked.iter().find(mail).expect("mail's coder").to_string();
+            assert!(first.contains("Wait in the summary's test too"), "{first}");
+            assert!(first.contains("Do what it asks"), "{first}");
+            assert!(!first.contains("The pull request has it already"));
+        }
+        assert_eq!(followed_and_told(&r), (true, false), "{:#}", r.row());
     });
 }
 
