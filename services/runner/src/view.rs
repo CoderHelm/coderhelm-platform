@@ -1203,19 +1203,24 @@ fn behind(r: &Row, g: &Page, w: usize) -> Vec<Line> {
     if !waits(r) || !room || slots == 0 || have.len() < slots {
         return Vec::new();
     }
-    // The server's order: work on open pull requests, then new tickets, the
-    // oldest first. How old work on a pull request is isn't known here.
-    let others = || g.rows.iter().filter(|q| waits(q) && q.run_id != r.run_id);
-    let pulls = others().any(|q| !q.pr_url.is_empty());
-    let known = r.stood > 0 && (r.pr_url.is_empty() || !pulls);
-    let first: Vec<String> = others()
-        .filter(|q| r.pr_url.is_empty() && (!q.pr_url.is_empty() || q.stood < r.stood))
-        .map(|q| crate::style::clean(&q.ticket))
+    // Only CoderHelm knows the order: it passes over what can't start now.
+    let mut first: Vec<&Row> = g
+        .rows
+        .iter()
+        .filter(|q| waits(q) && q.turn > 0 && q.turn < r.turn)
         .collect();
-    let line = match first.as_slice() {
-        _ if !known => String::new(),
-        [] => "Next in line".to_string(),
-        all => format!("In line after {}", all.join(", ")),
+    first.sort_by_key(|q| q.turn);
+    let line = match r.turn as usize {
+        0 => String::new(),
+        1 => "Next in line".to_string(),
+        n if first.len() == n - 1 => {
+            let names: Vec<String> = first
+                .iter()
+                .map(|q| crate::style::clean(&q.ticket))
+                .collect();
+            format!("In line after {}", names.join(", "))
+        }
+        n => format!("In line after {}", some(n - 1, "other run", "other runs")),
     };
     let mut out: Vec<Line> = wrap(&line, w.saturating_sub(4).max(8))
         .into_iter()
@@ -3316,6 +3321,8 @@ mod tests {
                 title: "Remember the last size a shopper picked".into(),
                 repo: "fernway/shop".into(),
                 started_at: at(2),
+                waits_since: at(2),
+                place: 1,
                 machine: "Priya's MacBook".into(),
                 mine: true,
                 ..Default::default()
@@ -3750,15 +3757,14 @@ mod tests {
     /// A place in line is only said where the order is certain.
     #[test]
     fn a_waiting_run_says_what_is_before_it() {
-        let waits = |id: &str, stood: i64, pr: &str| Row {
+        let waits = |id: &str, turn: u32| Row {
             run_id: id.into(),
             ticket: id.to_uppercase(),
             stage: Stage::Waiting,
             queued: true,
             works_at: "here".into(),
             waits: "Waits for room on this Mac: 1 run going on".into(),
-            stood,
-            pr_url: pr.into(),
+            turn,
             ..Default::default()
         };
         let works = Row {
@@ -3792,17 +3798,23 @@ mod tests {
                 .map(|l| l.plain() + "\n")
                 .collect::<String>()
         };
-        let (new, old) = (waits("new", NOW - 60, ""), waits("old", NOW - 90, ""));
-        let rows = [works.clone(), new.clone(), old];
-        assert!(text(&rows, 1).contains("In line after OLD"));
+        let rows = [
+            works.clone(),
+            waits("new", 3),
+            waits("old", 2),
+            waits("fix", 1),
+        ];
+        assert!(text(&rows, 1).contains("In line after FIX, OLD"));
         assert!(text(&rows, 1).contains("FERN-1  Keep the label"));
-        assert!(text(&rows, 2).contains("Next in line"));
-        // Work on a pull request goes first, however new it is.
-        let pull = |id| waits(id, NOW - 5, "https://github.com/fernway/shop/pull/1");
-        let rows = [works, new, pull("fix"), pull("other")];
-        assert!(text(&rows, 1).contains("In line after FIX, OTHER"));
-        assert!(!text(&rows, 2).to_lowercase().contains("in line"));
-        assert!(text(&rows, 2).contains("Running before it"));
+        assert!(text(&rows, 2).contains("In line after FIX"));
+        assert!(text(&rows, 3).contains("Next in line"));
+        // One before it isn't in the list here: how many, not which.
+        let rows = [works.clone(), waits("new", 3), waits("old", 2)];
+        assert!(text(&rows, 1).contains("In line after 2 other runs"));
+        // CoderHelm says no place: neither does this.
+        let rows = [works, waits("new", 0), waits("old", 1)];
+        assert!(!text(&rows, 1).to_lowercase().contains("in line"));
+        assert!(text(&rows, 1).contains("Running before it"));
         // With room there is nothing before it.
         assert_eq!(text(&rows[1..], 0), "");
     }

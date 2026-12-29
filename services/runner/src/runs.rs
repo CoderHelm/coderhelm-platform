@@ -558,6 +558,10 @@ pub struct Row {
     /// Since when it stands there (a Unix time), 0 when that isn't known.
     #[serde(skip)]
     pub stood: i64,
+    /// Its place among the rounds this machine takes next, as CoderHelm says
+    /// it: 1 is the next one, 0 when it doesn't say.
+    #[serde(skip)]
+    pub turn: u32,
     /// Its last sign of life (a Unix time), 0 when it isn't known: what was
     /// last written of it here, else CoderHelm's last news of it.
     #[serde(skip)]
@@ -996,6 +1000,7 @@ pub fn rows(
                 stage: Stage::default(),
                 waits: String::new(),
                 stood: 0,
+                turn: 0,
                 heard: 0,
                 works_at: String::new(),
             }
@@ -1113,10 +1118,20 @@ pub(crate) fn stand(r: &mut Row, says: Option<&RunRow>, status: Option<&Status>,
         (Group::Recent, _) => (Stage::Ended, String::new()),
     };
     r.stood = match r.stage {
-        // Its turn never came: it waits since it was made.
-        Stage::Waiting if r.queued && r.seconds > 0 => now - r.seconds as i64,
+        // A run can wait again after it worked, so only CoderHelm knows
+        // since when. One that never began waits since it was made.
+        Stage::Waiting if r.queued => says
+            .and_then(|s| unix(&s.waits_since))
+            .or_else(|| {
+                let new = matches!(r.status.as_str(), "pending" | "queued");
+                (new && r.seconds > 0).then(|| now - r.seconds as i64)
+            })
+            .unwrap_or(0),
         _ => r.at,
     };
+    r.turn = says
+        .filter(|_| r.stage == Stage::Waiting)
+        .map_or(0, |s| s.place);
     r.works_at = match place {
         _ if r.since > 0 => "here".into(),
         "" => "cloud".into(),
@@ -2028,6 +2043,33 @@ pub(crate) mod tests {
         learn(&[], true);
         assert_eq!(known().len(), 1);
         assert_eq!(known()["r1"].status, "completed");
+    }
+
+    /// How long a round waits is CoderHelm's to say: a run is older than
+    /// the round it waits with.
+    #[test]
+    fn a_round_waits_since_it_was_made_not_since_its_run_was() {
+        let _h = home::testenv::home("runs-line");
+        let stood = |status: &str, since: String, place: u32| {
+            let says = RunRow {
+                mine: true,
+                queued: true,
+                machine: "Priya's MacBook".into(),
+                started_at: at(180),
+                waits_since: since,
+                place,
+                ..answer("q1", status)
+            };
+            let mut r = elsewhere(&says, SERVER, NOW);
+            stand(&mut r, Some(&says), None, NOW);
+            assert_eq!(r.stage, Stage::Waiting);
+            ((NOW - r.stood) / 60, r.stood, r.turn)
+        };
+        let (minutes, _, turn) = stood("running", at(14), 2);
+        assert_eq!((minutes, turn), (14, 2));
+        // An older server says neither, so this doesn't.
+        let (_, since, turn) = stood("running", String::new(), 0);
+        assert_eq!((since, turn), (0, 0));
     }
 
     #[test]

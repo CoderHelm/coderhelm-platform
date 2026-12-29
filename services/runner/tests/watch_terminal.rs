@@ -1020,6 +1020,7 @@ fn the_screen_shows_the_runs_and_takes_keys() {
     t.press("\r");
     t.shows("CoderHelm reads it at its next step");
     // Cancel asks first.
+    read();
     t.press("x");
     t.shows("Cancel FERN-128?");
     t.shows("its branch and ticket stay as they are");

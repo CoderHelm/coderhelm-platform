@@ -140,10 +140,12 @@ fn state(name: &str) -> (Machine, &'static str) {
     );
     let queued = json!({"run_id": "q1", "status": "running", "queued": true, "mine": true,
         "ticket": "FERN-140", "title": "Remember the last size a shopper picked", "repo": "fernway/shop",
-        "started_at": ago(14 * M), "updated_at": ago(14 * M), "machine": "Priya's MacBook"});
+        "started_at": ago(3 * H), "updated_at": ago(14 * M), "waits_since": ago(14 * M), "place": 2,
+        "machine": "Priya's MacBook"});
     let older = json!({"run_id": "q0", "status": "running", "queued": true, "mine": true,
         "ticket": "FERN-139", "title": "Name the shop a gift comes from", "repo": "fernway/shop",
-        "started_at": ago(22 * M), "updated_at": ago(22 * M), "machine": "Priya's MacBook"});
+        "started_at": ago(M), "updated_at": ago(M), "waits_since": ago(22 * M), "place": 1,
+        "machine": "Priya's MacBook"});
     let checks = json!({"run_id": "c2", "status": "awaiting_ci", "mine": true, "ticket": "FERN-136",
         "title": "Show the delivery date in the basket", "repo": "fernway/shop", "pr_number": 415,
         "pr_url": "https://github.com/fernway/shop/pull/415", "updated_at": ago(6 * M)});
@@ -762,6 +764,7 @@ fn a_text_is_edited_in_its_middle_wherever_one_is_typed() {
     // Left alone, it comes back, and the run is read on behind it.
     t.press("\x1b");
     t.shows("Not sent.");
+    std::thread::sleep(Duration::from_millis(500));
     t.press("s\r");
     assert!(went(&seen, "/r1/say").contains("\"Keep the old icon\""));
     // The next time it is one key away, and nothing goes out by itself.
@@ -877,7 +880,94 @@ fn an_answer_is_never_kept() {
     t.shows("CoderHelm goes on with your answer.");
     std::thread::sleep(Duration::from_millis(300));
     assert!(!m.state().join("sent.json").exists());
+    std::thread::sleep(Duration::from_millis(500));
     t.press("s\x1b[A");
     std::thread::sleep(Duration::from_millis(300));
     assert!(!t.screen().text().contains("The first one pays"));
+    // The field is open already when the run asks.
+    let (m, seen) = afternoon("asks-meanwhile");
+    let mut t = m.open(&["watch"], (150, 45), &[]);
+    t.shows("FERN-128");
+    pick(&mut t, "FERN-128");
+    t.press("s");
+    t.shows("To FERN-128");
+    m.runs(json!([with(
+        working(),
+        json!({"state": "asking", "action": "Claude asks for the password of the test shop"})
+    )]));
+    t.shows("password of the test shop");
+    t.press("hunter two\r");
+    t.shows("CoderHelm reads it at its next step");
+    assert!(said(&seen, "hunter two"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!m.state().join("sent.json").exists());
+}
+
+/// Whether `words` went to a run.
+fn said(seen: &Seen, words: &str) -> bool {
+    let seen = seen.lock().unwrap();
+    seen.iter()
+        .any(|(p, b)| p.ends_with("/say") && b.contains(words))
+}
+
+/// A paste over a slow line stays a paste, and what is too much of one is
+/// dropped: no letter of either is a key.
+#[test]
+fn a_paste_with_a_pause_stops_nothing() {
+    let (m, seen) = afternoon("slow-paste");
+    let mut t = m.open(&["watch"], (150, 45), &[]);
+    t.shows("FERN-128");
+    pick(&mut t, "FERN-128");
+    let stopped = |seen: &Seen| {
+        let seen = seen.lock().unwrap();
+        seen.iter().any(|(p, _)| p.contains("interrupt"))
+    };
+    // With no field open it goes nowhere.
+    t.press("\x1b[200~the ");
+    std::thread::sleep(Duration::from_millis(500));
+    t.press("ixi\x1b[201~");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!t.screen().text().contains("Cancel FERN-128"));
+    assert!(!stopped(&seen));
+    t.press("s\x1b[200~keep ");
+    std::thread::sleep(Duration::from_millis(500));
+    t.press("it\x1b[201~ all");
+    t.shows("› keep it all");
+    t.press("\x15\x1b[200~");
+    let long = "i ".repeat(40 * 1024);
+    for part in long.as_bytes().chunks(900) {
+        t.at.write_all(part).unwrap();
+    }
+    t.press("\x1b[201~\x15after it");
+    t.shows("› after it");
+    assert!(!stopped(&seen) && !said(&seen, ""));
+}
+
+/// Told to stop while it asks, it leaves the terminal as it was.
+#[test]
+fn a_question_gives_the_terminal_back_when_it_is_stopped() {
+    for (n, sig) in [libc::SIGTERM, libc::SIGHUP].into_iter().enumerate() {
+        let (m, _) = afternoon(&format!("stopped-ask-{n}"));
+        let mut c = Command::new("/bin/sh");
+        for (k, v) in m.command(&[], &[]).get_envs() {
+            c.env(k, v.unwrap_or_default());
+        }
+        // What starts it lives on, and says how it finds the terminal.
+        c.env("CH", env!("CARGO_BIN_EXE_coderhelm")).args([
+            "-c",
+            "sh -c 'echo $$ > \"$HOME/pid\"; exec \"$CH\" say r1'; stty -a > \"$HOME/left\"",
+        ]);
+        let size = (70, 24);
+        let mut t = m.start(c, pty(size), size);
+        t.shows("What should CoderHelm do?");
+        t.press("half");
+        assert!(!t.cooked());
+        t.signal(m.pid(), sig);
+        let s = t.ends();
+        let left = std::fs::read_to_string(m.home.join("left")).unwrap();
+        let has = |w: &str| left.split_whitespace().any(|x| x.trim_matches(';') == w);
+        assert!(has("icanon") && has("echo") && has("isig"), "{sig}: {left}");
+        assert!(s.cursor);
+        assert_ne!(s.modes.get("?2004"), Some(&true));
+    }
 }

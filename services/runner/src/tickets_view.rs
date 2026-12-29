@@ -699,8 +699,11 @@ pub fn on(s: &mut Screen, r: &Remote, word: &str) -> Left {
             Act::Quit => return Left::Quit,
             Act::Read(word) => read(&word, &mut asked),
             Act::Browse(url) => {
-                crate::notify::open(&url);
-                v.say(Tone::Dim, "Opened in your browser.");
+                if crate::notify::open(&url) {
+                    v.say(Tone::Dim, "Opened in your browser.");
+                } else {
+                    v.say(Tone::Text, url);
+                }
             }
             Act::Let(key) => {
                 v.say(Tone::Dim, "Asking CoderHelm...");

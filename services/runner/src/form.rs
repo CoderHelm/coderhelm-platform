@@ -18,6 +18,7 @@
 use crate::field::Field;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// The person left: Escape, Ctrl-C or Ctrl-D (or the terminal went away).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +253,18 @@ impl<'a> Ui<'a> {
 
     /// `text` cut at a word to what fits under the bar.
     fn fit(&self, text: &str) -> String {
+        // Its colours take no columns.
+        let mut seen = String::new();
+        let mut rest = text;
+        while let Some((a, b)) = rest.split_once("\x1b[") {
+            seen.push_str(a);
+            rest = b.split_once('m').map_or("", |(_, r)| r);
+        }
+        seen.push_str(rest);
+        if crate::style::width(&seen) <= self.look.width.saturating_sub(4) {
+            return text.to_string();
+        }
+        let text = &seen;
         let p = crate::style::Paint {
             unicode: self.look.unicode,
             ..crate::style::Paint::PLAIN
@@ -768,7 +781,11 @@ impl<'a> Ui<'a> {
             let room = self.look.width.saturating_sub(5).max(4);
             let (left, (before, on, after), right) = typed.row(room);
             let before = if empty {
-                self.look.dim(default)
+                let p = crate::style::Paint {
+                    unicode: self.look.unicode,
+                    ..crate::style::Paint::PLAIN
+                };
+                self.look.dim(&crate::style::cut(default, room - 1, &p))
             } else if left {
                 self.look.dim(self.look.sym("…", "<")) + &before
             } else {
@@ -787,7 +804,9 @@ impl<'a> Ui<'a> {
             } else {
                 format!("_{on}")
             };
-            lines.push(self.row(&format!("{before}{cursor}{after}{more}")));
+            // It fits already; cut again it could lose the cursor.
+            let bar = self.look.bar();
+            lines.push(format!("{bar}  {before}{cursor}{after}{more}"));
             if !said.is_empty() {
                 lines.push(format!(
                     "{}  {}",
@@ -911,6 +930,37 @@ pub struct Tty {
     pasting: bool,
     /// The character before was a carriage return.
     cr: bool,
+}
+
+/// The terminal to put back when the program is told to stop while a
+/// question waits, which nothing else would do.
+static RAW: AtomicPtr<(i32, libc::termios)> = AtomicPtr::new(std::ptr::null_mut());
+const STOPS: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGHUP];
+
+extern "C" fn put_back(sig: libc::c_int) {
+    let was = RAW.load(Ordering::SeqCst);
+    // SAFETY: only calls a signal handler may make; what `RAW` points to is
+    // never freed.
+    unsafe {
+        if let Some((fd, t)) = was.as_ref() {
+            libc::tcsetattr(*fd, libc::TCSANOW, t);
+            if libc::isatty(1) == 1 {
+                let s = b"\x1b[?2004l\x1b[?25h";
+                libc::write(1, s.as_ptr() as *const libc::c_void, s.len());
+            }
+        }
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// Codes for the terminal, never into a file.
+fn codes(s: &[u8]) {
+    // SAFETY: isatty on a standard descriptor has no preconditions.
+    if unsafe { libc::isatty(1) } == 1 {
+        let _ = io::stdout().write_all(s);
+        let _ = io::stdout().flush();
+    }
 }
 
 impl Tty {
@@ -1159,6 +1209,18 @@ impl Keys for Tty {
         // sets a copy of it. `end` (or drop) puts the saved one back.
         if unsafe { libc::tcgetattr(self.fd, &mut t) } == 0 {
             self.saved = Some(t);
+            RAW.store(Box::into_raw(Box::new((self.fd, t))), Ordering::SeqCst);
+            for sig in STOPS {
+                // SAFETY: a handler that only does what one may; someone
+                // else's stays.
+                unsafe {
+                    let mut now: libc::sigaction = std::mem::zeroed();
+                    libc::sigaction(sig, std::ptr::null(), &mut now);
+                    if now.sa_sigaction == libc::SIG_DFL {
+                        libc::signal(sig, put_back as *const () as libc::sighandler_t);
+                    }
+                }
+            }
             let raw = raw_of(t);
             unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &raw) };
         }
@@ -1167,19 +1229,18 @@ impl Keys for Tty {
     fn typing(&mut self) {
         // The terminal says where a paste begins and ends.
         self.typing = true;
-        let _ = io::stdout().write_all(b"\x1b[?2004h");
-        let _ = io::stdout().flush();
+        codes(b"\x1b[?2004h");
     }
 
     fn end(&mut self) {
         if std::mem::take(&mut self.typing) {
             self.pasting = false;
-            let _ = io::stdout().write_all(b"\x1b[?2004l");
-            let _ = io::stdout().flush();
+            codes(b"\x1b[?2004l");
         }
         if let Some(t) = self.saved.take() {
             // SAFETY: restores what `begin` read.
             unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &t) };
+            RAW.store(std::ptr::null_mut(), Ordering::SeqCst);
         }
     }
 }
@@ -1188,8 +1249,7 @@ impl Drop for Tty {
     fn drop(&mut self) {
         self.end();
         // The cursor shows again whatever happened.
-        let _ = io::stdout().write_all(b"\x1b[?25h");
-        let _ = io::stdout().flush();
+        codes(b"\x1b[?25h");
     }
 }
 
@@ -1227,6 +1287,35 @@ mod tests {
             out.ends_with("o  Run your tickets here?\n|  Yes, on this Mac\n|\n\x1b[?25h"),
             "{out:?}"
         );
+    }
+
+    /// In colour too, a text longer than the row keeps its cursor and the
+    /// words before it on the screen.
+    #[test]
+    fn a_long_text_keeps_its_cursor_in_colour() {
+        let look = Look {
+            color: true,
+            ..Look::test()
+        };
+        let mut keys: Vec<Key> = "many words "
+            .repeat(12)
+            .chars()
+            .chain("and the last ones".chars())
+            .map(|c| if c == ' ' { Key::Space } else { Key::Char(c) })
+            .collect();
+        keys.push(Key::Enter);
+        let (_, out) = run(look, &mut Script::keys(&keys), |ui| {
+            ui.text("What should it do?", "", "", &|v| Ok(v.to_string()))
+        });
+        let last = "and the last ones\x1b[7m \x1b[0m\n";
+        assert!(out.contains(last), "{out:?}");
+        // What is measured is what is seen, not its colours.
+        let mut s = Script::keys(&[]);
+        let mut to = Vec::new();
+        let ui = Ui::new(&mut s, &mut to, look);
+        let dim = look.dim(&"a".repeat(76));
+        assert_eq!(ui.fit(&dim), dim);
+        assert_eq!(crate::style::width(&ui.fit(&look.dim(&"a".repeat(77)))), 76);
     }
 
     #[test]

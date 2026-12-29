@@ -157,6 +157,67 @@ async fn a_run_says_why_nothing_changed_and_whether_it_waits_for_its_turn() {
     assert_eq!(waits, [false, false, false, true, false, true]);
 }
 
+/// A row says since when its round waits, not since when its run is there,
+/// and its place as the machine is offered them: what it can't take now has
+/// none and holds nobody up.
+#[tokio::test]
+async fn a_waiting_run_says_since_when_and_its_place() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let t = tables(&state);
+    let full = || runner_api::poll::PollRequest {
+        free_slots: 0,
+        ..beat()
+    };
+    poll(&state, &tok, full()).await;
+    let ids = ["RUNA", "RUNB", "RUNC", "RUND", "RUNE"];
+    for id in ids {
+        seed_run(&f, &state, id, id).await;
+        let sets = [
+            ("executor", text("local")),
+            ("local_state", text("queued")),
+            ("runner_machine", text("Priya's MacBook")),
+            ("created_at", text(&hence(-9))),
+        ];
+        t.set_run(TEAM, id, &sets).await.unwrap();
+    }
+    let made = |h: i64, of: &'static str| {
+        let t = tables(&state);
+        async move {
+            let mut w = t.work(TEAM, PRIYA, of).await.unwrap().unwrap();
+            w.created_at = hence(h);
+            w
+        }
+    };
+    let newer = made(-1, "RUNA").await;
+    t.put_work(&newer).await.unwrap();
+    let older = made(-2, "RUNB").await;
+    t.put_work(&older).await.unwrap();
+    // The newest of all, but on an open pull request.
+    let mut fix = made(0, "RUNC").await;
+    fix.follow_up = true;
+    t.put_work(&fix).await.unwrap();
+    // Older than the others: held back, and for another machine.
+    let mut held = made(-5, "RUND").await;
+    (held.fallback_at, held.hold_until) = (super::now() + 7200, super::now() + 3600);
+    t.put_work(&held).await.unwrap();
+    let mut there = made(-6, "RUNE").await;
+    there.target_device = "dev_other".into();
+    t.put_work(&there).await.unwrap();
+    let r = rows(&state, &tok, &ids.join(","), false).await;
+    let places: Vec<u64> = r.iter().map(|x| x["place"].as_u64().unwrap_or(0)).collect();
+    assert_eq!(places, [3, 2, 1, 0, 0], "{r:?}");
+    assert_eq!(r[0]["waits_since"], json!(newer.created_at));
+    assert_eq!(r[4]["waits_since"], json!(there.created_at));
+    assert_ne!(r[0]["waits_since"], r[0]["started_at"]);
+    // With room it is offered them in just this order.
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"][0]["run_id"], "RUNC", "{v}");
+    let r = rows(&state, &tok, "RUNA,RUNB,RUNC", false).await;
+    let places: Vec<u64> = r.iter().map(|x| x["place"].as_u64().unwrap_or(0)).collect();
+    assert_eq!(places, [2, 1, 0], "{r:?}");
+}
+
 async fn cancel(state: &AppState, tok: &str, run: &str) -> (StatusCode, Value) {
     read(steer::cancel(State(state.clone()), bearer(tok), Path(run.into())).await).await
 }

@@ -1132,6 +1132,66 @@ fn run_token(
     )
 }
 
+/// Whether this machine can take the waiting round `w` now, its room aside.
+fn may_take(
+    w: &Work,
+    run: Option<&RunRecord>,
+    person: &PersonState,
+    goes_on: bool,
+    machine: &common::local_runs::route::Machine,
+    team: &super::Team,
+    t_now: i64,
+) -> bool {
+    let roomy = common::local_runs::route::Machine {
+        busy: 0,
+        free_slots: 1,
+        ..machine.clone()
+    };
+    w.not_before() <= t_now
+        && offer_of(w).allowed_by(person)
+        && goes_on::may_have(run, w, goes_on)
+        // A follow-up goes only to the machine its run started on.
+        && common::local_runs::follow::offer_to(&w.target_device, &machine.device_id)
+        && common::local_runs::route::ready_for(&roomy, &w.repo, &team.policy.local_runs, t_now)
+}
+
+/// The person's waiting rounds by run: since when each waits, and its place
+/// among those this machine takes next, in the order [`make_offers`] goes (0
+/// for one it can't take now).
+pub(super) async fn line_of(
+    state: &AppState,
+    c: &Caller,
+) -> Result<HashMap<String, (String, u32)>, String> {
+    let t = tables(state);
+    let (id, t_now) = (&c.device, now());
+    let mut works = t.works(&id.team_id, &id.person_id).await?;
+    works.retain(|w| w.state != "claimed");
+    if works.is_empty() {
+        return Ok(HashMap::new());
+    }
+    works.sort_by_key(|w| common::local_runs::follow::queue_order(w.follow_up, &w.created_at));
+    let team = super::team(state, &id.team_id).await?;
+    let settings = t.settings_of(&id.team_id, &id.person_id).await?;
+    let person = person_state(&settings, id, &team);
+    let takes = !person.paused && !team.paused() && team.on();
+    let (goes_on, machine) = (goes_on::can(id), id.for_route(0));
+    let mut out = HashMap::new();
+    let mut place = 0;
+    for w in works {
+        let run = t.run_local(&w.team_id, &w.run_id).await?;
+        // A run that ended while it waited is offered to nobody.
+        if run.as_ref().is_some_and(|r| r.round_over(&w)) {
+            continue;
+        }
+        let waits = w.state == "queued" || (w.state == "offered" && w.offer_until < t_now);
+        let next =
+            takes && waits && may_take(&w, run.as_ref(), &person, goes_on, &machine, &team, t_now);
+        place += u32::from(next);
+        out.insert(w.run_id, (w.created_at, if next { place } else { 0 }));
+    }
+    Ok(out)
+}
+
 /// Offers for this machine: the person's waiting rounds it can take now.
 async fn make_offers(
     state: &AppState,
@@ -1207,18 +1267,15 @@ async fn make_offers(
         if machine.busy >= machine.free_slots {
             break;
         }
-        if w.not_before() > t_now {
-            continue;
-        }
-        if !offer_of(w).allowed_by(person) || !goes_on::may_have(runs.get(&w.run_id), w, goes_on) {
-            continue;
-        }
-        // A follow-up goes only to the machine its run started on.
-        if !common::local_runs::follow::offer_to(&w.target_device, &c.device.device_id) {
-            continue;
-        }
-        if !common::local_runs::route::ready_for(&machine, &w.repo, &team.policy.local_runs, t_now)
-        {
+        if !may_take(
+            w,
+            runs.get(&w.run_id),
+            person,
+            goes_on,
+            &machine,
+            team,
+            t_now,
+        ) {
             continue;
         }
         let offer_id = ulid::Ulid::new().to_string();

@@ -11984,6 +11984,16 @@
               "$ref": "#/components/schemas/RunQuestion"
             },
             "description": "What it waits for a person to answer, empty when nothing can be\nanswered now."
+          },
+          "waits_since": {
+            "type": "string",
+            "description": "Since when its round waits for one of the person's machines (RFC\n3339). Empty when none waits; an older server never says it."
+          },
+          "place": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Its place among the rounds the machine that asks takes next: 1 is the\nnext one. 0 when it has none there, or an older server doesn't say.",
+            "minimum": 0
           }
         }
       },
