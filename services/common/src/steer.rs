@@ -617,10 +617,10 @@ pub fn beside_plan(answers: &[crate::run_questions::Answer]) -> String {
     let mut out = String::new();
     for a in after_plan(answers) {
         if out.is_empty() {
-            out.push_str(&format!(
+            out.push_str(
                 "\n## Written after the plan was made: follow it\nThe oldest comes first. Where two \
-                 of them differ, the later one counts.\n"
-            ));
+                 of them differ, the later one counts.\n",
+            );
         }
         let who = match a.author.trim() {
             "" => String::new(),
