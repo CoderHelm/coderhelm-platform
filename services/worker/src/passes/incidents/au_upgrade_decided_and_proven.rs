@@ -279,6 +279,7 @@ fn the_type_check_runs_though_ci_has_none_and_is_recorded_on_the_head() {
         job: "lint".into(),
         dir: None,
         sandbox: true,
+        runs: Default::default(),
     }];
     assert!(!checks::mirrored_steps(&ci)
         .iter()

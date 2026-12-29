@@ -192,6 +192,14 @@ pub struct SandboxRecord {
     /// The source `steps` ran on (`sandbox::source_key`). Newer code has
     /// another one, and a step red on this code says nothing about it.
     pub on: String,
+    /// `steps` is the result an earlier step got on the same code: nothing
+    /// ran in this one.
+    pub kept: bool,
+    /// The checks ran once more on code they had been red on
+    /// (`held_fix::HeldFix::run_again`).
+    pub again: bool,
+    /// With `failure`: what held this fix before ("" when nothing did).
+    pub held_before: String,
 }
 
 /// One check step's result, with the kinds of check it is.

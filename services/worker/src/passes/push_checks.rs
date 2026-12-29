@@ -258,7 +258,7 @@ pub(crate) struct Hold {
 }
 
 /// What a red step's hold says: each step that holds it, with its failures.
-fn red_said(sandbox: &super::proof::SandboxRecord, why: &str) -> (String, Vec<String>) {
+pub(crate) fn red_said(sandbox: &super::proof::SandboxRecord, why: &str) -> (String, Vec<String>) {
     let holding = sandbox.holding();
     if holding.is_empty() {
         return (why.to_string(), Vec::new());
@@ -327,7 +327,11 @@ pub(crate) fn decide(
             ..Default::default()
         }),
         Verdict::Unverified(why) => {
-            let line = push_gate::unverified_line(&why);
+            let line = if sandbox.held_before.is_empty() {
+                push_gate::unverified_line(&why)
+            } else {
+                push_gate::unverified_after_hold(&why, &sandbox.held_before)
+            };
             Gate::Push(Some(if ran.is_empty() {
                 format!("{line}\nNo test suite ran.")
             } else {
