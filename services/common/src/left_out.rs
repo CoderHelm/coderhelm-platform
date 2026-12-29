@@ -399,6 +399,7 @@ mod tests {
                 seen += 1;
                 let before: String = src[..i].chars().rev().take(120).collect();
                 let before: String = before.chars().rev().collect();
+                let before = before.replace("serde_json::json!", "json!");
                 assert!(
                     before.contains("left_out::clean(&json!({"),
                     "{name}: {before}"
