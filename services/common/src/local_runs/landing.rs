@@ -23,6 +23,9 @@ pub const SENT_AT: &str = "local_landing_sent_at";
 /// The commits it wrote, by repository (JSON): a second pickup goes on with
 /// the same commits instead of writing them again.
 pub const BUILT: &str = "local_landing_built";
+/// The commits CoderHelm wrote from its machines' work, for good ([`Own`], as
+/// JSON).
+pub const OWN: &str = "local_own_commits";
 /// The lease epoch the kept landing goes with. Every claim, takeover or move
 /// of the run raises the run's epoch, so a landing nobody took along stops
 /// counting by itself ([`RunRecord::landing`] is then `None`), whoever forgot
@@ -33,6 +36,46 @@ pub const HOLDER: &str = "cloud:land";
 
 /// Who holds the run's lease while it moves to the cloud with its work.
 pub const MOVER: &str = "cloud:worker";
+
+/// Commits CoderHelm wrote in one repository from the work of a round: every
+/// commit after `base` up to `tip`, one on top of the other. They carry the
+/// name of the machine's person, so only this record tells them from what that
+/// person pushed. One that was written again since (a rebase, a squash) is
+/// another commit, and not in here.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Own {
+    pub repo: String,
+    pub base: String,
+    pub tip: String,
+}
+
+/// The most of them a run keeps: the newest.
+const MOST_OWN: usize = 40;
+
+/// [`OWN`] of `rec` with `new` in it, for the write that keeps the commit;
+/// `None` when it is there already.
+pub fn with_own(rec: &RunRecord, new: Own) -> Option<(&'static str, AttributeValue)> {
+    if new.base.is_empty() || new.tip.is_empty() || rec.own_commits.contains(&new) {
+        return None;
+    }
+    let mut all = rec.own_commits.clone();
+    all.push(new);
+    let over = all.len().saturating_sub(MOST_OWN);
+    all.drain(..over);
+    let text = serde_json::to_string(&all).ok()?;
+    Some((OWN, AttributeValue::S(text)))
+}
+
+/// Whether the work at `key` is a person's: the copy they took over, or what
+/// they gave back. Its commits are theirs.
+pub fn is_a_persons(key: &str) -> bool {
+    let name = key.rsplit('/').next().unwrap_or(key);
+    matches!(name.trim_end_matches(".json"), HANDED_COPY | GIVEN_BACK)
+}
+
+/// The names of that work's blobs.
+pub const HANDED_COPY: &str = "handed-copy";
+pub const GIVEN_BACK: &str = "given-back";
 
 /// The fields that keep `m` on the run, for the write that accepts it.
 pub fn keep(m: &LandMessage, now: i64) -> Vec<(&'static str, AttributeValue)> {
@@ -147,6 +190,40 @@ pub fn pickup(rec: &RunRecord, m: &LandMessage, now: i64) -> Pickup {
 mod tests {
     use super::*;
     use crate::local_runs::lease::Lease;
+
+    #[test]
+    fn a_run_keeps_its_newest_commits_once_each() {
+        let own = |n: usize| Own {
+            repo: "fernway/shop".into(),
+            base: format!("b{n}"),
+            tip: format!("t{n}"),
+        };
+        let mut rec = RunRecord::default();
+        for n in 0..MOST_OWN + 2 {
+            let (field, kept) = with_own(&rec, own(n)).expect("a new one");
+            assert_eq!(field, OWN);
+            rec.own_commits = serde_json::from_str(kept.as_s().unwrap()).unwrap();
+        }
+        assert_eq!(rec.own_commits.len(), MOST_OWN);
+        assert_eq!(rec.own_commits.last(), Some(&own(MOST_OWN + 1)));
+        assert!(with_own(&rec, own(5)).is_none(), "kept already");
+        let no_base = Own {
+            base: String::new(),
+            ..own(99)
+        };
+        assert!(
+            with_own(&rec, no_base).is_none(),
+            "where it ends isn't known"
+        );
+    }
+
+    #[test]
+    fn work_a_person_made_is_told_by_its_key() {
+        use crate::local_runs::store::Tables;
+        let key = |name| Tables::blob_key("TEAM#1", "R", 2, name);
+        assert!(is_a_persons(&key(HANDED_COPY)) && is_a_persons(&key(GIVEN_BACK)));
+        assert!(!is_a_persons(&key("upload-1")) && !is_a_persons(&key("checkpoint-1")));
+    }
 
     fn message() -> LandMessage {
         LandMessage {

@@ -173,6 +173,31 @@ pub(crate) struct Next {
     pub fix: Option<Fix>,
 }
 
+/// What a look sends of what waits on a run.
+#[derive(Clone, Copy, PartialEq)]
+enum Steps {
+    All,
+    /// Only what has a parked fix go on.
+    Resumes,
+    /// Only the next steps of a comment's round that began.
+    Comments,
+}
+
+impl Next {
+    fn is(&self, what: Steps) -> bool {
+        let message = || serde_json::from_value(self.message.clone());
+        match what {
+            Steps::All => true,
+            Steps::Resumes => {
+                self.fix.is_none() && matches!(message(), Ok(WorkerMessage::Resume(_)))
+            }
+            Steps::Comments => {
+                matches!(message(), Ok(WorkerMessage::Feedback(m)) if m.round_attempt > 0)
+            }
+        }
+    }
+}
+
 /// The run record's field for triggers that wait for the working round.
 pub(crate) const NEXT_FIELD: &str = "local_follow_next";
 /// What the waiting round is for, in the server's words.
@@ -1128,16 +1153,7 @@ pub(crate) async fn hold(
             return comes_again(state, again, 60).await;
         }
     };
-    let ids = match again {
-        WorkerMessage::Feedback(m) => {
-            let comments: Vec<u64> = m.comments.iter().filter_map(|c| c.comment_id).collect();
-            follow::trigger_ids(m.review_id, &comments, &[], "")
-        }
-        // One look at the checks is enough, however often it was asked for.
-        WorkerMessage::Resume(_) => vec!["resume".to_string()],
-        _ => Vec::new(),
-    };
-    match keep_next(state, team, run_id, &ids, again, None).await {
+    match keep_for_later(state, team, run_id, again).await {
         Ok(new) => {
             info!(
                 run_id,
@@ -1170,6 +1186,104 @@ pub(crate) async fn hold(
         }
     }
     Ok(true)
+}
+
+/// Whether an earlier comment's round of the run `item` still goes on: a step
+/// of it works, is queued, or is kept here. Its deadline moves on with each
+/// step that is queued (`feedback::still_comes`); past it nothing of the round
+/// is left but its work.
+fn a_comment_goes_first(
+    item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+) -> bool {
+    use common::run_round::{Kind, Round, SWEEP_GRACE_SECS};
+    let Some(round) = Round::from_item(item).filter(|r| r.kind == Kind::Feedback) else {
+        return false;
+    };
+    let kept = item.get(NEXT_FIELD).and_then(|v| v.as_s().ok());
+    let kept = kept.and_then(|t| serde_json::from_str::<Vec<Next>>(t).ok());
+    if kept
+        .unwrap_or_default()
+        .iter()
+        .any(|n| n.is(Steps::Comments))
+    {
+        return true;
+    }
+    let due = chrono::DateTime::parse_from_rfc3339(&round.deadline_at);
+    due.is_ok_and(|d| super::now() < d.timestamp() + SWEEP_GRACE_SECS as i64)
+}
+
+/// Keeps the comment `m` for later while a parked fix of its run
+/// (`round::a_fix_goes_first`) or an earlier comment goes first: whether it
+/// did.
+pub(crate) async fn after_the_fix(
+    state: &WorkerState,
+    m: &common::messages::FeedbackMessage,
+) -> Result<bool, NotKept> {
+    use crate::passes::{round, token_room};
+    // On a person's pull request the comment's round takes the fix's work up.
+    if crate::clients::kept::current().is_some() {
+        return Ok(false);
+    }
+    let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
+    let again = WorkerMessage::Feedback(m.clone());
+    let item = match token_room::run_item(state, team, run_id).await {
+        Ok(item) => item,
+        Err(e) => {
+            warn!(run_id, error = %e, "The run's round couldn't be read; the comment comes again");
+            return comes_again(state, &again, 60).await;
+        }
+    };
+    let fix_first = round::a_fix_goes_first(&item);
+    // A next step, or another try, is of the round that is on the run.
+    let begins = m.round_attempt == 0 && m.model_retries == 0 && m.github_wait.waits == 0;
+    if !fix_first && !(begins && a_comment_goes_first(&item)) {
+        return Ok(false);
+    }
+    let first = match (fix_first, token_room::is_token_wait(&item)) {
+        (true, true) => "A fix on the pull request waits for the token limit",
+        (true, false) => "A fix on the pull request goes first",
+        (false, _) => "An earlier comment on the pull request goes first",
+    };
+    match keep_for_later(state, team, run_id, &again).await {
+        Ok(true) => {
+            let line = format!("{first}. What was said there now is looked at right after it.");
+            crate::passes::add_progress_note(state, team, run_id, &line).await;
+        }
+        Ok(false) => {}
+        Err(e) => {
+            warn!(run_id, error = %e, "The comment wasn't kept; it comes again");
+            return comes_again(state, &again, 300).await;
+        }
+    }
+    if token_room::is_token_wait(&item) {
+        // The limit may allow the fix by now.
+        token_room::wake_team(state, team, &[&item]).await;
+    }
+    // The fix may have ended in the same moment, and nobody else sends this.
+    let round = tables(state).run_local(team, run_id).await;
+    let round = round.ok().flatten().map_or(0, |r| r.round);
+    release_or_later(state, team, run_id, round).await;
+    Ok(true)
+}
+
+/// Keeps `again` on the run until [`release_waiting`] sends it. Whether it is
+/// new.
+pub(crate) async fn keep_for_later(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    again: &WorkerMessage,
+) -> Result<bool, String> {
+    let ids = match again {
+        WorkerMessage::Feedback(m) => {
+            let comments: Vec<u64> = m.comments.iter().filter_map(|c| c.comment_id).collect();
+            follow::trigger_ids(m.review_id, &comments, &[], "")
+        }
+        // One look at the checks is enough, however often it was asked for.
+        WorkerMessage::Resume(_) => vec!["resume".to_string()],
+        _ => Vec::new(),
+    };
+    keep_next(state, team, run_id, &ids, again, None).await
 }
 
 /// [`hold`] where a round is routed. A message nobody could keep comes again
@@ -1405,44 +1519,60 @@ fn as_text(list: &[Next]) -> Result<String, String> {
 /// Sends what waited for a working round, or for the person who had the
 /// run. Each message leaves the list only once a queue has it, and is first
 /// marked as being sent: of two looks at once, one sends it. One that brings
-/// its fix back goes alone, and only once the run is `idle`.
+/// its fix back goes alone, and only once the run is `idle`. The next step of
+/// a comment's round goes before other comments. Whether any of `what` was
+/// there.
 async fn release_next(
     state: &WorkerState,
     team: &str,
     run_id: &str,
     idle: bool,
-) -> Result<(), String> {
+    what: Steps,
+) -> Result<bool, String> {
     let t = tables(state);
     let read = || super::land::read_text(state, team, run_id, NEXT_FIELD);
-    let mut mine: Option<Vec<Next>> = None;
+    let mut mine: Option<(Vec<Next>, bool)> = None;
     for _ in 0..SWAPS {
         let raw = read().await?;
         let mut list: Vec<Next> = serde_json::from_str(&raw).unwrap_or_default();
         if list.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let now = super::now();
         let mut took = Vec::new();
         let free = |n: &Next| now >= n.sending + SENDING_SECS;
-        let plain = list.iter().any(|n| n.fix.is_none() && free(n));
+        let what = match what {
+            Steps::All if list.iter().any(|n| n.is(Steps::Comments)) => Steps::Comments,
+            what => what,
+        };
+        let some = what != Steps::All;
+        for n in list.iter_mut().filter(|n| some && n.is(what) && free(n)) {
+            n.sending = now;
+            took.push(n.clone());
+        }
+        let plain = some || list.iter().any(|n| n.fix.is_none() && free(n));
         if let (false, true, Some(n)) = (plain, idle, list.iter_mut().find(|n| free(n))) {
             n.sending = now;
             took.push(n.clone());
         }
-        for n in list.iter_mut().filter(|n| n.fix.is_none() && free(n)) {
+        let rest = |n: &Next| !some && n.fix.is_none() && free(n);
+        for n in list.iter_mut().filter(|n| rest(n)) {
             n.sending = now;
             took.push(n.clone());
+        }
+        if took.is_empty() && some && !list.iter().any(|n| n.is(what)) {
+            return Ok(false);
         }
         if took.is_empty() {
             return Err("another look is sending what waited".into());
         }
         let to = as_text(&list)?;
         if t.swap_text(team, run_id, NEXT_FIELD, &raw, &to).await? == Write::Done {
-            mine = Some(took);
+            mine = Some((took, some));
             break;
         }
     }
-    let mine = mine.ok_or("others kept adding to the list")?;
+    let (mine, some) = mine.ok_or("others kept adding to the list")?;
     let (mut sent, mut later) = (0, false);
     for n in &mine {
         let delay = (5 + 10 * sent as i32).min(MAX_DELAY);
@@ -1483,11 +1613,15 @@ async fn release_next(
         }
         let to = as_text(&left)?;
         if t.swap_text(team, run_id, NEXT_FIELD, &raw, &to).await? == Write::Done {
+            let secs = match later {
+                true => MAX_DELAY.into(),
+                false => LOOK_SECS,
+            };
+            // The rest comes once what went has gone on.
+            let rest_waits = later || (some && refused.is_empty());
             return match left.is_empty() {
-                true => Ok(()),
-                false if later && look_again(state, team, run_id, 0, MAX_DELAY.into()).await => {
-                    Ok(())
-                }
+                true => Ok(true),
+                false if rest_waits && look_again(state, team, run_id, 0, secs).await => Ok(true),
                 false => Err("not all that waited could be sent".into()),
             };
         }
@@ -1522,17 +1656,114 @@ pub(crate) async fn release_waiting(
     if with_person(&rec) {
         return Ok(());
     }
+    // Or when the team's token limit allows it: the limit's wake looks here
+    // again, and the run it woke may not have begun yet.
+    match crate::passes::token_room::waits(state, team, run_id).await? {
+        Some(true) => {
+            return match look_again(state, team, run_id, rec.round, LOOK_SECS).await {
+                true => Ok(()),
+                false => Err("the next look couldn't be queued".into()),
+            }
+        }
+        Some(false) => return Ok(()),
+        None => {}
+    }
     // Or when the finished work has landed: whoever lands it looks here.
     if let Some(m) = rec.landing.as_ref().filter(|_| landing::on_its_way(&rec)) {
         return tell_not_landed(state, team, run_id, m, &rec.status).await;
     }
-    if [PENDING, QUEUED, RUNNING].contains(&rec.status.as_str()) {
+    // Or when a parked fix or an earlier comment has gone on: another comment
+    // never takes its branch. What has those go on may be kept here too.
+    let working = [PENDING, QUEUED, RUNNING].contains(&rec.status.as_str());
+    let item = crate::passes::token_room::run_item(state, team, run_id).await?;
+    let fix_first = crate::passes::round::a_fix_goes_first(&item);
+    let comment_first = a_comment_goes_first(&item);
+    if !working && (fix_first || comment_first) {
+        let what = match fix_first {
+            true => Steps::Resumes,
+            false => Steps::Comments,
+        };
+        // With something left it has queued the next look.
+        if release_next(state, team, run_id, false, what).await? {
+            return Ok(());
+        }
+        if fix_first {
+            nudge_the_fix(state, team, run_id, &item).await?;
+        }
+    }
+    if working || fix_first || comment_first {
         return match look_again(state, team, run_id, rec.round, LOOK_SECS).await {
             true => Ok(()),
             false => Err("the next look couldn't be queued".into()),
         };
     }
-    release_next(state, team, run_id, true).await
+    let sent = release_next(state, team, run_id, true, Steps::All).await;
+    sent.map(|_| ())
+}
+
+/// When a parked fix was last sent on by a look, in seconds.
+const NUDGED_FIELD: &str = "local_fix_nudged_at";
+/// How long a parked fix sits idle before a look sends it on. A message for
+/// it that waits longer than this in the queue is noted on the run.
+const FIX_IDLE_SECS: i64 = 300;
+
+/// Sends a parked fix on that nothing else has go on: its own message was
+/// lost. Never beside a working step, nor while a message for it is due.
+async fn nudge_the_fix(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+) -> Result<(), String> {
+    use common::ci_watch::DUE_FIELD;
+    let now = super::now();
+    let text = |k: &str| item.get(k).and_then(|v| v.as_s().ok());
+    let number = |k: &str| {
+        let n = item.get(k).and_then(|v| v.as_n().ok());
+        n.and_then(|n| n.parse::<i64>().ok()).unwrap_or(0)
+    };
+    let last = text("updated_at").and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+    let idle = last.is_some_and(|t| t.timestamp() + FIX_IDLE_SECS < now);
+    let due = number(DUE_FIELD) + FIX_IDLE_SECS > now;
+    if !idle || due || text("github_wait").is_some_and(|w| !w.is_empty()) {
+        return Ok(());
+    }
+    let mine = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", s(team))
+        .key("run_id", s(run_id))
+        .update_expression("SET #at = :now")
+        .condition_expression(
+            "#s = :waits AND (attribute_not_exists(#at) OR #at < :idle) \
+             AND (attribute_not_exists(writer_until) OR writer_until < :now)",
+        )
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#at", NUDGED_FIELD)
+        .expression_attribute_values(":waits", s(common::run_status::AWAITING_CI))
+        .expression_attribute_values(":now", n(now))
+        .expression_attribute_values(":idle", n(now - FIX_IDLE_SECS))
+        .send()
+        .await;
+    match mine {
+        Ok(_) => {}
+        Err(e) if common::run_fail::is_condition_failed(&e) => return Ok(()),
+        Err(e) => return Err(aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string()),
+    }
+    let again = common::messages::ResumeMessage {
+        team_id: team.to_string(),
+        run_id: run_id.to_string(),
+        installation_id: number("installation_id").max(0) as u64,
+        ..Default::default()
+    };
+    match crate::passes::resume::resume_round(state, &again, 0).await {
+        true => {
+            info!(run_id, "Local runs: a parked fix that sat idle is sent on");
+            Ok(())
+        }
+        false => Err("the parked fix couldn't be sent on".into()),
+    }
 }
 
 /// Whether a run can go on with a fix that waited.
@@ -2015,7 +2246,7 @@ async fn asked_in(state: &WorkerState, team: &str, run_id: &str, round: u32) -> 
 /// What waited for a fix round comes right after it: those rounds take the
 /// run's writer slot in turn.
 pub(super) async fn release_after_fix(state: &WorkerState, team: &str, run_id: &str, round: u32) {
-    if let Err(e) = release_next(state, team, run_id, false).await {
+    if let Err(e) = release_next(state, team, run_id, false, Steps::All).await {
         warn!(run_id, error = %e, "Local runs: what waited for the round comes later");
         look_soon(state, team, run_id, round).await;
     }

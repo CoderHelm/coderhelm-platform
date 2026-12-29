@@ -2059,6 +2059,9 @@ pub async fn run(
     if let Some(pending) =
         run_round::Round::from_item(&run_record).filter(|r| r.state == run_round::State::Pending)
     {
+        if pull_is_over(state, &msg, &run_record).await.is_err() {
+            return Ok(());
+        }
         return run_pending_round(state, &msg, &run_record, pending, created_at, &start).await;
     }
 
@@ -2127,6 +2130,21 @@ pub async fn run(
     // must not be "fixed" again (that replayed failures a later push had
     // already fixed). A failed lookup filters by recency only.
     let branch_head = current_branch_head(state, &msg, &run_record).await;
+    // A pull request that merged has no checks left to fix, and a closed one
+    // has none for now: a failed check, or a branch that can't be read, is
+    // when to ask.
+    if branch_head.is_none() || events.iter().any(|e| e.event_type == "ci_failed") {
+        match pull_is_over(state, &msg, &run_record).await {
+            Err(()) => return Ok(()),
+            // Neither the branch nor the pull request could be read: what
+            // the events say is no reason for a round now.
+            Ok(super::pull_ended::Pull::Unread) if branch_head.is_none() => {
+                send_delayed_resume(state, &msg, 120).await;
+                return Ok(());
+            }
+            Ok(_) => {}
+        }
+    }
     let (events, stale_events) = split_stale_ci_events(events, branch_head.as_deref());
     if !stale_events.is_empty() {
         info!(
@@ -4440,13 +4458,13 @@ pub async fn run(
                         // The team's daily or monthly limit refused the
                         // attempt's model calls: it never ran, and another
                         // attempt meets the same limit. Not a fix attempt
-                        // spent: the run waits on the limit and the round
-                        // starts again from the head after it (the ending a
-                        // parked round takes, `RoundEnd::Limited`).
+                        // spent: the run waits on the limit, and after it the
+                        // round goes on from its work, or starts again from
+                        // the head when it has none (the ending a parked
+                        // round takes, `RoundEnd::Limited`).
                         if let Some(why) = limit_refused(&*e) {
                             warn!(run_id = msg.run_id, reason = %why, "CI fix attempt refused by the usage limit: it never ran, the run waits on the limit");
-                            super::round::drop_wip(&round_pr, &ci_round.wip_branch).await;
-                            super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                            super::round::waits_for_the_limit(&round_pr, &ci_round).await;
                             mark_events_processed(state, &msg.run_id, &events).await;
                             return super::end_at_usage_limit(
                                 state,
@@ -5290,7 +5308,7 @@ pub async fn run(
             mark_events_processed(state, &msg.run_id, &events).await;
             match end {
                 RoundEnd::Parked => return Ok(()),
-                RoundEnd::Limited(why) => {
+                RoundEnd::Limited(why, _) => {
                     return super::end_at_usage_limit(
                         state,
                         &ctx.ticket_msg,
@@ -5578,6 +5596,8 @@ async fn fix_context(
         msg.installation_id,
         &state.http,
     )?;
+    let run = (msg.team_id.as_str(), msg.run_id.as_str());
+    super::local_run::land::knows_own_commits(state, &github, run).await;
 
     // This invocation's calls only: every run write adds them to what the
     // record holds. (Restoring a running total from the checkpoint and SETting
@@ -5621,8 +5641,8 @@ enum RoundEnd {
     Held { why: String, wip: String },
     /// The team's usage limit refused its model calls: it never ran, and no
     /// round runs until the limit is raised or the month turns. The limit's
-    /// words.
-    Limited(String),
+    /// words, and whether the round stays on the run to go on then.
+    Limited(String, bool),
 }
 
 /// Parks a round for a fresh invocation: the run waits (awaiting_ci) with
@@ -6458,10 +6478,8 @@ async fn run_fix_round(
             {
                 let why = m.to_string();
                 warn!(run_id = msg.run_id, reason = %why, "Fix round refused by the usage limit: it never ran");
-                // Nothing of it to keep: the run waits on the limit, and
-                // the round starts again from the head after it.
-                super::round::clear(state, &msg.team_id, &msg.run_id).await;
-                return Ok(RoundEnd::Limited(why));
+                let kept = super::round::waits_for_the_limit(&gh, &round).await;
+                return Ok(RoundEnd::Limited(why, kept));
             }
             warn!(run_id = msg.run_id, error = %e, "Fix round met an error; taking the way around it");
             // GitHub refusing for a while (its hourly limit, a 5xx, no
@@ -6768,7 +6786,7 @@ async fn run_pending_round(
     }
     match end {
         RoundEnd::Parked => {}
-        RoundEnd::Limited(why) => {
+        RoundEnd::Limited(why, _) => {
             super::end_at_usage_limit(
                 state,
                 &ctx.ticket_msg,
@@ -7882,7 +7900,7 @@ async fn after_planned_round(
     let ran = match end {
         RoundEnd::Done { files } => Ran::Finished { files },
         RoundEnd::Parked | RoundEnd::Incomplete | RoundEnd::Held { .. } => Ran::Unfinished,
-        RoundEnd::Limited(why) => Ran::Limited(why),
+        RoundEnd::Limited(why, _) => Ran::Limited(why),
     };
     let files = match ran {
         Ran::Finished { files } => files,
@@ -8847,7 +8865,8 @@ async fn set_run_awaiting_ci(
     let now = chrono::Utc::now().to_rfc3339();
     let delta = usage.unrecorded();
 
-    // Conditional on the run NOT being cancelled: a user cancel must be
+    // Conditional on the run NOT having ended meanwhile (cancelled, closed,
+    // or its pull request merged): a user cancel must be
     // durable — a racing CI-fix/resume invocation used to blindly overwrite
     // "cancelled" with "awaiting_ci" and resurrect the loop. Returns
     // Ok(false) when the run was cancelled so the caller stops rescheduling.
@@ -8898,8 +8917,9 @@ async fn set_run_awaiting_ci(
         {
             info!(
                 run_id,
-                "Run is cancelled — not restoring awaiting_ci; stopping loop"
+                "Run is cancelled, closed or merged — not restoring awaiting_ci; stopping loop"
             );
+            record_usage(state, &msg.team_id, run_id, usage).await;
             Ok(false)
         }
         Err(e) => Err(e.into()),
@@ -12123,7 +12143,8 @@ pub(crate) async fn record_usage(
 /// Why the condition of a run's ending refused the write ([`end_refused`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EndRefused {
-    /// A person cancelled or closed the run: their ending stands.
+    /// A person cancelled or closed the run, or its pull request merged:
+    /// that ending stands.
     EndedByPerson,
     /// The run's plan still has tasks in a repository it can write to
     /// (`run_ending::PLAN_GATE`): it isn't ended, and the owed step runs.
@@ -12140,6 +12161,8 @@ pub(crate) fn end_refused(status: &str, plan_owed: u64) -> EndRefused {
         EndRefused::EndedByPerson
     } else if plan_owed > 0 {
         EndRefused::PlanOwes
+    } else if status == common::run_status::MERGED {
+        EndRefused::EndedByPerson
     } else {
         EndRefused::Unknown
     }
@@ -13224,8 +13247,11 @@ async fn resume_multi_repo(
             save_repo_ci(state, msg, &ledger).await;
             return Ok(());
         }
-        RoundEnd::Limited(why) => {
-            ledger.after_round(&p.url);
+        RoundEnd::Limited(why, kept) => {
+            // One that stays is still this pull request's.
+            if !kept {
+                ledger.after_round(&p.url);
+            }
             save_repo_ci(state, msg, &ledger).await;
             return super::end_at_usage_limit(
                 state,
@@ -13959,6 +13985,30 @@ pub(crate) fn poll_delay(
     }
 }
 
+/// Asks the run's pull request before anything is fixed on it. `Err` when no
+/// round may start and the next look, if one is due, is on its way
+/// (`pull_ended::settle`); else what it said.
+async fn pull_is_over(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    run_record: &RunRecord,
+) -> Result<super::pull_ended::Pull, ()> {
+    use super::pull_ended::{settle, Pull, CLOSED_LOOK_SECS, RETRY_SECS};
+    match settle(state, msg, run_record).await {
+        Pull::Ended => Err(()),
+        Pull::Closed => {
+            info!(run_id = %msg.run_id, "The run's pull request is closed: no fix round starts while it is");
+            send_delayed_resume(state, msg, CLOSED_LOOK_SECS).await;
+            Err(())
+        }
+        Pull::Later => {
+            send_delayed_resume(state, msg, RETRY_SECS).await;
+            Err(())
+        }
+        said => Ok(said),
+    }
+}
+
 /// Send a delayed resume message to the CI fix queue.
 /// `delay_seconds` can be 0 (immediate) or up to 900 (15 min, SQS max).
 async fn send_delayed_resume(state: &WorkerState, msg: &ResumeMessage, delay_seconds: i32) {
@@ -13983,8 +14033,8 @@ async fn send_delayed_resume(state: &WorkerState, msg: &ResumeMessage, delay_sec
         hand_off_after_ci_wait(state, msg).await;
         return;
     }
-    // Final backstop: never re-arm the resume loop for a run a person ended
-    // (cancelled or closed).
+    // Final backstop: never re-arm the resume loop for a run that ended
+    // meanwhile (cancelled, closed, or its pull request merged).
     let cancelled = state
         .dynamo
         .get_item()
@@ -13999,12 +14049,12 @@ async fn send_delayed_resume(state: &WorkerState, msg: &ResumeMessage, delay_sec
         .ok()
         .and_then(|r| r.item)
         .and_then(|i| i.get("status").and_then(|v| v.as_s().ok()).cloned())
-        .map(|st| common::run_status::ended_by_person(&st))
+        .map(|st| common::run_status::ended_elsewhere(&st))
         .unwrap_or(false);
     if cancelled {
         info!(
             run_id = msg.run_id,
-            "Run cancelled or closed — not scheduling delayed resume"
+            "Run cancelled, closed or merged — not scheduling delayed resume"
         );
         return;
     }
@@ -14113,7 +14163,7 @@ async fn set_run_complete(
         run_id,
         &common::run_ending::delivered(status, pr_number, &pr_url),
     );
-    let _ = state
+    let res = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -14123,6 +14173,8 @@ async fn set_run_complete(
             "SET #s = :s, updated_at = :t, current_pass = :cp, status_run_id = :sri, duration_s = :d \
              REMOVE error_message, #err",
         )
+        .condition_expression(common::run_status::not_ended("#s"))
+        .ended_values()
         .expression_attribute_names("#err", "error")
         .expression_attribute_names("#s", "status")
         // "completed" — the single terminal-success status. This path used
@@ -14134,6 +14186,16 @@ async fn set_run_complete(
         .expression_attribute_values(":d", attr_n(duration))
         .send()
         .await;
+    if res
+        .as_ref()
+        .is_err_and(common::run_fail::is_condition_failed)
+    {
+        let (now, owed) = ending_record(state, team_id, run_id).await;
+        if end_refused(&now, owed) == EndRefused::EndedByPerson {
+            info!(run_id, status = %now, "The run ended meanwhile: its ending is left as it is");
+            return;
+        }
+    }
     super::webhooks::emit_run(state, team_id, run_id, status).await;
     info!(
         run_id,

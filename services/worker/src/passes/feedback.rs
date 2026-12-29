@@ -31,8 +31,11 @@ pub async fn run(
 
     // While a person has the run, nothing here touches its branch or its
     // pull request: the whole message waits until the run goes on.
+    let asked = msg.clone();
     let again = crate::models::WorkerMessage::Feedback(msg.clone());
-    if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await? {
+    if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await?
+        || super::local_run::fix_route::after_the_fix(state, &asked).await?
+    {
         return Ok(());
     }
 
@@ -58,6 +61,8 @@ pub async fn run(
         msg.installation_id,
         &state.http,
     )?;
+    let run = (msg.team_id.as_str(), msg.run_id.as_str());
+    super::local_run::land::knows_own_commits(state, &github, run).await;
 
     // Re-review on a run whose PR was closed (branch superseded, manual
     // close): silently working against a closed PR confused users. Reattach
@@ -188,6 +193,11 @@ pub async fn run(
         }
     };
 
+    // A fix may have been parked while this waited for the slot.
+    if super::local_run::fix_route::after_the_fix(state, &asked).await? {
+        return Ok(());
+    }
+
     // The run's ticket and what its requester said not to do in earlier
     // rounds: a stored "one push" skips the extra update push below.
     let ticket_info = super::review_fix::Ticket::load(state, &msg.team_id, &msg.run_id).await;
@@ -212,6 +222,9 @@ pub async fn run(
         msg.review_body = w.round_body(&msg.review_body);
         super::local_run::sent_work::taken_up(state, &msg.team_id, &msg.run_id, &w.wip_branch)
             .await;
+    } else if let Some(ask) = ask_of_a_parked_fix(state, &msg).await {
+        // This round takes its place on the run.
+        msg.review_body = format!("{ask}\n\n## The new comment\n{}", msg.review_body);
     }
 
     // Whether the pre-feedback conflict resolution pushed a merge commit —
@@ -1138,7 +1151,7 @@ Rules:
     // A fresh round may run on the assignee's machine
     // (`local_run::fix_route`); while a machine works on this run's round,
     // the feedback waits its turn.
-    let mut sent = String::new();
+    let mut from_machine = None;
     if msg.round_attempt == 0 && prior.is_none() && held_work.is_none() {
         let kind = if ci_only {
             common::local_runs::api::run::RoundKind::CiFix
@@ -1161,14 +1174,7 @@ Rules:
         .await
         {
             super::local_run::fix_route::Routed::Cloud => {
-                // What a machine sent of this round before.
-                sent = super::local_run::sent_work::for_round(
-                    state,
-                    (&msg.team_id, &msg.run_id),
-                    &crate::models::WorkerMessage::Feedback(msg.clone()),
-                    (kind, &formatted),
-                )
-                .await;
+                from_machine = Some(kind);
             }
             super::local_run::fix_route::Routed::Local => return Ok(()),
             // A round works on the machine now: this feedback waits for the
@@ -1177,6 +1183,24 @@ Rules:
             super::local_run::fix_route::Routed::Busy => return Ok(()),
         }
     }
+    // The cloud's from here on: while the team's token limit holds, it waits
+    // with the run, before anything of it began.
+    if held_by_the_limit(state, &asked).await {
+        return Ok(());
+    }
+    // What a machine sent of this round before.
+    let sent = match from_machine {
+        Some(kind) => {
+            super::local_run::sent_work::for_round(
+                state,
+                (&msg.team_id, &msg.run_id),
+                &crate::models::WorkerMessage::Feedback(msg.clone()),
+                (kind, &formatted),
+            )
+            .await
+        }
+        None => String::new(),
+    };
     // The round writes its checkpoints to its own WIP branch; the pull
     // request gets one commit when the round is done.
     let round_pr = super::round::Pr {
@@ -2245,7 +2269,8 @@ Rules:
         // PR, which a parallel pass saw first). That ends the run; it is not
         // this pass failing, and the cancel must stand.
         Err(e) if common::run_fail::is_condition_failed(&e) => {
-            info!(run_id = %msg.run_id, "Run was cancelled while feedback ran — leaving it cancelled");
+            info!(run_id = %msg.run_id, "Run was cancelled, closed or merged while feedback ran — left as it is");
+            super::resume::record_usage(state, &msg.team_id, &msg.run_id, &usage).await;
             return Ok(());
         }
         Err(e) => return Err(common::run_fail::error_text(&e).into()),
@@ -2406,6 +2431,7 @@ pub(super) async fn send_feedback_message(
     if state.config.feedback_queue_url.is_empty() {
         return false;
     }
+    still_comes(state, msg, delay as i64).await;
     let Ok(body) = serde_json::to_string(&WorkerMessage::Feedback(msg.clone())) else {
         return false;
     };
@@ -2421,6 +2447,32 @@ pub(super) async fn send_feedback_message(
         .is_ok()
 }
 
+/// Whether the team's token limit holds the cloud's round for `asked`: the
+/// limit is reached, or the run already waits for it. It is kept then.
+async fn held_by_the_limit(state: &WorkerState, asked: &FeedbackMessage) -> bool {
+    use super::token_room;
+    let (team, run_id) = (asked.team_id.as_str(), asked.run_id.as_str());
+    // The round is the cloud's, also on a run whose code a machine wrote.
+    let why = super::check_budget_exceeded(state, team).await;
+    let waits = matches!(token_room::waits(state, team, run_id).await, Ok(Some(_)));
+    (why.is_some() || waits) && token_room::comment_waits(state, asked, why.as_deref(), None).await
+}
+
+/// The token limit refused a model call of feedback that began at `begun`:
+/// what was asked for waits with the run, and comes again once the limit
+/// allows it. False for any other error.
+pub(crate) async fn wait_for_limit(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    e: &(dyn std::error::Error + 'static),
+    begun: &str,
+) -> bool {
+    match super::resume::limit_refused(e) {
+        Some(why) => super::token_room::comment_waits(state, msg, Some(&why), Some(begun)).await,
+        None => false,
+    }
+}
+
 /// Sends feedback again after a transient model error, per
 /// [`common::model_retry::requeue_delay`]. False once the policy is spent.
 pub(crate) async fn requeue_after_model_error(state: &WorkerState, msg: &FeedbackMessage) -> bool {
@@ -2434,6 +2486,41 @@ pub(crate) async fn requeue_after_model_error(state: &WorkerState, msg: &Feedbac
         warn!(run_id = %msg.run_id, retry = next.model_retries, delay, "model_error_requeued: feedback sent again after a transient model error");
     }
     sent
+}
+
+/// The next step of a comment's round is queued and comes in `delay` seconds:
+/// another comment doesn't take the round for one that nobody works on
+/// (`local_run::fix_route::after_the_fix`).
+async fn still_comes(state: &WorkerState, msg: &FeedbackMessage, delay: i64) {
+    use aws_sdk_dynamodb::types::AttributeValue::S;
+    if msg.round_attempt == 0 {
+        return;
+    }
+    let due = chrono::Utc::now() + chrono::Duration::seconds(delay);
+    let noted = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", S(msg.team_id.clone()))
+        .key("run_id", S(msg.run_id.clone()))
+        .update_expression("SET #round.deadline_at = :due")
+        .condition_expression("#round.#kind = :comment AND #round.deadline_at < :due")
+        .expression_attribute_names("#round", common::run_round::FIELD)
+        .expression_attribute_names("#kind", "kind")
+        .expression_attribute_values(":due", S(due.to_rfc3339()))
+        .expression_attribute_values(
+            ":comment",
+            S(common::run_round::Kind::Feedback.as_str().to_string()),
+        )
+        .send()
+        .await;
+    match noted {
+        Ok(_) => {}
+        Err(e) if common::run_fail::is_condition_failed(&e) => {}
+        Err(e) => {
+            warn!(run_id = %msg.run_id, error = %e, "The round's next step wasn't noted on the run")
+        }
+    }
 }
 
 /// Re-enqueue a feedback message to the feedback queue with an SQS delay, so a
@@ -2457,6 +2544,7 @@ async fn send_delayed_feedback(
         info!(run_id = %msg.run_id, "Run cancelled — not deferring feedback");
         return true;
     }
+    still_comes(state, msg, delay_seconds.into()).await;
     // Serialize back to the tagged wire form ({"type":"feedback", ...}) the worker
     // consumes. to_value on &FeedbackMessage avoids needing the struct to be Clone.
     let mut body = match serde_json::to_value(msg) {
@@ -4954,6 +5042,20 @@ mod write_schema_tests {
     }
 }
 
+/// What a parked fix that nothing else would ask for again was asked, when it
+/// has no work yet (`outstanding_work`) and its run doesn't go on by itself.
+async fn ask_of_a_parked_fix(state: &WorkerState, msg: &FeedbackMessage) -> Option<String> {
+    use common::run_round::{Kind, Round, State};
+    if msg.round_attempt > 0 {
+        return None;
+    }
+    let item = super::token_room::run_item(state, &msg.team_id, &msg.run_id).await;
+    let round = Round::from_item(&item.ok()?)?;
+    let only_here = matches!(round.kind, Kind::SecurityFix | Kind::PlannedWork);
+    let waits = round.state == State::Pending && only_here;
+    waits.then(|| format!("## Still to do from before\n{}", round.feedback.trim()))
+}
+
 /// The reply of a comment round whose last step was cut off before it gave
 /// its own account: what it changed is on the pull request's commit.
 const CUT_ACCOUNT: &str = "The changes for these comments are in the commit pushed to this pull \
@@ -4970,25 +5072,26 @@ async fn outstanding_work(
     github: &GitHubClient,
     msg: &FeedbackMessage,
 ) -> Option<common::held_work::Outstanding> {
-    let item = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.runs_table_name)
-        .key(
-            "team_id",
-            aws_sdk_dynamodb::types::AttributeValue::S(msg.team_id.clone()),
-        )
-        .key(
-            "run_id",
-            aws_sdk_dynamodb::types::AttributeValue::S(msg.run_id.clone()),
-        )
-        .send()
+    let item = super::token_room::run_item(state, &msg.team_id, &msg.run_id)
         .await
-        .ok()?
-        .item?;
-    // A round being worked or parked owns its WIP branch.
-    if common::run_round::Round::from_item(&item).is_some() {
-        return None;
+        .ok()?;
+    // This round has the run's writer slot, so nobody works on the one that is
+    // on the record: its work and its ask are taken up, never written over.
+    if let Some(round) = common::run_round::Round::from_item(&item) {
+        let pr = super::round::Pr {
+            state,
+            run: (&msg.team_id, &msg.run_id),
+            github,
+            owner: &msg.repo_owner,
+            repo: &msg.repo_name,
+            branch: item.get("branch")?.as_s().ok()?,
+        };
+        if !super::round::has_work(&pr, &round.wip_branch).await {
+            return None;
+        }
+        let why = "another comment came first";
+        let left = common::run_round::Incomplete::of(&round, why, &round.started_at);
+        return common::held_work::Outstanding::from_incomplete(&left);
     }
     if let Some(w) = common::run_round::Incomplete::from_item(&item)
         .as_ref()
@@ -5109,10 +5212,16 @@ async fn finish_branch_update(
         finish_without_change(state, msg).await;
         return Ok(());
     }
-    // The pushed update runs CI: the run waits for it like any feedback push.
+    wait_for_ci_again(state, msg).await;
+    Ok(())
+}
+
+/// The pushed update runs CI: the run waits for it like any feedback push.
+/// Only a run that really ended has nothing left to look at.
+pub(crate) async fn wait_for_ci_again(state: &WorkerState, msg: &FeedbackMessage) {
     use aws_sdk_dynamodb::types::AttributeValue as A;
     let now = chrono::Utc::now().to_rfc3339();
-    let _ = state
+    let waits = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -5131,7 +5240,8 @@ async fn finish_branch_update(
         .expression_attribute_values(":t", A::S(now))
         .send()
         .await;
-    if !state.config.ci_fix_queue_url.is_empty() {
+    let ended = waits.is_err_and(|e| common::run_fail::is_condition_failed(&e));
+    if !ended && !state.config.ci_fix_queue_url.is_empty() {
         let resume = serde_json::json!({
             "type": "resume",
             "team_id": msg.team_id,
@@ -5147,7 +5257,6 @@ async fn finish_branch_update(
             .send()
             .await;
     }
-    Ok(())
 }
 
 /// Pure: the PR comment that answers a person's top-level comment or review
