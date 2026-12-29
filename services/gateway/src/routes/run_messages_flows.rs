@@ -219,6 +219,12 @@ async fn a_finished_run_with_its_pull_request_open_starts_a_round_on_it() {
                 ("larkspur", "checkout")
             );
             assert!(m.review_body.contains(SAID), "{}", m.review_body);
+            let kept = &w.messages(RUN).await[0];
+            assert_eq!(
+                m.asked,
+                std::slice::from_ref(&kept.id),
+                "the round says when it is done"
+            );
         }
         other => panic!("not a feedback round: {other:?}"),
     }
@@ -470,4 +476,173 @@ async fn no_round_starts_on_a_run_a_person_has() {
     assert!(w.sent().is_empty(), "no round");
     assert_eq!(w.field(RUN, "status").await, "completed");
     assert_eq!(w.messages(RUN).await.len(), 2, "both are kept");
+}
+
+/// The answer says what becomes of the message, and it goes along as itself:
+/// the new run keeps it, and a Retry of that run takes it on.
+#[tokio::test]
+async fn a_message_goes_along_until_a_pull_request_has_it() {
+    let failed = ("status", json!("failed"));
+    for (yes, says) in [
+        ("", "codes the plan"),
+        ("given", "asks you about a new plan"),
+    ] {
+        let w = World::with_run(&[
+            failed.clone(),
+            ("current_pass", json!("implement")),
+            ("plan_yes", json!(yes)),
+        ])
+        .await;
+        let said = w.say("member", SAID).await.unwrap();
+        assert!(said.said.contains(says), "{yes}: {}", said.said);
+        let sent = w.sent();
+        let [common::messages::WorkerMessage::Ticket(ticket)] = &sent[..] else {
+            panic!("not a ticket: {sent:?}")
+        };
+        let [word] = &ticket.words[..] else {
+            panic!("{:?}", ticket.words)
+        };
+        assert_eq!((word.text.as_str(), word.is_carried()), (SAID, true));
+        assert_eq!(word.by_name, "priya-raman");
+
+        // The new run stopped before a pull request had it.
+        let kept = serde_json::to_string(&ticket.words).unwrap();
+        let mut item: std::collections::HashMap<String, AttributeValue> = [
+            ("run_id", "01NEXT"),
+            ("status", "failed"),
+            ("updated_at", "2026-12-27T15:00:00Z"),
+            ("repo", "larkspur/checkout"),
+            (steer::FIELD, kept.as_str()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), AttributeValue::S(v.into())))
+        .collect();
+        item.insert("installation_id".into(), AttributeValue::N("4242".into()));
+        let next = super::api::retry_message_as(&w.state, TEAM, "priya".into(), None, &item);
+        assert_eq!(next.await.unwrap().words.len(), 1);
+        let lines = |item: &std::collections::HashMap<String, AttributeValue>| -> Vec<String> {
+            let trigger = super::run_trigger::trigger(item, &Default::default());
+            super::run_activity::from_run(item, &trigger, "01NEXT")
+                .iter()
+                .filter(|e| matches!(e.kind, "said" | "heard" | "replied"))
+                .map(|e| e.text.clone())
+                .collect()
+        };
+        let shown = lines(&item);
+        assert!(shown[0].contains("before this run started"), "{shown:?}");
+        assert!(shown[1].contains("Retry takes it along"), "{shown:?}");
+
+        // Once one has, it is nobody's to do again.
+        let mut done = ticket.words.clone();
+        done[0].picked_at = "2026-12-27T14:00:00Z".into();
+        done[0].picked_by = "cloud".into();
+        done[0].done_at = "2026-12-27T14:30:00Z".into();
+        done[0].reply = "Pull request #12 was written with it.".into();
+        let kept = serde_json::to_string(&done).unwrap();
+        item.insert(steer::FIELD.into(), AttributeValue::S(kept));
+        let next = super::api::retry_message_as(&w.state, TEAM, "priya".into(), None, &item);
+        assert!(next.await.unwrap().words.is_empty());
+        let shown = lines(&item);
+        assert_eq!(shown.len(), 3, "{shown:?}");
+        assert_eq!(shown[2], "Pull request #12 was written with it.");
+    }
+}
+
+/// The answer said that the message is kept: once the person gave the run
+/// back, a Retry takes it along.
+#[tokio::test]
+async fn a_message_kept_while_a_person_had_the_run_goes_along() {
+    let w = World::with_run(&[
+        ("status", json!("failed")),
+        ("local_state", json!("taken_over")),
+        ("local_taken_over_by", json!("USER#sam")),
+    ])
+    .await;
+    let refused = w.say("member", SAID).await.err();
+    assert_eq!(refused, Some(StatusCode::CONFLICT));
+    let all = w.messages(RUN).await;
+    assert!(all.len() == 1 && all[0].unstarted(), "{all:?}");
+
+    let kept = serde_json::to_string(&all).unwrap();
+    let mut item: std::collections::HashMap<String, AttributeValue> = [
+        ("run_id", RUN),
+        ("status", "failed"),
+        ("repo", "larkspur/checkout"),
+        (steer::FIELD, kept.as_str()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), AttributeValue::S(v.into())))
+    .collect();
+    item.insert("installation_id".into(), AttributeValue::N("4242".into()));
+    let next = super::api::retry_message_as(&w.state, TEAM, "priya".into(), None, &item);
+    let words = next.await.unwrap().words;
+    assert_eq!(words.len(), 1, "{words:?}");
+    assert_eq!(
+        (words[0].text.as_str(), words[0].is_carried()),
+        (SAID, true)
+    );
+}
+
+/// An app's review or comment is its own round's alone: it never counts over
+/// what a person asked for. An account without a known type counts as one.
+#[tokio::test]
+async fn what_an_app_writes_is_no_persons_request() {
+    let w = World::with_run(&[("status", json!("completed")), ("pr_number", json!(18))]).await;
+    let run = (TEAM, RUN);
+    let person = json!({"login": "sam-okafor", "type": "User"});
+    let red = "Make it red";
+    let at = "2026-12-27T15:00:00Z";
+    let kept = super::run_messages::keep_pr_request(&w.state, run, &person, red, "review-9", at);
+    assert!(kept.await.is_some());
+    for (id, app) in [
+        ("review-10", json!({"login": "lint[bot]", "type": "Bot"})),
+        ("review-11", json!({"login": "lint"})),
+    ] {
+        let later = "2026-12-27T16:00:00Z";
+        let kept =
+            super::run_messages::keep_pr_request(&w.state, run, &app, "Make it blue", id, later);
+        assert_eq!(kept.await, None);
+        let said = "@coderhelm make it blue";
+        super::run_messages::keep_pr_comment(&w.state, TEAM, RUN, &app, said).await;
+    }
+    let all = w.messages(RUN).await;
+    assert_eq!(all.len(), 3, "the conversation shows them: {all:?}");
+    let asked = steer::asked_since(&all);
+    let asked: Vec<&str> = asked.iter().map(|a| a.answer.as_str()).collect();
+    assert_eq!(asked, [red]);
+}
+
+/// What a reviewer asks for is kept for the rounds after it, once, and the
+/// run's conversation doesn't show it.
+#[tokio::test]
+async fn a_request_in_a_review_is_kept_for_the_rounds() {
+    let w = World::with_run(&[("status", json!("completed")), ("pr_number", json!(18))]).await;
+    let person = json!({"login": "sam-okafor", "type": "User"});
+    for _ in 0..2 {
+        let kept = super::run_messages::keep_pr_request(
+            &w.state,
+            (TEAM, RUN),
+            &person,
+            "> Make it green\n\nMake it red after all",
+            "review-9",
+            "2026-12-27T15:00:00Z",
+        );
+        assert_eq!(kept.await.as_deref(), Some("review-9"));
+    }
+    let all = w.messages(RUN).await;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].text, "Make it red after all");
+    assert!(all[0].beside_the_plan() && all[0].is_quiet());
+    assert_eq!(all[0].at, "2026-12-27T15:00:00Z");
+    let kept = serde_json::to_string(&all).unwrap();
+    let item = [
+        ("run_id", RUN),
+        ("status", "completed"),
+        (steer::FIELD, &kept),
+    ];
+    let item = item.map(|(k, v)| (k.to_string(), AttributeValue::S(v.into())));
+    let item = std::collections::HashMap::from(item);
+    let trigger = super::run_trigger::trigger(&item, &Default::default());
+    let shown = super::run_activity::from_run(&item, &trigger, RUN);
+    assert!(shown.iter().all(|e| !e.text.contains("red after all")));
 }

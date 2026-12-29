@@ -984,9 +984,10 @@ pub(crate) async fn put_kept(state: &WorkerState, m: &PutKept) -> Result<bool, S
     if rec.state != Some(LocalState::TakenOver) || kept.is_empty() || kept != m.key {
         return Ok(false);
     }
-    let Some(acc) = t.blob::<super::land::Accepted>(&kept).await? else {
+    let Some(mut acc) = t.blob::<super::land::Accepted>(&kept).await? else {
         return Ok(false);
     };
+    super::land::in_own_words(state, team, run, &mut acc).await;
     let (owner, name) = acc
         .repo
         .split_once('/')
@@ -1191,7 +1192,10 @@ async fn carry(
     branch: &str,
 ) -> Result<bool, String> {
     let (team, run_id) = (mv.team, mv.run_id);
-    let (parts, several) = parts_of(state, t, ticket, l, branch).await?;
+    let (mut parts, several) = parts_of(state, t, ticket, l, branch).await?;
+    for part in &mut parts {
+        super::land::in_own_words(state, team, run_id, &mut part.work).await;
+    }
     let mut resumed = false;
     let mut everywhere = true;
     let mut failed: Option<String> = None;

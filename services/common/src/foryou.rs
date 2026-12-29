@@ -1999,6 +1999,9 @@ pub fn awaits_event(g: &Given, now: i64) -> bool {
 /// Said when a plan was approved, but the run that codes it can't find it.
 pub const PLAN_GONE: &str = "The plan you approved isn't there any more, so here is a new one.";
 
+/// Said when a person's message changes what an approved plan builds.
+pub const PLAN_CHANGED: &str = "Your message changes what gets built, so here is a new plan.";
+
 /// Whether a run stopped on [`PLAN_QUESTION`]: `asked` is what its record
 /// says it asked (`run_questions::FIELD_QUESTIONS`).
 pub fn waits_for_plan_yes(status: &str, asked: &str) -> bool {

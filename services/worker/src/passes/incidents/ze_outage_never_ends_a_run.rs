@@ -734,7 +734,7 @@ fn a_run_left_failed_is_taken_up_by_its_retry_not_planned_again() {
     );
     let src = include_str!("../mod.rs");
     let taken = src
-        .find("let taken = load_run_plan(state, msg, prev).await;")
+        .find("let mut taken = load_run_plan(state, msg, prev).await;")
         .expect("the earlier run's plan is loaded");
     let own = src[taken..]
         .find("own_plan = taken;")

@@ -185,13 +185,14 @@ async fn put(
     beside: Option<&str>,
 ) -> Result<Put, String> {
     let run_id = rec.run_id.as_str();
-    let Some(acc) = t.blob::<land::Accepted>(key).await? else {
+    let Some(mut acc) = t.blob::<land::Accepted>(key).await? else {
         let gone = Put::gone("CoderHelm doesn't have it any more");
         return Ok(Put {
             missing: true,
             ..gone
         });
     };
+    land::in_own_words(state, team, run_id, &mut acc).await;
     let branch = land::read_text(state, team, run_id, "local_pr_branch").await?;
     if acc.commits.is_empty() {
         return Ok(Put::gone("nothing is in it"));

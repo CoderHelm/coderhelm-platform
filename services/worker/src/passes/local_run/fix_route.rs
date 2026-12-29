@@ -999,6 +999,9 @@ async fn brief_for(
     // The fixer reads the plan and the rules the first round and the
     // reviewer read, and may run the repository's own check commands.
     let (plan_summary, plan) = fix_brief::plan_for_fix(state, t, ticket, run_id).await;
+    let asked = crate::passes::words::asked_since(state, &ticket.team_id, run_id).await;
+    let plan_summary =
+        common::steer::plan_summary(&common::steer::asked_since(&asked), &plan_summary);
     let (commands, recheck) = fix_brief::commands(github, ticket, head, &scope).await;
     Some(Brief {
         run_id: run_id.to_string(),
@@ -2208,6 +2211,8 @@ pub(crate) async fn landed(
     commit: &str,
     headline: &str,
 ) {
+    let ids = asked_in(state, team, run_id, round).await;
+    crate::passes::words::answered(state, team, run_id, &ids).await;
     let what = super::land::rec_text(state, team, run_id, WHAT_FIELD).await;
     if !commit.is_empty() {
         let line = follow::round_line(round, Place::Machine, &first_name(person), &what);
@@ -2217,6 +2222,25 @@ pub(crate) async fn landed(
         record_pr_line(state, team, run_id, commit, headline, &line).await;
     }
     release_after_fix(state, team, run_id, round).await;
+}
+
+/// The requests round `round` was started with, one round for all of them.
+async fn asked_in(state: &WorkerState, team: &str, run_id: &str, round: u32) -> Vec<String> {
+    let key = Tables::blob_key(team, run_id, round, "parts");
+    let parts: Parts = match tables(state).blob(&key).await {
+        Ok(parts) => parts.unwrap_or_default(),
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: what the round was asked couldn't be read");
+            return Vec::new();
+        }
+    };
+    let mut ids = Vec::new();
+    for m in parts.messages {
+        if let Ok(WorkerMessage::Feedback(m)) = serde_json::from_value(m) {
+            ids.extend(m.asked);
+        }
+    }
+    ids
 }
 
 /// What waited for a fix round comes right after it: those rounds take the

@@ -963,6 +963,8 @@ async fn own_pr_failures(
             round_attempt: 0,
             checks_only: String::new(),
             security_ticket: String::new(),
+            asked: vec![],
+            said: vec![],
         };
         let queue = if state.config.feedback_queue_url.is_empty() {
             &state.config.ticket_queue_url
@@ -2156,6 +2158,7 @@ fn ticket_on(
         team_instructions: String::new(),
         coder_learning: String::new(),
         person_direction: None,
+        words: Vec::new(),
         answers: Vec::new(),
         related: Vec::new(),
         new_run_id: Some(run_id.to_string()),
@@ -2526,6 +2529,7 @@ pub async fn act(state: &WorkerState, a: TestAction) -> Result<(), Err> {
                 team_instructions: String::new(),
                 coder_learning: String::new(),
                 person_direction: None,
+                words: Vec::new(),
                 answers: Vec::new(),
                 related: Vec::new(),
                 new_run_id: None,

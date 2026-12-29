@@ -775,6 +775,19 @@ pub(crate) enum Landed {
     Refused(String),
 }
 
+impl Landed {
+    /// Whether what the round was asked for is done: its work is on the pull
+    /// request, or there was nothing to change. A round that `wrote` files
+    /// none of which got there did nothing.
+    pub(crate) fn followed(&self, wrote: bool) -> bool {
+        match self {
+            Landed::Pushed { .. } => true,
+            Landed::Nothing => !wrote,
+            Landed::Refused(_) => false,
+        }
+    }
+}
+
 /// What stopped a fix round from inside. The class decides the way around
 /// it ([`way_around`]); none of them ends the round or the run by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1355,6 +1368,16 @@ mod tests {
             check_left: true,
             ..Default::default()
         }
+    }
+
+    /// What a round was asked for isn't done while its files aren't there.
+    #[test]
+    fn a_round_followed_what_it_was_asked_once_its_work_is_there() {
+        assert!(Landed::Pushed { files: 1 }.followed(true));
+        assert!(Landed::Nothing.followed(false));
+        assert!(!Landed::Nothing.followed(true));
+        assert!(!Landed::Refused("the head moved".into()).followed(true));
+        assert!(!Landed::Refused("the head moved".into()).followed(false));
     }
 
     /// A step that closed by itself in its wrap-up window with its checks

@@ -79,6 +79,21 @@ pub fn addressed_text(body: &str) -> String {
     out
 }
 
+/// The comment without the lines it quotes (`> …`): those are somebody else's
+/// words. Code stays, also where a line of it starts like a quote.
+pub fn without_quotes(body: &str) -> String {
+    let mut in_fence = false;
+    let own = body.lines().filter(|line| {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            return true;
+        }
+        in_fence || !t.starts_with('>')
+    });
+    own.collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
 fn word_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
@@ -435,6 +450,13 @@ mod tests {
             bare
         );
         assert_eq!(parse_ask("/coderhelm"), bare);
+    }
+
+    #[test]
+    fn a_quote_is_not_the_writers_own_words() {
+        let body = "> Make it blue\n\nMake it red\n```\n> npm test\n```\n  > or green";
+        assert_eq!(without_quotes(body), "Make it red\n```\n> npm test\n```");
+        assert_eq!(without_quotes("> Make it blue"), "");
     }
 
     #[test]
