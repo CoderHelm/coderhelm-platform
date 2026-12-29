@@ -769,16 +769,64 @@ pub const RETRY_RED_CI_REMOVES: [&str; 4] = [
     "round_redrives",
 ];
 
-/// The update a person's Retry of a red CI stop makes on the run record:
-/// waiting on CI again, the push, stall and cycle counts afresh
-/// ([`RETRY_RED_CI_FIELD`]) and [`RETRY_RED_CI_REMOVES`] gone. Its names
-/// and values: `#s`, `#fresh`, `:s`, `:sri`, `:p`, `:t`, `:zero`, `:no`.
-pub fn retry_red_ci_update() -> String {
-    format!(
-        "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t, #fresh = :t, \
-         auto_fix_pushes = :zero, stall_count = :zero, last_fix_noop = :no REMOVE {}",
-        RETRY_RED_CI_REMOVES.join(", ")
-    )
+/// What a person's Retry of a CI fix writes on the run record: the fields it
+/// sets and those it removes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetryUpdate {
+    pub set: Vec<(&'static str, AttributeValue)>,
+    pub remove: Vec<&'static str>,
+}
+
+/// A run that stopped on red CI, or on a CI fix it held, waits on CI again:
+/// the push, stall and cycle counts afresh ([`RETRY_RED_CI_FIELD`]) and
+/// [`RETRY_RED_CI_REMOVES`] gone. `round`: the held round, which goes on
+/// first in place of its ending.
+pub fn retry_ci_fix(run_id: &str, now: &str, round: Option<&Round>) -> RetryUpdate {
+    let waiting = crate::run_ending::working(crate::run_ending::Working::AwaitingCi, run_id);
+    let mut set = vec![
+        ("status", s("awaiting_ci")),
+        ("status_run_id", waiting.sri_attr()),
+        ("current_pass", s("awaiting_ci")),
+        ("updated_at", s(now)),
+        (RETRY_RED_CI_FIELD, s(now)),
+        ("auto_fix_pushes", n(0)),
+        ("stall_count", n(0)),
+        ("last_fix_noop", AttributeValue::Bool(false)),
+    ];
+    let mut remove = RETRY_RED_CI_REMOVES.to_vec();
+    if let Some(r) = round {
+        set.push((FIELD, r.to_attr()));
+        remove.push(INCOMPLETE_FIELD);
+    }
+    RetryUpdate { set, remove }
+}
+
+impl RetryUpdate {
+    /// The update expression, over [`RetryUpdate::names`] and
+    /// [`RetryUpdate::values`].
+    pub fn expression(&self) -> String {
+        let set: Vec<String> = (0..self.set.len())
+            .map(|i| format!("#set{i} = :set{i}"))
+            .collect();
+        let gone: Vec<String> = (0..self.remove.len())
+            .map(|i| format!("#gone{i}"))
+            .collect();
+        format!("SET {} REMOVE {}", set.join(", "), gone.join(", "))
+    }
+
+    pub fn names(&self) -> Vec<(String, String)> {
+        let set = self.set.iter().enumerate();
+        let gone = self.remove.iter().enumerate();
+        set.map(|(i, (k, _))| (format!("#set{i}"), k.to_string()))
+            .chain(gone.map(|(i, k)| (format!("#gone{i}"), k.to_string())))
+            .collect()
+    }
+
+    pub fn values(&self) -> Vec<(String, AttributeValue)> {
+        let set = self.set.iter().enumerate();
+        set.map(|(i, (_, v))| (format!(":set{i}"), v.clone()))
+            .collect()
+    }
 }
 
 /// Whether Retry goes straight back to the red check on the run's own pull
@@ -988,20 +1036,36 @@ mod tests {
     /// same run; any other stop starts the ticket over as before.
     #[test]
     fn a_retry_counts_the_fix_loop_afresh_and_keeps_what_was_learned() {
-        let u = retry_red_ci_update();
-        let removes = &u[u.find(" REMOVE ").expect("removes") + 8..];
-        for field in RETRY_RED_CI_REMOVES {
-            assert!(removes.split(", ").any(|f| f == field), "{field}: {u}");
+        let round = Round::start(Kind::CiFix, 1, "abc", "Fix CI.", true, now());
+        for held in [None, Some(&round)] {
+            let u = retry_ci_fix("r1", "t", held);
+            for field in RETRY_RED_CI_REMOVES {
+                assert!(u.remove.contains(&field), "{field}: {u:?}");
+            }
+            for (field, starts) in [
+                ("auto_fix_pushes", n(0)),
+                ("stall_count", n(0)),
+                ("last_fix_noop", AttributeValue::Bool(false)),
+                (RETRY_RED_CI_FIELD, s("t")),
+            ] {
+                assert!(u.set.contains(&(field, starts)), "{field}: {u:?}");
+            }
+            assert_eq!(u.remove.contains(&INCOMPLETE_FIELD), held.is_some());
+            assert_eq!(u.set.iter().any(|(k, _)| *k == FIELD), held.is_some());
+            // What the earlier fixes learned is never touched.
+            let names = u.names();
+            assert!(!names.iter().any(|(_, field)| field == "ci_held_fix"));
+            // The table refuses a name or a value the expression doesn't use.
+            let said = format!("{} ", u.expression().replace(',', " "));
+            let values = u.values();
+            for used in names
+                .iter()
+                .map(|(k, _)| k)
+                .chain(values.iter().map(|(k, _)| k))
+            {
+                assert!(said.contains(&format!("{used} ")), "{used}: {said}");
+            }
         }
-        for counted in [
-            "auto_fix_pushes = :zero",
-            "stall_count = :zero",
-            "last_fix_noop = :no",
-        ] {
-            assert!(u.contains(counted), "{counted}: {u}");
-        }
-        // What the earlier fixes learned is never removed.
-        assert!(!u.contains("ci_held_fix"), "{u}");
     }
 
     #[test]

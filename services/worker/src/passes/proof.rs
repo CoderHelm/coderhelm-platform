@@ -198,6 +198,8 @@ pub struct SandboxRecord {
     /// The checks ran once more on code they had been red on
     /// (`held_fix::HeldFix::run_again`).
     pub again: bool,
+    /// With `failure`: what held this fix before ("" when nothing did).
+    pub held_before: String,
 }
 
 /// One check step's result, with the kinds of check it is.

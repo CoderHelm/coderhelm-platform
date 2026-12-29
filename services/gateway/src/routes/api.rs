@@ -3424,6 +3424,21 @@ async fn retry_landing(
     Ok(())
 }
 
+/// `update` with what a Retry of a CI fix writes on the run.
+fn with_retry(
+    update: aws_sdk_dynamodb::operation::update_item::builders::UpdateItemFluentBuilder,
+    retry: &common::run_round::RetryUpdate,
+) -> aws_sdk_dynamodb::operation::update_item::builders::UpdateItemFluentBuilder {
+    let mut update = update.update_expression(retry.expression());
+    for (k, field) in retry.names() {
+        update = update.expression_attribute_names(k, field);
+    }
+    for (k, v) in retry.values() {
+        update = update.expression_attribute_values(k, v);
+    }
+    update
+}
+
 /// Sends a run that stopped on red CI back to its pull request's red
 /// check: the run waits on CI again under the same id, the worker reads the
 /// checks on the head (never running them again for an unchanged head) and
@@ -3436,7 +3451,7 @@ async fn retry_red_ci(
     item: &run_search::Item,
 ) -> Result<(), StatusCode> {
     let now = chrono::Utc::now().to_rfc3339();
-    state
+    let update = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -3447,19 +3462,9 @@ async fn retry_red_ci(
             common::local_runs::store::NOT_TAKEN
         ))
         .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
-        .update_expression(common::run_round::retry_red_ci_update())
         .expression_attribute_names("#s", "status")
-        .expression_attribute_names("#fresh", common::run_round::RETRY_RED_CI_FIELD)
-        .expression_attribute_values(":from", attr_s("failed"))
-        .expression_attribute_values(":s", attr_s("awaiting_ci"))
-        .expression_attribute_values(
-            ":sri",
-            common::run_ending::working(common::run_ending::Working::AwaitingCi, run_id).sri_attr(),
-        )
-        .expression_attribute_values(":p", attr_s("awaiting_ci"))
-        .expression_attribute_values(":t", attr_s(&now))
-        .expression_attribute_values(":zero", AttributeValue::N("0".into()))
-        .expression_attribute_values(":no", AttributeValue::Bool(false))
+        .expression_attribute_values(":from", attr_s("failed"));
+    with_retry(update, &common::run_round::retry_ci_fix(run_id, &now, None))
         .send()
         .await
         .map_err(|e| {
@@ -3478,12 +3483,8 @@ async fn retry_red_ci(
     if installation_id == 0 {
         installation_id = get_team_installation_id(state, &claims.team_id).await?;
     }
-    let message = WorkerMessage::Resume(common::messages::ResumeMessage {
-        team_id: claims.team_id.clone(),
-        run_id: run_id.to_string(),
-        installation_id,
-        ..Default::default()
-    });
+    let message =
+        common::messages::ResumeMessage::of_retry(&claims.team_id, run_id, installation_id);
     let body = serde_json::to_string(&message).map_err(|e| {
         error!("Failed to serialize the red check retry: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -3825,7 +3826,7 @@ async fn resume_round(
         ResumeRoute::Feedback => ("running", "feedback"),
         _ => ("awaiting_ci", "awaiting_ci"),
     };
-    let mut update = state
+    let update = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -3837,51 +3838,51 @@ async fn resume_round(
         ))
         .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
         .expression_attribute_names("#s", "status")
-        .expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD)
-        .expression_attribute_names("#round", common::run_round::FIELD)
-        .expression_attribute_values(":from", attr_s(&text("status")))
-        .expression_attribute_values(":s", attr_s(status))
-        .expression_attribute_values(
-            ":sri",
-            common::run_ending::working(
-                if status == common::run_status::RUNNING {
-                    common::run_ending::Working::Running
-                } else {
-                    common::run_ending::Working::AwaitingCi
-                },
-                run_id,
+        .expression_attribute_values(":from", attr_s(&text("status")));
+    // Each names only what it writes: the table refuses a name nothing uses.
+    let resumed = |working| {
+        update
+            .clone()
+            .expression_attribute_values(":s", attr_s(status))
+            .expression_attribute_values(
+                ":sri",
+                common::run_ending::working(working, run_id).sri_attr(),
             )
-            .sri_attr(),
-        )
-        .expression_attribute_values(":p", attr_s(pass))
-        .expression_attribute_values(":t", attr_s(&now.to_rfc3339()));
-    update = match &route {
-        // A CI fix's counts start again, and a red that held it is checked
-        // again first (`common::run_round::RETRY_RED_CI_FIELD`).
-        ResumeRoute::Parked(round) if round.kind == common::run_round::Kind::CiFix => update
-            .update_expression(
-                "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t, \
-                 #round = :r, #fresh = :t REMOVE #inc",
+            .expression_attribute_values(":p", attr_s(pass))
+            .expression_attribute_values(":t", attr_s(&now.to_rfc3339()))
+            .expression_attribute_names("#round", common::run_round::FIELD)
+    };
+    use common::run_ending::Working;
+    let update = match &route {
+        // A CI fix's counts start again, and what held it is checked again
+        // first (`common::run_round::RETRY_RED_CI_FIELD`).
+        ResumeRoute::Parked(round) if round.kind == common::run_round::Kind::CiFix => {
+            let at = now.to_rfc3339();
+            with_retry(
+                update,
+                &common::run_round::retry_ci_fix(run_id, &at, Some(round)),
             )
-            .expression_attribute_names("#fresh", common::run_round::RETRY_RED_CI_FIELD)
-            .expression_attribute_values(":r", round.to_attr()),
-        ResumeRoute::Parked(round) => update
+        }
+        ResumeRoute::Parked(round) => resumed(Working::AwaitingCi)
             .update_expression(
                 "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t, #round = :r \
                  REMOVE #inc",
             )
+            .expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD)
             .expression_attribute_values(":r", round.to_attr()),
         // The feedback round reads its held or unfinished work (its WIP
         // branch, where it started, what it was asked) from the record and
         // continues from it; it clears the record when the work lands.
-        ResumeRoute::Feedback => update.update_expression(
+        ResumeRoute::Feedback => resumed(Working::Running).update_expression(
             "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t \
              REMOVE #round",
         ),
-        ResumeRoute::Recheck => update.update_expression(
-            "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t \
-             REMOVE #inc, #round",
-        ),
+        ResumeRoute::Recheck => resumed(Working::AwaitingCi)
+            .update_expression(
+                "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t \
+                 REMOVE #inc, #round",
+            )
+            .expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD),
     };
     update.send().await.map_err(|e| {
         if common::run_fail::is_condition_failed(&e) {
@@ -3920,12 +3921,7 @@ async fn resume_round(
         ),
         _ => (
             &state.config.ticket_queue_url,
-            WorkerMessage::Resume(common::messages::ResumeMessage {
-                team_id: claims.team_id.clone(),
-                run_id: run_id.to_string(),
-                installation_id,
-                ..Default::default()
-            }),
+            common::messages::ResumeMessage::of_retry(&claims.team_id, run_id, installation_id),
         ),
     };
     let body = serde_json::to_string(&message).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

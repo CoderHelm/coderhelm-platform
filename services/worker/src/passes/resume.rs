@@ -3697,7 +3697,7 @@ pub async fn run(
         // writes; one that can't be made here is that attempt's fault.)
         ci_round.wip_branch = super::round::open_wip(&round_pr, &carried)
             .await
-            .unwrap_or_default();
+            .unwrap_or(carried);
         super::round::record(state, &msg.team_id, &msg.run_id, &ci_round).await;
 
         // The tree before the fix: compared with the tree after it to tell a
@@ -3959,45 +3959,47 @@ pub async fn run(
                             &result.files_modified,
                         )
                         .await;
-                        if !files.is_empty() {
-                            let red = keep_red(
+                        let red = keep_red(
+                            state,
+                            &msg,
+                            &gh,
+                            &ci_round.wip_branch,
+                            &files,
+                            &mut result.evidence,
+                        )
+                        .await;
+                        if matches!(red, Red::RunAgain | Red::Unread) {
+                            ci_round.feedback = super::held_fix::held_first(
+                                &ci_round.feedback,
+                                &super::held_fix::load(state, &msg.team_id, &msg.run_id).await,
+                            );
+                            write_pass_trace(
                                 state,
-                                &msg,
-                                &gh,
-                                &ci_round.wip_branch,
-                                &mut result.evidence,
+                                &msg.team_id,
+                                &msg.run_id,
+                                &format!("ci_fix:{}", cycle + 1),
+                                pass_start,
+                                &usage_before,
+                                &usage,
+                                None,
                             )
                             .await;
-                            if red == Red::RunAgain {
-                                ci_round.feedback = super::held_fix::held_first(
-                                    &ci_round.feedback,
-                                    &super::held_fix::load(state, &msg.team_id, &msg.run_id).await,
-                                );
-                                write_pass_trace(
-                                    state,
-                                    &msg.team_id,
-                                    &msg.run_id,
-                                    &format!("ci_fix:{}", cycle + 1),
-                                    pass_start,
-                                    &usage_before,
-                                    &usage,
-                                    None,
-                                )
-                                .await;
-                                mark_events_processed(state, &msg.run_id, &events).await;
-                                park_round(
-                                    state,
-                                    &msg,
-                                    (&ticket_msg, &usage),
-                                    &pr_ref,
-                                    &ci_round,
-                                    false,
-                                    created_at,
-                                    &start,
-                                )
-                                .await?;
-                                return Ok(());
-                            }
+                            mark_events_processed(state, &msg.run_id, &events).await;
+                            park_round(
+                                state,
+                                &msg,
+                                (&ticket_msg, &usage),
+                                &pr_ref,
+                                &ci_round,
+                                red == Red::Unread,
+                                created_at,
+                                &start,
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        let files = files.unwrap_or_default();
+                        if !files.is_empty() {
                             match super::push_checks::before_push(
                                 &gh,
                                 &ci_round.wip_branch,
@@ -5773,7 +5775,9 @@ async fn at_time(
         &round.base_sha,
         &result.files_modified,
     )
-    .await;
+    .await
+    // Not known: read as work, and the push gate reads it again.
+    .unwrap_or_else(|_| vec![round.wip_branch.clone()]);
     let held = super::held_fix::load(state, &msg.team_id, &msg.run_id).await;
     let ended = ended_at_time(round, &head, result, files, held.check_left(&head));
     let waiting = || super::held_fix::Waiting {
@@ -5825,6 +5829,10 @@ enum Red {
     RunAgain,
     /// An earlier step's red the checks gave twice: it stands.
     Stands,
+    /// GitHub didn't say what the round changes, or there is no fix where one
+    /// was held. Nothing is pushed or ended on that: the round's next step
+    /// goes on.
+    Unread,
 }
 
 /// Gives a step that ran no check the red result its code is held on
@@ -5837,16 +5845,37 @@ async fn keep_red(
     msg: &ResumeMessage,
     gh: &super::round::Pr<'_>,
     wip: &str,
+    files: &Result<Vec<String>, String>,
     evidence: &mut super::proof::RunEvidence,
 ) -> Red {
+    let empty = files.as_ref().is_ok_and(Vec::is_empty);
+    if empty && !evidence.sandbox.again {
+        return Red::Own;
+    }
     let held = super::held_fix::load(state, &msg.team_id, &msg.run_id).await;
+    if empty {
+        // The checks of a held fix ran, and the round has no fix: nothing was
+        // done, and the next step makes it.
+        super::held_fix::save(state, &msg.team_id, &msg.run_id, &held.gone()).await;
+        return Red::Unread;
+    }
+    if let Err(e) = files {
+        warn!(run_id = msg.run_id, error = %e, "Could not read what the round changes; it is read again");
+        let held = held.read_again(&evidence.notes);
+        super::held_fix::save(state, &msg.team_id, &msg.run_id, &held).await;
+        return Red::Unread;
+    }
     let kept = evidence.sandbox.kept
         && !evidence.sandbox.compare_owed
         && !evidence.sandbox.holding().is_empty();
-    if held.red_on.is_none() && !kept {
+    if held.red_on.is_none() && !kept && evidence.sandbox.failure.is_none() {
         return Red::Own;
     }
     let head = super::round::branch_head(gh.github, gh.owner, gh.repo, wip).await;
+    if let Some(why) = held.held_before(&head, &evidence.sandbox).filter(|_| !kept) {
+        evidence.sandbox.held_before = why;
+        return Red::Own;
+    }
     if head.is_empty() {
         return Red::Own;
     }
@@ -6320,27 +6349,37 @@ async fn run_fix_round(
                 )
                 .await
             } else {
-                Vec::new()
+                Ok(Vec::new())
             };
+            let red = keep_red(state, msg, &gh, &round.wip_branch, &files, &mut r.evidence).await;
+            if red == Red::Unread && !round.may_continue() {
+                let why = super::held_fix::UNREAD.to_string();
+                super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                super::round::hold(state, &msg.team_id, &msg.run_id, &round, &why).await;
+                return Ok(RoundEnd::Held {
+                    why,
+                    wip: round.wip_branch.clone(),
+                });
+            }
+            if matches!(red, Red::RunAgain | Red::Unread) {
+                round.feedback = super::held_fix::held_first(
+                    &round.feedback,
+                    &super::held_fix::load(state, &msg.team_id, &msg.run_id).await,
+                );
+                return park_round(
+                    state,
+                    msg,
+                    (&ctx.ticket_msg, &ctx.usage),
+                    pr,
+                    &round,
+                    red == Red::Unread,
+                    created_at,
+                    start,
+                )
+                .await;
+            }
+            let files = files.unwrap_or_default();
             if !files.is_empty() {
-                let red = keep_red(state, msg, &gh, &round.wip_branch, &mut r.evidence).await;
-                if red == Red::RunAgain {
-                    round.feedback = super::held_fix::held_first(
-                        &round.feedback,
-                        &super::held_fix::load(state, &msg.team_id, &msg.run_id).await,
-                    );
-                    return park_round(
-                        state,
-                        msg,
-                        (&ctx.ticket_msg, &ctx.usage),
-                        pr,
-                        &round,
-                        false,
-                        created_at,
-                        start,
-                    )
-                    .await;
-                }
                 match super::push_checks::before_push(
                     &gh,
                     &round.wip_branch,
@@ -8930,6 +8969,8 @@ async fn fresh_ci_budget(state: &WorkerState, team_id: &str, run_id: &str) {
             .send()
             .await;
     }
+    let held = super::held_fix::load(state, team_id, run_id).await;
+    super::held_fix::save(state, team_id, run_id, &held.retried()).await;
     let _ = state
         .dynamo
         .update_item()
@@ -8940,8 +8981,6 @@ async fn fresh_ci_budget(state: &WorkerState, team_id: &str, run_id: &str) {
         .expression_attribute_names("#fresh", run_round::RETRY_RED_CI_FIELD)
         .send()
         .await;
-    let held = super::held_fix::load(state, team_id, run_id).await;
-    super::held_fix::save(state, team_id, run_id, &held.retried()).await;
     super::add_progress_note(
         state,
         team_id,

@@ -81,6 +81,9 @@ pub(crate) struct HeldFix {
     /// The WIP branch's head whose red checks ran once more, or were to: a
     /// red on it stands from then on, until a Retry.
     pub again_head: String,
+    /// With `checks_owed`: a result kept for that code is no answer, the
+    /// checks run.
+    pub checks_anew: bool,
 }
 
 /// A fix every check passed after.
@@ -92,6 +95,9 @@ pub(crate) struct GreenNote {
     /// What CI said before it.
     pub before: String,
 }
+
+/// Why a round's fix waits when GitHub didn't say what it changes.
+pub(crate) const UNREAD: &str = "GitHub didn't answer what the fix changes";
 
 /// The most lines of [`HeldFix::learned`] kept: the newest.
 const MAX_LEARNED: usize = 8;
@@ -210,6 +216,45 @@ impl HeldFix {
         self
     }
 
+    /// What the round changes couldn't be read, so the push gate couldn't
+    /// decide: the next step runs the checks and goes to it again.
+    pub fn read_again(mut self, notes: &str) -> Self {
+        if self.why.is_empty() {
+            self.why = UNREAD.into();
+        }
+        self.recheck.get_or_insert_with(|| notes.to_string());
+        self
+    }
+
+    /// The branch holds no fix any more: nothing is held, and what the rounds
+    /// learned stays.
+    pub fn gone(self) -> Self {
+        Self {
+            why: String::new(),
+            failures: Vec::new(),
+            same: 0,
+            waiting: None,
+            checks_owed: false,
+            checks_anew: false,
+            red_on: None,
+            recheck: None,
+            again_head: String::new(),
+            ..self
+        }
+    }
+
+    /// What held the code at `head` before, when the step's own run of its
+    /// checks (`sandbox`) broke. An earlier version kept only the words.
+    pub fn held_before(&self, head: &str, sandbox: &SandboxRecord) -> Option<String> {
+        sandbox.failure.as_ref()?;
+        match &self.red_on {
+            Some(r) => (!head.is_empty() && r.head == head)
+                .then(|| super::push_checks::red_said(&r.sandbox, &self.why).0),
+            None => (self.recheck.is_some() && !self.why.is_empty() && self.why != UNREAD)
+                .then(|| self.why.clone()),
+        }
+    }
+
     /// The fix in `waiting` was written and not checked on its last edit:
     /// the next step runs its checks and the push gate, no model call.
     pub fn owe_checks(mut self, why: &str, waiting: Waiting) -> Self {
@@ -219,7 +264,8 @@ impl HeldFix {
             self.check_head = waiting.head.clone();
         }
         self.waiting = Some(waiting);
-        self.recheck = None;
+        // A second run of its checks that had no time is still owed.
+        self.checks_anew = self.recheck.take().is_some();
         self.checks_owed = true;
         self.check_steps += 1;
         self
@@ -250,6 +296,7 @@ impl HeldFix {
             check_steps: 0,
             check_head: String::new(),
             again_head: String::new(),
+            checks_anew: self.checks_owed,
             recheck,
             ..self
         }

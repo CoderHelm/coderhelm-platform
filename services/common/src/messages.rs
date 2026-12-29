@@ -1698,6 +1698,18 @@ pub struct ResumeMessage {
     pub github_wait: crate::github_wait::GitHubWait,
 }
 
+impl ResumeMessage {
+    /// What a person's Retry sends for a run that goes on.
+    pub fn of_retry(team_id: &str, run_id: &str, installation_id: u64) -> WorkerMessage {
+        WorkerMessage::Resume(ResumeMessage {
+            team_id: team_id.to_string(),
+            run_id: run_id.to_string(),
+            installation_id,
+            ..Default::default()
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct ImageAttachment {
     pub s3_key: String,

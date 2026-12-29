@@ -580,7 +580,9 @@ pub(crate) async fn open_wip(
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
     super::local_run::land::knows_own_commits(pr.state, github, pr.run).await;
-    if !reuse.is_empty() && github.get_ref(owner, repo, reuse).await.is_ok() {
+    // Only a branch that isn't there is made again: a failed read must not
+    // reset the one with the round's work.
+    if !reuse.is_empty() && github.ref_exists(owner, repo, reuse).await? {
         return Ok(reuse.to_string());
     }
     let wip = run_round::wip_branch(pr.branch);
@@ -733,25 +735,29 @@ pub(crate) fn changed_from_compare(compare: &serde_json::Value) -> Vec<Changed> 
 }
 
 /// Every file the round changes: what this step wrote (`wrote`) and what
-/// the earlier steps of it left on the WIP branch since `base_sha`.
+/// the earlier steps of it left on the WIP branch since `base_sha`. `Err`:
+/// GitHub didn't say, which is never "it changes nothing".
 pub(crate) async fn round_files(
     pr: &Pr<'_>,
     wip: &str,
     base_sha: &str,
     wrote: &[String],
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut files = wrote.to_vec();
     if wip.is_empty() || base_sha.is_empty() {
-        return files;
+        return Ok(files);
     }
-    if let Ok(compare) = pr.github.get_diff(pr.owner, pr.repo, base_sha, wip).await {
-        for c in changed_from_compare(&compare) {
-            if !files.contains(&c.path) {
-                files.push(c.path);
-            }
+    let compare = pr
+        .github
+        .get_diff(pr.owner, pr.repo, base_sha, wip)
+        .await
+        .map_err(|e| e.to_string())?;
+    for c in changed_from_compare(&compare) {
+        if !files.contains(&c.path) {
+            files.push(c.path);
         }
     }
-    files
+    Ok(files)
 }
 
 /// Files the pull request changed since the round started (someone else's

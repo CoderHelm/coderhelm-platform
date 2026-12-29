@@ -238,6 +238,9 @@ pub(crate) fn quick_checks_note(covered: usize, branch: usize) -> String {
 
 /// The name an owed `run_checks` call carries in [`ImplementResult::owed`].
 pub const OWED_CHECKS: &str = "run_checks (the repository's checks)";
+/// Told to a step whose round had a fix that is no longer on its branch.
+const FIX_GONE: &str = "\n\n## The fix is gone\nThe branch with the fix an earlier step made was \
+     deleted. This branch has none of it, whatever is said above: make the fix again.";
 const OWED_START: &str = "\n\n## Owed from the step before\n";
 
 /// A continuing round's instructions with the checks its last step was too
@@ -1111,13 +1114,33 @@ pub async fn run(
     // last step left waiting for a comparison it had no time to run. That
     // runs first, and a fix it clears goes to the push gate as it is, with
     // no model call.
-    let ci_fix = match run_id {
+    let mut ci_fix = match run_id {
         Some(rid) if round_for.is_ci_fix() && common::run_round::pr_branch_of(branch).is_some() => {
             let here = format!("{}/{}", msg.repo_owner, msg.repo_name);
             Some(super::held_fix::load(state, &msg.team_id, rid).await).filter(|h| h.repo == here)
         }
         _ => None,
     };
+    // Checks alone are for a fix that is there: a branch that was deleted is
+    // made again at the pull request's head, with nothing on it to check, and
+    // the round has to make its fix again. A read that failed says nothing:
+    // the checks run, and what the round changes is read again after them.
+    let mut lost = "";
+    if let Some(held) = ci_fix.as_mut().filter(|h| h.recheck.is_some()) {
+        let from = common::run_round::pr_branch_of(branch).unwrap_or(branch);
+        let changes = github
+            .get_diff(&msg.repo_owner, &msg.repo_name, from, branch)
+            .await;
+        if changes.is_ok_and(|c| c["files"].as_array().is_some_and(Vec::is_empty)) {
+            warn!(
+                run_id,
+                "The held fix's branch has nothing on it; it is made again"
+            );
+            *held = std::mem::take(held).gone();
+            super::held_fix::save(state, &msg.team_id, run_id.unwrap_or(""), held).await;
+            lost = FIX_GONE;
+        }
+    }
     if let Some(held) = &ci_fix {
         // Held on a result read an earlier way, or on a red nobody changed
         // anything for: its checks run again first.
@@ -1171,6 +1194,10 @@ pub async fn run(
                     run_id,
                     "The fix's checks run on its last edit before the push gate"
                 );
+                executor
+                    .write_executor
+                    .checks_anew
+                    .store(held.checks_anew, std::sync::atomic::Ordering::SeqCst);
                 let _ = executor
                     .write_executor
                     .run_checks_impl(CheckScope::Branch)
@@ -1182,6 +1209,8 @@ pub async fn run(
                     .unwrap()
                     .clone();
                 sandbox = super::push_checks::after_own_step(sandbox);
+                // The second run its red was still owed.
+                sandbox.again = held.checks_anew;
                 let mut stands = false;
                 if let Some(rid) = run_id {
                     let source = crate::clients::sandbox::source_key(rid, &head);
@@ -1231,7 +1260,7 @@ pub async fn run(
 
     // Attach the ticket's design mockups as images — the implementer must SEE
     // the design, not just the plan's text rendering of it (mirrors plan.rs).
-    let prompt = format!("{prompt}{related}");
+    let prompt = format!("{prompt}{related}{lost}");
     let mut content_blocks = vec![serde_json::json!({"type": "text", "text": prompt})];
     for img in &msg.image_attachments {
         if let Some(b64) =

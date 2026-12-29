@@ -325,7 +325,7 @@ pub(super) struct Shop {
     /// Never dropped: the steps after the push ask for services the
     /// stand-in doesn't have (a sandbox), and go on without them.
     pub(super) aws: std::mem::ManuallyDrop<crate::fake_aws::Fake>,
-    state: WorkerState,
+    pub(super) state: WorkerState,
     pub(super) git: Arc<Mutex<Git>>,
     ci: Arc<Mutex<HashMap<String, &'static str>>>,
     pub(super) steps: Arc<Mutex<Vec<Step>>>,

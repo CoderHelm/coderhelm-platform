@@ -1338,7 +1338,9 @@ Rules:
             &feedback_round.base_sha,
             &[],
         )
-        .await;
+        .await
+        // Not known: the step of its own reads it again.
+        .unwrap_or_else(|_| vec![feedback_round.wip_branch.clone()]);
         let ended = super::round::Ended {
             files,
             unchecked: true,
