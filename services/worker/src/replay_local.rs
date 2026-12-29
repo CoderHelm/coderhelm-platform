@@ -9151,7 +9151,8 @@ mod who_approves {
                 }
                 let on = ("fernway", "shop", 60);
                 for approved in [&[][..], &[ANAS.to_string()][..]] {
-                    let said = merge_rule::check(&r.state, &r.github(), TEAM, on, approved, true);
+                    let gh = r.github();
+                    let said = merge_rule::check(&r.state, &gh, TEAM, on, approved, true);
                     let line = said.await.unwrap().waits.unwrap_or_default();
                     let says = if many {
                         "a person merges this one"

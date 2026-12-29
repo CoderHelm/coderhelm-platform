@@ -2109,19 +2109,28 @@ async fn leaves_queue(
             "await-merge: taken out of the merge queue, it waits for a person"
         );
     }
-    let asked = "REMOVE queue_head, queue_asked";
+    forget_queue(state, msg, record).await?;
+    Ok(read.entry.is_some())
+}
+
+/// CoderHelm has this head in no merge queue.
+async fn forget_queue(
+    state: &WorkerState,
+    msg: &AwaitMergeMessage,
+    record: &mut GateRecord,
+) -> Result<(), BoxError> {
     state
         .dynamo
         .update_item()
         .table_name(&state.config.settings_table_name)
         .key("pk", attr_s(&msg.team_id))
         .key("sk", attr_s(&record_key(msg)))
-        .update_expression(asked)
+        .update_expression("REMOVE queue_head, queue_asked")
         .send()
         .await?;
     record.queue_head.clear();
     record.queue_asked.clear();
-    Ok(read.entry.is_some())
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2520,10 +2529,14 @@ async fn through_queue(
     if step == QueueStep::Enqueue {
         record_queue(state, msg, "queue_asked").await?;
         record.queue_asked = msg.head_sha.clone();
-        match github
+        let added = github
             .enqueue_pull_request(owner, repo, msg.pr_number, &msg.head_sha, writers)
-            .await?
-        {
+            .await?;
+        // Whoever queues it now is a person.
+        if !matches!(added, MergeOutcome::Queued) {
+            forget_queue(state, msg, record).await?;
+        }
+        match added {
             MergeOutcome::Queued => {
                 record_queue(state, msg, "queue_head").await?;
                 record.queue_head = msg.head_sha.clone();
