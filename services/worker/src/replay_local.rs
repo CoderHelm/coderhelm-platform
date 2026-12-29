@@ -8914,6 +8914,7 @@ mod who_approves {
                 let head = g.head();
                 g.refs.insert("heads/coderhelm/land-9".into(), head);
                 g.pull.as_mut().unwrap().branch = "coderhelm/land-9".into();
+                g.others.insert(9, (pull(9, "nine", "old", true), vec![]));
             }
             r.needs_somebody_else_in("shop", "landed once more").await;
         });
@@ -9079,15 +9080,19 @@ mod who_approves {
                 let below = ("fernway/shop", below);
                 theirs::builds_on(&t, (TEAM, run), below).await.unwrap();
             }
-            assert!(r.rule_in("shop", ANAS).await.is_none(), "nobody's yet");
             {
                 let mut g = r.git.lock().unwrap();
                 g.others.insert(9, (pull(9, "nine", "main", false), vec![]));
                 let eight = pull(8, "coderhelm/land-7", "main", false);
                 g.others.insert(8, (eight, vec![]));
                 let seven = pull(7, "seven", "old", true);
-                g.others.insert(7, (seven, vec![anas_commit()]));
+                g.others.insert(7, (seven, vec![]));
             }
+            assert_eq!(r.rule_in("shop", ANAS).await, None, "nobody's yet");
+            let has = |g: &mut crate::replay_git::Git| {
+                g.others.get_mut(&7).unwrap().1.push(anas_commit());
+            };
+            has(&mut r.git.lock().unwrap());
             let own = r.rule_in("shop", ANAS).await.unwrap_or_default();
             assert!(own.contains("someone other than ana-moreau"), "{own}");
             assert_eq!(r.rule_in("shop", "devon-li").await, None);

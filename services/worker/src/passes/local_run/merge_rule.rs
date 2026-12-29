@@ -483,7 +483,7 @@ mod tests {
         };
         assert_eq!(
             holds(&f).as_deref(),
-            Some("Needs a review from someone other than Priya Raman before merge.")
+            Some("Needs a review from someone other than Priya Raman before merge. If nobody else can review it, merge it on GitHub.")
         );
         let none = Facts {
             approved_by: vec![],
