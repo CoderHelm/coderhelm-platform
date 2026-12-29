@@ -109,6 +109,15 @@ impl Kept {
         if facts.head != self.branch || !self.is_pr_of(&facts.repo, facts.number) {
             return Err("Not pushed: the pull request is on another branch now.".into());
         }
+        let (owner, name) = self.repo.split_once('/').unwrap_or_default();
+        let settings = (&self.dynamo, &*self.table);
+        let from = crate::passes::shared_branch::released_from(settings, &self.team, owner, name)
+            .await
+            .map_err(|e| format!("Not pushed: CoderHelm couldn't read whether it may. {e}"))?;
+        if from.as_deref() == Some(self.branch.as_str()) {
+            let why = pr_care::Refusal::SharedBranch(self.branch.clone());
+            return Err(format!("Not pushed: {}", why.say()).into());
+        }
         self.same_head(live_head)?;
         let (care, _) = pr_care::load(
             &self.dynamo,
@@ -258,6 +267,17 @@ mod tests {
         .unwrap()
     }
 
+    /// The settings name the pull request's branch for releases.
+    const RELEASES: &str = "releases";
+
+    #[tokio::test]
+    async fn the_branch_releases_come_from_is_never_pushed_to() {
+        let (k, _doc) = round(Some(RELEASES.into())).await;
+        let e = refused(k.may_push(&pr(), false, "a1").await);
+        assert!(e.contains("others work from"), "{e}");
+        assert!(e.contains("from its own branch"), "{e}");
+    }
+
     /// The settings table, answering every read with what `doc` holds now:
     /// `None` is a table that doesn't answer.
     async fn settings(doc: Arc<Mutex<Option<String>>>) -> aws_sdk_dynamodb::Client {
@@ -272,8 +292,10 @@ mod tests {
                 let (status, body) = match held {
                     Some(d) => (
                         200,
-                        serde_json::json!({"Item": {"doc": {"S": d}, "rev": {"N": "1"}}})
-                            .to_string(),
+                        serde_json::json!({"Item": {
+                            "release_notes_branch": {"S": if d == RELEASES { "delivery-date" } else { "" }},
+                            "doc": {"S": d}, "rev": {"N": "1"}}})
+                        .to_string(),
                     ),
                     None => (400, r#"{"__type":"AccessDeniedException"}"#.to_string()),
                 };

@@ -1806,6 +1806,7 @@ mod selfhost_links;
 mod series;
 pub(crate) mod settle;
 pub mod setup;
+pub(crate) mod shared_branch;
 pub mod skill_compat;
 pub mod skill_run;
 pub mod skill_schedule;
