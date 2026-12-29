@@ -103,6 +103,8 @@ pub(crate) struct Git {
     pub meanwhile: Option<(String, Box<dyn FnOnce() + Send>)>,
     /// Runs once, when the next commit is written.
     pub at_commit: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs once, when the pull request is added to the merge queue.
+    pub at_queue: Option<Box<dyn FnOnce() + Send>>,
     /// What the public npm registry publishes: `zod/3.0.0` and its hash.
     pub published: BTreeMap<&'static str, &'static str>,
 }
@@ -150,6 +152,7 @@ impl Git {
             refuses_once: None,
             meanwhile: None,
             at_commit: None,
+            at_queue: None,
             published: BTreeMap::new(),
         };
         g.base = format!("1111111{:09x}{:024x}", g.nth, 0);
@@ -613,6 +616,9 @@ impl Git {
             }
             if q.contains("enqueuePullRequest") {
                 self.queue = Some(true);
+                if let Some(happens) = self.at_queue.take() {
+                    happens();
+                }
                 return Some((
                     200,
                     json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}}),
@@ -628,7 +634,8 @@ impl Git {
                 return Some((
                     200,
                     json!({"data": {"repository": {"pullRequest": {
-                        "merged": false, "headRefOid": self.head(), "mergeQueueEntry": entry,
+                        "id": "PR_1", "merged": false, "headRefOid": self.head(),
+                        "mergeQueueEntry": entry,
                         "timelineItems": {"nodes": []}
                     }}}}),
                 ));

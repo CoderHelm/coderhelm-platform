@@ -6247,7 +6247,7 @@ impl GitHubClient {
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let (data, _errors) = self
             .graphql_read_partial(
-                "query($owner:String!,$name:String!,$pr:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$pr){ merged headRefOid mergeQueueEntry{ state position headCommit{ oid } } timelineItems(last:1, itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){ nodes{ ... on RemovedFromMergeQueueEvent{ reason createdAt beforeCommit{ oid } } } } } } }",
+                "query($owner:String!,$name:String!,$pr:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$pr){ id merged headRefOid mergeQueueEntry{ state position headCommit{ oid } } timelineItems(last:1, itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){ nodes{ ... on RemovedFromMergeQueueEvent{ reason createdAt beforeCommit{ oid } } } } } } }",
                 serde_json::json!({ "owner": owner, "name": repo, "pr": pr_number }),
             )
             .await?;

@@ -858,12 +858,17 @@ impl Replay {
 
     /// `approval`: the team's setting that a person approves every merge.
     async fn merge_gate_with(&self, approval: bool) {
+        self.merge_gate_looks(approval, true, 0).await;
+    }
+
+    /// `again`: how often in a row it couldn't be read before.
+    async fn merge_gate_looks(&self, approval: bool, auto_merge: bool, again: u32) {
         self.aws.store.put(
             "settings",
             &[
                 ("pk", json!(TEAM)),
                 ("sk", json!("REVIEW_CONFIG#REPO#fernway/shop")),
-                ("auto_merge", json!(true)),
+                ("auto_merge", json!(auto_merge)),
                 ("require_human_approval", json!(approval)),
             ],
         );
@@ -886,6 +891,7 @@ impl Replay {
             head_sha: head,
             base_branch: "main".into(),
             self_authored: self.git.lock().unwrap().opened_by.is_none(),
+            error_retries: again,
             ..Default::default()
         };
         crate::passes::await_merge::run(&self.state, msg)
@@ -10618,6 +10624,162 @@ mod who_approves {
                 "{}",
                 r.gate_says()
             );
+        });
+    }
+
+    /// Approved by somebody else and in the merge queue.
+    async fn in_the_queue() -> Replay {
+        let r = ready_to_merge().await;
+        {
+            let mut g = r.git.lock().unwrap();
+            g.queue = Some(false);
+            g.approved_by = vec!["devon-li"];
+        }
+        r.merge_gate().await;
+        assert!(r.queued(), "{}", r.gate_says());
+        r
+    }
+
+    impl Replay {
+        fn queued(&self) -> bool {
+            self.git.lock().unwrap().queue == Some(true)
+        }
+
+        fn gate_row(&self) -> Value {
+            let sk = common::merge_gate::record_sk("fernway", "shop", 1);
+            self.aws.store.get("settings", TEAM, &sk).unwrap()
+        }
+
+        /// The one comment says it left the queue, and not that it is there.
+        fn says_it_left(&self) {
+            let says = self.gate_says();
+            assert!(says.contains("Taken out of `main`'s merge queue"), "{says}");
+            assert!(!says.contains("In `main`'s merge queue"), "{says}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_pull_request_leaves_the_queue() {
+        deep(|| async {
+            let r = in_the_queue().await;
+            let ana = common::merge_gate::Actor {
+                by: ANAS.into(),
+                is_login: true,
+                via: "comment",
+            };
+            let (db, table) = (&r.state.dynamo, &r.state.config.settings_table_name);
+            common::merge_gate::stop(db, table, TEAM, "fernway", "shop", 1, &ana, 1)
+                .await
+                .unwrap();
+            r.merge_gate().await;
+            assert!(!r.queued(), "{}", r.gate_says());
+            r.says_it_left();
+        });
+    }
+
+    #[test]
+    fn a_stop_while_it_is_added_takes_it_out_of_the_queue() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            let store = r.aws.store.clone();
+            {
+                let mut g = r.git.lock().unwrap();
+                g.queue = Some(false);
+                g.approved_by = vec!["devon-li"];
+                g.at_queue = Some(Box::new(move || {
+                    let sk = common::merge_gate::record_sk("fernway", "shop", 1);
+                    let mut row = store.get("settings", TEAM, &sk).unwrap();
+                    row["stopped_by"] = json!(ANAS);
+                    row["chain_id"] = json!("stopped-1");
+                    let row = row.as_object().unwrap().iter();
+                    let row: Vec<_> = row.map(|(k, v)| (k.as_str(), v.clone())).collect();
+                    store.put("settings", &row);
+                }));
+            }
+            r.merge_gate().await;
+            assert_eq!(r.gate_row()["stopped_by"], json!(ANAS));
+            assert!(!r.queued(), "{}", r.gate_says());
+        });
+    }
+
+    #[test]
+    fn a_pull_request_leaves_the_queue_when_auto_merge_is_turned_off() {
+        deep(|| async {
+            let r = in_the_queue().await;
+            r.merge_gate_looks(false, false, 0).await;
+            assert!(!r.queued(), "{}", r.gate_says());
+            r.says_it_left();
+            r.merge_gate().await;
+            assert!(r.queued(), "on again: {}", r.gate_says());
+        });
+    }
+
+    #[test]
+    fn a_pull_request_nobody_wants_merged_leaves_the_queue() {
+        deep(|| async {
+            let r = in_the_queue().await;
+            let sk = crate::passes::review_fix::constraints::pr_sk("fernway", "shop", 1);
+            let asked = json!({"no_merge": true, "quotes": ["don't merge it yet"]}).to_string();
+            let row = [
+                ("pk", json!(TEAM)),
+                ("sk", json!(sk)),
+                ("constraints", json!(asked)),
+            ];
+            r.aws.store.put("settings", &row);
+            r.merge_gate().await;
+            assert!(r.gate_says().contains("don't merge it yet"));
+            assert!(!r.queued(), "{}", r.gate_says());
+        });
+    }
+
+    /// One read that fails says nothing; a second in a row does.
+    #[test]
+    fn a_pull_request_that_cant_be_read_twice_leaves_the_queue() {
+        deep(|| async {
+            let r = in_the_queue().await;
+            r.git.lock().unwrap().refuses = Some("/pulls/1");
+            r.merge_gate_looks(false, true, 0).await;
+            assert!(r.queued(), "once: {}", r.gate_says());
+            r.merge_gate_looks(false, true, 1).await;
+            assert!(!r.queued(), "twice: {}", r.gate_says());
+        });
+    }
+
+    /// Checks that run again or fail are the queue's to judge. An approval
+    /// that is gone meanwhile is not.
+    #[test]
+    fn a_queued_pull_request_needs_its_approval_whatever_the_checks_say() {
+        deep(|| async {
+            for ci in [None, Some("failure")] {
+                let r = in_the_queue().await;
+                r.git.lock().unwrap().ci = ci;
+                r.merge_gate().await;
+                assert!(r.queued(), "{ci:?}: {}", r.gate_says());
+                r.git.lock().unwrap().approved_by = vec![ANAS];
+                r.merge_gate().await;
+                assert!(!r.queued(), "{ci:?}: {}", r.gate_says());
+                r.says_it_left();
+            }
+        });
+    }
+
+    #[test]
+    fn the_queues_merge_is_never_said_to_be_by_hand() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            {
+                let mut g = r.git.lock().unwrap();
+                g.queue = Some(false);
+                g.approved_by = vec!["devon-li"];
+            }
+            r.aws.store.fail_updates_of("settings", "queue_head");
+            r.merge_gate().await;
+            r.aws.store.works_again();
+            assert!(r.queued(), "{}", r.gate_says());
+            r.git.lock().unwrap().pull.as_mut().unwrap().merged = true;
+            r.merge_gate().await;
+            let says = r.gate_says();
+            assert!(says.contains("Merged into `main`"), "{says}");
         });
     }
 

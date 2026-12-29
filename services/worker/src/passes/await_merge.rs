@@ -992,6 +992,9 @@ struct GateRecord {
     /// The head CoderHelm was about to add there: known also when the answer
     /// couldn't be written down.
     queue_asked: String,
+    /// Whether this look at the gate found nothing against the merge, so what
+    /// is in the merge queue stays there. Not stored.
+    stays_queued: bool,
     /// When CoderHelm last merged the base into the branch (epoch seconds).
     base_merge_at: Option<i64>,
     /// The last judgment of a moved base (`base_change::judge_base`): the
@@ -1045,6 +1048,7 @@ async fn load_record(state: &WorkerState, msg: &AwaitMergeMessage) -> Result<Gat
         last_touched: common::merge_gate::last_touched(item),
         queue_head: text(item, "queue_head"),
         queue_asked: text(item, "queue_asked"),
+        stays_queued: false,
         base_merge_at: num(item, "base_merge_at"),
         base_judged: text(item, "base_judged"),
         base_judged_reach: text(item, "base_judged_reach"),
@@ -1394,7 +1398,20 @@ pub async fn run(state: &WorkerState, mut msg: AwaitMergeMessage) -> Result<(), 
         record.armed_at = now;
     }
 
-    match evaluate(state, &github, &msg, &mut record, now).await {
+    let mut found = evaluate(state, &github, &msg, &mut record, now).await;
+    // GitHub merges what is queued whatever the gate says now. Something that
+    // couldn't be read once is looked at a second time first.
+    if !record.stays_queued && (found.is_ok() || msg.error_retries > 0) {
+        match leaves_queue(state, &github, &msg, &mut record).await {
+            Ok(true) => say_left_queue(state, &github, &msg, &mut record).await,
+            Ok(false) => {}
+            Err(e) => {
+                warn!(pr = msg.pr_number, error = %e, "await-merge: could not take it out of the merge queue — will retry");
+                found = found.and(Err(e));
+            }
+        }
+    }
+    match found {
         Ok(Next::Stop) => {}
         Ok(Next::Recheck) => {
             msg.error_retries = 0;
@@ -1464,7 +1481,8 @@ pub(crate) fn wake_on_current_head(pr: &serde_json::Value, head: &str) -> bool {
 }
 
 /// Say on the PR that a person stopped the gate, and keep its state
-/// `stopped` (only while the stop stands and the PR isn't merged).
+/// `stopped` (only while the stop stands and the PR isn't merged). What is in
+/// the merge queue leaves it; when that fails, it is tried again.
 async fn show_stopped(
     state: &WorkerState,
     github: &GitHubClient,
@@ -1499,9 +1517,14 @@ async fn show_stopped(
         }
         warn!(pr = msg.pr_number, error = %e, "await-merge: could not record the stop");
     }
+    let left = leaves_queue(state, github, msg, record).await;
     let who = common::merge_gate::public_name(&stop.by, stop.is_login);
+    let last = match left {
+        Ok(true) => left_queue(&record.status_body, &msg.base_branch),
+        _ => record.status_body.clone(),
+    };
     let body = render_stopped(
-        &record.status_body,
+        &last,
         &msg.head_sha,
         &msg.base_branch,
         &who,
@@ -1511,6 +1534,10 @@ async fn show_stopped(
     let mut unbound = msg.clone();
     unbound.chain_id.clear();
     publish_status(state, github, &unbound, record, &body).await;
+    if let Err(e) = left {
+        warn!(pr = msg.pr_number, error = %e, "await-merge: stopped, but still in the merge queue — retrying");
+        retry_after_error(state, msg, None, &e.to_string()).await;
+    }
 }
 
 /// Right before merging: is this tick's chain still the current one, and
@@ -1631,10 +1658,11 @@ async fn evaluate(
 
     if pr["state"].as_str() != Some("open") {
         info!(pr = msg.pr_number, "PR not open — stop await-merge");
+        record.stays_queued = true;
         // Another tick of this gate merged it (two wakes at once), or the
         // merge queue CoderHelm added this head to: the record says merged,
         // never "by hand".
-        let queued = !record.queue_head.is_empty() && record.queue_head == msg.head_sha;
+        let queued = queued_here(record, &msg.head_sha);
         let by_coderhelm = pr["merged"].as_bool() == Some(true)
             && (queued
                 || pr["merged_by"]["login"]
@@ -1686,6 +1714,8 @@ async fn evaluate(
             current = cur_head,
             "head moved — stop await-merge (the review of the new commit re-arms)"
         );
+        // GitHub took the earlier commit out itself.
+        record.stays_queued = true;
         set_state(state, msg, STATE_HEAD_MOVED, cur_head).await;
         if watched && !record.status_body.is_empty() {
             let note = format!(
@@ -1942,6 +1972,7 @@ async fn evaluate(
             decision.lines.extend(lines.map(|l| (Mark::Waiting, l)));
         }
     }
+    let mut people = false;
     // A follow-up working on (or waiting for) the person's machine: the
     // status says so, and nothing merges before its round lands.
     if let Some(line) = super::local_run::fix_route::merge_status_line(
@@ -1956,19 +1987,30 @@ async fn evaluate(
         if decision.action == Action::Merge {
             decision.action = Action::WaitForPeople;
         }
+        people = true;
         decision.lines.push((Mark::Waiting, line));
+    }
+    people |= decision.action == Action::WaitForPeople;
+    // Its checks run again or failed after it was queued. That alone is the
+    // queue's to judge; a missing approval is not.
+    if !people && decision.action != Action::Merge && queued_here(record, &msg.head_sha) {
+        let (said, why) = a_machines_work(state, github, msg, ci_passed).await?;
+        if let Some(line) = said.waits {
+            people = true;
+            let lines = why.into_iter().chain([line]);
+            decision.lines.extend(lines.map(|l| (Mark::Waiting, l)));
+        }
     }
     // GitHub would merge what is queued all the same.
-    if decision.action == Action::WaitForPeople
-        && leaves_queue(state, github, msg, record, &pr).await?
-    {
-        let base = &msg.base_branch;
-        let line = format!("Taken out of `{base}`'s merge queue until nothing here is open");
+    if people && leaves_queue(state, github, msg, record).await? {
+        let line = left_queue_line(&msg.base_branch);
         decision.lines.push((Mark::Waiting, line));
     }
+    // `merge` has more to ask first.
+    record.stays_queued = !people && decision.action != Action::Merge;
     // A comment holds a few lines and is cut after them
     // (`common::comment_style`): what is still open comes first.
-    if decision.action == Action::WaitForPeople {
+    if people {
         decision.lines.sort_by_key(|(m, _)| *m == Mark::Done);
     }
     // What the gate waits on, for the run page: the first item not done.
@@ -2037,6 +2079,8 @@ async fn evaluate(
                     pr = msg.pr_number,
                     "await-merge: stopped or re-armed while reading CI — not merging"
                 );
+                // The stop, or the newer arming, decides on the queue.
+                record.stays_queued = true;
                 return Ok(Next::Stop);
             }
             merge(
@@ -2080,33 +2124,71 @@ async fn a_machines_work(
     Ok((said, why))
 }
 
-/// Takes the pull request out of the merge queue CoderHelm put it in: it waits
-/// for a person again. Whether it was in there. It is added again once nothing
-/// is open.
+/// Whether CoderHelm put this head in the merge queue, or may have.
+fn queued_here(record: &GateRecord, head: &str) -> bool {
+    !head.is_empty() && (record.queue_head == head || record.queue_asked == head)
+}
+
+fn left_queue_line(base: &str) -> String {
+    format!("Taken out of `{base}`'s merge queue until nothing here is open")
+}
+
+/// Pure: the last status body, no longer in the merge queue.
+fn left_queue(last_body: &str, base: &str) -> String {
+    let icon = common::merge_gate::ICON_WAITING;
+    let there = format!("In `{base}`'s merge queue");
+    let out = format!(
+        "- {icon} Taken out of `{base}`'s merge queue: CoderHelm doesn't merge this pull request now"
+    );
+    let lines = last_body.lines().map(|l| match l.contains(&there) {
+        true => out.as_str(),
+        false => l,
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The status comment says it is in the merge queue: not any more.
+async fn say_left_queue(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    record: &mut GateRecord,
+) {
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let asked =
+        super::review_fix::pr_constraints(state, &msg.team_id, owner, repo, msg.pr_number).await;
+    if record.status_body.is_empty() || !asked.may_comment() {
+        return;
+    }
+    let body = left_queue(&record.status_body, &msg.base_branch);
+    publish_status(state, github, msg, record, &body).await;
+}
+
+/// Takes the pull request out of the merge queue CoderHelm put it in: the gate
+/// doesn't merge it as it is. Whether it was in there. It is added again once
+/// nothing is open.
 async fn leaves_queue(
     state: &WorkerState,
     github: &GitHubClient,
     msg: &AwaitMergeMessage,
     record: &mut GateRecord,
-    pr: &serde_json::Value,
 ) -> Result<bool, BoxError> {
-    let head = &msg.head_sha;
-    if head.is_empty() || (record.queue_head != *head && record.queue_asked != *head) {
+    if !queued_here(record, &msg.head_sha) {
         return Ok(false);
     }
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
-    let read = github.merge_queue_state(owner, repo, msg.pr_number).await?;
-    let read = common::merge_standing::queue_read(&read);
+    let pr = github.merge_queue_state(owner, repo, msg.pr_number).await?;
+    let read = common::merge_standing::queue_read(&pr);
     if read.merged {
         return Ok(false);
     }
     if read.entry.is_some() {
-        let id = pr["node_id"].as_str().filter(|s| !s.is_empty());
+        let id = pr["id"].as_str().filter(|s| !s.is_empty());
         let id = id.ok_or("the pull request has no node id")?;
         github.dequeue_pull_request(id).await?;
         info!(
             pr = msg.pr_number,
-            "await-merge: taken out of the merge queue, it waits for a person"
+            "await-merge: taken out of the merge queue, the gate doesn't merge it now"
         );
     }
     forget_queue(state, msg, record).await?;
@@ -2228,6 +2310,7 @@ async fn merge(
         publish_status(state, github, msg, record, &body).await;
         return Ok(Next::Recheck);
     }
+    record.stays_queued = true;
     // A base branch with a merge queue: the queue tests the pull request
     // merged with the base and every entry ahead of it, and merges it once
     // those checks pass. CoderHelm adds it to the queue and reads the
@@ -2488,6 +2571,7 @@ async fn waits_for_person(
         pr = msg.pr_number,
         "await-merge: no person approved this change, not merging"
     );
+    record.stays_queued = false;
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
     let at = (msg.base_branch.as_str(), msg.head_sha.as_str());
     let mut why = vec![super::review_actions::NO_PERSON.to_string()];
@@ -2541,6 +2625,11 @@ async fn through_queue(
                 record_queue(state, msg, "queue_head").await?;
                 record.queue_head = msg.head_sha.clone();
                 info!(pr = msg.pr_number, "await-merge: added to the merge queue");
+                // Stopped while it was being added.
+                if !still_armed(state, msg).await? {
+                    record.stays_queued = false;
+                    return Ok(Next::Stop);
+                }
                 step = QueueStep::InQueue {
                     state: "QUEUED".into(),
                     position: None,
