@@ -83,6 +83,13 @@ pub fn ended_by_person(status: &str) -> bool {
     ENDED_BY_PERSON.contains(&status)
 }
 
+/// Whether a run in `status` ended by somebody else's act: a person ended
+/// it, or its pull request merged. The step still working on it leaves the
+/// ending as it is and queues nothing more.
+pub fn ended_elsewhere(status: &str) -> bool {
+    ended_by_person(status) || status == MERGED
+}
+
 /// Whether a person's Retry of an ended run takes up its plan and branch
 /// instead of starting over. Superseded runs cost $63 in 17 days, most of it
 /// planning and implementing again what the earlier run had already
@@ -124,11 +131,40 @@ pub fn retry_resumes_stop(current_pass: &str, error_kind: &str, error: &str) -> 
 /// CoderHelm's PR (the gateway sends it, the worker's lessons read it).
 pub const CLOSE_REASON_TRIGGER: &str = "close_reason";
 
-/// The condition that refuses to overwrite a run a person ended, for the
-/// status attribute behind `status_name` (`#s`, `#status`). Add its values
-/// with [`EndedValues::ended_values`].
+/// The condition that refuses to overwrite a run a person ended or whose
+/// pull request merged, for the status attribute behind `status_name`
+/// (`#s`, `#status`). Add its values with [`EndedValues::ended_values`].
+///
+/// A step went on after a person merged the pull request, and
+/// wrote "waiting for CI" over "merged": a late check result then started
+/// fix rounds on a branch that was gone, and the run ended failed. One merge
+/// doesn't end a run that has more to deliver, though: while its plan owes a
+/// repository, or it opened several pull requests, its step goes on.
 pub fn not_ended(status_name: &str) -> String {
-    format!("NOT ({status_name} IN (:ended_cancelled, :ended_closed))")
+    format!(
+        "NOT ({status_name} IN (:ended_cancelled, :ended_closed)) \
+         AND (NOT ({status_name} = :ended_merged) OR plan_owed > :ended_none \
+         OR (attribute_exists(pr_urls) AND size(pr_urls) > :ended_one))"
+    )
+}
+
+/// The values [`not_ended`] names.
+const ENDED_VALUES: [&str; 5] = [
+    ":ended_cancelled",
+    ":ended_closed",
+    ":ended_merged",
+    ":ended_none",
+    ":ended_one",
+];
+
+fn ended_value(name: &str) -> AttributeValue {
+    match name {
+        ":ended_cancelled" => AttributeValue::S(CANCELLED.into()),
+        ":ended_closed" => AttributeValue::S(CLOSED.into()),
+        ":ended_merged" => AttributeValue::S(MERGED.into()),
+        ":ended_none" => AttributeValue::N("0".into()),
+        _ => AttributeValue::N("1".into()),
+    }
 }
 
 /// Adds the values [`not_ended`] names to an update, in its chain:
@@ -139,15 +175,17 @@ pub trait EndedValues {
 
 impl EndedValues for UpdateItemFluentBuilder {
     fn ended_values(self) -> Self {
-        self.expression_attribute_values(":ended_cancelled", AttributeValue::S(CANCELLED.into()))
-            .expression_attribute_values(":ended_closed", AttributeValue::S(CLOSED.into()))
+        ENDED_VALUES.iter().fold(self, |u, v| {
+            u.expression_attribute_values(*v, ended_value(v))
+        })
     }
 }
 
 impl EndedValues for crate::run_ending::StatusUpdate {
     fn ended_values(self) -> Self {
-        self.expression_attribute_values(":ended_cancelled", AttributeValue::S(CANCELLED.into()))
-            .expression_attribute_values(":ended_closed", AttributeValue::S(CLOSED.into()))
+        ENDED_VALUES.iter().fold(self, |u, v| {
+            u.expression_attribute_values(*v, ended_value(v))
+        })
     }
 }
 
@@ -249,10 +287,15 @@ mod tests {
         for s in ALL.iter().filter(|s| !ENDED_BY_PERSON.contains(s)) {
             assert!(!ended_by_person(s), "{s}");
         }
-        assert_eq!(
-            not_ended("#s"),
-            "NOT (#s IN (:ended_cancelled, :ended_closed))"
-        );
+        let c = not_ended("#s");
+        assert!(c.starts_with("NOT (#s IN (:ended_cancelled, :ended_closed)) AND ("));
+        assert!(c.contains("NOT (#s = :ended_merged)"), "{c}");
+        for v in ENDED_VALUES {
+            assert_eq!(c.matches(v).count(), 1, "{v}");
+        }
+        assert!(c.contains(crate::plan_repos::OWED_FIELD), "{c}");
+        assert!(ended_elsewhere(MERGED) && ended_elsewhere(CLOSED));
+        assert!(!ended_elsewhere(AWAITING_CI) && !ended_elsewhere(COMPLETED));
     }
 
     #[test]

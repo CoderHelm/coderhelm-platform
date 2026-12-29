@@ -156,8 +156,14 @@ pub(crate) async fn fold_churn(github: &GitHubClient, owner: &str, repo: &str, b
 }
 
 /// Writes the round on the run record. A new round also clears an earlier
-/// round's "didn't finish": it is being worked again.
-pub(crate) async fn record(state: &WorkerState, team_id: &str, run_id: &str, round: &Round) {
+/// round's "didn't finish": it is being worked again. False when it isn't on
+/// the record: the run ended meanwhile, so no round follows.
+pub(crate) async fn record(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    round: &Round,
+) -> bool {
     let first = round.attempt <= 1;
     let expr = if first {
         "SET #round = :r, updated_at = :t REMOVE #inc"
@@ -180,9 +186,13 @@ pub(crate) async fn record(state: &WorkerState, team_id: &str, run_id: &str, rou
     if first {
         req = req.expression_attribute_names("#inc", run_round::INCOMPLETE_FIELD);
     }
-    if let Err(e) = req.send().await {
-        if !common::run_fail::is_condition_failed(&e) {
-            warn!(run_id, error = %e, "Could not record the fix round");
+    match req.send().await {
+        Ok(_) => true,
+        Err(e) => {
+            if !common::run_fail::is_condition_failed(&e) {
+                warn!(run_id, error = %e, "Could not record the fix round");
+            }
+            false
         }
     }
 }

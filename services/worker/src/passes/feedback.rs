@@ -2249,7 +2249,8 @@ Rules:
         // PR, which a parallel pass saw first). That ends the run; it is not
         // this pass failing, and the cancel must stand.
         Err(e) if common::run_fail::is_condition_failed(&e) => {
-            info!(run_id = %msg.run_id, "Run was cancelled while feedback ran — leaving it cancelled");
+            info!(run_id = %msg.run_id, "Run was cancelled, closed or merged while feedback ran — left as it is");
+            super::resume::record_usage(state, &msg.team_id, &msg.run_id, &usage).await;
             return Ok(());
         }
         Err(e) => return Err(common::run_fail::error_text(&e).into()),
@@ -5172,10 +5173,16 @@ async fn finish_branch_update(
         finish_without_change(state, msg).await;
         return Ok(());
     }
-    // The pushed update runs CI: the run waits for it like any feedback push.
+    wait_for_ci_again(state, msg).await;
+    Ok(())
+}
+
+/// The pushed update runs CI: the run waits for it like any feedback push.
+/// Only a run that really ended has nothing left to look at.
+pub(crate) async fn wait_for_ci_again(state: &WorkerState, msg: &FeedbackMessage) {
     use aws_sdk_dynamodb::types::AttributeValue as A;
     let now = chrono::Utc::now().to_rfc3339();
-    let _ = state
+    let waits = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -5194,7 +5201,8 @@ async fn finish_branch_update(
         .expression_attribute_values(":t", A::S(now))
         .send()
         .await;
-    if !state.config.ci_fix_queue_url.is_empty() {
+    let ended = waits.is_err_and(|e| common::run_fail::is_condition_failed(&e));
+    if !ended && !state.config.ci_fix_queue_url.is_empty() {
         let resume = serde_json::json!({
             "type": "resume",
             "team_id": msg.team_id,
@@ -5210,7 +5218,6 @@ async fn finish_branch_update(
             .send()
             .await;
     }
-    Ok(())
 }
 
 /// Pure: the PR comment that answers a person's top-level comment or review
