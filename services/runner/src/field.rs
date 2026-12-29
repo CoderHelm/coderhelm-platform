@@ -346,7 +346,7 @@ mod tests {
             let mut f = Field::of(text);
             for w in [8, 11, 20, 200] {
                 f.on_key(&Key::End);
-                loop {
+                for _ in 0..=f.text.len() {
                     let (left, (a, on, b), right) = f.row(w);
                     let used = width(&format!("{a}{on}{b}"));
                     assert!(used + usize::from(left) + usize::from(right) <= w);
@@ -354,11 +354,9 @@ mod tests {
                     assert_eq!(left, a != before, "{w}: {a}");
                     let after = f.text.get(f.at + 1..).unwrap_or_default().concat();
                     assert_eq!(right, b != after, "{w}: {b}");
-                    if f.at == 0 {
-                        break;
-                    }
                     f.on_key(&Key::Left);
                 }
+                assert_eq!(f.at, 0);
             }
         }
     }
@@ -392,7 +390,7 @@ mod tests {
     fn words_are_taken_one_at_a_time() {
         let mut f = Field::of("see src/cart.ts \u{1F44D}  ");
         let mut left = Vec::new();
-        while !f.string().is_empty() {
+        for _ in 0..7 {
             f.on_key(&Key::CutWord);
             left.push(f.string());
         }
