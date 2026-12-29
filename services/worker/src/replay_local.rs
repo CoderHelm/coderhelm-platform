@@ -8856,6 +8856,29 @@ mod who_approves {
         });
     }
 
+    /// The cloud's round starts clean, and what a machine sent of it gets a
+    /// branch of its own.
+    #[test]
+    fn work_put_aside_is_its_persons() {
+        use crate::passes::local_run::sent_work;
+        deep(|| async {
+            let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+            let r = Replay::half_a_fix_was_sent(RoundKind::ReviewFix, path, half).await;
+            let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+            tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+            r.forgets_its_machine().await;
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let wip = common::run_round::wip_branch(&branch);
+            let github = r.github();
+            let pr = r.on_the_pull(&github, &branch);
+            let left = sent_work::before_it_goes(&pr, &wip).await;
+            assert_eq!(left, Ok(None), "{}", r.whole_story());
+            let aside = r.holds(&format!("{branch}-machine-2"), path);
+            assert_eq!(aside.as_deref(), Some(half), "{}", r.whole_story());
+            r.needs_somebody_else("put aside").await;
+        });
+    }
+
     /// Retry makes a new run of the ticket, which goes on from the branch.
     #[test]
     fn a_retry_keeps_whose_work_it_goes_on_from() {
