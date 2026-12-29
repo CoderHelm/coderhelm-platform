@@ -442,10 +442,12 @@ pub fn run(
         return ReviewEnd::Skipped("R-REVIEW-DISK");
     }
     // What the change is, before the review: it must be the same after.
-    let _ = crate::git::commit_all(
-        rc.worktree,
-        &format!("{}: work before the local review", rc.brief.ticket_key),
-    );
+    // Undoing one that wrote goes back to this commit, so without it there is
+    // no review.
+    let message = format!("{}: work before the local review", rc.brief.ticket_key);
+    if crate::git::commit_all(rc.worktree, &message).is_err() {
+        return ReviewEnd::Skipped("R-REVIEW-NOT-SAVED");
+    }
     let before = tree_state(rc.worktree);
 
     // 1. The review, read-only.

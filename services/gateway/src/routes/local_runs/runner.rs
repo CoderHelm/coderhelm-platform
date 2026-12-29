@@ -1762,6 +1762,12 @@ pub async fn claim(
         (INTERRUPTED_AT, n(0)),
     ];
     extra.extend(start.iter().map(|(k, v)| (*k, s(v))));
+    extra.push(common::local_runs::rounds::began(
+        &before,
+        w.round,
+        w.kind(),
+        t_now,
+    ));
     let lease = match t
         .claim_lease(&team_id, &run_id, &holder, w.round, w.kind(), t_now, &extra)
         .await
@@ -2696,6 +2702,9 @@ pub async fn finish(
         sets.push(("updated_at", s(&since.to_rfc3339())));
     }
     sets.push((INTERRUPTED_AT, n(0)));
+    if to_cloud == Some("plan_done") {
+        sets.extend(common::local_runs::rounds::done(&rec, rec.round));
+    }
     let because = not_put.as_ref().and_then(|n| n.because.as_deref());
     sets.push((goes_on::STAYS, s(because.unwrap_or_default())));
     let until = not_put.as_ref().and_then(|n| n.until).unwrap_or(0);

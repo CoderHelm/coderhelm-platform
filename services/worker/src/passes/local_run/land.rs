@@ -20,6 +20,7 @@ use common::local_runs::api::machines::{Executor, LocalState, Moment, RouteReaso
 use common::local_runs::api::run::{Brief, RoundKind};
 use common::local_runs::api::upload::FileChange;
 use common::local_runs::landing::{self, Pickup};
+use common::local_runs::rounds;
 use common::local_runs::store::{state_str, Tables, Write};
 use common::local_runs::LandMessage;
 use tracing::{info, warn};
@@ -1293,6 +1294,7 @@ async fn land(
         ("local_written_by", s(&label)),
         ("local_landed_at", n(now())),
     ];
+    sets.extend(rounds::done(rec, m.round));
     if !lock_note.is_empty() {
         crate::passes::add_progress_note(state, team, run_id, &format!("Lockfiles: {lock_note}"))
             .await;
@@ -1572,16 +1574,13 @@ async fn land_merge(
         .await?;
     }
     let label = super::person_label(person);
-    t.set_run(
-        team,
-        run_id,
-        &[
-            ("local_state", s(state_str(LocalState::Pushed))),
-            ("local_landed_at", n(now())),
-            ("local_fix_pending", s("")),
-        ],
-    )
-    .await?;
+    let mut sets = vec![
+        ("local_state", s(state_str(LocalState::Pushed))),
+        ("local_landed_at", n(now())),
+        ("local_fix_pending", s("")),
+    ];
+    sets.extend(rounds::done(rec, m.round));
+    t.set_run(team, run_id, &sets).await?;
     crate::passes::round::clear(state, team, run_id).await;
     wait_for_ci(state, team, run_id).await;
     let head = github
@@ -1827,6 +1826,7 @@ async fn land_parts(
         .into_iter()
         // On the branches now: nothing kept waits for them.
         .chain(super::sent_work::after_landing(t, m).await?)
+        .chain(rounds::done(rec, m.round))
         .collect::<Vec<_>>(),
     )
     .await?;

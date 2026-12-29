@@ -2005,6 +2005,17 @@ pub fn brought_of(run_id: &str) -> Vec<String> {
 pub fn sweep_copies(held: &[String]) -> u32 {
     let work = home::work_dir();
     let mut n = 0;
+    // Asked again right before each copy goes: keeping the work of the one
+    // before it takes a while, and a round can begin meanwhile.
+    let goes = |root: &Path, run: &str| {
+        // A round the daemon recovers on its next start.
+        let begun = crate::run::journal_path(run).exists() || crate::handover::keeps(root);
+        let age = std::fs::metadata(root)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        !begun && age.is_some_and(|a| a > Duration::from_secs(pj::STALE_COPY_HOURS * 3600))
+    };
     for e in std::fs::read_dir(&work).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if name.starts_with('.') || held.contains(&name) {
@@ -2013,20 +2024,7 @@ pub fn sweep_copies(held: &[String]) -> u32 {
         // A run's later copies are named `<run>.2` and on
         // (`crate::handover::folder_for`).
         let run = crate::handover::run_in(&name).to_string();
-        if held.contains(&run) || crate::run::journal_path(&run).exists() {
-            // A round the daemon recovers on its next start.
-            continue;
-        }
-        if crate::handover::keeps(&e.path()) {
-            continue;
-        }
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > Duration::from_secs(pj::STALE_COPY_HOURS * 3600));
-        if !old {
+        if held.contains(&run) || !goes(&e.path(), &run) {
             continue;
         }
         // A round over several repositories has one copy of each in there.

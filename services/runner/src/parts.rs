@@ -90,7 +90,7 @@ pub fn remove(copies: &[Copy], keep_clones: bool) {
     for c in copies {
         let clone = home::clone_dir(&c.repo);
         if crate::project::remove_worktree_of(&clone, &c.worktree) && !keep_clones {
-            home::remove(&clone);
+            crate::copies::drop_clone(&c.repo);
         }
     }
 }

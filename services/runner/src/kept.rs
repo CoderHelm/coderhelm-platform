@@ -9,12 +9,15 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::{copies, git, home, runlog};
 
 /// The newest patches (and copies) kept.
 const MOST: usize = 20;
+/// What one git command gets while work is kept: a machine that keeps the
+/// work of its last runs asks for new ones after it.
+const EACH: Duration = Duration::from_secs(120);
 
 pub fn dir() -> PathBuf {
     home::root().join("kept")
@@ -207,9 +210,64 @@ pub fn keep(
     ticket: &str,
     (repo, copy, base): (&str, &Path, &str),
 ) -> Result<Option<PathBuf>, &'static str> {
-    let kept = one(run, ticket, (repo, copy, base));
-    trim();
+    let kept = git::each_within(EACH, || {
+        let kept = one(run, ticket, (repo, copy, base))?;
+        Ok(beside(run, ticket, repo, copy)?.or(kept))
+    });
+    trim(run);
     kept
+}
+
+/// Keeps what no patch of `copy` has ([`copies::beside`]): each such folder
+/// moves here with its files. Answers the last.
+fn beside(
+    run: &str,
+    ticket: &str,
+    repo: &str,
+    copy: &Path,
+) -> Result<Option<PathBuf>, &'static str> {
+    if !copy.is_dir() {
+        return Ok(None);
+    }
+    let mut last = None;
+    for n in copies::beside(copy).map_err(|e| e.class)? {
+        let from = copy.join(&n);
+        let to = moved(
+            &from,
+            run,
+            ticket,
+            &format!("{repo}-{}", n.replace('/', "-")),
+        )?;
+        // A submodule without its files is no change.
+        let _ = std::fs::create_dir(&from);
+        runlog::write(
+            run,
+            "kept",
+            &format!(
+                "{n} is a git repository of its own, and its work isn't in the change. \
+                 Its files are kept here, without git's: {}",
+                to.display()
+            ),
+        );
+        last = Some(to);
+    }
+    Ok(last)
+}
+
+/// Moves `from` here under a free name of its own. Its files only: git's in
+/// it may say what the run wanted, and the clone they point to can go.
+fn moved(from: &Path, run: &str, ticket: &str, name: &str) -> Result<PathBuf, &'static str> {
+    home::private_dir(&dir()).map_err(|_| "folder")?;
+    let mut free = names(run, ticket, name).map(|p| p.with_extension(""));
+    let to = free.find(|p| !p.exists()).ok_or("names")?;
+    std::fs::rename(from, &to).map_err(|_| "move")?;
+    copies::drop_nested(&to);
+    home::remove(&to.join(".git"));
+    // It counts from now, however old its files are.
+    if let Ok(d) = std::fs::File::open(&to) {
+        let _ = d.set_modified(SystemTime::now());
+    }
+    Ok(to)
 }
 
 fn one(
@@ -261,13 +319,7 @@ fn one(
         // Its person took it over: it stays where it is.
         return Err(why);
     }
-    let whole = names(run, ticket, repo).map(|p| p.with_extension(""));
-    let whole = whole.into_iter().find(|p| !p.exists()).ok_or(why)?;
-    std::fs::rename(copy, &whole).map_err(|_| why)?;
-    // Its files only: git's in it may say what the run wanted, and the clone
-    // they point to can go.
-    copies::drop_nested(&whole);
-    home::remove(&whole.join(".git"));
+    let whole = moved(copy, run, ticket, repo).map_err(|_| why)?;
     runlog::write(
         run,
         "kept",
@@ -280,7 +332,8 @@ fn one(
     Ok(Some(whole))
 }
 
-fn trim() {
+/// Only the newest stay. `run`'s log says which went for its own.
+fn trim(run: &str) {
     let Ok(d) = std::fs::read_dir(dir()) else {
         return;
     };
@@ -292,6 +345,11 @@ fn trim() {
     let over = all.len().saturating_sub(MOST);
     for (_, p) in &all[..over] {
         home::remove(p);
+        let line = format!(
+            "This machine keeps the newest {MOST} pieces of unsent work. The oldest was removed: {}",
+            p.display()
+        );
+        runlog::write(run, "kept", &line);
     }
 }
 
@@ -431,6 +489,75 @@ mod tests {
             sh(&repo, &["log", "-1", "--format=%an, %ae"]),
             "Priya Raman, run@coderhelm.invalid"
         );
+    }
+
+    /// A repository cloned into the copy is in no patch: it is kept with its
+    /// files, and the log says where.
+    #[test]
+    fn a_repository_from_elsewhere_is_kept_beside_the_patch() {
+        let _h = home::testenv::home("kept-beside");
+        home::ensure().unwrap();
+        let clone = home::clone_dir("fernway/shop");
+        std::fs::create_dir_all(&clone).unwrap();
+        sh(&clone, &["init", "-q", "-b", "main"]);
+        std::fs::write(clone.join("cart.ts"), "one\n").unwrap();
+        sh(&clone, &["add", "-A"]);
+        sh(&clone, &["commit", "-qm", "base"]);
+        let base = sh(&clone, &["rev-parse", "HEAD"]);
+        let copy = home::work_dir().join("r1");
+        git::add_worktree(&clone, &copy, "coderhelm/r1", &base).unwrap();
+        assert!(begins("r1", "FERN-12", &[("fernway/shop", &copy, &base)]));
+        let theirs = home::root().join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        sh(&theirs, &["init", "-q"]);
+        sh(
+            &theirs,
+            &["remote", "add", "origin", "https://github.com/fernway/ui"],
+        );
+        std::fs::write(theirs.join("button.ts"), "round\n").unwrap();
+        std::fs::rename(&theirs, copy.join("ui")).unwrap();
+
+        assert!(let_go(&copy));
+        let kept = dir().join("FERN-12-shop-ui-r1");
+        let saved = std::fs::read_to_string(kept.join("button.ts")).unwrap();
+        assert_eq!(saved, "round\n");
+        assert!(!kept.join(".git").exists());
+        // Nothing else was new, and nothing is kept a second time.
+        assert_eq!(newest("r1", "FERN-12", "fernway/shop"), None);
+        assert!(let_go(&copy));
+        assert_eq!(std::fs::read_dir(dir()).unwrap().count(), 1);
+        let (log, _) = runlog::read_from("r1", 0);
+        assert!(
+            log.iter().any(|l| l.text.contains("FERN-12-shop-ui-r1")),
+            "{log:?}"
+        );
+    }
+
+    /// The newest stay by when they were kept, and what goes is named.
+    #[test]
+    fn the_oldest_kept_work_goes_with_a_word() {
+        let _h = home::testenv::home("kept-most");
+        home::private_dir(&dir()).unwrap();
+        let ago = |n: u64| SystemTime::now() - Duration::from_secs(n * 3600);
+        for n in 0..MOST as u64 {
+            let p = dir().join(format!("old-{n}.patch"));
+            std::fs::write(&p, "x").unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(ago(n + 1)).unwrap();
+        }
+        let made = home::root().join("made");
+        std::fs::create_dir_all(&made).unwrap();
+        std::fs::File::open(&made)
+            .unwrap()
+            .set_modified(ago(900))
+            .unwrap();
+        let to = moved(&made, "r1", "FERN-12", "fernway/shop").unwrap();
+        trim("r1");
+        assert!(to.is_dir());
+        let gone = format!("old-{}.patch", MOST - 1);
+        assert!(!dir().join(&gone).exists() && dir().join("old-0.patch").exists());
+        let (log, _) = runlog::read_from("r1", 0);
+        assert!(log.iter().any(|l| l.text.contains(&gone)), "{log:?}");
     }
 
     #[test]

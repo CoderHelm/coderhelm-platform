@@ -113,9 +113,8 @@ pub(crate) async fn check(
         .ok()
         .flatten()?;
     let landed = super::land::rec_text(state, team, &run_id, "local_written_by").await;
-    let local = rec.executor == Executor::Local
-        || !landed.is_empty()
-        || rec.rounds.iter().any(|r| r.executor == Executor::Local);
+    // By what landed, never by a round that a machine only had.
+    let local = rec.executor == Executor::Local || !landed.is_empty();
     if !local {
         return None;
     }

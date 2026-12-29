@@ -2577,7 +2577,7 @@ impl RunRecord {
             end_code: gs(i, "local_end_code"),
             trust: gs(i, "local_trust"),
             gate: serde_json::from_str(&gs(i, "local_gate")).unwrap_or_default(),
-            rounds: serde_json::from_str(&gs(i, "local_rounds")).unwrap_or_default(),
+            rounds: serde_json::from_str(&gs(i, super::rounds::FIELD)).unwrap_or_default(),
             repo: run_repo(i),
             repos: gs(i, "local_repos")
                 .split(',')

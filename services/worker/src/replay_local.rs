@@ -8510,3 +8510,78 @@ fn a_new_plan_is_told_on_an_issue_as_well() {
         assert!(now[0].contains(&find), "{now:#?}");
     });
 }
+
+impl Replay {
+    fn rounds(&self) -> Vec<common::local_runs::api::machines::RoundView> {
+        serde_json::from_str(self.row()["local_rounds"].as_str().unwrap_or("[]")).unwrap()
+    }
+}
+
+/// A round that moves to the cloud is the cloud's in the run's list from
+/// then on, and one that lands is done.
+#[test]
+fn the_runs_rounds_say_who_has_each() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::api::machines::Executor;
+    deep(|| async {
+        for lands in [false, true] {
+            let mut r = Replay::new().await;
+            r.reach_the_code().await;
+            // As the gateway's claim writes it.
+            let rec = r.tables().run_local(TEAM, &r.run).await.unwrap().unwrap();
+            let began = common::local_runs::rounds::began(&rec, 1, RoundKind::Initial, 100);
+            r.tables().set_run(TEAM, &r.run, &[began]).await.unwrap();
+            if lands {
+                r.machine_sends(1, NOTED, Some(all_passed())).await;
+            } else {
+                tick::run(&r.state, r.moves()).await.unwrap();
+            }
+            let rounds = r.rounds();
+            assert_eq!(rounds.len(), 1, "{rounds:?}\n{}", r.whole_story());
+            let (kind, executor, state) = match lands {
+                true => (RoundKind::Initial, Executor::Local, "done"),
+                false => (RoundKind::Continue, Executor::Cloud, "working"),
+            };
+            assert_eq!(rounds[0].kind, kind, "{rounds:?}");
+            assert_eq!(rounds[0].executor, executor, "{rounds:?}");
+            assert_eq!(rounds[0].state, state, "{rounds:?}");
+        }
+    });
+}
+
+/// The merge rule goes by what landed: a machine's round in the list, of
+/// which nothing landed, doesn't make the run a machine's.
+#[test]
+fn a_machines_round_that_landed_nothing_asks_for_no_review() {
+    use crate::passes::local_run::merge_rule;
+    deep(|| async {
+        for landed in [false, true] {
+            let r = Replay::new().await;
+            let rec = common::local_runs::store::RunRecord::default();
+            let began = common::local_runs::rounds::began(&rec, 1, RoundKind::CiFix, 100);
+            let writer = if landed { "Ana Moreau" } else { "" };
+            r.aws.store.put(
+                "runs",
+                &[
+                    ("team_id", json!(TEAM)),
+                    ("run_id", json!(r.run)),
+                    ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                    ("pr_number", json!(1)),
+                    ("status", json!("awaiting_ci")),
+                    ("executor", json!("cloud")),
+                    ("runner_person", json!(ANA)),
+                    ("runner_person_name", json!("Ana Moreau")),
+                    ("local_rounds", json!(began.1.as_s().unwrap())),
+                    ("local_written_by", json!(writer)),
+                ],
+            );
+            let github = r.github();
+            let approved = ["ana-moreau".to_string()];
+            let says = merge_rule::check(
+                &r.state, &github, TEAM, "fernway", "shop", 1, &approved, true,
+            )
+            .await;
+            assert_eq!(says.is_some(), landed, "{says:?}");
+        }
+    });
+}

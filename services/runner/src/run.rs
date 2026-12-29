@@ -826,7 +826,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // folder goes after.
         let gone = crate::project::remove_worktree_of(&owner, worktree);
         if gone && !ctx.team.keep_clones {
-            home::remove(&home::clone_dir(&b.repo));
+            crate::copies::drop_clone(&b.repo);
         }
         crate::parts::remove(&part_copies.borrow(), ctx.team.keep_clones);
         if (plan_round || multi) && crate::kept::let_go(&run_root) {

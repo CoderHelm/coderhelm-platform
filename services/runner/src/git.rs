@@ -132,16 +132,77 @@ pub struct GitError {
     pub class: &'static str,
 }
 
+thread_local!(static AT_MOST: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+
+/// `what`, whose git commands on this thread each get `most` and are then
+/// stopped (`stalled`): for what may never hold up the rest.
+pub fn each_within<T>(most: Duration, what: impl FnOnce() -> T) -> T {
+    let was = AT_MOST.replace(Some(most));
+    let done = what();
+    AT_MOST.set(was);
+    done
+}
+
+/// The output of a command that is stopped after `most`.
+fn output_within(mut c: Command, most: Duration) -> std::io::Result<Option<Output>> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let mut child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    fn all(from: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(mut f) = from {
+                let _ = f.read_to_end(&mut b);
+            }
+            b
+        })
+    }
+    let (stdout, stderr) = (all(child.stdout.take()), all(child.stderr.take()));
+    let from = Instant::now();
+    let mut nap = Duration::from_millis(1);
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break Some(s);
+        }
+        if from.elapsed() > most {
+            // SAFETY: signals our own child's process group.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(50));
+    };
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    Ok(Some(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    }))
+}
+
 pub(crate) fn run(mut c: Command) -> Result<Output, GitError> {
-    let out = c.output().map_err(|e| GitError {
-        // Only a git that isn't there is "missing"; one that didn't start
-        // for another reason is a plain failure.
-        class: if e.kind() == std::io::ErrorKind::NotFound {
-            "git_missing"
-        } else {
-            "failed"
-        },
-    })?;
+    let ran = match AT_MOST.get() {
+        Some(most) => output_within(c, most).transpose(),
+        None => Some(c.output()),
+    };
+    let out = ran
+        .ok_or(GitError { class: "stalled" })?
+        .map_err(|e| GitError {
+            // Only a git that isn't there is "missing"; one that didn't start
+            // for another reason is a plain failure.
+            class: if e.kind() == std::io::ErrorKind::NotFound {
+                "git_missing"
+            } else {
+                "failed"
+            },
+        })?;
     if out.status.success() {
         Ok(out)
     } else {
@@ -462,14 +523,19 @@ pub fn uncommitted(worktree: &Path) -> bool {
     !out(worktree, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty())
 }
 
-/// `git add -A` through `git`, without the repositories the run put in its
-/// copy ([`copies::nested`]).
+/// `git add -A` through `git`. Of the repositories the run put in its copy
+/// ([`copies::nested`]) one it made there itself goes in as plain files; any
+/// other is left out.
 fn add_all(
     worktree: &Path,
     git: &dyn Fn(&[&str]) -> Result<String, GitError>,
 ) -> Result<(), GitError> {
     let nested = copies::nested(worktree)?;
-    copies::say_left_out(worktree, &nested);
+    let (made, others): (Vec<String>, Vec<String>) = nested
+        .iter()
+        .cloned()
+        .partition(|n| copies::made_there(worktree, n));
+    copies::say_left_out(worktree, &others);
     for n in &nested {
         git(&["update-index", "--force-remove", "--", n])?;
     }
@@ -479,7 +545,65 @@ fn add_all(
         .collect();
     let mut args = vec!["add", "-A", "--", ":(top)"];
     args.extend(left.iter().map(String::as_str));
-    git(&args).map(|_| ())
+    git(&args)?;
+    for n in &made {
+        let tree = tree_in(worktree, n)?;
+        let there = format!(":(top,literal){n}");
+        git(&[
+            "rm",
+            "-r",
+            "-q",
+            "-f",
+            "--cached",
+            "--ignore-unmatch",
+            "--",
+            &there,
+        ])?;
+        if tree != NO_FILES {
+            git(&["read-tree", &format!("--prefix={n}/"), &tree])?;
+        }
+        copies::say_taken_in(worktree, n);
+    }
+    Ok(())
+}
+
+/// The tree without files.
+const NO_FILES: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// The files of the repository `n` in the copy as a tree in the copy's own
+/// git, which reads nothing of the git folder in there. What `n` ignores, and
+/// repositories inside it, are left out.
+fn tree_in(worktree: &Path, n: &str) -> Result<String, GitError> {
+    let own = copies::of(worktree)
+        .ok_or(GitError { class: "failed" })?
+        .own;
+    let index = own.join(format!("nested-{:016x}.index", rand::random::<u64>()));
+    let git = |args: &[&str]| {
+        let mut c = cmd(Some(worktree));
+        c.env("GIT_INDEX_FILE", &index)
+            .env("GIT_WORK_TREE", worktree.join(n))
+            .args(args);
+        run(c).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let made = (|| {
+        let there = git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+        let deeper: Vec<&str> = there
+            .split('\0')
+            .filter_map(|p| p.strip_suffix('/'))
+            .collect();
+        let named: Vec<String> = deeper.iter().map(|d| format!("{n}/{d}")).collect();
+        copies::say_left_out(worktree, &named);
+        let left: Vec<String> = deeper
+            .iter()
+            .map(|d| format!(":(top,exclude,literal){d}"))
+            .collect();
+        let mut args = vec!["add", "-A", "--", ":(top)"];
+        args.extend(left.iter().map(String::as_str));
+        git(&args)?;
+        git(&["write-tree"])
+    })();
+    home::remove(&index);
+    made
 }
 
 /// Commits whatever Claude left uncommitted (a checkpoint, or the end of a
@@ -669,6 +793,25 @@ pub fn message(worktree: &Path, commit: &str) -> Result<String, GitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A git command that doesn't end is stopped, and one that does says all
+    /// it has.
+    #[test]
+    fn a_command_with_a_limit_is_stopped() {
+        let sh = |what: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", what]);
+            c
+        };
+        let from = Instant::now();
+        let most = Duration::from_millis(300);
+        let hung = each_within(most, || run(sh("sleep 60 & sleep 60")));
+        assert_eq!(hung.unwrap_err().class, "stalled");
+        assert!(from.elapsed() < Duration::from_secs(30));
+        let said = each_within(Duration::from_secs(60), || run(sh("yes | head -c 300000")));
+        assert_eq!(said.unwrap().stdout.len(), 300_000);
+        assert_eq!(AT_MOST.get(), None);
+    }
 
     #[test]
     fn a_fetch_is_given_up_only_when_nothing_comes() {

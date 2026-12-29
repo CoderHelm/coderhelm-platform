@@ -97,7 +97,9 @@ impl Git {
         static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut g = Git {
             name,
-            nth: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            // The base commit has one id in every stand-in, and the client
+            // keeps it by that id: its tree and files have the same ids too.
+            nth: 0,
             mail: None,
             commits: HashMap::new(),
             trees: HashMap::new(),
@@ -133,6 +135,7 @@ impl Git {
             },
         );
         g.refs.insert("heads/main".into(), BASE.into());
+        g.nth = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         g
     }
 

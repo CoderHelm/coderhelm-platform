@@ -40,6 +40,7 @@ pub mod place;
 pub mod proposals;
 pub mod push;
 pub mod repro;
+pub mod rounds;
 pub mod route;
 pub mod seen;
 pub mod send;
