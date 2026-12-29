@@ -155,6 +155,9 @@ pub struct ExpoProof {
     /// The EAS Update branch of the base; "" is the branch the pull request
     /// merges into.
     pub base_branch: String,
+    /// Proves the base too, for a frame from before the change. Off, a proof
+    /// shows only the pull request, in about half the simulator time.
+    pub before: bool,
     /// The build profile of the development build for simulators.
     pub build_profile: String,
     pub minutes: u32,
@@ -174,6 +177,7 @@ impl Default for ExpoProof {
             scheme: String::new(),
             pr_branch: "pr-{pr}".into(),
             base_branch: String::new(),
+            before: false,
             build_profile: String::new(),
             minutes: DEFAULT_MINUTES,
             setup: Vec::new(),
@@ -535,8 +539,9 @@ pub fn person_criteria(
 }
 
 /// The comment on a person's pull request: how it went in one line, and
-/// where the frames are (`check_url`).
-pub fn note(st: &super::State, check_url: &str) -> String {
+/// the pull request's own frames, with links to every frame (`checks_url`)
+/// and to the session's video.
+pub fn note(st: &super::State, checks_url: &str) -> String {
     let head = st.head.get(..7).unwrap_or(&st.head);
     let why = [&st.why, &st.head_side.why]
         .into_iter()
@@ -548,8 +553,17 @@ pub fn note(st: &super::State, check_url: &str) -> String {
         );
     }
     let mut out = format!("UI proof of `{head}`: {}", super::present::tally(st));
-    if !check_url.is_empty() {
-        out.push_str(&format!(" [Before and after]({check_url})."));
+    let links: Vec<String> = [("Every frame", checks_url), ("Video", &st.session)]
+        .into_iter()
+        .filter(|(_, u)| !u.is_empty())
+        .map(|(t, u)| format!("[{t}]({u})"))
+        .collect();
+    if !links.is_empty() {
+        out.push_str(&format!(" {}.", links.join(", ")));
+    }
+    let frames = super::present::comment_frames(st);
+    if !frames.is_empty() {
+        out.push_str(&format!("\n{frames}"));
     }
     out
 }
@@ -642,6 +656,7 @@ pub fn config_json(cfg: &Config, e: &ExpoProof, p: &Pull, ends_at: i64) -> Resul
         "scheme": e.link_scheme(),
         "head_branch": head_branch,
         "base_branch": base_branch,
+        "before": e.before,
         "build_profile": e.build_profile,
         "minutes": e.minutes,
         "setup": e.setup,
@@ -972,10 +987,74 @@ mod tests {
         st.why = String::new();
         let said = note(&st, "https://example.com/c");
         assert!(
-            said.ends_with("[Before and after](https://example.com/c)."),
+            said.ends_with("[Every frame](https://example.com/c)."),
             "{said}"
         );
         assert!(crate::comment_style::lint(&said).is_empty(), "{said}");
+    }
+
+    #[test]
+    fn a_proof_of_the_pull_request_alone_shows_its_frame_and_video_in_the_comment() {
+        let e = shop();
+        assert!(!e.before);
+        let sc = Scenario {
+            criterion: "The cart shows one total line".into(),
+            page: "/".into(),
+            steps: vec![Step::Goto { path: "/".into() }],
+        };
+        let cfg = config(&e, vec![sc.clone()], "main");
+        let sha = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
+        let frame = format!(
+            "https://github.com/acme/shop-app/blob/{sha}/pr-7/0a1b2c3d4e5f/ui-proof/s0/head/a0.png?raw=true"
+        );
+        let video = "https://expo.dev/accounts/acme/projects/shop-app/simulator-sessions/01a2c2cc-4afa-7c65-8313-dc8aa9b0235f";
+        let read = |session: &str| {
+            let results = json!({
+                "sides": {"head": {"how": "simulator", "why": ""}, "base": {"how": "none", "why": ""}},
+                "scenarios": [{"sides": {
+                    "head": {"ran": true, "assertions": [{"says": "One total line", "passed": true, "desktop": frame}]},
+                    "base": {"ran": false, "skipped": true, "assertions": []}}}],
+                "session": session,
+            });
+            super::super::driver::read(&results, &cfg)
+        };
+        assert_eq!(read("https://example.com/x").session, "");
+        let r = read(video);
+        let st = State {
+            head: "abcdef1".into(),
+            base_ref: "main".into(),
+            screen: true,
+            head_side: r.head.clone(),
+            base_side: r.base.clone(),
+            session: r.session.clone(),
+            criteria: super::super::driver::proofs(&[sc], &r, &[]),
+            ..Default::default()
+        };
+        assert_eq!(st.criteria[0].verdict(), Verdict::Works);
+        assert!(st.unverified().is_empty());
+        let block = super::super::present::block(&st, "").unwrap();
+        assert!(block.contains(&frame), "{block}");
+        assert!(
+            !block.contains("Before") && !block.contains("`main`"),
+            "{block}"
+        );
+
+        // What reaches GitHub: the comment's style, then the ids' rules.
+        let place = crate::conversation::Place::Github {
+            repo: "acme/shop-app".into(),
+            number: 7,
+        };
+        let checks = "https://github.com/acme/shop-app/pull/7/checks";
+        let said = crate::comment_style::for_thread(&note(&st, checks), &place, 5).unwrap();
+        assert_eq!(crate::outbound_text::scrub(&said), said);
+        assert_eq!(
+            said,
+            format!(
+                "UI proof of `abcdef1`: 1 of 1 checked: it works on this pull request. \
+                 [Every frame]({checks}), [Video]({video}).\n\
+                 <img src=\"{frame}\" width=\"260\" alt=\"This pull request\">"
+            )
+        );
     }
 
     #[test]

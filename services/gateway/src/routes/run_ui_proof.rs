@@ -226,7 +226,7 @@ pub fn view(st: &ui::State) -> RunUiProof {
                     verdict: match &v {
                         Verdict::Shown => "shown",
                         Verdict::AlreadyTrue => "already_true",
-                        Verdict::HeadOnly(_) => "head_only",
+                        Verdict::Works | Verdict::HeadOnly(_) => "head_only",
                         Verdict::Fails(_) => "fails",
                         Verdict::Unverified(_) => "unverified",
                     }
