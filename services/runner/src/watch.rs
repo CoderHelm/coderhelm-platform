@@ -22,7 +22,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use runner_api::asks::{Ask, AskAnswer};
-use runner_api::steer::Conversation;
+use runner_api::steer::{Conversation, RunRow};
 
 use crate::daemon::Status;
 use crate::field::Field;
@@ -183,7 +183,7 @@ impl Talked {
                     at: n.at.clone(),
                     kind: "note".into(),
                     text: n.text.clone(),
-                    item: None,
+                    item: crate::work::elsewhere(&n.text, &n.at, self.notes.len()).map(Rc::new),
                 });
             }
         }
@@ -365,14 +365,18 @@ pub struct App {
     area: usize,
     tick: usize,
     server: String,
+    /// CoderHelm's row of the run looked into, when it isn't in the list.
+    other: Option<RunRow>,
     /// What was sent before, while a message is written.
     recall: Recall,
-    /// What was written to a run and not sent.
     /// Texts begun or not sent, by run, and whether each is an answer.
     drafts: HashMap<String, (Field, bool)>,
     /// The open field answers its run's question, or did at any time since
     /// it opened: its text is never kept.
     private: bool,
+    /// Messages CoderHelm took, and when: each is kept for Up only once
+    /// rows asked for after that say that its run asks nothing.
+    taken: Vec<(Row, String, Instant)>,
     /// The last key that went into a field.
     typed: Option<Instant>,
     /// The questions on the screen and since when ([`App::read`]).
@@ -411,8 +415,9 @@ impl App {
                 .cloned()
                 .or_else(|| {
                     // A run this machine never held: what the server says.
+                    let says = self.other.as_ref().filter(|r| r.run_id == *id);
                     (self.talked.run == *id && !self.talked.last.run_id.is_empty())
-                        .then(|| view::elsewhere(&self.talked.last, &self.server, self.now))
+                        .then(|| view::elsewhere(&self.talked.last, says, &self.server, self.now))
                 }),
             None => self.index().map(|i| self.rows[i].clone()),
         }
@@ -425,21 +430,53 @@ impl App {
             .iter()
             .find(|r| r.run_id == run)
             .is_some_and(|r| !answers(r))
+            || self.other.as_ref().is_some_and(|r| {
+                r.run_id == run && r.status != "needs_input" && r.questions.is_empty()
+            })
     }
 
-    /// Keeps a message for Up, unless it was an answer (`keep`, from when it
-    /// went) or the run asks something by now.
-    fn sent(&self, r: &Row, text: &str, keep: bool) {
-        if keep && self.no_answer(&r.run_id) {
-            crate::sent::keep(&r.repo, text);
+    /// Holds a message for Up, unless it was an answer (`keep`, from when it
+    /// went). The rows known now can be older than the run's question.
+    fn sent(&mut self, r: &Row, text: &str, keep: bool, at: Instant) {
+        if keep {
+            self.taken.push((r.clone(), text.to_string(), at));
         }
     }
 
+    /// CoderHelm's rows, asked for at `asked`: what was taken before that is
+    /// kept, or was an answer. Without such rows nothing is kept.
+    fn learned(&mut self, every: Vec<Row>, asked: Instant) {
+        self.set_rows(every);
+        let (known, later) = std::mem::take(&mut self.taken)
+            .into_iter()
+            .partition(|(_, _, at)| *at <= asked);
+        self.taken = later;
+        for (r, text, _) in known {
+            if self.no_answer(&r.run_id) {
+                crate::sent::keep(&r.repo, &text);
+            }
+        }
+    }
+
+    /// What a run says of itself comes before its row does: one that waits
+    /// for an answer makes every text for it one.
+    fn heard(&mut self, run: &str, c: Conversation) {
+        if c.status == "needs_input" {
+            self.private |= matches!(&self.mode, Mode::Say(r, _) if r.run_id == run);
+            self.taken.retain(|(r, _, _)| r.run_id != run);
+            if let Some((_, private)) = self.drafts.get_mut(run) {
+                *private = true;
+            }
+        }
+        self.talked.absorb(run, c);
+        self.news += 1;
+    }
+
     /// Keeps a message that didn't go, for the next `s`.
-    fn not_sent(&mut self, r: &Row, text: &str, keep: bool) {
+    fn not_sent(&mut self, r: &Row, text: &str, keep: bool, at: Instant) {
         if self.drafts.contains_key(&r.run_id) {
             // Another one is begun already: Up brings this one back.
-            return self.sent(r, text, keep);
+            return self.sent(r, text, keep, at);
         }
         self.drafts
             .insert(r.run_id.clone(), (Field::of(text), !keep));
@@ -1485,7 +1522,9 @@ impl App {
 
 /// From the thread beside the screen.
 enum News {
-    Known(Known),
+    /// The server's rows, that of a run looked into which isn't among them,
+    /// and when they were asked for.
+    Known(Known, Option<Box<RunRow>>, Instant),
     Asks(Vec<Ask>),
     Talk(String, Box<Conversation>),
     /// A run that can't be read: why.
@@ -1494,7 +1533,7 @@ enum News {
     Did(Tone, String),
     /// A message to a run: its words, whether they may be kept, and what
     /// CoderHelm says or why it didn't go.
-    Said(Box<Row>, String, bool, Result<String, String>),
+    Said(Box<Row>, String, bool, Result<String, String>, Instant),
 }
 
 /// To it.
@@ -1604,7 +1643,7 @@ fn beside(r: Remote, rx: Receiver<Want>, tell: Tell) {
             crate::handover::refresh(last_known.is_none());
             last_known = Some(Instant::now());
             let known = runs::known();
-            let ids: Vec<String> = here
+            let mut ids: Vec<String> = here
                 .iter()
                 .filter(|e| {
                     !known
@@ -1613,12 +1652,29 @@ fn beside(r: Remote, rx: Receiver<Want>, tell: Tell) {
                 })
                 .map(|e| e.run_id.clone())
                 .collect();
+            let inside = look.as_ref().filter(|_| every == TALK);
+            let other = inside.filter(|id| !here.iter().any(|e| e.run_id == **id));
+            // First: only so many are answered.
+            ids.splice(0..0, other.cloned());
+            let asked = Instant::now();
             if let Ok(rows) = r.runs_of(&ids) {
-                elsewhere = rows.iter().any(|r| r.mine && r.status == "running");
-                tell.send(News::Known(runs::learn(&rows, true)));
+                let other = rows.iter().find(|r| Some(&r.run_id) == other);
+                elsewhere = rows
+                    .iter()
+                    .any(|r| (r.mine || Some(r) == other) && r.status == "running");
+                let other = other.cloned().map(Box::new);
+                tell.send(News::Known(runs::learn(&rows, true), other, asked));
             }
         }
     }
+}
+
+/// Whether the run waits for an answer now, also when that can't be read.
+fn asks_now(r: &Remote, run: &str) -> bool {
+    r.runs_of(&[run.to_string()]).map_or(true, |rows| {
+        rows.iter()
+            .any(|x| x.run_id == run && (x.status == "needs_input" || !x.questions.is_empty()))
+    })
 }
 
 /// Does what a key asked, on its own thread; the answer comes back as a
@@ -1648,6 +1704,9 @@ fn act(r: Option<Remote>, e: Effect, tell: Tell, again: Option<Sender<Want>>) {
                     ));
                     return;
                 };
+                // Its answer can end the question, and rows read after that
+                // say nothing of it: so it is asked for before, too.
+                let calm = !matches!(&e, Effect::Say(row, ..) if asks_now(r, &row.run_id));
                 let done = match &e {
                     Effect::Say(row, text, now, _) => {
                         crate::steer_cli::tell(r, &row.run_id, text, *now, row.since > 0)
@@ -1666,10 +1725,11 @@ fn act(r: Option<Remote>, e: Effect, tell: Tell, again: Option<Sender<Want>>) {
                     _ => return,
                 };
                 if let Effect::Say(row, text, _, keep) = e {
+                    let at = Instant::now();
                     if let (Ok(_), Some(a)) = (&done, again) {
                         let _ = a.send(Want::Again);
                     }
-                    tell.send(News::Said(Box::new(row), text, keep, done));
+                    tell.send(News::Said(Box::new(row), text, keep && calm, done, at));
                     return;
                 }
                 match done {
@@ -1913,17 +1973,17 @@ pub fn run(run: Option<String>) -> i32 {
         }
         while let Ok(n) = news.try_recv() {
             match n {
-                News::Known(k) => {
+                News::Known(k, other, asked) => {
                     known = k;
-                    app.set_rows(runs::rows_with(&known));
+                    app.other = other.map(|r| *r);
+                    app.learned(runs::rows_with(&known), asked);
                 }
                 News::Asks(a) => app.asks = a,
                 News::Talk(run, c) => {
                     if app.inside.as_deref() == Some(run.as_str())
                         || (app.inside.is_none() && app.picked == run)
                     {
-                        app.talked.absorb(&run, *c);
-                        app.news += 1;
+                        app.heard(&run, *c);
                     }
                 }
                 News::NoTalk(run, why) => {
@@ -1932,13 +1992,13 @@ pub fn run(run: Option<String>) -> i32 {
                         app.say_note(Tone::Bad, why);
                     }
                 }
-                News::Said(r, text, keep, Ok(said)) => {
-                    app.sent(&r, &text, keep);
+                News::Said(r, text, keep, Ok(said), at) => {
+                    app.sent(&r, &text, keep, at);
                     app.say_note(Tone::Good, said);
                     app.read_here(&known);
                 }
-                News::Said(r, text, keep, Err(why)) => {
-                    app.not_sent(&r, &text, keep);
+                News::Said(r, text, keep, Err(why), at) => {
+                    app.not_sent(&r, &text, keep, at);
                     app.say_note(Tone::Bad, format!("{why} s puts back what you wrote."));
                 }
                 News::Did(tone, t) => {
@@ -2147,7 +2207,7 @@ mod tests {
         assert!(matches!(a.on_key(Key::Now),
             Effect::Say(r, t, true, true) if r.run_id == "r1" && t == "keep the icon"));
         let r = a.row().unwrap();
-        a.not_sent(&r, "keep the icon", true);
+        a.not_sent(&r, "keep the icon", true, Instant::now());
         later(&mut a, Key::Char('s'));
         assert!(text(&mut a).contains("To FERN-12 › keep the icon"));
     }
@@ -2189,19 +2249,40 @@ mod tests {
         assert!(!keeps(a.on_key(Key::Enter)));
         // It asks once the text is on its way, or the run is gone by then.
         let r = calm[at].clone();
+        let now = Instant::now;
         for then in [&asks, &gone] {
             let mut a = app();
-            a.set_rows(then.clone());
-            a.sent(&r, "hunter two", true);
-            a.not_sent(&r, "begun", true);
-            a.not_sent(&r, "hunter two", true);
+            // The rows here know nothing of the question yet.
+            let before = now();
+            a.sent(&r, "hunter two", true, now());
+            a.not_sent(&r, "begun", true, now());
+            a.not_sent(&r, "hunter two", true, now());
+            assert!(!kept());
+            // Rows asked for before it went say nothing of it either.
+            a.learned(calm.clone(), before - READ_FIRST);
+            assert!(!kept());
+            a.learned(then.clone(), now());
+            assert!(!kept());
+            a.learned(calm.clone(), now());
             assert!(!kept());
         }
-        let a = app();
-        a.sent(&r, "hunter two", false);
+        // Its own page says that it asks before any row does.
+        let mut asking = conversation("");
+        (asking.run_id, asking.status) = ("r1".into(), "needs_input".into());
+        let mut a = app();
+        a.on_key(Key::Char('s'));
+        typed(&mut a, "hunter two");
+        a.heard("r1", asking.clone());
+        assert!(!keeps(a.on_key(Key::Enter)));
+        a.sent(&r, "hunter two", true, now());
+        a.heard("r1", asking);
+        a.sent(&r, "hunter two", false, now());
+        a.learned(calm.clone(), now());
         assert!(!kept());
-        a.sent(&r, "Keep the icon", true);
-        assert!(kept());
+        a.sent(&r, "Keep the icon", true, now());
+        assert!(!kept());
+        a.learned(calm.clone(), now());
+        assert_eq!(crate::sent::of("fernway/shop"), ["Keep the icon"]);
     }
 
     /// The rest of a paste whose first line sent the text stops nothing.
@@ -2693,5 +2774,18 @@ mod tests {
         assert!(t.contains("FERN-20  Sort the size filter"), "{t}");
         assert!(t.contains("CoderHelm: I'll keep it."), "{t}");
         assert!(t.contains("Coding"), "{t}");
+        // Its row brings what a conversation doesn't have.
+        a.other = Some(RunRow {
+            run_id: "r9".into(),
+            started_at: utc(NOW - 14 * 60),
+            pr_number: 431,
+            pr_url: "https://github.com/fernway/shop/pull/431".into(),
+            ..Default::default()
+        });
+        a.made = None;
+        let t = text(&mut a);
+        assert!(t.contains("started 14m ago"), "{t}");
+        let keys = view::keys_for(a.row().as_ref(), &[]);
+        assert!(keys.contains(&("p", "pull request")), "{keys:?}");
     }
 }

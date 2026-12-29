@@ -324,6 +324,9 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
                 v.push(("m", "move"));
             }
             v.push(("o", "web page"));
+            if !r.pr_url.is_empty() {
+                v.push(("p", "pull request"));
+            }
         }
         (Group::Recent, _) => {
             v.push(("enter", "look inside"));
@@ -734,7 +737,7 @@ fn titles(plan: &[Task]) -> Vec<plain::Title> {
 
 /// A task in at most `most` lines of `w` columns: its mark, what it does,
 /// and its file when there is room for both. `done` is None where nobody
-/// ticked it off.
+/// ticked it off: it has no mark then, which would read as still to do.
 fn task_lines(
     t: &plain::Title,
     done: Option<bool>,
@@ -744,7 +747,7 @@ fn task_lines(
     p: &Paint,
 ) -> Vec<Line> {
     let lead = if done.is_none() {
-        Line::new().dim(p.sym("·", "-"))
+        Line::new()
     } else if done == Some(true) {
         Line::new().tone(Tone::Good, good(p))
     } else if now {
@@ -763,7 +766,11 @@ fn task_lines(
         .into_iter()
         .enumerate()
         .map(|(i, l)| {
-            let line = if i == 0 { lead.clone() } else { Line::new() }.to(2);
+            let line = match i {
+                0 if done.is_none() => lead.clone(),
+                0 => lead.clone().to(2),
+                _ => Line::new().to(2),
+            };
             if done == Some(true) {
                 line.dim(l)
             } else if now {
@@ -1015,6 +1022,7 @@ fn step_mark(s: State, p: &Paint) -> (Tone, &'static str) {
         State::Done => (Tone::Good, good(p)),
         State::Failed => (Tone::Bad, bad(p)),
         State::Stopped => (Tone::Dim, stopped(p)),
+        State::Told => (Tone::Dim, p.sym("·", "-")),
     }
 }
 
@@ -3113,17 +3121,27 @@ pub fn runs_page(rows: &[Row], team: Option<&Team>, w: usize, now: i64, p: &Pain
 }
 
 /// A run this machine never held, for its page (`coderhelm attach`).
-pub fn elsewhere(c: &runner_api::steer::Conversation, server: &str, now: i64) -> Row {
+/// `says` is its row, once CoderHelm gave it: the conversation is newer, and
+/// has no time and no pull request's number.
+pub fn elsewhere(
+    c: &runner_api::steer::Conversation,
+    says: Option<&runner_api::steer::RunRow>,
+    server: &str,
+    now: i64,
+) -> Row {
     let says = runner_api::steer::RunRow {
         run_id: c.run_id.clone(),
         status: c.status.clone(),
         ticket: c.ticket.clone(),
         title: c.title.clone(),
         repo: c.repo.clone(),
-        pr_url: c.pr_url.clone(),
+        pr_url: match says {
+            Some(s) if c.pr_url.is_empty() => s.pr_url.clone(),
+            _ => c.pr_url.clone(),
+        },
         step: c.step.clone(),
         mine: true,
-        ..Default::default()
+        ..says.cloned().unwrap_or_default()
     };
     let mut r = crate::runs::elsewhere(&says, server, now);
     crate::runs::stand(&mut r, Some(&says), None, now);
@@ -3848,7 +3866,7 @@ mod tests {
         r.said.tone = Tone::Good;
         let t = text(&r, 60);
         assert!(
-            t.starts_with(" Plan  2 tasks\n · Keep the label  a.ts"),
+            t.starts_with(" Plan  2 tasks\n Keep the label  a.ts"),
             "{t}"
         );
         // A long one keeps what there is room for.

@@ -1177,8 +1177,10 @@ pub(super) async fn line_of(
     let (goes_on, machine) = (goes_on::can(id), id.for_route(0));
     let mut out = HashMap::new();
     let mut place = 0;
-    for w in works {
-        let run = t.run_local(&w.team_id, &w.run_id).await?;
+    let runs = works.iter().map(|w| t.run_local(&w.team_id, &w.run_id));
+    let runs = futures::future::join_all(runs).await;
+    for (w, run) in works.into_iter().zip(runs) {
+        let run = run?;
         // A run that ended while it waited is offered to nobody.
         if run.as_ref().is_some_and(|r| r.round_over(&w)) {
             continue;

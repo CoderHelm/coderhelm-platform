@@ -30,6 +30,8 @@ pub enum State {
     Failed,
     /// Its round ended before it answered.
     Stopped,
+    /// It ran elsewhere, and how it went isn't told.
+    Told,
 }
 
 /// A line under a step.
@@ -210,6 +212,122 @@ fn past_cd(cmd: &str) -> &str {
         Some(i) if !t[i..].trim().is_empty() => t[i..].trim_start(),
         _ => cmd,
     }
+}
+
+/// The most the server writes of a step in the cloud, less a character it
+/// wouldn't cut in two.
+const TOLD: usize = 97;
+
+/// "a short node script" for a command whose script goes on after what is
+/// told of it: its first line says nothing.
+fn script(cmd: &str) -> Option<String> {
+    // Where the quote opens that isn't closed, or the text for its input.
+    let mut open: Option<(usize, char)> = None;
+    for (i, c) in cmd.char_indices().filter(|(_, c)| matches!(c, '\'' | '"')) {
+        open = match open {
+            None => Some((i, c)),
+            Some((_, q)) if q == c => None,
+            o => o,
+        };
+    }
+    let at = open.map(|o| o.0).or_else(|| cmd.find("<<"))?;
+    let mut parts = cmd[..at].split([';', '|', '&']);
+    let runs = parts.next_back()?.split_whitespace().next()?;
+    ["node", "python", "python3", "bash", "sh"]
+        .contains(&runs)
+        .then(|| format!("a short {} script", runs.trim_end_matches('3')))
+}
+
+/// The pages a check names: the first without its scheme and query, and how
+/// many more. `cut` when there can be more than is told.
+fn pages(told: &str, cut: bool) -> String {
+    let all: Vec<&str> = told
+        .split(['"', ' ', ','])
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .collect();
+    let Some(first) = all.first() else {
+        return "a page".into();
+    };
+    let first = first.split_once("://").map_or(*first, |(_, r)| r);
+    let first = first.split(['?', '#']).next().unwrap_or(first);
+    let first = first.trim_end_matches(['/', '…']);
+    let more = match all.len() - 1 {
+        0 => String::new(),
+        n => format!(" +{n}"),
+    };
+    format!("{first}{more}{}", if cut { " …" } else { "" })
+}
+
+/// A step in CoderHelm's cloud, told as "Tool: read_file — path: src/a.ts",
+/// as the same step here. None for any other note.
+pub fn elsewhere(note: &str, at: &str, n: usize) -> Option<Item> {
+    let told = note.strip_prefix("Tool: ")?;
+    let (tool, said) = told.split_once(" — ").unwrap_or((told, ""));
+    let with = said;
+    // Cut by its length, or at the end of its first line inside a quote.
+    let open = |q: char| with.matches(q).count() % 2 == 1;
+    let cut = with.len() >= TOLD || (tool == "bash" && (open('\'') || open('"')));
+    let mut with = with.trim_end_matches('…').to_string();
+    if cut {
+        // Its last word may be half of one.
+        with.truncate(with.rfind(' ').unwrap_or(with.len()));
+        with.push_str(" …");
+    }
+    const KEYS: [&str; 5] = ["query", "pattern", "command", "url", "host"];
+    let asked = KEYS.iter().find_map(|k| {
+        let first = with.strip_prefix(&format!("{k}: "));
+        let after = || with.split_once(&format!(", {k}: ")).map(|(_, v)| v);
+        first.or_else(|| after().filter(|_| with.starts_with("path: ")))
+    });
+    let path = with.strip_prefix("path: ").map(|p| {
+        let end = ["start_line", "end_line"].iter().chain(&KEYS);
+        end.filter_map(|k| p.find(&format!(", {k}: ")))
+            .min()
+            .map_or(p, |i| &p[..i])
+    });
+    let (path, asked) = (path.unwrap_or(""), asked.unwrap_or(""));
+    let is = |verb: &str, on: String| (verb.to_string(), on, String::new());
+    let (verb, on, full) = match tool {
+        "read_file" | "read_file_lines" => is("Read", scrub(path)),
+        "edit_file" => is("Edit", scrub(path)),
+        "write_file" => is("Write", scrub(path)),
+        "restore_file" => is("Put back", scrub(path)),
+        "batch_write" => is("Write", "several files".into()),
+        "read_tree" | "list_directory" if path.is_empty() => is("List", "the files".into()),
+        "read_tree" | "list_directory" => is("List", scrub(path)),
+        "get_diff" => is("Read", "what changed so far".into()),
+        "run_checks" => is("Run", "the checks".into()),
+        "github_history" => is("Read", "the history on GitHub".into()),
+        "check_url" => is("Open", scrub(&pages(said, cut))),
+        "search_code" if path.is_empty() => is("Search", scrub(asked)),
+        "search_code" => is("Search", scrub(&format!("{asked} in {path}"))),
+        "bash" => match crate::plain::command(asked).filter(|_| !cut) {
+            Some(w) => ("Run".into(), w.does, scrub(asked)),
+            None => match script(said.strip_prefix("command: ").unwrap_or(said)) {
+                Some(s) => is("Run", s),
+                None => is("Run", scrub(past_cd(asked))),
+            },
+        },
+        t => {
+            let (verb, on) = own_tool(t, if asked.is_empty() { path } else { asked });
+            (verb, scrub(&on), String::new())
+        }
+    };
+    Some(Item {
+        id: format!("e{n} {at}"),
+        at: at.to_string(),
+        start: 0,
+        what: What::Tool {
+            verb,
+            on,
+            state: State::Told,
+            short: String::new(),
+            lines: Vec::new(),
+            tail: false,
+            cut: 0,
+            full,
+        },
+    })
 }
 
 /// CoderHelm's own tools by what they look at, never by their names.
@@ -1211,5 +1329,79 @@ mod tests {
         runlog::raw("r1", &answer("1", "x", false));
         assert!(w.read("r1"));
         assert_eq!(said(&w), ["Read a.ts [1 line] Done"]);
+    }
+
+    /// A step in the cloud reads as the same step here.
+    #[test]
+    fn a_step_in_the_cloud_says_what_it_does() {
+        let of = |note: &str| match elsewhere(note, "2027-01-15T08:00:00Z", 3)?.what {
+            What::Tool { verb, on, full, .. } => Some((format!("{verb} {on}"), full)),
+            _ => None,
+        };
+        for (note, says) in [
+            ("read_file — path: src/cart.ts", "Read src/cart.ts"),
+            (
+                "read_file_lines — path: src/cart.ts, start_line: 4, end_line: 9",
+                "Read src/cart.ts",
+            ),
+            ("edit_file — path: src/cart.ts", "Edit src/cart.ts"),
+            ("get_diff — {}", "Read what changed so far"),
+            ("run_checks", "Run the checks"),
+            ("github_history — {}", "Read the history on GitHub"),
+            (
+                "check_url — url: https://fernway.example/",
+                "Open fernway.example",
+            ),
+            (
+                r#"check_url — {"urls":["https://fernway.example/cart?a=1","https://fernway.example/b","https://fernway.example/c"]}"#,
+                "Open fernway.example/cart +2 …",
+            ),
+            (
+                r#"check_url — {"urls":["https://fernway.example/a","https://fernway.example/b"]}"#,
+                "Open fernway.example/a +1",
+            ),
+            ("check_url — {}", "Open a page"),
+            (
+                "bash — command: cd shop && python3 - <<'EOF'",
+                "Run a short python script",
+            ),
+            (
+                r#"bash — command: node -e 'import { a } from "./a"; a("#,
+                "Run a short node script",
+            ),
+            (
+                r#"bash — command: git commit -m "Keep it; node"#,
+                r#"Run git commit -m "Keep it; …"#,
+            ),
+            ("read_tree — {}", "List the files"),
+            (
+                "search_code — path: src, query: saved list, path: b",
+                "Search saved list, path: b in src",
+            ),
+            ("search_code — query: saved list", "Search saved list"),
+            ("look_around — {\"deep\":true}", "Look around "),
+        ] {
+            assert_eq!(of(&format!("Tool: {note}")).unwrap().0, says);
+        }
+        // A command in words, with the command itself once it is open.
+        let cmd = "cd shop && git status";
+        let (says, full) = of(&format!("Tool: bash — command: {cmd}")).unwrap();
+        assert_eq!(
+            says,
+            format!("Run {}", crate::plain::command(cmd).unwrap().does)
+        );
+        assert_eq!(full, cmd);
+        // One that the server cut is no command any more: what is there of
+        // it, up to its last whole word.
+        let long = format!(
+            "command: cd shop && pnpm install && {}",
+            "check ".repeat(20)
+        );
+        let (says, _) = of(&format!("Tool: bash — {}", &long[..100])).unwrap();
+        assert!(says.starts_with("Run pnpm install && check"), "{says}");
+        assert!(says.ends_with("check …"), "{says}");
+        let (says, _) = of("Tool: bash — command: cd shop && node -e '").unwrap();
+        assert_eq!(says, "Run a short node script");
+        assert_eq!(of("Plan check: 3 of 3 planned tasks done"), None);
     }
 }
