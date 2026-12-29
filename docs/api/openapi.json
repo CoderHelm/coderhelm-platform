@@ -5317,6 +5317,18 @@
             ],
             "type": "boolean"
           },
+          "had_in": {
+            "description": "The repositories of a plan across several whose coder had it.",
+            "examples": [
+              [
+                "fernway/shop"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "id": {
             "description": "Unique within the run, in time order (a ULID).",
             "examples": [

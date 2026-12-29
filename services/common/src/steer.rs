@@ -215,6 +215,10 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schema(example = false)]
     pub coded: bool,
+    /// The repositories of a plan across several whose coder had it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(example = json!(["fernway/shop"]))]
+    pub had_in: Vec<String>,
     /// When the work done with it was in a pull request (RFC 3339).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = "2026-12-18T15:40:00Z")]
@@ -329,6 +333,14 @@ impl Message {
         self.is_carried() && !self.coded && self.done_at.is_empty()
     }
 
+    /// Those of a plan's `repos` that did their work without it. A plan made
+    /// with it says it in each repository's tasks.
+    pub fn missed_in<'a>(&self, repos: &'a [String]) -> Vec<&'a str> {
+        let had = |r: &&String| self.had_in.iter().any(|h| h.eq_ignore_ascii_case(r));
+        let missed = repos.iter().filter(|r| !self.planned && !had(r));
+        missed.map(String::as_str).collect()
+    }
+
     fn time(&self) -> Option<chrono::DateTime<chrono::FixedOffset>> {
         chrono::DateTime::parse_from_rfc3339(self.at.trim()).ok()
     }
@@ -368,6 +380,10 @@ impl Message {
                 m.insert(k.to_string(), AttributeValue::Bool(true));
             }
         }
+        if !self.had_in.is_empty() {
+            let repos = self.had_in.iter().cloned().map(AttributeValue::S);
+            m.insert("had_in".into(), AttributeValue::L(repos.collect()));
+        }
         AttributeValue::M(m)
     }
 
@@ -399,6 +415,12 @@ impl Message {
             planned: yes("planned"),
             given_before: yes("given_before"),
             coded: yes("coded"),
+            had_in: match m.get("had_in") {
+                Some(AttributeValue::L(l)) => {
+                    l.iter().filter_map(|v| v.as_s().ok().cloned()).collect()
+                }
+                _ => Vec::new(),
+            },
             done_at: g("done_at"),
             by_bot: yes("by_bot"),
         })
@@ -1512,6 +1534,41 @@ pub async fn mark_coded(
 ) -> Result<bool, String> {
     change_open(db, run, |m| {
         m.unread() && !m.picked_at.is_empty() && !std::mem::replace(&mut m.coded, true)
+    })
+    .await
+}
+
+/// The coder of `repo`, one repository of a plan across several, had the
+/// messages and its round is over.
+pub async fn mark_had_in(
+    db: (&aws_sdk_dynamodb::Client, &str),
+    run: (&str, &str),
+    repo: &str,
+) -> Result<bool, String> {
+    change_open(db, run, |m| {
+        let new = m.unread()
+            && !m.picked_at.is_empty()
+            && !m.had_in.iter().any(|h| h.eq_ignore_ascii_case(repo));
+        if new {
+            m.had_in.push(repo.to_string());
+        }
+        new
+    })
+    .await
+}
+
+/// [`mark_coded`] once the work of all of a plan's `repos` is there: only a
+/// message that none of them missed ([`Message::missed_in`]).
+pub async fn mark_coded_in_all(
+    db: (&aws_sdk_dynamodb::Client, &str),
+    run: (&str, &str),
+    repos: &[String],
+) -> Result<bool, String> {
+    change_open(db, run, |m| {
+        m.unread()
+            && !m.picked_at.is_empty()
+            && m.missed_in(repos).is_empty()
+            && !std::mem::replace(&mut m.coded, true)
     })
     .await
 }

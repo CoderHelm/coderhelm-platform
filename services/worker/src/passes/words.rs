@@ -306,20 +306,55 @@ pub(crate) async fn answered(state: &WorkerState, team: &str, run_id: &str, ids:
     }
 }
 
+/// The coder of `repo`, one repository of a plan across several, had them and
+/// its round is over.
+pub(crate) async fn had_in(state: &WorkerState, team: &str, run_id: &str, repo: &str) {
+    if let Err(e) = steer::mark_had_in(db(state), (team, run_id), repo).await {
+        warn!(run_id, repo, error = %e, "Not noted that the coder there had what was written");
+    }
+}
+
 /// The work of a plan's repositories is in its pull requests, `first` among
 /// them. While one of them is still owed nothing is said: its coder has yet to
-/// follow what was written.
+/// follow what was written. A message that a repository's coder never had
+/// stays open, as nobody can tell which repository it is about. The run's page
+/// says so for those in `merged`, where no coder worked any more.
 pub(crate) async fn followed_in_all(
     state: &WorkerState,
-    team: &str,
-    run_id: &str,
+    (team, run_id): (&str, &str),
     plan: &common::plan_repos::PlanRepos,
     first: u64,
+    merged: &[(String, u64)],
 ) {
-    if plan.owed().is_empty() {
-        coded(state, team, run_id).await;
-        done(state, team, run_id, first).await;
+    if !plan.owed().is_empty() {
+        return;
     }
+    let repos: Vec<String> = plan.parts.iter().map(|p| p.repo.clone()).collect();
+    if let Err(e) = steer::mark_coded_in_all(db(state), (team, run_id), &repos).await {
+        warn!(run_id, error = %e, "Not noted that the run's work follows what was written to it");
+    }
+    done(state, team, run_id, first).await;
+    let words = kept(state, team, run_id).await.map_or(Vec::new(), |k| k.0);
+    let left: Vec<&Message> = words
+        .iter()
+        .filter(|m| m.unread() && !m.is_own() && !m.by_bot)
+        .collect();
+    for (repo, number) in merged {
+        let there = std::slice::from_ref(repo);
+        if left.iter().any(|m| !m.missed_in(there).is_empty()) {
+            let line = missed(repo, *number);
+            crate::passes::add_progress_note(state, team, run_id, &line).await;
+        }
+    }
+}
+
+/// On the run's page when a message came after `repo`'s pull request was
+/// merged.
+fn missed(repo: &str, number: u64) -> String {
+    format!(
+        "What was written to this run didn't reach a coder in {repo}, because its pull request \
+         #{number} is merged already. If it is about {repo}, make a new ticket for it."
+    )
 }
 
 /// Keeps what a round was asked on the ticket, and the review comments people

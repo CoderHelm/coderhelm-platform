@@ -7697,7 +7697,8 @@ false,
 
             // Followed once every repository's part is in its pull request.
             let first = pr_results.first().map_or(0, |p| p.pr_number);
-            words::followed_in_all(state, &msg.team_id, run_id, &plan_repos, first).await;
+            let run = (msg.team_id.as_str(), run_id);
+            words::followed_in_all(state, run, &plan_repos, first, &merged).await;
 
             // Save checkpoint + set awaiting_ci with all PRs. The run's own
             // checkpoint names a branch of the run's repository only: the
@@ -10968,7 +10969,7 @@ async fn run_repo_pipeline(
             },
         }
     } else {
-        implement::run(
+        let work = implement::run(
             state,
             msg,
             github,
@@ -10985,7 +10986,10 @@ async fn run_repo_pipeline(
             implement_deadline,
             write_guard::RoundFor::PlanTasks,
         )
-        .await?
+        .await?;
+        let full = format!("{repo_owner}/{repo_name}");
+        words::had_in(state, &msg.team_id, run_id, &full).await;
+        work
     };
     write_pass_trace(
         state,

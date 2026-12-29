@@ -8463,6 +8463,16 @@ fn a_message_that_started_nothing_reaches_the_next_coder() {
     });
 }
 
+/// The run's message as it is before a coder's work with it was taken.
+async fn nobody_coded_it(r: &Replay) {
+    let mut word = r.messages().remove(0);
+    word.coded = false;
+    word.done_at.clear();
+    let left = serde_json::to_string(&[word]).unwrap();
+    let set = [("steer", text(&left))];
+    r.tables().set_run(TEAM, &r.run, &set).await.unwrap();
+}
+
 /// One of the plan's two repositories has its pull request and the limit
 /// stopped the step of the other: the message isn't followed yet, and the
 /// coder of what is left gets it as something to do.
@@ -8486,14 +8496,8 @@ fn a_message_stays_open_while_a_repository_is_owed() {
         };
         // As a plan across repositories leaves it: each has a coder of its own,
         // and none of them says it for the others.
-        let mut word = r.messages().remove(0);
-        word.coded = false;
-        let left = serde_json::to_string(&[word]).unwrap();
-        let t = r.tables();
-        t.set_run(TEAM, &r.run, &[("steer", text(&left))])
-            .await
-            .unwrap();
-        words::followed_in_all(&r.state, TEAM, &r.run, &plan, 1).await;
+        nobody_coded_it(&r).await;
+        words::followed_in_all(&r.state, (TEAM, &r.run), &plan, 1, &[]).await;
         let word = r.messages().remove(0);
         assert!(word.unread() && word.done_at.is_empty(), "{word:?}");
 
@@ -8504,8 +8508,15 @@ fn a_message_stays_open_while_a_repository_is_owed() {
         assert!(first.contains("Do what it asks"), "{first}");
         assert!(!first.contains("The pull request has it already"));
 
+        // Each has its pull request, and only one coder had the message yet.
         plan.parts[1].pr = 2;
-        words::followed_in_all(&r.state, TEAM, &r.run, &plan, 1).await;
+        nobody_coded_it(&r).await;
+        for (repo, open) in [("fernway/shop", true), ("fernway/mail", false)] {
+            words::had_in(&r.state, TEAM, &r.run, repo).await;
+            words::followed_in_all(&r.state, (TEAM, &r.run), &plan, 1, &[]).await;
+            let word = r.messages().remove(0);
+            assert_eq!(word.unread() && word.done_at.is_empty(), open, "{word:?}");
+        }
         let word = r.messages().remove(0);
         assert!(!word.unread() && !word.done_at.is_empty(), "{word:?}");
     });
