@@ -1776,7 +1776,8 @@ pub struct Grant {
     pub needs: Vec<Need>,
 }
 
-fn and_list(v: &[String]) -> String {
+/// "A, B and C".
+pub fn and_list(v: &[String]) -> String {
     match v {
         [] => String::new(),
         [one] => one.clone(),
@@ -1803,6 +1804,24 @@ impl Grant {
             account,
             needs: out,
         })
+    }
+
+    /// One grant for each account in `needs`, in the order they were
+    /// refused.
+    pub fn by_account(needs: &[Need]) -> Vec<Grant> {
+        let mut out: Vec<Grant> = Vec::new();
+        for n in needs {
+            if out.iter().any(|g| g.account == n.account) {
+                continue;
+            }
+            let here: Vec<Need> = needs
+                .iter()
+                .filter(|o| o.account == n.account)
+                .cloned()
+                .collect();
+            out.extend(Grant::of(&here));
+        }
+        out
     }
 
     pub fn labels(&self) -> Vec<String> {
@@ -1882,6 +1901,104 @@ impl Grant {
     pub fn covered_by(&self, a: &Access) -> bool {
         self.needs.iter().all(|n| covers(a, n))
     }
+}
+
+/// What stands where an AWS name was in [`without_names`].
+pub const NAME_LEFT_OUT: &str = "(name left out)";
+
+/// Pure: `text` as it may stand in a pull request, which can be public: no
+/// account number, no ARN and no name of a resource AWS refused in `needs`.
+pub fn without_names(text: &str, needs: &[Need]) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static ARN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"arn:aws[a-z-]*:[^\s"'`,;)]+"#).expect("valid pattern"));
+    static IN_ACCOUNT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(in|of|from|for) (?:the )?(?:AWS )?account \d{4}[ -]?\d{4}[ -]?\d{4}\b")
+            .expect("valid pattern")
+    });
+    static ACCOUNT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b\d{4}[ -]?\d{4}[ -]?\d{4}\b").expect("valid pattern"));
+    let mut out = ARN.replace_all(text, NAME_LEFT_OUT).into_owned();
+    let mut names: Vec<String> = needs
+        .iter()
+        .flat_map(|n| resource_names(&n.resource))
+        .collect();
+    // The longest first: a path before its last part.
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    names.dedup();
+    for n in names {
+        // Whole words, as AWS writes them: a table `data` leaves "database".
+        let edge = |c: Option<char>| match c {
+            Some(c) if c.is_alphanumeric() || c == '_' => r"\b",
+            _ => "",
+        };
+        let (before, after) = (edge(n.chars().next()), edge(n.chars().last()));
+        let Ok(re) = Regex::new(&format!("{before}{}{after}", regex::escape(&n))) else {
+            continue;
+        };
+        out = re.replace_all(&out, NAME_LEFT_OUT).into_owned();
+    }
+    let out = IN_ACCOUNT.replace_all(&out, "$1 the AWS account");
+    ACCOUNT.replace_all(&out, "(number left out)").into_owned()
+}
+
+/// The names in a refused resource's ARN: `orders-export` and
+/// `orders-export/2026/a.csv` for an object, `/aws/lambda/checkout` and
+/// `checkout` for a log group. Never the type before it.
+fn resource_names(arn: &str) -> Vec<String> {
+    let parts: Vec<&str> = arn.splitn(6, ':').collect();
+    let [_, _, service, _, _, resource] = parts.as_slice() else {
+        return Vec::new();
+    };
+    // An object's key can hold a colon; elsewhere it ends a part.
+    let pieces: Vec<&str> = match *service {
+        "s3" => vec![resource],
+        _ => resource.split(':').collect(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        // `log-group:<name>`, `table/<name>`: the first word is the type.
+        let named = if i == 0 && pieces.len() > 1 {
+            continue;
+        } else if i == 0 && *service != "s3" && !piece.starts_with('/') {
+            piece.split_once('/').map_or(*piece, |(_, rest)| rest)
+        } else {
+            piece
+        };
+        out.push(named.to_string());
+        let inside: Vec<&str> = named.split('/').filter(|p| !p.is_empty()).collect();
+        let names: Vec<&str> = match *service {
+            "s3" => inside
+                .first()
+                .into_iter()
+                .chain(inside.last())
+                .copied()
+                .collect(),
+            // Types and names take turns: `/apis/<id>/routes`,
+            // `table/<name>/index/<name>`.
+            "apigateway" => inside.iter().skip(1).step_by(2).copied().collect(),
+            "dynamodb" => inside.iter().step_by(2).copied().collect(),
+            // `loadbalancer/app/<name>/<id>`.
+            "elasticloadbalancing" => inside,
+            _ => inside.last().into_iter().copied().collect(),
+        };
+        out.extend(names.iter().map(|n| n.to_string()));
+        // AWS adds a dash and six characters to a secret's name.
+        if *service == "secretsmanager" {
+            let own = |n: &str| {
+                Some(
+                    n.rsplit_once('-')
+                        .filter(|(_, s)| s.len() == 6)?
+                        .0
+                        .to_string(),
+                )
+            };
+            out.extend([named].into_iter().chain(names).filter_map(own));
+        }
+    }
+    out.retain(|n| n.chars().filter(|c| c.is_alphanumeric()).count() > 3 && !n.contains('*'));
+    out
 }
 
 /// Pure: the role CoderHelm reads through for `account`'s access: the

@@ -4154,6 +4154,9 @@ async fn run_passes(
     let mut ps = plan_resume.clone().unwrap_or_else(|| {
         steps::PlanState::new(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
     });
+    if !resumed_plan {
+        ps.plans_from(chrono::Utc::now().timestamp_millis());
+    }
     if !plan_final {
         steps::save_plan(state, &msg.team_id, run_id, &ps).await;
     }
@@ -4334,6 +4337,7 @@ async fn run_passes(
         );
         match lookup.plan.clone() {
             Some(p) => Some(p),
+            None if saved_plan_dropped(state, &msg.team_id, &prefix).await => None,
             None => load_cached_plan_files(state, &prefix).await,
         }
         .filter(followups::reusable_findings)
@@ -4341,8 +4345,12 @@ async fn run_passes(
         None
     };
     let mut plan_was_reused = false;
-    // AWS reads refused from here on are the plan's (`plan_aws_ask`).
-    let plan_started_ms = chrono::Utc::now().timestamp_millis();
+    // AWS reads refused from here on are the plan's (`plan_aws_ask`), and
+    // those since it was started when an earlier step wrote it.
+    let plan_started_ms = match ps.started_ms {
+        0 => chrono::Utc::now().timestamp_millis(),
+        since => since,
+    };
     let mut plan_result = if let Some(run) = dep_run.as_ref() {
         // The bump list is the plan: one task per lockfile, kept as this
         // run's own so a continuation reads the same one. It comes first: a
@@ -5233,10 +5241,18 @@ async fn run_passes(
     }
 
     // An AWS read the planner was refused is asked up front, before any
-    // code: the run waits on one plain question with a grant button
-    // (`stop_judge::plan_needs_aws` settles it), never the coder hitting the
-    // same refusal halfway.
-    if !plan_result.tasks.starts_with("CLARIFICATION_NEEDED:") && !run_id.is_empty() {
+    // code, when the plan can't be built as written without it: the run
+    // waits on one plain question with a grant button, never the coder
+    // hitting the same refusal halfway. A finished plan that doesn't depend on the read
+    // is built, and the read is one line in the run's notes. The stop judge
+    // decides which, with the plan in view; when it gave no answer, a plan
+    // with its fix decided and nothing open is built and any other asks.
+    // Decided once for a plan, whichever step takes it up.
+    let mut refused: Vec<common::aws_access::Need> = Vec::new();
+    if !plan_result.tasks.starts_with("CLARIFICATION_NEEDED:")
+        && !run_id.is_empty()
+        && !ps.reads_settled
+    {
         let needs = common::aws_access::store::needs_since(
             &state.dynamo,
             &state.config.settings_table_name,
@@ -5246,11 +5262,45 @@ async fn run_passes(
         )
         .await;
         if let Some(ask) = plan_aws_ask(&needs, &msg.answers) {
-            info!(
-                run_id,
-                "The plan needs an AWS read the role lacks: asking first"
+            let picture = stop_judge::aws_reads_picture(
+                &stop_judge::Work {
+                    step: stop_judge::AWS_READS,
+                    what: "plan",
+                    title: &msg.title,
+                    body: &msg.body,
+                    written: &plan_in_short(&plan_result),
+                },
+                &needs,
             );
-            plan_result.tasks = ask;
+            if stop_judge::needs_aws_reads(
+                state,
+                &provider,
+                usage,
+                &msg.team_id,
+                run_id,
+                picture,
+                !fix_is_decided(&plan_result),
+            )
+            .await
+            {
+                info!(
+                    run_id,
+                    "The plan needs an AWS read the role lacks: asking first"
+                );
+                // Written without the read: the run the grant starts plans
+                // again with it, never builds this one.
+                plan::drop_saved_plan(state, msg, run_id).await;
+                plan_result.tasks = ask;
+                refused = needs;
+            } else {
+                info!(run_id, "The plan doesn't need the AWS read it was refused");
+                let note = stop_judge::aws_reads_note(
+                    "plan",
+                    &needs,
+                    common::public_urls::app_url(&state.config.stage),
+                );
+                add_progress_note(state, &msg.team_id, run_id, &note).await;
+            }
         }
     }
 
@@ -5258,7 +5308,11 @@ async fn run_passes(
     // The planner's questions go to the stop judge first: it proceeds on a
     // written assumption unless only a person has the answer. A proceed
     // plans again once with the assumption as the answer; a plan that still
-    // asks after that is a planner failure, never a question.
+    // asks after that is a planner failure, never a question. A decision that
+    // doesn't proceed is the one the run waits on: decided a second time, on a
+    // picture without the question, it lost the grant the first one carried,
+    // and granting the read never started the run again.
+    let mut stops: Option<stop_judge::Judged> = None;
     if plan_result.tasks.starts_with("CLARIFICATION_NEEDED:") {
         let detail = plan_result
             .tasks
@@ -5274,6 +5328,9 @@ async fn run_passes(
             &proposed,
         );
         picture.plan = plan_result.design.clone();
+        // The reads this plan was refused, not the run's earlier ones: they
+        // choose the account the grant is for.
+        picture.aws_needs = refused;
         let judged = stop_judge::decide(
             state,
             &provider,
@@ -5322,25 +5379,11 @@ async fn run_passes(
                 );
                 return plan_again_or_stop(state, msg, run_id, &mut ps, &why).await;
             }
+        } else {
+            stops = Some(judged);
         }
     }
-    if plan_result.tasks.starts_with("CLARIFICATION_NEEDED:") {
-        let judged = stop_judge::decide(
-            state,
-            &provider,
-            usage,
-            &msg.team_id,
-            &stop_judge::run_subject(run_id),
-            "",
-            stop_judge::ask_picture(
-                "plan",
-                "the planner still asks after an assumption",
-                msg,
-                &[],
-            ),
-        )
-        .await;
-
+    if let Some(judged) = stops {
         let detail = plan_result
             .tasks
             .strip_prefix("CLARIFICATION_NEEDED:")
@@ -5411,6 +5454,13 @@ async fn run_passes(
 
         close_memory(state, agent_memory.take()).await;
         return Ok(());
+    }
+    // The plan goes on, also when nothing was refused while it was made. A
+    // read the coder is refused later is never the plan's: a run across
+    // repositories keeps its planning state while it codes them.
+    if ps.started_ms > 0 && !ps.reads_settled {
+        ps.reads_settled = true;
+        steps::save_plan(state, &msg.team_id, run_id, &ps).await;
     }
 
     // Given from For you with "Draft a plan first" (`common::foryou`): the
@@ -9828,6 +9878,8 @@ async fn plan_again_or_stop(
     }
     ps.plan_retries = ps.plan_retries.saturating_add(1);
     ps.checked = false;
+    ps.started_ms = 0;
+    ps.reads_settled = false;
     steps::save_plan(state, &msg.team_id, run_id, ps).await;
     plan::unmark_plan_run(state, msg).await;
     // A plan a person's machine wrote is asked of that machine again.
@@ -15194,9 +15246,50 @@ async fn record_questions(
     }
 }
 
-/// The questions a plan's `CLARIFICATION_NEEDED:` text asks, less those
-/// people answered already. When it asks only answered ones, one question
-/// says the answers didn't settle it.
+/// Whether the planner itself settled where the fix goes, left nothing open
+/// and wrote code tasks for it. A location CoderHelm worked out from the
+/// tasks, because the plan carried no decision that reads, isn't one.
+fn fix_is_decided(plan: &plan::PlanResult) -> bool {
+    let none = |lines: &[String]| lines.iter().all(|l| l.trim().is_empty());
+    plan.fix.as_ref().is_some_and(|d| {
+        d.planner_failure.trim().is_empty()
+            && none(&d.open_gaps)
+            && none(&d.questions)
+            && d.effective_location() != fix_location::FixLocation::Unknown
+    }) && fix_location::plans_code(&plan.tasks)
+}
+
+/// The plan as the stop judge reads it: where the fix goes and why, what is
+/// still open, the tasks and the design.
+fn plan_in_short(plan: &plan::PlanResult) -> String {
+    let mut s = String::new();
+    if let Some(d) = &plan.fix {
+        s.push_str(&format!(
+            "Where the fix goes: {}\nCause: {}\n",
+            d.effective_location().as_str(),
+            stop_judge::cut(&d.cause, 600)
+        ));
+        for (head, lines) in [
+            ("Looked up", &d.evidence.looked_up),
+            ("Still open", &d.open_gaps),
+            ("Question for a person", &d.questions),
+        ] {
+            for l in lines.iter().take(6) {
+                s.push_str(&format!("{head}: {}\n", stop_judge::cut(l, 200)));
+            }
+            if lines.len() > 6 {
+                s.push_str(&format!("{head}: {} more, not shown\n", lines.len() - 6));
+            }
+        }
+    }
+    s.push_str(&format!(
+        "\nTasks:\n{}\n\nDesign:\n{}",
+        stop_judge::cut(&plan.tasks, 2200),
+        stop_judge::cut(&plan.design, 1200)
+    ));
+    s
+}
+
 /// The plan's `CLARIFICATION_NEEDED:` for the AWS reads it was refused,
 /// unless a person already answered that question (the export instead).
 fn plan_aws_ask(
@@ -15217,6 +15310,9 @@ fn plan_aws_ask(
     ))
 }
 
+/// The questions a plan's `CLARIFICATION_NEEDED:` text asks, less those
+/// people answered already. When it asks only answered ones, one question
+/// says the answers didn't settle it.
 fn clarification_questions(
     detail: &str,
     answers: &[common::run_questions::Answer],
@@ -17506,6 +17602,10 @@ async fn load_existing_plan(
     // fix belongs that plans must now have.
     let stored_key = read_s3_text(state, &format!("{prefix}/{}", plan::PLAN_KEY_FILE)).await;
     let plan = match stored_key {
+        Some(_) if saved_plan_dropped(state, team_id, &prefix).await => {
+            info!("Cached plan was dropped — re-planning");
+            None
+        }
         Some(k) if k.trim() == plan_key => {
             load_cached_plan_files(state, &prefix).await.filter(|p| {
                 let decided = p.fix.is_some();
@@ -17525,6 +17625,15 @@ async fn load_existing_plan(
         plan,
         hash_changed: false,
         previous_ticket_text: None,
+    }
+}
+
+/// Whether the plan saved under `prefix` is not to be taken up again
+/// (`plan::is_dropped`). One from before the run file existed is.
+async fn saved_plan_dropped(state: &WorkerState, team_id: &str, prefix: &str) -> bool {
+    match read_s3_text(state, &format!("{prefix}/{}", plan::PLAN_RUN_FILE)).await {
+        Some(owner) => plan::is_dropped(state, team_id, &owner).await,
+        None => false,
     }
 }
 
@@ -17623,6 +17732,10 @@ pub(crate) async fn load_run_plan(
     let owner = read_s3_text(state, &format!("{prefix}/{}", plan::PLAN_RUN_FILE)).await?;
     if owner.trim() != run_id {
         info!(run_id, plan_run = %owner.trim(), "Cached plan belongs to another run — planning again");
+        return None;
+    }
+    if plan::is_dropped(state, &msg.team_id, run_id).await {
+        info!(run_id, "The run dropped its plan — planning again");
         return None;
     }
     let plan = load_cached_plan_files(state, &prefix).await?;
