@@ -1283,7 +1283,7 @@ pub async fn run(
 
     // Attach the ticket's design mockups as images — the implementer must SEE
     // the design, not just the plan's text rendering of it (mirrors plan.rs).
-    let prompt = format!("{prompt}{related}{lost}");
+    let prompt = format!("{prompt}{related}") + lost;
     let mut content_blocks = vec![serde_json::json!({"type": "text", "text": prompt})];
     for img in &msg.image_attachments {
         if let Some(b64) =

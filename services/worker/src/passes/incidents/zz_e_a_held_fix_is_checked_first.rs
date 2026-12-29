@@ -344,44 +344,50 @@ fn a_red_fix_stays_held_and_the_coder_sees_the_red() {
 /// saw red, and the coding model neither changes it nor checks it.
 #[test]
 fn a_red_fix_nobody_changed_is_not_pushed_by_the_next_step() {
-    deep(|| async {
-        let mut r = shop(true, true).await;
-        *r.coder.lock().unwrap() = Some(Box::new(|_| streamed("I found nothing to change.")));
-        let wip = common::run_round::wip_branch(BRANCH);
-        let (fix, base) = {
-            let mut git = r.git.lock().unwrap();
-            let at = format!("{REPO}/git/refs/heads/{wip}");
-            let fix = git.answer("GET", &at, b"").1["object"]["sha"].clone();
-            (fix.as_str().unwrap().to_string(), git.head())
-        };
-        let tests = StepSeen {
-            kinds: vec![CheckKind::Tests],
-            run: StepRun {
-                cmd: "npm test".into(),
-                code: 1,
+    for checked_twice in [false, true] {
+        deep(move || async move {
+            let mut r = shop(true, true).await;
+            *r.coder.lock().unwrap() = Some(Box::new(|_| streamed("I found nothing to change.")));
+            let wip = common::run_round::wip_branch(BRANCH);
+            let (fix, base) = {
+                let mut git = r.git.lock().unwrap();
+                let at = format!("{REPO}/git/refs/heads/{wip}");
+                let fix = git.answer("GET", &at, b"").1["object"]["sha"].clone();
+                (fix.as_str().unwrap().to_string(), git.head())
+            };
+            let tests = StepSeen {
+                kinds: vec![CheckKind::Tests],
+                run: StepRun {
+                    cmd: "npm test".into(),
+                    code: 1,
+                    failures: vec![RED.into()],
+                    ..Default::default()
+                },
+            };
+            let red = SandboxRecord {
+                ran: vec![CheckKind::Tests],
+                steps: vec![tests],
+                ..Default::default()
+            };
+            let held = HeldFix {
+                repo: "fernway/shop".into(),
+                why: "`npm test` failed on it".into(),
                 failures: vec![RED.into()],
+                same: 1,
+                again_head: if checked_twice {
+                    fix.clone()
+                } else {
+                    String::new()
+                },
+                red_on: Some(Waiting {
+                    head: fix,
+                    sandbox: red,
+                    ..Default::default()
+                }),
                 ..Default::default()
-            },
-        };
-        let red = SandboxRecord {
-            ran: vec![CheckKind::Tests],
-            steps: vec![tests],
-            ..Default::default()
-        };
-        let held = HeldFix {
-            repo: "fernway/shop".into(),
-            why: "`npm test` failed on it".into(),
-            failures: vec![RED.into()],
-            same: 1,
-            red_on: Some(Waiting {
-                head: fix,
-                sandbox: red,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let now = chrono::Utc::now();
-        r.waits(json!({
+            };
+            let now = chrono::Utc::now();
+            r.waits(json!({
             (crate::passes::held_fix::FIELD): to_record(&held),
             (common::run_round::FIELD): {
                 "kind": "ci_fix", "number": 1, "attempt": 2, "state": "pending",
@@ -389,13 +395,18 @@ fn a_red_fix_nobody_changed_is_not_pushed_by_the_next_step() {
                 "deadline_at": (now + chrono::Duration::hours(1)).to_rfc3339(),
                 "base_sha": base, "wip_branch": wip, "scoped": true,
                 "feedback": "Fix the failing test."}}));
-        looks(&mut r).await;
-        let (asked, _) = before_the_push(&r);
-        assert!(!asked.is_empty(), "nobody worked on it\n{}", r.story());
-        not_on_the_pull_request(&r);
-        let on = r.git.lock().unwrap().read(&wip, CART);
-        assert_eq!(on.as_deref(), Some(FIX));
-    });
+            looks(&mut r).await;
+            let (asked, _) = before_the_push(&r);
+            assert!(!asked.is_empty(), "nobody worked on it\n{}", r.story());
+            not_on_the_pull_request(&r);
+            let on = r.git.lock().unwrap().read(&wip, CART);
+            assert_eq!(on.as_deref(), Some(FIX));
+            if checked_twice {
+                // A step that ran no check is no second failure.
+                assert_eq!(held_of(&r)["same"], json!(1), "{}", r.story());
+            }
+        });
+    }
 }
 
 /// Its tests failed once, by luck, and the coding model rightly changes
@@ -527,6 +538,20 @@ fn a_failed_read_lets_no_red_fix_out() {
     }
 }
 
+/// The run looks at its checks and works until every attempt of a step met a
+/// fault, and the round is to run again in a fresh one.
+async fn uses_its_attempts(r: &mut Shop) {
+    r.time_passes();
+    r.resume(r.look()).await;
+    for _ in 0..4 {
+        if r.aws.store.rows("runs")[0]["round_redrives"] == json!(1) {
+            return;
+        }
+        r.go_on(1).await;
+    }
+    panic!("no step used its attempts\n{}", r.story());
+}
+
 /// GitHub refuses the landing until the attempts of this step are used: only
 /// the landing failed, so the branch keeps the fix, and the next look lands it.
 #[test]
@@ -535,8 +560,7 @@ fn a_fix_whose_landing_failed_is_kept() {
         let mut r = shop(true, false).await;
         let wip = run_round::wip_branch(BRANCH);
         r.git.lock().unwrap().refuses = refused(format!("/git/refs/heads/{BRANCH}"));
-        r.time_passes();
-        r.resume(r.look()).await;
+        uses_its_attempts(&mut r).await;
         not_on_the_pull_request(&r);
         let on = r.git.lock().unwrap().read(&wip, CART);
         assert_eq!(on.as_deref(), Some(FIX), "{}", r.story());
@@ -551,11 +575,10 @@ fn a_fix_whose_landing_failed_is_kept() {
 #[test]
 fn a_branch_that_cant_be_opened_stays() {
     deep(|| async {
-        let r = shop(true, false).await;
+        let mut r = shop(true, false).await;
         let wip = run_round::wip_branch(BRANCH);
         r.git.lock().unwrap().refuses = refused(format!("/git/ref/heads/{wip}"));
-        r.time_passes();
-        r.resume(r.look()).await;
+        uses_its_attempts(&mut r).await;
         let on = r.git.lock().unwrap().read(&wip, CART);
         assert_eq!(on.as_deref(), Some(FIX), "{}", r.story());
         not_on_the_pull_request(&r);
@@ -574,7 +597,7 @@ fn checks_still_owed_are_run_anew() {
         not_on_the_pull_request(&r);
         still_waits(&r, true);
         red.store(false, Ordering::SeqCst);
-        retry(&mut r).await;
+        press_retry(&mut r).await;
         is_pushed_unasked(&r);
     });
 }
