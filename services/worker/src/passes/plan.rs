@@ -470,6 +470,11 @@ pub async fn run(
         planner_pick.budget_tokens,
     );
     let system = format!("{system}{}", planner_pick.block(_planner_budget.is_some()));
+    // The plan's files go on the branch when the team wants them there.
+    let system = match super::load_workflow_setting(state, &msg.team_id, "commit_openspec").await {
+        true => format!("{system}\n\n{}", common::steer::STAYS_HERE),
+        false => system,
+    };
 
     let complexity_guidance = match triage.complexity.as_str() {
         "simple" => {

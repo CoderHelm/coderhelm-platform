@@ -5639,13 +5639,15 @@ async fn run_once(
     };
     let should_comment = matches!(decision, super::review_verdict::Decision::Post { .. });
     // A review is on GitHub: what people wrote to the run isn't in it.
-    let (mut said, mut inline) = (full_body.clone(), postable.inline.clone());
-    if let Some(run_id) = &own_run {
-        let told = super::words::told(state, &msg.team_id, run_id).await;
-        said = told.clean(&said, &format!("{PLAIN_REVIEW}{footer}"));
-        for c in &mut inline {
-            c.body = told.clean(&c.body, PLAIN_FINDING);
-        }
+    let told = match &own_run {
+        Some(run_id) => super::words::told(state, &msg.team_id, run_id).await,
+        None => common::steer::Told::known(Vec::new(), ""),
+    };
+    let plain = format!("{PLAIN_REVIEW}{footer}");
+    let said = told.clean(&full_body, &plain);
+    let mut inline = postable.inline.clone();
+    for c in &mut inline {
+        c.body = told.clean(&c.body, PLAIN_FINDING);
     }
     let mut posted_event: Option<&'static str> = None;
     // The posted review's link, for the session and the check.
@@ -5686,7 +5688,8 @@ async fn run_once(
         // Nothing new to post for this commit (same verdict, CoderHelm's own
         // push): the earlier review must not keep standing with what it
         // said about the older commit. Its body becomes this review.
-        super::review_verdict::refresh_standing(&github, &msg, &head_sha, &said).await;
+        let body = (full_body.as_str(), plain.as_str());
+        super::review_verdict::refresh_standing(&github, &msg, &head_sha, body, &told).await;
     }
     // Resolve the earlier threads this head fixed, posted or not (after the
     // review is up when there is one, so the "N fixed" note is visible when
@@ -7571,9 +7574,9 @@ pub(crate) fn own_ticket_section(text: &str) -> String {
          raise a finding that asks for something these rule out: where the code follows the \
          ticket, a comment on it or the plan, that is the work asked for, not a defect. Where \
          they disagree with each other, the newest comment wins. When you think the ticket is \
-         wrong, say so in a note, which never holds the merge. Say in your own words what was \
-         asked, and never quote a message somebody wrote to CoderHelm.\n",
-        common::truncate_str(text.trim(), 12_000)
+         wrong, say so in a note, which never holds the merge. {}\n",
+        common::truncate_str(text.trim(), 12_000),
+        common::steer::STAYS_HERE
     )
 }
 

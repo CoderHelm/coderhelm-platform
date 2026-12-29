@@ -6834,7 +6834,18 @@ false,
         // Commit the plan to the repo branch if enabled (default: off), as
         // an OpenSpec change folder (`openspec/changes/<ticket>/`).
         let commit_openspec = load_workflow_setting(state, &msg.team_id, "commit_openspec").await;
-        if commit_openspec {
+        // The files are on GitHub then: no message is passed on in them.
+        let told = match commit_openspec {
+            true => words::told(state, &msg.team_id, run_id).await,
+            false => common::steer::Told::Unread,
+        };
+        let cant_tell = told == common::steer::Told::Unread;
+        if commit_openspec && cant_tell {
+            let note = "The plan's files aren't on the branch: what was written to this run \
+                        couldn't be read, so CoderHelm can't tell whether they repeat it.";
+            add_progress_note(state, &msg.team_id, run_id, note).await;
+        }
+        if commit_openspec && !cant_tell {
             let spec_files: Vec<crate::clients::github::FileOp> =
                 common::openspec_change::change_files(
                     &msg.ticket_id,
@@ -6844,7 +6855,10 @@ false,
                     &plan_result.spec,
                 )
                 .into_iter()
-                .map(|(path, content)| crate::clients::github::FileOp::Write { path, content })
+                .map(|(path, content)| {
+                    let content = told.clean(&content, "");
+                    crate::clients::github::FileOp::Write { path, content }
+                })
                 .collect();
 
             if !spec_files.is_empty() {

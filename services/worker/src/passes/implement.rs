@@ -1086,7 +1086,7 @@ pub async fn run(
             commits: super::words::CommitWords {
                 conventions,
                 tokens,
-                told: common::steer::Told::Known(common::steer::told_in(&msg.answers)),
+                told: common::steer::Told::known(common::steer::told_in(&msg.answers), &msg.title),
             },
         },
         mcp_plugins: &loaded_mcp_plugins,
@@ -1788,8 +1788,10 @@ pub(crate) fn coder_system(
     format!(
         "You are the implementation engineer for the {owner}/{repo} repository. \
          {stance}Implement every task from the checklist and see it through: the change \
-         written, checked and working. Follow existing code patterns exactly.{repo_context}{team}{tests_block}",
+         written, checked and working. Follow existing code patterns exactly. \
+         {own_words}{repo_context}{team}{tests_block}",
         stance = super::ownership::coder_stance(),
+        own_words = common::steer::STAYS_HERE,
         team = super::team_instructions_block(team_instructions),
     )
 }
@@ -6044,6 +6046,8 @@ mod task_prompt_tests {
         assert!(with.find("## Repository Instructions") < with.find("## Your team's instructions"));
         let without = coder_system("acme", "web", "", "  \n", "");
         assert!(!without.contains("team's instructions"));
+        // What people write to a run stays inside CoderHelm, for every coder.
+        assert!(without.contains(common::steer::STAYS_HERE));
         // Every coder owns the outcome, with the human-only list as its only stop.
         assert!(without.contains(&super::super::ownership::coder_stance()));
     }

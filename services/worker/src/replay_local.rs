@@ -8908,7 +8908,7 @@ fn a_bots_review_never_counts_over_a_persons_message() {
 #[test]
 fn a_message_isnt_quoted_where_a_machines_work_is_kept() {
     use crate::passes::local_run::tick;
-    let said = "Show the gift note in italics on the cart";
+    let said = SAID;
     deep(move || async move {
         let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
         let r = Replay::half_a_fix_was_sent(RoundKind::HumanReview, path, half).await;
@@ -8938,6 +8938,9 @@ fn a_message_isnt_quoted_where_a_machines_work_is_kept() {
     });
 }
 
+/// More than a change's name: no text for GitHub repeats it.
+const SAID: &str = "Show the gift note in italics on the cart. Leave the printed receipt as it is.";
+
 impl Replay {
     /// Ana wrote `said` to the run, and the machine's work at `key` quotes it.
     async fn quotes_in(&self, key: &str, said: &str) {
@@ -8965,7 +8968,7 @@ impl Replay {
 #[test]
 fn a_message_isnt_quoted_where_kept_or_finished_work_goes_on() {
     use crate::passes::local_run::{land, tick};
-    let said = "Show the gift note in italics on the cart";
+    let said = SAID;
     let path = "src/cart/summary.ts";
     deep(move || async move {
         let mut r = Replay::new().await;
@@ -9004,7 +9007,7 @@ fn a_message_isnt_quoted_where_kept_or_finished_work_goes_on() {
 fn a_message_isnt_quoted_by_a_comments_round_in_the_cloud() {
     use common::steer::{Message, Route, Source};
     deep(|| async {
-        let said = "Show the gift note in italics on the cart";
+        let said = SAID;
         let r = Replay::first_round_landed().await;
         r.has_a_pull_request().await;
         let cloud = [("local_follow_choice", text("cloud"))];
@@ -9030,7 +9033,10 @@ fn a_message_isnt_quoted_by_a_comments_round_in_the_cloud() {
         assert!(git.messages().count() > before + 1, "{story}");
         let body = &git.pull.as_ref().expect("a pull request").body;
         assert!(!body.contains(said), "{body}");
-        assert!(body.contains("what was asked for"), "{body}\n{story}");
+        assert!(
+            body.contains(crate::passes::words::PLAIN_COMMIT),
+            "{body}\n{story}"
+        );
         for message in git.messages() {
             assert!(!message.contains(said), "{message}");
         }
@@ -9095,7 +9101,7 @@ fn a_message_that_cannot_be_read_isnt_quoted_either() {
     use crate::passes::words;
     deep(|| async {
         let r = Replay::first_round_landed().await;
-        let said = "Show the gift note in italics on the cart";
+        let said = SAID;
         let runs = &r.state.config.runs_table_name;
         let word = wrote(said);
         let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &word);
@@ -9117,8 +9123,120 @@ fn a_message_that_cannot_be_read_isnt_quoted_either() {
             .all(|c| c.message == words::PLAIN_COMMIT));
         r.aws.store.reads_work_again();
         land::in_own_words(&r.state, TEAM, &r.run, &mut work).await;
-        assert_eq!(work.commits[0].message, "what was asked for");
+        assert_eq!(work.commits[0].message, words::PLAIN_COMMIT);
         assert_eq!(work.commits[1].message, "Trim the note");
+    });
+}
+
+/// The first read fails and the one before the reply works: the coder's own
+/// account is what the round says, and the run's page says that its coder
+/// worked without the messages.
+#[test]
+fn a_round_says_that_it_could_not_read_the_messages() {
+    use crate::passes::{feedback, words};
+    deep(|| async {
+        for mends in [true, false] {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let cloud = [("local_follow_choice", text("cloud"))];
+            r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+            r.codes(SHORTER, "Trim the note");
+            let from = r.called();
+            r.aws.store.fail_field_reads("runs", TEAM, "steer");
+            let (calls, store) = (r.calls.clone(), r.aws.store.clone());
+            let mending = tokio::spawn(async move {
+                let coder = |c: &Call| c.asked.contains("Say it shorter.");
+                while !(mends && calls.lock().unwrap()[from..].iter().any(coder)) {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+                store.reads_work_again();
+            });
+            feedback::run(&r.state, comment_on(&r, 2)).await.unwrap();
+            mending.abort();
+            r.aws.store.reads_work_again();
+            let story = r.whole_story();
+            let notes = r.row()["progress_notes"].to_string();
+            assert!(notes.contains(words::WITHOUT_IT), "{story}");
+            let calls = r.calls.lock().unwrap()[from..].to_vec();
+            let plain = calls
+                .iter()
+                .any(|c| c.asked.contains(feedback::PLAIN_ACCOUNT));
+            assert_eq!(plain, !mends, "{story}");
+        }
+    });
+}
+
+/// What the run's later steps write on the pull request passes no message on
+/// either: a review brought up to date, why a round changed files outside the
+/// plan, and where a fix belongs instead.
+#[test]
+fn a_message_isnt_quoted_by_what_is_written_later() {
+    use crate::passes::{habits_check, review_verdict, words};
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let runs = &r.state.config.runs_table_name;
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &wrote(SAID));
+        kept.await.unwrap();
+        r.git.lock().unwrap().own_review = Some("What I said before.".into());
+        let gh = crate::clients::github::GitHubClient::new(
+            &r.state.secrets.github_app_id,
+            &r.state.secrets.github_private_key,
+            4242,
+            &r.state.http,
+        )
+        .unwrap();
+        let told = words::told(&r.state, TEAM, &r.run).await;
+        let review: common::messages::ReviewMessage = serde_json::from_value(json!({
+            "team_id": TEAM, "installation_id": 7, "repo_owner": "fernway",
+            "repo_name": "shop", "pr_number": 1}))
+        .unwrap();
+        let body = format!("One note. {SAID}");
+        let body = (body.as_str(), "Plain.");
+        review_verdict::refresh_standing(&gh, &review, "abcdef1234", body, &told).await;
+        let now = r.git.lock().unwrap().own_review.clone().unwrap();
+        assert!(now.contains("One note. what was asked for"), "{now}");
+        assert!(!now.contains(SAID), "{now}");
+
+        let files = [("src/cart/total.ts".to_string(), format!("Asked: {SAID}"))];
+        habits_check::record_outside(&gh, "fernway", "shop", 1, &files, &told).await;
+        let body = r.git.lock().unwrap().pull.as_ref().unwrap().body.clone();
+        assert!(body.contains("src/cart/total.ts"), "{body}");
+        assert!(body.contains("Asked: what was asked for"), "{body}");
+        assert!(!body.contains(SAID), "{body}");
+
+        let place = ("the price list", SAID);
+        let (place, cause) = words::outside_the_code(&r.state, TEAM, &r.run, place).await;
+        assert_eq!(place, "the price list");
+        assert_eq!(cause, "what was asked for.");
+    });
+}
+
+/// A team that keeps the plan's files on the branch: they pass no message on.
+#[test]
+fn a_message_isnt_quoted_by_the_plans_files() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let on = [
+            ("pk", json!(TEAM)),
+            ("sk", json!("SETTINGS#WORKFLOW")),
+            ("commit_openspec", json!(true)),
+        ];
+        r.aws.store.put("settings", &on);
+        let plan = good_plan().replace(
+            "The summary lists item names only.",
+            &format!("The summary lists item names only. {SAID}"),
+        );
+        *r.plan.lock().unwrap() = plan;
+        let mut first = r.ticket(None);
+        first.words = vec![wrote(SAID)];
+        r.step(first).await;
+        let branch = r.branches().first().cloned().expect("a branch");
+        let file = "openspec/changes/shop-42/proposal.md";
+        let story = r.whole_story();
+        let has = r.holds(&branch, file).unwrap_or_else(|| panic!("{story}"));
+        assert!(has.contains("item names only. what was asked for"), "{has}");
+        assert!(!has.contains(SAID), "{has}");
     });
 }
 

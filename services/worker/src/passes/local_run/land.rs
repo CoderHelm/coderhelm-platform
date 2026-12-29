@@ -1135,7 +1135,7 @@ pub(crate) async fn in_own_words(
     use crate::passes::words;
     let told = words::told(state, team, run_id).await;
     for c in work.commits.iter_mut() {
-        c.message = told.clean(&c.message, words::PLAIN_COMMIT);
+        c.message = told.commit(&c.message, words::PLAIN_COMMIT);
     }
 }
 

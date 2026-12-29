@@ -68,6 +68,8 @@ pub(crate) struct Git {
     pub said: Vec<String>,
     /// The `tests` check on the pull request's head: `None` while it runs.
     pub ci: Option<&'static str>,
+    /// CoderHelm's own review of an older commit.
+    pub own_review: Option<String>,
     /// Who approved the head.
     pub approved_by: Vec<&'static str>,
     pub unknown: Vec<String>,
@@ -106,6 +108,7 @@ impl Git {
             refs: BTreeMap::new(),
             made: 0,
             pull: None,
+            own_review: None,
             other: None,
             said: vec![],
             ci: None,
@@ -874,8 +877,17 @@ impl Git {
                                "submitted_at": "2030-01-02T00:00:00Z", "author_association": "MEMBER",
                                "user": {"login": l, "type": "User", "id": 8}})
                     })
+                    .chain(self.own_review.iter().map(|body| {
+                        json!({"id": 4, "state": "COMMENTED", "commit_id": "0ld", "body": body,
+                               "submitted_at": "2030-01-01T00:00:00Z", "author_association": "NONE",
+                               "user": {"login": "coderhelm[bot]", "type": "Bot", "id": 9}})
+                    }))
                     .collect();
                 Some((200, json!(all)))
+            }
+            ("PUT", ["pulls", "1", "reviews", "4"]) => {
+                self.own_review = Some(s("body"));
+                Some((200, json!({"id": 4, "body": s("body")})))
             }
             // By its id or by its branch, whose name may have a slash.
             ("GET", ["commits", at @ .., "check-runs"]) => {

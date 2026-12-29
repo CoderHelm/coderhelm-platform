@@ -869,16 +869,14 @@ Rules:
         &[],
     )
     .await;
-    let (asked_since, told) = super::words::asked_and_told(state, &msg.team_id, &msg.run_id).await;
+    let (asked_since, mut told) =
+        super::words::asked_and_told(state, &msg.team_id, &msg.run_id).await;
     common::steer::give_round(&mut ticket_answers, &asked_since);
     let prompt = format!(
         "{prompt}{}",
         common::run_questions::answers_note(&ticket_answers)
     );
-    let prompt = match asked_since.is_empty() {
-        true => prompt,
-        false => format!("{prompt}\n{}\n", common::steer::STAYS_HERE),
-    };
+    let prompt = format!("{prompt}\n{}\n", common::steer::STAYS_HERE);
     // The branch update was done before this round and its answer is added
     // to the reply for the agent.
     let prompt = match &update_reply {
@@ -1697,6 +1695,7 @@ Rules:
             )
             .await;
         }
+        told = super::words::read_by_now(state, &msg.team_id, &msg.run_id, told).await;
         let head = if fix_pushed {
             super::round::fold_churn(&github, &msg.repo_owner, &msg.repo_name, &branch).await;
             super::round::branch_head(&github, &msg.repo_owner, &msg.repo_name, &branch).await
@@ -1753,6 +1752,7 @@ Rules:
         )
         .await;
     }
+    let told = super::words::read_by_now(state, &msg.team_id, &msg.run_id, told).await;
     let response = told.clean(&response, PLAIN_ACCOUNT);
     // A held round's replies say so, first.
     let response = super::review_fix::held_replies(&response, &held);
@@ -4171,6 +4171,9 @@ pub(crate) async fn close_own_pr_outside(
     cause: &str,
 ) -> bool {
     use super::fix_location::{self, FixDecision, FixLocation, OutsideChange};
+    let run = (pr_ref.team_id, pr_ref.run_id);
+    let said = super::words::outside_the_code(state, run.0, run.1, (where_, cause)).await;
+    let (where_, cause) = (said.0.as_str(), said.1.as_str());
     let pr = match github
         .get_pull_request(pr_ref.owner, pr_ref.repo, pr_ref.pr_number)
         .await
@@ -4446,6 +4449,9 @@ async fn keep_code_with_outside(
     if fix_location::route_for_feedback(planned.as_ref(), changed) != Route::CodeAndOutside {
         return false;
     }
+    let run = (msg.team_id.as_str(), msg.run_id.as_str());
+    let said = super::words::outside_the_code(state, run.0, run.1, (where_, cause)).await;
+    let (where_, cause) = (said.0.as_str(), said.1.as_str());
     let d = fix_location::with_outside_part(planned.as_ref(), where_, cause);
     super::outside_exec::save(state, &msg.team_id, &msg.run_id, &d).await;
     super::outside_exec::refresh_pr(github, &msg.repo_owner, &msg.repo_name, msg.pr_number, &d)
@@ -5114,7 +5120,8 @@ const CUT_ACCOUNT: &str = "The changes for these comments are in the commit push
 
 /// The reply of a comment round when nobody can say whether its own quotes
 /// what somebody wrote to the run.
-const PLAIN_ACCOUNT: &str = "This round is over. Anything it changed is in the commits of this \
+pub(crate) const PLAIN_ACCOUNT: &str =
+    "This round is over. Anything it changed is in the commits of this \
                              pull request.";
 
 /// A comment addressed to the person who asked, when one did.

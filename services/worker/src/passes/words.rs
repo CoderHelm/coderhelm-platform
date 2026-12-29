@@ -195,28 +195,41 @@ pub(crate) async fn asked_and_told(
     team: &str,
     run_id: &str,
 ) -> (Vec<Message>, Told) {
-    let Some(mut words) = kept(state, team, run_id).await else {
+    let Some((mut words, title)) = kept(state, team, run_id).await else {
+        crate::passes::add_progress_note(state, team, run_id, WITHOUT_IT).await;
         return (Vec::new(), Told::Unread);
     };
-    let told = Told::Known(steer::told_by(&words));
+    let told = Told::known(steer::told_by(&words), &title);
     words.retain(Message::beside_the_plan);
     (words, told)
 }
 
-/// Every message the run keeps. `None` when they can't be read.
-async fn kept(state: &WorkerState, team: &str, run_id: &str) -> Option<Vec<Message>> {
+/// On the run's page when a round starts without what was written to the run.
+pub(crate) const WITHOUT_IT: &str =
+    "What was written to this run couldn't be read, so this round worked without it.";
+/// Before the second try.
+const AGAIN_IN: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Every message the run keeps, and its ticket's title. `None` when they
+/// can't be read, twice.
+async fn kept(state: &WorkerState, team: &str, run_id: &str) -> Option<(Vec<Message>, String)> {
     let (dynamo, table) = db(state);
-    match steer::read(dynamo, table, team, run_id).await {
-        Ok(words) => Some(words.unwrap_or_default()),
-        Err(e) => {
-            warn!(run_id, error = %e, "What was written to the run couldn't be read");
-            None
+    for last in [false, true] {
+        match steer::read_told(dynamo, table, team, run_id).await {
+            Ok(found) => return Some(found),
+            Err(e) => {
+                warn!(run_id, last, error = %e, "What was written to the run couldn't be read")
+            }
+        }
+        if !last {
+            tokio::time::sleep(AGAIN_IN).await;
         }
     }
+    None
 }
 
-/// A commit's message when CoderHelm can't tell whether the agent's quotes
-/// somebody.
+/// A commit's message when the agent's is nothing but what somebody wrote, or
+/// nobody can tell.
 pub(crate) const PLAIN_COMMIT: &str = "Make the changes that were asked for";
 
 /// How an agent's commits read: the team's conventions with the ticket's
@@ -232,21 +245,50 @@ impl CommitWords {
     /// The commit message for the agent's own `message`, in the team's commit
     /// template when it set one.
     pub fn message(&self, message: &str) -> String {
-        let message = self.told.clean(message, PLAIN_COMMIT);
+        let message = self.told.commit(message, PLAIN_COMMIT);
         self.conventions.commit_message(&self.tokens, &message)
     }
 
     /// The same for a whole message that has its form already.
     pub fn formed(&self, message: &str) -> String {
-        let plain = self.conventions.commit_message(&self.tokens, PLAIN_COMMIT);
-        self.told.clean(message, &plain)
+        match self.told {
+            Told::Unread => self.conventions.commit_message(&self.tokens, PLAIN_COMMIT),
+            Told::Known { .. } => self.told.commit(message, PLAIN_COMMIT),
+        }
     }
 }
 
 /// Who wrote what to the run.
 pub(crate) async fn told(state: &WorkerState, team: &str, run_id: &str) -> Told {
     let words = kept(state, team, run_id).await;
-    words.map_or(Told::Unread, |w| Told::Known(steer::told_by(&w)))
+    words.map_or(Told::Unread, |(w, title)| {
+        Told::known(steer::told_by(&w), &title)
+    })
+}
+
+/// `told`, read again when it couldn't be read before: before a text goes out.
+pub(crate) async fn read_by_now(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    told_before: Told,
+) -> Told {
+    match told_before {
+        Told::Unread => told(state, team, run_id).await,
+        known => known,
+    }
+}
+
+/// Where a fix belongs outside the code and why, as a pull request may say it.
+pub(crate) async fn outside_the_code(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    (place, cause): (&str, &str),
+) -> (String, String) {
+    let told = told(state, team, run_id).await;
+    let cause = told.clean(cause, "The run's page says why.");
+    (told.clean(place, ""), cause)
 }
 
 /// A coder of the run has them.

@@ -2507,7 +2507,8 @@ fn strip_code_fences(s: &str) -> String {
 /// which win over the default structure.
 fn writer_system(voice_block: &str, standards_block: &str, team_instructions: &str) -> String {
     format!(
-        "You are writing a pull request description. Be concise and technical. Return only markdown.{shape}{voice_block}{standards_block}{team}",
+        "You are writing a pull request description. Be concise and technical. Return only markdown. {own_words}{shape}{voice_block}{standards_block}{team}",
+        own_words = common::steer::STAYS_HERE,
         shape = common::pr_body::SHAPE_RULE,
         team = super::team_instructions_block(team_instructions),
     )
@@ -3060,7 +3061,8 @@ Return ONLY the markdown body text, then a line `{CHANGES_MARK}` and one bullet 
         vec![serde_json::json!({"type": "text", "text": prompt})],
     )];
     let system = format!(
-        "You keep pull request descriptions accurate to their code.{}",
+        "You keep pull request descriptions accurate to their code. {}{}",
+        common::steer::STAYS_HERE,
         super::team_instructions_block(team_instructions)
     );
     let opts = llm::ConverseOptions {
@@ -3128,12 +3130,14 @@ Return ONLY the markdown body text, then a line `{CHANGES_MARK}` and one bullet 
         super::completeness::assemble(&rest, &kept)
     };
     let body = super::release_plan::put_section(&body, &release_section);
-    // A text somebody asked for in the description is theirs, word for word.
+    // A text somebody asked for in the description is theirs, word for word:
+    // it stands, and the rest of the description is as any other.
     let run = super::review_pr::lookup_run_by_pr(state, team.0, owner, repo, pr_number).await;
-    let body = match run.filter(|_| requests.is_empty()) {
+    let body = match run {
         // The description there is stays when the run's messages can't be read.
         Some(run) => super::words::told(state, team.0, &run)
             .await
+            .and_stands(requests)
             .clean(&body, &old),
         None => body,
     };
@@ -3660,6 +3664,7 @@ mod refresh_tests {
         let with = writer_system("", "", team);
         assert!(with.contains("## Your team's instructions"));
         assert!(with.contains(team));
+        assert!(with.contains(common::steer::STAYS_HERE));
         assert!(!writer_system("", "", "").contains("team's instructions"));
     }
     use common::git_conventions::{GitConventions, Tokens};

@@ -284,6 +284,14 @@ pub async fn check_comment(
     .await;
     if j.also_wants_code_change {
         // Feedback goes on to change the code; say what was learned first.
+        let run = (msg.team_id.as_str(), msg.run_id.as_str());
+        let said = (j.where_.as_str(), j.lesson.as_str());
+        let (where_, lesson) = super::words::outside_the_code(state, run.0, run.1, said).await;
+        let j = Judgment {
+            where_,
+            lesson,
+            ..j
+        };
         let reply = ack_reply(&j);
         let replier = super::conversation::Replier::with_provider(state, &msg.team_id, provider);
         let facts = common::reply_compose::Facts::default()

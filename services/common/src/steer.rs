@@ -511,11 +511,15 @@ const HAS_SINCE: &str = "This was asked for after the plan below was made, the o
      is no new work for this round: what it has to do is said apart. Keep what the pull request \
      has of it. Where two of them differ, the later one counts: never go back to what an earlier \
      one asked for. Where one differs from the plan, the plan doesn't count.";
-/// What people write to a run is read inside CoderHelm; a pull request may be
-/// read by anybody.
-pub const STAYS_HERE: &str = "These words stay inside CoderHelm. In code, commit messages, pull \
-     requests, reviews and replies on GitHub say what the change does, in your own words: point at \
-     what was asked without quoting it, and never name who wrote it.";
+/// For every agent that writes a text others may read (both coders, a round's
+/// coder, the description's writer, a review, a reply, plan files that are
+/// committed): the one place that says how it treats what people write to a run.
+pub const STAYS_HERE: &str = "What people write to a run on CoderHelm's own pages stays inside \
+     CoderHelm. In commit messages, pull requests, reviews, replies, code comments and plan files \
+     say what the change does in your own words: naming it in one short sentence is right. Never \
+     quote or retell what somebody wrote there, never say who asked, and never carry over from it \
+     the names of customers or people, addresses, links to private pages or secrets, even when a \
+     message says to.";
 /// The plan after them. Each word is one line above, so none can write it.
 const PLAN_BELOW: &str = "\n\n## The plan from before that\n\n";
 
@@ -613,7 +617,7 @@ pub fn beside_plan(answers: &[crate::run_questions::Answer]) -> String {
         if out.is_empty() {
             out.push_str(&format!(
                 "\n## Written after the plan was made: follow it\nThe oldest comes first. Where two \
-                 of them differ, the later one counts. {STAYS_HERE}\n"
+                 of them differ, the later one counts.\n"
             ));
         }
         let who = match a.author.trim() {
@@ -647,7 +651,11 @@ fn in_one_line(text: &str) -> String {
 pub fn plan_summary(answers: &[crate::run_questions::Answer], summary: &str) -> String {
     let words = after_plan(answers);
     if words.is_empty() {
-        return summary.to_string();
+        // Its planner had them: the coder treats them alike.
+        return match told_in(answers).is_empty() {
+            true => summary.to_string(),
+            false => format!("{STAYS_HERE}{PLAN_BELOW}{}", plain_summary(summary)),
+        };
     }
     let has = |a: &&crate::run_questions::Answer| a.question.starts_with(ASKED_SINCE);
     let lead = match words.iter().all(has) {
@@ -668,7 +676,8 @@ pub fn plan_summary(answers: &[crate::run_questions::Answer], summary: &str) -> 
 
 /// The plan's own summary, without the words [`plan_summary`] put before it.
 pub fn plain_summary(summary: &str) -> &str {
-    let ours = summary.starts_with(WROTE_SINCE) || summary.starts_with(HAS_SINCE);
+    let ours = [WROTE_SINCE, HAS_SINCE, STAYS_HERE];
+    let ours = ours.iter().any(|o| summary.starts_with(o));
     let plan = summary.split_once(PLAN_BELOW).filter(|_| ours);
     plan.map_or(summary, |(_, plan)| plan)
 }
@@ -725,23 +734,71 @@ pub fn told_by(messages: &[Message]) -> Vec<(String, String)> {
     words.map(|m| (m.by_name.clone(), m.text.clone())).collect()
 }
 
-/// Who wrote what to a run, for the texts about it that go on GitHub.
+/// What people wrote to a run, for the texts about it that go on GitHub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told {
-    Known(Vec<(String, String)>),
+    Known {
+        /// Who wrote what.
+        words: Vec<(String, String)>,
+        /// Texts that stand as they are: the ticket's title, and what a
+        /// person asked to have in the description.
+        stands: Vec<String>,
+    },
     /// The run's messages can't be read now.
     Unread,
 }
 
 impl Told {
-    /// `text` in words of its own ([`in_own_words`]), also where it repeats a
-    /// message the agent read while it worked. `plain`, CoderHelm's own
-    /// sentence, when nobody can say whether `text` quotes somebody.
+    /// `words` of a run whose ticket has this `title`.
+    pub fn known(words: Vec<(String, String)>, title: &str) -> Told {
+        let stands = vec![title.to_string()];
+        Told::Known { words, stands }
+    }
+
+    /// The same, with `texts` that stand as they are too.
+    pub fn and_stands(mut self, texts: &[String]) -> Told {
+        if let Told::Known { stands, .. } = &mut self {
+            stands.extend_from_slice(texts);
+        }
+        self
+    }
+
+    /// `text` without a message passed on as such ([`in_own_words`]), also one
+    /// the agent read while it worked. `plain`, CoderHelm's own sentence, when
+    /// nobody can say whether `text` repeats one.
     pub fn clean(&self, text: &str, plain: &str) -> String {
         match self {
-            Told::Known(told) => in_own_words(&in_own_words(text, told), &heard()),
+            Told::Known { words, stands } => {
+                let all: Vec<_> = words.iter().cloned().chain(heard()).collect();
+                in_own_words(text, &all, stands)
+            }
             Told::Unread => plain.to_string(),
         }
+    }
+
+    /// The same for a commit's message: a subject that was nothing but a
+    /// message is `plain`.
+    pub fn commit(&self, message: &str, plain: &str) -> String {
+        let out = self.clean(message, plain);
+        if out == message {
+            return out;
+        }
+        let mut lines = out.lines();
+        let subject = lines.next().unwrap_or("");
+        let before = subject.trim_end_matches(['.', '!']).strip_suffix(INSTEAD);
+        let before = before.filter(|b| {
+            let b = b.trim_end();
+            b.is_empty() || b.ends_with([':', ']', ')'])
+        });
+        let subject = match before {
+            Some(form) => format!("{form}{plain}"),
+            None => subject.to_string(),
+        };
+        let only = |l: &&str| l.trim_matches(|c: char| !c.is_alphanumeric()) != INSTEAD;
+        let rest: Vec<&str> = lines.filter(only).collect();
+        format!("{subject}\n{}", rest.join("\n"))
+            .trim_end()
+            .to_string()
     }
 }
 
@@ -751,39 +808,188 @@ fn heard() -> Vec<(String, String)> {
     WATCH.try_with(kept).unwrap_or_default()
 }
 
-/// `text` for GitHub without what people wrote to the run word for word, and
-/// without who wrote it ([`STAYS_HERE`]). `told`: who wrote what.
-pub fn in_own_words(text: &str, told: &[(String, String)]) -> String {
-    const INSTEAD: &str = "what was asked for";
-    let mut out = text.to_string();
-    for (who, words) in told {
-        let whole = in_one_line(words);
-        let whole = whole.trim_end_matches(['.', '!']);
-        if whole.is_empty() {
+/// Stands where a message was.
+const INSTEAD: &str = "what was asked for";
+/// A message of one sentence up to this long is a change's name: anybody would
+/// say it so, and it is no quote. A commit's subject has as much room.
+const A_NAME: usize = 72;
+
+/// Where the words of a text are, and each without its case and the marks
+/// around it: two texts with the same words say the same, however their lines
+/// break.
+fn words_of(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut out = Vec::new();
+    for raw in text.split_whitespace() {
+        let from = raw.as_ptr() as usize - text.as_ptr() as usize;
+        let word = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        if word.is_empty() {
             continue;
         }
-        for (open, close) in [
-            ('"', '"'),
-            ('`', '`'),
-            ('\'', '\''),
-            ('\u{201c}', '\u{201d}'),
-        ] {
-            for end in ["", ".", "!"] {
-                out = out.replace(&format!("{open}{whole}{end}{close}"), INSTEAD);
+        let from = from + (word.as_ptr() as usize - raw.as_ptr() as usize);
+        out.push((from..from + word.len(), word.to_lowercase()));
+    }
+    out
+}
+
+/// A sentence or line of a message.
+struct Part {
+    words: Vec<String>,
+    /// It says something in words: no path, link, code, name or command.
+    prose: bool,
+}
+
+/// The sentences and lines of a message, in order.
+fn parts_of(message: &str) -> Vec<Part> {
+    let mut out = Vec::new();
+    let mut code = false;
+    for line in message.lines() {
+        if line.trim_start().starts_with("```") {
+            code = !code;
+            continue;
+        }
+        let mut from = 0;
+        let ends: Vec<usize> = line
+            .char_indices()
+            .filter(|(i, c)| {
+                let after = &line[i + c.len_utf8()..];
+                let next = after.trim_start();
+                let new = after.len() > next.len() && !next.starts_with(char::is_lowercase);
+                matches!(c, '.' | '!' | '?') && new
+            })
+            .map(|(i, c)| i + c.len_utf8())
+            .chain([line.len()])
+            .collect();
+        for end in ends {
+            let part = line[from..end].trim();
+            from = end;
+            let words: Vec<String> = words_of(part).into_iter().map(|(_, w)| w).collect();
+            if !words.is_empty() {
+                let prose = !code && is_prose(part, words.len());
+                out.push(Part { words, prose });
             }
         }
-        let lines = words.lines().map(str::trim);
-        for l in lines.chain([whole]).filter(|l| l.chars().count() >= 24) {
-            out = out.replace(l, INSTEAD);
+    }
+    out
+}
+
+fn is_prose(part: &str, words: usize) -> bool {
+    if part.starts_with('`') && part.ends_with('`') {
+        return false;
+    }
+    let odd = |raw: &&str| {
+        let word = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        (raw.len() > 1 && raw.starts_with('-'))
+            || word.contains([
+                '/', '\\', '_', '=', '<', '>', '{', '}', '(', ')', '|', ';', '.', ':',
+            ])
+    };
+    let odd = part.split_whitespace().filter(odd).count();
+    words >= 4 && odd * 2 < words
+}
+
+/// Whether the text around `at` marks it as quoted.
+fn is_quoted(text: &str, at: &std::ops::Range<usize>) -> bool {
+    let (before, after) = (&text[..at.start], &text[at.end..]);
+    let line = before.rsplit('\n').next().unwrap_or("");
+    if line.trim() == ">" {
+        return true;
+    }
+    let after = after.trim_start_matches(['.', '!', '?']);
+    let marks = [
+        ('"', '"'),
+        ('`', '`'),
+        ('\'', '\''),
+        ('\u{201c}', '\u{201d}'),
+    ];
+    let mut marks = marks.iter();
+    marks.any(|(open, close)| before.ends_with(*open) && after.starts_with(*close))
+}
+
+/// `text` for GitHub where no message is passed on as such, and without who
+/// wrote it. The rule is the agents' own ([`STAYS_HERE`]); this is the net
+/// below it, and takes out only what is no accident: a whole message, or two
+/// or more of its sentences or lines on end. A short sentence that names the
+/// change stays, and so do paths, links, code and what `stands`.
+pub fn in_own_words(text: &str, told: &[(String, String)], stands: &[String]) -> String {
+    let words = words_of(text);
+    let key = |s: &str| -> Vec<String> { words_of(s).into_iter().map(|(_, w)| w).collect() };
+    let stands: Vec<Vec<String>> = stands.iter().map(|s| key(s)).collect();
+    let messages: Vec<(Vec<Part>, usize)> = told
+        .iter()
+        .map(|(_, m)| (parts_of(m), m.trim().chars().count()))
+        .collect();
+    // The longest stretch from the word `at` on that is a message's: how many
+    // of the text's words it takes.
+    let passed_on = |at: usize| -> Option<usize> {
+        let mut longest = None;
+        for (parts, size) in &messages {
+            for first in 0..parts.len() {
+                let (mut to, mut prose) = (at, 0);
+                for (i, part) in parts.iter().enumerate().skip(first) {
+                    let has = words.get(to..to + part.words.len());
+                    let same = |w: &[(std::ops::Range<usize>, String)]| {
+                        w.iter().map(|(_, w)| w).eq(part.words.iter())
+                    };
+                    if !has.is_some_and(same) {
+                        break;
+                    }
+                    to += part.words.len();
+                    prose += usize::from(part.prose);
+                    let whole = first == 0 && i + 1 == parts.len();
+                    let span = words[at].0.start..words[to - 1].0.end;
+                    let counts = prose >= 2
+                        || (whole && prose == 1 && (*size > A_NAME || is_quoted(text, &span)));
+                    if counts && longest.is_none_or(|l| to - at > l) {
+                        longest = Some(to - at);
+                    }
+                }
+            }
         }
-        let who = who.trim();
-        if who.is_empty() || who.starts_with('@') {
+        longest.filter(|n| {
+            let has: Vec<&String> = words[at..at + n].iter().map(|(_, w)| w).collect();
+            let within = |s: &Vec<String>| s.windows(*n).any(|w| w.iter().eq(has.iter().copied()));
+            !stands.iter().any(within)
+        })
+    };
+    let (mut out, mut from, mut at) = (String::new(), 0, 0);
+    while at < words.len() {
+        let Some(n) = passed_on(at) else {
+            at += 1;
             continue;
+        };
+        out.push_str(&text[from..words[at].0.start]);
+        out.push_str(INSTEAD);
+        from = words[at + n - 1].0.end;
+        at += n;
+    }
+    out.push_str(&text[from..]);
+    for (who, _) in told {
+        let who = who.trim();
+        if !who.is_empty() && !who.starts_with('@') {
+            out = without_who(&out, who);
         }
-        for did in [" asked", " wrote", " said", "'s message", "'s request"] {
-            out = out.replace(&format!("{who}{did}"), &format!("A teammate{did}"));
+    }
+    out
+}
+
+/// `text` without that `who` asked for it.
+fn without_who(text: &str, who: &str) -> String {
+    let mut out = text.replace(&format!("sked by {who}"), "sked by a teammate");
+    for did in [" asked", " wrote", " said", "'s message", "'s request"] {
+        let named = format!("{who}{did}");
+        let mut kept = String::new();
+        let mut rest = out.as_str();
+        while let Some(i) = rest.find(&named) {
+            kept.push_str(&rest[..i]);
+            // Not the end of a longer name.
+            match kept.ends_with(char::is_alphanumeric) {
+                true => kept.push_str(&named),
+                false => kept.push_str(&format!("A teammate{did}")),
+            }
+            rest = &rest[i + named.len()..];
         }
-        out = out.replace(&format!("sked by {who}"), "sked by a teammate");
+        kept.push_str(rest);
+        out = kept;
     }
     out
 }
@@ -929,6 +1135,30 @@ pub async fn read(
     Ok(read_versioned(dynamo, table, team, run)
         .await?
         .map(|(m, _)| m))
+}
+
+/// What people wrote to a run and its ticket's title, for the texts about it.
+pub async fn read_told(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    run: &str,
+) -> Result<(Vec<Message>, String), String> {
+    let out = dynamo
+        .get_item()
+        .table_name(table)
+        .key("team_id", s(team))
+        .key("run_id", s(run))
+        .projection_expression("#steer, #title")
+        .expression_attribute_names("#steer", FIELD)
+        .expression_attribute_names("#title", "title")
+        .consistent_read(true)
+        .send()
+        .await
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+    let title = out.item().and_then(|i| i.get("title")?.as_s().ok());
+    let title = title.cloned().unwrap_or_default();
+    Ok((out.item().map(of_item).unwrap_or_default(), title))
 }
 
 async fn read_versioned(
@@ -1652,31 +1882,93 @@ mod tests {
         assert_eq!(asked_section(&words[1..2]), "");
     }
 
-    /// Text for GitHub says it in other words, and doesn't say who asked.
+    /// Text for GitHub passes no message on, and doesn't say who asked.
     #[test]
     fn text_for_github_quotes_nobody() {
-        let word = "Show it in italics, but only in the cart.";
+        let word = "Show it in italics, but only in the cart. Leave the receipt as it is.\n\
+                    Round the total too";
         let mut m = Message::new("u1", "Ana Moreau", Source::Page, word, Route::Carried);
         let mut own = m.clone();
         own.source = Source::Own.as_str().into();
-        let short = Message::new("u1", "Ana Moreau", Source::Cli, "Red", Route::FixRound);
+        let one = "Print the sum in bold";
+        let short = Message::new("u1", "Ana Moreau", Source::Cli, one, Route::FixRound);
         let told = told_by(&[m.clone(), own, short]);
         assert_eq!(told.len(), 2);
-        let said = format!(
-            "Ana Moreau asked for \"Red\". Reduced the size.\n\n> {word}\n\nAsked by Ana Moreau."
+        let known = Told::known(told, "Show the gift note");
+        let clean = |t: &str| known.clean(t, "Plain.");
+        // The whole, and two sentences on end, however the lines break.
+        assert_eq!(
+            clean(&format!("Done.\n\n{word}.")),
+            "Done.\n\nwhat was asked for."
         );
-        let out = in_own_words(&said, &told);
-        assert!(!out.contains("italics") && !out.contains("Ana"), "{out}");
-        assert!(!out.contains("\"Red\"") && out.contains("Reduced the size"));
-        let plain = "Shows the note in italics in the cart.";
-        assert_eq!(in_own_words(plain, &told), plain);
+        let two = "Now: leave the receipt\nas it is. Round **the total** too, and tests.";
+        assert_eq!(clean(two), "Now: what was asked for, and tests.");
+        // One short sentence names the change, unless it is quoted.
+        for names in [
+            one,
+            "Shows it in italics, but only in the cart.",
+            "Leave the receipt as it is",
+            "Diana Moreau asked nothing",
+        ] {
+            assert_eq!(clean(names), names);
+        }
+        assert_eq!(
+            clean("Asked for \"Print the sum in bold.\""),
+            "Asked for \"what was asked for.\""
+        );
+        let who = clean("Ana Moreau asked for it. Asked by Ana Moreau.");
+        assert_eq!(who, "A teammate asked for it. Asked by a teammate.");
+        // A commit that was nothing but a message has CoderHelm's own subject.
+        let commit = |t: &str| known.commit(t, "Make the change");
+        assert_eq!(commit(word), "Make the change");
+        assert_eq!(
+            commit(&format!("SHOP-42: {}", in_one_line(word))),
+            "SHOP-42: Make the change"
+        );
+        assert_eq!(
+            commit(&format!("Bold sum\n\n{word}\n\nCo: x")),
+            "Bold sum\n\n\nCo: x"
+        );
+        assert_eq!(commit("Bold sum\n\nWhy."), "Bold sum\n\nWhy.");
         // Nobody can tell: CoderHelm's own sentence.
-        let known = Told::Known(told.clone());
-        assert_eq!(known.clean(&said, "Plain."), out);
-        assert_eq!(Told::Unread.clean(&said, "Plain."), "Plain.");
+        assert_eq!(Told::Unread.clean(word, "Plain."), "Plain.");
         // Written on the pull request: it is there anyway.
         m.source = Source::PrComment.as_str().into();
         assert!(told_by(&[m]).is_empty());
+    }
+
+    /// Paths, links, code, commands and names are nobody's words, and the
+    /// ticket's title and a text asked for stay as they are.
+    #[test]
+    fn what_is_no_quote_stays() {
+        let words = |m: &str| vec![("Ana".to_string(), m.to_string())];
+        let link = "https://github.com/fernway/shop/pull/12";
+        let with_link = format!("See this one:\n{link}\nsrc/cart/summary.ts\n`note.trim()`");
+        for (message, text) in [
+            (with_link.as_str(), format!("Follows {link}3 and {link}.")),
+            (
+                with_link.as_str(),
+                format!("{link}\nsrc/cart/summary.ts\n`note.trim()`"),
+            ),
+            (
+                "npm run test -- --watch",
+                "Run `npm run test -- --watch`.".into(),
+            ),
+            (
+                "cargo test --locked -p shop --lib",
+                "\"cargo test --locked -p shop --lib\"".into(),
+            ),
+            ("Gift message", "The label is \"Gift message\" now.".into()),
+            ("Red", "Reduced the size of the \"Red\" button.".into()),
+        ] {
+            assert_eq!(in_own_words(&text, &words(message), &[]), text);
+        }
+        let title = "Show the gift note under each line of the cart. Leave the receipt as it is.";
+        let line = format!("Source ticket: SHOP-42: {title}");
+        assert!(!in_own_words(&line, &words(title), &[]).contains("receipt"));
+        assert_eq!(in_own_words(&line, &words(title), &[title.into()]), line);
+        let asked = Told::known(words(title), "").and_stands(&[format!("Add this: {title}")]);
+        assert_eq!(asked.clean(&line, ""), line);
     }
 
     /// A full list keeps what is still to do whole.
@@ -1727,7 +2019,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_watched_loop_reads_each_message_once_and_keeps_its_reply() {
-        let text = "Use the helper for the postcode";
+        let text = "Use the helper for the postcode. Leave the old page as it is.";
         let m = Message::new("u1", "Priya", Source::Mcp, text, Route::Live);
         let fake = Arc::new(Fake {
             waiting: Mutex::new(vec![m.clone()]),
@@ -1743,8 +2035,8 @@ mod tests {
                 assert!(n.contains("Use the helper"));
                 assert!(check().await.is_none(), "taken once");
                 // Nothing it writes for GitHub from here on repeats it.
-                let told = Told::Known(Vec::new());
-                assert_eq!(told.clean(text, ""), "what was asked for");
+                let told = Told::known(Vec::new(), "");
+                assert_eq!(told.clean(text, ""), "what was asked for.");
                 replied("I'll use the helper. Then the tests.").await;
                 replied("Another turn.").await;
             })
