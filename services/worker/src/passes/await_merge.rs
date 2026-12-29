@@ -1928,13 +1928,12 @@ async fn evaluate(
     // (`local_run::merge_rule`).
     let mut writers = Vec::new();
     let mut lacks = view.require_human && !person_key(&view);
-    let mut held = false;
     let ci_passed = quarantined.is_some() || view.ci.as_ref().is_some_and(|c| c.passed > 0);
     if decision.action == Action::Merge {
         let (said, why) = a_machines_work(state, github, msg, (by_app, ci_passed)).await?;
         writers = said.writers;
         if let Some(line) = said.waits {
-            (lacks, held) = (true, true);
+            lacks = true;
             decision.action = Action::WaitForPeople;
             decision.state = STATE_WAITING_APPROVAL;
             let lines = why.into_iter().chain([line]);
@@ -2001,7 +2000,7 @@ async fn evaluate(
                 && (!view.approvals.approved_by.is_empty()
                     || !view.approvals.cant_write.is_empty()
                     || !view.approvals.dismissed.is_empty());
-            if watched || held || person_gap || view.blocked.is_some() {
+            if watched || person_gap || view.blocked.is_some() {
                 publish_status(state, github, msg, record, &status).await;
             }
             Ok(Next::Recheck)
