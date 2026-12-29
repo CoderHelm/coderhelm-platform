@@ -239,8 +239,8 @@ pub(crate) fn quick_checks_note(covered: usize, branch: usize) -> String {
 /// The name an owed `run_checks` call carries in [`ImplementResult::owed`].
 pub const OWED_CHECKS: &str = "run_checks (the repository's checks)";
 /// Told to a step whose round had a fix that is no longer on its branch.
-const FIX_GONE: &str = "\n\n## The fix is gone\nThe branch with the fix an earlier step made was \
-     deleted. This branch has none of it, whatever is said above: make the fix again.";
+const FIX_GONE: &str = "\n\n## The fix is gone\nThe fix an earlier step made is not on this \
+     branch any more, whatever is said above: make it again.";
 const OWED_START: &str = "\n\n## Owed from the step before\n";
 
 /// A continuing round's instructions with the checks its last step was too
@@ -1121,12 +1121,12 @@ pub async fn run(
         }
         _ => None,
     };
-    // Checks alone are for a fix that is there: a branch that was deleted is
-    // made again at the pull request's head, with nothing on it to check, and
-    // the round has to make its fix again. A read that failed says nothing:
-    // the checks run, and what the round changes is read again after them.
+    // A held fix has to be there: a branch that was deleted is made again at
+    // the pull request's head, with nothing on it to check, and the round has
+    // to make its fix again. A read that failed says nothing: the step goes
+    // on, and what the round changes is read again after it.
     let mut lost = "";
-    if let Some(held) = ci_fix.as_mut().filter(|h| h.recheck.is_some()) {
+    if let Some(held) = ci_fix.as_mut().filter(|h| h.has_fix()) {
         let from = common::run_round::pr_branch_of(branch).unwrap_or(branch);
         let changes = github
             .get_diff(&msg.repo_owner, &msg.repo_name, from, branch)
@@ -1139,6 +1139,15 @@ pub async fn run(
             *held = std::mem::take(held).gone();
             super::held_fix::save(state, &msg.team_id, run_id.unwrap_or(""), held).await;
             lost = FIX_GONE;
+        } else if held.waiting.as_ref().is_some_and(|w| w.head.is_empty()) {
+            let head = github
+                .get_ref(&msg.repo_owner, &msg.repo_name, branch)
+                .await
+                .unwrap_or_default();
+            let rid = run_id.unwrap_or("");
+            if held.is_on(&head, &crate::clients::sandbox::source_key(rid, &head)) {
+                super::held_fix::save(state, &msg.team_id, rid, held).await;
+            }
         }
     }
     if let Some(held) = &ci_fix {

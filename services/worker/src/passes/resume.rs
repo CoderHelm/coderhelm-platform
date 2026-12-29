@@ -3596,7 +3596,9 @@ pub async fn run(
         // A round that didn't finish on this same head left its work on
         // the WIP branch: this round goes on from it instead of resetting
         // that branch to the head and doing the work again.
-        let carried = super::round::carried(&github, &repo_owner, &repo_name, &branch).await;
+        // Not known is no answer: beginning without it would forget the held
+        // fix and reset its branch, so this waits for GitHub first.
+        let carried = super::round::carried(&github, &repo_owner, &repo_name, &branch).await?;
         // What CI reported and what held an earlier fix (`held_fix`): the
         // push gate and the round's next steps read it.
         let held = super::held_fix::load(state, &msg.team_id, &msg.run_id)
@@ -3725,7 +3727,10 @@ pub async fn run(
             // that changed nothing had it cleaned up when it landed, and the
             // next one used to write to a branch that no longer existed
             // (every write a 404, then "its changes couldn't be read").
-            let ran = match super::round::open_wip(&round_pr, &ci_round.wip_branch).await {
+            let opened = super::round::open_wip(&round_pr, &ci_round.wip_branch).await;
+            // A branch that only couldn't be opened stays, with its work.
+            let unopened = opened.is_err();
+            let ran = match opened {
                 Ok(wip) => {
                     ci_round.wip_branch = wip;
                     // Where its WIP branch stands before this step: a step
@@ -3968,7 +3973,7 @@ pub async fn run(
                             &mut result.evidence,
                         )
                         .await;
-                        if matches!(red, Red::RunAgain | Red::Unread) {
+                        if matches!(red, Red::RunAgain | Red::Unread | Red::Gone) {
                             ci_round.feedback = super::held_fix::held_first(
                                 &ci_round.feedback,
                                 &super::held_fix::load(state, &msg.team_id, &msg.run_id).await,
@@ -3985,13 +3990,26 @@ pub async fn run(
                             )
                             .await;
                             mark_events_processed(state, &msg.run_id, &events).await;
+                            if waits_to_read(
+                                state,
+                                &msg,
+                                (&ticket_msg, &usage),
+                                &pr_ref,
+                                &ci_round,
+                                &files,
+                                (created_at, &start),
+                            )
+                            .await?
+                            {
+                                return Ok(());
+                            }
                             park_round(
                                 state,
                                 &msg,
                                 (&ticket_msg, &usage),
                                 &pr_ref,
                                 &ci_round,
-                                red == Red::Unread,
+                                red != Red::RunAgain,
                                 created_at,
                                 &start,
                             )
@@ -4559,7 +4577,8 @@ pub async fn run(
                 // wouldn't give back, a refused push, GitHub busy) keeps the
                 // WIP branch and the round's starting point for the next try
                 // (`round::keeps_work`): deleting it threw the work away.
-                let clean = fault_plan.clean || next != super::round::AfterFault::RetryClean;
+                let clean =
+                    !unopened && (fault_plan.clean || next != super::round::AfterFault::RetryClean);
                 if clean {
                     super::round::drop_wip(&round_pr, &ci_round.wip_branch).await;
                 }
@@ -5303,7 +5322,7 @@ pub async fn run(
             // the WIP branch: this one goes on from it (`run_fix_round` reads
             // it as a continuing round), never from a reset one.
             fix_round.wip_branch =
-                super::round::carried(&github, &repo_owner, &repo_name, &branch).await;
+                super::round::carried(&github, &repo_owner, &repo_name, &branch).await?;
             let mut ctx = FixContext {
                 ticket_msg,
                 provider,
@@ -5829,10 +5848,35 @@ enum Red {
     RunAgain,
     /// An earlier step's red the checks gave twice: it stands.
     Stands,
-    /// GitHub didn't say what the round changes, or there is no fix where one
-    /// was held. Nothing is pushed or ended on that: the round's next step
-    /// goes on.
+    /// GitHub didn't say what the round changes. Nothing is pushed or ended
+    /// on that: the round's next step goes on.
     Unread,
+    /// The checks of a held fix ran, and there is no fix: the round's next
+    /// step makes it.
+    Gone,
+}
+
+/// GitHub didn't say what the round changes (`files`) for a while (its limit,
+/// a 5xx, no answer): the round waits for it as it stands and spends no
+/// attempt. False: it said it, or the wait can't be taken.
+async fn waits_to_read(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    ctx: (&TicketMessage, &TokenUsage),
+    pr: &PrRef<'_>,
+    round: &run_round::Round,
+    files: &Result<Vec<String>, String>,
+    at: (Option<chrono::DateTime<chrono::Utc>>, &std::time::Instant),
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let known = crate::clients::github::outside_for(msg.installation_id);
+    let Some(wait) = files
+        .as_ref()
+        .err()
+        .and_then(|why| super::round::read_wait_of(why, known))
+    else {
+        return Ok(false);
+    };
+    wait_round_for_github(state, msg, ctx, pr, round, wait, at).await
 }
 
 /// Gives a step that ran no check the red result its code is held on
@@ -5857,11 +5901,16 @@ async fn keep_red(
         // The checks of a held fix ran, and the round has no fix: nothing was
         // done, and the next step makes it.
         super::held_fix::save(state, &msg.team_id, &msg.run_id, &held.gone()).await;
-        return Red::Unread;
+        return Red::Gone;
     }
     if let Err(e) = files {
         warn!(run_id = msg.run_id, error = %e, "Could not read what the round changes; it is read again");
-        let held = held.read_again(&evidence.notes);
+        let held = held.read_again(super::held_fix::Waiting {
+            head: super::round::branch_head(gh.github, gh.owner, gh.repo, wip).await,
+            sandbox: evidence.sandbox.clone(),
+            checks: evidence.checks.clone(),
+            notes: evidence.notes.clone(),
+        });
         super::held_fix::save(state, &msg.team_id, &msg.run_id, &held).await;
         return Red::Unread;
     }
@@ -6352,8 +6401,32 @@ async fn run_fix_round(
                 Ok(Vec::new())
             };
             let red = keep_red(state, msg, &gh, &round.wip_branch, &files, &mut r.evidence).await;
-            if red == Red::Unread && !round.may_continue() {
-                let why = super::held_fix::UNREAD.to_string();
+            let goes_on = matches!(red, Red::RunAgain | Red::Unread | Red::Gone);
+            if goes_on {
+                round.feedback = super::held_fix::held_first(
+                    &round.feedback,
+                    &super::held_fix::load(state, &msg.team_id, &msg.run_id).await,
+                );
+            }
+            if waits_to_read(
+                state,
+                msg,
+                (&ctx.ticket_msg, &ctx.usage),
+                pr,
+                &round,
+                &files,
+                (created_at, start),
+            )
+            .await?
+            {
+                return Ok(RoundEnd::Parked);
+            }
+            if matches!(red, Red::Unread | Red::Gone) && !round.may_continue() {
+                let why = match red {
+                    Red::Gone => super::held_fix::GONE,
+                    _ => super::held_fix::UNREAD,
+                }
+                .to_string();
                 super::round::clear(state, &msg.team_id, &msg.run_id).await;
                 super::round::hold(state, &msg.team_id, &msg.run_id, &round, &why).await;
                 return Ok(RoundEnd::Held {
@@ -6361,18 +6434,14 @@ async fn run_fix_round(
                     wip: round.wip_branch.clone(),
                 });
             }
-            if matches!(red, Red::RunAgain | Red::Unread) {
-                round.feedback = super::held_fix::held_first(
-                    &round.feedback,
-                    &super::held_fix::load(state, &msg.team_id, &msg.run_id).await,
-                );
+            if goes_on {
                 return park_round(
                     state,
                     msg,
                     (&ctx.ticket_msg, &ctx.usage),
                     pr,
                     &round,
-                    red == Red::Unread,
+                    red != Red::RunAgain,
                     created_at,
                     start,
                 )
@@ -13260,7 +13329,7 @@ async fn resume_multi_repo(
                             // A round that didn't finish on this head left its
                             // work on its WIP branch: this one goes on from it.
                             let carried =
-                                super::round::carried(&github, owner, repo, &p.branch).await;
+                                super::round::carried(&github, owner, repo, &p.branch).await?;
                             let checks =
                                 super::push_checks::failing_keys(&[], &red.logs, &red.checks);
                             let held = super::held_fix::load(state, &msg.team_id, &msg.run_id)

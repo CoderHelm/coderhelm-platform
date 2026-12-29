@@ -98,6 +98,8 @@ pub(crate) struct GreenNote {
 
 /// Why a round's fix waits when GitHub didn't say what it changes.
 pub(crate) const UNREAD: &str = "GitHub didn't answer what the fix changes";
+/// Why a round that had a fix has none to push.
+pub(crate) const GONE: &str = "the fix is gone from its branch";
 
 /// The most lines of [`HeldFix::learned`] kept: the newest.
 const MAX_LEARNED: usize = 8;
@@ -217,13 +219,54 @@ impl HeldFix {
     }
 
     /// What the round changes couldn't be read, so the push gate couldn't
-    /// decide: the next step runs the checks and goes to it again.
-    pub fn read_again(mut self, notes: &str) -> Self {
-        if self.why.is_empty() {
+    /// decide on the step's `result`: it is kept, and the next step goes to
+    /// the gate with it. A red one holds the fix as any other.
+    pub fn read_again(mut self, mut result: Waiting) -> Self {
+        let sandbox = &mut result.sandbox;
+        let again = std::mem::take(&mut sandbox.again);
+        sandbox.kept = false;
+        let (said, _) = super::push_checks::red_said(sandbox, "");
+        let green = said.is_empty() && !sandbox.ran.is_empty() && sandbox.failure.is_none();
+        if again {
+            self.again_head = result.head.clone();
+        }
+        if !said.is_empty() {
+            self.why = said;
+            self.red_on = Some(result.clone());
+        } else if self.why.is_empty() {
             self.why = UNREAD.into();
         }
-        self.recheck.get_or_insert_with(|| notes.to_string());
+        if green {
+            self.red_on = None;
+        }
+        self.waiting = Some(result);
+        self.checks_owed = false;
+        self.recheck = None;
         self
+    }
+
+    /// The branch's head, for a result kept while GitHub didn't say it
+    /// ([`HeldFix::read_again`]): the one its checks ran on (`source`,
+    /// `sandbox::source_key`). Whether it was missing and is this one.
+    pub fn is_on(&mut self, head: &str, source: &str) -> bool {
+        let mut named = false;
+        for kept in [&mut self.waiting, &mut self.red_on].into_iter().flatten() {
+            if kept.head.is_empty() && !head.is_empty() && kept.sandbox.on == source {
+                kept.head = head.to_string();
+                named = true;
+            }
+        }
+        named
+    }
+
+    /// A fix is held on the round's branch, by what the last steps kept.
+    /// (`why` alone may be the words of one whose work went before.)
+    pub fn has_fix(&self) -> bool {
+        self.recheck.is_some()
+            || self.waiting.is_some()
+            || self.red_on.is_some()
+            || self.same > 0
+            || !self.failures.is_empty()
     }
 
     /// The branch holds no fix any more: nothing is held, and what the rounds
@@ -457,6 +500,11 @@ pub(crate) fn held_first(feedback: &str, held: &HeldFix) -> String {
 
 /// What a person reads of a round that ends with its fix held.
 pub(crate) fn needed(why: &str, wip: &str) -> String {
+    if why == GONE {
+        return format!(
+            "CoderHelm made a fix and did not push it, and {GONE} `{wip}`. Retry makes it again."
+        );
+    }
     format!(
         "CoderHelm made a fix and did not push it: {}. The fix is kept on the branch `{wip}`, and \
          CoderHelm's next round on this pull request goes on from it.",

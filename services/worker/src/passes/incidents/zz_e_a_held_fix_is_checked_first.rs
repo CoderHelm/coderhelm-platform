@@ -206,6 +206,12 @@ fn ended_held(r: &Shop) -> (Value, Round) {
 /// ending left on the record, the update the gateway makes on it, and the
 /// message it sends (`resume_round` there).
 async fn retry(r: &mut Shop) {
+    press_retry(r).await;
+    r.go_on(4).await;
+}
+
+/// The same, to the end of the first step.
+async fn press_retry(r: &mut Shop) {
     let (mut row, round) = ended_held(r);
     for (k, v) in [
         ("ci_end", json!("fix_held")),
@@ -246,7 +252,29 @@ async fn retry(r: &mut Shop) {
         panic!("Retry sends no resume");
     };
     r.resume(sent).await;
-    r.go_on(4).await;
+}
+
+/// The run's held fix, as its record has it.
+fn held_of(r: &Shop) -> Value {
+    let row = r.aws.store.rows("runs").remove(0);
+    let held = row[crate::passes::held_fix::FIELD].as_str().unwrap_or("{}");
+    serde_json::from_str(held).unwrap()
+}
+
+/// The held fix keeps its last result, to be compared, or with its checks
+/// still `owed`.
+fn still_waits(r: &Shop, owed: bool) {
+    let (mut row, mut held) = (ended_held(r).0, held_of(r));
+    assert!(!held["red_on"].is_null(), "{held}");
+    held["waiting"] = held["red_on"].clone();
+    held["checks_owed"] = json!(owed);
+    row[crate::passes::held_fix::FIELD] = json!(held.to_string());
+    r.keep_row(&row);
+}
+
+/// GitHub refuses each read of a path that ends so.
+fn refused(path: String) -> Option<&'static str> {
+    Some(Box::leak(path.into_boxed_str()))
 }
 
 fn is_pushed_unasked(r: &Shop) {
@@ -403,35 +431,68 @@ fn retry_checks_a_held_fix_again() {
 }
 
 /// Its branch was deleted meanwhile: there is nothing to check. The coding
-/// model makes the fix again, and the run never ends as if it were done.
+/// model makes the fix again, and the run never ends as if it were done. So
+/// too when the last result was kept to be compared.
 #[test]
 fn retry_with_the_fix_gone_makes_it_again() {
-    deep(|| async {
-        let red = Arc::new(AtomicBool::new(false));
-        let mut r = shop_with(false, red.clone()).await;
-        writes_it_once(&r, &red, false);
-        looks(&mut r).await;
-        not_on_the_pull_request(&r);
-        let wip = run_round::wip_branch(BRANCH);
-        let at = format!("{REPO}/git/refs/heads/{wip}");
-        r.git.lock().unwrap().answer("DELETE", &at, b"");
-        assert!(r.git.lock().unwrap().read(&wip, CART).is_none());
-        red.store(false, Ordering::SeqCst);
-        writes_it(&r);
-        retry(&mut r).await;
-        let (asked, pushed) = before_the_push(&r);
-        assert!(!asked.is_empty(), "nobody was asked\n{}", r.story());
-        assert!(asked[0].contains("The fix is gone"), "{}", asked[0]);
-        assert!(pushed, "the fix never landed\n{}", r.story());
-        let on = r.git.lock().unwrap().read(BRANCH, CART);
-        assert_eq!(on.as_deref(), Some(FIX));
-        let row = r.aws.store.rows("runs").remove(0);
-        assert_ne!(row["status"], "completed", "{}", r.story());
-    });
+    for waits in [false, true] {
+        deep(move || async move {
+            let red = Arc::new(AtomicBool::new(false));
+            let mut r = shop_with(false, red.clone()).await;
+            writes_it_once(&r, &red, false);
+            looks(&mut r).await;
+            not_on_the_pull_request(&r);
+            if waits {
+                still_waits(&r, false);
+            }
+            let wip = run_round::wip_branch(BRANCH);
+            let at = format!("{REPO}/git/refs/heads/{wip}");
+            r.git.lock().unwrap().answer("DELETE", &at, b"");
+            assert!(r.git.lock().unwrap().read(&wip, CART).is_none());
+            red.store(false, Ordering::SeqCst);
+            writes_it(&r);
+            retry(&mut r).await;
+            let (asked, pushed) = before_the_push(&r);
+            assert!(!asked.is_empty(), "nobody was asked\n{}", r.story());
+            assert!(asked[0].contains("The fix is gone"), "{}", asked[0]);
+            assert!(pushed, "the fix never landed\n{}", r.story());
+            let on = r.git.lock().unwrap().read(BRANCH, CART);
+            assert_eq!(on.as_deref(), Some(FIX));
+            let row = r.aws.store.rows("runs").remove(0);
+            assert_ne!(row["status"], "completed", "{}", r.story());
+        });
+    }
 }
 
-/// GitHub didn't say once what the round changes: that is never "nothing",
-/// so a red fix stays off the pull request, and a green one still lands.
+/// GitHub refuses to compare the round's branch every time: what it changes
+/// is read from the two trees, as the landing reads it. A green fix lands, a
+/// red one stays held.
+#[test]
+fn a_compare_github_refuses_holds_no_green_fix() {
+    for still_red in [true, false] {
+        deep(move || async move {
+            let red = Arc::new(AtomicBool::new(false));
+            let mut r = shop_with(false, red.clone()).await;
+            writes_it_once(&r, &red, false);
+            looks(&mut r).await;
+            not_on_the_pull_request(&r);
+            red.store(still_red, Ordering::SeqCst);
+            let (_, round) = ended_held(&r);
+            let read = format!("/compare/{}...{}", round.base_sha, round.wip_branch);
+            r.git.lock().unwrap().refuses = refused(read);
+            retry(&mut r).await;
+            if still_red {
+                not_on_the_pull_request(&r);
+            } else {
+                is_pushed_unasked(&r);
+            }
+        });
+    }
+}
+
+/// GitHub didn't say at all what the round changes: that is never "nothing".
+/// The result is kept and nothing goes out; read again, a green fix lands
+/// without its checks run anew, and a red one stays held.
 #[test]
 fn a_failed_read_lets_no_red_fix_out() {
     for still_red in [true, false] {
@@ -443,18 +504,67 @@ fn a_failed_read_lets_no_red_fix_out() {
             not_on_the_pull_request(&r);
             red.store(still_red, Ordering::SeqCst);
             let (_, round) = ended_held(&r);
-            let read = format!("/compare/{}...{}", round.base_sha, round.wip_branch);
-            r.git.lock().unwrap().refuses_once = Some(Box::leak(read.into_boxed_str()));
-            retry(&mut r).await;
-            let left = r.git.lock().unwrap().refuses_once;
-            assert!(left.is_none(), "nothing read it\n{}", r.story());
+            {
+                let mut git = r.git.lock().unwrap();
+                let read = format!("/compare/{}...{}", round.base_sha, round.wip_branch);
+                git.refuses = refused(read);
+                let tree = format!("/git/trees/{}?recursive=1", round.base_sha);
+                git.refuses_once = refused(tree);
+            }
+            press_retry(&mut r).await;
+            not_on_the_pull_request(&r);
+            let held = held_of(&r);
+            assert!(!held["waiting"].is_null(), "{held}\n{}", r.story());
+            assert_eq!(held["red_on"].is_null(), !still_red, "{held}");
+            let ran = r.aws.store.builds().len();
+            r.go_on(4).await;
             if still_red {
                 not_on_the_pull_request(&r);
             } else {
                 is_pushed_unasked(&r);
+                assert_eq!(r.aws.store.builds().len(), ran, "its checks ran anew");
             }
         });
     }
+}
+
+/// A round that begins on red CI asks first whether an earlier one left its
+/// fix. A read that failed is no "no": the fix and its branch stay.
+#[test]
+fn a_failed_read_throws_no_kept_fix_away() {
+    deep(|| async {
+        let r = shop(true, false).await;
+        let wip = run_round::wip_branch(BRANCH);
+        let was = held_of(&r);
+        let read = format!("/compare/{BRANCH}...{wip}");
+        r.git.lock().unwrap().refuses_once = refused(read);
+        r.time_passes();
+        r.resume(r.look()).await;
+        let left = r.git.lock().unwrap().refuses_once;
+        assert!(left.is_none(), "nothing read it\n{}", r.story());
+        let on = r.git.lock().unwrap().read(&wip, CART);
+        assert_eq!(on.as_deref(), Some(FIX), "{}", r.story());
+        let held = held_of(&r);
+        assert_eq!(
+            (&held["why"], &held["failures"]),
+            (&was["why"], &was["failures"])
+        );
+    });
+}
+
+/// The same when the branch is known and only can't be opened.
+#[test]
+fn a_branch_that_cant_be_opened_stays() {
+    deep(|| async {
+        let r = shop(true, false).await;
+        let wip = run_round::wip_branch(BRANCH);
+        r.git.lock().unwrap().refuses = refused(format!("/git/ref/heads/{wip}"));
+        r.time_passes();
+        r.resume(r.look()).await;
+        let on = r.git.lock().unwrap().read(&wip, CART);
+        assert_eq!(on.as_deref(), Some(FIX), "{}", r.story());
+        not_on_the_pull_request(&r);
+    });
 }
 
 /// The checks that had no time left run in a step of their own, and there
@@ -467,18 +577,19 @@ fn checks_still_owed_are_run_anew() {
         writes_it_once(&r, &red, false);
         looks(&mut r).await;
         not_on_the_pull_request(&r);
-        let (mut row, _) = ended_held(&r);
-        let field = crate::passes::held_fix::FIELD;
-        let mut held: Value = serde_json::from_str(row[field].as_str().unwrap()).unwrap();
-        assert!(!held["red_on"].is_null(), "{held}");
-        held["waiting"] = held["red_on"].clone();
-        held["checks_owed"] = json!(true);
-        row[field] = json!(held.to_string());
-        r.keep_row(&row);
+        still_waits(&r, true);
         red.store(false, Ordering::SeqCst);
         retry(&mut r).await;
         is_pushed_unasked(&r);
     });
+}
+
+/// `fix`, its result kept with no head read.
+fn on_no_head(fix: &HeldFix) -> HeldFix {
+    let mut result = fix.red_on.clone().unwrap();
+    result.head = String::new();
+    result.sandbox.on = "src-abc".into();
+    fix.clone().read_again(result)
 }
 
 /// The second run had no time: the step that owes it runs it anew. One that
@@ -527,6 +638,15 @@ fn a_second_run_that_gave_nothing_hides_no_red() {
     assert!(line.starts_with("Unverified: "), "{line}");
     assert!(line.contains("`npm test` failed"), "{line}");
     assert!(!line.contains("first run"), "{line}");
+    // A result kept while GitHub didn't even say the branch's head is that of
+    // the code its checks ran on, and of no other.
+    let mut unread = on_no_head(&fix);
+    assert!(unread.waiting.is_some() && unread.red_on.is_some());
+    assert!(!unread.is_on("def", "src-def"));
+    assert!(unread.is_on("abc", "src-abc"));
+    assert_eq!(unread.red_on.as_ref().unwrap().head, "abc");
+    use crate::passes::held_fix::{needed, GONE};
+    assert!(!needed(GONE, "wip").contains("is kept"));
     // An earlier version kept only the words.
     let old = HeldFix {
         red_on: None,
