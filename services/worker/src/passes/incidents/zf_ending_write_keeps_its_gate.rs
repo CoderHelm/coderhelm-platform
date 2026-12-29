@@ -27,7 +27,7 @@ use super::fixture::fn_src;
 use crate::models::UsageDelta;
 use crate::passes::resume::{self, EndRefused};
 use common::handback::{HandBack, HumanOnly};
-use common::run_ending::{self, PLAN_GATE};
+use common::run_ending::{self, DONE_GATE, PLAN_GATE};
 use common::run_status as st;
 
 const TEAM: &str = "TEAM#acme";
@@ -80,7 +80,7 @@ fn the_ending_of_a_finished_fix_round_is_a_request_dynamo_takes() {
         .get_condition_expression()
         .clone()
         .unwrap_or_default();
-    assert_eq!(cond, format!("({}) AND {PLAN_GATE}", st::not_ended("#s")));
+    assert_eq!(cond, format!("({}) AND {DONE_GATE}", st::not_ended("#s")));
     let names = update
         .request()
         .get_expression_attribute_names()

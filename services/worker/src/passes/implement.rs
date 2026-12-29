@@ -1010,14 +1010,22 @@ pub async fn run(
             &msg.repo_name
         )
     );
-    // Seeded from the checklist as saved: a plan check's result (or an
-    // earlier round's ticks) stays, and this round only adds its own.
-    let saved_tasks = super::read_s3_text(state, &tasks_key).await;
+    // The checklist as saved, whole: a plan check's result and the plan's
+    // other repositories stay, and this round only ticks its own tasks.
+    // A list that can't be read is left alone: nothing is ticked.
+    let saved_tasks = match super::read_saved(state, &tasks_key).await {
+        Ok(saved) => saved
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| plan.tasks.clone()),
+        Err(()) => String::new(),
+    };
     let task_tracker = TaskTracker::new(
         &state.s3,
         &state.config.bucket_name,
         &tasks_key,
-        &carry_ticks(&plan.tasks, saved_tasks.as_deref()),
+        &saved_tasks,
+        &format!("{}/{}", msg.repo_owner, msg.repo_name),
+        &plan.tasks,
     );
     // Knowledge bases the team attached to the coder.
     let knowledge = super::knowledge::KnowledgeTools::load(
@@ -2358,39 +2366,6 @@ fn all_tools() -> Vec<ToolDefinition> {
     ]
 }
 
-/// The plan's checklist with the ticks the saved one already has. A task
-/// line whose text (after its box) matches a checked line of the saved
-/// checklist is checked; nothing is unchecked. A saved checklist from
-/// another plan shares no lines and changes nothing.
-pub(crate) fn carry_ticks(plan_tasks: &str, saved: Option<&str>) -> String {
-    let Some(saved) = saved.filter(|s| !s.trim().is_empty()) else {
-        return plan_tasks.to_string();
-    };
-    let checked: HashSet<&str> = saved.lines().filter_map(checked_text).collect();
-    if checked.is_empty() {
-        return plan_tasks.to_string();
-    }
-    plan_tasks
-        .lines()
-        .map(|line| match unchecked_text(line) {
-            Some(text) if checked.contains(text) => line.replacen("- [ ]", "- [x]", 1),
-            _ => line.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn checked_text(line: &str) -> Option<&str> {
-    let l = line.trim_start();
-    l.strip_prefix("- [x]")
-        .or_else(|| l.strip_prefix("- [X]"))
-        .map(str::trim)
-}
-
-fn unchecked_text(line: &str) -> Option<&str> {
-    line.trim_start().strip_prefix("- [ ]").map(str::trim)
-}
-
 /// The checklist with every unchecked task that names one of `paths`
 /// checked, or `None` when nothing changes. Add only: a checked task is
 /// never unchecked here (only the plan check, `save_checked_tasks`, may).
@@ -2422,16 +2397,29 @@ struct TaskTracker {
     s3: aws_sdk_s3::Client,
     bucket: String,
     key: String,
+    /// The whole saved checklist.
     tasks_md: std::sync::Mutex<String>,
+    /// The round's repository and the tasks it was given.
+    repo: String,
+    round: String,
 }
 
 impl TaskTracker {
-    fn new(s3: &aws_sdk_s3::Client, bucket: &str, key: &str, tasks_md: &str) -> Self {
+    fn new(
+        s3: &aws_sdk_s3::Client,
+        bucket: &str,
+        key: &str,
+        tasks_md: &str,
+        repo: &str,
+        round: &str,
+    ) -> Self {
         Self {
             s3: s3.clone(),
             bucket: bucket.to_string(),
             key: key.to_string(),
             tasks_md: std::sync::Mutex::new(tasks_md.to_string()),
+            repo: repo.to_string(),
+            round: round.to_string(),
         }
     }
 
@@ -2439,7 +2427,8 @@ impl TaskTracker {
     async fn mark_files_done(&self, paths: &[&str]) {
         let updated = {
             let mut md = self.tasks_md.lock().unwrap();
-            let Some(new_md) = tick_files(&md, paths) else {
+            let ticked = super::plan_whole::tick_round(&md, &self.repo, &self.round, paths);
+            let Some(new_md) = ticked else {
                 return;
             };
             *md = new_md.clone();

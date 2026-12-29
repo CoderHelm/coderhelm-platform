@@ -407,7 +407,7 @@ async fn a_500_while_building_the_revert_is_tried_again_and_the_revert_opens() {
     // Still failing that way, the outcome is a retry on the next look.
     let health = include_str!("../health_check.rs");
     assert!(health.contains("matches!(outcome, super::deploy_revert::Outcome::Retry(_))"));
-    assert!(health.contains("if again && revert_looks_again(now, merged_at)"));
+    assert!(health.contains("if revert_looks_again(now, merged_at) {"));
     assert!(crate::passes::health_check::revert_looks_again(
         T0 as i64 + 60,
         T0 as i64
