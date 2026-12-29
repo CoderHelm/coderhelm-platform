@@ -2799,6 +2799,9 @@ pub(crate) enum BaseMerge {
         author: String,
         rules: common::own_push::PushRules,
     },
+    /// Others work from the branch, so CoderHelm doesn't update it: the
+    /// whole sentence of why, and who does.
+    Shared(String),
 }
 
 /// How the base may come into a pull request's branch.
@@ -2879,6 +2882,10 @@ pub(crate) fn base_merge_line(base: &str, outcome: &BaseMerge) -> (Mark, String)
             Mark::Blocked,
             common::own_push::author_merges_line(base, author, files, rules),
         ),
+        BaseMerge::Shared(why) => (
+            Mark::Blocked,
+            format!("{why}; the review of that commit starts auto-merge again"),
+        ),
         BaseMerge::CannotPush => (
             Mark::Blocked,
             format!(
@@ -2916,7 +2923,18 @@ async fn keep_current(
         );
         return Ok(Next::Stop);
     }
-    if need == BaseNeed::Conflict
+    let shared = match super::shared_branch::of_pull(state, github, &msg.team_id, pr).await {
+        Ok(()) => None,
+        Err(e) => match e.downcast::<super::shared_branch::SharedBranch>() {
+            Ok(s) => Some(BaseMerge::Shared(s.for_a_person(base))),
+            Err(e) => {
+                release_base_update(state, msg).await;
+                return Err(e);
+            }
+        },
+    };
+    if shared.is_none()
+        && need == BaseNeed::Conflict
         && msg.self_authored
         && claim_conflict_round(state, msg).await
         && super::resume::start_conflict_round(
@@ -2946,8 +2964,14 @@ async fn keep_current(
         publish_status(state, github, msg, record, &body).await;
         return Ok(Next::Stop);
     }
-    let how = read_base_how(github, msg, pr).await;
-    let outcome = match bring_base_in(state, github, msg, pr, &how).await {
+    let brought = match shared {
+        Some(s) => Ok(s),
+        None => {
+            let how = read_base_how(github, msg, pr).await;
+            bring_base_in(state, github, msg, pr, &how).await
+        }
+    };
+    let outcome = match brought {
         Ok(o) => o,
         Err(e) => {
             release_base_update(state, msg).await;
@@ -3001,7 +3025,10 @@ async fn keep_current(
             )
             .await;
         }
-        BaseMerge::Unresolved { .. } | BaseMerge::CannotPush | BaseMerge::AuthorMerges { .. } => {
+        BaseMerge::Unresolved { .. }
+        | BaseMerge::CannotPush
+        | BaseMerge::Shared(_)
+        | BaseMerge::AuthorMerges { .. } => {
             set_state(state, msg, common::merge_gate::STATE_CONFLICT, &line.1).await;
             publish_status(state, github, msg, record, &body).await;
             tell_team(state, msg, pr, TeamNotice::Conflict, &line.1).await;

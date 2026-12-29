@@ -1212,6 +1212,7 @@ pub async fn merge_base_clean(
     github: &GitHubClient,
     branch: &str,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    super::shared_branch::check_for(state, github, msg, branch).await?;
     let merge_message = merge_commit_message(state, msg, branch).await;
     github
         .merge_branch(
@@ -1261,6 +1262,9 @@ pub async fn resolve_conflicts(
         Overlap::Settled(s) => s.base_sha,
         _ => &msg.base_branch,
     };
+    if matches!(how, Overlap::Settled(_)) {
+        super::shared_branch::check_for(state, github, msg, branch).await?;
+    }
     // Try to merge main into the feature branch
     if !matches!(how, Overlap::Settled(_)) && merge_base_clean(state, msg, github, branch).await? {
         info!(branch, "Branch is up-to-date with base (no conflicts)");
@@ -1658,6 +1662,8 @@ pub async fn resolve_conflicts(
         }
     }
 
+    // Minutes may have passed since it was asked.
+    super::shared_branch::check_for(state, github, msg, branch).await?;
     if resolved.is_empty() && !conflicting.is_empty() {
         warn!(
             branch,

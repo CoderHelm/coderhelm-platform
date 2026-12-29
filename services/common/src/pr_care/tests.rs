@@ -99,6 +99,15 @@ fn nothing_written_in_a_pull_request_widens_what_is_allowed() {
 #[test]
 fn a_branch_coderhelm_may_not_push_to_is_refused() {
     assert_eq!(eligible(&pr(), false, None).unwrap().head, "delivery-date");
+    for shared in ["develop", "staging", "release/1.4", "v1.x"] {
+        let mut x = pr();
+        x["head"]["ref"] = json!(shared);
+        let no = eligible(&x, false, None).unwrap_err();
+        assert_eq!(no, Refusal::SharedBranch(shared.into()));
+        assert!(no
+            .say()
+            .contains("Open the pull request from its own branch"));
+    }
     let with = |p: &str, v: Value| {
         let mut x = pr();
         *x.pointer_mut(p).unwrap() = v;

@@ -1180,3 +1180,22 @@ fn what_github_says_in_plain_words() {
         assert!(!plain_ref(b), "{b}");
     }
 }
+
+/// A run's work never goes to the repository's default branch, nor anywhere
+/// while GitHub doesn't say which one that is.
+#[test]
+fn the_default_branch_never_takes_a_push() {
+    let mut w = world("give-default");
+    *w.heard.push_to.lock().unwrap() = "trunk".into();
+    w.on_hub(&["branch", "trunk", "main"]);
+    std::fs::write(w.hub.join("HEAD"), "ref: refs/heads/trunk\n").unwrap();
+    let was = w.on_hub(&["rev-parse", "refs/heads/trunk"]);
+    let said = w.give().unwrap_err();
+    assert!(said.why.contains("default branch"), "{}", said.why);
+    assert_eq!(w.on_hub(&["rev-parse", "refs/heads/trunk"]), was);
+    *w.heard.push_to.lock().unwrap() = BRANCH.into();
+    std::fs::write(w.hub.join("HEAD"), "ref: refs/heads/gone\n").unwrap();
+    assert!(w.give().is_err());
+    assert_eq!(w.branch(), "");
+    w.still_theirs("1\n2\n3\n4\n5\n6\n7\n8\n");
+}

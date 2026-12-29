@@ -847,6 +847,7 @@ impl Git {
             }
             ("GET", ["branches"]) => Some((200, json!([]))),
             // Merges need the `tests` check, as the repository's rule says.
+            ("GET", ["rules", "branches", name]) if *name != "main" => Some((200, json!([]))),
             ("GET", ["rules", "branches", ..]) if self.queue.is_some() => {
                 Some((200, json!([{"type": "merge_queue", "parameters": {}}])))
             }
@@ -888,6 +889,7 @@ impl Git {
                 let others = self.others.values().map(|(pr, _)| pr);
                 let list: Vec<&Value> = others
                     .filter(|p| p["base"]["ref"] == into.as_str())
+                    .filter(|p| p["state"] != "closed" || !query.contains("state=open"))
                     .collect();
                 Some((200, json!(list)))
             }

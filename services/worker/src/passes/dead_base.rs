@@ -753,6 +753,13 @@ impl Repo for GhRepo<'_> {
         if !same_repo(pr) || branch.is_empty() {
             return BaseIn::Fork;
         }
+        let (owner, repo) = (self.owner, self.repo);
+        if let Err(e) =
+            super::shared_branch::check(self.state, self.github, self.team_id, owner, repo, branch)
+                .await
+        {
+            return BaseIn::Failed(e.to_string());
+        }
         let message = format!("Merge {base} into {branch}");
         match self
             .github
