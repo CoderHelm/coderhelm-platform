@@ -1987,7 +1987,7 @@ mod tests {
         assert_eq!(kept(json!({"accountType": "atlassian"})), 1);
         assert_eq!(kept(json!({"accountType": "customer"})), 1);
         let own = json!({"accountType": "atlassian"});
-        assert!(persons_edit(&own, "Coderhelm for Jira", "Make it red").is_empty());
+        assert!(persons_edit(&own, "CoderHelm for Jira", "Make it red").is_empty());
     }
 
     #[test]
