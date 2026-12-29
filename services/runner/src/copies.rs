@@ -917,6 +917,7 @@ mod tests {
         git::add_worktree(&clone, &other, "coderhelm/run_2", &base).unwrap();
         assert!(crate::project::remove_worktree_of(&clone, &wt));
         drop_clone("larkspur/checkout");
+        assert!(clone.exists(), "the other copy needs it");
         std::fs::write(other.join("mine.txt"), "x\n").unwrap();
         assert!(git::commit_all(&other, "work").unwrap());
         assert!(crate::project::remove_worktree_of(&clone, &other));

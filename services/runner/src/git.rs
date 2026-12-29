@@ -796,7 +796,7 @@ mod tests {
         let from = Instant::now();
         let most = Duration::from_millis(300);
         let hung = each_within(most, || run(sh("sleep 60 & sleep 60")));
-        assert_eq!(hung.unwrap_err().class, "stalled");
+        assert!(matches!(&hung, Err(e) if e.class == "stalled"), "{hung:?}");
         assert!(from.elapsed() < Duration::from_secs(30));
         let said = each_within(Duration::from_secs(60), || run(sh("yes | head -c 300000")));
         assert_eq!(said.unwrap().stdout.len(), 300_000);

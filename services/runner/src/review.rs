@@ -704,7 +704,7 @@ mod tests {
         std::fs::write(own.join("index.lock"), "").unwrap();
 
         let asked = home::root().join("asked");
-        let claude = home::root().join("claude");
+        let claude = home::root().join("claude-that-says-so");
         let does = format!("#!/bin/sh\ntouch '{}'\n", asked.display());
         std::fs::write(&claude, does).unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();

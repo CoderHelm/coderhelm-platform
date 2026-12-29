@@ -519,6 +519,7 @@ mod tests {
 
         assert!(let_go(&copy));
         let kept = dir().join("FERN-12-shop-ui-r1");
+        assert!(kept.is_dir(), "it went with the copy");
         let saved = std::fs::read_to_string(kept.join("button.ts")).unwrap();
         assert_eq!(saved, "round\n");
         assert!(!kept.join(".git").exists());
