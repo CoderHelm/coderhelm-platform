@@ -122,6 +122,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/runner/runs/:run_id/say", "steer::say"),
     ("POST", "/runner/runs/:run_id/cancel", "steer::cancel"),
     ("POST", "/runner/runs/:run_id/retry", "steer::retry"),
+    ("POST", "/runner/runs/:run_id/answer", "steer::answer"),
     ("POST", "/runner/start", "steer::start"),
     ("GET", "/runner/tickets", "tickets::list"),
     ("POST", "/runner/tickets/start", "tickets::start"),
