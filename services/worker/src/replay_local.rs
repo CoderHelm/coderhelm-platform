@@ -8771,7 +8771,7 @@ fn a_message_on_the_pull_request_counts_in_the_clouds_rounds() {
 fn a_message_nobody_coded_yet_is_coded_by_the_next_step() {
     for (by, left) in [("cloud", "implement"), ("local:mbp", "implement_started")] {
         deep(move || async move {
-            let mut r = Replay::new().await;
+            let r = Replay::new().await;
             r.step(r.ticket(None)).await;
             let branch = r.branches().first().cloned().expect("a branch");
             let summary = "src/cart/summary.ts";

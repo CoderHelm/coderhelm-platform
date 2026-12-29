@@ -53,7 +53,7 @@ pub(crate) struct Git {
     pub mail: Option<Box<Git>>,
     /// The commit the default branch starts on: its own id in every
     /// stand-in, as the client keeps what it read by id ([`Git::sha`]).
-    base: String,
+    pub base: String,
     commits: HashMap<String, Commit>,
     trees: HashMap<String, Files>,
     blobs: HashMap<String, Vec<u8>>,
