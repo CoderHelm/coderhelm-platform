@@ -316,9 +316,10 @@ pub(crate) async fn had_in(state: &WorkerState, team: &str, run_id: &str, repo: 
 
 /// The work of a plan's repositories is in its pull requests, `first` among
 /// them. While one of them is still owed nothing is said: its coder has yet to
-/// follow what was written. A message that a repository's coder never had
-/// stays open, as nobody can tell which repository it is about. The run's page
-/// says so for those in `merged`, where no coder worked any more.
+/// follow what was written. A message counts as followed when the coder of
+/// each repository with a pull request had it, as nobody can tell which one it
+/// is about. The run's page names every repository that it didn't reach, and
+/// why; `merged` are those merged before this step.
 pub(crate) async fn followed_in_all(
     state: &WorkerState,
     (team, run_id): (&str, &str),
@@ -329,32 +330,51 @@ pub(crate) async fn followed_in_all(
     if !plan.owed().is_empty() {
         return;
     }
-    let repos: Vec<String> = plan.parts.iter().map(|p| p.repo.clone()).collect();
+    let words = kept(state, team, run_id).await.map_or(Vec::new(), |k| k.0);
+    let with_pull = plan.parts.iter().filter(|p| p.pr > 0);
+    let repos: Vec<String> = with_pull.map(|p| p.repo.clone()).collect();
     if let Err(e) = steer::mark_coded_in_all(db(state), (team, run_id), &repos).await {
         warn!(run_id, error = %e, "Not noted that the run's work follows what was written to it");
     }
     done(state, team, run_id, first).await;
-    let words = kept(state, team, run_id).await.map_or(Vec::new(), |k| k.0);
-    let left: Vec<&Message> = words
-        .iter()
-        .filter(|m| m.unread() && !m.is_own() && !m.by_bot)
-        .collect();
-    for (repo, number) in merged {
-        let there = std::slice::from_ref(repo);
-        if left.iter().any(|m| !m.missed_in(there).is_empty()) {
-            let line = missed(repo, *number);
+    let theirs = |m: &&Message| m.unread() && !m.is_own() && !m.by_bot;
+    let words: Vec<&Message> = words.iter().filter(theirs).collect();
+    for part in &plan.parts {
+        let mut left = words.iter().filter(|m| m.missed_in(&part.repo)).peekable();
+        if left.peek().is_some() {
+            let maybe = left.all(|m| m.had_somewhere());
+            let is = |(r, _): &(String, u64)| r.eq_ignore_ascii_case(&part.repo);
+            let line = missed(part, merged.iter().any(is), maybe);
             crate::passes::add_progress_note(state, team, run_id, &line).await;
         }
     }
 }
 
-/// On the run's page when a message came after `repo`'s pull request was
-/// merged.
-fn missed(repo: &str, number: u64) -> String {
-    format!(
-        "What was written to this run didn't reach a coder in {repo}, because its pull request \
-         #{number} is merged already. If it is about {repo}, make a new ticket for it."
-    )
+/// On the run's page when a message didn't reach a coder in the repository of
+/// `part`. `maybe`: an earlier coder had it, perhaps there.
+fn missed(part: &common::plan_repos::Part, merged: bool, maybe: bool) -> String {
+    let (repo, pr) = (&part.repo, part.pr);
+    let ticket = format!("If it is about {repo}, make a new ticket for it.");
+    let why = if merged {
+        format!("its pull request #{pr} is merged already. {ticket}")
+    } else if pr > 0 {
+        format!(
+            "its pull request #{pr} was open already. If it is about {repo}, ask for it on that \
+             pull request."
+        )
+    } else if part.held == common::plan_repos::LEFT_OUT {
+        format!("nothing of the plan could be built there. {ticket}")
+    } else if !part.no_access.is_empty() {
+        let access = part.no_access.trim().trim_end_matches('.');
+        format!("CoderHelm can't open a pull request there yet. {access}.")
+    } else {
+        "a question about it is still open.".to_string()
+    };
+    let did = match maybe {
+        true => "may not have reached",
+        false => "didn't reach",
+    };
+    format!("What was written to this run {did} a coder in {repo}: {why}")
 }
 
 /// Keeps what a round was asked on the ticket, and the review comments people

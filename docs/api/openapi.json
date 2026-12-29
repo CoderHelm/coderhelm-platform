@@ -5329,6 +5329,13 @@
             },
             "type": "array"
           },
+          "had_unknown": {
+            "description": "An earlier coder had it too, and in which repository isn't known.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
           "id": {
             "description": "Unique within the run, in time order (a ULID).",
             "examples": [

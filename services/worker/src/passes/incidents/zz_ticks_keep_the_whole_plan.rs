@@ -201,6 +201,20 @@ impl Run {
         self.aws.store.put(table, &item);
     }
 
+    /// The team's monthly limit is `max` new tokens, and 5,000 are used.
+    fn limit_is(&self, max: u64) {
+        self.put(
+            "settings",
+            json!({"pk": TEAM, "sk": common::token_limits::SETTINGS_SK,
+                common::token_limits::MAX_NEW_TOKENS: max}),
+        );
+        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        self.put(
+            "analytics",
+            json!({"team_id": TEAM, "period": month, "total_tokens_in": 5000}),
+        );
+    }
+
     fn save(&self, name: &str, text: String) {
         let prefix = crate::passes::openspec_prefix(TEAM, KEY, "fernway", "shop");
         self.aws
@@ -614,18 +628,16 @@ fn a_repository_whose_pull_request_is_merged_is_not_built_again() {
     });
 }
 
+fn wrote(text: &str, route: common::steer::Route) -> common::steer::Message {
+    let from = common::steer::Source::Page;
+    common::steer::Message::new("u1", "Priya Nair", from, text, route)
+}
+
 /// The plan was kept, and `fernway/shop` was merged before the Retry.
 async fn retried_after_a_merge(before: &str, after: &str) -> Run {
-    use common::steer::{Message, Route, Source};
     let wrote = |t: &str| match t {
         "" => Vec::new(),
-        t => vec![Message::new(
-            "u1",
-            "Priya Nair",
-            Source::Page,
-            t,
-            Route::Carried,
-        )],
+        t => vec![wrote(t, common::steer::Route::Carried)],
     };
     let mut r = Run::new().await;
     r.words = wrote(before);
@@ -651,7 +663,7 @@ fn followed_and_told(r: &Run) -> (bool, bool) {
         panic!("one message: {row:#}")
     };
     assert_eq!(word.coded, !word.done_at.is_empty(), "{row:#}");
-    let says = "didn't reach a coder in fernway/shop, because its pull request #1 is merged";
+    let says = "didn't reach a coder in fernway/shop: its pull request #1 is merged";
     (!word.done_at.is_empty(), row.to_string().contains(says))
 }
 
@@ -675,6 +687,38 @@ fn a_message_both_coders_had_is_followed() {
     deep(|| async {
         let r = retried_after_a_merge("Wait in the summary's test too", "").await;
         assert_eq!(followed_and_told(&r), (true, false), "{:#}", r.row());
+    });
+}
+
+/// The first repository's pull request is open, and the step of the second
+/// waits for the token limit. Somebody writes, and the same run goes on.
+#[test]
+fn a_message_beside_an_open_pull_request_is_asked_for_there() {
+    deep(|| async {
+        let r = Run::new().await;
+        r.late.store(true, Ordering::SeqCst);
+        r.step(1).await;
+        assert_eq!(r.pulls(), ["fernway/shop"], "{:#}", r.row());
+        r.late.store(false, Ordering::SeqCst);
+        r.limit_is(1000);
+        r.step(2).await;
+        assert_eq!(r.row()["status"], json!("needs_input"), "{:#}", r.row());
+        let word = wrote(
+            "Wait in the summary's test too",
+            common::steer::Route::Retry,
+        );
+        common::steer::append(&r.state.dynamo, "runs", TEAM, &r.id, &word)
+            .await
+            .unwrap();
+        r.limit_is(1_000_000_000);
+        r.step(3).await;
+        let row = r.row();
+        assert_eq!(r.pulls(), BOTH, "{row:#}");
+        assert_eq!(followed_and_told(&r), (false, false), "{row:#}");
+        let says = "didn't reach a coder in fernway/shop: its pull request #1 was open already. \
+                    If it is about fernway/shop, ask for it on that pull request.";
+        assert!(row.to_string().contains(says), "{row:#}");
+        assert!(!row.to_string().contains("a coder in fernway/mail"));
     });
 }
 
