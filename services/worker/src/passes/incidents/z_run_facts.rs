@@ -14,8 +14,9 @@
 //! whenever the run records its status after a round, capped in size.
 
 use super::fixture::*;
-use crate::passes::implement::{carry_ticks, tick_files};
+use crate::passes::implement::tick_files;
 use crate::passes::plan_coverage::{self, PlanChanges};
+use crate::passes::plan_whole::tick_round;
 use crate::passes::run_files::{self, MAX_FILES};
 
 const A: &str = "apps/web/src/blocks/card.tsx";
@@ -59,16 +60,14 @@ fn a_fix_round_after_the_plan_check_never_unchecks_a_task() {
     let old = tick_files(&plan, &[B]).unwrap();
     assert_eq!(checked(&old), 1, "the incident's checklist");
 
-    // The tracker now starts from the saved checklist.
-    let seeded = carry_ticks(&plan, Some(&saved));
-    assert_eq!(checked(&seeded), 3);
-    // The round's file is already checked: nothing to write.
-    assert_eq!(tick_files(&seeded, &[B]), None);
+    // The tracker now ticks the saved checklist. The round's file is
+    // already checked: nothing to write.
+    assert_eq!(tick_round(&saved, "acme/web", &plan, &[B]), None);
 
     // A round after a plan check of 2 of 3 adds the third, keeps the two.
     let saved = plan_check(&plan, &[A, C]);
     assert_eq!(checked(&saved), 2);
-    let after = tick_files(&carry_ticks(&plan, Some(&saved)), &[B]).unwrap();
+    let after = tick_round(&saved, "acme/web", &plan, &[B]).unwrap();
     assert_eq!(checked(&after), 3);
 }
 
@@ -87,21 +86,19 @@ fn only_the_plan_check_unchecks_a_reverted_task() {
 }
 
 #[test]
-fn a_saved_checklist_from_another_plan_adds_nothing() {
-    let other = "- [x] apps/web/src/other.ts: [modify] Something else";
-    assert_eq!(carry_ticks(&plan(), Some(other)), plan());
-    assert_eq!(carry_ticks(&plan(), None), plan());
-    assert_eq!(carry_ticks(&plan(), Some("")), plan());
+fn a_saved_checklist_from_another_plan_stays_as_it_is() {
+    let other = format!("- [ ] {B}: [modify] Something else");
+    assert_eq!(tick_round(&other, "acme/web", &plan(), &[B]), None);
 }
 
 #[test]
 fn every_round_seeds_its_tracker_from_the_saved_checklist() {
     let src = include_str!("../implement.rs");
     let run = fn_src(src, "\npub async fn run(");
-    assert!(run.contains("read_s3_text(state, &tasks_key)"));
-    assert!(run.contains("carry_ticks(&plan.tasks, saved_tasks.as_deref())"));
+    assert!(run.contains("match super::read_saved(state, &tasks_key).await {"));
+    assert!(run.contains("Err(()) => String::new(),"));
     let mark = &src[src.find("async fn mark_files_done(").unwrap()..];
-    assert!(mark[..600].contains("tick_files(&md, paths)"));
+    assert!(mark[..700].contains("plan_whole::tick_round(&md, &self.repo, &self.round, paths)"));
 }
 
 #[test]

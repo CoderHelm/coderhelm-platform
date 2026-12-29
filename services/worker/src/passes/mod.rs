@@ -1679,6 +1679,8 @@ mod plan_judge;
 pub(crate) mod plan_sections;
 mod plan_shape;
 pub mod plan_sync;
+/// A plan across repositories stays whole while its tasks are ticked.
+mod plan_whole;
 /// Plugin runs, publishing, source sync and results.
 pub mod plugins;
 mod pr;
@@ -3706,6 +3708,9 @@ async fn run_passes(
             let yes = yes_here || PlanYes::answered(state, &msg.team_id, prev).await?;
             plan_yes = theirs.taken_up(yes, ticket_yes);
             plan_yes.keep(state, &msg.team_id, run_id).await?;
+            // What the plan still owes comes with it: this run isn't done
+            // either while a repository of it has no pull request.
+            plan_continue::take_over(state, &msg.team_id, prev, run_id).await;
             plan::mark_plan_run(state, msg, run_id).await;
             save_run_triage(state, msg, run_id, &p.triage, &p.used_mcp_ids, false).await;
             info!(run_id, retried = %prev, "Retry: taking up the earlier run's plan");
@@ -3713,6 +3718,10 @@ async fn run_passes(
         own_plan = taken;
     }
     let resumed_plan = own_plan.is_some();
+    if same_run && !resumed_plan {
+        // Its plan is gone: this run ends by what it finds now.
+        plan_continue::forget(state, &msg.team_id, run_id).await;
+    }
     // There is a yes, but its plan isn't there: what this run plans now is a
     // plan nobody has seen. Kept on the run, whose plan may come from a
     // machine or a later step.
@@ -4232,7 +4241,7 @@ async fn run_passes(
         match lookup.plan.clone() {
             Some(p) => Some(p),
             None if saved_plan_dropped(state, &msg.team_id, &prefix).await => None,
-            None => load_cached_plan_files(state, &prefix).await,
+            None => load_cached_plan_files(state, &prefix, None).await,
         }
         .filter(followups::reusable_findings)
     } else {
@@ -4690,6 +4699,10 @@ async fn run_passes(
         }
         early_validation = Some(v);
     }
+    if resumed_plan && !plan_was_reused {
+        // Planned anew: what the earlier plan owed is gone.
+        plan_continue::forget(state, &msg.team_id, run_id).await;
+    }
     if !plan_final {
         // The plan is final: a step that runs out of time from here resumes
         // from it without checking it again.
@@ -5110,6 +5123,8 @@ async fn run_passes(
     // the plan's reason on the run page, the open pull request this run was
     // continuing decided, and the alert or ticket answered (`no_change`).
     if plan_result.tasks.starts_with(no_change::SENTINEL) {
+        // Nothing is left to do in any repository of the plan.
+        plan_continue::forget(state, &msg.team_id, run_id).await;
         no_change::finish(
             no_change::Run {
                 state,
@@ -6962,6 +6977,34 @@ false,
                 }
             }
         }
+        // The run recorded more repositories than its plan has now, and the
+        // whole plan couldn't be put back: it names them, and never goes on
+        // as a run of one repository.
+        if plan_result.repo_tasks.is_empty() && plan_was_reused {
+            let recorded = plan_continue::repos_of(state, &msg.team_id, run_id).await;
+            if let Some(left) = recorded.map(|r| r.owed()).filter(|o| !o.is_empty()) {
+                let why = format!(
+                    "The saved plan no longer has the tasks of every repository it was made for. \
+                     Still without a pull request: {}. Start the ticket over to plan them again.",
+                    left.join(" and ")
+                );
+                stop_run(
+                    state,
+                    msg,
+                    run_id,
+                    &why,
+                    common::run_ending::Stopped {
+                        reason: common::run_ending::Stop::Guard { why: why.clone() },
+                        tried: common::run_ending::Tried::default(),
+                    },
+                    usage,
+                    start.elapsed().as_secs(),
+                )
+                .await;
+                close_memory(state, agent_memory.take()).await;
+                return Ok(());
+            }
+        }
         if !plan_result.repo_tasks.is_empty() {
             info!(
                 run_id,
@@ -7057,6 +7100,22 @@ false,
             } else {
                 Vec::new()
             };
+            // A repository whose pull request is merged is done, in this
+            // run or the one a Retry follows. When all of them are, the
+            // person who asked again wants more than what was merged.
+            let before = plan_continue::repos_of(state, &msg.team_id, run_id).await;
+            let before = before.map(|r| r.parts).unwrap_or_default();
+            let merged = plan_continue::merged(&github, &before).await;
+            if merged.len() < plan_repos.parts.len() {
+                for (repo, number) in &merged {
+                    if let Some(part) = plan_repos.part_mut(repo) {
+                        part.pr = *number;
+                        part.done = part.tasks;
+                        let done = format!("{repo} is done: its pull request #{number} is merged.");
+                        add_progress_note(state, &msg.team_id, run_id, &done).await;
+                    }
+                }
+            }
             // A repository an earlier step left out stays out: its tasks
             // carry their reason in the plan.
             for (repo, held) in &held_before {
@@ -7067,6 +7126,10 @@ false,
                 }
             }
             for (repo_task, branch) in plan_result.repo_tasks.iter().zip(&mut repo_branches) {
+                let full = format!("{}/{}", repo_task.owner, repo_task.name);
+                if plan_repos.part_mut(&full).is_some_and(|p| p.pr > 0) {
+                    continue;
+                }
                 let pair_heads = match msg.attempt.as_ref() {
                     Some(_) => {
                         two_attempts_heads(&conventions, &tokens, &repo_task.name.to_lowercase())
@@ -7121,6 +7184,13 @@ false,
                 asked.push(AskedPr { pr: other, judged });
             }
 
+            // Known before any repository is coded: a step that is cut short
+            // leaves a run that still owes them.
+            let known = plan_repos
+                .clone()
+                .with_prs(before.iter().map(|p| (p.repo.as_str(), p.pr)));
+            plan_continue::record(state, &msg.team_id, run_id, &known).await;
+
             // The first error of a repository that didn't open its pull
             // request: what the run says when none did.
             let mut first_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
@@ -7136,7 +7206,7 @@ false,
                 let full = format!("{}/{}", repo_task.owner, repo_task.name);
                 if plan_repos
                     .part_mut(&full)
-                    .is_some_and(|p| !p.held.is_empty())
+                    .is_some_and(|p| p.pr > 0 || !p.held.is_empty())
                 {
                     continue;
                 }
@@ -10432,6 +10502,17 @@ async fn repo_stall(
     out.rung = a.rung;
     out.nothing_left = a.nothing_left;
     if !a.defer.is_empty() {
+        // The list as saved now: this step's coders ticked it since.
+        let key = openspec_prefix(
+            &msg.team_id,
+            &msg.ticket_id,
+            &msg.repo_owner,
+            &msg.repo_name,
+        );
+        let now = read_s3_text(state, &format!("{key}/tasks.md")).await;
+        if let Some(now) = now.filter(|t| !t.trim().is_empty()) {
+            *plan_tasks = now;
+        }
         *plan_tasks =
             plan_coverage::with_deferred_in(plan_tasks, &format!("{owner}/{repo}"), &a.defer);
         *repo_tasks = plan_coverage::with_deferred(repo_tasks, &a.defer);
@@ -17409,12 +17490,18 @@ struct PlanLookup {
 /// The text kept at `key`. A read that fails is tried again: what is there
 /// isn't taken for gone.
 async fn read_s3_text(state: &WorkerState, key: &str) -> Option<String> {
+    read_saved(state, key).await.ok().flatten()
+}
+
+/// A saved file: `None` when there is none, an error when it couldn't be
+/// read, tried three times.
+async fn read_saved(state: &WorkerState, key: &str) -> Result<Option<String>, ()> {
     for tries_left in (0..3).rev() {
         let read = state.s3.get_object();
         let read = read.bucket(&state.config.bucket_name).key(key).send().await;
         let failed = match read {
             Ok(there) => match there.body.collect().await {
-                Ok(bytes) => return String::from_utf8(bytes.to_vec()).ok(),
+                Ok(bytes) => return Ok(String::from_utf8(bytes.to_vec()).ok()),
                 Err(e) => e.to_string(),
             },
             Err(e) => {
@@ -17423,7 +17510,7 @@ async fn read_s3_text(state: &WorkerState, key: &str) -> Option<String> {
                     warn!(key, "A saved file is missing or not allowed");
                 }
                 if matches!(status, Some(403 | 404)) {
-                    return None;
+                    return Ok(None);
                 }
                 aws_sdk_s3::error::DisplayErrorContext(&e).to_string()
             }
@@ -17433,7 +17520,7 @@ async fn read_s3_text(state: &WorkerState, key: &str) -> Option<String> {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     }
-    None
+    Err(())
 }
 
 /// Load an existing plan from S3 if one was already generated for this ticket.
@@ -17475,15 +17562,15 @@ async fn load_existing_plan(
             info!("Cached plan was dropped — re-planning");
             None
         }
-        Some(k) if k.trim() == plan_key => {
-            load_cached_plan_files(state, &prefix).await.filter(|p| {
+        Some(k) if k.trim() == plan_key => load_cached_plan_files(state, &prefix, None)
+            .await
+            .filter(|p| {
                 let decided = p.fix.is_some();
                 if !decided {
                     info!("Cached plan has no decision on where the fix belongs — re-planning");
                 }
                 decided
-            })
-        }
+            }),
         Some(_) => {
             info!("Cached plan was made under a different key (lessons, history or planner changed) — re-planning");
             None
@@ -17607,7 +17694,8 @@ pub(crate) async fn load_run_plan(
         info!(run_id, "The run dropped its plan — planning again");
         return None;
     }
-    let plan = load_cached_plan_files(state, &prefix).await?;
+    let had = plan_continue::repos_of(state, &msg.team_id, run_id).await;
+    let plan = load_cached_plan_files(state, &prefix, had.as_ref()).await?;
     if plan.tasks.trim().is_empty() {
         return None;
     }
@@ -17766,7 +17854,7 @@ pub(crate) async fn plan_files_of(
         return None;
     }
     let prefix = openspec_prefix(team_id, ticket_id, owner, repo);
-    load_cached_plan_files(state, &prefix)
+    load_cached_plan_files(state, &prefix, None)
         .await
         .filter(|p| !p.tasks.trim().is_empty())
 }
@@ -17781,7 +17869,13 @@ fn may_be_empty(name: &str) -> bool {
     matches!(name, "spec.md" | "design.md")
 }
 
-async fn load_cached_plan_files(state: &WorkerState, prefix: &str) -> Option<plan::PlanResult> {
+/// `had`: the repositories the plan's run recorded, for a saved list that
+/// lost them (`plan_whole`).
+async fn load_cached_plan_files(
+    state: &WorkerState,
+    prefix: &str,
+    had: Option<&common::plan_repos::PlanRepos>,
+) -> Option<plan::PlanResult> {
     let mut files = std::collections::HashMap::new();
     for name in &["proposal.md", "design.md", "tasks.md", "spec.md"] {
         let text = read_s3_text(state, &format!("{prefix}/{name}")).await?;
@@ -17791,9 +17885,13 @@ async fn load_cached_plan_files(state: &WorkerState, prefix: &str) -> Option<pla
         files.insert(*name, text);
     }
 
-    let tasks = files.remove("tasks.md").unwrap_or_default();
+    let mut tasks = files.remove("tasks.md").unwrap_or_default();
+    let proposal = files.remove("proposal.md").unwrap_or_default();
+    if let Some(whole) = plan_whole::whole_again(state, prefix, &proposal, &tasks, had).await {
+        tasks = whole;
+    }
     Some(plan::PlanResult {
-        proposal: files.remove("proposal.md").unwrap_or_default(),
+        proposal,
         design: files.remove("design.md").unwrap_or_default(),
         // A plan across repositories is one after it is read back too: a
         // later step that lost them worked in one repository only.

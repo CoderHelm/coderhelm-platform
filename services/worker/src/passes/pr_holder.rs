@@ -370,6 +370,7 @@ pub async fn stop_busy(
         "Pull request busy with an earlier run"
     );
     super::add_progress_note(state, &msg.team_id, run_id, &note).await;
+    super::plan_continue::leave_taken_up(state, &msg.team_id, run_id).await;
     let record = serde_json::json!({
         "repo": repo,
         "number": number,

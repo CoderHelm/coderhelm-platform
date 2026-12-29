@@ -144,6 +144,11 @@ impl Run {
             if req["system"].to_string().contains("stop judge") {
                 return streamed(&judge.says());
             }
+            // Its coder writes nothing: the run goes on in a next step.
+            let mail = req["system"].to_string().contains("fernway/mail");
+            if plan == Plan::Two && codes(req) && mail {
+                return streamed("{}");
+            }
             if codes(req) && !req["messages"].to_string().contains("tool_result") {
                 return writes_the_fix();
             }
@@ -502,7 +507,10 @@ fn a_coders_refused_read_never_drops_a_plan_across_repositories() {
         let planning = steps.planning().expect("the planning state is kept");
         assert!(planning.reads_settled);
         refuse(&r.aws.store, &r.id, &need(), 0);
+        let calls = |r: &Run| r.asked.lock().unwrap().iter().filter(|q| codes(q)).count();
+        let first = calls(&r);
         r.step(2).await;
+        assert!(calls(&r) > first, "step 2 reached no coder\n{}", r.story());
         assert!(!r.judged(), "judged as the plan's\n{}", r.story());
         assert!(
             crate::passes::load_run_plan(&r.state, &r.next(), &r.id)
