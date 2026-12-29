@@ -175,6 +175,9 @@ pub struct SandboxRecord {
     /// too little time left for a sandbox build. The check is owed: the
     /// settle stage runs it in a step with a full window (`settle`).
     pub refused_for_time: bool,
+    /// With `refused_for_time`: no build started at all, as opposed to one
+    /// the step's end stopped.
+    pub not_started: bool,
     /// Each step that reported a result, with the failures it named.
     pub steps: Vec<StepSeen>,
     /// The changed files whose package's only suite is a browser one: CI runs
@@ -186,6 +189,9 @@ pub struct SandboxRecord {
     /// A red step still waits to be compared with the code before the
     /// change: the step had too little time left for that build.
     pub compare_owed: bool,
+    /// The source `steps` ran on (`sandbox::source_key`). Newer code has
+    /// another one, and a step red on this code says nothing about it.
+    pub on: String,
 }
 
 /// One check step's result, with the kinds of check it is.
