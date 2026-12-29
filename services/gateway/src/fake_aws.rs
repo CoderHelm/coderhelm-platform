@@ -70,6 +70,8 @@ pub struct Store {
     emails: Mutex<Vec<Value>>,
     /// S3 objects by path (`/bucket/key`).
     objects: Mutex<HashMap<String, S3Object>>,
+    /// What a put replaced, oldest first (the bucket keeps versions).
+    replaced: Mutex<Vec<(String, S3Object)>>,
     /// Puts so far: each object's ETag is the number of its put.
     puts: std::sync::atomic::AtomicUsize,
     /// Keys whose puts fail (a server error).
@@ -219,8 +221,9 @@ impl Store {
     /// Keeps an object in the S3 stand-in, as a put would.
     pub fn put_object(&self, bucket: &str, key: &str, body: Vec<u8>) {
         let (etag, version) = self.next_put();
-        self.objects.lock().unwrap().insert(
-            format!("/{bucket}/{key}"),
+        let path = format!("/{bucket}/{key}");
+        let was = self.objects.lock().unwrap().insert(
+            path.clone(),
             S3Object {
                 body,
                 etag,
@@ -229,6 +232,47 @@ impl Store {
                 ..Default::default()
             },
         );
+        self.keep(path, was);
+    }
+
+    fn keep(&self, path: String, was: Option<S3Object>) {
+        let was = was.map(|o| (path, o));
+        self.replaced.lock().unwrap().extend(was);
+    }
+
+    /// The bucket no longer has what puts replaced.
+    #[allow(dead_code)]
+    pub fn drop_versions(&self) {
+        self.replaced.lock().unwrap().clear();
+    }
+
+    /// `GET /bucket?versions&prefix=...`: each key's versions, newest first.
+    fn list_versions(&self, bucket: &str, prefix: &str) -> Response {
+        let at = format!("{bucket}/");
+        let now = self.objects.lock().unwrap();
+        let old = self.replaced.lock().unwrap();
+        let all = now.iter().map(|(k, o)| (k, o, true));
+        let all = all.chain(old.iter().rev().map(|(k, o)| (k, o, false)));
+        let mut found: Vec<_> = all
+            .filter_map(|(k, o, latest)| Some((k.strip_prefix(&at)?, o, latest)))
+            .filter(|(k, _, _)| k.starts_with(prefix))
+            .collect();
+        found.sort_by_key(|(k, _, _)| *k);
+        let rows: String = found
+            .iter()
+            .map(|(k, o, latest)| {
+                let at = chrono::DateTime::from_timestamp(o.at, 0).unwrap_or_default();
+                format!(
+                    "<Version><Key>{k}</Key><VersionId>{}</VersionId><IsLatest>{latest}</IsLatest><LastModified>{}</LastModified></Version>",
+                    o.version,
+                    at.format("%Y-%m-%dT%H:%M:%SZ")
+                )
+            })
+            .collect();
+        let body = format!(
+            "<ListVersionsResult><IsTruncated>false</IsTruncated>{rows}</ListVersionsResult>"
+        );
+        (StatusCode::OK, [("content-type", "application/xml")], body).into_response()
     }
 
     /// The ETag and the version of the next put.
@@ -755,7 +799,7 @@ async fn handle(
                 .into_response();
         }
         let (etag, version) = store.next_put();
-        objects.insert(
+        let was = objects.insert(
             s3_path.clone(),
             S3Object {
                 body: body.to_vec(),
@@ -766,6 +810,7 @@ async fn handle(
                 at: chrono::Utc::now().timestamp(),
             },
         );
+        store.keep(s3_path.clone(), was);
         let hs = [("etag", etag), ("x-amz-version-id", version)];
         return (StatusCode::OK, hs, "").into_response();
     }
@@ -785,6 +830,10 @@ async fn handle(
         let prefix = asked.get("prefix").map_or("", String::as_str);
         return store.list_objects(s3_path.trim_end_matches('/'), prefix);
     }
+    if target.is_empty() && method == Method::GET && asked.contains_key("versions") {
+        let prefix = asked.get("prefix").map_or("", String::as_str);
+        return store.list_versions(s3_path.trim_end_matches('/'), prefix);
+    }
     if target.is_empty() && matches!(method, Method::GET | Method::HEAD) {
         let asked_for = |(k, _): &mut (String, Arc<Stopped>)| s3_path.ends_with(k.as_str());
         let held = store.stopped_read.lock().unwrap().take_if(asked_for);
@@ -797,7 +846,17 @@ async fn handle(
             // One the client doesn't try again by itself.
             return StatusCode::NOT_IMPLEMENTED.into_response();
         }
-        let Some(o) = store.objects.lock().unwrap().get(&s3_path).cloned() else {
+        let now = store.objects.lock().unwrap().get(&s3_path).cloned();
+        let there = match asked.get("versionId") {
+            Some(v) => {
+                let old = store.replaced.lock().unwrap();
+                let old = old.iter().find(|(k, o)| *k == s3_path && o.version == *v);
+                now.filter(|o| o.version == *v)
+                    .or_else(|| old.map(|(_, o)| o.clone()))
+            }
+            None => now,
+        };
+        let Some(o) = there else {
             return (
                 StatusCode::NOT_FOUND,
                 [("content-type", "application/xml")],

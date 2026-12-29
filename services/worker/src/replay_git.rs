@@ -736,15 +736,20 @@ impl Git {
             }
             ("PUT", ["contents", file @ ..]) => {
                 let file = urlencoding::decode(&file.join("/")).ok()?.to_string();
+                let text = base64::engine::general_purpose::STANDARD
+                    .decode(s("content"))
+                    .ok()?;
                 let name = format!("heads/{}", s("branch"));
                 let at = self.refs.get(&name)?.clone();
                 let mut files = self.files(&at).cloned().unwrap_or_default();
-                let text = base64::engine::general_purpose::STANDARD.decode(s("content"));
-                let blob = self.blob(text.ok()?);
-                files.insert(file, (crate::clients::git_mode::FILE.into(), blob));
+                let blob = self.blob(text);
+                files.insert(file, (crate::clients::git_mode::FILE.into(), blob.clone()));
                 let sha = self.commit_files(files, vec![at], &s("message"), "coderhelm[bot]");
                 self.refs.insert(name, sha.clone());
-                Some((200, json!({"content": {}, "commit": {"sha": sha}})))
+                Some((
+                    200,
+                    json!({"content": {"sha": blob}, "commit": self.commit_json(&sha)}),
+                ))
             }
             ("POST", ["merges"]) => {
                 // Only what a branch has is merged.

@@ -32,7 +32,7 @@
 use std::collections::HashMap;
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use common::plan_repos::{Next, PlanRepos, FIELD, OWED_FIELD};
+use common::plan_repos::{Next, PlanRepos, FIELD, OWED_FIELD, TAKEN_UP_FIELD};
 use tracing::{info, warn};
 
 use super::{attr_n, attr_s, steps};
@@ -150,6 +150,18 @@ async fn plan_from_store(
 /// Keeps the plan and what it owes on the run. The count is what the end
 /// gate reads (`run_ending::PLAN_GATE`).
 pub async fn record(state: &WorkerState, team_id: &str, run_id: &str, plan: &PlanRepos) {
+    keep(state, team_id, run_id, plan, OWED_FIELD, TAKEN_UP_FIELD).await
+}
+
+/// The plan and its count in `field`; `other` goes.
+async fn keep(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    plan: &PlanRepos,
+    field: &str,
+    other: &str,
+) {
     let owed = plan.owed().len() as u64;
     if let Err(e) = state
         .dynamo
@@ -157,16 +169,111 @@ pub async fn record(state: &WorkerState, team_id: &str, run_id: &str, plan: &Pla
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
-        .update_expression("SET #p = :p, #o = :o")
+        .update_expression("SET #p = :p, #o = :o REMOVE #x")
         .condition_expression("attribute_exists(run_id)")
         .expression_attribute_names("#p", FIELD)
-        .expression_attribute_names("#o", OWED_FIELD)
+        .expression_attribute_names("#o", field)
+        .expression_attribute_names("#x", other)
         .expression_attribute_values(":p", attr_s(&plan.to_json()))
         .expression_attribute_values(":o", attr_n(owed))
         .send()
         .await
     {
         warn!(run_id, error = %e, "Could not keep the plan's repositories on the run");
+    }
+}
+
+/// The repositories the run recorded, with its pull requests.
+pub async fn repos_of(state: &WorkerState, team_id: &str, run_id: &str) -> Option<PlanRepos> {
+    let read = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .consistent_read(true)
+        .send()
+        .await;
+    match read {
+        Ok(o) => of_item(&o.item?),
+        Err(e) => {
+            warn!(run_id, error = %e, "Could not read the run's repositories");
+            None
+        }
+    }
+}
+
+/// A Retry takes up `from`'s plan: what that run recorded of its
+/// repositories is `run_id`'s too. What held one back there is tried again.
+/// Until it codes, this run may still ask a person something: it counts
+/// what is owed apart, for its done ending only (`run_ending::DONE_GATE`).
+pub async fn take_over(state: &WorkerState, team_id: &str, from: &str, run_id: &str) {
+    if let Some(mut plan) = repos_of(state, team_id, from).await {
+        for p in &mut plan.parts {
+            p.held.clear();
+        }
+        keep(state, team_id, run_id, &plan, TAKEN_UP_FIELD, OWED_FIELD).await;
+    }
+}
+
+/// The recorded pull requests that are merged: the repository and number.
+pub async fn merged(
+    github: &crate::clients::github::GitHubClient,
+    parts: &[common::plan_repos::Part],
+) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    for p in parts.iter().filter(|p| p.pr > 0) {
+        let Some((owner, name)) = p.repo.split_once('/') else {
+            continue;
+        };
+        match github.get_pull_request(owner, name, p.pr).await {
+            Ok(pr) if pr["merged"].as_bool() == Some(true) => out.push((p.repo.clone(), p.pr)),
+            Ok(_) => {}
+            Err(e) => {
+                warn!(repo = %p.repo, pr = p.pr, error = %e, "Could not read the pull request")
+            }
+        }
+    }
+    out
+}
+
+/// A Retry ends before it coded because another run works on the pull
+/// request: that run has the plan, and this one owes nothing of it.
+pub async fn leave_taken_up(state: &WorkerState, team_id: &str, run_id: &str) {
+    if let Err(e) = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("REMOVE #x")
+        .condition_expression("attribute_exists(run_id)")
+        .expression_attribute_names("#x", TAKEN_UP_FIELD)
+        .send()
+        .await
+    {
+        warn!(run_id, error = %e, "Could not clear what the Retry took up");
+    }
+}
+
+/// The run's plan is gone, was made anew or has nothing left to do: what it
+/// recorded of the plan before is no longer its.
+pub async fn forget(state: &WorkerState, team_id: &str, run_id: &str) {
+    if let Err(e) = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("REMOVE #p, #o, #x")
+        .condition_expression("attribute_exists(run_id)")
+        .expression_attribute_names("#p", FIELD)
+        .expression_attribute_names("#o", OWED_FIELD)
+        .expression_attribute_names("#x", TAKEN_UP_FIELD)
+        .send()
+        .await
+    {
+        warn!(run_id, error = %e, "Could not clear the earlier plan's repositories");
     }
 }
 
