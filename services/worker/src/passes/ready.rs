@@ -1291,6 +1291,7 @@ pub async fn settle(ctx: &Ctx<'_>) -> Outcome {
                 &pr_url,
                 required_for(why, &facts),
             ) {
+                h = due_with_preview(h, &facts);
                 // CoderHelm's attempts on this head carry over the wait.
                 h.retried = carried_retries(facts.prior.as_ref(), &facts.head);
                 record_hold(ctx.state, ctx.team_id, &run_id, on_head(h)).await;
@@ -1351,6 +1352,9 @@ pub async fn settle(ctx: &Ctx<'_>) -> Outcome {
                 common::wait_model::Required::decided(),
             ) {
                 h.ready = true;
+                if kind == Kind::Waiting {
+                    h = due_with_preview(h, &facts);
+                }
                 record_hold(ctx.state, ctx.team_id, &run_id, on_head(h)).await;
             }
             if kind == Kind::Waiting {
@@ -1392,6 +1396,15 @@ fn made_hold(
             warn!(pr, refused = ?e, "No hold is made for a wait that is not required");
             None
         }
+    }
+}
+
+/// A wait on a head whose preview is still pending is due when that
+/// preview's own wait ends (`preview::State::due_at`).
+pub fn due_with_preview(h: DraftHold, f: &Facts) -> DraftHold {
+    match f.preview.as_ref().filter(|p| p.pending()) {
+        Some(p) => common::wait_model::due_by(h, &p.due_at),
+        None => h,
     }
 }
 
@@ -2693,6 +2706,16 @@ pub fn sweep_step(c: &Candidate, now: chrono::DateTime<chrono::Utc>, version: &s
         (None, false, _) => SweepStep::Skip,
         (Some(h), _, _) if h.stale(RECHECK_HELD_SECS, now) => SweepStep::Decide,
         (Some(h), true, _) | (Some(h), _, true) if h.other_version(version) => SweepStep::Decide,
+        // A wait whose time is over (the preview's budget, a grace) is
+        // decided now, not an hour after its last decision: every decision
+        // in between moved that hour on, up to the wait's two hour limit.
+        (Some(h), true, _) | (Some(h), _, true)
+            if h.kind == Kind::Waiting
+                && !h.deadline.is_empty()
+                && common::wait_model::deadline_passed(h, now) =>
+        {
+            SweepStep::Decide
+        }
         (Some(_), true, _) | (Some(_), _, true) => SweepStep::Peek,
         (Some(_), false, false) => SweepStep::Skip,
     }

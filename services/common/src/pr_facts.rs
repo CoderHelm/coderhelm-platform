@@ -1382,11 +1382,20 @@ pub fn preview_gaps(f: &Facts) -> Vec<String> {
         .iter()
         .filter(|c| {
             c.outcome == Outcome::DidNotRun
+                && !workflow_skipped(f, &c.name)
                 && (crate::preview::is_covering(covers, &c.name)
                     || crate::preview::skipped_is_gap(&c.name, visible))
         })
         .map(|c| c.name.clone())
         .collect()
+}
+
+/// Whether the repository's own workflow skipped this check with its label
+/// on (`crate::deploy_label::skipped`): CoderHelm doesn't start it.
+fn workflow_skipped(f: &Facts, check: &str) -> bool {
+    f.preview
+        .as_ref()
+        .is_some_and(|p| p.skipped.iter().any(|n| n == check))
 }
 
 /// The facts without what the head already settles: an open item or an
@@ -1615,6 +1624,7 @@ pub fn body_of(f: &Facts, ticked: &[String]) -> crate::pr_body::Body {
         let mut s = String::from("Every check on this head:\n");
         for c in &f.checks {
             let gap = c.outcome == Outcome::DidNotRun
+                && !workflow_skipped(f, &c.name)
                 && (crate::preview::is_covering(covers, &c.name)
                     || crate::preview::skipped_is_gap(&c.name, visible));
             s.push_str(&format!(
@@ -1625,6 +1635,9 @@ pub fn body_of(f: &Facts, ticked: &[String]) -> crate::pr_body::Body {
                     Outcome::Failed => "failed",
                     Outcome::Running => "still running",
                     Outcome::DidNotRun if gap => GAP_WORDS,
+                    Outcome::DidNotRun if workflow_skipped(f, &c.name) => {
+                        "skipped by the repository's own workflow, so it did not run"
+                    }
                     Outcome::DidNotRun => "skipped (its conditions left this PR out)",
                 }
             ));

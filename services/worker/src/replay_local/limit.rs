@@ -23,6 +23,16 @@ fn refuses(calls: &FixedLimit, on: bool) {
     *calls.reason.lock().unwrap() = on.then(|| REFUSED.to_string());
 }
 
+/// Runs `test` for all of `ways`, and names those that failed.
+fn each<const N: usize>(ways: [&'static str; N], test: impl Fn(&'static str)) {
+    let fails = |way: &&'static str| {
+        let t = std::panic::AssertUnwindSafe(|| test(way));
+        std::panic::catch_unwind(t).is_err()
+    };
+    let failed: Vec<_> = ways.into_iter().filter(fails).collect();
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
 impl Replay {
     /// The team's monthly limit is `max` new tokens, and 5,000 are used.
     fn limit_is(&self, max: u64) {
@@ -47,7 +57,7 @@ impl Replay {
         let story = self.whole_story();
         let row = self.row();
         assert_eq!(row["status"], json!("needs_input"), "{story}");
-        let line = row["waiting_on"]["pause"]["line"].as_str().unwrap_or("");
+        let line = row["error_message"].as_str().unwrap_or("");
         assert!(line.contains("token limit is used up"), "{line}\n{story}");
         assert!(line.contains("Resumes by itself on"), "{line}");
         let from = self.aws.store.sent().len();
@@ -63,6 +73,16 @@ impl Replay {
         let (a, b) = tokio::join!(wake_limit_waits(&self.state), wake_limit_waits(&self.state));
         let c = wake_limit_waits(&self.state).await;
         assert_eq!(a + b + c, 1, "{}", self.whole_story());
+    }
+
+    /// A machine takes the plan round and ends it.
+    async fn a_machine_has_planned(&self) {
+        let (t, now) = (self.tables(), chrono::Utc::now().timestamp());
+        let kind = RoundKind::Plan;
+        let lease = t.claim_lease(TEAM, &self.run, "device:mbp", PLAN_ROUND, kind, now, &[]);
+        let epoch = lease.await.unwrap().expect("the plan waits").epoch;
+        let over = t.release(TEAM, &self.run, "device:mbp", epoch, &[]).await;
+        assert_eq!(over.unwrap(), common::local_runs::store::Write::Done);
     }
 
     async fn delivers(&self, m: common::messages::FeedbackMessage) {
@@ -90,7 +110,7 @@ impl Replay {
 /// work there is.
 #[test]
 fn a_run_that_comes_to_the_cloud_waits_for_the_limit() {
-    for way in ["asked", "asleep", "landing", "given back"] {
+    each(["asked", "asleep", "landing", "given back"], |way| {
         deep(move || async move {
             let mut r = Replay::new().await;
             let mut kept = false;
@@ -115,9 +135,13 @@ fn a_run_that_comes_to_the_cloud_waits_for_the_limit() {
                 }
                 "given back" => tick::run(&r.state, r.given()).await.unwrap(),
                 _ => {
-                    let long_ago = chrono::Utc::now().timestamp() - 7200;
+                    // Past the longest a team can hold a run for a machine.
+                    let long_ago = chrono::Utc::now().timestamp() - 100 * 3600;
                     let kind = RoundKind::Initial;
                     let t = r.tables();
+                    let mut has = t.work(TEAM, ANA, &r.run).await.unwrap().unwrap();
+                    has.state = "claimed".into();
+                    t.put_work(&has).await.unwrap();
                     let lease = t.claim_lease(TEAM, &r.run, "device:mbp", 1, kind, long_ago, &[]);
                     let epoch = lease.await.unwrap().expect("the round is free").epoch;
                     let check = common::local_runs::TickMessage {
@@ -148,7 +172,7 @@ fn a_run_that_comes_to_the_cloud_waits_for_the_limit() {
             assert_eq!(there.as_deref() == Some(NOTED), kept, "{way}: {story}");
             assert!(r.branches().len() < 2, "{way}: {story}");
         });
-    }
+    });
 }
 
 /// The plan comes to the cloud as well: with nothing sent it is planned after
@@ -161,6 +185,7 @@ fn a_plan_that_comes_to_the_cloud_waits_for_the_limit() {
             r.ready_machine().await;
             r.step(r.ticket(Some(ANA))).await;
             r.limit_is(1000);
+            r.a_machine_has_planned().await;
             let asked = r.steps().len();
             let (plan, why) = match planned {
                 true => (good_plan(), RouteReason::AssigneeRunner),
@@ -183,6 +208,38 @@ fn a_plan_that_comes_to_the_cloud_waits_for_the_limit() {
             assert!(steps.contains(&"plan"), "{steps:?}\n{}", r.whole_story());
         });
     }
+}
+
+/// A machine plans, and the code is the cloud's by a person's choice: the run
+/// waits before its code is begun, and goes on from the machine's plan.
+#[test]
+fn a_machines_plan_waits_for_the_limit_before_the_cloud_codes_it() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        r.a_machine_has_planned().await;
+        let cloud = [("route_choice", text("cloud"))];
+        r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+        r.limit_is(1000);
+        let asked = r.steps().len();
+        let why = RouteReason::AssigneeRunner;
+        let next = r.machine_ends_plan(&good_plan(), why).await;
+        r.step(next).await;
+        assert_eq!(r.steps().len(), asked, "{}", r.whole_story());
+        r.waits_for_the_limit().await;
+        assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+
+        r.taken = r.aws.store.sent().len();
+        r.the_limit_is_raised().await;
+        assert_eq!(r.steps_queued(), 1, "{}", r.whole_story());
+        let next = r.next();
+        r.step(next).await;
+        let (steps, story) = (r.steps()[asked..].to_vec(), r.whole_story());
+        assert!(!steps.is_empty(), "{story}");
+        assert!(!steps.contains(&"plan"), "planned again: {steps:?} {story}");
+        assert_ne!(r.row()["status"], json!("needs_input"), "{story}");
+    });
 }
 
 /// Limits that are raised and used up again pause the run again, from the same
@@ -220,45 +277,64 @@ fn a_run_waits_each_time_the_limit_is_used_up() {
 /// the wake both are worked on, before the checks are looked at.
 #[test]
 fn comments_wait_for_the_limit_with_the_run() {
-    deep(|| async {
-        for status in ["awaiting_ci", "completed"] {
-            let r = Replay::first_round_landed().await;
-            r.has_a_pull_request().await;
-            let sets = [
-                ("status", text(status)),
-                ("local_follow_choice", text("cloud")),
-                ("ticket_source", text("github")),
-                (
-                    "issue_number",
-                    aws_sdk_dynamodb::types::AttributeValue::N("42".into()),
-                ),
-            ];
-            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
-            r.limit_is(1000);
-            for id in [2, 3, 2] {
-                r.delivers(comment_on(&r, id)).await;
-            }
-            r.waits_for_the_limit().await;
-            let story = r.whole_story();
-            let branch = r.row()["branch"].as_str().unwrap().to_string();
-            assert_eq!(r.branches(), [branch], "{story}");
-            let said = r.git.lock().unwrap().said.clone();
-            let told = said.iter().filter(|s| s.contains("token limit")).count();
-            assert_eq!(told, 1, "{said:#?}");
+    if alone("limit::comments_wait_for_the_limit_with_the_run") {
+        comments_wait("awaiting_ci");
+    }
+}
 
-            let from = r.aws.store.sent().len();
-            r.the_limit_is_raised().await;
-            let story = r.whole_story();
-            assert_eq!(reviews_sent(&r, from), [2, 3], "{status}: {story}");
-            assert_eq!(r.rounds_sent(from), 3, "one look at the checks: {story}");
-            assert_eq!(r.row()["status"], json!("awaiting_ci"), "{story}");
-            assert_eq!(r.row()["local_follow_next"], json!(""), "{story}");
-            // They work now, and nothing waits.
-            r.delivers(comment_on(&r, 2)).await;
-            let story = r.whole_story();
-            assert_ne!(r.row()["status"], json!("needs_input"), "{story}");
-            assert_eq!(r.row()["local_follow_next"], json!(""), "{story}");
+/// The same on a run that had ended with its pull request open.
+#[test]
+fn comments_on_a_completed_run_wait_for_the_limit_with_it() {
+    if alone("limit::comments_on_a_completed_run_wait_for_the_limit_with_it") {
+        comments_wait("completed");
+    }
+}
+
+/// In a process of its own: the worker keeps what it read of a ticket's
+/// thread for a while, and every replay has the same ticket.
+fn comments_wait(status: &'static str) {
+    deep(move || async move {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let sets = [
+            ("status", text(status)),
+            ("local_follow_choice", text("cloud")),
+            ("ticket_source", text("github")),
+            (
+                "issue_number",
+                aws_sdk_dynamodb::types::AttributeValue::N("7".into()),
+            ),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        r.limit_is(1000);
+        for id in [2, 3, 2] {
+            r.delivers(comment_on(&r, id)).await;
         }
+        r.waits_for_the_limit().await;
+        let story = r.whole_story();
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        assert_eq!(r.branches(), [branch], "{story}");
+        let said = r.git.lock().unwrap().said.clone();
+        let told = said.iter().filter(|s| s.contains("token limit")).count();
+        assert_eq!(told, 1, "{said:#?}");
+        let told = said.iter().find(|s| s.contains("token limit")).unwrap();
+        let words = "**CoderHelm is waiting:** this month's token limit is used up. \
+                It goes on by itself on ";
+        assert!(told.contains(words), "{told}");
+        assert!(!told.contains("couldn't finish"), "{told}");
+
+        let from = r.aws.store.sent().len();
+        r.the_limit_is_raised().await;
+        let story = r.whole_story();
+        assert_eq!(reviews_sent(&r, from), [2, 3], "{status}: {story}");
+        assert_eq!(r.rounds_sent(from), 3, "one look at the checks: {story}");
+        assert_eq!(r.row()["status"], json!("awaiting_ci"), "{story}");
+        assert_eq!(r.row()["local_follow_next"], json!(""), "{story}");
+        // They work now, and nothing waits.
+        r.delivers(comment_on(&r, 2)).await;
+        let story = r.whole_story();
+        assert_ne!(r.row()["status"], json!("needs_input"), "{story}");
+        assert_eq!(r.row()["local_follow_next"], json!(""), "{story}");
     });
 }
 
@@ -409,6 +485,421 @@ fn a_waiting_run_that_is_closed_or_taken_over_isnt_woken() {
             assert_eq!(r.row()["status"], status, "{story}");
             let waits = r.row()["local_follow_next"].to_string();
             assert!(waits.contains("Say it shorter."), "{waits}");
+        }
+    });
+}
+
+/// What the machine's fix was asked, and what the comments here ask for.
+const FIX_ASKS: &str = "Say it shorter.";
+const COMMENT_ASKS: &str = "Name the constant after the cart.";
+/// The kinds of a parked fix: two with a machine's work on their branch, one
+/// with the cloud's own, and one that has only what it was asked.
+const FIXES: [&str; 4] = ["ci", "review", "cloud", "security"];
+
+fn asks_for_a_name(r: &Replay, id: u64) -> common::messages::FeedbackMessage {
+    let mut m = comment_on(r, id);
+    m.review_body = COMMENT_ASKS.into();
+    m
+}
+
+impl Replay {
+    fn wip(&self) -> String {
+        common::run_round::wip_branch(self.row()["branch"].as_str().unwrap())
+    }
+
+    /// A round of `kind` that the cloud began, with half of it saved on its
+    /// branch.
+    async fn the_cloud_saved_half(
+        &self,
+        kind: common::run_round::Kind,
+    ) -> common::run_round::Round {
+        let wip = self.wip();
+        let head = {
+            let mut g = self.git.lock().unwrap();
+            let branch = wip.strip_prefix("coderhelm-wip/").unwrap();
+            let head = g.refs[&format!("heads/{branch}")].clone();
+            g.refs.insert(format!("heads/{wip}"), head.clone());
+            g.coderhelm_writes(&wip, (PATH, HALF), "SHOP-42: half");
+            head
+        };
+        let now = chrono::Utc::now();
+        let mut round = common::run_round::Round::start(kind, 1, &head, FIX_ASKS, true, now);
+        round.wip_branch = wip;
+        crate::passes::round::record(&self.state, TEAM, &self.run, &round).await;
+        round
+    }
+
+    /// A fix is parked on the run, which waits for the limit.
+    async fn a_parked_fix(way: &str, calls: &FixedLimit) -> Replay {
+        use common::run_round::{Kind, Round};
+        let r = match way {
+            "security" => {
+                let r = Replay::first_round_landed().await;
+                r.has_a_pull_request().await;
+                let now = chrono::Utc::now();
+                let ask = Round::start(Kind::SecurityFix, 1, "", FIX_ASKS, true, now);
+                crate::passes::round::record(&r.state, TEAM, &r.run, &ask.parked(false)).await;
+                r
+            }
+            "cloud" => {
+                let r = Replay::first_round_landed().await;
+                r.has_a_pull_request().await;
+                let half = r.the_cloud_saved_half(Kind::CiFix).await;
+                crate::passes::round::record(&r.state, TEAM, &r.run, &half.parked(false)).await;
+                r
+            }
+            _ => {
+                let kind = match way {
+                    "ci" => RoundKind::CiFix,
+                    _ => RoundKind::ReviewFix,
+                };
+                let r = Replay::half_a_fix_was_sent(kind, PATH, HALF).await;
+                let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+                tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+                r
+            }
+        };
+        let sets = [
+            ("status", text("awaiting_ci")),
+            ("local_follow_choice", text("cloud")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        r.limit_is(1000);
+        refuses(calls, true);
+        r.resumes().await;
+        r.waits_for_the_limit().await;
+        r.the_fix_is_kept(way);
+        r
+    }
+
+    /// The fix is still parked, with its work and what it was asked.
+    fn the_fix_is_kept(&self, way: &str) {
+        let (round, story) = (self.row()["round"].clone(), self.whole_story());
+        assert_ne!(round["kind"], json!("feedback"), "{way}: {story}");
+        let asked = round["feedback"].to_string();
+        assert!(asked.contains(FIX_ASKS), "{way}: {round} {story}");
+        self.the_work_is_kept(way);
+    }
+
+    /// The fix's work is where its round goes on from, or landed.
+    fn the_work_is_kept(&self, way: &str) {
+        let branch = self.row()["branch"].as_str().unwrap().to_string();
+        let has = |b: &String| self.holds(b, PATH).as_deref() == Some(HALF);
+        let there = [branch, self.wip()].iter().any(has);
+        assert!(there || way == "security", "{way}: {}", self.whole_story());
+    }
+
+    /// Whether a model was asked for `words` since its call number `from`.
+    fn a_model_read(&self, from: usize, words: &str) -> bool {
+        let calls = self.calls.lock().unwrap();
+        calls[from..].iter().any(|c| c.asked.contains(words))
+    }
+
+    /// The fix goes on first; the comment that waited for it comes next and
+    /// is worked on.
+    async fn goes_on_with_the_fix_and_then_the_comment(&self, way: &str) {
+        use crate::passes::local_run::fix_route;
+        let (from, asked) = (self.aws.store.sent().len(), self.steps().len());
+        self.resumes().await;
+        let story = self.whole_story();
+        assert!(self.a_model_read(asked, FIX_ASKS), "{way}: {story}");
+        assert!(!self.a_model_read(asked, COMMENT_ASKS), "{way}: {story}");
+        self.the_work_is_kept(way);
+        let looked = fix_route::release_waiting(&self.state, TEAM, &self.run).await;
+        looked.unwrap();
+        let story = self.whole_story();
+        assert_eq!(reviews_sent(self, from), [2], "{way}: {story}");
+        let asked = self.steps().len();
+        self.delivers(asks_for_a_name(self, 2)).await;
+        let story = self.whole_story();
+        assert!(self.a_model_read(asked, COMMENT_ASKS), "{way}: {story}");
+        self.the_work_is_kept(way);
+    }
+}
+
+/// A comment that waits for the limit beside a parked fix is looked at after
+/// it: the fix keeps its branch and what it was asked.
+#[test]
+fn a_parked_fix_goes_on_before_a_comment_kept_while_the_run_waits() {
+    if !alone("limit::a_parked_fix_goes_on_before_a_comment_kept_while_the_run_waits") {
+        return;
+    }
+    let calls = calls_ask();
+    each(FIXES, |way| {
+        let calls = calls.clone();
+        deep(move || async move {
+            let r = Replay::a_parked_fix(way, &calls).await;
+            r.delivers(asks_for_a_name(&r, 2)).await;
+            r.waits_for_the_limit().await;
+            r.the_fix_is_kept(way);
+            refuses(&calls, false);
+            let from = r.aws.store.sent().len();
+            r.the_limit_is_raised().await;
+            let story = r.whole_story();
+            assert!(story.contains("waits for the token limit"), "{story}");
+            assert!(reviews_sent(&r, from).is_empty(), "{way}: {story}");
+            assert_eq!(r.rounds_sent(from), 1, "{way}: {story}");
+            assert_eq!(r.looks_queued(from), 1, "{way}: {story}");
+            r.goes_on_with_the_fix_and_then_the_comment(way).await;
+        });
+    });
+}
+
+/// The same for a comment that comes by itself while the fix is still parked.
+#[test]
+fn a_parked_fix_goes_on_before_a_comment_that_comes_after_the_wake() {
+    if !alone("limit::a_parked_fix_goes_on_before_a_comment_that_comes_after_the_wake") {
+        return;
+    }
+    let calls = calls_ask();
+    each(FIXES, |way| {
+        let calls = calls.clone();
+        deep(move || async move {
+            let r = Replay::a_parked_fix(way, &calls).await;
+            refuses(&calls, false);
+            r.the_limit_is_raised().await;
+            let (from, asked) = (r.aws.store.sent().len(), r.steps().len());
+            r.delivers(asks_for_a_name(&r, 2)).await;
+            r.the_fix_is_kept(way);
+            let story = r.whole_story();
+            assert_eq!(r.steps().len(), asked, "{way}: {story}");
+            assert_eq!(r.looks_queued(from), 1, "{way}: {story}");
+            assert_eq!(r.rounds_sent(from), 0, "{way}: {story}");
+            assert!(story.contains("goes first"), "{way}: {story}");
+            r.goes_on_with_the_fix_and_then_the_comment(way).await;
+        });
+    });
+}
+
+/// A person takes the run over before its parked fix goes on. The look at the
+/// checks that starts the fix is kept meanwhile, and so is a comment: once
+/// they give the run back the fix goes on, and the comment after it.
+#[test]
+fn a_parked_fix_goes_on_first_after_a_give_back() {
+    if !alone("limit::a_parked_fix_goes_on_first_after_a_give_back") {
+        return;
+    }
+    let calls = calls_ask();
+    each(FIXES, |way| {
+        let calls = calls.clone();
+        deep(move || async move {
+            let r = Replay::a_parked_fix(way, &calls).await;
+            refuses(&calls, false);
+            r.the_limit_is_raised().await;
+            let before = r.row()["local_state"].as_str().unwrap_or("").to_string();
+            let taken = [("local_state", text("taken_over"))];
+            r.tables().set_run(TEAM, &r.run, &taken).await.unwrap();
+            let from = r.aws.store.sent().len();
+            r.resumes().await;
+            r.delivers(asks_for_a_name(&r, 2)).await;
+            let story = r.whole_story();
+            assert_eq!(r.rounds_sent(from), 0, "{way}: {story}");
+            let back = [("local_state", text(&before))];
+            r.tables().set_run(TEAM, &r.run, &back).await.unwrap();
+            tick::run(&r.state, r.given()).await.unwrap();
+            let story = r.whole_story();
+            assert!(reviews_sent(&r, from).is_empty(), "{way}: {story}");
+            assert_eq!(r.rounds_sent(from), 1, "the fix goes on: {way}: {story}");
+            r.the_fix_is_kept(way);
+            r.goes_on_with_the_fix_and_then_the_comment(way).await;
+        });
+    });
+}
+
+/// The message that has a parked fix go on was lost: a look that finds the
+/// fix idle sends one, once, and none while a step of the run works.
+#[test]
+fn a_parked_fix_that_sits_idle_is_sent_on_once() {
+    if !alone("limit::a_parked_fix_that_sits_idle_is_sent_on_once") {
+        return;
+    }
+    let calls = calls_ask();
+    deep(move || async move {
+        use crate::passes::local_run::fix_route::release_waiting;
+        let r = Replay::a_parked_fix("cloud", &calls).await;
+        refuses(&calls, false);
+        r.the_limit_is_raised().await;
+        r.delivers(asks_for_a_name(&r, 2)).await;
+        let from = r.aws.store.sent().len();
+        release_waiting(&r.state, TEAM, &r.run).await.unwrap();
+        assert_eq!(r.rounds_sent(from), 0, "just woken: {}", r.whole_story());
+        let long_ago = ("updated_at", text("2026-01-01T00:00:00+00:00"));
+        let n = |v: i64| aws_sdk_dynamodb::types::AttributeValue::N(v.to_string());
+        let soon = n(chrono::Utc::now().timestamp() + 600);
+        for (busy, free) in [
+            (("status", text("running")), ("status", text("awaiting_ci"))),
+            (("writer_until", soon.clone()), ("writer_until", n(0))),
+            (("ci_poll_due", soon), ("ci_poll_due", n(0))),
+        ] {
+            let sets = [long_ago.clone(), busy];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            release_waiting(&r.state, TEAM, &r.run).await.unwrap();
+            assert_eq!(r.rounds_sent(from), 0, "{}", r.whole_story());
+            r.tables().set_run(TEAM, &r.run, &[free]).await.unwrap();
+        }
+        for _ in 0..2 {
+            release_waiting(&r.state, TEAM, &r.run).await.unwrap();
+            let story = r.whole_story();
+            assert_eq!(r.rounds_sent(from), 1, "{story}");
+            assert!(reviews_sent(&r, from).is_empty(), "{story}");
+        }
+    });
+}
+
+/// Another comment between two steps of a comment's round waits for that
+/// round. When nothing of the round is left but its work, it takes it up.
+#[test]
+fn another_comment_waits_for_a_comments_round_that_goes_on() {
+    if !alone("limit::another_comment_waits_for_a_comments_round_that_goes_on") {
+        return;
+    }
+    each(["queued", "kept", "gone"], |way| {
+        deep(move || async move {
+            use common::run_round::Kind;
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let cloud = [("local_follow_choice", text("cloud"))];
+            r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+            let mut first = r.the_cloud_saved_half(Kind::Feedback).await;
+            let mut next = comment_on(&r, 2);
+            next.round_attempt = 1;
+            // That step ended long ago.
+            let long_ago = "2026-01-01T00:00:00+00:00";
+            first.deadline_at = long_ago.into();
+            crate::passes::round::record(&r.state, TEAM, &r.run, &first).await;
+            let from = r.aws.store.sent().len();
+            match way {
+                "queued" => assert!(feedback::feedback_again(&r.state, &next, 5).await),
+                "kept" => {
+                    let again = WorkerMessage::Feedback(next.clone());
+                    let list = json!([{"ids": ["review:2"], "message": again}]);
+                    let list = [("local_follow_next", text(&list.to_string()))];
+                    r.tables().set_run(TEAM, &r.run, &list).await.unwrap();
+                }
+                _ => {}
+            }
+            let asked = r.steps().len();
+            r.delivers(asks_for_a_name(&r, 3)).await;
+            let story = r.whole_story();
+            r.the_work_is_kept(way);
+            if way == "gone" {
+                for words in [FIX_ASKS, COMMENT_ASKS] {
+                    assert!(r.a_model_read(asked, words), "{words}: {story}");
+                }
+                return;
+            }
+            assert!(!r.a_model_read(asked, COMMENT_ASKS), "{way}: {story}");
+            assert_eq!(reviews_sent(&r, from), [2], "{way}: {story}");
+            assert_eq!(r.looks_queued(from), 1, "{way}: {story}");
+            r.delivers(next).await;
+            r.the_work_is_kept(way);
+            let looked =
+                crate::passes::local_run::fix_route::release_waiting(&r.state, TEAM, &r.run).await;
+            looked.unwrap();
+            let story = r.whole_story();
+            assert_eq!(reviews_sent(&r, from), [2, 3], "{way}: {story}");
+        });
+    });
+}
+
+/// Nothing sends a run on that has ended: a comment there takes its parked
+/// fix up, with its work and what it was asked.
+#[test]
+fn a_comment_on_an_ended_run_takes_its_parked_fix_up() {
+    if !alone("limit::a_comment_on_an_ended_run_takes_its_parked_fix_up") {
+        return;
+    }
+    let calls = calls_ask();
+    each(FIXES, |way| {
+        let calls = calls.clone();
+        deep(move || async move {
+            let r = Replay::a_parked_fix(way, &calls).await;
+            refuses(&calls, false);
+            r.limit_is(1_000_000);
+            let ended = [("status", text("completed"))];
+            r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
+            let asked = r.steps().len();
+            r.delivers(asks_for_a_name(&r, 2)).await;
+            let story = r.whole_story();
+            for words in [FIX_ASKS, COMMENT_ASKS] {
+                assert!(r.a_model_read(asked, words), "{way} {words}: {story}");
+            }
+            r.the_work_is_kept(way);
+        });
+    });
+}
+
+/// The limit is raised while a comment is being kept: the wake found nothing
+/// to send, so whoever kept the comment sends it.
+#[test]
+fn a_comment_kept_while_the_run_is_woken_is_sent() {
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let cloud = [("local_follow_choice", text("cloud"))];
+        r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+        r.limit_is(1000);
+        r.delivers(comment_on(&r, 2)).await;
+        r.waits_for_the_limit().await;
+        // As it was before the comment, which comes once more.
+        let kept = r.row()["local_follow_next"].as_str().unwrap().to_string();
+        let none = [("local_follow_next", text(""))];
+        r.tables().set_run(TEAM, &r.run, &none).await.unwrap();
+        let from = r.aws.store.sent().len();
+        let stop = r.aws.store.stop_update(&kept);
+        let wake = async {
+            stop.came.notified().await;
+            r.the_limit_is_raised().await;
+            assert!(reviews_sent(&r, from).is_empty(), "{}", r.whole_story());
+            stop.go.notify_one();
+        };
+        tokio::join!(r.delivers(comment_on(&r, 2)), wake);
+        let story = r.whole_story();
+        assert_eq!(reviews_sent(&r, from), [2], "{story}");
+        assert_eq!(r.row()["local_follow_next"], json!(""), "{story}");
+    });
+}
+
+/// The run couldn't be set to wait: no wake comes for it, so the comment that
+/// was kept is looked at again.
+#[test]
+fn a_comment_is_looked_at_again_when_the_wait_isnt_written() {
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let cloud = [("local_follow_choice", text("cloud"))];
+        r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+        r.limit_is(1000);
+        r.aws.store.fail_updates_of("runs", "status");
+        let from = r.aws.store.sent().len();
+        r.delivers(comment_on(&r, 2)).await;
+        let story = r.whole_story();
+        assert_eq!(r.row()["status"], json!("awaiting_ci"), "{story}");
+        let waits = r.row()["local_follow_next"].to_string();
+        assert!(waits.contains(FIX_ASKS), "{waits}");
+        assert_eq!(r.looks_queued(from), 1, "{story}");
+    });
+}
+
+/// A comment on a run whose pull request is merged isn't kept for a wake that
+/// never comes.
+#[test]
+fn a_comment_on_a_merged_run_doesnt_wait_for_the_limit() {
+    deep(|| async {
+        use crate::passes::token_room::comment_waits;
+        for status in common::run_status::OVER {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let over = [("status", text(status))];
+            r.tables().set_run(TEAM, &r.run, &over).await.unwrap();
+            r.limit_is(1000);
+            let from = r.aws.store.sent().len();
+            let m = comment_on(&r, 2);
+            let waits = comment_waits(&r.state, &m, Some(REFUSED), None).await;
+            let story = r.whole_story();
+            assert!(!waits, "{status}: {story}");
+            assert_eq!(r.aws.store.sent().len(), from, "{status}: {story}");
+            assert_eq!(r.row()["status"], json!(status), "{story}");
         }
     });
 }

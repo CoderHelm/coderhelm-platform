@@ -1,0 +1,7 @@
+# zz. `zz_a_deploy_the_repository_skipped_is_an_answer`
+
+**What happened:** A team named a deploy label in its settings, and a finished run's pull request was opened with it. The repository's workflow has a first job that reads who added the label, and a deploy job that runs only when that job allows it. The label came from a bot, so the deploy was skipped. Checks were green and the review approved, but the pull request stayed a draft and said its preview deploy was running, although nothing ran. The wait was counted in minutes, and nothing was set to look at it when those minutes were over.
+
+**The guarantee:** A deploy the repository's own workflow skipped with its label on is an answer. Once that workflow's run for the label has completed without a failure, the wait ends, the pull request says that the change was not deployed and why, and it leaves draft like any other whose deploy can't run. It is never said to be checked. A skip that may belong to another label's event doesn't end the wait, a deploy that runs is still waited for, and a failed one still holds. The label put on again starts a new wait. A draft held on a wait counted in minutes is decided again on the first sweep after they are over.
+
+**Where it's enforced:** `common::deploy_label::{skipped, skipped_line}`, `common::wait_model::due_by`, and the worker's `preview::{advance, end_skipped, due_at}`, `ready::{due_with_preview, sweep_step}` and `pr_watch::preview_due`.

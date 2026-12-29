@@ -399,7 +399,7 @@ pub static REGISTRY: &[Entry] = &[
             "auto_merge.enabled",
             F::AutoMerge,
             "Merge approved pull requests",
-            "CoderHelm merges its own pull request once the repo's own rules are met: the approvals the branch requires and every check green. It never bypasses branch protection or required reviews; when the repo requires a person's approval, it waits for it.",
+            "CoderHelm merges its own pull request only after a person approved it, every check is green and the branch's own rules are met. No setting turns the person's approval off, and it never bypasses branch protection.",
             Repo,
             (REVIEW_KEY, "auto_merge"),
             V07,
@@ -431,7 +431,7 @@ pub static REGISTRY: &[Entry] = &[
         "auto_merge.require_human_approval",
         F::AutoMerge,
         "Wait for a person's approval",
-        "People's pull requests also wait for an approval from a person before auto-merge.",
+        "People's own pull requests also wait for another person's approval before auto-merge. CoderHelm's always do.",
         Repo,
         (REVIEW_KEY, "require_human_approval"),
         V07,
@@ -1441,7 +1441,15 @@ pub async fn unset(store: &dyn Store, e: &Entry, repo: &str) -> Result<bool, Str
     };
     if let Some(mut item) = store.get(&sk).await? {
         if matches!(e.binding, B::Reviewer(_)) {
+            let before = crate::review_config::view(&item);
             crate::review_config::forget(&mut item, attr);
+            // Back on its default, auto-merge could merge unreviewed: that
+            // takes a person's yes, so the write refuses it in words.
+            if crate::review_config::merges_unreviewed(&crate::review_config::view(&item))
+                && !crate::review_config::merges_unreviewed(&before)
+            {
+                return Ok(false);
+            }
         } else {
             item.remove(attr);
         }

@@ -156,8 +156,14 @@ pub(crate) async fn fold_churn(github: &GitHubClient, owner: &str, repo: &str, b
 }
 
 /// Writes the round on the run record. A new round also clears an earlier
-/// round's "didn't finish": it is being worked again.
-pub(crate) async fn record(state: &WorkerState, team_id: &str, run_id: &str, round: &Round) {
+/// round's "didn't finish": it is being worked again. False when it isn't on
+/// the record: the run ended meanwhile, so no round follows.
+pub(crate) async fn record(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    round: &Round,
+) -> bool {
     let first = round.attempt <= 1;
     let expr = if first {
         "SET #round = :r, updated_at = :t REMOVE #inc"
@@ -180,9 +186,13 @@ pub(crate) async fn record(state: &WorkerState, team_id: &str, run_id: &str, rou
     if first {
         req = req.expression_attribute_names("#inc", run_round::INCOMPLETE_FIELD);
     }
-    if let Err(e) = req.send().await {
-        if !common::run_fail::is_condition_failed(&e) {
-            warn!(run_id, error = %e, "Could not record the fix round");
+    match req.send().await {
+        Ok(_) => true,
+        Err(e) => {
+            if !common::run_fail::is_condition_failed(&e) {
+                warn!(run_id, error = %e, "Could not record the fix round");
+            }
+            false
         }
     }
 }
@@ -608,9 +618,29 @@ pub(crate) async fn waits_for_the_limit(pr: &Pr<'_>, round: &Round) -> bool {
     false
 }
 
+/// Whether the run `item` has a parked fix that goes on by itself: a comment
+/// waits for it, as its own round would begin on the fix's branch and in the
+/// fix's place on the run. A comment's own round isn't waited for.
+pub(crate) fn a_fix_goes_first(
+    item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+) -> bool {
+    use common::run_status::{AWAITING_CI, PENDING, QUEUED, RUNNING};
+    let parked = Round::from_item(item).is_some_and(|r| {
+        let only_here = matches!(r.kind, Kind::SecurityFix | Kind::PlannedWork);
+        r.state == run_round::State::Pending
+            && r.kind != Kind::Feedback
+            && (only_here || !r.wip_branch.is_empty())
+    });
+    let status = item.get("status").and_then(|v| v.as_s().ok());
+    let goes_on = status
+        .is_some_and(|s| [AWAITING_CI, PENDING, QUEUED, RUNNING].contains(&s.as_str()))
+        || super::token_room::is_token_wait(item);
+    parked && goes_on
+}
+
 /// Whether `wip` has commits that the pull request doesn't. One that can't be
 /// read may have.
-async fn has_work(pr: &Pr<'_>, wip: &str) -> bool {
+pub(crate) async fn has_work(pr: &Pr<'_>, wip: &str) -> bool {
     if wip.is_empty() || wip == pr.branch {
         return false;
     }

@@ -332,6 +332,10 @@ pub fn preview_due(stored: &str, head: &str, fresh: bool, now: &str) -> bool {
         None => true,
         Some(st) if st.head != head => true,
         Some(st) if super::preview::settled(&st, head) => false,
+        // Its checks were skipped by the repository's own workflow: only
+        // something new on the pull request (the label put on again) can
+        // change that.
+        Some(st) if !st.pending() && !st.skipped.is_empty() => fresh,
         // Ready: its pages are captured now, whatever else changed.
         Some(st) if st.stage == common::preview::Stage::Ready => true,
         Some(st) => {
@@ -434,6 +438,9 @@ pub struct Candidate {
     pub preview: String,
     /// The head's UI proof as last recorded (`ui_proof`), "" when none.
     pub ui_proof: String,
+    /// The run ended failed on red checks and its only pull request is
+    /// recorded as merged: nothing failed ([`settle_merged`]).
+    pub merged_red: bool,
     /// Why the pull request is still a draft, as recorded (`draft_hold`).
     pub hold: Option<common::draft_hold::DraftHold>,
     /// The repository's checks passed on the head (`ci_last`).
@@ -514,6 +521,10 @@ pub fn candidate_of(item: &HashMap<String, AttributeValue>) -> Option<Candidate>
         updated_at: s("updated_at"),
         preview: s(common::preview::FIELD),
         ui_proof: s(common::ui_proof::FIELD),
+        merged_red: s("status") == common::run_status::FAILED
+            && s("error_kind") == RED_CI
+            && s("pr_outcome") == "merged"
+            && common::run_prs::from_item(item).len() <= 1,
         hold: common::draft_hold::DraftHold::of_item(item),
         checks_passed: s("ci_last") == "passed",
         draft_held: item.contains_key(common::draft_hold::FIELD),
@@ -1283,11 +1294,25 @@ async fn standing(
         super::review_actions::OnApproveConfig::load(state, &c.team_id, &c.owner, &c.repo).await;
     let human_approved = if let Some(known) = known_approval {
         known
-    } else if seen.open && cfg.auto_merge && cfg.require_human_approval {
-        super::review_actions::fetch_approvals(github, &c.owner, &c.repo, c.pr, &seen.head)
+    } else if seen.open && cfg.auto_merge {
+        // The gate's own answer: an approval still counts when only the
+        // base was brought in since.
+        match super::review_actions::fetch_approvals(github, &c.owner, &c.repo, c.pr, &seen.head)
             .await
-            .map(|a| a.human_key_at_head())
-            .unwrap_or(false)
+        {
+            Ok(a) => {
+                super::review_actions::person_approved(
+                    github,
+                    &c.owner,
+                    &c.repo,
+                    &c.base_branch,
+                    &seen.head,
+                    &a,
+                )
+                .await
+            }
+            Err(_) => false,
+        }
     } else {
         false
     };
@@ -1295,38 +1320,37 @@ async fn standing(
     // (not on a look that kept the last one's reads).
     let blocked_by_rules = seen.blocked && seen.failing.is_empty() && !seen.checks_running;
     let mut blocked_why = None;
-    let approvals_required =
-        if known_approval.is_none() && seen.open && (cfg.require_human_approval || seen.blocked) {
-            let rules = github
-                .branch_rules(&c.owner, &c.repo, &c.base_branch)
-                .await
-                .ok();
-            let classic = github
-                .branch_protection(&c.owner, &c.repo, &c.base_branch)
-                .await
-                .ok();
-            let required = merge_standing::approvals_required(rules.as_ref(), classic.as_ref());
-            // GitHub reports the merge blocked with the checks green: the
-            // reason it can derive, never a quiet "blocked".
-            if blocked_by_rules {
-                blocked_why = Some(
-                    blocked_reason(
-                        github,
-                        c,
-                        seen,
-                        &common::own_push::push_rules(rules.as_ref(), classic.as_ref()),
-                        required,
-                    )
-                    .await,
-                );
-            }
-            required
-        } else {
-            // A look that reuses the last one's reads keeps its reason.
-            let prev = Standing::from_json(&c.standing);
-            blocked_why = merge_standing::kept_blocked_why(prev.as_ref(), blocked_by_rules);
-            prev.map_or(0, |s| s.approvals)
-        };
+    let approvals_required = if known_approval.is_none() && seen.open {
+        let rules = github
+            .branch_rules(&c.owner, &c.repo, &c.base_branch)
+            .await
+            .ok();
+        let classic = github
+            .branch_protection(&c.owner, &c.repo, &c.base_branch)
+            .await
+            .ok();
+        let required = merge_standing::approvals_required(rules.as_ref(), classic.as_ref());
+        // GitHub reports the merge blocked with the checks green: the
+        // reason it can derive, never a quiet "blocked".
+        if blocked_by_rules {
+            blocked_why = Some(
+                blocked_reason(
+                    github,
+                    c,
+                    seen,
+                    &common::own_push::push_rules(rules.as_ref(), classic.as_ref()),
+                    required,
+                )
+                .await,
+            );
+        }
+        required
+    } else {
+        // A look that reuses the last one's reads keeps its reason.
+        let prev = Standing::from_json(&c.standing);
+        blocked_why = merge_standing::kept_blocked_why(prev.as_ref(), blocked_by_rules);
+        prev.map_or(0, |s| s.approvals)
+    };
     let (plan_owed, plan_person) = match &c.plan {
         Some(p) => (
             p.owed(),
@@ -1356,7 +1380,9 @@ async fn standing(
             conflict: seen.conflict,
             conflict_refused,
             auto_merge: cfg.auto_merge,
-            require_human_approval: cfg.require_human_approval,
+            // A run's pull request is CoderHelm's own: a person always
+            // approves it (`await_merge::needs_person`).
+            require_human_approval: true,
             human_approved,
             blocked_by_rules,
             blocked_why,
@@ -1560,6 +1586,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
         }
     }
     let open = seen.open;
+    let head = seen.head.clone();
     let probe = match kept {
         // Unchanged: the probe stands as it is.
         Some(_) => None,
@@ -1577,6 +1604,9 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
     };
     // The description's top line says what the pull request waits on:
     // rebuilt when that changed.
+    if open {
+        super::ui_proof_expo::queue_due(state, c, &head).await;
+    }
     let was = c.waiting_line(Standing::from_json(&c.standing).as_ref());
     let now = c.waiting_line(Some(&s));
     record_look(state, c, Some(&s), probe.as_deref()).await;
@@ -1714,7 +1744,58 @@ pub struct SweepReport {
 /// webhook's look missed is still followed (the catch-up).
 pub const SWEEP_FILTER: &str = "pr_number > :zero AND updated_at >= :cut AND \
      ((#s IN (:done, :old_done, :merged) AND (attribute_not_exists(pr_outcome) OR pr_outcome = :merged)) \
-     OR (#s IN (:closed, :cancelled, :failed) AND pr_outcome = :merged AND attribute_not_exists(#wd)))";
+     OR (#s IN (:closed, :cancelled, :failed) AND pr_outcome = :merged AND attribute_not_exists(#wd)) \
+     OR (#s = :failed AND pr_outcome = :merged AND error_kind = :red))";
+
+/// The reason code of a run that stopped on red checks (`error_kind`,
+/// `run_ending::Stop::RedCi`).
+const RED_CI: &str = "red_ci";
+
+/// A run that says it failed on its checks while its pull request merged is
+/// a merged run: a late check result was read as its own. True when the
+/// record says merged now. Only from the record, with no call to GitHub.
+pub async fn settle_merged(state: &WorkerState, c: &Candidate) -> bool {
+    use common::run_ending::{delivered, gate, pr_url, EndWrite};
+    let end = gate(
+        &c.run_id,
+        &delivered(
+            common::run_status::MERGED,
+            c.pr,
+            &pr_url(&c.owner, &c.repo, c.pr),
+        ),
+    );
+    let wrote = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&c.team_id))
+        .key("run_id", attr_s(&c.run_id))
+        .update_expression(
+            "SET #s = :s, status_run_id = :sri, updated_at = :t \
+             REMOVE error_message, error_kind, error_detail, failed_pass, waiting_on",
+        )
+        .condition_expression("#s = :failed AND pr_outcome = :merged AND error_kind = :red")
+        .expression_attribute_names("#s", "status")
+        .run_status(":s", &end)
+        .expression_attribute_values(":failed", attr_s(common::run_status::FAILED))
+        .expression_attribute_values(":merged", attr_s("merged"))
+        .expression_attribute_values(":red", attr_s(RED_CI))
+        .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await;
+    match wrote {
+        Ok(_) => {
+            info!(run_id = %c.run_id, pr = c.pr, "PR watch: the pull request merged, so the run is merged, not failed");
+            true
+        }
+        Err(e) => {
+            if !common::run_fail::is_condition_failed(&e) {
+                warn!(run_id = %c.run_id, error = %e, "PR watch: could not settle a merged run");
+            }
+            false
+        }
+    }
+}
 
 /// Finished runs with a pull request, changed inside the watch window: each
 /// pull request is looked at, least recently looked at first.
@@ -1730,6 +1811,7 @@ pub async fn sweep(state: &WorkerState) -> SweepReport {
             (":done", attr_s(common::run_status::COMPLETED)),
             (":old_done", attr_s(common::run_status::SUCCESS)),
             (":merged", attr_s("merged")),
+            (":red", attr_s(RED_CI)),
             (":closed", attr_s(common::run_status::CLOSED)),
             (":cancelled", attr_s(common::run_status::CANCELLED)),
             (":failed", attr_s(common::run_status::FAILED)),
@@ -1743,6 +1825,11 @@ pub async fn sweep(state: &WorkerState) -> SweepReport {
         .iter()
         .filter_map(candidate_of)
         .collect();
+    for c in all.iter_mut().filter(|c| c.merged_red) {
+        if settle_merged(state, c).await {
+            c.status = common::run_status::MERGED.to_string();
+        }
+    }
     // A merged pull request whose deploy is already watched needs no look.
     all.retain(|c| c.status != "merged" || c.marks.deploy_sha.is_empty());
     // A run a person ended is looked at only for its merge (the scan reads

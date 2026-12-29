@@ -96,7 +96,12 @@ pub(crate) async fn waits(
     Ok(Some(woken.is_ok_and(|at| at >= since)))
 }
 
-async fn run_item(state: &WorkerState, team_id: &str, run_id: &str) -> Result<Item, String> {
+/// The run's record as it is now.
+pub(crate) async fn run_item(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Result<Item, String> {
     let read = state
         .dynamo
         .get_item()
@@ -133,9 +138,12 @@ pub async fn comment_waits(
             return super::feedback::feedback_again(state, msg, 300).await;
         }
     };
-    if s(&item, "run_id").is_empty() || common::run_status::ended_by_person(s(&item, "status")) {
+    let status = s(&item, "status");
+    let over = common::run_status::OVER.contains(&status);
+    if s(&item, "run_id").is_empty() || over || common::run_status::ended_by_person(status) {
         return false;
     }
+    let local_round = n(&item, "local_round") as u32;
     let mut kept = msg.clone();
     let round = common::run_round::Round::from_item(&item).filter(|r| {
         r.kind == common::run_round::Kind::Feedback
@@ -155,14 +163,15 @@ pub async fn comment_waits(
     if [PENDING, QUEUED, RUNNING].contains(&s(&item, "status")) {
         // A step of the run works: it meets the limit itself, and what was
         // asked for is looked at after it.
-        let round = n(&item, "local_round") as u32;
-        fix_route::look_soon(state, team_id, run_id, round).await;
+        fix_route::look_soon(state, team_id, run_id, local_round).await;
         return true;
     }
     if is_token_wait(&item) {
         // It waits already, and the page says so. The limit may allow it by
-        // now: then the run goes on at once.
+        // now: then the run goes on at once. One that was woken since it was
+        // read here sent what it had before this was kept.
         wake_team(state, team_id, &[&item]).await;
+        fix_route::release_or_later(state, team_id, run_id, local_round).await;
         return true;
     }
     let ticket = TicketMessage {
@@ -182,6 +191,11 @@ pub async fn comment_waits(
     let spent = n(&item, "duration_s");
     if let Err(e) = super::end_at_usage_limit(state, &ticket, run_id, why, &none, spent).await {
         warn!(run_id, error = %e, "The run wasn't set to wait for the token limit");
+    }
+    // The limit's wake sends what was kept, but only to a run that waits.
+    match waits(state, team_id, run_id).await {
+        Ok(Some(_)) => fix_route::release_or_later(state, team_id, run_id, local_round).await,
+        _ => fix_route::look_soon(state, team_id, run_id, local_round).await,
     }
     true
 }
@@ -387,9 +401,11 @@ pub async fn resume_in_place(state: &WorkerState, item: &Item, what: &str) -> bo
                 .expression_attribute_values(":waiting", attr_s(common::run_wake::WAITING))
                 .send()
                 .await;
-            // What people asked for meanwhile goes first; the look at the
-            // checks comes after it.
-            if something_waits(state, team_id, run_id).await {
+            // What people asked for meanwhile goes first, and the look at the
+            // checks after it. A parked fix goes before both: the look finds
+            // it, and what people asked for comes once it has gone on.
+            let fix_first = super::round::a_fix_goes_first(item);
+            if !fix_first && something_waits(state, team_id, run_id).await {
                 super::local_run::fix_route::release_or_later(state, team_id, run_id, round).await;
                 delay = 60;
             }

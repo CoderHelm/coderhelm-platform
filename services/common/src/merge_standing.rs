@@ -453,7 +453,7 @@ fn decide_raw(repo: &str, f: &Facts) -> Standing {
         return Standing::new(
             "needs_person_approval",
             format!(
-                "This repo's rule requires {} from a person before CoderHelm merges.",
+                "CoderHelm merges only after {} from a person.",
                 approvals_words(n)
             ),
             "Once a person approves this commit, CoderHelm merges it and follows the deploy.",
@@ -711,7 +711,7 @@ mod tests {
         assert_eq!(s.code, "needs_person_approval");
         assert!(s.needs_person);
         assert!(
-            s.text.contains("requires 1 approval from a person"),
+            s.text.contains("only after 1 approval from a person"),
             "{}",
             s.text
         );
