@@ -53,6 +53,118 @@ pub enum Puts {
     Dies,
 }
 
+/// What the command of a sandbox build ends with and prints.
+type Runs = dyn Fn(&str) -> (i32, String) + Send + Sync;
+
+/// The log group of the builds a test runs.
+const BUILD_LOGS: &str = "/aws/codebuild/sandbox";
+
+/// CBOR as far as the calls to CodeBuild need it.
+mod cbor {
+    use serde_json::{Map, Value};
+
+    fn head(major: u8, n: u64, out: &mut Vec<u8>) {
+        let m = major << 5;
+        match n {
+            0..=23 => out.push(m | n as u8),
+            24..=0xff => out.extend([m | 24, n as u8]),
+            0x100..=0xffff => {
+                out.push(m | 25);
+                out.extend((n as u16).to_be_bytes());
+            }
+            _ => {
+                out.push(m | 26);
+                out.extend((n as u32).to_be_bytes());
+            }
+        }
+    }
+
+    pub fn write(v: &Value, out: &mut Vec<u8>) {
+        match v {
+            Value::Null => out.push(0xf6),
+            Value::Bool(b) => out.push(0xf4 + u8::from(*b)),
+            Value::Number(n) => head(0, n.as_u64().unwrap_or_default(), out),
+            Value::String(s) => {
+                head(3, s.len() as u64, out);
+                out.extend(s.as_bytes());
+            }
+            Value::Array(a) => {
+                head(4, a.len() as u64, out);
+                a.iter().for_each(|v| write(v, out));
+            }
+            Value::Object(o) => {
+                head(5, o.len() as u64, out);
+                for (k, v) in o {
+                    write(&Value::String(k.clone()), out);
+                    write(v, out);
+                }
+            }
+        }
+    }
+
+    /// The next value of `b`; `None` when it isn't one this knows.
+    pub fn read(b: &mut &[u8]) -> Option<Value> {
+        let first = take(b, 1)?[0];
+        let (major, short) = (first >> 5, first & 31);
+        // No length: the parts go on until a break.
+        let open = short == 31;
+        let n = match short {
+            0..=23 => u64::from(short),
+            24..=27 => take(b, 1 << (short - 24))?
+                .iter()
+                .fold(0, |n, x| (n << 8) | u64::from(*x)),
+            31 => u64::MAX,
+            _ => return None,
+        };
+        let mut left = n;
+        let mut more = |b: &mut &[u8]| {
+            if open && b.first() == Some(&0xff) {
+                *b = &b[1..];
+                return false;
+            }
+            let more = left > 0;
+            left = left.saturating_sub(1);
+            more && !b.is_empty()
+        };
+        Some(match major {
+            0 => n.into(),
+            2 | 3 if open => {
+                let mut s = String::new();
+                while more(b) {
+                    s.push_str(read(b)?.as_str()?);
+                }
+                s.into()
+            }
+            2 | 3 => String::from_utf8_lossy(take(b, n as usize)?).into(),
+            4 => {
+                let mut a = Vec::new();
+                while more(b) {
+                    a.push(read(b)?);
+                }
+                a.into()
+            }
+            5 => {
+                let mut o = Map::new();
+                while more(b) {
+                    let key = read(b)?.as_str()?.to_string();
+                    o.insert(key, read(b)?);
+                }
+                o.into()
+            }
+            6 => read(b)?,
+            7 if short == 20 || short == 21 => (short == 21).into(),
+            7 => Value::Null,
+            _ => return None,
+        })
+    }
+
+    fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (one, rest) = (b.get(..n)?, b.get(n..)?);
+        *b = rest;
+        Some(one)
+    }
+}
+
 #[derive(Default)]
 pub struct Store {
     tables: Mutex<HashMap<String, Vec<Obj>>>,
@@ -80,6 +192,10 @@ pub struct Store {
     dynamo_calls: Mutex<Vec<(String, String)>>,
     /// Sandbox builds asked for (CodeBuild `StartBuild` requests).
     builds: Mutex<Vec<Value>>,
+    /// What a sandbox build's command prints, once a test runs builds
+    /// (`run_builds`), and each build's log in the order they started.
+    runs_builds: Mutex<Option<Arc<Runs>>>,
+    build_logs: Mutex<Vec<String>>,
     /// Milliseconds every AWS call is held before it is answered (0: none),
     /// and how many calls were waiting at once at most: lets a test pin that
     /// reads which don't depend on each other are made together.
@@ -324,7 +440,32 @@ impl Store {
             .collect()
     }
 
-    /// The sandbox builds asked for so far. The stand-in runs none.
+    /// Sandbox builds end at once with what `prints` says their command
+    /// does. Without this every build is refused.
+    #[allow(dead_code)]
+    pub fn run_builds(&self, prints: impl Fn(&str) -> (i32, String) + Send + Sync + 'static) {
+        *self.runs_builds.lock().unwrap() = Some(Arc::new(prints));
+    }
+
+    /// Runs the build `req` asks for, when a test runs builds.
+    fn build(&self, req: &Value) {
+        let Some(runs) = self.runs_builds.lock().unwrap().clone() else {
+            return;
+        };
+        let env = req["environmentVariablesOverride"].as_array();
+        let cmd = env
+            .into_iter()
+            .flatten()
+            .find(|v| v["name"] == json!("CHECKS_CMD"))
+            .and_then(|v| v["value"].as_str());
+        let (code, said) = runs(cmd.unwrap_or_default());
+        self.build_logs.lock().unwrap().push(format!(
+            "===CODERHELM_CHECKS_START===\n{said}\n===CODERHELM_CHECKS_END exit={code}==="
+        ));
+    }
+
+    /// The sandbox builds asked for so far, each as it was sent. Refused
+    /// unless a test runs them (`run_builds`).
     #[allow(dead_code)]
     pub fn builds(&self) -> Vec<Value> {
         self.builds.lock().unwrap().clone()
@@ -672,8 +813,36 @@ async fn handle(
     let path = uri.path();
     if target.starts_with("CodeBuild_") || path.contains("CodeBuild_") {
         if target.ends_with(".StartBuild") || path.ends_with("/StartBuild") {
-            let req = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            store.builds.lock().unwrap().push(req);
+            let req = serde_json::from_slice(&body)
+                .ok()
+                .or_else(|| cbor::read(&mut &body[..]))
+                .unwrap_or(Value::Null);
+            store.builds.lock().unwrap().push(req.clone());
+            store.build(&req);
+        }
+        let ran = store.build_logs.lock().unwrap().len();
+        if ran > 0 {
+            let ended = |n: usize| {
+                json!({"id": format!("sandbox:{n}"), "buildStatus": "SUCCEEDED",
+                       "logs": {"groupName": BUILD_LOGS, "streamName": n.to_string()}})
+            };
+            let out = match path.rsplit('/').next().unwrap_or_default() {
+                "StartBuild" => json!({ "build": ended(ran - 1) }),
+                "BatchGetBuilds" => {
+                    let req = cbor::read(&mut &body[..]).unwrap_or(Value::Null);
+                    let of = |id: &Value| id.as_str()?.strip_prefix("sandbox:")?.parse().ok();
+                    let ids = req["ids"].as_array().into_iter().flatten();
+                    json!({ "builds": ids.filter_map(of).map(ended).collect::<Vec<Value>>() })
+                }
+                _ => json!({}),
+            };
+            let mut body = Vec::new();
+            cbor::write(&out, &mut body);
+            let kind = [
+                ("content-type", "application/cbor"),
+                ("smithy-protocol", "rpc-v2-cbor"),
+            ];
+            return (StatusCode::OK, kind, body).into_response();
         }
         return (
             StatusCode::BAD_REQUEST,
@@ -836,6 +1005,28 @@ async fn handle(
     }
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let (service, op) = target.split_once('.').unwrap_or(("", ""));
+    if op == "GetLogEvents" && req["logGroupName"] == json!(BUILD_LOGS) {
+        let log = req["logStreamName"].as_str().and_then(|n| {
+            store
+                .build_logs
+                .lock()
+                .unwrap()
+                .get(n.parse::<usize>().ok()?)
+                .cloned()
+        });
+        let events: Vec<Value> = log
+            .iter()
+            .flat_map(|l| l.lines())
+            .map(|l| json!({ "message": l, "timestamp": 1, "ingestionTime": 1 }))
+            .collect();
+        // CloudWatch gives the same token again at the end of a log.
+        let events = if req["nextToken"].is_null() {
+            events
+        } else {
+            Vec::new()
+        };
+        return ok(json!({ "events": events, "nextForwardToken": "end" }));
+    }
     if op == "UpdateItem" || op == "TransactWriteItems" {
         let held = store.stopped.lock().unwrap().take_if(|(v, _)| {
             let given = |w: &Value| {

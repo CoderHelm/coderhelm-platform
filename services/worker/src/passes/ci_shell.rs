@@ -12,7 +12,9 @@
 //! command is left out with the reason. What the script does with an exit
 //! code is part of the check: a script that reads its own exit code runs
 //! whole, as CI runs it, and a command whose failure CI throws away is no
-//! check.
+//! check. A variable the script sets has its value only where that is sure
+//! (set once, always, before it is read); any other is the shell's own to
+//! read, in the whole script.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
@@ -25,6 +27,9 @@ use super::checks::{self, CHANGED_FILES};
 
 /// What CI's runner folder is in the sandbox.
 const RUNNER_TEMP: &str = "/tmp/coderhelm-runner";
+/// Stands for the repository's folder in a value until the folder the
+/// command runs in is known ([`Vars::rooted`]).
+const ROOT: &str = "CODERHELM_REPOSITORY_FOLDER";
 
 /// What a variable of a CI step holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +68,39 @@ pub struct Vars {
     listing: BTreeSet<String>,
     /// The files a script wrote such a list to.
     lists: BTreeSet<String>,
+    /// The variables the step's script sets itself.
+    sets: BTreeMap<String, Set>,
+    /// The command after which any of them may hold something else (`eval`,
+    /// `source`).
+    loose: Option<usize>,
+    /// The repository's folder from the one the step runs in; `None` when
+    /// only CI knows that one.
+    root: Option<String>,
+}
+
+/// A variable a script sets.
+#[derive(Debug, Clone)]
+struct Set {
+    /// The command that sets it, counted over the script.
+    at: usize,
+    /// Set once, whatever happens: `value` holds after `at` and the
+    /// workflow's before it. Otherwise `value` is all it can be anywhere.
+    sure: bool,
+    value: Var,
+}
+
+/// What a command gives a variable.
+enum Gives {
+    /// `NAME=<text>`
+    Text(String),
+    /// `NAME+=<text>`
+    More(String),
+    /// `read NAME`, `mapfile NAME`
+    Fed,
+    /// `for NAME in <text>`
+    Each(String),
+    /// Something the shell works out (`let`, `unset`).
+    Other,
 }
 
 // -- Reading a script -------------------------------------------------------
@@ -74,12 +112,16 @@ enum Then {
     And,
     Or,
     Pipe,
+    /// `&`: nobody waits for it.
+    Back,
 }
 
 #[derive(Debug, Clone)]
 struct Part {
     cmd: String,
     then: Then,
+    /// [`Line::unsure`] of its line.
+    unsure: bool,
 }
 
 /// One line of a script, its continuation lines joined.
@@ -188,6 +230,10 @@ fn split(text: &str) -> Vec<Part> {
             '|' => Some((Then::Pipe, 1)),
             ';' => Some((Then::End, 1)),
             '\n' => Some((Then::End, 1)),
+            // Not of `2>&1`, `<&3` or `&> file`.
+            '&' if next != Some('>') && (i == 0 || !matches!(chars[i - 1], '>' | '<')) => {
+                Some((Then::Back, 1))
+            }
             _ => None,
         };
         let Some((then, len)) = then else {
@@ -199,6 +245,7 @@ fn split(text: &str) -> Vec<Part> {
             out.push(Part {
                 cmd: cmd.trim().to_string(),
                 then,
+                unsure: false,
             });
         }
         cmd.clear();
@@ -208,6 +255,7 @@ fn split(text: &str) -> Vec<Part> {
         out.push(Part {
             cmd: cmd.trim().to_string(),
             then: Then::End,
+            unsure: false,
         });
     }
     out
@@ -257,7 +305,7 @@ fn lines(script: &str) -> Vec<Line> {
                 unsure = true;
             }
         }
-        let parts = if closed(&text) {
+        let mut parts = if closed(&text) {
             split(&text)
         } else {
             checks::script_commands(&text)
@@ -265,9 +313,11 @@ fn lines(script: &str) -> Vec<Line> {
                 .map(|cmd| Part {
                     cmd,
                     then: Then::End,
+                    unsure,
                 })
                 .collect()
         };
+        parts.iter_mut().for_each(|p| p.unsure = unsure);
         out.push(Line {
             text,
             parts,
@@ -335,12 +385,84 @@ static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{?([A-Za-z_]\w*)
 static EXPR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$\{\{\s*(.*?)\s*\}\}").expect("valid"));
 
-/// Programs whose output a script may use here as it does in CI.
-const HARMLESS: &[&str] = &[
-    "pwd", "nproc", "find", "ls", "npm", "pnpm", "yarn", "node", "go", "which", "dirname",
-    "basename", "printf", "echo", "date", "mktemp", "grep", "sed", "awk", "head", "tail", "sort",
-    "uniq", "tr", "cut", "wc", "jq",
+/// Programs that only print, whatever they are given.
+const PRINTERS: &[&str] = &[
+    "pwd", "nproc", "ls", "which", "dirname", "basename", "printf", "echo", "mktemp", "grep",
+    "head", "tail", "tr", "cut", "wc", "jq",
 ];
+
+/// Whether a command inside `$( … )` only prints something, so a script may
+/// use it here as it does in CI. A program that can change files, or run
+/// code of the repository's, only in the forms that do neither.
+fn harmless(cmd: &str) -> bool {
+    let quiet = cmd
+        .replace("2>&1", "")
+        .replace("&>/dev/null", "")
+        .replace("2>/dev/null", "")
+        .replace("2> /dev/null", "")
+        .replace(">/dev/null", "")
+        .replace("> /dev/null", "");
+    let chars: Vec<char> = quiet.chars().collect();
+    let (bare_at, _) = outside(&chars);
+    if chars.iter().zip(bare_at).any(|(c, b)| *c == '>' && b) {
+        return false;
+    }
+    let ws: Vec<String> = command_words(&quiet)
+        .into_iter()
+        .skip_while(|w| is_assignment(w))
+        .map(|w| bare(&w).to_string())
+        .collect();
+    let args = ws.get(1..).unwrap_or_default();
+    let first = args.first().map(String::as_str).unwrap_or_default();
+    let has = |start: &str| args.iter().any(|a| a.starts_with(start));
+    let program = program(&quiet);
+    match program.as_str() {
+        p if PRINTERS.contains(&p) => true,
+        "date" => !has("-s") && !has("--set"),
+        "sort" => !has("-o") && !has("--output"),
+        "uniq" => args.iter().filter(|a| !a.starts_with('-')).count() < 2,
+        "sed" => !args.iter().any(|a| {
+            a.starts_with("--in-place")
+                || (a.starts_with('-') && !a.starts_with("--") && a.contains('i'))
+        }),
+        "awk" => !quiet.contains("system") && !quiet.contains('>') && !quiet.contains("| \""),
+        "find" => !["-delete", "-exec", "-ok", "-fprint", "-fls"]
+            .iter()
+            .any(|f| has(f)),
+        "npm" | "pnpm" | "yarn" => {
+            let second = args.get(1).map(String::as_str).unwrap_or_default();
+            matches!(
+                first,
+                "-v" | "--version" | "bin" | "prefix" | "root" | "ls" | "list"
+            ) || matches!(
+                (first, second),
+                ("config" | "pkg", "get") | ("store", "path") | ("cache", "dir")
+            )
+        }
+        "node" => {
+            matches!(first, "-v" | "--version")
+                || (matches!(first, "-p" | "--print")
+                    && args.len() == 2
+                    && READS_JSON.is_match(&args[1]))
+        }
+        "go" => match first {
+            "version" | "list" => true,
+            "env" => !has("-w") && !has("-u"),
+            _ => false,
+        },
+        // A check of its own, that the sandbox runs anyway.
+        _ => checks::classify_command(cmd).is_some_and(|m| m.sandbox),
+    }
+}
+
+/// `node -p` of a value in a JSON file, or of node's own version.
+static READS_JSON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^(?:require\(["'][\w./@-]+\.json["']\)|process\.versions?)[\w.\[\]"'-]*$"#)
+        .expect("valid")
+});
+
+/// How the names begin that CI's runner sets itself.
+const RUNNERS: &[&str] = &["GITHUB_", "RUNNER_", "ACTIONS_"];
 
 /// What the shell finds in a word once its variables are read.
 #[derive(Debug, Default)]
@@ -359,6 +481,7 @@ impl Vars {
             "GITHUB_OUTPUT" | "GITHUB_ENV" | "GITHUB_PATH" | "GITHUB_STEP_SUMMARY" => {
                 format!("{RUNNER_TEMP}/{}", name.to_lowercase())
             }
+            "GITHUB_WORKSPACE" => ROOT.to_string(),
             "CI" | "GITHUB_ACTIONS" => "true".into(),
             _ => return None,
         })
@@ -377,6 +500,9 @@ impl Vars {
         }
         if e == "runner.temp" {
             return Var::Is(RUNNER_TEMP.into());
+        }
+        if e == "github.workspace" {
+            return Var::Is(ROOT.into());
         }
         if let Some(v) = self.outputs.get(e) {
             return v.clone();
@@ -513,13 +639,9 @@ impl Vars {
         // `$(( … ))` is arithmetic.
         let sum = inner.starts_with('(');
         let same = sum
-            || lines(inner).iter().all(|l| {
-                !l.unsure
-                    && l.parts.iter().all(|p| {
-                        HARMLESS.contains(&program(&p.cmd).as_str())
-                            || checks::classify_command(&p.cmd).is_some()
-                    })
-            });
+            || lines(inner)
+                .iter()
+                .all(|l| !l.unsure && l.parts.iter().all(|p| harmless(&p.cmd)));
         let read = self.expand(inner);
         if !ended || !same || read.files || read.unknown.is_some() {
             r.unknown = Some(
@@ -571,8 +693,11 @@ impl Vars {
             }
             None => match (Self::builtin(name), or) {
                 (Some(v), _) => put(r, &v, double, shown),
-                (None, Some(d)) => self.or_else(r, d),
-                (None, None) => r.unknown = Some(shown.to_string()),
+                // CI's runner sets it, so CI never takes the default.
+                (None, Some(d)) if !RUNNERS.iter().any(|s| name.starts_with(s)) => {
+                    self.or_else(r, d)
+                }
+                _ => r.unknown = Some(shown.to_string()),
             },
         }
     }
@@ -646,104 +771,130 @@ impl Vars {
         Var::Is(out)
     }
 
-    /// Takes what `script` assigns, loops over and writes a list to.
+    /// Takes what `script` sets ([`Vars::sets`]) and the files it writes a
+    /// list to.
     fn read_script(&mut self, script: &[Line]) {
-        static TO_FILE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"(?:^|[^0-9&>])>{1,2}\s*("[^"]+"|'[^']+'|[^\s;&|"'<>()]+)"#)
-                .expect("valid")
-        });
-        let mut own: BTreeSet<String> = BTreeSet::new();
+        let parts: Vec<&Part> = script.iter().flat_map(|l| &l.parts).collect();
+        let maybe = conditional(&parts);
+        let given: Vec<Vec<(String, Gives)>> = parts.iter().map(|p| gives(&p.cmd)).collect();
+        // A name set twice, or only under a condition: no single value.
+        let mut unsure: BTreeSet<String> = BTreeSet::new();
+        let mut seen: BTreeSet<&String> = BTreeSet::new();
+        for (i, (name, g)) in given
+            .iter()
+            .enumerate()
+            .flat_map(|(i, g)| g.iter().map(move |g| (i, g)))
+        {
+            if maybe[i] || !seen.insert(name) || matches!(g, Gives::More(_) | Gives::Other) {
+                unsure.insert(name.clone());
+            }
+        }
+        let empty = || Var::Is(String::new());
+        // What each holds as the script goes on.
+        let mut now = self.clone();
+        let mut i = 0;
         for l in script {
-            if self.lists_files(&l.text) {
-                for m in TO_FILE.captures_iter(&l.text) {
-                    let f = bare(&m[1]);
-                    if !f.contains("GITHUB_") && !f.starts_with("/dev/") {
-                        self.lists.insert(f.to_string());
+            if now.lists_files(&l.text) {
+                for f in written_to(&l.text) {
+                    if !f.contains("GITHUB_") {
+                        now.lists.insert(f);
                     }
                 }
             }
             // A loop's list may be named where it ends.
-            let looped = self.lists_files(&l.text)
+            let looped = now.lists_files(&l.text)
                 || script
                     .iter()
-                    .any(|d| d.text.starts_with("done") && self.lists_files(&d.text));
-            let fed = if looped { Var::Files } else { Var::Live };
-            for p in &l.parts {
-                let mut ws = command_words(&p.cmd);
-                if ws.first().is_some_and(|w| {
-                    ["export", "local", "readonly", "declare", "typeset"].contains(&w.as_str())
-                }) {
-                    ws.remove(0);
-                    ws.retain(|w| !w.starts_with('-'));
-                }
-                if !ws.is_empty() && ws.iter().all(|w| is_assignment(w)) {
-                    for w in &ws {
-                        let (name, rhs) = w.split_once('=').expect("an assignment");
-                        let v = match (name.strip_suffix('+'), self.assigned(rhs)) {
-                            (None, v) => v,
-                            (Some(n), Var::Files) if self.names.get(n) != Some(&Var::Unknown) => {
-                                Var::Files
+                    .any(|d| d.text.starts_with("done") && now.lists_files(&d.text));
+            for _ in &l.parts {
+                for (name, g) in &given[i] {
+                    let v = match g {
+                        Gives::Fed if looped => Var::Files,
+                        Gives::Each(of) if now.lists_files(of) => Var::Files,
+                        Gives::Fed | Gives::Each(_) | Gives::Other => Var::Live,
+                        Gives::Text(rhs) => match now.assigned(rhs) {
+                            // It is made of one that has no single value.
+                            Var::Is(_)
+                                if NAME.captures_iter(rhs).any(|c| unsure.contains(&c[1])) =>
+                            {
+                                Var::Live
                             }
-                            (Some(_), _) => Var::Unknown,
-                        };
-                        self.take(&mut own, name.trim_end_matches('+'), v);
-                    }
-                    continue;
+                            v => v,
+                        },
+                        Gives::More(rhs) => match now.assigned(rhs) {
+                            Var::Is(_) => Var::Live,
+                            v => v,
+                        },
+                    };
+                    let sure = !unsure.contains(name);
+                    let value = if sure {
+                        v
+                    } else {
+                        either(now.names.get(name).cloned().unwrap_or_else(empty), v)
+                    };
+                    now.names.insert(name.clone(), value.clone());
+                    self.sets.insert(name.clone(), Set { at: i, sure, value });
                 }
-                match ws.first().map(String::as_str) {
-                    Some("for") if ws.get(2).is_some_and(|w| w == "in") => {
-                        let v = if self.lists_files(&ws[3..].join(" ")) {
-                            Var::Files
-                        } else {
-                            Var::Live
-                        };
-                        self.take(&mut own, &ws[1].clone(), v);
-                    }
-                    _ => {
-                        let Some(i) = ws
-                            .iter()
-                            .position(|w| ["read", "mapfile", "readarray"].contains(&w.as_str()))
-                        else {
-                            continue;
-                        };
-                        if !ws[..i].iter().all(|w| is_assignment(w)) {
-                            continue;
-                        }
-                        let names: Vec<String> = ws[i + 1..]
-                            .iter()
-                            .take_while(|w| !w.starts_with('<'))
-                            .filter(|w| is_assignment(&format!("{w}=")))
-                            .cloned()
-                            .collect();
-                        for n in names {
-                            self.take(&mut own, &n, fed.clone());
-                        }
-                    }
+                if ["eval", "source", "."].contains(&program(&parts[i].cmd).as_str()) {
+                    self.loose.get_or_insert(i);
                 }
+                i += 1;
             }
+        }
+        self.lists = now.lists;
+    }
+
+    /// The variables as the script's command `at` finds them.
+    fn at(&self, at: usize) -> Vars {
+        let mut out = self.clone();
+        for (name, s) in &self.sets {
+            // Before it is set: the workflow's own.
+            if !s.sure || s.at < at {
+                out.names.insert(name.clone(), s.value.clone());
+            }
+        }
+        out.after_loose(at)
+    }
+
+    /// The same for a line (its commands `from..to`) that the shell runs
+    /// with the rest of its script: it reads what the script sets itself.
+    fn in_script(&self, from: usize, to: usize) -> Vars {
+        let mut out = self.clone();
+        for (name, s) in &self.sets {
+            if s.sure && to <= s.at {
+                continue;
+            }
+            let unread = self.names.get(name) == Some(&Var::Unknown) && !(s.sure && s.at < from);
+            let v = match &s.value {
+                _ if unread => Var::Unknown,
+                Var::Is(_) => Var::Live,
+                v => v.clone(),
+            };
+            out.names.insert(name.clone(), v);
+        }
+        out.after_loose(from)
+    }
+
+    fn after_loose(mut self, at: usize) -> Vars {
+        if self.loose.is_some_and(|l| l < at) {
+            self.names.values_mut().for_each(|v| *v = Var::Unknown);
+        }
+        self
+    }
+
+    /// `text` with the repository's folder in it as the step's folder sees
+    /// it.
+    fn rooted(&self, text: String) -> Result<String, String> {
+        match &self.root {
+            _ if !text.contains(ROOT) => Ok(text),
+            Some(root) => Ok(text.replace(ROOT, root)),
+            None => Err("only CI knows the folder it runs in".into()),
         }
     }
 
-    /// `name` holds `v` from here. One the script gives two values holds
-    /// what the script makes of it.
-    fn take(&mut self, own: &mut BTreeSet<String>, name: &str, v: Var) {
-        let empty = Var::Is(String::new());
-        let again = !own.insert(name.to_string());
-        let v = match self.names.get(name).filter(|_| again) {
-            None => v,
-            Some(was) if *was == v => v,
-            Some(Var::Unknown) => Var::Unknown,
-            Some(was) if v == Var::Files && *was == empty => v,
-            Some(Var::Files) if v == empty => Var::Files,
-            Some(_) if v == Var::Unknown || v == Var::Files => Var::Unknown,
-            Some(Var::Files) => Var::Unknown,
-            Some(_) => Var::Live,
-        };
-        self.names.insert(name.to_string(), v);
-    }
-
-    /// What a script hands to later steps: `echo "name=value" >> …`.
-    fn handed(&self, script: &[Line]) -> Vec<(String, Var)> {
+    /// What a script hands to later steps: `echo "name=value" >> …`. One it
+    /// may not hand over, or hands over twice, holds nothing known.
+    fn handed(&self, script: &[Line]) -> BTreeMap<String, Var> {
         static HANDED: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
                 r#"(?s)^(?:echo|printf)\s+(?:-\w+\s+)*["']?(?:::set-output name=)?([A-Za-z_][\w-]*)(=|::|<<)(.*)$"#,
@@ -751,29 +902,40 @@ impl Vars {
             .expect("valid")
         });
         let listed = script.iter().any(|l| self.lists_files(&l.text));
-        script
-            .iter()
-            .flat_map(|l| &l.parts)
-            .filter_map(|p| {
-                let cmd = p.cmd.trim_start_matches(['{', '(', ' ']);
-                let m = HANDED.captures(cmd)?;
-                let v = if &m[2] == "<<" {
-                    if listed {
-                        Var::Files
-                    } else {
-                        Var::Unknown
-                    }
+        let parts: Vec<&Part> = script.iter().flat_map(|l| &l.parts).collect();
+        let maybe = conditional(&parts);
+        let mut out: BTreeMap<String, Var> = BTreeMap::new();
+        for (i, p) in parts.iter().enumerate() {
+            let mut cmd = p.cmd.trim_start_matches(['{', '(', ' ']);
+            while let Some((_, rest)) = cmd.split_once(' ').filter(|(w, _)| OPENERS.contains(w)) {
+                cmd = rest.trim_start();
+            }
+            let Some(m) = HANDED.captures(cmd) else {
+                continue;
+            };
+            let v = if &m[2] == "<<" {
+                if listed {
+                    Var::Files
                 } else {
-                    let rhs = m[3].rsplit_once(">>").map_or(&m[3], |(v, _)| v).trim();
-                    let rhs = rhs.strip_suffix(['"', '\'']).unwrap_or(rhs);
-                    match self.assigned(&format!("\"{rhs}\"")) {
-                        Var::Live => Var::Unknown,
-                        v => v,
-                    }
-                };
-                Some((m[1].to_string(), v))
-            })
-            .collect()
+                    Var::Unknown
+                }
+            } else {
+                let rhs = m[3].rsplit_once(">>").map_or(&m[3], |(v, _)| v).trim();
+                let rhs = rhs.strip_suffix(['"', '\'']).unwrap_or(rhs);
+                match self.at(i).assigned(&format!("\"{rhs}\"")) {
+                    Var::Live => Var::Unknown,
+                    v => v,
+                }
+            };
+            let name = m[1].to_string();
+            let v = match out.remove(&name) {
+                Some(was) if was != v => Var::Unknown,
+                None if maybe[i] && v != Var::Files => Var::Unknown,
+                _ => v,
+            };
+            out.insert(name, v);
+        }
+        out
     }
 
     // -- What the sandbox runs ----------------------------------------------
@@ -851,10 +1013,18 @@ impl Vars {
     }
 
     /// The step's whole script as one command, when the sandbox can run all
-    /// of it the way CI does.
-    fn whole(&self, script: &[Line], pipefail: bool) -> Option<String> {
+    /// of it the way CI does. The shell sets the script's own variables.
+    fn whole(&self, script: &[Line], shell: &Shell) -> Option<String> {
         let mut text: Vec<String> = Vec::new();
+        for name in self.sets.keys() {
+            if let Some(Var::Is(v)) = self.names.get(name) {
+                text.push(format!("export {name}='{}'", v.replace('\'', "'\\''")));
+            }
+        }
+        let mut to = 0;
         for l in script {
+            let from = to;
+            to += l.parts.len();
             // CoderHelm's own install step ran before the checks.
             if l.parts.iter().all(|p| is_install(&p.cmd)) {
                 continue;
@@ -866,7 +1036,7 @@ impl Vars {
                     || SCRIPT_WORDS.contains(&program.as_str())
                     || checks::classify_command(&p.cmd).is_some_and(|m| m.sandbox)
             });
-            let r = self.expand(&l.text);
+            let r = self.in_script(from, to).expand(&l.text);
             if l.unsure || !known || r.files || r.unknown.is_some() {
                 return None;
             }
@@ -874,32 +1044,63 @@ impl Vars {
         }
         // A line that ends in `&&` goes on in the next.
         let text = text.join("\n").replace("&&\n", "&& ");
-        let flags = if pipefail { "-eo pipefail" } else { "-e" };
-        Some(format!("bash {flags} -c '{}'", text.replace('\'', "'\\''")))
+        let moves = script
+            .iter()
+            .flat_map(|l| &l.parts)
+            .any(|p| program(&p.cmd) == "cd");
+        if moves && text.contains(ROOT) {
+            return None;
+        }
+        let text = self.rooted(text).ok()?;
+        Some(format!(
+            "bash {} -c '{}'",
+            shell.flags,
+            text.replace('\'', "'\\''")
+        ))
     }
 
     /// Each check command of a step's script and how the sandbox runs it.
-    fn commands(&self, script: &[Line], pipefail: bool) -> Vec<(String, Runs)> {
+    fn commands(&self, script: &[Line], shell: &Shell) -> Vec<(String, Runs)> {
         let parts: Vec<&Part> = script.iter().flat_map(|l| &l.parts).collect();
-        let decides = decides(&parts);
-        let whole = self.whole(script, pipefail);
+        let decides = shell.goes_on || decides(&parts);
+        let moves = parts.iter().any(|p| program(&p.cmd) == "cd");
+        let whole = self.whole(script, shell).filter(|_| shell.other.is_none());
         let mut out = Vec::new();
         for (i, p) in parts.iter().enumerate() {
-            if thrown_away(&parts, i) || checks::classify_command(&p.cmd).is_none() {
+            if checks::classify_command(&p.cmd).is_none() {
                 continue;
             }
-            let one = self.resolve(&p.cmd);
+            let thrown = thrown_away(&parts, i);
+            if thrown && !read_later(&parts, i) {
+                continue;
+            }
+            let mut one = self.at(i).resolve(&p.cmd);
+            if moves && one.as_ref().is_ok_and(|c| c.contains(ROOT)) {
+                one = Err("only CI knows the folder it runs in".into());
+            }
+            let one = one.and_then(|c| self.rooted(c));
             let mut runs = Runs {
                 read: true,
                 cmd: one.clone().ok(),
                 ..Default::default()
             };
-            if decides || one.is_err() {
+            if let Some(s) = &shell.other {
+                runs.cmd = None;
+                runs.why_not = format!("it runs in the shell `{s}`");
+            } else if p.unsure {
+                runs.cmd = None;
+                runs.why_not = "it takes text its script holds, and only CI can run that".into();
+            } else if decides || thrown || one.is_err() {
                 runs.script = whole.clone();
             }
-            if runs.script.is_none() {
+            if runs.script.is_none() && runs.why_not.is_empty() {
                 match one {
                     Err(why) => runs.why_not = why,
+                    Ok(_) if thrown => {
+                        runs.why_not = "its script decides the result from what the check \
+                                        printed, and only CI can run all of it"
+                            .into();
+                    }
                     Ok(_) if decides && !passes_on(&parts) => {
                         runs.why_not = "its script decides the result from the exit code, and \
                                         only CI can run all of it"
@@ -912,6 +1113,202 @@ impl Vars {
         }
         out
     }
+}
+
+/// The shell a step runs in.
+struct Shell {
+    /// `bash`'s flags for it.
+    flags: &'static str,
+    /// It goes on after a command that failed.
+    goes_on: bool,
+    /// Another shell than bash or sh.
+    other: Option<String>,
+}
+
+impl Shell {
+    fn of(named: Option<&str>) -> Shell {
+        let named = named.unwrap_or("sh").trim();
+        let ws: Vec<&str> = named.split_whitespace().collect();
+        let first = ws.first().copied().unwrap_or("sh");
+        let known = matches!(first.rsplit('/').next(), Some("bash" | "sh"));
+        // GitHub gives the short names its own flags.
+        let short = ws.len() < 2;
+        let goes_on = !short
+            && !ws
+                .iter()
+                .any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('e'));
+        let pipefail = named == "bash" || named.contains("pipefail");
+        Shell {
+            flags: match (goes_on, pipefail) {
+                (true, true) => "-o pipefail",
+                (true, false) => "+e",
+                (false, true) => "-eo pipefail",
+                (false, false) => "-e",
+            },
+            goes_on,
+            other: (!known).then(|| first.to_string()),
+        }
+    }
+}
+
+/// All a variable can hold that holds `a` or `b`.
+fn either(a: Var, b: Var) -> Var {
+    let none = |v: &Var| matches!(v, Var::Is(s) if s.is_empty());
+    match (a, b) {
+        (a, b) if a == b => a,
+        (Var::Unknown, _) | (_, Var::Unknown) => Var::Unknown,
+        (Var::Files, o) | (o, Var::Files) if none(&o) => Var::Files,
+        (Var::Files, _) | (_, Var::Files) => Var::Unknown,
+        _ => Var::Live,
+    }
+}
+
+/// The variables a command sets.
+fn gives(cmd: &str) -> Vec<(String, Gives)> {
+    let mut ws = command_words(cmd);
+    let first = ws.first().cloned().unwrap_or_default();
+    if ["export", "local", "readonly", "declare", "typeset"].contains(&first.as_str()) {
+        ws.remove(0);
+        ws.retain(|w| !w.starts_with('-') && is_assignment(w));
+    }
+    let named = |w: &str| is_assignment(&format!("{w}="));
+    if !ws.is_empty() && ws.iter().all(|w| is_assignment(w)) {
+        return ws
+            .iter()
+            .filter_map(|w| w.split_once('='))
+            .map(|(name, rhs)| match name.strip_suffix('+') {
+                Some(n) => (n.to_string(), Gives::More(rhs.to_string())),
+                None => (name.to_string(), Gives::Text(rhs.to_string())),
+            })
+            .collect();
+    }
+    if first == "for" && ws.get(2).is_some_and(|w| w == "in") {
+        return vec![(ws[1].clone(), Gives::Each(ws[3..].join(" ")))];
+    }
+    if first == "unset" || first == "let" || cmd.contains("((") || first == "getopts" {
+        static WORD: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"[A-Za-z_]\w*").expect("valid"));
+        // `$(( … ))` sets nothing.
+        let from = if cmd.contains("((") && !["unset", "let", "getopts"].contains(&first.as_str()) {
+            let chars: Vec<char> = cmd.chars().collect();
+            let (bare_at, _) = outside(&chars);
+            let open = (0..chars.len().saturating_sub(1))
+                .find(|&i| bare_at[i] && chars[i] == '(' && chars[i + 1] == '(');
+            open.map_or(String::new(), |i| chars[i..].iter().collect())
+        } else {
+            ws[1..].join(" ")
+        };
+        return WORD
+            .find_iter(&from)
+            .map(|m| (m.as_str().to_string(), Gives::Other))
+            .collect();
+    }
+    if first == "printf" && ws.get(1).is_some_and(|w| w == "-v") {
+        return ws
+            .get(2)
+            .map(|n| (n.clone(), Gives::Other))
+            .into_iter()
+            .collect();
+    }
+    let Some(i) = ws
+        .iter()
+        .position(|w| ["read", "mapfile", "readarray"].contains(&w.as_str()))
+        .filter(|&i| ws[..i].iter().all(|w| is_assignment(w)))
+    else {
+        return Vec::new();
+    };
+    ws[i + 1..]
+        .iter()
+        .take_while(|w| !w.starts_with('<'))
+        .filter(|w| named(w))
+        .map(|n| (n.clone(), Gives::Fed))
+        .collect()
+}
+
+/// How many `(` and `)` a command has outside its quotes.
+fn parens(cmd: &str) -> (usize, usize) {
+    let chars: Vec<char> = cmd.chars().collect();
+    let (bare_at, _) = outside(&chars);
+    let count = |x: char| {
+        chars
+            .iter()
+            .zip(&bare_at)
+            .filter(|(c, b)| **c == x && **b)
+            .count()
+    };
+    (count('('), count(')'))
+}
+
+/// For each command of a script: whether what it sets may not hold after it.
+/// It runs under a condition or in a loop, or in a shell of its own.
+fn conditional(parts: &[&Part]) -> Vec<bool> {
+    // What is open: `i` until `fi`, `done` or `esac`, `{`, `(`.
+    let mut open: Vec<(char, bool)> = Vec::new();
+    let close = |open: &mut Vec<(char, bool)>, what: char| {
+        if let Some(i) = open.iter().rposition(|(c, _)| *c == what) {
+            open.truncate(i);
+        }
+    };
+    let mut before = Then::End;
+    let mut out = Vec::new();
+    for p in parts {
+        let own = matches!(before, Then::And | Then::Or | Then::Pipe)
+            || matches!(p.then, Then::Pipe | Then::Back);
+        let ws = words(&p.cmd);
+        // `name() {`: its body runs when it is called.
+        let body = ws.first().is_some_and(|w| {
+            w == "function" || w.ends_with("()") || ws.get(1).is_some_and(|n| n == "()")
+        });
+        let mut led = 0;
+        for w in &ws {
+            match w.as_str() {
+                "if" | "while" | "until" | "for" | "case" | "select" => open.push(('i', true)),
+                "fi" | "done" | "esac" => close(&mut open, 'i'),
+                "}" => close(&mut open, '{'),
+                "{" => open.push(('{', own || body)),
+                "then" | "do" | "else" | "elif" | "!" => {}
+                _ if body => {}
+                w if w.starts_with('(') && !w.starts_with("((") => {
+                    led = w.chars().take_while(|c| *c == '(').count();
+                    (0..led).for_each(|_| open.push(('(', true)));
+                    if w.len() > led {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        out.push(own || open.iter().any(|(_, maybe)| *maybe));
+        let (opens, closes) = parens(&p.cmd);
+        for _ in 0..closes.saturating_sub(opens.saturating_sub(led)) {
+            // A `case` pattern's own `)` closes nothing.
+            if open.last().is_some_and(|(c, _)| *c == '(') {
+                open.pop();
+            }
+        }
+        before = p.then;
+    }
+    out
+}
+
+/// The files a command writes to: where its output goes, and a report's
+/// path.
+fn written_to(cmd: &str) -> Vec<String> {
+    static TO_FILE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:^|[^0-9&>])>{1,2}\s*("[^"]+"|'[^']+'|[^\s;&|"'<>()]+)"#).expect("valid")
+    });
+    static REPORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?:^|\s)(?:-o|(?i:--output-?file|--output|--out|--out-?file|--report-file|--junit-?xml))(?:=|\s+)("[^"]+"|'[^']+'|[^\s;&|"'<>()]+)"#,
+        )
+        .expect("valid")
+    });
+    TO_FILE
+        .captures_iter(cmd)
+        .chain(REPORT.captures_iter(cmd))
+        .map(|m| bare(&m[1]).to_string())
+        .filter(|f| !f.starts_with("/dev/") && !f.starts_with('-'))
+        .collect()
 }
 
 /// Puts a value where the shell would: whole inside quotes, as words
@@ -944,7 +1341,11 @@ fn unquoted(word: &str) -> String {
         match c {
             '\'' if !double => single = !single,
             '"' if !single => double = !double,
-            '\\' if !single => out.extend(it.next()),
+            // Inside double quotes it stands for itself before most.
+            '\\' if !single => match it.next() {
+                Some(n) if double && !matches!(n, '"' | '\\' | '$' | '`') => out.extend(['\\', n]),
+                n => out.extend(n),
+            },
             c => out.push(c),
         }
     }
@@ -1105,6 +1506,7 @@ fn decides(parts: &[&Part]) -> bool {
     parts.iter().enumerate().any(|(i, p)| {
         p.cmd.contains("$?")
             || p.cmd.contains("PIPESTATUS")
+            || (program(&p.cmd) == "set" && p.cmd.contains("+e"))
             || (p.then == Then::And
                 && checks::classify_command(&p.cmd).is_some()
                 && parts.get(i + 1).is_some_and(|n| program(&n.cmd) == "exit"))
@@ -1154,15 +1556,85 @@ fn passes_on(parts: &[&Part]) -> bool {
     (same || any) && !changed && !forgiven
 }
 
-/// Whether CI goes on when command `i` fails (`… || true`): no check then.
-/// One that notes the failure for a later step still is.
+/// What a command that keeps another's output (`out=$( … )`) runs for it.
+fn kept_output(cmd: &str) -> Option<String> {
+    let ws = command_words(cmd);
+    let (_, value) = ws.first().filter(|w| is_assignment(w))?.split_once('=')?;
+    let value = bare(value);
+    value
+        .strip_prefix("$(")
+        .and_then(|v| v.strip_suffix(')'))
+        .map(str::to_string)
+}
+
+/// Whether CI goes on when command `i` fails (`… || true`): nothing in what
+/// runs then can end with an error. One that notes the failure for a later
+/// step counts, and so does any this isn't sure of.
 fn thrown_away(parts: &[&Part], i: usize) -> bool {
-    parts[i].then == Then::Or
-        && parts.get(i + 1).is_some_and(|n| {
-            matches!(program(&n.cmd).as_str(), "true" | ":" | "echo" | "printf")
-                && !n.cmd.contains('>')
-                && matches!(n.then, Then::End)
-        })
+    // `out=$(npx eslint . || true)`
+    if let Some(inside) = kept_output(&parts[i].cmd) {
+        let inside = split(&inside);
+        let inside: Vec<&Part> = inside.iter().collect();
+        let check = inside
+            .iter()
+            .position(|p| checks::classify_command(&p.cmd).is_some());
+        if check.is_some_and(|j| thrown_away(&inside, j)) {
+            return true;
+        }
+    }
+    if parts[i].then != Then::Or {
+        return false;
+    }
+    let mut depth = 0i64;
+    for p in &parts[i + 1..] {
+        let cmd = p.cmd.replace(">&2", "").replace(">&1", "");
+        let ws = command_words(&cmd);
+        let word = |i: usize| ws.get(i).map(|w| bare(w).trim_end_matches(')'));
+        let fine = match word(0) {
+            None => true,
+            Some("true" | ":" | "echo" | "printf") => !cmd.contains('>'),
+            Some("exit") => word(1) == Some("0"),
+            Some(w) => w.is_empty(),
+        };
+        if !fine {
+            return false;
+        }
+        let (opens, closes) = parens(&cmd);
+        let braces = |b: &str| words(&cmd).iter().filter(|w| *w == b).count() as i64;
+        depth += opens as i64 - closes as i64 + braces("{") - braces("}");
+        if depth <= 0 {
+            return p.then == Then::End;
+        }
+    }
+    false
+}
+
+/// Whether something after command `i` reads what it wrote or printed and
+/// may end with an error for it.
+fn read_later(parts: &[&Part], i: usize) -> bool {
+    let plain = |s: &str| s.replace(['"', '\''], "").replace(['{', '}'], "");
+    let mut names: Vec<String> = written_to(&parts[i].cmd).iter().map(|f| plain(f)).collect();
+    let ws = command_words(&parts[i].cmd);
+    if let Some((n, _)) = ws
+        .first()
+        .filter(|w| is_assignment(w))
+        .and_then(|w| w.split_once('='))
+    {
+        names.push(format!("${n}"));
+    }
+    let rest = &parts[i + 1..];
+    let Some(read) = rest.iter().position(|p| {
+        let cmd = plain(&p.cmd);
+        names.iter().any(|n| cmd.contains(n.as_str()))
+    }) else {
+        return false;
+    };
+    const SHOW: &[&str] = &[
+        "", "echo", "printf", "cat", "head", "tail", "tee", "true", ":", "rm",
+    ];
+    rest[read..]
+        .iter()
+        .any(|p| !SHOW.contains(&program(&p.cmd).as_str()))
 }
 
 // -- For the readers of a workflow ------------------------------------------
@@ -1177,6 +1649,19 @@ pub struct JobCommand {
 
 fn at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a Value> {
     path.iter().try_fold(v, |v, k| v.get(*k))
+}
+
+/// The way from `dir` up to the repository's folder.
+fn up_from(dir: &str) -> Option<String> {
+    let dir = dir.trim().trim_start_matches("./").trim_matches('/');
+    if dir.is_empty() || dir == "." {
+        return Some(".".into());
+    }
+    let steps = dir
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .count();
+    checks::is_plain_path(dir).then(|| vec![".."; steps].join("/"))
 }
 
 /// The check commands of a workflow's job, with the variables its steps have
@@ -1212,21 +1697,32 @@ fn walk(workflow: &Value, job: &Value, vars: &Vars) -> (Vec<JobCommand>, Vars) {
                 .or_else(|| default(key))
         };
         let dir = own("working-directory").map(|d| match here.templated(&d) {
-            Var::Is(d) => d,
+            Var::Is(d) => match d.strip_prefix(ROOT) {
+                Some(in_it) => in_it.trim_start_matches('/').to_string(),
+                None => d,
+            },
             _ => d,
         });
-        let pipefail = own("shell").is_some_and(|s| s.trim() == "bash");
-        for (cmd, runs) in here.commands(&script, pipefail) {
+        here.root = up_from(dir.as_deref().unwrap_or_default());
+        let shell = Shell::of(own("shell").as_deref());
+        for (cmd, runs) in here.commands(&script, &shell) {
             out.push(JobCommand {
                 dir: dir.clone(),
                 cmd,
                 runs,
             });
         }
-        let handed = here.handed(&script);
+        let mut handed = here.handed(&script);
+        if step.get("if").is_some() {
+            // It may not run.
+            handed
+                .values_mut()
+                .filter(|v| **v != Var::Files)
+                .for_each(|v| *v = Var::Unknown);
+        }
         vars.lists.extend(here.lists.iter().cloned());
         if run.contains("GITHUB_ENV") {
-            vars.names.extend(handed.iter().cloned());
+            vars.names.extend(handed.clone());
         }
         if !id.is_empty() && (run.contains("GITHUB_OUTPUT") || run.contains("::set-output")) {
             for (name, v) in handed {
@@ -1268,7 +1764,11 @@ pub fn job_commands(workflow: &Value, job: &Value, vars: &Vars) -> Vec<JobComman
 
 /// A command read without its workflow, fit for the sandbox.
 pub fn alone(cmd: &str) -> Result<String, String> {
-    Vars::default().resolve(cmd)
+    let vars = Vars {
+        root: Some(".".into()),
+        ..Default::default()
+    };
+    vars.resolve(cmd).and_then(|c| vars.rooted(c))
 }
 
 /// A command as people read it: without what feeds it its files.
@@ -1287,18 +1787,56 @@ pub fn shown(cmd: &str) -> String {
     ws.join(" ")
 }
 
-/// The folders under `/tmp` that `cmd` writes a file to. CI's script made
-/// them in another step.
+/// The folders `cmd` writes a file to: under `/tmp`, and the repository's
+/// own from its root. CI's script made them before, in this step or another.
 pub fn report_dirs(cmd: &str) -> Vec<String> {
     static TMP: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"/tmp/[A-Za-z0-9._/-]+").expect("valid"));
+        LazyLock::new(|| Regex::new(r#"(=["']?)?(/tmp/[A-Za-z0-9._/-]+)"#).expect("valid"));
     let mut out: Vec<String> = Vec::new();
-    for m in TMP.find_iter(cmd) {
-        let Some((dir, _)) = m.as_str().rsplit_once('/') else {
+    let mut add = |dir: &str| {
+        if !dir.is_empty() && dir != "/tmp" && !dir.contains("..") && !out.iter().any(|d| d == dir)
+        {
+            out.push(dir.to_string());
+        }
+    };
+    for m in TMP.captures_iter(cmd) {
+        let path = &m[2];
+        let Some((dir, last)) = path.rsplit_once('/') else {
             continue;
         };
-        if dir != "/tmp" && !dir.contains("..") && !out.iter().any(|d| d == dir) {
-            out.push(dir.to_string());
+        add(dir);
+        // `OUT=/tmp/reports`, read as `$OUT/…`.
+        if m.get(1).is_some() && !last.contains('.') && cmd.contains("bash ") {
+            add(path);
+        }
+    }
+    for part in cmd.split(checks::CMD_JOIN) {
+        let (dir, inner) = checks::in_dir(part);
+        let whole = inner
+            .strip_prefix("bash ")
+            .and_then(|r| r.split_once(" -c '"))
+            .and_then(|(_, r)| r.strip_suffix('\''))
+            .map(|r| r.replace("'\\''", "'"));
+        for f in written_to(whole.as_deref().unwrap_or(inner)) {
+            let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/');
+            if f.starts_with('/') || !f.chars().all(safe) {
+                continue;
+            }
+            let Some((to, _)) = f.rsplit_once('/') else {
+                continue;
+            };
+            let mut at: Vec<&str> = Vec::new();
+            let mut inside = true;
+            for s in dir.unwrap_or_default().split('/').chain(to.split('/')) {
+                match s {
+                    "" | "." => {}
+                    ".." => inside &= at.pop().is_some(),
+                    s => at.push(s),
+                }
+            }
+            if inside {
+                add(&at.join("/"));
+            }
         }
     }
     out
@@ -1515,6 +2053,236 @@ exit "$code""#;
         // `shell: bash` also fails on a pipe.
         let whole = runs("", "        shell: bash\n", LINT);
         assert!(whole[0].starts_with("bash -eo pipefail -c '"), "{whole:?}");
+    }
+
+    /// `|| …` drops a failure only when nothing in it can end with an error.
+    #[test]
+    fn a_failure_ci_passes_on_with_words_of_its_own_still_counts() {
+        for run in [
+            "npx eslint . || { echo \"::error::lint failed\"; exit 1; }",
+            "npx eslint . || (echo x; exit 1)",
+            "npx eslint . || {\n  echo x\n  exit 1\n}",
+            "npx eslint . || exit 1",
+            "npx eslint . || echo x && exit 1",
+        ] {
+            assert_eq!(one(run), "npx eslint .", "{run}");
+        }
+        let tests = ci("", "", "npm test || { echo \"tests failed\"; exit 1; }");
+        assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].kind, CheckKind::Tests);
+        for run in [
+            "npx eslint . || echo x",
+            "npx eslint . || true",
+            "npx eslint . || echo x >&2",
+            "npx eslint . || { echo x; echo y; }",
+            "npx eslint . || (echo x; exit 0)",
+            "(npx eslint . || echo x)",
+        ] {
+            assert!(ci("", "", run).is_empty(), "{run}");
+        }
+    }
+
+    /// What `run` ends with in a shell, with an eslint that exits `code` and
+    /// writes down what it was given.
+    fn ends(run: &str, code: i32) -> (Option<i32>, String) {
+        let given = std::env::temp_dir().join(format!("ch-given-{}", ulid::Ulid::new()));
+        let npx = format!(
+            "npx() {{ echo \"$*\" >> '{}'; return {code}; }}; export -f npx\n",
+            given.display()
+        );
+        let out = std::process::Command::new("bash")
+            .args(["-c", &format!("{npx}{run}")])
+            .output()
+            .expect("bash runs");
+        let said = std::fs::read_to_string(&given).unwrap_or_default();
+        let _ = std::fs::remove_file(&given);
+        (out.status.code(), said.trim().to_string())
+    }
+
+    /// A variable set only sometimes has no value to put in its place: the
+    /// script runs whole and the shell sets it.
+    #[test]
+    fn a_variable_set_under_a_condition_is_the_shells() {
+        let passed = "set +e\nnpx eslint .\nif [ $? -eq 0 ]; then ok=1; fi\nif [ \"$ok\" != 1 ]; then exit 1; fi";
+        assert_eq!(ends(&one(passed), 1).0, Some(1));
+        assert_eq!(ends(&one(passed), 0).0, Some(0));
+        let failed = "npx eslint . || failed=1\nif [ \"$failed\" = 1 ]; then exit 1; fi";
+        assert_eq!(ends(&one(failed), 1).0, Some(1));
+        assert_eq!(ends(&one(failed), 0).0, Some(0));
+        let flag = |test: &str| format!("if [ {test} ]; then X=\"--fix\"; fi\nnpx eslint . $X");
+        assert_eq!(ends(&one(&flag("a = b")), 0).1, "eslint .");
+        assert_eq!(ends(&one(&flag("a = a")), 0).1, "eslint . --fix");
+        // One it always sets stays the shell's too, in a script that runs whole.
+        let always = one(&format!(
+            "X=src\n{}",
+            passed.replace("eslint .", "eslint $X")
+        ));
+        assert!(always.contains("npx eslint $X"), "{always}");
+        assert_eq!(ends(&always, 1), (Some(1), "eslint src".to_string()));
+        // The workflow's own value stands until the script sets another.
+        let env = "        env:\n          X: src\n";
+        let sometimes = "if [ a = b ]; then X=tests; fi\nnpx eslint $X";
+        assert_eq!(ends(&runs("", env, sometimes)[0], 0).1, "eslint src");
+        // Set twice, in a loop, in a function, after `&&`, in a subshell.
+        for run in [
+            "X=a\nX=b\nnpx eslint $X",
+            "for i in 1 2; do X=a$i; done\nnpx eslint $X",
+            "[ -n \"$CI\" ] && X=a\nnpx eslint $X",
+            "(X=a)\nnpx eslint $X",
+        ] {
+            let all = runs("", "", run);
+            assert!(!all.iter().any(|c| c.starts_with("npx")), "{run}: {all:?}");
+        }
+        // A script the sandbox can't run whole: CI does it, and it is said.
+        let deploy = "if [ -n \"$CI\" ]; then X=--fix; fi\n./setup.sh\nnpx eslint . $X";
+        assert!(runs("", "", deploy).is_empty());
+        assert_eq!(left_to_ci(&ci("", "", deploy)).len(), 1);
+    }
+
+    #[test]
+    fn a_variable_has_its_value_from_where_it_is_set() {
+        let env = "        env:\n          X: src\n";
+        let all = runs("", env, "npx eslint $X\nX=tests\nnpx eslint $X --quiet");
+        assert_eq!(all, vec!["npx eslint src &&\nnpx eslint tests --quiet"]);
+        // One a step may not hand over isn't known to the next.
+        for before in [
+            "      - run: if [ -n \"$A\" ]; then echo \"F=--fix\" >> \"$GITHUB_ENV\"; fi\n",
+            "      - run: echo \"F=-f\" >> \"$GITHUB_ENV\"\n      - run: if [ -n \"$A\" ]; then echo \"F=--fix\" >> \"$GITHUB_ENV\"; fi\n",
+            "      - if: failure()\n        run: echo \"F=--fix\" >> \"$GITHUB_ENV\"\n",
+        ] {
+            assert!(runs(before, "", "npx eslint . $F").is_empty(), "{before}");
+            assert_eq!(left_to_ci(&ci(before, "", "npx eslint . $F")).len(), 1);
+        }
+    }
+
+    /// CI's runner always sets these: their default is never what CI uses.
+    #[test]
+    fn a_name_of_the_runner_has_no_default() {
+        for run in [
+            "npx eslint . --rule \"${GITHUB_BASE_REF:-main}\"",
+            "npx eslint . --rule \"${RUNNER_OS-Linux}\"",
+        ] {
+            assert!(runs("", "", run).is_empty(), "{run}");
+            assert_eq!(left_to_ci(&ci("", "", run)).len(), 1, "{run}");
+        }
+    }
+
+    #[test]
+    fn the_workspace_is_the_repositorys_folder() {
+        assert_eq!(
+            one("npx eslint \"$GITHUB_WORKSPACE/src\""),
+            "npx eslint \"./src\""
+        );
+        let env = "        env:\n          OUT: ${{ github.workspace }}/reports\n        working-directory: apps/web\n";
+        let all = runs("", env, "npx eslint . -o \"$OUT/r.json\"");
+        assert_eq!(
+            all,
+            vec!["(cd 'apps/web' && npx eslint . -o \"../../reports/r.json\")"]
+        );
+        assert_eq!(report_dirs(&all[0]), vec!["reports"]);
+        let at = "        working-directory: ${{ github.workspace }}/apps/web\n";
+        assert_eq!(
+            runs("", at, "npx eslint ."),
+            vec!["(cd 'apps/web' && npx eslint .)"]
+        );
+    }
+
+    #[test]
+    fn a_report_goes_to_a_folder_the_script_made() {
+        let cmd = one("OUT=reports\nmkdir -p $OUT\nnpx eslint . > \"$OUT/r.txt\"");
+        assert_eq!(cmd, "npx eslint . > \"reports/r.txt\"");
+        assert_eq!(report_dirs(&cmd), vec!["reports"]);
+        assert_eq!(
+            report_dirs("(cd 'apps/web' && npx eslint . --output-file=out/lint/r.json)"),
+            vec!["apps/web/out/lint"]
+        );
+        assert!(report_dirs("npx eslint . -o r.json > ../../../x/y 2>&1").is_empty());
+    }
+
+    /// Its failure is dropped, and a later line decides from its output.
+    #[test]
+    fn a_check_read_from_its_output_is_never_dropped() {
+        let read = "npx eslint . > /tmp/ch-read/out.txt || true\ngrep -q error /tmp/ch-read/out.txt && exit 1\nexit 0";
+        assert!(one(read).starts_with("bash -e -c '"), "{}", one(read));
+        for run in [
+            "npx eslint . -f json -o r.json || true\nnode ci/count.js r.json",
+            "out=$(npx eslint . || true)\n./ci/judge.sh \"$out\"",
+        ] {
+            assert!(runs("", "", run).is_empty(), "{run}");
+            assert_eq!(left_to_ci(&ci("", "", run)).len(), 1, "{run}");
+        }
+        // Only shown: thrown away as before.
+        assert!(ci("", "", "npx eslint . > out.txt || true\ncat out.txt").is_empty());
+    }
+
+    #[test]
+    fn another_shell_and_text_from_the_script_are_left_to_ci() {
+        for (extra, run) in [
+            ("        shell: pwsh\n", "npx eslint ."),
+            ("        shell: python\n", "npx eslint ."),
+            ("", "npx eslint --stdin <<EOF\nlet a = 1\nEOF"),
+        ] {
+            assert!(runs("", extra, run).is_empty(), "{run}");
+            assert_eq!(left_to_ci(&ci("", extra, run)).len(), 1, "{run}");
+        }
+        let exact = "        shell: bash --noprofile --norc -eo pipefail {0}\n";
+        assert_eq!(runs("", exact, "npx eslint ."), vec!["npx eslint ."]);
+        // A shell that goes on after a failure: the script decides.
+        let on = runs("", "        shell: bash {0}\n", "npx eslint .\necho done");
+        assert_eq!(ends(&on[0], 1).0, Some(0));
+    }
+
+    #[test]
+    fn a_command_left_in_the_background_ends_there() {
+        let both = runs("", "", "npx prettier --check . & npx eslint . 2>&1 &\nwait");
+        assert_eq!(both, vec!["npx prettier --check .", "npx eslint . 2>&1"]);
+    }
+
+    /// `$( … )` runs here only when it changes nothing.
+    #[test]
+    fn a_program_inside_a_command_only_prints() {
+        for inside in [
+            "nproc",
+            "npm root",
+            "npm pkg get name",
+            "node -p \"require('./package.json').version\"",
+            "find src -name '*.js' | sort",
+            "sed -n 1p .nvmrc 2>/dev/null",
+            "go env GOPATH",
+        ] {
+            assert!(split(inside).iter().all(|p| harmless(&p.cmd)), "{inside}");
+        }
+        for inside in [
+            "npm run build",
+            "npm install",
+            "npm exec thing",
+            "node scripts/write.js",
+            "node -p \"require('./write.js')\"",
+            "node -e 'require(\"fs\").rmSync(\"src\")'",
+            "find . -name '*.js' -delete",
+            "find . -exec rm {} +",
+            "sed -i s/a/b/ src/a.js",
+            "echo x > src/a.js",
+            "go env -w A=b",
+            "curl example.com",
+        ] {
+            assert!(!split(inside).iter().all(|p| harmless(&p.cmd)), "{inside}");
+            assert!(
+                runs("", "", &format!("npx eslint . --x \"$({inside})\"")).is_empty(),
+                "{inside}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_backslash_inside_quotes_stands_for_itself() {
+        assert_eq!(unquoted(r#""a\.b\"c\\d""#), r#"a\.b"c\d"#);
+        assert_eq!(unquoted(r"a\.b"), "a.b");
+        assert_eq!(unquoted(r"'a\.b'"), r"a\.b");
+        assert_eq!(
+            one("P=\"src\\.js\"\nnpx eslint . --ignore-pattern \"$P\""),
+            "npx eslint . --ignore-pattern \"src\\\\.js\""
+        );
     }
 
     #[test]

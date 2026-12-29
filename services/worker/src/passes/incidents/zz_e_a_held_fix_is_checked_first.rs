@@ -1,0 +1,273 @@
+//! zz. A finished fix was held on a result that CoderHelm's own mistake had
+//! made red. The next version read checks another way, and a held result was
+//! no longer to be trusted: the fix had only to be checked again.
+//!
+//! Guarantee, replayed from the queue message on (an invented storefront;
+//! nothing from a real run): a fix held on a result read an earlier way gets
+//! its checks before anything else. Green, it is pushed with no coding model
+//! asked; red, it stays held, and the coding model is shown what is red now.
+//! A coding model that then changes nothing and runs no check leaves it held:
+//! the red stands for that code, and is never pushed as "no sandbox could run
+//! the checks". A check CI alone can run is named to the coding model as left
+//! to CI.
+
+use std::collections::HashMap;
+
+use common::whose_failure::StepRun;
+use serde_json::{json, Value};
+
+use super::zz_b_retry_puts_the_fix_back::{
+    asks_for_tools, commit, writes_code, Shop, Step, BRANCH, REPO,
+};
+use crate::passes::checks::{CheckKind, SUMMARY};
+use crate::passes::held_fix::{to_record, HeldFix, Waiting};
+use crate::passes::proof::{SandboxRecord, StepSeen};
+use crate::replay_git::{Git, Pull, BASE};
+use crate::replay_local::{deep, streamed};
+
+const CART: &str = "src/cart/summary.ts";
+const OLD: &str = "export const summary = (c: Cart) => c.lines.map((l) => l.id);\n";
+const FIX: &str = "export const summary = (c: Cart) => c.lines.map((l) => l.name);\n";
+const RED: &str = "src/cart/summary.test.ts > names every line";
+
+/// CI's own lint takes a value only CI has.
+const LINT: &str = "name: lint\non: pull_request\njobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: npx eslint . --config \"${{ secrets.LINT_CONFIG }}\"\n";
+
+/// What a check run prints: its tests fail when `red` says so.
+fn printed(cmd: &str, red: bool) -> (i32, String) {
+    let cmd = cmd.replace("'\\''", "'");
+    let head = regex::Regex::new(r#"echo "--- (.+?) failed \(exit \$ch_s(\d+)\)"#).unwrap();
+    let (mut said, mut ends) = (String::new(), String::new());
+    let mut code = 0;
+    for m in head.captures_iter(&cmd) {
+        let failed = red && m[1].contains("tests");
+        if failed {
+            code = 1;
+            said.push_str(&format!(
+                "--- {} failed (exit 1), last output ---\n FAIL  {RED}\nAssertionError: expected 'a' to be 'b'\n\n",
+                &m[1]
+            ));
+        }
+        ends.push_str(&format!("CODERHELM_STEP {} {}\n", &m[2], i32::from(failed)));
+    }
+    (code, format!("{said}{SUMMARY}\n{ends}"))
+}
+
+fn branch(git: &mut Git, name: &str, at: &str) {
+    let at = json!({"ref": format!("refs/heads/{name}"), "sha": at});
+    git.answer(
+        "POST",
+        &format!("{REPO}/git/refs"),
+        at.to_string().as_bytes(),
+    );
+}
+
+/// The run waits on red checks, and its fix is on the round's branch, held
+/// twice on the same failure by an earlier version when `held`.
+async fn shop(held: bool, red: bool) -> Shop {
+    let aws = crate::fake_aws::start().await;
+    aws.store.run_builds(move |cmd| printed(cmd, red));
+    let mut git = Git::new();
+    let main = commit(
+        &mut git,
+        BASE,
+        "Lint",
+        &[(".github/workflows/lint.yml", LINT)],
+    );
+    let to = json!({ "sha": main }).to_string();
+    git.answer(
+        "PATCH",
+        &format!("{REPO}/git/refs/heads/main"),
+        to.as_bytes(),
+    );
+    let built = commit(
+        &mut git,
+        &main,
+        "SHOP-31: Summarise the cart",
+        &[(CART, OLD)],
+    );
+    branch(&mut git, BRANCH, &built);
+    if held {
+        let fix = commit(&mut git, &built, "wip", &[(CART, FIX)]);
+        branch(&mut git, &common::run_round::wip_branch(BRANCH), &fix);
+    }
+    git.pull = Some(Pull {
+        title: "SHOP-31: Summarise the cart".into(),
+        body: "The cart's lines by name.".into(),
+        branch: BRANCH.into(),
+        draft: true,
+        merged: false,
+    });
+    let shop = Shop::on(aws, git, HashMap::from([(built, "failure")]), "awaiting_ci").await;
+    if held {
+        let was = json!({"repo": "fernway/shop", "why": "`npm test` failed on it",
+            "failures": [RED], "same": 2});
+        shop.waits(json!({(crate::passes::held_fix::FIELD): was.to_string()}));
+    }
+    shop
+}
+
+/// The run looks at its checks, and goes on from what it finds.
+async fn looks(r: &mut Shop) {
+    r.time_passes();
+    r.resume(r.look()).await;
+    r.go_on(4).await;
+}
+
+/// Every request a coding model got before the branch first moved, and
+/// whether it moved.
+fn before_the_push(r: &Shop) -> (Vec<String>, bool) {
+    let steps = r.steps.lock().unwrap();
+    let pushed = steps.iter().any(|s| matches!(s, Step::Push { .. }));
+    let asked = steps
+        .iter()
+        .take_while(|s| !matches!(s, Step::Push { .. }))
+        .filter_map(|s| match s {
+            Step::Model(r) => Some(r.clone()),
+            _ => None,
+        })
+        .filter(|r| serde_json::from_str::<Value>(r).is_ok_and(|r| writes_code(&r)))
+        .collect();
+    (asked, pushed)
+}
+
+/// The fix isn't on the pull request's branch. (That branch may still move:
+/// a run that ends makes its commits one, with the same files.)
+fn not_on_the_pull_request(r: &Shop) {
+    let on = r.git.lock().unwrap().read(BRANCH, CART);
+    assert_eq!(
+        on.as_deref(),
+        Some(OLD),
+        "a red fix was pushed\n{}",
+        r.story()
+    );
+}
+
+#[test]
+fn a_green_fix_is_pushed_with_no_model_asked() {
+    deep(|| async {
+        let mut r = shop(true, false).await;
+        looks(&mut r).await;
+        let (asked, pushed) = before_the_push(&r);
+        assert!(pushed, "the fix never landed\n{}", r.story());
+        assert!(asked.is_empty(), "a coding model was asked\n{}", r.story());
+        assert!(!r.aws.store.builds().is_empty(), "its checks never ran");
+        let on = r.git.lock().unwrap().read(BRANCH, CART);
+        assert_eq!(on.as_deref(), Some(FIX));
+        // Nothing is held any more.
+        let row = r.aws.store.rows("runs").remove(0);
+        let held = row[crate::passes::held_fix::FIELD].as_str().unwrap_or("");
+        let held: Value = serde_json::from_str(held).unwrap();
+        assert_eq!(held["why"], "", "{held}");
+    });
+}
+
+#[test]
+fn a_red_fix_stays_held_and_the_coder_sees_the_red() {
+    deep(|| async {
+        let mut r = shop(true, true).await;
+        *r.coder.lock().unwrap() = Some(Box::new(|_| streamed("I found nothing to change.")));
+        looks(&mut r).await;
+        let (asked, _) = before_the_push(&r);
+        not_on_the_pull_request(&r);
+        assert!(!r.aws.store.builds().is_empty(), "its checks never ran");
+        assert!(!asked.is_empty(), "nobody worked on it\n{}", r.story());
+        assert!(asked[0].contains(RED), "{}", asked[0]);
+        let row = r.aws.store.rows("runs").remove(0);
+        let held = row[crate::passes::held_fix::FIELD].as_str().unwrap_or("");
+        let held: Value = serde_json::from_str(held).unwrap();
+        assert!(
+            held["why"].as_str().is_some_and(|w| !w.is_empty()),
+            "{held}"
+        );
+        // Its work is still there for the next round.
+        let wip = common::run_round::wip_branch(BRANCH);
+        let on = r.git.lock().unwrap().read(&wip, CART);
+        assert_eq!(on.as_deref(), Some(FIX));
+    });
+}
+
+/// The same in a step of its own: a round goes on from a fix its last step
+/// saw red, and the coding model neither changes it nor checks it.
+#[test]
+fn a_red_fix_nobody_changed_is_not_pushed_by_the_next_step() {
+    deep(|| async {
+        let mut r = shop(true, false).await;
+        *r.coder.lock().unwrap() = Some(Box::new(|_| streamed("I found nothing to change.")));
+        let wip = common::run_round::wip_branch(BRANCH);
+        let (fix, base) = {
+            let mut git = r.git.lock().unwrap();
+            let at = format!("{REPO}/git/refs/heads/{wip}");
+            let fix = git.answer("GET", &at, b"").1["object"]["sha"].clone();
+            (fix.as_str().unwrap().to_string(), git.head())
+        };
+        let tests = StepSeen {
+            kinds: vec![CheckKind::Tests],
+            run: StepRun {
+                cmd: "npm test".into(),
+                code: 1,
+                failures: vec![RED.into()],
+                ..Default::default()
+            },
+        };
+        let red = SandboxRecord {
+            ran: vec![CheckKind::Tests],
+            steps: vec![tests],
+            ..Default::default()
+        };
+        let held = HeldFix {
+            repo: "fernway/shop".into(),
+            why: "`npm test` failed on it".into(),
+            failures: vec![RED.into()],
+            same: 1,
+            red_on: Some(Waiting {
+                head: fix,
+                sandbox: red,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let now = chrono::Utc::now();
+        r.waits(json!({
+            (crate::passes::held_fix::FIELD): to_record(&held),
+            (common::run_round::FIELD): {
+                "kind": "ci_fix", "number": 1, "attempt": 2, "state": "pending",
+                "started_at": now.to_rfc3339(),
+                "deadline_at": (now + chrono::Duration::hours(1)).to_rfc3339(),
+                "base_sha": base, "wip_branch": wip, "scoped": true,
+                "feedback": "Fix the failing test."}}));
+        looks(&mut r).await;
+        let (asked, _) = before_the_push(&r);
+        assert!(!asked.is_empty(), "nobody worked on it\n{}", r.story());
+        not_on_the_pull_request(&r);
+        let on = r.git.lock().unwrap().read(&wip, CART);
+        assert_eq!(on.as_deref(), Some(FIX));
+    });
+}
+
+#[test]
+fn a_check_left_to_ci_is_named_to_the_coder() {
+    deep(|| async {
+        let mut r = shop(false, false).await;
+        *r.coder.lock().unwrap() = Some(Box::new(|req| {
+            if req["messages"].to_string().contains("tool_result") {
+                return streamed("The cart lists its lines by name.");
+            }
+            asks_for_tools(&[
+                (
+                    "write_file",
+                    json!({"path": CART, "content": FIX, "message": "List the names",
+                           "reason": "The test asks for the names."}),
+                ),
+                ("run_checks", json!({})),
+            ])
+        }));
+        looks(&mut r).await;
+        let steps = r.steps.lock().unwrap().clone();
+        let told = steps.iter().any(|s| {
+            matches!(s, Step::Model(r) if r.contains("tool_result")
+                && r.contains("lint: not run here, CI runs it on the pull request"))
+        });
+        assert!(told, "{}", r.story());
+    });
+}

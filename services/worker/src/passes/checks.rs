@@ -452,6 +452,16 @@ impl Step {
         }
     }
 
+    /// A step that only looks at the code: whatever it writes over is a
+    /// mistake, never what the steps after it are for.
+    fn only_looks(&self) -> bool {
+        !self.kinds.is_empty()
+            && self
+                .kinds
+                .iter()
+                .all(|k| matches!(k, CheckKind::Lint | CheckKind::Format | CheckKind::Security))
+    }
+
     /// A step whose result is reported but never holds the agent: lint and
     /// format can fail on a config quirk that has nothing to do with the
     /// change.
@@ -532,9 +542,10 @@ const TESTS_SAID: &str = r#"ch_tests() {
 }
 "#;
 
-/// Keeps the sources as a check run finds them, and puts back what a check
-/// writes over: a check that changes the code it checks makes every check
-/// after it judge something nobody wrote. The sources are every file there
+/// Keeps the sources as a check run finds them, and puts back what a lint or
+/// format check writes over: a check that changes the code it checks makes
+/// every check after it judge something nobody wrote. What an install or a
+/// build writes is kept. The sources are every file there
 /// before the first step, in a git index of the script's own (the sandbox's
 /// archive has no `.git`). New files (a build's output) stay. Without git
 /// nothing is kept, and the checks run as before.
@@ -592,12 +603,17 @@ pub fn script(steps: &[Step]) -> String {
              if [ $ch_s{n} -ne 0 ]; then echo \"{SO_FAR} {n} $ch_s{n} {label}\"; {print}; echo; \
              echo \"{SO_FAR_END}\"; fi\n",
             // Each of CI's commands finds the sources as the change has them.
-            s.cmd.replace(CMD_JOIN, " &&\nch_put_back &&\n"),
-            // What an install changes is what the checks run on.
-            after = if s.kinds.is_empty() {
-                "ch_keep_installed"
+            if s.only_looks() {
+                s.cmd.replace(CMD_JOIN, " &&\nch_put_back &&\n")
             } else {
+                s.cmd.clone()
+            },
+            // What an install or a build writes (a generated client, a
+            // committed `dist/`) is what the checks after it run on.
+            after = if s.only_looks() {
                 "ch_put_back"
+            } else {
+                "ch_keep_installed"
             },
             label = s.label(),
             print = if tests(s) {
@@ -1308,10 +1324,10 @@ pub fn with_changed_files(steps: &[Step], changed: &[String]) -> Vec<Step> {
 }
 
 /// Between two of CI's commands in one step.
-const CMD_JOIN: &str = " &&\n";
+pub(super) const CMD_JOIN: &str = " &&\n";
 
 /// A command [`mirrored_steps`] runs in a folder, taken apart.
-fn in_dir(cmd: &str) -> (Option<&str>, &str) {
+pub(super) fn in_dir(cmd: &str) -> (Option<&str>, &str) {
     cmd.strip_prefix("(cd '")
         .and_then(|r| r.split_once("' && "))
         .and_then(|(d, c)| Some((Some(d), c.strip_suffix(')')?)))
@@ -1325,7 +1341,7 @@ pub fn node_dirs(steps: &[Step]) -> Vec<String> {
     for cmd in steps.iter().flat_map(|s| s.cmd.split(CMD_JOIN)) {
         let (dir, inner) = in_dir(cmd);
         // A step's whole script holds its command further in.
-        let whole = inner.starts_with("bash -e");
+        let whole = inner.starts_with("bash ") && inner.contains(" -c '");
         let node = inner
             .split([' ', '\n', ';', '\''])
             .take(if whole { usize::MAX } else { 1 })
@@ -2001,7 +2017,7 @@ jobs:
 
     /// A check that writes over the sources: the next command, the next step
     /// and the tests find them as the change has them. What a check adds
-    /// stays, and what an install changes is kept.
+    /// stays, and what an install or a build writes is kept.
     #[test]
     fn a_check_never_changes_what_the_next_one_reads() {
         let dir = std::env::temp_dir().join(format!("ch-sources-{}", std::process::id()));
@@ -2020,11 +2036,15 @@ jobs:
             ),
             step(
                 &[CheckKind::Build],
-                "rm src/gone.js; echo x > built; echo y > lock; exit 3",
+                "grep -q new lock && echo x > built; echo y > lock",
+            ),
+            step(
+                &[CheckKind::Format],
+                "rm src/gone.js; echo z > lock; exit 3",
             ),
             step(
                 &[CheckKind::Tests],
-                &format!("{same} && grep -q new lock && [ -f built ]"),
+                &format!("{same} && grep -q y lock && [ -f built ]"),
             ),
         ];
         let out = std::process::Command::new("bash")
@@ -2037,8 +2057,8 @@ jobs:
         let now = std::fs::read_to_string(dir.join("src/a b.js")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
-            step_results(&out, 4),
-            vec![Some(0), Some(0), Some(3), Some(0)],
+            step_results(&out, 5),
+            vec![Some(0), Some(0), Some(0), Some(3), Some(0)],
             "{out}"
         );
         assert_eq!(now, "code\r\n");

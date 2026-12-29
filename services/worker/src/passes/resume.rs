@@ -3960,6 +3960,8 @@ pub async fn run(
                         )
                         .await;
                         if !files.is_empty() {
+                            keep_red(state, &msg, &gh, &ci_round.wip_branch, &mut result.evidence)
+                                .await;
                             match super::push_checks::before_push(
                                 &gh,
                                 &ci_round.wip_branch,
@@ -5776,6 +5778,27 @@ async fn at_time(
     }
 }
 
+/// Gives a step that ran no check the red result its code is held on
+/// (`HeldFix::stands`), so the push gate reads that and never "no sandbox
+/// could run the checks".
+async fn keep_red(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    gh: &super::round::Pr<'_>,
+    wip: &str,
+    evidence: &mut super::proof::RunEvidence,
+) {
+    let held = super::held_fix::load(state, &msg.team_id, &msg.run_id).await;
+    if held.red_on.is_none() {
+        return;
+    }
+    let head = super::round::branch_head(gh.github, gh.owner, gh.repo, wip).await;
+    if let Some(red) = held.stands(&head, &evidence.sandbox) {
+        evidence.sandbox = red.sandbox.clone();
+        evidence.checks = red.checks.clone();
+    }
+}
+
 /// Keeps a held CI fix for the round's next step (`held_fix`): what held it,
 /// and its result when a red step still waits to be compared with the code
 /// before it.
@@ -5786,15 +5809,17 @@ async fn hold_fix(
     evidence: &super::proof::RunEvidence,
     head: &str,
 ) -> super::held_fix::HeldFix {
-    let waiting = hold.compare_owed.then(|| super::held_fix::Waiting {
+    let result = super::held_fix::Waiting {
         head: head.to_string(),
         sandbox: evidence.sandbox.clone(),
         checks: evidence.checks.clone(),
         notes: evidence.notes.clone(),
-    });
-    let held = super::held_fix::load(state, &msg.team_id, &msg.run_id)
+    };
+    let waiting = hold.compare_owed.then(|| result.clone());
+    let mut held = super::held_fix::load(state, &msg.team_id, &msg.run_id)
         .await
         .held(&hold.said, &hold.failures, waiting);
+    held.red_on = Some(result).filter(|r| !r.sandbox.holding().is_empty());
     super::held_fix::save(state, &msg.team_id, &msg.run_id, &held).await;
     held
 }
@@ -6215,6 +6240,7 @@ async fn run_fix_round(
                 Vec::new()
             };
             if !files.is_empty() {
+                keep_red(state, msg, &gh, &round.wip_branch, &mut r.evidence).await;
                 match super::push_checks::before_push(
                     &gh,
                     &round.wip_branch,

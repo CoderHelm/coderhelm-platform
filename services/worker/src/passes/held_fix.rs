@@ -67,6 +67,9 @@ pub(crate) struct HeldFix {
     /// The pushed fixes every check passed after, with the error before
     /// each: why the code is as it is (`green_fix`).
     pub green: Vec<GreenNote>,
+    /// The red result it was held on. It stands for that code until its
+    /// checks run again ([`HeldFix::stands`]).
+    pub red_on: Option<Waiting>,
     /// The `whose_failure::READING` its results were read under.
     pub reading: u32,
     /// What held it was read an earlier way: the round's next step runs the
@@ -110,6 +113,7 @@ impl HeldFix {
             return self;
         }
         self.reading = whose_failure::READING;
+        self.red_on = None;
         let red = |w: &Waiting| !w.sandbox.holding().is_empty();
         let notes = if self.waiting.as_ref().is_some_and(red) {
             self.checks_owed = false;
@@ -218,6 +222,16 @@ impl HeldFix {
     /// unread head ("") is no newer code.
     pub fn check_left(&self, head: &str) -> bool {
         self.check_steps == 0 || (!head.is_empty() && self.check_head != head)
+    }
+
+    /// The red result that still holds the code at `head`, after a step that
+    /// ran no check of its own (`sandbox`): a step that changes nothing
+    /// proves nothing about the red before it.
+    pub fn stands(&self, head: &str, sandbox: &SandboxRecord) -> Option<&Waiting> {
+        let none = sandbox.ran.is_empty() && sandbox.failure.is_none() && !sandbox.refused_for_time;
+        self.red_on
+            .as_ref()
+            .filter(|w| none && !head.is_empty() && w.head == head)
     }
 
     /// A round ran out of time before it had a fix.
