@@ -657,7 +657,8 @@ Return ONLY the markdown body text."#,
     let full_body = crate::passes::description::checked_for_diff(&full_body, &diff);
     // What people wrote to the run stays inside CoderHelm: the description
     // says what the change does.
-    let full_body = super::words::in_own_words(state, &msg.team_id, run_id, &full_body).await;
+    let told = super::words::told(state, &msg.team_id, run_id).await;
+    let full_body = told.clean(&full_body, &format!("{ticket}\n\n{PLAIN_DESCRIPTION}"));
     // A change touching contracts other repositories of the installation
     // use, which neither changes them nor says how it stays compatible,
     // says so in its description (`xrepo`).
@@ -2564,6 +2565,11 @@ pub fn refusal_words(what: &str, err: &str) -> String {
     format!("GitHub refused to {what}: {}", said.join("; "))
 }
 
+/// The description when nobody can say whether the written one quotes what
+/// somebody wrote to the run. The next push writes it again.
+const PLAIN_DESCRIPTION: &str = "This pull request makes the changes its ticket asks for. The \
+                                 commits and the diff show each of them.";
+
 /// The PR's title: the team's template, or `{ticket}: {title}` (cut to 72
 /// characters) as always.
 pub(crate) fn pr_title(
@@ -3123,12 +3129,13 @@ Return ONLY the markdown body text, then a line `{CHANGES_MARK}` and one bullet 
     };
     let body = super::release_plan::put_section(&body, &release_section);
     // A text somebody asked for in the description is theirs, word for word.
-    let body = match requests.is_empty() {
-        true => {
-            let run = super::review_pr::lookup_run_by_pr(state, team.0, owner, repo, pr_number);
-            super::words::in_own_words(state, team.0, &run.await.unwrap_or_default(), &body).await
-        }
-        false => body,
+    let run = super::review_pr::lookup_run_by_pr(state, team.0, owner, repo, pr_number).await;
+    let body = match run.filter(|_| requests.is_empty()) {
+        // The description there is stays when the run's messages can't be read.
+        Some(run) => super::words::told(state, team.0, &run)
+            .await
+            .clean(&body, &old),
+        None => body,
     };
     // The reviewer's section follows this diff and this head's recorded
     // check results, like everything else in the description.

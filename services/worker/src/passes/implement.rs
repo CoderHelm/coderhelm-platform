@@ -1083,8 +1083,11 @@ pub async fn run(
                 provider.scope.ctx(common::agent_policy::Agent::Coder),
                 deadline,
             )),
-            commits: (conventions, tokens),
-            told: common::steer::told_in(&msg.answers),
+            commits: super::words::CommitWords {
+                conventions,
+                tokens,
+                told: common::steer::Told::Known(common::steer::told_in(&msg.answers)),
+            },
         },
         mcp_plugins: &loaded_mcp_plugins,
         lambda: &state.lambda,
@@ -2546,14 +2549,8 @@ struct WriteToolExecutor<'a> {
     /// Agent permissions for the sandbox: each command run_checks and
     /// run_codegen would run is asked of the gate first.
     policy: Option<common::agent_policy::Gate>,
-    /// The team's git conventions and this ticket's tokens: every commit
-    /// message follows the team's commit template.
-    commits: (
-        common::git_conventions::GitConventions,
-        common::git_conventions::Tokens,
-    ),
-    /// What people wrote to the run: no commit message quotes it.
-    told: Vec<(String, String)>,
+    /// How its commit messages read.
+    commits: super::words::CommitWords,
 }
 
 /// How many times the generated-file guard rejects edits to the SAME path
@@ -2703,11 +2700,8 @@ fn tool_write_paths(input: &serde_json::Value) -> Vec<String> {
 }
 
 impl<'a> WriteToolExecutor<'a> {
-    /// The commit message for the agent's own `message`, in the team's
-    /// commit template when it set one.
     fn commit_message(&self, message: &str) -> String {
-        let message = common::steer::in_own_words(message, &self.told);
-        self.commits.0.commit_message(&self.commits.1, &message)
+        self.commits.message(message)
     }
 
     async fn execute_tool(

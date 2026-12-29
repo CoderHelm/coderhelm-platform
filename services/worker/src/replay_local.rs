@@ -164,9 +164,9 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>, Coder) 
             asked: req["messages"].to_string(),
         });
         let writes = codes.lock().unwrap().clone();
-        if let Some(text) = writes.filter(|_| can_write(req)) {
+        if let Some((text, message)) = writes.filter(|_| can_write(req)) {
             let file = json!({"path": "src/cart/summary.ts", "content": text,
-                "message": "Show the note", "reason": "The ticket asks for it."});
+                "message": message, "reason": "The ticket asks for it."});
             return asks_for_tools(&[("write_file", file)]);
         }
         streamed(&match step {
@@ -191,8 +191,9 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>, Coder) 
     (calls, plan, coder)
 }
 
-/// What the cloud's coder writes into the cart's summary; nothing at first.
-type Coder = Arc<Mutex<Option<String>>>;
+/// What the cloud's coder writes into the cart's summary, and its commit's
+/// message; nothing at first.
+type Coder = Arc<Mutex<Option<(String, String)>>>;
 
 /// A coder's first turn.
 fn can_write(req: &Value) -> bool {
@@ -8300,6 +8301,11 @@ fn wrote(text: &str) -> common::steer::Message {
 }
 
 impl Replay {
+    /// The cloud's coder writes `text` and commits it as `message`.
+    fn codes(&self, text: &str, message: &str) {
+        *self.coder.lock().unwrap() = Some((text.into(), message.into()));
+    }
+
     /// What the cloud's coder was asked in this run, its later calls last.
     fn coder_asked(&self, from: usize) -> Vec<String> {
         let calls = self.calls.lock().unwrap();
@@ -8374,6 +8380,41 @@ fn a_message_reaches_the_coder_of_a_finished_plan() {
             first.contains("An earlier round was given it too"),
             "{first}"
         );
+    });
+}
+
+/// What people answered on the ticket stays with the coder beside a message,
+/// each in its own place, and the pull request's writer reads the message.
+#[test]
+fn a_message_stands_beside_the_answers_and_in_the_writers_words() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        r.codes(NOTED, "Show the note");
+        let from = r.called();
+        r.retries_in("failed", |m| {
+            m.words = vec![wrote("Show it in italics")];
+            m.answers = vec![common::run_questions::Answer {
+                question_id: "q1".into(),
+                question: "Which label does the note get?".into(),
+                answer: "Gift message".into(),
+                author: "Bo Lindqvist".into(),
+                ..Default::default()
+            }];
+        })
+        .await;
+        let asked = r.coder_asked(from);
+        let first = asked.first().expect("the coder was asked");
+        assert!(first.contains("Which label does the note get?"), "{first}");
+        assert!(first.contains("Gift message"), "{first}");
+        assert_eq!(first.matches("Show it in italics").count(), 1, "{first}");
+        let calls = r.calls.lock().unwrap();
+        let writes = |c: &&Call| c.asked.contains("Write a concise pull request description");
+        let writer = calls[from..].iter().find(writes);
+        let writer = writer.unwrap_or_else(|| panic!("no writer: {}", r.story()));
+        let told = &writer.asked;
+        assert!(told.contains("Show it in italics"), "{told}");
+        assert!(told.contains("does differently from the plan"), "{told}");
     });
 }
 
@@ -8882,6 +8923,190 @@ fn a_message_isnt_quoted_where_a_machines_work_is_kept() {
     });
 }
 
+impl Replay {
+    /// Ana wrote `said` to the run, and the machine's work at `key` quotes it.
+    async fn quotes_in(&self, key: &str, said: &str) {
+        let runs = self.state.config.runs_table_name.as_str();
+        let word = wrote(said);
+        let kept = common::steer::append(&self.state.dynamo, runs, TEAM, &self.run, &word);
+        kept.await.unwrap();
+        let t = self.tables();
+        let mut work: Accepted = t.blob(key).await.unwrap().expect("the work");
+        work.commits[0].message = format!("SHOP-42: Notes\n\n{said}");
+        t.put_blob(key, &work).await.unwrap();
+    }
+
+    /// The newest commit on `branch` says what it does, and not `said`.
+    fn doesnt_quote_on(&self, branch: &str, said: &str) {
+        let git = self.git.lock().unwrap();
+        let message = git.message(&git.refs[&format!("heads/{branch}")]);
+        assert!(message.starts_with("SHOP-42: Notes"), "{message}");
+        assert!(!message.contains(said), "{message}");
+    }
+}
+
+/// The same where a person's copy is made from it, and where the cloud goes on
+/// from finished work that didn't land.
+#[test]
+fn a_message_isnt_quoted_where_kept_or_finished_work_goes_on() {
+    use crate::passes::local_run::{land, tick};
+    let said = "Show the gift note in italics on the cart";
+    let path = "src/cart/summary.ts";
+    deep(move || async move {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let (branch, key) = keeps(&r, "initial", path, NOTED).await;
+        r.quotes_in(&key, said).await;
+        let put = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+        assert_eq!(put, Ok(true), "{}", r.whole_story());
+        assert_eq!(r.holds(&branch, path).as_deref(), Some(NOTED));
+        r.doesnt_quote_on(&branch, said);
+    });
+    deep(move || async move {
+        let mut r = Replay::new().await;
+        let look = r.sleeps_over_the_checks().await;
+        let common::local_runs::Tick::Check { epoch } = look.tick else {
+            panic!("{look:?}")
+        };
+        // Its round's brief is gone, so it is refused and the run moves.
+        let sent = LandMessage {
+            round: look.round,
+            epoch,
+            ..r.landing()
+        };
+        r.quotes_in(&sent.upload_key, said).await;
+        land::run(&r.state, sent).await.unwrap();
+        assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        assert_eq!(r.holds(&branch, path).as_deref(), Some(NOTED));
+        r.doesnt_quote_on(&branch, said);
+    });
+}
+
+/// The cloud's coder repeats a message as its commit's subject: no commit of
+/// the round quotes it, and neither does the pull request's description.
+#[test]
+fn a_message_isnt_quoted_by_a_comments_round_in_the_cloud() {
+    use common::steer::{Message, Route, Source};
+    deep(|| async {
+        let said = "Show the gift note in italics on the cart";
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let cloud = [("local_follow_choice", text("cloud"))];
+        r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+        let mut m = Message::new(ANA, "Ana Moreau", Source::Page, said, Route::FixRound);
+        m.picked_at.clone_from(&m.at);
+        m.picked_by = "fix_round".into();
+        let runs = &r.state.config.runs_table_name;
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &m);
+        kept.await.unwrap();
+        let before = r.git.lock().unwrap().messages().count();
+        r.codes(SHORTER, said);
+        let mut round = comment_on(&r, 2);
+        round.review_body = format!("Ana Moreau wrote on the run page:\n{said}");
+        round.trigger_author = String::new();
+        round.asked = vec![m.id];
+        crate::passes::feedback::run(&r.state, round).await.unwrap();
+        let story = r.whole_story();
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let path = "src/cart/summary.ts";
+        assert_eq!(r.holds(&branch, path).as_deref(), Some(SHORTER), "{story}");
+        let git = r.git.lock().unwrap();
+        assert!(git.messages().count() > before + 1, "{story}");
+        for message in git.messages() {
+            assert!(!message.contains(said), "{message}");
+        }
+        let body = &git.pull.as_ref().expect("a pull request").body;
+        assert!(body.contains("what was asked for"), "{body}\n{story}");
+        assert!(!body.contains(said), "{body}");
+    });
+}
+
+/// A step that only checks a comments round's work answers what its coder had:
+/// a comment written since stays for a round of its own.
+#[test]
+fn a_comment_written_after_the_coder_stays_open() {
+    use common::messages::ReviewComment;
+    use common::run_round::{wip_branch, Kind, Round};
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let cloud = [("local_follow_choice", text("cloud"))];
+        r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let wip = wip_branch(&branch);
+        let head = at(&r, &branch);
+        {
+            let mut g = r.git.lock().unwrap();
+            g.refs.insert(format!("heads/{wip}"), head.clone());
+            g.coderhelm_writes(&wip, ("src/cart/summary.ts", SHORTER), "SHOP-42: Shorter");
+        }
+        let now = chrono::Utc::now();
+        let mut done = Round::start(Kind::Feedback, 1, &head, "Say it shorter.", false, now);
+        done.wip_branch = wip;
+        done.comments = Some(vec!["31".into()]);
+        crate::passes::round::record(&r.state, TEAM, &r.run, &done).await;
+        let comment = |id: u64, body: &str| ReviewComment {
+            path: "src/cart/summary.ts".into(),
+            body: body.into(),
+            comment_id: Some(id),
+            at: "2030-01-01T00:00:00Z".into(),
+            author_type: "User".into(),
+            ..Default::default()
+        };
+        let mut last = comment_on(&r, 2);
+        last.comments = vec![
+            comment(31, "Say it shorter"),
+            comment(32, "Round the total"),
+        ];
+        last.round_attempt = 1;
+        last.checks_only = "Said it shorter.".into();
+        crate::passes::feedback::run(&r.state, last).await.unwrap();
+        let story = r.whole_story();
+        let answered = |id: &str| {
+            let is = |m: &common::steer::Message| m.id == id && !m.done_at.is_empty();
+            r.messages().iter().any(is)
+        };
+        assert!(answered("review-comment-31"), "{:?} {story}", r.messages());
+        assert!(!answered("review-comment-32"), "{:?} {story}", r.messages());
+    });
+}
+
+/// When the run's messages can't be read, nobody can say whether a text quotes
+/// one: GitHub gets CoderHelm's own sentence.
+#[test]
+fn a_message_that_cannot_be_read_isnt_quoted_either() {
+    use crate::passes::local_run::land;
+    use crate::passes::words;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        let said = "Show the gift note in italics on the cart";
+        let runs = &r.state.config.runs_table_name;
+        let word = wrote(said);
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &word);
+        kept.await.unwrap();
+        let commit = |message: &str| AcceptedCommit {
+            message: message.into(),
+            files: Vec::new(),
+        };
+        let mut work = Accepted {
+            commits: vec![commit(said), commit("Trim the note")],
+            ..Default::default()
+        };
+        r.aws.store.fail_reads("runs", TEAM);
+        let mut unread = work.clone();
+        land::in_own_words(&r.state, TEAM, &r.run, &mut unread).await;
+        assert!(unread
+            .commits
+            .iter()
+            .all(|c| c.message == words::PLAIN_COMMIT));
+        r.aws.store.reads_work_again();
+        land::in_own_words(&r.state, TEAM, &r.run, &mut work).await;
+        assert_eq!(work.commits[0].message, "what was asked for");
+        assert_eq!(work.commits[1].message, "Trim the note");
+    });
+}
+
 /// The same in the cloud: CI's round there, and the run's own review.
 #[test]
 fn a_message_on_the_pull_request_counts_in_the_clouds_rounds() {
@@ -8995,7 +9220,7 @@ fn a_message_counts_as_followed_once_the_fix_landed() {
             g.ci = Some("failure");
             g.refuses = Some(to);
         }
-        *r.coder.lock().unwrap() = Some(SHORTER.into());
+        r.codes(SHORTER, "Show the note");
         let from = r.called();
         r.retries_in("failed", |m| m.words = vec![wrote("Show it in italics")])
             .await;

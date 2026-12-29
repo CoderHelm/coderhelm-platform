@@ -491,6 +491,11 @@ const RATING_FOOTER: &str =
 CoderHelm dashboard so the reviewer learns. Reply **@coderhelm re-review** to re-run against the \
 latest commit, or **@coderhelm <question>** to ask._";
 
+/// A review of CoderHelm's own pull request, and one finding of it, when nobody
+/// can say whether they quote what somebody wrote to the run.
+const PLAIN_REVIEW: &str = "CoderHelm reviewed this change. The run's page has the whole review.";
+const PLAIN_FINDING: &str = "CoderHelm found something here. The run's page says what.";
+
 /// The review's last line: rate it (one click on the PR's review page, where
 /// the rating reaches the reviewer's learning) or talk to it.
 pub(crate) fn rating_footer(app: &str, owner: &str, name: &str, pr: u64) -> String {
@@ -5633,6 +5638,15 @@ async fn run_once(
         d => d,
     };
     let should_comment = matches!(decision, super::review_verdict::Decision::Post { .. });
+    // A review is on GitHub: what people wrote to the run isn't in it.
+    let (mut said, mut inline) = (full_body.clone(), postable.inline.clone());
+    if let Some(run_id) = &own_run {
+        let told = super::words::told(state, &msg.team_id, run_id).await;
+        said = told.clean(&said, &format!("{PLAIN_REVIEW}{footer}"));
+        for c in &mut inline {
+            c.body = told.clean(&c.body, PLAIN_FINDING);
+        }
+    }
     let mut posted_event: Option<&'static str> = None;
     // The posted review's link, for the session and the check.
     let mut review_url = String::new();
@@ -5641,14 +5655,6 @@ async fn run_once(
         dismiss_stale,
     } = decision
     {
-        // A review is on GitHub: what people wrote to the run isn't in it.
-        let (mut said, mut inline) = (full_body.clone(), postable.inline.clone());
-        if let Some(run_id) = &own_run {
-            said = super::words::in_own_words(state, &msg.team_id, run_id, &said).await;
-            for c in &mut inline {
-                c.body = super::words::in_own_words(state, &msg.team_id, run_id, &c.body).await;
-            }
-        }
         match super::review_verdict::post(
             &github,
             &msg,
@@ -5680,7 +5686,7 @@ async fn run_once(
         // Nothing new to post for this commit (same verdict, CoderHelm's own
         // push): the earlier review must not keep standing with what it
         // said about the older commit. Its body becomes this review.
-        super::review_verdict::refresh_standing(&github, &msg, &head_sha, &full_body).await;
+        super::review_verdict::refresh_standing(&github, &msg, &head_sha, &said).await;
     }
     // Resolve the earlier threads this head fixed, posted or not (after the
     // review is up when there is one, so the "N fixed" note is visible when

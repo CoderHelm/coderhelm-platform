@@ -220,6 +220,7 @@ pub async fn run(
     if let Some(w) = &held_work {
         info!(run_id = %msg.run_id, wip_branch = %w.wip_branch, held = w.held, "Resuming the round's outstanding work first");
         msg.review_body = w.round_body(&msg.review_body);
+        also_asked(&mut msg.asked, &w.asked);
         super::local_run::sent_work::taken_up(state, &msg.team_id, &msg.run_id, &w.wip_branch)
             .await;
     } else if let Some(ask) = ask_of_a_parked_fix(state, &msg).await {
@@ -404,6 +405,17 @@ pub async fn run(
 
     // Filter out comments the bot already replied to
     let comments = filter_unanswered(&github, &msg, comments).await;
+    // A step for the checks alone answers what the coder before it had. What
+    // was written since has a round of its own.
+    let checks_only = !msg.checks_only.trim().is_empty();
+    let had = match checks_only {
+        true => comments_the_coder_had(state, &msg).await,
+        false => None,
+    };
+    let comments = match &had {
+        Some(had) => only_these(comments, had),
+        None => comments,
+    };
 
     // On re-review (review_id == 0), check CI status and include failures in the prompt.
     // Not while the run is awaiting_ci/running: resume owns CI then (it has the
@@ -630,11 +642,8 @@ pub async fn run(
     // With what else was asked of this run, for the rounds after this one. A
     // round that waited goes on with the message as it first came, which
     // doesn't say what the round found.
-    for id in super::words::keep_asked(state, &msg, &comments).await {
-        if !msg.asked.contains(&id) {
-            msg.asked.push(id);
-        }
-    }
+    let found = super::words::keep_asked(state, &msg, &comments).await;
+    also_asked(&mut msg.asked, &found);
 
     // What the person asked CoderHelm not to do ("don't comment", "don't
     // merge", "one push"), read from the ticket and this thread by the
@@ -860,13 +869,12 @@ Rules:
         &[],
     )
     .await;
-    let asked_since = super::words::asked_since(state, &msg.team_id, &msg.run_id).await;
+    let (asked_since, told) = super::words::asked_and_told(state, &msg.team_id, &msg.run_id).await;
     common::steer::give_round(&mut ticket_answers, &asked_since);
     let prompt = format!(
         "{prompt}{}",
         common::run_questions::answers_note(&ticket_answers)
     );
-    let told = common::steer::told_by(&asked_since);
     let prompt = match asked_since.is_empty() {
         true => prompt,
         false => format!("{prompt}\n{}\n", common::steer::STAYS_HERE),
@@ -1126,6 +1134,11 @@ Rules:
     } else {
         None
     };
+    // What an earlier step took up is on the record alone when the message goes
+    // on as it first came.
+    if let Some(p) = &prior {
+        also_asked(&mut msg.asked, &p.asked);
+    }
     let mut feedback_round = {
         let resumed_base = prior
             .as_ref()
@@ -1144,6 +1157,11 @@ Rules:
             chrono::Utc::now(),
         );
         r.attempt = msg.round_attempt + 1;
+        r.asked.clone_from(&msg.asked);
+        r.comments = match checks_only {
+            true => had,
+            false => Some(comments.iter().filter_map(id_of).collect()),
+        };
         // Its progress so far: a continuing step goes on counting from it.
         if let Some(p) = prior.as_ref() {
             r.last_head = p.last_head.clone();
@@ -1249,7 +1267,11 @@ Rules:
         skills: skills.as_ref(),
         web: Some(&web),
         state,
-        commits: (conventions, tokens),
+        commits: super::words::CommitWords {
+            conventions,
+            tokens,
+            told: told.clone(),
+        },
     };
 
     let prompt = match sent.is_empty() {
@@ -1271,7 +1293,6 @@ Rules:
     let round_started_ms = chrono::Utc::now().timestamp_millis();
     // A step for the checks and the landing alone: the round's work is on
     // its WIP branch with its account, and no model is asked again.
-    let checks_only = !msg.checks_only.trim().is_empty();
     let mut response = if checks_only {
         msg.checks_only.clone()
     } else {
@@ -1574,19 +1595,21 @@ Rules:
                 &msg.repo_owner,
                 &msg.repo_name,
                 &base,
-                &executor.commits.0,
-                &executor.commits.1,
+                &executor.commits.conventions,
+                &executor.commits.tokens,
                 &staged.messages(),
             )
             .await;
             evidence_lines.push(format!("Commit message: {how}"));
+            // The commit and the round's line in the description are both on
+            // GitHub.
+            let message = executor.commits.formed(&message);
             commit_subject = message.lines().next().unwrap_or("").to_string();
             let approvers_before = github
                 .list_pr_reviews(&msg.repo_owner, &msg.repo_name, msg.pr_number)
                 .await
                 .map(|r| super::review_fix::approvals::approvers(&r))
                 .unwrap_or_default();
-            let message = common::steer::in_own_words(&message, &told);
             // The round's own landing: one commit, one push.
             match super::round::land(
                 &land_pr,
@@ -1683,7 +1706,7 @@ Rules:
             headline: if fix_pushed {
                 commit_subject.clone()
             } else {
-                held.join("; ")
+                told.clean(&held.join("; "), "CoderHelm's checks held its changes")
             },
             lines: {
                 let mut l = evidence_lines.clone();
@@ -1699,7 +1722,8 @@ Rules:
                         constraints.lines().join(", ")
                     ));
                 }
-                l
+                let l = l.iter().map(|line| told.clean(line, ""));
+                l.filter(|line| !line.is_empty()).collect()
             },
         };
         if fix_pushed || !held.is_empty() {
@@ -1726,7 +1750,7 @@ Rules:
         )
         .await;
     }
-    let response = common::steer::in_own_words(&response, &told);
+    let response = told.clean(&response, PLAIN_ACCOUNT);
     // A held round's replies say so, first.
     let response = super::review_fix::held_replies(&response, &held);
     // What a person asked for and CoderHelm pushed teaches the repository's
@@ -1855,6 +1879,7 @@ Rules:
             &msg.repo_name,
             msg.pr_number,
             &executor.scope_guard.outside(),
+            &told,
         )
         .await;
     }
@@ -3214,12 +3239,8 @@ struct FeedbackToolExecutor<'a> {
     /// The team's written skills, read-only.
     skills: Option<&'a super::skills::TeamSkills>,
     state: &'a WorkerState,
-    /// The team's git conventions and the ticket's tokens: every commit
-    /// message follows the team's commit template.
-    commits: (
-        common::git_conventions::GitConventions,
-        common::git_conventions::Tokens,
-    ),
+    /// How its commit messages read.
+    commits: super::words::CommitWords,
 }
 
 impl FeedbackToolExecutor<'_> {
@@ -3243,10 +3264,8 @@ impl FeedbackToolExecutor<'_> {
         None
     }
 
-    /// The commit message for the agent's own `message`, in the team's
-    /// commit template when it set one.
     fn commit_message(&self, message: &str) -> String {
-        self.commits.0.commit_message(&self.commits.1, message)
+        self.commits.message(message)
     }
 }
 
@@ -5045,6 +5064,32 @@ mod write_schema_tests {
     }
 }
 
+/// The comments the coder of the round on the record had. `None` when the
+/// record doesn't say.
+async fn comments_the_coder_had(state: &WorkerState, msg: &FeedbackMessage) -> Option<Vec<String>> {
+    let item = super::token_room::run_item(state, &msg.team_id, &msg.run_id).await;
+    common::run_round::Round::from_item(&item.ok()?)?.comments
+}
+
+fn id_of(c: &ReviewComment) -> Option<String> {
+    c.comment_id.map(|id| id.to_string())
+}
+
+/// The `comments` whose ids are in `had`, with those that are only context.
+fn only_these(mut comments: Vec<ReviewComment>, had: &[String]) -> Vec<ReviewComment> {
+    comments.retain(|c| c.is_context || id_of(c).is_none_or(|id| had.contains(&id)));
+    comments
+}
+
+/// Adds the requests `more` to those a round answers, once each.
+fn also_asked(asked: &mut Vec<String>, more: &[String]) {
+    for id in more {
+        if !asked.contains(id) {
+            asked.push(id.clone());
+        }
+    }
+}
+
 /// What a parked fix that nothing else would ask for again was asked, when it
 /// has no work yet (`outstanding_work`) and its run doesn't go on by itself.
 async fn ask_of_a_parked_fix(state: &WorkerState, msg: &FeedbackMessage) -> Option<String> {
@@ -5063,6 +5108,11 @@ async fn ask_of_a_parked_fix(state: &WorkerState, msg: &FeedbackMessage) -> Opti
 /// its own account: what it changed is on the pull request's commit.
 const CUT_ACCOUNT: &str = "The changes for these comments are in the commit pushed to this pull \
                            request; the step's time ended before it wrote its own summary.";
+
+/// The reply of a comment round when nobody can say whether its own quotes
+/// what somebody wrote to the run.
+const PLAIN_ACCOUNT: &str = "This round is over. Anything it changed is in the commits of this \
+                             pull request.";
 
 /// A comment addressed to the person who asked, when one did.
 /// Work an earlier round left held or unfinished on the run's pull request

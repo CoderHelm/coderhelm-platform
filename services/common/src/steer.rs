@@ -725,6 +725,32 @@ pub fn told_by(messages: &[Message]) -> Vec<(String, String)> {
     words.map(|m| (m.by_name.clone(), m.text.clone())).collect()
 }
 
+/// Who wrote what to a run, for the texts about it that go on GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Told {
+    Known(Vec<(String, String)>),
+    /// The run's messages can't be read now.
+    Unread,
+}
+
+impl Told {
+    /// `text` in words of its own ([`in_own_words`]), also where it repeats a
+    /// message the agent read while it worked. `plain`, CoderHelm's own
+    /// sentence, when nobody can say whether `text` quotes somebody.
+    pub fn clean(&self, text: &str, plain: &str) -> String {
+        match self {
+            Told::Known(told) => in_own_words(&in_own_words(text, told), &heard()),
+            Told::Unread => plain.to_string(),
+        }
+    }
+}
+
+/// Who wrote what of the messages the agent took while it works ([`check`]).
+fn heard() -> Vec<(String, String)> {
+    let kept = |w: &Arc<Watch>| w.heard.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    WATCH.try_with(kept).unwrap_or_default()
+}
+
 /// `text` for GitHub without what people wrote to the run word for word, and
 /// without who wrote it ([`STAYS_HERE`]). `told`: who wrote what.
 pub fn in_own_words(text: &str, told: &[(String, String)]) -> String {
@@ -1339,6 +1365,8 @@ pub struct Watch {
     last: Mutex<Option<Instant>>,
     every: Duration,
     awaiting: Mutex<Vec<String>>,
+    /// Who wrote what of the messages taken so far.
+    heard: Mutex<Vec<(String, String)>>,
 }
 
 impl Watch {
@@ -1351,6 +1379,7 @@ impl Watch {
             last: Mutex::new(None),
             every,
             awaiting: Mutex::new(Vec::new()),
+            heard: Mutex::new(Vec::new()),
         }
     }
 }
@@ -1390,6 +1419,11 @@ pub async fn check() -> Option<String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .extend(taken.iter().map(|m| m.id.clone()));
+    watch
+        .heard
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(told_by(&taken));
     Some(note(&taken))
 }
 
@@ -1636,6 +1670,10 @@ mod tests {
         assert!(!out.contains("\"Red\"") && out.contains("Reduced the size"));
         let plain = "Shows the note in italics in the cart.";
         assert_eq!(in_own_words(plain, &told), plain);
+        // Nobody can tell: CoderHelm's own sentence.
+        let known = Told::Known(told.clone());
+        assert_eq!(known.clean(&said, "Plain."), out);
+        assert_eq!(Told::Unread.clean(&said, "Plain."), "Plain.");
         // Written on the pull request: it is there anyway.
         m.source = Source::PrComment.as_str().into();
         assert!(told_by(&[m]).is_empty());
@@ -1689,7 +1727,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_watched_loop_reads_each_message_once_and_keeps_its_reply() {
-        let m = Message::new("u1", "Priya", Source::Mcp, "Use the helper", Route::Live);
+        let text = "Use the helper for the postcode";
+        let m = Message::new("u1", "Priya", Source::Mcp, text, Route::Live);
         let fake = Arc::new(Fake {
             waiting: Mutex::new(vec![m.clone()]),
             replies: Mutex::new(Vec::new()),
@@ -1703,6 +1742,9 @@ mod tests {
                 let n = check().await.expect("the message is read");
                 assert!(n.contains("Use the helper"));
                 assert!(check().await.is_none(), "taken once");
+                // Nothing it writes for GitHub from here on repeats it.
+                let told = Told::Known(Vec::new());
+                assert_eq!(told.clean(text, ""), "what was asked for");
                 replied("I'll use the helper. Then the tests.").await;
                 replied("Another turn.").await;
             })

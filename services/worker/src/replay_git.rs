@@ -213,6 +213,11 @@ impl Git {
         self.commits[sha].message.clone()
     }
 
+    /// Every commit's message, also of those no branch has any more.
+    pub fn messages(&self) -> impl Iterator<Item = &String> {
+        self.commits.values().map(|c| &c.message)
+    }
+
     /// The author's name of a commit.
     pub fn author(&self, sha: &str) -> String {
         self.commits

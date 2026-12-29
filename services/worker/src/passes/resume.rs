@@ -6355,12 +6355,14 @@ async fn run_fix_round(
                     // The files outside the plan's the round edited, with
                     // why, are on the pull request.
                     if files > 0 {
+                        let told = super::words::told(state, &msg.team_id, &msg.run_id).await;
                         super::habits_check::record_outside(
                             &ctx.github,
                             pr.owner,
                             pr.repo,
                             pr.number,
                             &outside_plan,
+                            &told,
                         )
                         .await;
                     }

@@ -21,7 +21,7 @@
 //! once that work was taken ([`coded`]), and until then the next step gets
 //! them again.
 
-use common::steer::{self, Message};
+use common::steer::{self, Message, Told};
 use tracing::{info, warn};
 
 use crate::agent::provider::ModelProvider;
@@ -186,32 +186,67 @@ pub(crate) async fn planned(
 /// All that was asked for since the run's plan was made, for a round on its
 /// pull request: its coder keeps it, and so do the checks.
 pub(crate) async fn asked_since(state: &WorkerState, team: &str, run_id: &str) -> Vec<Message> {
-    let mut words = asked_and_read(state, team, run_id).await;
-    words.retain(Message::beside_the_plan);
-    words
+    asked_and_told(state, team, run_id).await.0
 }
 
-/// Every message the run keeps.
-async fn asked_and_read(state: &WorkerState, team: &str, run_id: &str) -> Vec<Message> {
+/// The same, with who wrote what to the run ([`Told`]).
+pub(crate) async fn asked_and_told(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+) -> (Vec<Message>, Told) {
+    let Some(mut words) = kept(state, team, run_id).await else {
+        return (Vec::new(), Told::Unread);
+    };
+    let told = Told::Known(steer::told_by(&words));
+    words.retain(Message::beside_the_plan);
+    (words, told)
+}
+
+/// Every message the run keeps. `None` when they can't be read.
+async fn kept(state: &WorkerState, team: &str, run_id: &str) -> Option<Vec<Message>> {
     let (dynamo, table) = db(state);
     match steer::read(dynamo, table, team, run_id).await {
-        Ok(words) => words.unwrap_or_default(),
+        Ok(words) => Some(words.unwrap_or_default()),
         Err(e) => {
-            warn!(run_id, error = %e, "What was written after the run's plan wasn't read for a round");
-            Vec::new()
+            warn!(run_id, error = %e, "What was written to the run couldn't be read");
+            None
         }
     }
 }
 
-/// `text` for GitHub without what people wrote to the run word for word.
-pub(crate) async fn in_own_words(
-    state: &WorkerState,
-    team: &str,
-    run_id: &str,
-    text: &str,
-) -> String {
-    let words = asked_and_read(state, team, run_id).await;
-    steer::in_own_words(text, &steer::told_by(&words))
+/// A commit's message when CoderHelm can't tell whether the agent's quotes
+/// somebody.
+pub(crate) const PLAIN_COMMIT: &str = "Make the changes that were asked for";
+
+/// How an agent's commits read: the team's conventions with the ticket's
+/// tokens, and never what somebody wrote to the run. Every agent that commits
+/// takes its messages from here.
+pub(crate) struct CommitWords {
+    pub conventions: common::git_conventions::GitConventions,
+    pub tokens: common::git_conventions::Tokens,
+    pub told: Told,
+}
+
+impl CommitWords {
+    /// The commit message for the agent's own `message`, in the team's commit
+    /// template when it set one.
+    pub fn message(&self, message: &str) -> String {
+        let message = self.told.clean(message, PLAIN_COMMIT);
+        self.conventions.commit_message(&self.tokens, &message)
+    }
+
+    /// The same for a whole message that has its form already.
+    pub fn formed(&self, message: &str) -> String {
+        let plain = self.conventions.commit_message(&self.tokens, PLAIN_COMMIT);
+        self.told.clean(message, &plain)
+    }
+}
+
+/// Who wrote what to the run.
+pub(crate) async fn told(state: &WorkerState, team: &str, run_id: &str) -> Told {
+    let words = kept(state, team, run_id).await;
+    words.map_or(Told::Unread, |w| Told::Known(steer::told_by(&w)))
 }
 
 /// A coder of the run has them.
