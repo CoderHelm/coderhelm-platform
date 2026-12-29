@@ -70,6 +70,7 @@ pub(crate) struct Git {
     pub ci: Option<&'static str>,
     /// Who approved the head.
     pub approved_by: Vec<&'static str>,
+    pub fails_reading_the_pulls_commits: bool,
     pub unknown: Vec<String>,
     /// GitHub answers every request for a path that ends so with an error.
     pub refuses: Option<&'static str>,
@@ -111,6 +112,7 @@ impl Git {
             said: vec![],
             ci: None,
             approved_by: vec![],
+            fails_reading_the_pulls_commits: false,
             unknown: vec![],
             refuses: None,
             refuses_once: None,
@@ -222,7 +224,10 @@ impl Git {
         // As GitHub does, each with its account.
         let account = |who: &Value| {
             let mut a = who.clone();
-            a["login"] = who["name"].clone();
+            // The app writes a person's commit with the address of theirs.
+            let of = |e: &str| Some(e.split_once('+')?.1.split_once('@')?.0.to_string());
+            let login = who["email"].as_str().and_then(of);
+            a["login"] = login.map_or(who["name"].clone(), Value::from);
             a
         };
         let parents: Vec<Value> = c.parents.iter().map(|p| json!({"sha": p})).collect();
@@ -361,6 +366,29 @@ impl Git {
         files.insert(path.into(), (crate::clients::git_mode::FILE.into(), blob));
         let sha = self.commit_files(files, vec![at], said, "coderhelm[bot]");
         self.refs.insert(name, sha);
+    }
+
+    /// Who made each commit.
+    pub fn authors(&self) -> HashMap<String, (Value, Value)> {
+        let of =
+            |(sha, c): (&String, &Commit)| (sha.clone(), (c.author.clone(), c.committer.clone()));
+        self.commits.iter().map(of).collect()
+    }
+
+    pub fn has_authors(&mut self, all: HashMap<String, (Value, Value)>) {
+        for (sha, by) in all {
+            if let Some(c) = self.commits.get_mut(&sha) {
+                (c.author, c.committer) = by;
+            }
+        }
+    }
+
+    /// Every commit is CoderHelm's alone, as after a squash of its own.
+    pub fn squashed_by_coderhelm(&mut self) {
+        for c in self.commits.values_mut() {
+            let app = json!({"name": "coderhelm[bot]", "date": "2030-01-01T00:00:00Z"});
+            (c.author, c.committer) = (app.clone(), app);
+        }
     }
 
     /// Somebody commits one file on `branch`, or makes it with that commit.
@@ -834,6 +862,9 @@ impl Git {
             ("GET", ["pulls", "1", "files"]) => {
                 let head = self.head();
                 Some((200, json!(self.changed(BASE, &head))))
+            }
+            ("GET", ["pulls", "1", "commits"]) if self.fails_reading_the_pulls_commits => {
+                Some((422, json!({"message": "Not now"})))
             }
             ("GET", ["pulls", "1", "commits"]) => {
                 let of = self.between(BASE, &self.head());

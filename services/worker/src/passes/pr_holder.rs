@@ -161,10 +161,28 @@ async fn runs_on(
     repo: &str,
     number: u64,
 ) -> Result<Vec<common::local_runs::store::RunRecord>, String> {
+    some_runs_on(state, team_id, (repo, number), MAX_RUNS).await
+}
+
+/// Every run that worked on `repo#number`.
+pub(crate) async fn every_run_on(
+    state: &WorkerState,
+    team_id: &str,
+    on: (&str, u64),
+) -> Result<Vec<common::local_runs::store::RunRecord>, String> {
+    some_runs_on(state, team_id, on, usize::MAX).await
+}
+
+async fn some_runs_on(
+    state: &WorkerState,
+    team_id: &str,
+    (repo, number): (&str, u64),
+    most: usize,
+) -> Result<Vec<common::local_runs::store::RunRecord>, String> {
     let t = super::local_run::tables(state);
     let ids = super::covering::read_runs_for_pr(state, team_id, repo, number).await?;
     let mut runs = open_in_several(state, team_id, repo, number).await?;
-    for id in ids.iter().take(MAX_RUNS) {
+    for id in ids.iter().take(most) {
         runs.extend(t.run_local(team_id, id).await?);
     }
     Ok(runs)
