@@ -33,6 +33,14 @@ pub(crate) async fn mark(
         .map_err(|e| format!("the run wasn't marked with whose work this is ({e})"))
 }
 
+#[cfg(test)]
+impl Marked {
+    /// For a test of what is done with a branch alone, without a run.
+    pub(crate) fn without_a_run() -> Marked {
+        Marked(())
+    }
+}
+
 /// The run `run` goes on from the branch of `earlier`: whose work was in that
 /// is in this one too.
 pub(crate) async fn goes_on_from(
