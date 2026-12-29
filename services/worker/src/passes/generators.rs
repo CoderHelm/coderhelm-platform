@@ -1339,6 +1339,7 @@ async fn run_in_sandbox(
     env: &[(String, String)],
     net: &Network<'_>,
     attempt: usize,
+    after_merge: bool,
 ) -> Ran {
     let state = w.state;
     if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
@@ -1419,6 +1420,11 @@ async fn run_in_sandbox(
                         &super::ticket_tokens(w.msg),
                         &format!("Regenerate generated files ({})", g.name),
                     );
+                    if after_merge {
+                        if let Err(why) = may_write_still(w).await {
+                            return Ran::NotRun(why);
+                        }
+                    }
                     match w
                         .github
                         .batch_write_from(owner, name, w.branch, &message, &ops, &sources)
@@ -1655,6 +1661,7 @@ async fn regenerate(
             scripts_cmd: &scripts_cmd,
             env: &env,
             net: &net,
+            after_merge: false,
         };
         let ran = run_generator(&sandbox, &g, &build, &mut shared_run, attempt * 10 + i).await;
         match ran {
@@ -1790,6 +1797,8 @@ struct Build<'a> {
     scripts_cmd: &'a Option<String>,
     env: &'a [(String, String)],
     net: &'a Network<'a>,
+    /// It follows a merge of the base ([`rewrite_after_merge`]).
+    after_merge: bool,
 }
 
 /// One generator's run in the sandbox. Package-script generators run
@@ -1809,14 +1818,14 @@ async fn run_generator(
             Some(Ran::Regenerated(_)) => Ran::Regenerated(Vec::new()),
             Some(other) => other.clone(),
             None => {
-                let r = run_in_sandbox(w, g, cmd, b.env, b.net, attempt).await;
+                let r = run_in_sandbox(w, g, cmd, b.env, b.net, attempt, b.after_merge).await;
                 *shared = Some(r.clone());
                 r
             }
         },
         _ => {
             let cmd = sandbox_command(&b.repo.tree, g);
-            run_in_sandbox(w, g, &cmd, b.env, b.net, attempt).await
+            run_in_sandbox(w, g, &cmd, b.env, b.net, attempt, b.after_merge).await
         }
     }
 }
@@ -2230,6 +2239,16 @@ pub(crate) async fn run_lock_repair(
     tools: &[common::upgrade_notes::LockTool],
     cmd: &str,
 ) -> LockRepair {
+    lock_repair(job, tools, cmd, None).await
+}
+
+/// [`run_lock_repair`]; `merged` when it follows a merge of the base.
+async fn lock_repair(
+    job: &LockJob<'_>,
+    tools: &[common::upgrade_notes::LockTool],
+    cmd: &str,
+    merged: Option<&LockWork<'_>>,
+) -> LockRepair {
     if !job.sandbox.has_time(job.deadline) {
         return LockRepair::not_run("this step has too little time left for a sandbox build");
     }
@@ -2263,18 +2282,37 @@ pub(crate) async fn run_lock_repair(
         Ok(o) => o,
         Err(e) => return LockRepair::not_run(format!("the sandbox build didn't start: {e}")),
     };
-    let (files, mut rep) = read_lock_repair(tools, &o);
+    let (files, rep) = read_lock_repair(tools, &o);
+    let sources = crate::clients::git_mode::archive_sources(&o.executable);
+    commit_locks(job, files, &sources, rep, merged).await
+}
+
+/// Commits the lockfiles a build wrote. After a merge of the base the
+/// branch is looked at once more: the build took minutes.
+pub(crate) async fn commit_locks(
+    job: &LockJob<'_>,
+    files: Vec<(String, String)>,
+    sources: &HashMap<String, crate::clients::github::GitEntry>,
+    mut rep: LockRepair,
+    merged: Option<&LockWork<'_>>,
+) -> LockRepair {
     if files.is_empty() {
         return rep;
+    }
+    if let Some(w) = merged {
+        if let Err(why) = may_write_still(w).await {
+            rep.failed
+                .extend(rep.written.drain(..).map(|l| (l, why.clone())));
+            return rep;
+        }
     }
     let ops: Vec<FileOp> = files
         .into_iter()
         .map(|(path, content)| FileOp::Write { path, content })
         .collect();
-    let sources = crate::clients::git_mode::archive_sources(&o.executable);
     if let Err(e) = job
         .github
-        .batch_write_from(job.owner, job.repo, job.branch, job.message, &ops, &sources)
+        .batch_write_from(job.owner, job.repo, job.branch, job.message, &ops, sources)
         .await
     {
         // Written in the sandbox, not on the branch: say so per lockfile.
@@ -2318,7 +2356,7 @@ pub(crate) async fn repair_lockfiles_with(w: &LockWork<'_>, nonce: usize) -> Loc
     else {
         return LockRepair::default();
     };
-    write_lockfiles(w, &tools, &cmd, nonce).await
+    write_lockfiles(w, &tools, &cmd, nonce, false).await
 }
 
 /// Writes `tools`' lockfiles with their package managers in one sandbox
@@ -2329,6 +2367,7 @@ async fn write_lockfiles(
     tools: &[common::upgrade_notes::LockTool],
     cmd: &str,
     nonce: usize,
+    after_merge: bool,
 ) -> LockRepair {
     let state = w.state;
     if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
@@ -2366,7 +2405,7 @@ async fn write_lockfiles(
         &super::ticket_tokens(w.msg),
         "Regenerate the lockfiles with their package managers",
     );
-    let rep = run_lock_repair(
+    let rep = lock_repair(
         &LockJob {
             github: w.github,
             owner,
@@ -2381,6 +2420,7 @@ async fn write_lockfiles(
         },
         tools,
         cmd,
+        after_merge.then_some(w),
     )
     .await;
     info!(
@@ -2497,6 +2537,15 @@ impl Rewritten {
     }
 }
 
+/// Whether CoderHelm still writes to the branch it brought the base into, or
+/// why not (`shared_branch`): others can come to work from it while a tool
+/// runs.
+async fn may_write_still(w: &LockWork<'_>) -> Result<(), String> {
+    super::shared_branch::check_for(w.state, w.github, w.msg, w.branch)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// The build numbers of a merge's rewrite in its run (its S3 keys), apart
 /// from the generator check's and the lockfile repairs'.
 const MERGE_BUILD: usize = 60;
@@ -2522,7 +2571,7 @@ pub(crate) async fn rewrite_after_merge(w: &LockWork<'_>, paths: &[String]) -> R
     if !locks.is_empty() {
         let asked: Vec<String> = locks.iter().map(|t| t.lockfile.clone()).collect();
         let cmd = common::lockfile_sync::repair_command(&locks);
-        let rep = write_lockfiles(w, &locks, &cmd, MERGE_BUILD).await;
+        let rep = write_lockfiles(w, &locks, &cmd, MERGE_BUILD, true).await;
         out.locks(&asked, &rep);
     }
     let gens = detect(&repo);
@@ -2547,6 +2596,7 @@ pub(crate) async fn rewrite_after_merge(w: &LockWork<'_>, paths: &[String]) -> R
             scripts_cmd: &scripts_cmd,
             env: &env,
             net: &net,
+            after_merge: true,
         };
         let mut shared: Option<Ran> = None;
         // Every file the builds changed: a shared run names its files once.
