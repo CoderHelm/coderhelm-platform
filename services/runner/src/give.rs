@@ -1541,6 +1541,31 @@ fn put(h: &Handed, branch: &str, tty: bool) -> Result<String, Stuck> {
     read(Path::new(&h.worktree), &["rev-parse", "HEAD"])
 }
 
+/// A run's work is never pushed to the repository's default branch, nor to
+/// one that can't be told from it.
+fn not_the_default(door: &Door, wt: &Path, repo: &str, branch: &str) -> Result<(), Stuck> {
+    let mut c = door.git(wt);
+    c.args(["ls-remote", "--symref", &door.url, "HEAD"]);
+    let s = run(c, LOCAL)?;
+    if !s.ok {
+        return Err(github(repo, &s.err));
+    }
+    let text = s.text();
+    let default = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("ref: refs/heads/")?.strip_suffix("\tHEAD"))
+        .next();
+    match default {
+        Some(d) if d != branch => Ok(()),
+        Some(_) => Err(Stuck::new(format!(
+            "`{branch}` is the repository's default branch, and CoderHelm never writes to it. Nothing was pushed."
+        ))),
+        None => Err(Stuck::new(
+            "GitHub didn't say which branch is the repository's default one, so nothing was pushed.",
+        )),
+    }
+}
+
 fn push(h: &Handed, branch: &str, tty: bool) -> Result<(), Stuck> {
     let wt = Path::new(&h.worktree);
     if !plain_ref(branch) {
@@ -1550,6 +1575,7 @@ fn push(h: &Handed, branch: &str, tty: bool) -> Result<(), Stuck> {
     }
     let whole = format!("refs/heads/{branch}");
     let (door, mut at) = door(wt, &h.repo, branch, tty, true)?;
+    not_the_default(&door, wt, &h.repo, branch)?;
     for _ in 0..3 {
         let want = match &at {
             Some(theirs) => {

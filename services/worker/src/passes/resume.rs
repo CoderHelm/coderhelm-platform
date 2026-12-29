@@ -5509,6 +5509,19 @@ async fn fix_context(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
+    let mut answers = super::ticket_comments::know_decisions(
+        state,
+        msg.installation_id,
+        &msg.team_id,
+        t.ticket_id,
+        &format!("{}/{}", t.owner, t.repo),
+        "",
+        &[],
+    )
+    .await;
+    let asked = super::words::asked_since(state, &msg.team_id, &msg.run_id).await;
+    common::steer::give_round(&mut answers, &asked);
+
     // Build a minimal TicketMessage for the implement/review passes
     let ticket_msg = TicketMessage {
         github_wait: Default::default(),
@@ -5546,18 +5559,11 @@ async fn fix_context(
         ),
         coder_learning: String::new(),
         person_direction: None,
+        words: Vec::new(),
         // What people answered on the ticket: every fix and review round
         // builds with it, and the description never lists it as pending.
-        answers: super::ticket_comments::know_decisions(
-            state,
-            msg.installation_id,
-            &msg.team_id,
-            t.ticket_id,
-            &format!("{}/{}", t.owner, t.repo),
-            "",
-            &[],
-        )
-        .await,
+        // With what was asked for since the plan was made.
+        answers,
         related: Vec::new(),
         new_run_id: None,
         assignee_id: None,
@@ -6349,12 +6355,14 @@ async fn run_fix_round(
                     // The files outside the plan's the round edited, with
                     // why, are on the pull request.
                     if files > 0 {
+                        let told = super::words::told(state, &msg.team_id, &msg.run_id).await;
                         super::habits_check::record_outside(
                             &ctx.github,
                             pr.owner,
                             pr.repo,
                             pr.number,
                             &outside_plan,
+                            &told,
                         )
                         .await;
                     }
@@ -6940,6 +6948,10 @@ pub(super) async fn start_conflict_round_on(
     installation_id: u64,
     run_id: &str,
 ) -> bool {
+    if let Err(e) = super::shared_branch::of_run(state, team_id, installation_id, run_id).await {
+        info!(run_id, why = %e, "No conflict round: the base isn't brought into this branch");
+        return false;
+    }
     let round = run_round::Round::start(
         run_round::Kind::Conflict,
         1,
@@ -7196,6 +7208,11 @@ async fn run_conflict_round(
         if super::pr_care::let_go(state, &msg.run_id, super::pr_care::End::Stopped(&why)).await {
             return RoundEnd::Incomplete;
         }
+    }
+    if let Some(shared) = e.downcast_ref::<super::shared_branch::SharedBranch>() {
+        let why = shared.for_a_person(&base);
+        super::round::finish_incomplete(state, &msg.team_id, &msg.run_id, &gh, round, &why).await;
+        return RoundEnd::Incomplete;
     }
     let Some(refused) = refused else {
         // Any other failure is CoderHelm's own: recorded, never a person's.

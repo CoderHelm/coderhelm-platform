@@ -532,6 +532,9 @@ impl Cover for GhCover<'_> {
     ) -> Result<Rebuilt, String> {
         let known = Default::default();
         let gh = restack::Gh {
+            state: self.state,
+            team: self.team_id,
+            ticket: None,
             github: self.github,
             owner: self.owner,
             repo: self.repo,

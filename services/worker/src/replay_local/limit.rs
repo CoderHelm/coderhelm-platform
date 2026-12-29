@@ -242,6 +242,24 @@ fn a_machines_plan_waits_for_the_limit_before_the_cloud_codes_it() {
     });
 }
 
+/// What a person wrote to a run that waits before its first step is on the
+/// run: whoever starts the ticket again meanwhile takes it along.
+#[test]
+fn a_message_is_kept_while_its_run_waits_for_the_limit() {
+    deep(|| async {
+        let r = Replay::new().await;
+        r.limit_is(1000);
+        let mut m = r.ticket(None);
+        m.words = vec![wrote("Use the Note component")];
+        r.step(m).await;
+        r.waits_for_the_limit().await;
+        let kept = r.messages();
+        assert_eq!(kept.len(), 1, "{}", r.whole_story());
+        assert_eq!(kept[0].text, "Use the Note component");
+        assert!(kept[0].unread(), "{kept:?}");
+    });
+}
+
 /// Limits that are raised and used up again pause the run again, from the same
 /// place, and no pause counts as a step without progress.
 #[test]
@@ -381,9 +399,16 @@ fn a_comments_round_goes_on_from_its_work_after_the_limit() {
         r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
         // The month's count comes a moment after the call it refuses.
         refuses(&calls, true);
-        r.delivers(comment_on(&r, 2)).await;
+        let mut comment = comment_on(&r, 2);
+        comment.said = vec![common::messages::Said {
+            on_pull: true,
+            ..common::messages::Said::now("bo-lindqvist", "Say it shorter.")
+        }];
+        r.delivers(comment).await;
         r.limit_is(1000);
         r.waits_for_the_limit().await;
+        let asked = r.messages().pop().expect("the run keeps what was asked");
+        assert!(asked.done_at.is_empty(), "{asked:?}");
         let wip = common::run_round::wip_branch(r.row()["branch"].as_str().unwrap());
         let story = r.whole_story();
         assert_eq!(r.holds(&wip, PATH).as_deref(), Some(HALF), "{story}");
@@ -398,8 +423,14 @@ fn a_comments_round_goes_on_from_its_work_after_the_limit() {
         });
         let back = back.unwrap_or_else(|| panic!("{}", r.whole_story()));
         assert!(back.round_attempt > 0, "it goes on: {}", r.whole_story());
+        let from = r.aws.store.sent().len();
         r.delivers(back).await;
         let story = r.whole_story();
+        // The round answers it once it is done, in this step or a later one.
+        let later = r.aws.store.sent()[from..].join("\n").contains(&asked.id);
+        let answered = |m: &common::steer::Message| m.id == asked.id && !m.done_at.is_empty();
+        let done = r.messages().iter().any(answered);
+        assert!(done || later, "nobody answers it: {story}");
         let asked = r.steps();
         assert!(!asked.is_empty(), "{story}");
         let branch = r.row()["branch"].as_str().unwrap().to_string();
@@ -766,6 +797,18 @@ fn another_comment_waits_for_a_comments_round_that_goes_on() {
             // That step ended long ago.
             let long_ago = "2026-01-01T00:00:00+00:00";
             first.deadline_at = long_ago.into();
+            // What it was asked, and what a comment asks that waits for a
+            // round of its own.
+            let mut words = [wrote(FIX_ASKS), wrote("Round the total")];
+            for w in &mut words {
+                w.route = "pr_round".into();
+                w.picked_at.clone_from(&w.at);
+                w.picked_by = "pr_round".into();
+                let runs = &r.state.config.runs_table_name;
+                let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, w);
+                kept.await.unwrap();
+            }
+            first.asked = vec![words[0].id.clone()];
             crate::passes::round::record(&r.state, TEAM, &r.run, &first).await;
             let from = r.aws.store.sent().len();
             match way {
@@ -786,6 +829,15 @@ fn another_comment_waits_for_a_comments_round_that_goes_on() {
                 for words in [FIX_ASKS, COMMENT_ASKS] {
                     assert!(r.a_model_read(asked, words), "{words}: {story}");
                 }
+                // The round that has its work answers it once it is done, in
+                // this step or a later one, and nothing else.
+                let later = r.aws.store.sent()[from..].join("\n");
+                let answers = |w: &common::steer::Message| {
+                    let done = |m: &common::steer::Message| m.id == w.id && !m.done_at.is_empty();
+                    later.contains(&w.id) || r.messages().iter().any(done)
+                };
+                assert!(answers(&words[0]), "nobody answers it: {story}");
+                assert!(!answers(&words[1]), "it waits for its own: {story}");
                 return;
             }
             assert!(!r.a_model_read(asked, COMMENT_ASKS), "{way}: {story}");
@@ -900,6 +952,47 @@ fn a_comment_on_a_merged_run_doesnt_wait_for_the_limit() {
             assert!(!waits, "{status}: {story}");
             assert_eq!(r.aws.store.sent().len(), from, "{status}: {story}");
             assert_eq!(r.row()["status"], json!(status), "{story}");
+        }
+    });
+}
+
+/// A step that only runs a fix's checks has no coder: what was written to the
+/// run waits for the next step that has one.
+#[test]
+fn a_message_isnt_read_by_a_step_that_only_checks() {
+    use crate::passes::held_fix::{self, HeldFix, Waiting};
+    use common::run_round::Kind;
+    deep(|| async {
+        for only_checks in [true, false] {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let half = r.the_cloud_saved_half(Kind::CiFix).await;
+            crate::passes::round::record(&r.state, TEAM, &r.run, &half.parked(false)).await;
+            let sets = [
+                ("status", text("awaiting_ci")),
+                ("local_follow_choice", text("cloud")),
+            ];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            if only_checks {
+                let on = Waiting {
+                    head: at(&r, &r.wip()),
+                    ..Default::default()
+                };
+                let mut held = HeldFix::default().owe_checks("its checks hadn't run", on);
+                held.repo = "fernway/shop".into();
+                held_fix::save(&r.state, TEAM, &r.run, &held).await;
+            }
+            let word = wrote("Show it in italics");
+            let runs = &r.state.config.runs_table_name;
+            let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &word);
+            kept.await.unwrap();
+            let from = r.called();
+            r.resumes().await;
+            let story = r.whole_story();
+            let coded = !r.coder_asked(from).is_empty();
+            assert_eq!(coded, !only_checks, "{story}");
+            let read = !r.messages()[0].picked_at.is_empty();
+            assert_eq!(read, !only_checks, "{:?} {story}", r.messages());
         }
     });
 }

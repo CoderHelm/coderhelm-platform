@@ -134,6 +134,7 @@ async fn commit(
 /// advance (`worker::passes::voyage_run`).
 async fn effects(state: &Arc<AppState>, claims: &Claims, v: &Voyage, fx: &[Effect]) {
     let team = &claims.team_id;
+    let fx = &replan::pressed_by(fx, &claims.sub, &who(claims))[..];
     let worker: Vec<Effect> = fx
         .iter()
         .filter(|e| {
@@ -353,6 +354,8 @@ pub async fn approve(
             Effect::NewApproach {
                 item_id: it.id.clone(),
                 note: note.clone(),
+                by: claims.sub.clone(),
+                by_name: who(claims),
             },
             Effect::StartItem {
                 item_id: it.id.clone(),

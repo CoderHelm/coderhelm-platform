@@ -340,6 +340,32 @@ fn with_direction(
     }
 }
 
+/// What the run a comment starts brings along: what the run before it left
+/// undone, and the comment itself when it is `direction`.
+async fn words_of(
+    state: &WorkerState,
+    msg: &JiraCommentMessage,
+    direction: bool,
+) -> Result<Vec<common::steer::Message>, NotKept> {
+    use common::steer::{self, Message, Route, Source};
+    let table = &state.config.runs_table_name;
+    let mut words = match msg.run_id.as_str() {
+        "" => Vec::new(),
+        run => {
+            let left = steer::left_over_of(&state.dynamo, table, (&msg.team_id, run), false).await;
+            left.map_err(comes_again)?
+        }
+    };
+    if direction {
+        let text = common::truncate_str(msg.comment.trim(), tc::MAX_TEXT_CHARS);
+        let mut word = Message::new("", msg.author.trim(), Source::Ticket, text, Route::Carried);
+        // The same comment twice is one message.
+        word.id = tc::comment_id(&msg.comment_id, &msg.author, &msg.comment);
+        words.push(word);
+    }
+    Ok(words)
+}
+
 async fn dispatch(state: &WorkerState, msg: &JiraCommentMessage, action: &WorkerMessage) -> bool {
     let queue = match action {
         WorkerMessage::Feedback(_) => &state.config.feedback_queue_url,
@@ -633,6 +659,7 @@ async fn as_written_now(
             repo_name: msg.repo_name.clone(),
             pr_number: msg.pr_number,
             review_body: format!("Comment on the ticket by {}: {}", msg.author, msg.comment),
+            said: vec![common::messages::Said::comment(&msg.author, &msg.comment)],
             ..Default::default()
         };
         msg.action = Some(Box::new(WorkerMessage::Feedback(round)));
@@ -652,6 +679,7 @@ pub async fn run(
     state: &WorkerState,
     mut msg: JiraCommentMessage,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let as_it_came = serde_json::to_value(&msg)?;
     if msg.model_retries > 0 && !as_written_now(state, &mut msg).await? {
         return Ok(());
     }
@@ -671,9 +699,20 @@ pub async fn run(
     .await?;
     let mut usage = TokenUsage::default();
     let kind = action_kind(msg.action.as_deref());
-    let plan_waits =
-        kind == ActionKind::Run && waits_for_plan_yes(state, &msg).await.map_err(comes_again)?;
-    let as_it_came = serde_json::to_value(&msg)?;
+    let plan_waits = match kind {
+        ActionKind::Run => match waits_for_plan_yes(state, &msg).await {
+            Ok(waits) => waits,
+            // Sent again rather than left to the queue: a message sent again
+            // is read for the run as it is then.
+            Err(why) => {
+                if read_again_later(state, &msg, as_it_came).await {
+                    return Ok(());
+                }
+                return Err(comes_again(why).into());
+            }
+        },
+        _ => false,
+    };
     if plan_waits {
         msg.waiting_for = PLAN_WAITS.to_string();
         msg.resumes = Some(false);
@@ -713,7 +752,10 @@ pub async fn run(
                 } else {
                     Default::default()
                 };
-                let directed = with_direction(a, direction, &carried);
+                let mut directed = with_direction(a, direction, &carried);
+                if let Some(WorkerMessage::Ticket(t)) = directed.as_mut() {
+                    t.words = words_of(state, &msg, t.person_direction.is_some()).await?;
+                }
                 dispatch(state, &msg, directed.as_ref().unwrap_or(a)).await;
             }
         }

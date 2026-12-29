@@ -568,6 +568,6 @@ fn feedback_naming_outside_work_keeps_the_code_change() {
         .find("let closed = close_own_pr_outside(")
         .expect("closed");
     assert!(keep < close);
-    let body = fn_src(fb, "\nasync fn keep_code_with_outside(");
+    let body = fn_src(fb, "\npub(crate) async fn keep_code_with_outside(");
     assert!(body.contains("route_for_feedback(") && body.contains("refresh_pr("));
 }

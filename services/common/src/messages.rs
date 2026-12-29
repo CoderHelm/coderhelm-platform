@@ -1499,6 +1499,9 @@ pub struct ReviewMessage {
     /// goes on to the fix loop, which answers this person on the PR.
     #[serde(default)]
     pub requested_by: String,
+    /// GitHub says `requested_by` is a person's account, not an app's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_person: bool,
     /// The commit whose "CoderHelm review" check shows this job, when the job
     /// itself resolves the head when it starts (`head_sha` empty): the gateway
     /// queued the check there. A head that moves before the job starts gets
@@ -1803,6 +1806,11 @@ pub struct TicketMessage {
     /// "author: words". The planner's trace checks then inform, not block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_direction: Option<String>,
+    /// What people wrote before this run started that no pull request has yet
+    /// ([`crate::steer::Message::carried`]). The run's first step keeps them
+    /// on its record, and its planner or coder gets them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<crate::steer::Message>,
     /// Answers people gave in CoderHelm to an earlier run's questions on
     /// this ticket. Triage and the planner read them word for word, and the
     /// planner doesn't ask them again (see `run_questions`).
@@ -2003,6 +2011,7 @@ impl Default for TicketMessage {
             team_instructions: String::new(),
             coder_learning: String::new(),
             person_direction: None,
+            words: Vec::new(),
             answers: Vec::new(),
             related: Vec::new(),
             new_run_id: None,
@@ -2122,6 +2131,43 @@ pub struct FeedbackMessage {
     /// ticket's fix run (`crate::security_fixes`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub security_ticket: String,
+    /// The messages on the run this round was started with or found
+    /// (`crate::steer::Message::id`): noted as answered when it is done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<String>,
+    /// What people wrote, when the round is for that and it isn't kept on the
+    /// run yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<Said>,
+}
+
+/// One comment a round on an open pull request is for.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct Said {
+    pub by: String,
+    pub text: String,
+    /// When CoderHelm received it (RFC 3339).
+    pub at: String,
+    /// Written on the pull request, not on the ticket.
+    #[serde(default)]
+    pub on_pull: bool,
+}
+
+impl Said {
+    /// Written on the ticket just now.
+    pub fn now(by: &str, text: &str) -> Said {
+        Said {
+            on_pull: false,
+            by: by.trim().to_string(),
+            text: text.trim().to_string(),
+            at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+
+    /// A comment on the ticket just now, without the words it quotes.
+    pub fn comment(by: &str, text: &str) -> Said {
+        Said::now(by, &crate::address::without_quotes(text))
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -2137,6 +2183,13 @@ pub struct ReviewComment {
     /// When true, this comment is prior thread context — not a comment to reply to.
     #[serde(default)]
     pub is_context: bool,
+    /// When it was written (RFC 3339); empty when that isn't known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub at: String,
+    /// GitHub's type of who wrote it (`User`, `Bot`); empty when that isn't
+    /// known, which counts as a bot (`common::standing`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author_type: String,
 }
 
 // --- Onboard types ---

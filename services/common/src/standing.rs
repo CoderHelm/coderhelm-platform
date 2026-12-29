@@ -21,6 +21,16 @@ pub fn shown_by_github(item: &Value) -> bool {
         || association_may_start_work(item["author_association"].as_str().unwrap_or(""))
 }
 
+/// Whether a person's account wrote it, by GitHub's own account type. An app
+/// may start work, but what it writes is no person's request; neither is what
+/// an account without a known type writes.
+pub fn is_persons(user: &Value) -> bool {
+    user["type"].as_str() == Some(PERSON)
+}
+
+/// GitHub's account type of a person.
+pub const PERSON: &str = "User";
+
 #[cfg(test)]
 mod tests {
     use super::*;

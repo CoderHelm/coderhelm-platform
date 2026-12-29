@@ -169,6 +169,23 @@ pub(crate) async fn find(
     Ok(None)
 }
 
+/// The run's own earlier code on `branch`, which its new plan is made on top
+/// of. `None` when the branch is gone.
+pub(crate) async fn own(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+    branch: &str,
+) -> Result<Option<KeptWork>, BoxError> {
+    if super::recover::branch_missing(github, &msg.repo_owner, &msg.repo_name, branch).await {
+        return Ok(None);
+    }
+    let kept = load(msg, github, branch.to_string()).await?;
+    looked(state, &msg.team_id, run_id, &kept.branch, &kept.head).await?;
+    Ok(Some(kept))
+}
+
 /// Whether the commit `head` of a branch was merged into `base`, by its
 /// closed pull requests.
 fn merged(closed: &[serde_json::Value], head: &str, base: &str) -> bool {
@@ -214,9 +231,32 @@ impl KeptWork {
         self.repo.eq_ignore_ascii_case(&format!("{owner}/{name}"))
     }
 
-    /// What the planner is told. The changes are data, in a fence no line
-    /// of them can close.
+    /// What the planner is told of an earlier round's code, when somebody
+    /// asked for something else than its plan said.
+    pub(crate) fn note_to_change(&self) -> String {
+        self.note_with(
+            "code of an earlier plan for this ticket, and maybe commits a person made",
+            "- Keep what still fits. Plan what is missing, and a task for each part that has to \
+             become something else because of what was written since.\n\
+             - Never plan to start over, and never plan to undo a person's own commits.\n",
+        )
+    }
+
+    /// What the planner is told of a person's commits.
     pub(crate) fn note(&self) -> String {
+        self.note_with(
+            "commits a person made for this ticket",
+            "- Build on them. Plan only what is still missing for the ticket.\n\
+             - Never plan to redo, replace or remove any of them.\n\
+             - When the ticket needs something else than what they do, that is a question for the \
+             person (`CLARIFICATION_NEEDED:`), not a task.\n\
+             - A changed file can be the person's own plan or notes for this ticket. Then plan the \
+             work the way it says, and ask the person where the ticket needs something else.\n",
+        )
+    }
+
+    /// The changes are data, in a fence no line of them can close.
+    fn note_with(&self, what: &str, rules: &str) -> String {
         let mut list = String::new();
         let mut diff = String::new();
         let mut cut = false;
@@ -239,14 +279,9 @@ impl KeptWork {
         };
         format!(
             "\n\n## Work already on this run's branch\n\
-             The code will be written on top of `{branch}` (commit {head}), which has commits a \
-             person made for this ticket. {TOOLS_READ_BASE}\n\
-             - Build on them. Plan only what is still missing for the ticket.\n\
-             - Never plan to redo, replace or remove any of them.\n\
-             - When the ticket needs something else than what they do, that is a question for the \
-             person (`CLARIFICATION_NEEDED:`), not a task.\n\
-             - A changed file can be the person's own plan or notes for this ticket. Then plan the \
-             work the way it says, and ask the person where the ticket needs something else.\n\
+             The code will be written on top of `{branch}` (commit {head}), which has {what}. \
+             {TOOLS_READ_BASE}\n\
+             {rules}\
              - When they already do all the ticket asks for, plan the tests or checks that are \
              still missing. The base branch doesn't have them, so the answer is never that no \
              change is needed.\n\

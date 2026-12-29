@@ -305,7 +305,8 @@ pub fn conversation_of(run_id: &str, item: &Item, after: Option<&str>) -> Conver
         })
         .unwrap_or_default();
     notes.sort_by(|a, b| a.at.cmp(&b.at));
-    let messages = steer::of_item(item);
+    let mut messages = steer::of_item(item);
+    messages.retain(|m| !m.is_own() && !m.is_quiet());
     let mut cursor = after.clone();
     for t in notes
         .iter()
@@ -417,7 +418,7 @@ pub async fn say(
 
     let mut followup = String::new();
     let said = match route {
-        Route::Live | Route::PrRound => {
+        Route::Live | Route::PrRound | Route::Carried => {
             if status == common::run_status::AWAITING_SETUP
                 || status == common::run_status::AWAITING_CHANGE
             {
@@ -443,11 +444,7 @@ pub async fn say(
                 &person.name,
             )
             .await?;
-            if super::run_wake::waits_for_plan_yes(&item) {
-                "CoderHelm plans again in a new run, with what you wrote.".to_string()
-            } else {
-                "CoderHelm goes on in a new run with it, from where this one stopped.".to_string()
-            }
+            said_of_retry(&item).to_string()
         }
     };
     info!(
@@ -538,6 +535,7 @@ async fn fix_round(
         comments: vec![],
         // Not a GitHub comment: the reply is on the run.
         trigger_author: String::new(),
+        asked: vec![message.id.clone()],
         ..Default::default()
     });
     let body = serde_json::to_string(&feedback).map_err(|_| {
@@ -618,6 +616,37 @@ async fn fix_round(
     Ok(())
 }
 
+/// Whether a message to the run `item` starts one that goes on with its plan.
+/// A plan that waits for a yes is final: the message is for a new one.
+fn goes_on_with_plan(item: &Item) -> bool {
+    let error = format!("{} {}", s(item, "error_message"), s(item, "error"));
+    !super::run_wake::waits_for_plan_yes(item)
+        && common::run_status::retry_resumes_stop(
+            &s(item, "current_pass"),
+            &s(item, common::run_recovery::FIELD_ERROR_KIND),
+            &error,
+        )
+}
+
+/// What becomes of a message that started the ticket again, in words for who
+/// wrote it.
+fn said_of_retry(item: &Item) -> &'static str {
+    let given: Vec<common::run_questions::Answer> =
+        serde_json::from_str(&s(item, common::run_questions::FIELD_ANSWERS)).unwrap_or_default();
+    let approved = s(item, "plan_yes") == "given" || common::foryou::plan_approved(&given);
+    match (goes_on_with_plan(item), approved) {
+        (false, _) => "CoderHelm plans again in a new run, with what you wrote.",
+        (true, true) => {
+            "CoderHelm goes on in a new run. If your message changes what gets built, it asks you \
+             about a new plan first. If not, it codes the approved plan with what you wrote."
+        }
+        (true, false) => {
+            "CoderHelm goes on in a new run from where this one stopped, and codes the plan with \
+             what you wrote."
+        }
+    }
+}
+
 /// The ticket again, as Retry, with the message as the person's direction.
 /// The run is marked continued in one conditional write first, so a Retry
 /// or a second message racing this one is refused, never doubled.
@@ -658,15 +687,7 @@ async fn retry(
     super::api::retry_route(state, claims, item, &mut ticket, None)
         .await
         .map_err(|code| refuse(code, "Where the run goes on couldn't be decided."))?;
-    let error = format!("{} {}", s(item, "error_message"), s(item, "error"));
-    // A plan that waits for a yes is final: the message is for a new one.
-    let same_plan = !super::run_wake::waits_for_plan_yes(item)
-        && common::run_status::retry_resumes_stop(
-            &s(item, "current_pass"),
-            &s(item, common::run_recovery::FIELD_ERROR_KIND),
-            &error,
-        );
-    if same_plan {
+    if goes_on_with_plan(item) {
         ticket.resume_from = Some(run_id.to_string());
     } else {
         // The run plans again, and its planner reads the message.
@@ -674,6 +695,7 @@ async fn retry(
         let told = common::ticket_comments::told(&id, by, &message.text, &message.at);
         ticket.answers.push(told);
     }
+    ticket.words.push(message.carried());
     if status == common::run_status::MERGED {
         ticket.after_merge = true;
     }
@@ -777,10 +799,19 @@ async fn retry(
 
 /// A pull request comment that mentions CoderHelm, kept in the run's
 /// conversation. Its own feedback round carries it, so it is kept as taken.
-pub async fn keep_pr_comment(state: &AppState, team: &str, run_id: &str, login: &str, body: &str) {
-    let text: String = body.trim().chars().take(steer::MAX_CHARS).collect();
+/// Answers with its id there.
+pub async fn keep_pr_comment(
+    state: &AppState,
+    team: &str,
+    run_id: &str,
+    user: &serde_json::Value,
+    body: &str,
+) -> Option<String> {
+    let login = user["login"].as_str().unwrap_or("");
+    let text = common::address::without_quotes(body);
+    let text: String = text.chars().take(steer::MAX_CHARS).collect();
     if text.is_empty() {
-        return;
+        return None;
     }
     let mut m = Message::new(
         login,
@@ -791,6 +822,7 @@ pub async fn keep_pr_comment(state: &AppState, team: &str, run_id: &str, login: 
     );
     m.picked_at.clone_from(&m.at);
     m.picked_by = "pr_round".into();
+    m.by_bot = !common::standing::is_persons(user);
     if let Err(e) = steer::append(
         &state.dynamo,
         &state.config.runs_table_name,
@@ -801,7 +833,43 @@ pub async fn keep_pr_comment(state: &AppState, team: &str, run_id: &str, login: 
     .await
     {
         warn!(run_id, error = ?e, "PR comment not kept in the run's conversation");
+        return None;
     }
+    Some(m.id)
+}
+
+/// What somebody asked for on the pull request without a word to CoderHelm: a
+/// review's text, or a comment beside it. A round does it, and the rounds
+/// after it read it with the run's other requests; the conversation people
+/// read doesn't show it. `id` is GitHub's, `at` when it was written. Only a
+/// person's is kept: what an app wrote (`user`) is its own round's alone.
+pub async fn keep_pr_request(
+    state: &AppState,
+    (team, run_id): (&str, &str),
+    user: &serde_json::Value,
+    body: &str,
+    id: &str,
+    at: &str,
+) -> Option<String> {
+    let body = common::address::without_quotes(body);
+    if body.is_empty() || !common::standing::is_persons(user) {
+        return None;
+    }
+    let login = user["login"].as_str().unwrap_or("");
+    let (source, route) = (Source::Review, Route::PrRound);
+    let mut m = Message::new(login, &format!("@{login}"), source, &body, route);
+    m.id = id.to_string();
+    if !at.is_empty() {
+        m.at = at.to_string();
+    }
+    m.picked_at.clone_from(&m.at);
+    m.picked_by = route.as_str().into();
+    let db = (&state.dynamo, state.config.runs_table_name.as_str());
+    if let Err(e) = steer::keep_review(db, (team, run_id), std::slice::from_ref(&m)).await {
+        warn!(run_id, error = ?e, "A request on the pull request wasn't kept on the run");
+        return None;
+    }
+    Some(m.id)
 }
 
 #[cfg(test)]
