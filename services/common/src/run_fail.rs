@@ -157,6 +157,9 @@ pub struct Update {
     pub resumable: bool,
     /// What the ticket hears.
     pub said: String,
+    /// Said instead when the run only waits for the month's token limit
+    /// (`token_room::Pause::ticket_words`).
+    pub waits: Option<String>,
 }
 
 /// The status the write for `f` sets.
@@ -212,6 +215,10 @@ pub fn update(run_id: &str, f: &RunFailure<'_>, now: &str) -> Update {
         Some(p) => p.line.clone(),
         None => format!("{} {}.", needs.detail, action_of(needs)),
     };
+    let mut waits = None;
+    let mut words_of = |needs: &rr::NeedsYou| {
+        waits = needs.pause.as_ref().and_then(|p| p.ticket_words());
+    };
     let (write, plain, kind, wait, resumable, said) = match &f.cause {
         // Only an error a pass raised is read by the classifier.
         Cause::Error(_) => match rr::ending(&raw) {
@@ -243,6 +250,7 @@ pub fn update(run_id: &str, f: &RunFailure<'_>, now: &str) -> Update {
             Ending::NeedsYou(c, needs) => {
                 let (w, wo) = needs_you(&needs);
                 let said = said_of(&needs);
+                words_of(&needs);
                 (
                     w,
                     needs.detail.clone(),
@@ -257,6 +265,7 @@ pub fn update(run_id: &str, f: &RunFailure<'_>, now: &str) -> Update {
             let kind = needs.kind;
             let (w, wo) = needs_you(needs);
             let said = said_of(needs);
+            words_of(needs);
             (
                 w,
                 needs.detail.clone(),
@@ -351,6 +360,7 @@ pub fn update(run_id: &str, f: &RunFailure<'_>, now: &str) -> Update {
         status,
         resumable,
         said,
+        waits,
     }
 }
 
@@ -493,6 +503,9 @@ mod tests {
             let p = wait.pause.expect("typed pause");
             assert_eq!(wait.action, p.line);
             assert_eq!(u.said, p.line);
+            let waits = u.waits.as_deref().expect("the ticket hears that it waits");
+            assert!(waits.starts_with("this month's token limit is used up. It goes on"), "{waits}");
+            assert!(waits.ends_with(", or as soon as an admin raises the limit."), "{waits}");
             assert_eq!(sv(&u, ":err"), p.line);
             assert!(p.line.starts_with("Paused: this month's token limit is used up"), "{}", p.line);
             assert!(!u.said.contains("Retry") && !u.said.contains("doesn't know"), "{}", u.said);

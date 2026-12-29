@@ -362,6 +362,11 @@ pub enum NextStep {
     /// need a whole one): no sign of a loop, never counted
     /// ([`Target::owed`]).
     Owed,
+    /// The run came to the cloud (from a machine, or because none has it):
+    /// owed by design, and queued also while the team's token limit is
+    /// reached. The step's own start then has the run wait for the limit
+    /// (`token_room`); a refusal before it left the run with nothing queued.
+    Moved,
     /// The same pass again from its checkpoint, sent by the recovery path
     /// (`recover`) after an error that passes by itself or a state it
     /// repaired: the wait an outage costs, not work that closed nothing, so
@@ -385,7 +390,7 @@ impl GuardState {
     pub fn on_next_step(&mut self, step: NextStep, spent: f64, target: &Target) {
         match step {
             NextStep::Retry => self.on_retry(spent),
-            NextStep::Owed => self.on_continuation_to(
+            NextStep::Owed | NextStep::Moved => self.on_continuation_to(
                 spent,
                 &Target {
                     owed: true,

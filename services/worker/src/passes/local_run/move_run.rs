@@ -215,7 +215,7 @@ async fn go_on(state: &WorkerState, msg: &TicketMessage, run_id: &str) {
         msg,
         run_id,
         "The move to a machine didn't happen; CoderHelm's cloud goes on",
-        crate::passes::run_guard::NextStep::Owed,
+        crate::passes::run_guard::NextStep::Moved,
         5,
     )
     .await

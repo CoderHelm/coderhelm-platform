@@ -476,6 +476,23 @@ impl Pause {
             .map(|t| t.with_timezone(&Utc))
     }
 
+    /// What the ticket hears while the run waits for the month's limit. `None`
+    /// for every other pause.
+    pub fn ticket_words(&self) -> Option<String> {
+        if self.kind != PauseKind::TokenLimit {
+            return None;
+        }
+        let when = self
+            .resumes()
+            .map(utc_label)
+            .unwrap_or_else(|| "the first of next month".to_string());
+        Some(format!(
+            "{} is used up. It goes on by itself on {when}, or as soon as an admin raises the \
+             limit.",
+            limit_phrase(&self.limit)
+        ))
+    }
+
     /// The one line the run page, the ticket and the run's record say.
     pub fn line(&self) -> String {
         let when = self

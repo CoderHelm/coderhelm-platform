@@ -1025,6 +1025,9 @@ pub struct GitHubClient {
     /// "owner/repo:branch" and read again only when the branch gains a
     /// commit that isn't CoderHelm's (`common::person_lines`).
     person_edits: tokio::sync::Mutex<HashMap<String, PersonCache>>,
+    /// The commits CoderHelm wrote from its machines' work, as the run names
+    /// them ([`Self::set_own_commits`]).
+    own_commits: Mutex<Vec<common::local_runs::landing::Own>>,
     /// A person asked for the round now writing: their ask is their answer,
     /// so their own lines may change ([`Self::set_person_asked`]).
     person_asked: std::sync::atomic::AtomicBool,
@@ -1155,14 +1158,47 @@ struct PersonCache {
 /// newest, which are the ones a round is likely to write over.
 const MAX_PERSON_COMMITS: usize = 30;
 
+/// Which of a compare's `commits` the run names as written from its machines'
+/// work: from each tip back to the commit it was written on, one parent at a
+/// time. A commit's name holds its whole history, so nobody else's can be
+/// between the two.
+pub fn machine_commits<'a>(
+    commits: &[serde_json::Value],
+    named: impl Iterator<Item = &'a common::local_runs::landing::Own>,
+) -> std::collections::HashSet<String> {
+    let parent = |c: &serde_json::Value| {
+        let parents = c["parents"].as_array().filter(|p| p.len() == 1)?;
+        parents[0]["sha"].as_str().map(String::from)
+    };
+    let known: HashMap<&str, Option<String>> = commits
+        .iter()
+        .filter_map(|c| Some((c["sha"].as_str()?, parent(c))))
+        .collect();
+    let mut own = std::collections::HashSet::new();
+    for o in named {
+        let mut at = o.tip.clone();
+        while at != o.base {
+            let Some(Some(before)) = known.get(at.as_str()) else {
+                break;
+            };
+            own.insert(std::mem::replace(&mut at, before.clone()));
+        }
+    }
+    own
+}
+
 /// The people's commits among a compare's `commits` (oldest first): not
 /// CoderHelm's ([`is_bot_commit`]) and not a merge of another branch (its
-/// lines are that branch's, not this person's work), newest
-/// [`MAX_PERSON_COMMITS`] kept.
-pub fn person_commits(commits: &[serde_json::Value]) -> Vec<(String, String)> {
+/// lines are that branch's, not this person's work), nor one in `own`
+/// ([`machine_commits`]), newest [`MAX_PERSON_COMMITS`] kept.
+pub fn person_commits(
+    commits: &[serde_json::Value],
+    own: &std::collections::HashSet<String>,
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = commits
         .iter()
         .filter(|c| !is_bot_commit(c))
+        .filter(|c| !c["sha"].as_str().is_some_and(|sha| own.contains(sha)))
         .filter(|c| c["parents"].as_array().map_or(0, |p| p.len()) <= 1)
         .filter_map(|c| {
             let sha = c["sha"].as_str()?.to_string();
@@ -1229,6 +1265,7 @@ impl GitHubClient {
             snapshots: tokio::sync::RwLock::new(HashMap::new()),
             validators: Mutex::new(None),
             person_edits: tokio::sync::Mutex::new(HashMap::new()),
+            own_commits: Mutex::new(Vec::new()),
             person_asked: std::sync::atomic::AtomicBool::new(false),
             hold: Mutex::new(None),
             green_fixes: Default::default(),
@@ -1389,6 +1426,19 @@ impl GitHubClient {
         Err(Box::new(stopped))
     }
 
+    /// The commits CoderHelm wrote from its machines' work
+    /// (`common::local_runs::landing::Own`): no write is held for them.
+    pub async fn set_own_commits(&self, own: Vec<common::local_runs::landing::Own>) {
+        let before = {
+            let mut kept = self.own_commits.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut *kept, own.clone())
+        };
+        if before != own {
+            // Whose each commit is was read without them.
+            self.person_edits.lock().await.clear();
+        }
+    }
+
     /// Whether a person asked for the round now writing (a review or a
     /// comment of theirs): their ask is their answer, so a write may change
     /// lines they wrote. Set at the start of such a round, cleared after.
@@ -1481,8 +1531,14 @@ impl GitHubClient {
             .compare_commits(owner, repo, &base, branch, 250)
             .await
             .ok()?;
+        let own = {
+            let named = self.own_commits.lock().unwrap_or_else(|p| p.into_inner());
+            let here = format!("{owner}/{repo}");
+            let named = named.iter().filter(|o| o.repo.eq_ignore_ascii_case(&here));
+            machine_commits(&commits, named)
+        };
         let mut edits = Vec::new();
-        for (sha, who) in person_commits(&commits) {
+        for (sha, who) in person_commits(&commits, &own) {
             let c = self
                 .get(&format!("{API_BASE}/repos/{owner}/{repo}/commits/{sha}"))
                 .await
