@@ -45,14 +45,29 @@ pub enum Effect {
     /// Start this item now (it was chosen by a person).
     StartItem { item_id: String },
     /// A fix round in the cloud on the item's run (mechanical).
-    FixRound { item_id: String, note: String },
+    FixRound {
+        item_id: String,
+        note: String,
+        /// Who pressed ([`pressed_by`]).
+        #[serde(default)]
+        by: String,
+        #[serde(default)]
+        by_name: String,
+    },
     /// Mark a failing test flaky, then a fix round, and a follow-up to fix
     /// the test.
     MarkFlaky { item_id: String },
     /// Ask the breakdown to split the item in two (a proposal, needs a yes).
     Split { item_id: String },
     /// A new plan on a different approach: it asks for a yes before code.
-    NewApproach { item_id: String, note: String },
+    NewApproach {
+        item_id: String,
+        note: String,
+        #[serde(default)]
+        by: String,
+        #[serde(default)]
+        by_name: String,
+    },
     /// Tell the person their item is theirs: the brief, the branch, what failed.
     TellPerson { item_id: String, person: String },
     /// Move the item's run to the cloud now (its local round's lease ends).
@@ -73,6 +88,18 @@ pub enum Effect {
     },
     /// Run a milestone's end check again.
     RerunCheck { milestone_id: String },
+}
+
+/// `effects` with who pressed, for the rounds that carry their note: another
+/// press on the same item before the round starts isn't theirs.
+pub fn pressed_by(effects: &[Effect], who: &str, name: &str) -> Vec<Effect> {
+    let mut out = effects.to_vec();
+    for e in &mut out {
+        if let Effect::FixRound { by, by_name, .. } | Effect::NewApproach { by, by_name, .. } = e {
+            (*by, *by_name) = (who.to_string(), name.to_string());
+        }
+    }
+    out
 }
 
 /// The outcome of a press.
@@ -381,6 +408,8 @@ pub fn replan(
             fx.push(Effect::FixRound {
                 item_id: id.clone(),
                 note: note.to_string(),
+                by: String::new(),
+                by_name: String::new(),
             });
             format!("{key}: try a fix from what failed")
         }
@@ -399,6 +428,8 @@ pub fn replan(
             fx.push(Effect::NewApproach {
                 item_id: id.clone(),
                 note: note.to_string(),
+                by: String::new(),
+                by_name: String::new(),
             });
             format!("{key}: try a different approach")
         }

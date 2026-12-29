@@ -340,13 +340,21 @@ pub async fn run(
     );
 
     let diff_patches = format_diff_patches(&diff);
+    // A change that follows somebody's later words isn't the plan's: its
+    // reviewer is told, or the difference reads as a mistake.
+    let asked_after = match common::steer::beside_plan(&msg.answers) {
+        note if note.is_empty() => note,
+        note => format!(
+            "{note}\nUnder Changes, say in one bullet and in your own words what the diff does differently from the plan because of this, or that nothing differs.\n\n"
+        ),
+    };
     let prompt = format!(
         r#"Write a concise pull request description for ticket {ticket_ref}: {title}
 
 ## Plan (context — what was INTENDED)
 {summary}
 
-## Files Changed
+{asked_after}## Files Changed
 {diff_summary}
 
 ## The full diff (the source of truth — read all of it, describe THIS)
@@ -368,6 +376,7 @@ Return ONLY the markdown body text."#,
         ticket_ref = ticket_ref,
         title = msg.title,
         summary = plan.proposal,
+        asked_after = asked_after,
         diff_summary = diff_summary,
         template_block = template_block,
         instructions = instructions,
@@ -646,6 +655,10 @@ Return ONLY the markdown body text."#,
 
     // A change the diff does not contain never opens a pull request.
     let full_body = crate::passes::description::checked_for_diff(&full_body, &diff);
+    // What people wrote to the run stays inside CoderHelm: the description
+    // says what the change does.
+    let told = super::words::told(state, &msg.team_id, run_id).await;
+    let full_body = told.clean(&full_body, &format!("{ticket}\n\n{PLAIN_DESCRIPTION}"));
     // A change touching contracts other repositories of the installation
     // use, which neither changes them nor says how it stays compatible,
     // says so in its description (`xrepo`).
@@ -922,6 +935,11 @@ Return ONLY the markdown body text."#,
             }
             Err(e) => warn!(pr_number, error = %e, "Could not label own PR (non-fatal)"),
         }
+    }
+
+    // What was written to the run is in this pull request now.
+    if !msg.answers.is_empty() {
+        super::words::done(state, &msg.team_id, run_id, pr_number).await;
     }
 
     // What GitHub has is what people read: holes a template or Markdown
@@ -1212,6 +1230,7 @@ pub async fn merge_base_clean(
     github: &GitHubClient,
     branch: &str,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    super::shared_branch::check_for(state, github, msg, branch).await?;
     let merge_message = merge_commit_message(state, msg, branch).await;
     github
         .merge_branch(
@@ -1261,6 +1280,9 @@ pub async fn resolve_conflicts(
         Overlap::Settled(s) => s.base_sha,
         _ => &msg.base_branch,
     };
+    if matches!(how, Overlap::Settled(_)) {
+        super::shared_branch::check_for(state, github, msg, branch).await?;
+    }
     // Try to merge main into the feature branch
     if !matches!(how, Overlap::Settled(_)) && merge_base_clean(state, msg, github, branch).await? {
         info!(branch, "Branch is up-to-date with base (no conflicts)");
@@ -1658,6 +1680,8 @@ pub async fn resolve_conflicts(
         }
     }
 
+    // Minutes may have passed since it was asked.
+    super::shared_branch::check_for(state, github, msg, branch).await?;
     if resolved.is_empty() && !conflicting.is_empty() {
         warn!(
             branch,
@@ -2489,7 +2513,8 @@ fn strip_code_fences(s: &str) -> String {
 /// which win over the default structure.
 fn writer_system(voice_block: &str, standards_block: &str, team_instructions: &str) -> String {
     format!(
-        "You are writing a pull request description. Be concise and technical. Return only markdown.{shape}{voice_block}{standards_block}{team}",
+        "You are writing a pull request description. Be concise and technical. Return only markdown. {own_words}{shape}{voice_block}{standards_block}{team}",
+        own_words = common::steer::STAYS_HERE,
         shape = common::pr_body::SHAPE_RULE,
         team = super::team_instructions_block(team_instructions),
     )
@@ -2546,6 +2571,11 @@ pub fn refusal_words(what: &str, err: &str) -> String {
     }
     format!("GitHub refused to {what}: {}", said.join("; "))
 }
+
+/// The description when nobody can say whether the written one quotes what
+/// somebody wrote to the run. The next push writes it again.
+const PLAIN_DESCRIPTION: &str = "This pull request makes the changes its ticket asks for. The \
+                                 commits and the diff show each of them.";
 
 /// The PR's title: the team's template, or `{ticket}: {title}` (cut to 72
 /// characters) as always.
@@ -3037,7 +3067,8 @@ Return ONLY the markdown body text, then a line `{CHANGES_MARK}` and one bullet 
         vec![serde_json::json!({"type": "text", "text": prompt})],
     )];
     let system = format!(
-        "You keep pull request descriptions accurate to their code.{}",
+        "You keep pull request descriptions accurate to their code. {}{}",
+        common::steer::STAYS_HERE,
         super::team_instructions_block(team_instructions)
     );
     let opts = llm::ConverseOptions {
@@ -3105,6 +3136,17 @@ Return ONLY the markdown body text, then a line `{CHANGES_MARK}` and one bullet 
         super::completeness::assemble(&rest, &kept)
     };
     let body = super::release_plan::put_section(&body, &release_section);
+    // A text somebody asked for in the description is theirs, word for word:
+    // it stands, and the rest of the description is as any other.
+    let run = super::review_pr::lookup_run_by_pr(state, team.0, owner, repo, pr_number).await;
+    let body = match run {
+        // The description there is stays when the run's messages can't be read.
+        Some(run) => super::words::told(state, team.0, &run)
+            .await
+            .and_stands(requests)
+            .clean(&body, &old),
+        None => body,
+    };
     // The reviewer's section follows this diff and this head's recorded
     // check results, like everything else in the description.
     let body = super::reviewer_guide::put(
@@ -3628,6 +3670,7 @@ mod refresh_tests {
         let with = writer_system("", "", team);
         assert!(with.contains("## Your team's instructions"));
         assert!(with.contains(team));
+        assert!(with.contains(common::steer::STAYS_HERE));
         assert!(!writer_system("", "", "").contains("team's instructions"));
     }
     use common::git_conventions::{GitConventions, Tokens};

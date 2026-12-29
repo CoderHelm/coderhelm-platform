@@ -579,6 +579,10 @@ async fn no_longer(
     if let Err(r) = care::eligible(pr, protected, None) {
         return Ok(Some(r.say()));
     }
+    let from = super::shared_branch::released_from((&state.dynamo, table), team, owner, repo);
+    if from.await?.as_deref() == Some(c.branch.as_str()) {
+        return Ok(Some(care::Refusal::SharedBranch(c.branch.clone()).say()));
+    }
     // An unread answer ends this look; the sweep asks again.
     let writes = gh.write_access(owner, repo, &c.started_by).await?;
     Ok((!writes).then(|| {
@@ -754,6 +758,7 @@ fn asked_in(threads: &[Value], reviews: &Value, talk: &[Value], c: &Care) -> Vec
             comment: OpenComment {
                 id,
                 by: who,
+                person: last["author"]["__typename"] == common::standing::PERSON,
                 path: t["path"].as_str().unwrap_or("").to_string(),
                 line: t["line"].as_u64().or(t["originalLine"].as_u64()),
                 body: body.to_string(),
@@ -834,6 +839,16 @@ async fn start(
     status: &str,
     work: Next,
 ) -> Result<(), Error> {
+    if work == Next::ResolveConflict {
+        let (owner, repo) = c.repo.split_once('/').unwrap_or_default();
+        if let Err(e) = super::shared_branch::check(state, gh, team, owner, repo, &c.branch).await {
+            let shared = e.downcast::<super::shared_branch::SharedBranch>()?;
+            // Handed over at the next look, until the branch has a new commit.
+            c.question = format!("{}.", shared.for_a_person(&c.base));
+            save(state, team, c).await?;
+            return Ok(());
+        }
+    }
     if c.run_id.is_empty()
         || !matches!(
             status,
@@ -943,6 +958,11 @@ fn feedback_for(
                 comment_id: Some(a.id),
                 node_id: None,
                 is_context: false,
+                at: String::new(),
+                author_type: match a.person {
+                    true => common::standing::PERSON.to_string(),
+                    false => String::new(),
+                },
             })
             .collect(),
         ..Default::default()
@@ -1297,6 +1317,7 @@ mod tests {
                 path: "src/price.ts".into(),
                 line: Some(4),
                 body: "Round".into(),
+                person: true,
                 ..Default::default()
             },
             OpenComment {
@@ -1309,6 +1330,7 @@ mod tests {
         let m = feedback_for("t", &care_of(), "fernway", "shop", &asks);
         assert_eq!(m.comments.len(), 1);
         assert_eq!(m.comments[0].comment_id, Some(1));
+        assert_eq!(m.comments[0].author_type, common::standing::PERSON);
         assert_eq!(
             (m.review_body.as_str(), m.trigger_author.as_str()),
             ("Show the date first", "bo")

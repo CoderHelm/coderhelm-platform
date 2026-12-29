@@ -533,6 +533,12 @@ pub(crate) async fn run(
     usage: &mut TokenUsage,
 ) -> (String, bool) {
     let (owner, repo, base) = (&ticket.repo_owner, &ticket.repo_name, &ticket.base_branch);
+    if let Err(e) =
+        super::shared_branch::check(state, github, &ticket.team_id, owner, repo, branch).await
+    {
+        warn!(branch, why = %e, "The branch isn't updated");
+        return (super::shared_branch::reply(&*e, base), false);
+    }
     let rules = read_rules(github, owner, repo, branch, base, ask).await;
     let how = method(&rules);
     let ops = OnGithub {

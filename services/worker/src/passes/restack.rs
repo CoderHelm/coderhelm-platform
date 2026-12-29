@@ -713,6 +713,9 @@ pub async fn after_forced_push(
     let mut usage = crate::models::TokenUsage::default();
     let known = BTreeMap::new();
     let gh = Gh {
+        state,
+        team: &msg.team_id,
+        ticket: None,
         github: &github,
         owner,
         repo,
@@ -730,6 +733,12 @@ pub async fn after_forced_push(
                 .as_deref(),
             Ok("ahead") | Ok("identical")
         ) {
+            continue;
+        }
+        if let Err(e) =
+            super::shared_branch::check(state, &github, &msg.team_id, owner, repo, head).await
+        {
+            info!(pr = number, why = %e, "A stacked pull request's branch stays where it is");
             continue;
         }
         let subject = github
@@ -823,6 +832,10 @@ pub async fn after_forced_push(
 /// [`Repo`] on GitHub. `known` holds commits' files already read (the
 /// copy check reads every commit's).
 pub struct Gh<'a> {
+    pub state: &'a crate::WorkerState,
+    pub team: &'a str,
+    /// The ticket whose branch moves, before a pull request says whose it is.
+    pub ticket: Option<&'a crate::models::TicketMessage>,
     pub github: &'a GitHubClient,
     pub owner: &'a str,
     pub repo: &'a str,
@@ -922,6 +935,13 @@ impl Repo for Gh<'_> {
     }
 
     async fn move_branch(&self, branch: &str, lease: &str, to: &str) -> Result<bool, Error> {
+        let (state, team, gh) = (self.state, self.team, self.github);
+        match self.ticket {
+            Some(t) => super::shared_branch::check_for(state, gh, t, branch).await?,
+            None => {
+                super::shared_branch::check(state, gh, team, self.owner, self.repo, branch).await?
+            }
+        }
         self.github
             .move_with_lease(self.owner, self.repo, branch, lease, to)
             .await

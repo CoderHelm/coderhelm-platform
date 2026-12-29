@@ -65,6 +65,8 @@ struct Run {
     owed: Arc<Mutex<Vec<Value>>>,
     /// What a planner that is asked for a plan answers.
     plans: Arc<Mutex<String>>,
+    /// What somebody wrote that the next step's message brings.
+    words: Vec<common::steer::Message>,
     id: String,
 }
 
@@ -128,6 +130,7 @@ impl Run {
             late,
             owed,
             plans,
+            words: Vec::new(),
             id: id.clone(),
         };
         run.put(
@@ -239,6 +242,7 @@ impl Run {
             continuation: nth,
             continuation_run_id: id,
             resume_from,
+            words: self.words.clone(),
             ..Default::default()
         };
         let began = crate::passes::plan_continue::step_began();
@@ -607,6 +611,70 @@ fn a_repository_whose_pull_request_is_merged_is_not_built_again() {
         let kept = common::plan_repos::PlanRepos::from_json(kept).unwrap();
         assert!(kept.parts.iter().all(|p| p.pr == 1), "{kept:?}");
         assert_eq!(row["plan_owed"], json!(0), "{row:#}");
+    });
+}
+
+/// The plan was kept, and `fernway/shop` was merged before the Retry.
+async fn retried_after_a_merge(before: &str, after: &str) -> Run {
+    use common::steer::{Message, Route, Source};
+    let wrote = |t: &str| match t {
+        "" => Vec::new(),
+        t => vec![Message::new(
+            "u1",
+            "Priya Nair",
+            Source::Page,
+            t,
+            Route::Carried,
+        )],
+    };
+    let mut r = Run::new().await;
+    r.words = wrote(before);
+    r.late.store(true, Ordering::SeqCst);
+    r.step(1).await;
+    assert_eq!(r.pulls(), ["fernway/shop"], "{:#}", r.row());
+    r.git.lock().unwrap().pull.as_mut().unwrap().merged = true;
+    r.late.store(false, Ordering::SeqCst);
+    r.words = wrote(after);
+    r.retry().await;
+    assert_eq!(r.pulls(), BOTH, "{:#}", r.row());
+    assert_eq!(r.row()["plan_owed"], json!(0), "{:#}", r.row());
+    r
+}
+
+/// Whether the run's one message counts as followed, and whether the page
+/// says that it didn't reach the merged repository.
+fn followed_and_told(r: &Run) -> (bool, bool) {
+    let row = r.row();
+    let words = row["steer"].as_str().unwrap_or("[]");
+    let words: Vec<common::steer::Message> = serde_json::from_str(words).unwrap();
+    let [word] = &words[..] else {
+        panic!("one message: {row:#}")
+    };
+    assert_eq!(word.coded, !word.done_at.is_empty(), "{row:#}");
+    let says = "didn't reach a coder in fernway/shop, because its pull request #1 is merged";
+    (!word.done_at.is_empty(), row.to_string().contains(says))
+}
+
+/// Written after one repository's pull request was merged: the other's coder
+/// has it, and nobody can tell which of the two it is about.
+#[test]
+fn a_message_after_a_merge_is_not_called_followed() {
+    deep(|| async {
+        let r = retried_after_a_merge("", "Wait in the summary's test too").await;
+        assert_eq!(followed_and_told(&r), (false, true), "{:#}", r.row());
+        let asked = r.asked.lock().unwrap();
+        let mut coder = asked.iter().filter(|q| codes(q)).map(Value::to_string);
+        assert!(coder.any(|q| q.contains("Wait in the summary's test too")));
+    });
+}
+
+/// The merged repository's coder had it before the merge, in the run the
+/// Retry follows.
+#[test]
+fn a_message_both_coders_had_is_followed() {
+    deep(|| async {
+        let r = retried_after_a_merge("Wait in the summary's test too", "").await;
+        assert_eq!(followed_and_told(&r), (true, false), "{:#}", r.row());
     });
 }
 

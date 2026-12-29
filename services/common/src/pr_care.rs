@@ -424,7 +424,7 @@ impl Refusal {
             Refusal::RepoOff => "An admin turned this off for the repository. Admins change it in the Reviewer settings.".into(),
             Refusal::Finished => "This pull request is already merged or closed.".into(),
             Refusal::Fork => "This branch lives in a fork. GitHub doesn't let CoderHelm push there, and running a fork's code beside this repository's secrets isn't safe. Push the branch to this repository and open the pull request from it.".into(),
-            Refusal::SharedBranch(b) => format!("`{b}` is the default branch or a protected one, so CoderHelm doesn't push to it. Open the pull request from its own branch."),
+            Refusal::SharedBranch(b) => format!("`{b}` is a branch others work from (the default one, a protected one, or one kept for releases or a stage), so CoderHelm doesn't write to it. Open the pull request from its own branch."),
             Refusal::Archived => "This repository is archived, so nothing can be pushed to it.".into(),
             Refusal::Own => "CoderHelm opened this pull request and already keeps it ready.".into(),
             Refusal::OverLimit(why) => why.clone(),
@@ -453,7 +453,12 @@ pub fn eligible(pr: &Value, protected: bool, bot: Option<&str>) -> Result<PrFact
     if f.head_repo.is_empty() || !f.head_repo.eq_ignore_ascii_case(&f.repo) {
         return Err(Refusal::Fork);
     }
-    if f.head.is_empty() || protected || repo["default_branch"].as_str() == Some(f.head.as_str()) {
+    if f.head.is_empty()
+        || protected
+        || repo["default_branch"].as_str() == Some(f.head.as_str())
+        || crate::shared_names::kept(&f.head)
+        || crate::shared_names::of_a_release(&f.head)
+    {
         return Err(Refusal::SharedBranch(f.head.clone()));
     }
     if crate::own_pr::is_coderhelm_bot(&f.author, &f.author_type, bot) {
@@ -470,6 +475,8 @@ pub struct OpenComment {
     pub id: u64,
     /// Who wrote it.
     pub by: String,
+    /// GitHub says that is a person's account.
+    pub person: bool,
     pub path: String,
     pub line: Option<u64>,
     pub body: String,

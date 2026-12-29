@@ -1245,8 +1245,8 @@ pub fn own_problems_in(account: &str) -> Vec<common::person_only::OwnProblem> {
         .collect()
 }
 
-/// The ticket, the comments people wrote on it and the plan's cause, from
-/// the run's record: what the review and the fix rounds hold findings to.
+/// The ticket, the comments people wrote on it, what they asked for after the
+/// plan and the plan's cause, from the run's record: what the review and the fix rounds hold findings to.
 pub async fn ticket_text(
     state: &WorkerState,
     team_id: &str,
@@ -1259,7 +1259,12 @@ pub async fn ticket_text(
             .cloned()
             .unwrap_or_default()
     };
-    let mut out = format!("### Ticket: {}\n{}", s("title"), s("ticket_body"));
+    // First: a reader with little room cuts the end.
+    let mut out = common::steer::asked_section(&common::steer::of_item(item));
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(&format!("### Ticket: {}\n{}", s("title"), s("ticket_body")));
     let ticket_id = s("ticket_id");
     if !ticket_id.is_empty() {
         let store = common::ticket_comments::Dynamo {

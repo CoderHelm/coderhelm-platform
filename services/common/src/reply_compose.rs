@@ -977,7 +977,8 @@ pub async fn composed(
     if let Some(hit) = CACHE.lock().ok().and_then(|m| m.get(&key).cloned()) {
         return Some(hit);
     }
-    let v = c.composer.compose(SYSTEM, &asked, &schema()).await?;
+    let system = format!("{SYSTEM} {}", crate::steer::STAYS_HERE);
+    let v = c.composer.compose(&system, &asked, &schema()).await?;
     let (act, raw) = parse(&v)?;
     let g = Grounds::new(c.facts, &say.body, view, &say.asks);
     let out = match act {

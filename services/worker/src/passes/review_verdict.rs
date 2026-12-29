@@ -544,7 +544,17 @@ pub fn updated_body(body: &str, old_head: &str, head: &str) -> String {
 /// PR with what it said about the older commit. Its body is replaced with
 /// this review, so no comment of CoderHelm's keeps claims the new commits
 /// made wrong. Best effort.
-pub async fn refresh_standing(github: &GitHubClient, msg: &ReviewMessage, head: &str, body: &str) {
+///
+/// `told`: what people wrote to the run, which the body doesn't pass on;
+/// `plain` stands for it when nobody can tell.
+pub async fn refresh_standing(
+    github: &GitHubClient,
+    msg: &ReviewMessage,
+    head: &str,
+    (body, plain): (&str, &str),
+    told: &common::steer::Told,
+) {
+    let body = &told.clean(body, plain);
     let reviews = match github
         .list_pr_reviews(&msg.repo_owner, &msg.repo_name, msg.pr_number)
         .await
