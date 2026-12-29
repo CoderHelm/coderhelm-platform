@@ -3856,6 +3856,15 @@ async fn resume_round(
         .expression_attribute_values(":p", attr_s(pass))
         .expression_attribute_values(":t", attr_s(&now.to_rfc3339()));
     update = match &route {
+        // A CI fix's counts start again, and a red that held it is checked
+        // again first (`common::run_round::RETRY_RED_CI_FIELD`).
+        ResumeRoute::Parked(round) if round.kind == common::run_round::Kind::CiFix => update
+            .update_expression(
+                "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t, \
+                 #round = :r, #fresh = :t REMOVE #inc",
+            )
+            .expression_attribute_names("#fresh", common::run_round::RETRY_RED_CI_FIELD)
+            .expression_attribute_values(":r", round.to_attr()),
         ResumeRoute::Parked(round) => update
             .update_expression(
                 "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t, #round = :r \

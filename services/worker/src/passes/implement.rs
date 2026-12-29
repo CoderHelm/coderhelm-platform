@@ -1060,6 +1060,8 @@ pub async fn run(
             ci_steps,
             ci_commands: ci.clone(),
             own_told: std::sync::Mutex::new(Vec::new()),
+            checks_anew: std::sync::atomic::AtomicBool::new(false),
+            trees_run: std::sync::Mutex::new(Vec::new()),
             check_results: std::sync::Mutex::new(Vec::new()),
             sandbox_record: std::sync::Mutex::new(Default::default()),
             owed: std::sync::Mutex::new(Vec::new()),
@@ -1117,7 +1119,8 @@ pub async fn run(
         _ => None,
     };
     if let Some(held) = &ci_fix {
-        // Held on a result read an earlier way: its checks run again first.
+        // Held on a result read an earlier way, or on a red nobody changed
+        // anything for: its checks run again first.
         // Whatever they say now goes to the push gate, green or red. No
         // result is none, and the step goes on as any other.
         if let Some(notes) = &held.recheck {
@@ -1125,6 +1128,10 @@ pub async fn run(
                 run_id,
                 "The held fix's checks run again before anything else"
             );
+            executor
+                .write_executor
+                .checks_anew
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = executor
                 .write_executor
                 .run_checks_impl(CheckScope::Branch)
@@ -1135,6 +1142,7 @@ pub async fn run(
                 .lock()
                 .unwrap()
                 .clone();
+            sandbox.again = true;
             if sandbox.failure.is_none() && !sandbox.ran.is_empty() {
                 executor
                     .write_executor
@@ -2506,6 +2514,11 @@ struct WriteToolExecutor<'a> {
     /// run yet ⇒ no red seen); set on every run_checks so the finish path can
     /// warn when the agent stops on a red result.
     last_checks_passed: std::sync::atomic::AtomicBool,
+    /// The checks run whatever result is kept for this code, until they gave
+    /// one (`held_fix::HeldFix::recheck`).
+    checks_anew: std::sync::atomic::AtomicBool,
+    /// The trees the checks ran on in this pass.
+    trees_run: std::sync::Mutex<Vec<String>>,
     /// Derived codegen command (None when the repo has no codegen).
     codegen_cmd: Option<String>,
     /// Public per-repo codegen env (e.g. Sanity projectId/dataset) passed to the
@@ -4276,10 +4289,20 @@ impl<'a> WriteToolExecutor<'a> {
                 self.node_version.as_deref(),
                 self.terraform_version.as_deref(),
                 crate::clients::sandbox::step_deadline(self.deadline),
+                self.checks_anew.load(std::sync::atomic::Ordering::SeqCst),
             )
             .await
         {
-            Ok(o) if o.ran => {
+            Ok((o, kept)) if o.ran => {
+                self.checks_anew
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                let kept = {
+                    let mut here = self.trees_run.lock().unwrap();
+                    if !kept {
+                        here.push(tree.clone());
+                    }
+                    kept && !here.contains(&tree)
+                };
                 crate::clients::sandbox::NoResults::clear(run_id);
                 self.unchecked
                     .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -4298,6 +4321,7 @@ impl<'a> WriteToolExecutor<'a> {
                 record.steps = super::check_plan::step_runs(&steps, &judged, &o.output);
                 record.browser = browser;
                 record.on = source.clone();
+                record.kept = kept;
                 let known = self.remember(run_id, &record).await;
                 *self.sandbox_record.lock().unwrap() = record;
                 // Record the verdict so the finish path can catch a stop-on-red.
@@ -4359,7 +4383,7 @@ impl<'a> WriteToolExecutor<'a> {
                 note(checks_outcome(passed, &codes));
                 Ok(json!(report))
             }
-            Ok(o) if o.short_of_time() => {
+            Ok((o, _)) if o.short_of_time() => {
                 note(LogOutcome::soft_fail(
                     "not finished: owed to the next step, which has its full time",
                 ));
@@ -4383,7 +4407,7 @@ impl<'a> WriteToolExecutor<'a> {
                      check passed: none has finished on these changes."
                 ))
             }
-            Ok(o) => {
+            Ok((o, _)) => {
                 if let Some((mut seen, lines)) =
                     super::push_checks::red_before_stop(&plan, &steps, &changed, &o)
                 {

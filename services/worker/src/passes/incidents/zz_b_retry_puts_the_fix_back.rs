@@ -605,7 +605,7 @@ impl Shop {
         }
     }
 
-    fn keep_row(&self, row: &Value) {
+    pub(super) fn keep_row(&self, row: &Value) {
         let row = row.as_object().unwrap().iter();
         let item: Vec<(&str, Value)> = row.map(|(k, v)| (k.as_str(), v.clone())).collect();
         self.aws.store.put("runs", &item);

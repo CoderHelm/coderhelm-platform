@@ -1163,8 +1163,42 @@ fn either(a: Var, b: Var) -> Var {
     }
 }
 
+/// How a function starts: `name() `.
+static FUNCTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:function\s+)?[\w.:-]+\s*\(\s*\)\s*").expect("valid"));
+
+/// A command without the case pattern or the function's start on its line:
+/// `push) ARGS=a` and `f() { ARGS=a` set ARGS as `ARGS=a` does.
+fn opened(cmd: &str) -> &str {
+    static CASE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)^case\s.*?\sin\s+").expect("valid"));
+    static NAMED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^function\s+[\w.:-]+\s+").expect("valid"));
+    let cmd = cmd.trim_start();
+    if let Some(m) = FUNCTION.find(cmd).or_else(|| NAMED.find(cmd)) {
+        return &cmd[m.end()..];
+    }
+    let cmd = CASE.find(cmd).map_or(cmd, |m| &cmd[m.end()..]);
+    let chars: Vec<char> = cmd.chars().collect();
+    let (bare_at, _) = outside(&chars);
+    let find = |x: char| (0..chars.len()).filter(|&i| bare_at[i] && chars[i] == x);
+    let Some(end) = find(')').next() else {
+        return cmd;
+    };
+    let at: usize = chars[..=end].iter().map(|c| c.len_utf8()).sum();
+    let (pattern, rest) = (cmd[..at].trim_start_matches('('), cmd[at..].trim_start());
+    // `(ARGS=a)` is a shell of its own, and `ARGS=a)` the end of one.
+    let shell = find('(').any(|i| i > 0 && i < end) || is_assignment(pattern);
+    if shell || rest.is_empty() {
+        cmd
+    } else {
+        rest
+    }
+}
+
 /// The variables a command sets.
 fn gives(cmd: &str) -> Vec<(String, Gives)> {
+    let cmd = opened(cmd);
     let mut ws = command_words(cmd);
     let first = ws.first().cloned().unwrap_or_default();
     if ["export", "local", "readonly", "declare", "typeset"].contains(&first.as_str()) {
@@ -1254,11 +1288,9 @@ fn conditional(parts: &[&Part]) -> Vec<bool> {
     for p in parts {
         let own = matches!(before, Then::And | Then::Or | Then::Pipe)
             || matches!(p.then, Then::Pipe | Then::Back);
-        let ws = words(&p.cmd);
         // `name() {`: its body runs when it is called.
-        let body = ws.first().is_some_and(|w| {
-            w == "function" || w.ends_with("()") || ws.get(1).is_some_and(|n| n == "()")
-        });
+        let ws = words(&FUNCTION.replace(&p.cmd, "f() "));
+        let body = ws.first().is_some_and(|w| w == "function" || w == "f()");
         let mut led = 0;
         for w in &ws {
             match w.as_str() {
@@ -2137,6 +2169,39 @@ exit "$code""#;
         let deploy = "if [ -n \"$CI\" ]; then X=--fix; fi\n./setup.sh\nnpx eslint . $X";
         assert!(runs("", "", deploy).is_empty());
         assert_eq!(left_to_ci(&ci("", "", deploy)).len(), 1);
+    }
+
+    /// A value set on the line of a case pattern or of a function's start is
+    /// one the script may change: the workflow's own isn't put in its place.
+    #[test]
+    fn a_value_set_beside_a_pattern_or_a_functions_start_is_seen() {
+        let env = "        env:\n          ARGS: src\n";
+        assert_eq!(runs("", env, "npx eslint $ARGS"), vec!["npx eslint src"]);
+        for set in [
+            "case \"$EVENT\" in\n  push) ARGS=\"--max-warnings 0\" ;;\nesac",
+            "case \"$EVENT\" in\n  (a|push) ARGS=\"--max-warnings 0\" ;;\nesac",
+            "case \"$EVENT\" in push) ARGS=\"--max-warnings 0\" ;; esac",
+            "f() { ARGS=lib; }\nf",
+            "f(){ ARGS=lib; }\nf",
+            "function f { ARGS=lib; }\nf",
+        ] {
+            let all = runs("", env, &format!("{set}\nnpx eslint $ARGS"));
+            assert!(
+                !all.contains(&"npx eslint src".to_string()),
+                "{set}: {all:?}"
+            );
+        }
+        for (cmd, bare) in [
+            ("push) ARGS=a", "ARGS=a"),
+            ("\"a b\") ARGS=a", "ARGS=a"),
+            ("(push) ARGS=a", "ARGS=a"),
+            ("f() { ARGS=a", "{ ARGS=a"),
+            ("(ARGS=a)", "(ARGS=a)"),
+            ("ARGS=a)", "ARGS=a)"),
+            ("ARGS=$(cat x) npm test", "ARGS=$(cat x) npm test"),
+        ] {
+            assert_eq!(opened(cmd), bare, "{cmd}");
+        }
     }
 
     #[test]

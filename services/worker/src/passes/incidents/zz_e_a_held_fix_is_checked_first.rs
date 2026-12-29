@@ -7,12 +7,18 @@
 //! its checks before anything else. Green, it is pushed with no coding model
 //! asked; red, it stays held, and the coding model is shown what is red now.
 //! A coding model that then changes nothing and runs no check leaves it held:
-//! the red stands for that code, and is never pushed as "no sandbox could run
-//! the checks". A check CI alone can run is named to the coding model as left
-//! to CI.
+//! the red is never pushed as "no sandbox could run the checks". But one red
+//! may be luck: before it stands for code nobody changed, the checks run once
+//! more, with no model asked, and again after a person's Retry. Green, the fix
+//! is pushed. A check CI alone can run is named to the coding model as left to
+//! CI.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
+use common::billing::store::{from_av, to_av};
+use common::run_round::{self, Incomplete, Kind, Round};
 use common::whose_failure::StepRun;
 use serde_json::{json, Value};
 
@@ -65,8 +71,14 @@ fn branch(git: &mut Git, name: &str, at: &str) {
 /// The run waits on red checks, and its fix is on the round's branch, held
 /// twice on the same failure by an earlier version when `held`.
 async fn shop(held: bool, red: bool) -> Shop {
+    shop_with(held, Arc::new(AtomicBool::new(red))).await
+}
+
+/// The same, its tests red while `red` says so.
+async fn shop_with(held: bool, red: Arc<AtomicBool>) -> Shop {
     let aws = crate::fake_aws::start().await;
-    aws.store.run_builds(move |cmd| printed(cmd, red));
+    aws.store
+        .run_builds(move |cmd| printed(cmd, red.load(Ordering::SeqCst)));
     let mut git = Git::new();
     let main = commit(
         &mut git,
@@ -131,6 +143,73 @@ fn before_the_push(r: &Shop) -> (Vec<String>, bool) {
     (asked, pushed)
 }
 
+/// The coding model writes the fix and sees its tests fail once (`red`). Asked
+/// again, it finds nothing to change; the tests pass from then on when
+/// `luck`.
+fn writes_it_once(r: &Shop, red: &Arc<AtomicBool>, luck: bool) {
+    let (red, asked) = (red.clone(), AtomicUsize::new(0));
+    *r.coder.lock().unwrap() = Some(Box::new(move |req| {
+        if req["messages"].to_string().contains("tool_result") {
+            return streamed("The cart lists its lines by name.");
+        }
+        if asked.fetch_add(1, Ordering::SeqCst) > 0 {
+            if luck {
+                red.store(false, Ordering::SeqCst);
+            }
+            return streamed("I found nothing to change.");
+        }
+        red.store(true, Ordering::SeqCst);
+        asks_for_tools(&[
+            (
+                "write_file",
+                json!({"path": CART, "content": FIX, "message": "List the names",
+                       "reason": "The test asks for the names."}),
+            ),
+            ("run_checks", json!({})),
+        ])
+    }));
+}
+
+/// A person presses Retry on the run that ended with its fix held: the
+/// record exactly as the gateway leaves it (`resume_round` there), and the
+/// message it sends.
+async fn retry(r: &mut Shop) {
+    let mut row = r.aws.store.rows("runs").remove(0);
+    let inc = Incomplete::from_attr(&to_av(&row[run_round::INCOMPLETE_FIELD]));
+    let inc = inc.unwrap_or_else(|| panic!("no held round on the run\n{}", r.story()));
+    let status = row["status"].as_str().unwrap().to_string();
+    assert!(run_round::may_resume_kept(&status, 1, &inc), "{status}");
+    let now = chrono::Utc::now();
+    let round = inc.resume_round(now).unwrap();
+    assert_eq!(round.kind, Kind::CiFix);
+    let id = row["run_id"].as_str().unwrap().to_string();
+    let sri = common::run_ending::working(common::run_ending::Working::AwaitingCi, &id);
+    for (k, v) in [
+        ("status", json!("awaiting_ci")),
+        ("status_run_id", from_av(&sri.sri_attr())),
+        ("current_pass", json!("awaiting_ci")),
+        ("updated_at", json!(now.to_rfc3339())),
+        (run_round::FIELD, from_av(&round.to_attr())),
+        (run_round::RETRY_RED_CI_FIELD, json!(now.to_rfc3339())),
+    ] {
+        row[k] = v;
+    }
+    let fields = row.as_object_mut().unwrap();
+    fields.remove(run_round::INCOMPLETE_FIELD);
+    r.keep_row(&row);
+    r.steps.lock().unwrap().clear();
+    r.resume(r.look()).await;
+    r.go_on(4).await;
+}
+
+fn is_pushed_unasked(r: &Shop) {
+    let (asked, pushed) = before_the_push(r);
+    assert!(pushed, "the fix never landed\n{}", r.story());
+    assert!(asked.is_empty(), "a coding model was asked\n{}", r.story());
+    let on = r.git.lock().unwrap().read(BRANCH, CART);
+    assert_eq!(on.as_deref(), Some(FIX));
+}
+
 /// The fix isn't on the pull request's branch. (That branch may still move:
 /// a run that ends makes its commits one, with the same files.)
 fn not_on_the_pull_request(r: &Shop) {
@@ -192,7 +271,7 @@ fn a_red_fix_stays_held_and_the_coder_sees_the_red() {
 #[test]
 fn a_red_fix_nobody_changed_is_not_pushed_by_the_next_step() {
     deep(|| async {
-        let mut r = shop(true, false).await;
+        let mut r = shop(true, true).await;
         *r.coder.lock().unwrap() = Some(Box::new(|_| streamed("I found nothing to change.")));
         let wip = common::run_round::wip_branch(BRANCH);
         let (fix, base) = {
@@ -243,6 +322,105 @@ fn a_red_fix_nobody_changed_is_not_pushed_by_the_next_step() {
         let on = r.git.lock().unwrap().read(&wip, CART);
         assert_eq!(on.as_deref(), Some(FIX));
     });
+}
+
+/// Its tests failed once, by luck, and the coding model rightly changes
+/// nothing: they run once more, and the fix is pushed. The first result is
+/// kept for that code, and is not the answer to that.
+#[test]
+fn a_red_that_was_luck_is_checked_once_more() {
+    deep(|| async {
+        let red = Arc::new(AtomicBool::new(false));
+        let mut r = shop_with(false, red.clone()).await;
+        writes_it_once(&r, &red, true);
+        looks(&mut r).await;
+        let on = r.git.lock().unwrap().read(BRANCH, CART);
+        assert_eq!(on.as_deref(), Some(FIX), "it never landed\n{}", r.story());
+    });
+}
+
+/// Red twice on the same code, it is held. Retry runs its checks before
+/// anything else, whatever result is kept: they pass now, and it is pushed.
+#[test]
+fn retry_checks_a_held_fix_again() {
+    deep(|| async {
+        let red = Arc::new(AtomicBool::new(false));
+        let mut r = shop_with(false, red.clone()).await;
+        writes_it_once(&r, &red, false);
+        looks(&mut r).await;
+        not_on_the_pull_request(&r);
+        red.store(false, Ordering::SeqCst);
+        retry(&mut r).await;
+        is_pushed_unasked(&r);
+    });
+}
+
+/// The same with a run an earlier version ended: its record says why the fix
+/// was held and nothing newer.
+#[test]
+fn retry_pushes_a_fix_an_earlier_version_held() {
+    deep(|| async {
+        let mut r = shop(true, false).await;
+        let wip = run_round::wip_branch(BRANCH);
+        let (fix, base) = {
+            let mut git = r.git.lock().unwrap();
+            let at = format!("{REPO}/git/refs/heads/{wip}");
+            let fix = git.answer("GET", &at, b"").1["object"]["sha"].clone();
+            (fix, git.head())
+        };
+        let why = "it ran out of time before `npx eslint .`";
+        let mut round = Round::start(
+            Kind::CiFix,
+            1,
+            &base,
+            "Fix the failing test.",
+            true,
+            chrono::Utc::now(),
+        );
+        round.wip_branch = wip;
+        let held = Incomplete::held(&round, why, &chrono::Utc::now().to_rfc3339());
+        let was = json!({"repo": "fernway/shop", "asked": [], "asked_known": false,
+            "keys": [], "why": why, "failures": [], "same": 1, "waiting": null,
+            "checks_owed": false, "check_steps": 1, "check_head": fix,
+            "out_of_time": false, "learned": [], "red": "", "green": []});
+        r.waits(json!({"status": "failed",
+            (crate::passes::held_fix::FIELD): was.to_string(),
+            (run_round::INCOMPLETE_FIELD): from_av(&held.to_attr())}));
+        retry(&mut r).await;
+        is_pushed_unasked(&r);
+        assert!(!r.aws.store.builds().is_empty(), "its checks never ran");
+    });
+}
+
+/// The counts behind it: a step that ran no check is no second time, and a
+/// commit's red is run again once, and once more for each Retry.
+#[test]
+fn a_red_is_run_again_once_for_each_commit() {
+    let fix = HeldFix {
+        repo: "fernway/shop".into(),
+        reading: common::whose_failure::READING,
+        red_on: Some(Waiting {
+            head: "abc".into(),
+            notes: "Lists the names.".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let once = fix.held("`npm test` failed", &[RED.into()], None);
+    assert!(once.again_left("abc"));
+    let ran = once.run_again("abc", "I found nothing to change.");
+    assert_eq!(ran.recheck.as_deref(), Some("Lists the names."));
+    assert!(!ran.again_left("abc") && ran.again_left("def"));
+    let still = ran
+        .still_held("`npm test` failed")
+        .still_held("`npm test` failed");
+    assert!(!still.stuck() && still.recheck.is_none());
+    assert!(!still.again_left("abc"));
+    let twice = still.held("`npm test` failed", &[RED.into()], None);
+    assert!(twice.stuck());
+    let retried = twice.retried();
+    assert!(!retried.stuck() && retried.again_left("abc"));
+    assert_eq!(retried.recheck.as_deref(), Some("Lists the names."));
 }
 
 #[test]

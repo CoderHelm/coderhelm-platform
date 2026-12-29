@@ -748,9 +748,10 @@ pub fn may_resume_kept(status: &str, pr_number: u64, inc: &Incomplete) -> bool {
             && matches!(status, "needs_input" | "failed"))
 }
 
-/// Set on a run when a person's Retry sends it back to its red check: the
-/// worker gives the fix loop a fresh count of cycles and stalls once, and
-/// removes it. What the earlier fixes learned (`held_fix`) stays.
+/// Set on a run when a person's Retry sends it back to its red check, or to
+/// the CI fix round that ended with its fix held: the worker gives the fix
+/// loop a fresh count of cycles and stalls once, and removes it. What the
+/// earlier fixes learned (`held_fix`) stays.
 pub const RETRY_RED_CI_FIELD: &str = "ci_retry_fresh";
 
 /// What a person's Retry of a red CI stop removes from the run record, so

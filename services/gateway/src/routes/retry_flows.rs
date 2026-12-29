@@ -216,6 +216,31 @@ async fn retry_of_a_run_the_guard_stopped_takes_up_its_plan_and_branch() {
     assert_eq!(w.f.store.sent().len(), 1, "a second run was queued");
 }
 
+/// A run that ended with its CI fix held goes back to that round, and its
+/// counts and the red that held it start again. A review round has none.
+#[tokio::test]
+async fn retry_of_a_held_ci_fix_starts_its_counts_again() {
+    use common::run_round::{self, Incomplete, Kind, Round};
+    for (kind, fresh) in [(Kind::CiFix, true), (Kind::ReviewFix, false)] {
+        let w = World::with_run_stopped_in("review").await;
+        let now = chrono::Utc::now();
+        let mut round = Round::start(kind, 1, "abc", "Fix the failing test.", true, now);
+        round.wip_branch = run_round::wip_branch(BRANCH);
+        let held = Incomplete::held(&round, "`npm test` failed", &now.to_rfc3339());
+        super::local_runs::tables(&w.state)
+            .set_run(TEAM, RUN, &[(run_round::INCOMPLETE_FIELD, held.to_attr())])
+            .await
+            .unwrap();
+        assert_eq!(w.retry().await.as_deref(), Ok("resuming"));
+        let row = w.f.store.rows("runs").remove(0);
+        assert_eq!(row["status"], "awaiting_ci");
+        assert_eq!(row[run_round::FIELD]["state"], "pending");
+        assert_eq!(row[run_round::FIELD]["wip_branch"], round.wip_branch);
+        assert!(row[run_round::INCOMPLETE_FIELD].is_null());
+        assert_eq!(row[run_round::RETRY_RED_CI_FIELD].is_string(), fresh);
+    }
+}
+
 /// A comment on an issue whose plan waits for a yes goes to the worker, which
 /// says where to give it: a command to CoderHelm starts no run by itself.
 #[tokio::test]

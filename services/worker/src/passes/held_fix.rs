@@ -72,10 +72,15 @@ pub(crate) struct HeldFix {
     pub red_on: Option<Waiting>,
     /// The `whose_failure::READING` its results were read under.
     pub reading: u32,
-    /// What held it was read an earlier way: the round's next step runs the
-    /// checks again before anything else ([`HeldFix::read_anew`]). Holds the
-    /// fix's own account.
+    /// What held it may be no result any more: the round's next step runs the
+    /// checks again before anything else. It was read an earlier way
+    /// ([`HeldFix::read_anew`]), nobody changed anything for it
+    /// ([`HeldFix::run_again`]), or a person pressed Retry. Holds the fix's
+    /// own account.
     pub recheck: Option<String>,
+    /// The WIP branch's head whose red checks ran once more, or were to: a
+    /// red on it stands from then on, until a Retry.
+    pub again_head: String,
 }
 
 /// A fix every check passed after.
@@ -182,6 +187,29 @@ impl HeldFix {
         self
     }
 
+    /// The fix held still, by a step that ran no check of its own: no second
+    /// time the same failures held it.
+    pub fn still_held(mut self, why: &str) -> Self {
+        self.why = why.trim().to_string();
+        self.waiting = None;
+        self.checks_owed = false;
+        self.recheck = None;
+        self
+    }
+
+    /// The code at `head` is held on a red a step changed nothing for: the
+    /// round's next step runs its checks once more, with no model call,
+    /// before the red stands. `notes`: that step's account.
+    pub fn run_again(mut self, head: &str, notes: &str) -> Self {
+        let of_the_fix = self
+            .red_on
+            .as_ref()
+            .filter(|r| r.head == head && !r.notes.trim().is_empty());
+        self.recheck = Some(of_the_fix.map_or(notes.to_string(), |r| r.notes.clone()));
+        self.again_head = head.to_string();
+        self
+    }
+
     /// The fix in `waiting` was written and not checked on its last edit:
     /// the next step runs its checks and the push gate, no model call.
     pub fn owe_checks(mut self, why: &str, waiting: Waiting) -> Self {
@@ -207,13 +235,22 @@ impl HeldFix {
     }
 
     /// A person pressed Retry: the counts that end a round start again. The
-    /// kept fix, why it was held and what the rounds learned stay.
+    /// kept fix, why it was held and what the rounds learned stay. What held
+    /// it is no result any more: the checks run again first.
     pub fn retried(self) -> Self {
+        let held = self.waiting.is_none() && !self.why.is_empty();
+        let notes = self.red_on.as_ref().map(|r| r.notes.clone());
+        let recheck = self
+            .recheck
+            .clone()
+            .or_else(|| held.then(|| notes.unwrap_or_default()));
         Self {
             failures: Vec::new(),
             same: 0,
             check_steps: 0,
             check_head: String::new(),
+            again_head: String::new(),
+            recheck,
             ..self
         }
     }
@@ -226,12 +263,18 @@ impl HeldFix {
 
     /// The red result that still holds the code at `head`, after a step that
     /// ran no check of its own (`sandbox`): a step that changes nothing
-    /// proves nothing about the red before it.
+    /// proves nothing about the red before it. It stands only once the checks
+    /// ran again ([`HeldFix::again_left`]).
     pub fn stands(&self, head: &str, sandbox: &SandboxRecord) -> Option<&Waiting> {
         let none = sandbox.ran.is_empty() && sandbox.failure.is_none() && !sandbox.refused_for_time;
         self.red_on
             .as_ref()
             .filter(|w| none && !head.is_empty() && w.head == head)
+    }
+
+    /// The red checks of the code at `head` haven't run once more.
+    pub fn again_left(&self, head: &str) -> bool {
+        self.again_head != head
     }
 
     /// A round ran out of time before it had a fix.
@@ -331,8 +374,8 @@ impl HeldFix {
             return String::new();
         }
         let anew = if self.recheck.is_some() {
-            " CoderHelm runs the repository's checks another way since then: run them first, and \
-             change nothing for a failure that is gone."
+            " That result may be out of date: run the checks first, and change nothing for a \
+             failure that is gone."
         } else {
             ""
         };
