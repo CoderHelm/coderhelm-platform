@@ -5071,7 +5071,13 @@ async fn finish_branch_update(
         finish_without_change(state, msg).await;
         return Ok(());
     }
-    // The pushed update runs CI: the run waits for it like any feedback push.
+    wait_for_ci_again(state, msg).await;
+    Ok(())
+}
+
+/// The pushed update runs CI: the run waits for it like any feedback push.
+/// Only a run that really ended has nothing left to look at.
+pub(crate) async fn wait_for_ci_again(state: &WorkerState, msg: &FeedbackMessage) {
     use aws_sdk_dynamodb::types::AttributeValue as A;
     let now = chrono::Utc::now().to_rfc3339();
     let waits = state
@@ -5093,7 +5099,6 @@ async fn finish_branch_update(
         .expression_attribute_values(":t", A::S(now))
         .send()
         .await;
-    // Only a run that really ended has nothing left to look at.
     let ended = waits.is_err_and(|e| common::run_fail::is_condition_failed(&e));
     if !ended && !state.config.ci_fix_queue_url.is_empty() {
         let resume = serde_json::json!({
@@ -5111,7 +5116,6 @@ async fn finish_branch_update(
             .send()
             .await;
     }
-    Ok(())
 }
 
 /// Pure: the PR comment that answers a person's top-level comment or review

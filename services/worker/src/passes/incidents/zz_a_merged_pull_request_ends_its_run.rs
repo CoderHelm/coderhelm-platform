@@ -22,7 +22,7 @@ use common::messages::ResumeMessage;
 use common::run_status as st;
 use serde_json::{json, Value};
 
-use crate::passes::{pr_watch, pull_ended, resume, run_guard};
+use crate::passes::{feedback, pr_watch, pull_ended, resume, run_guard};
 use crate::replay_git::Git;
 use crate::replay_local::{self, deep};
 use crate::WorkerState;
@@ -326,15 +326,42 @@ fn a_closed_pull_request_gets_no_round_until_it_is_open_again() {
 /// A merge that couldn't be written on the run is tried again.
 #[test]
 fn a_merge_the_record_did_not_take_is_looked_at_again() {
-    let src = include_str!("../pull_ended.rs");
-    let refused = src
-        .find("is_condition_failed(&e) => return Pull::Ended")
-        .unwrap();
-    assert!(src[refused..].contains("return Pull::Later;"));
-    let resume = include_str!("../resume.rs");
-    assert!(resume.contains("send_delayed_resume(state, msg, RETRY_SECS).await;"));
-    let feedback = include_str!("../feedback.rs");
-    assert!(feedback.contains("if !ended && !state.config.ci_fix_queue_url.is_empty()"));
+    deep(|| async {
+        let s = shop("shop-h", merged(), st::AWAITING_CI).await;
+        let ending = common::run_round::INCOMPLETE_FIELD;
+        s.aws.store.fail_updates_of("runs", ending);
+        s.a_check_fails_late().await;
+        let row = s.row();
+        assert_eq!(row["status"], json!(st::AWAITING_CI), "{row:#}");
+        assert!(row[common::run_round::FIELD].is_null(), "{row:#}");
+        assert_eq!(s.resumes(), 1, "{:?}", s.aws.store.sent());
+        s.aws.store.works_again();
+        s.a_check_fails_late().await;
+        assert_eq!(s.row()["status"], json!(st::MERGED));
+        assert_eq!(s.resumes(), 1);
+    });
+}
+
+/// So is the wait after a branch update, unless the run has ended.
+#[test]
+fn a_branch_update_the_record_did_not_take_is_looked_at_again() {
+    deep(|| async {
+        let s = shop("shop-i", merged(), st::RUNNING).await;
+        let msg = common::messages::FeedbackMessage {
+            team_id: TEAM.into(),
+            run_id: RUN.into(),
+            installation_id: 7,
+            ..Default::default()
+        };
+        s.aws.store.fail_updates_of("runs", "status");
+        feedback::wait_for_ci_again(&s.state, &msg).await;
+        assert_eq!(s.resumes(), 1, "{:?}", s.aws.store.sent());
+        s.aws.store.works_again();
+        s.set(&[("status", json!(st::MERGED))]);
+        feedback::wait_for_ci_again(&s.state, &msg).await;
+        assert_eq!(s.resumes(), 1, "the run ended");
+        assert_eq!(s.row()["status"], json!(st::MERGED));
+    });
 }
 
 #[test]
