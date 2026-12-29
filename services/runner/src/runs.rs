@@ -578,6 +578,7 @@ pub fn step_words(step: &str) -> &'static str {
 fn why(code: &str) -> &'static str {
     match code {
         "R-NO-CHANGES" => "nothing was changed",
+        "R-NOT-SAVED" => "the work couldn't be committed in the run's copy",
         "R-NO-PLAN" => "no plan came back",
         "R-PLAN-NOT-SENT" | "R-UPLOAD-FAILED" => "the work couldn't be sent",
         "R-PLAN-REFUSED" => "CoderHelm didn't take the plan",

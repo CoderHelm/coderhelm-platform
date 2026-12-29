@@ -210,48 +210,9 @@ pub fn keep(
     ticket: &str,
     (repo, copy, base): (&str, &Path, &str),
 ) -> Result<Option<PathBuf>, &'static str> {
-    let kept = git::each_within(EACH, || {
-        let kept = one(run, ticket, (repo, copy, base))?;
-        Ok(beside(run, ticket, repo, copy)?.or(kept))
-    });
+    let kept = git::each_within(EACH, || one(run, ticket, (repo, copy, base)));
     trim(run);
     kept
-}
-
-/// Keeps what no patch of `copy` has ([`copies::beside`]): each such folder
-/// moves here with its files. Answers the last.
-fn beside(
-    run: &str,
-    ticket: &str,
-    repo: &str,
-    copy: &Path,
-) -> Result<Option<PathBuf>, &'static str> {
-    if !copy.is_dir() {
-        return Ok(None);
-    }
-    let mut last = None;
-    for n in copies::beside(copy).map_err(|e| e.class)? {
-        let from = copy.join(&n);
-        let to = moved(
-            &from,
-            run,
-            ticket,
-            &format!("{repo}-{}", n.replace('/', "-")),
-        )?;
-        // A submodule without its files is no change.
-        let _ = std::fs::create_dir(&from);
-        runlog::write(
-            run,
-            "kept",
-            &format!(
-                "{n} is a git repository of its own, and its work isn't in the change. \
-                 Its files are kept here, without git's: {}",
-                to.display()
-            ),
-        );
-        last = Some(to);
-    }
-    Ok(last)
 }
 
 /// Moves `from` here under a free name of its own. Its files only: git's in
@@ -488,49 +449,6 @@ mod tests {
         assert_eq!(
             sh(&repo, &["log", "-1", "--format=%an, %ae"]),
             "Priya Raman, run@coderhelm.invalid"
-        );
-    }
-
-    /// A repository cloned into the copy is in no patch: it is kept with its
-    /// files, and the log says where.
-    #[test]
-    fn a_repository_from_elsewhere_is_kept_beside_the_patch() {
-        let _h = home::testenv::home("kept-beside");
-        home::ensure().unwrap();
-        let clone = home::clone_dir("fernway/shop");
-        std::fs::create_dir_all(&clone).unwrap();
-        sh(&clone, &["init", "-q", "-b", "main"]);
-        std::fs::write(clone.join("cart.ts"), "one\n").unwrap();
-        sh(&clone, &["add", "-A"]);
-        sh(&clone, &["commit", "-qm", "base"]);
-        let base = sh(&clone, &["rev-parse", "HEAD"]);
-        let copy = home::work_dir().join("r1");
-        git::add_worktree(&clone, &copy, "coderhelm/r1", &base).unwrap();
-        assert!(begins("r1", "FERN-12", &[("fernway/shop", &copy, &base)]));
-        let theirs = home::root().join("theirs");
-        std::fs::create_dir_all(&theirs).unwrap();
-        sh(&theirs, &["init", "-q"]);
-        sh(
-            &theirs,
-            &["remote", "add", "origin", "https://github.com/fernway/ui"],
-        );
-        std::fs::write(theirs.join("button.ts"), "round\n").unwrap();
-        std::fs::rename(&theirs, copy.join("ui")).unwrap();
-
-        assert!(let_go(&copy));
-        let kept = dir().join("FERN-12-shop-ui-r1");
-        assert!(kept.is_dir(), "it went with the copy");
-        let saved = std::fs::read_to_string(kept.join("button.ts")).unwrap();
-        assert_eq!(saved, "round\n");
-        assert!(!kept.join(".git").exists());
-        // Nothing else was new, and nothing is kept a second time.
-        assert_eq!(newest("r1", "FERN-12", "fernway/shop"), None);
-        assert!(let_go(&copy));
-        assert_eq!(std::fs::read_dir(dir()).unwrap().count(), 1);
-        let (log, _) = runlog::read_from("r1", 0);
-        assert!(
-            log.iter().any(|l| l.text.contains("FERN-12-shop-ui-r1")),
-            "{log:?}"
         );
     }
 

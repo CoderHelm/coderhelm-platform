@@ -1591,6 +1591,39 @@ pub async fn poll(
 
 // ── Claim ──────────────────────────────────────────────────────────────
 
+/// The lease on the round `w`, with it in the run's list of rounds: written
+/// only over the list as it was read, which another round of the run may
+/// have changed since `before`.
+pub(super) async fn claim_round(
+    t: &Tables,
+    w: &Work,
+    holder: &str,
+    at: i64,
+    before: &RunRecord,
+    extra: Vec<(&'static str, AttributeValue)>,
+) -> Result<Option<common::local_runs::lease::Lease>, String> {
+    use common::local_runs::rounds::began;
+    let (team, run, kind) = (w.team_id.as_str(), w.run_id.as_str(), w.kind());
+    let mut now = before.clone();
+    for _ in 0..5 {
+        let mut sets = extra.clone();
+        sets.push(began(&now, w.round, kind, w.checks, at));
+        let read = now.rounds_read.as_str();
+        let lease = t.claim_over(team, run, holder, w.round, kind, at, &sets, Some(read));
+        if let Some(lease) = lease.await? {
+            return Ok(Some(lease));
+        }
+        let Some(newer) = t.run_local(team, run).await? else {
+            return Ok(None);
+        };
+        if newer.rounds_read == now.rounds_read {
+            return Ok(None);
+        }
+        now = newer;
+    }
+    Err("the run's rounds changed at every try".into())
+}
+
 /// Claim an offer: a new lease (epoch), a run token, a read-only clone
 /// token for the one repository, and the brief.
 #[utoipa::path(post, path = "/api/runner/runs/{run_id}/claim", tag = "Runner", request_body = ClaimRequest,
@@ -1762,16 +1795,7 @@ pub async fn claim(
         (INTERRUPTED_AT, n(0)),
     ];
     extra.extend(start.iter().map(|(k, v)| (*k, s(v))));
-    extra.push(common::local_runs::rounds::began(
-        &before,
-        w.round,
-        w.kind(),
-        t_now,
-    ));
-    let lease = match t
-        .claim_lease(&team_id, &run_id, &holder, w.round, w.kind(), t_now, &extra)
-        .await
-    {
+    let lease = match claim_round(&t, &w, &holder, t_now, &before, extra).await {
         Ok(Some(l)) => l,
         Ok(None) => {
             return fail(

@@ -523,16 +523,14 @@ pub fn uncommitted(worktree: &Path) -> bool {
     !out(worktree, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty())
 }
 
-/// `git add -A` through `git`. Of the repositories the run put in its copy
-/// ([`copies::nested`]) one it made there itself goes in as plain files; any
-/// other is left out.
+/// `git add -A` through `git`, without the repositories the run put in its
+/// copy ([`copies::nested`]).
 fn add_all(
     worktree: &Path,
     git: &dyn Fn(&[&str]) -> Result<String, GitError>,
 ) -> Result<(), GitError> {
     let nested = copies::nested(worktree)?;
-    let (made, others) = copies::made_and_others(worktree, &nested)?;
-    copies::say_left_out(worktree, &others);
+    copies::say_left_out(worktree, &nested);
     for n in &nested {
         git(&["update-index", "--force-remove", "--", n])?;
     }
@@ -542,58 +540,7 @@ fn add_all(
         .collect();
     let mut args = vec!["add", "-A", "--", ":(top)"];
     args.extend(left.iter().map(String::as_str));
-    git(&args)?;
-    for n in &made {
-        let tree = tree_in(worktree, n)?;
-        let there = format!(":(top,literal){n}");
-        git(&[
-            "rm",
-            "-r",
-            "-q",
-            "-f",
-            "--cached",
-            "--ignore-unmatch",
-            "--",
-            &there,
-        ])?;
-        if tree != NO_FILES {
-            git(&["read-tree", &format!("--prefix={n}/"), &tree])?;
-        }
-        copies::say_taken_in(worktree, n);
-    }
-    Ok(())
-}
-
-/// The tree without files.
-const NO_FILES: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
-/// The files of the repository `n` in the copy as a tree in the copy's own
-/// git, which reads nothing of the git folder in there. What `n` ignores, and
-/// repositories inside it ([`copies::inside`]), aren't in it.
-fn tree_in(worktree: &Path, n: &str) -> Result<String, GitError> {
-    let own = copies::of(worktree)
-        .ok_or(GitError { class: "failed" })?
-        .own;
-    let index = own.join(format!("nested-{:016x}.index", rand::random::<u64>()));
-    let git = |args: &[&str]| {
-        let mut c = cmd(Some(worktree));
-        c.env("GIT_INDEX_FILE", &index)
-            .env("GIT_WORK_TREE", worktree.join(n))
-            .args(args);
-        run(c).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
-    let made = (|| {
-        let left: Vec<String> = copies::inside(worktree, n)?
-            .iter()
-            .map(|d| format!(":(top,exclude,literal){d}"))
-            .collect();
-        let mut args = vec!["add", "-A", "--", ":(top)"];
-        args.extend(left.iter().map(String::as_str));
-        git(&args)?;
-        git(&["write-tree"])
-    })();
-    home::remove(&index);
-    made
+    git(&args).map(|_| ())
 }
 
 /// Commits whatever Claude left uncommitted (a checkpoint, or the end of a

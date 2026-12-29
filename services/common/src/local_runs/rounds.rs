@@ -15,6 +15,7 @@ pub const FIELD: &str = "local_rounds";
 const MOST: usize = 40;
 
 const WORKING: &str = "working";
+const DONE: &str = "done";
 
 type Set = (&'static str, AttributeValue);
 
@@ -25,10 +26,12 @@ fn set(mut list: Vec<RoundView>) -> Set {
     (FIELD, AttributeValue::S(text))
 }
 
-/// A machine takes `round` at `at`. Taken again, it keeps its first start.
-pub fn began(rec: &RunRecord, round: u32, kind: RoundKind, at: i64) -> Set {
+/// A machine takes `round` at `at`, which only `checks` finished work or
+/// writes some. Taken again, it keeps its first start.
+pub fn began(rec: &RunRecord, round: u32, kind: RoundKind, checks: bool, at: i64) -> Set {
     let reason = rec.route_reason.unwrap_or(RouteReason::AssigneeRunner);
     let mut now = view(round, kind, Executor::Local, reason, at);
+    now.checks = checks;
     let mut list = rec.rounds.clone();
     if let Some(i) = place(&list, round, kind) {
         let was = list.remove(i);
@@ -40,19 +43,34 @@ pub fn began(rec: &RunRecord, round: u32, kind: RoundKind, at: i64) -> Set {
     set(list)
 }
 
-/// `round` goes on in the cloud from `at`. A round that wrote the run's first
-/// code is carried on there; any other stays what it is.
-pub fn moved(rec: &RunRecord, round: u32, kind: RoundKind, reason: RouteReason, at: i64) -> Set {
+/// `round` goes on in the cloud from `at`. The run's first code is carried on
+/// there when a machine had it; any other round stays what it is. A plan or a
+/// fix that is done stays as it is: nothing to write.
+pub fn moved(
+    rec: &RunRecord,
+    round: u32,
+    kind: RoundKind,
+    reason: RouteReason,
+    at: i64,
+) -> Option<Set> {
     let mut list = rec.rounds.clone();
+    let mut now = view(round, kind, Executor::Cloud, reason, at);
     if let Some(i) = place(&list, round, kind) {
-        list.remove(i);
+        let first = matches!(kind, RoundKind::Initial | RoundKind::Continue);
+        let was = &list[i];
+        if first && (was.executor == Executor::Local || was.kind == RoundKind::Continue) {
+            now.kind = RoundKind::Continue;
+        }
+        match was.state == DONE {
+            true if !first => return None,
+            true => {}
+            false => {
+                list.remove(i);
+            }
+        }
     }
-    let kind = match kind {
-        RoundKind::Initial => RoundKind::Continue,
-        k => k,
-    };
-    list.push(view(round, kind, Executor::Cloud, reason, at));
-    set(list)
+    list.push(now);
+    Some(set(list))
 }
 
 /// `round` is done. Nothing to write when the list doesn't have it (a run
@@ -60,8 +78,27 @@ pub fn moved(rec: &RunRecord, round: u32, kind: RoundKind, reason: RouteReason, 
 pub fn done(rec: &RunRecord, round: u32) -> Option<Set> {
     let mut list = rec.rounds.clone();
     let r = list.iter_mut().rev().find(|r| r.round == round)?;
-    r.state = "done".into();
+    r.state = DONE.into();
     Some(set(list))
+}
+
+/// The cloud's rounds whose step is over, written down as done after it: the
+/// run's next step may be of no round, and none of them works again then.
+pub fn settled(rec: &RunRecord, waits: bool) -> Option<Set> {
+    use crate::run_status::{AWAITING_CI, COMPLETED, OVER};
+    let status = rec.status.as_str();
+    // Any other end may be a stop in the middle, which goes on later.
+    if ![AWAITING_CI, COMPLETED].contains(&status) && !OVER.contains(&status) {
+        return None;
+    }
+    let mut list = rec.rounds.clone();
+    let mut any = false;
+    for (r, now) in list.iter_mut().zip(shown(rec, waits)) {
+        if r.executor == Executor::Cloud && r.state != now.state {
+            (r.state, any) = (now.state, true);
+        }
+    }
+    any.then(|| set(list))
 }
 
 /// The list as the run's page has it. The cloud's rounds end with a step of
@@ -74,12 +111,9 @@ pub fn shown(rec: &RunRecord, waits: bool) -> Vec<RoundView> {
     let steps = waits || [PENDING, QUEUED, RUNNING].contains(&status);
     let mut list = rec.rounds.clone();
     for r in list.iter_mut().filter(|r| r.state == WORKING) {
-        let over = match r.executor {
-            Executor::Cloud => ended || !steps || r.round < rec.round,
-            Executor::Local => ended,
-        };
-        if over {
-            r.state = "done".into();
+        let cloud = r.executor == Executor::Cloud;
+        if ended || r.round < rec.round || (cloud && !steps) {
+            r.state = DONE.into();
         }
     }
     list
@@ -108,14 +142,16 @@ fn view(
         route_reason,
         state: WORKING.into(),
         started_at: at.map(|t| t.to_rfc3339()).unwrap_or_default(),
+        checks: false,
     }
 }
 
 /// Whether a round answers what somebody or something found in the pull
-/// request: what Learning counts as a fix round.
-pub fn fixes(kind: RoundKind) -> bool {
+/// request: what Learning counts as a fix round. One that only checks what
+/// the round before it wrote is part of that one.
+pub fn fixes(r: &RoundView) -> bool {
     use RoundKind::*;
-    matches!(kind, ReviewFix | HumanReview | CiFix | Conflict)
+    !r.checks && matches!(r.kind, ReviewFix | HumanReview | CiFix | Conflict)
 }
 
 #[cfg(test)]
@@ -141,17 +177,17 @@ mod tests {
         use Executor::{Cloud, Local};
         let rec = RunRecord::default();
         assert!(done(&rec, 1).is_none(), "nothing is made up");
-        let rec = after(&rec, began(&rec, 0, RoundKind::Plan, 100));
+        let rec = after(&rec, began(&rec, 0, RoundKind::Plan, false, 100));
         let rec = after(&rec, done(&rec, 0).unwrap());
-        let rec = after(&rec, began(&rec, 1, RoundKind::Initial, 200));
+        let rec = after(&rec, began(&rec, 1, RoundKind::Initial, false, 200));
         // Taken again after a restart: the same round, the same start.
-        let rec = after(&rec, began(&rec, 1, RoundKind::Initial, 300));
+        let rec = after(&rec, began(&rec, 1, RoundKind::Initial, false, 300));
         assert_eq!(rec.rounds[1].started_at, "1970-01-01T00:03:20+00:00");
         let why = RouteReason::AssigneeOfflineWaited;
-        let rec = after(&rec, moved(&rec, 1, RoundKind::Initial, why, 400));
+        let rec = after(&rec, moved(&rec, 1, RoundKind::Initial, why, 400).unwrap());
         assert_eq!(rec.rounds[1].started_at, "1970-01-01T00:06:40+00:00");
         assert_eq!(rec.rounds[1].route_reason, why);
-        let rec = after(&rec, began(&rec, 2, RoundKind::CiFix, 500));
+        let rec = after(&rec, began(&rec, 2, RoundKind::CiFix, false, 500));
         let rec = after(&rec, done(&rec, 2).unwrap());
         let s = |v: &str| v.to_string();
         let want = [
@@ -172,7 +208,7 @@ mod tests {
         let why = RouteReason::HandedBack;
         let at = |status: &str, waits: bool| {
             let rec = run(status);
-            let rec = after(&rec, moved(&rec, 2, RoundKind::CiFix, why, 100));
+            let rec = after(&rec, moved(&rec, 2, RoundKind::CiFix, why, 100).unwrap());
             shown(&rec, waits)[0].state.clone()
         };
         assert_eq!(at("running", false), "working");
@@ -180,15 +216,75 @@ mod tests {
         assert_eq!(at("awaiting_ci", false), "done");
         assert_eq!(at("completed", true), "done");
         let rec = run("awaiting_ci");
-        let rec = after(&rec, began(&rec, 2, RoundKind::CiFix, 100));
+        let rec = after(&rec, began(&rec, 2, RoundKind::CiFix, false, 100));
         assert_eq!(shown(&rec, false)[0].state, "working", "a machine has it");
+    }
+
+    #[test]
+    fn a_plan_that_is_done_stays_done_when_the_run_goes_on() {
+        let why = RouteReason::HandedBack;
+        let plan = RoundKind::Plan;
+        let rec = RunRecord::default();
+        let rec = after(&rec, began(&rec, 0, plan, false, 100));
+        let cloud = after(&rec, moved(&rec, 0, plan, why, 200).unwrap());
+        assert_eq!(cloud.rounds[0].executor, Executor::Cloud, "not done yet");
+        let rec = after(&rec, done(&rec, 0).unwrap());
+        assert!(moved(&rec, 0, plan, why, 200).is_none());
+    }
+
+    #[test]
+    fn code_no_machine_had_is_the_first_in_the_cloud() {
+        let why = RouteReason::NoRunner;
+        let rec = RunRecord::default();
+        let rec = after(&rec, moved(&rec, 1, RoundKind::Initial, why, 100).unwrap());
+        assert_eq!(rec.rounds[0].kind, RoundKind::Initial);
+        let rec = after(&rec, moved(&rec, 1, RoundKind::Initial, why, 200).unwrap());
+        assert_eq!(told(&rec).len(), 1);
+        assert_eq!(rec.rounds[0].kind, RoundKind::Initial, "asked for twice");
+    }
+
+    #[test]
+    fn a_round_in_the_cloud_doesnt_work_again_with_a_later_step() {
+        let why = RouteReason::HandedBack;
+        let mut rec = RunRecord {
+            status: "running".into(),
+            round: 2,
+            ..Default::default()
+        };
+        rec = after(&rec, moved(&rec, 2, RoundKind::CiFix, why, 100).unwrap());
+        assert!(settled(&rec, false).is_none(), "its step works");
+        for stopped in ["needs_input", "failed"] {
+            rec.status = stopped.into();
+            assert!(settled(&rec, false).is_none(), "{stopped}: it may go on");
+        }
+        rec.status = "awaiting_ci".into();
+        assert!(settled(&rec, true).is_none(), "a fix waits");
+        rec = after(&rec, settled(&rec, false).unwrap());
+        assert!(settled(&rec, false).is_none(), "once");
+        rec.status = "running".into();
+        assert_eq!(shown(&rec, true)[0].state, "done");
+    }
+
+    #[test]
+    fn a_machines_round_is_over_with_the_next() {
+        let rec = RunRecord {
+            status: "awaiting_ci".into(),
+            round: 2,
+            ..Default::default()
+        };
+        let rec = after(&rec, began(&rec, 1, RoundKind::CiFix, false, 100));
+        let rec = after(&rec, began(&rec, 2, RoundKind::CiFix, true, 200));
+        let states: Vec<_> = shown(&rec, false).into_iter().map(|r| r.state).collect();
+        assert_eq!(states, ["done", "working"]);
+        let counted = rec.rounds.iter().filter(|r| fixes(r)).count();
+        assert_eq!(counted, 1, "the second only checks the first");
     }
 
     #[test]
     fn only_the_newest_rounds_are_kept() {
         let mut rec = RunRecord::default();
         for round in 1..=60 {
-            rec = after(&rec, began(&rec, round, RoundKind::CiFix, 100));
+            rec = after(&rec, began(&rec, round, RoundKind::CiFix, false, 100));
         }
         assert_eq!(rec.rounds.len(), MOST);
         assert_eq!(rec.rounds[0].round, 21);

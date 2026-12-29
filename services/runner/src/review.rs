@@ -446,6 +446,8 @@ pub fn run(
     // no review.
     let message = format!("{}: work before the local review", rc.brief.ticket_key);
     if crate::git::commit_all(rc.worktree, &message).is_err() {
+        let line = "No review here: the work before it couldn't be committed in the run's copy.";
+        crate::runlog::write(rc.run_id, "review", line);
         return ReviewEnd::Skipped("R-REVIEW-NOT-SAVED");
     }
     let before = tree_state(rc.worktree);
@@ -732,6 +734,11 @@ mod tests {
         );
         let there = std::fs::read_to_string(copy.join("cart.ts")).unwrap();
         assert_eq!(there, "two\n");
+        let (log, _) = crate::runlog::read_from("run_1", 0);
+        assert!(
+            log.iter().any(|l| l.text.contains("No review here")),
+            "{log:?}"
+        );
     }
 
     #[test]

@@ -2629,7 +2629,7 @@ fn observe(i: &Item) -> Observed {
     let fix_rounds = rec
         .rounds
         .iter()
-        .filter(|r| common::local_runs::rounds::fixes(r.kind))
+        .filter(|r| common::local_runs::rounds::fixes(r))
         .count()
         .max(facts.fix_commits as usize) as u32;
     let minutes_to_pr = match (
@@ -3814,13 +3814,18 @@ mod round_tests {
             i.insert(FIELD.into(), v);
             RunRecord::from_item(i)
         };
-        let rec = take(&mut i, began(&RunRecord::default(), 0, RoundKind::Plan, 1));
-        let rec = take(&mut i, began(&rec, 1, RoundKind::Initial, 2));
+        let rec = take(
+            &mut i,
+            began(&RunRecord::default(), 0, RoundKind::Plan, false, 1),
+        );
+        let rec = take(&mut i, began(&rec, 1, RoundKind::Initial, false, 2));
         let why = runner_api::machines::RouteReason::HandedBack;
-        let rec = take(&mut i, moved(&rec, 1, RoundKind::Initial, why, 3));
+        let rec = take(&mut i, moved(&rec, 1, RoundKind::Initial, why, 3).unwrap());
         assert_eq!(observe(&i).fix_rounds, 0);
-        let rec = take(&mut i, began(&rec, 2, RoundKind::ReviewFix, 4));
-        take(&mut i, began(&rec, 3, RoundKind::CiFix, 5));
+        let rec = take(&mut i, began(&rec, 2, RoundKind::ReviewFix, false, 4));
+        let rec = take(&mut i, began(&rec, 3, RoundKind::CiFix, false, 5));
+        // The machine checks that one again: the same fix.
+        take(&mut i, began(&rec, 4, RoundKind::CiFix, true, 6));
         assert_eq!(observe(&i).fix_rounds, 2);
     }
 }

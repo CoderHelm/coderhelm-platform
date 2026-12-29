@@ -684,7 +684,7 @@ async fn to_cloud_at(
         sets.push(("local_round_kind", s(kind.as_str())));
     }
     let of = work.as_ref().map_or(rec.round, |w| w.round);
-    sets.push(rounds::moved(&rec, of, kind, reason, now()));
+    sets.extend(rounds::moved(&rec, of, kind, reason, now()));
     match t
         .take_over(team, run_id, rec.lease.epoch, landing::MOVER, now(), &sets)
         .await

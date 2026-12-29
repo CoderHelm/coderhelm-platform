@@ -127,6 +127,21 @@ pub fn changed(worktree: &Path, base: &str) -> bool {
     git::out(worktree, &["diff", "--name-only", base, "HEAD"]).is_ok_and(|o| !o.trim().is_empty())
 }
 
+/// Commits what each copy holds for the round's end. False, said in the run's
+/// log, when one couldn't be.
+pub fn saved(run: &str, copies: &[Copy], ticket: &str) -> bool {
+    let message = format!("{ticket}: finish the round");
+    let mut all = true;
+    for c in copies {
+        if git::commit_all(&c.worktree, &message).is_err() {
+            let line = format!("{}: {}", c.repo, crate::run::NOT_SAVED);
+            crate::runlog::write(run, "error", &line);
+            all = false;
+        }
+    }
+    all
+}
+
 /// The work to upload for each part: its commits since its base, with
 /// everything in its copy committed first. Parts with no change are left
 /// out.

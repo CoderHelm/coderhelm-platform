@@ -25,6 +25,7 @@ pub(crate) mod multi;
 pub(crate) mod own_setup;
 pub(crate) mod pick_here;
 pub(crate) mod plan_here;
+pub(crate) mod rounds_over;
 pub(crate) mod sent_work;
 pub(crate) mod team;
 pub(crate) mod tick;

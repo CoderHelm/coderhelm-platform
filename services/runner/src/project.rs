@@ -1491,27 +1491,37 @@ pub fn remove_worktree_of(clone: &Path, worktree: &Path) -> bool {
     remove_if(clone, worktree, &|| true)
 }
 
-/// [`remove_worktree_of`], when `still` says so. It is asked right before the
-/// copy goes: keeping its work, and waiting for the clone, take a while.
+/// How long a copy that may go waits for its clone.
+const TURN: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 60 });
+
+/// [`remove_worktree_of`], when `still` says so. Keeping the copy's work and
+/// waiting for the clone take a while, so with the clone's lock both are asked
+/// again, and the copy leaves its place in one step before any of it is
+/// deleted. While another run has the clone the copy stays, for the next time.
 fn remove_if(clone: &Path, worktree: &Path, still: &dyn Fn() -> bool) -> bool {
-    if crate::handover::keeps(worktree) || !crate::kept::let_go(worktree) {
+    let may = || !crate::handover::keeps(worktree) && crate::kept::let_go(worktree);
+    if !may() {
         return false;
     }
     let of_a_clone = clone.join(".git").is_dir();
-    let _lock = of_a_clone.then(|| CloneLock::take(clone, Duration::from_secs(60)));
-    if crate::handover::keeps(worktree) || !still() {
+    let lock = of_a_clone.then(|| CloneLock::take(clone, TURN));
+    if matches!(lock, Some(None)) || !may() || !still() {
         return false;
     }
-    crate::copies::forget(worktree);
-    if !of_a_clone {
-        home::remove(worktree);
-        return true;
+    if std::fs::symlink_metadata(worktree).is_ok() {
+        // Where the next sweep finds what a crash leaves of it.
+        let going = home::work_dir().join(".scratch");
+        let going = going.join(format!("going-{:016x}", rand::random::<u64>()));
+        let parent = going.parent().unwrap_or(&going);
+        if home::private_dir(parent).is_err() || std::fs::rename(worktree, &going).is_err() {
+            return false;
+        }
+        home::remove(&going);
     }
-    let mut c = git::cmd(Some(clone));
-    c.args(["worktree", "remove", "--force"]).arg(worktree);
-    let _ = run_for(c, 60);
-    home::remove(worktree);
-    crate::copies::drop_entry(&clone.join(".git"), worktree);
+    crate::copies::forget(worktree);
+    if of_a_clone {
+        crate::copies::drop_entry(&clone.join(".git"), worktree);
+    }
     true
 }
 
@@ -2027,6 +2037,10 @@ pub fn sweep_copies(held: &[String]) -> u32 {
         // (`crate::handover::folder_for`).
         let run = crate::handover::run_in(&name).to_string();
         let root = e.path();
+        // A copy is a folder: what a link leads to is somebody else's.
+        if e.file_type().map_or(true, |t| t.is_symlink()) {
+            continue;
+        }
         let old = std::fs::metadata(&root)
             .and_then(|m| m.modified())
             .ok()
@@ -2106,6 +2120,33 @@ mod tests {
         sweeps_while_a_round("works");
     }
 
+    #[test]
+    fn work_written_while_the_sweep_waits_is_kept_too() {
+        sweeps_while_a_round("writes more");
+    }
+
+    #[test]
+    fn a_copy_whose_clone_is_in_use_waits_for_the_next_sweep() {
+        sweeps_while_a_round("keeps the clone");
+    }
+
+    /// What a link in the work folder leads to is nobody's copy.
+    #[test]
+    fn the_sweep_leaves_a_link_alone() {
+        let _h = home::testenv::home("sweep-link");
+        home::ensure().unwrap();
+        let theirs = home::root().join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("a.txt"), "x").unwrap();
+        let days_ago = std::time::SystemTime::now() - Duration::from_secs(9 * 86_400);
+        let folder = std::fs::File::open(&theirs).unwrap();
+        folder.set_modified(days_ago).unwrap();
+        let link = home::work_dir().join("r1");
+        std::os::unix::fs::symlink(&theirs, &link).unwrap();
+        assert_eq!(sweep_copies(&[]), 0);
+        assert!(link.join("a.txt").exists());
+    }
+
     /// The sweep keeps an old copy's work first, and waits for its clone. A
     /// round that begins meanwhile has its copy under the same name: that one
     /// stays, whether the round's work has begun or not.
@@ -2138,10 +2179,10 @@ mod tests {
 
         let clone = owner_clone(&copy).unwrap();
         let turn = CloneLock::take(&clone, Duration::from_secs(1)).unwrap();
+        let kept = || crate::kept::newest("r1", "FERN-12", "fernway/shop");
         let went = std::thread::scope(|s| {
             let sweep = s.spawn(|| sweep_copies(&[]));
             let from = Instant::now();
-            let kept = || crate::kept::newest("r1", "FERN-12", "fernway/shop");
             while kept().is_none() {
                 assert!(from.elapsed() < Duration::from_secs(40), "{next}: not kept");
                 std::thread::sleep(Duration::from_millis(50));
@@ -2156,12 +2197,18 @@ mod tests {
                     std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
                     std::fs::write(journal, "{}").unwrap();
                 }
+                "writes more" => std::fs::write(copy.join("late.ts"), "late\n").unwrap(),
+                "keeps the clone" => return sweep.join().unwrap(),
                 _ => {}
             }
             drop(turn);
             sweep.join().unwrap()
         });
-        let stays = next != "does nothing";
+        if next == "writes more" {
+            let last = std::fs::read_to_string(kept().unwrap()).unwrap();
+            assert!(last.contains("+late"), "{last}");
+        }
+        let stays = !["does nothing", "writes more"].contains(&next);
         assert_eq!(went, u32::from(!stays), "{next}");
         assert_eq!(copy.join("cart.ts").exists(), stays, "{next}");
         assert_eq!(copy.join("new.ts").exists(), next == "makes its copy");

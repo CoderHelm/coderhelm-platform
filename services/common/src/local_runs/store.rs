@@ -1559,6 +1559,29 @@ impl Tables {
         now: i64,
         extra: &[(&str, AttributeValue)],
     ) -> Result<Option<Lease>, String> {
+        self.claim_over(team, run, holder, round, kind, now, extra, None)
+            .await
+    }
+
+    /// The same. With `read`, only while the run's list of rounds is still
+    /// that text (`RunRecord::rounds_read`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn claim_over(
+        &self,
+        team: &str,
+        run: &str,
+        holder: &str,
+        round: u32,
+        kind: RoundKind,
+        now: i64,
+        extra: &[(&str, AttributeValue)],
+        read: Option<&str>,
+    ) -> Result<Option<Lease>, String> {
+        let same = match read {
+            None => "",
+            Some("") => " AND (attribute_not_exists(local_rounds) OR local_rounds = :read)",
+            Some(_) => " AND local_rounds = :read",
+        };
         let expr = "SET lease_holder = :h, lease_until = :u, local_round = :rd, local_round_kind = :rk, local_seq = :zero, local_diff_hash = :empty, local_end_code = :empty ADD lease_epoch :one";
         let (more, names, values) = set_parts(extra);
         let expr = joined(expr, &more);
@@ -1569,8 +1592,11 @@ impl Tables {
             .key("team_id", s(team))
             .key("run_id", s(run))
             .update_expression(expr)
-            .condition_expression(
-                "attribute_exists(run_id) AND (attribute_not_exists(lease_holder) OR lease_holder = :empty OR lease_until < :now)",
+            .condition_expression(format!(
+                "attribute_exists(run_id) AND (attribute_not_exists(lease_holder) OR lease_holder = :empty OR lease_until < :now){same}"
+            ))
+            .set_expression_attribute_values(
+                read.map(|r| HashMap::from([(":read".to_string(), s(r))])),
             )
             .expression_attribute_values(":h", s(holder))
             .expression_attribute_values(":u", n(now + runner_api::LEASE_SECS))
@@ -2378,6 +2404,8 @@ pub struct RunRecord {
     pub trust: String,
     pub gate: Vec<runner_api::upload::GateNote>,
     pub rounds: Vec<runner_api::machines::RoundView>,
+    /// The list as it was read, which a write in its place is held against.
+    pub rounds_read: String,
     pub repo: String,
     pub ticket_key: String,
     pub assignee_id: String,
@@ -2602,6 +2630,7 @@ impl RunRecord {
             trust: gs(i, "local_trust"),
             gate: serde_json::from_str(&gs(i, "local_gate")).unwrap_or_default(),
             rounds: serde_json::from_str(&gs(i, super::rounds::FIELD)).unwrap_or_default(),
+            rounds_read: gs(i, super::rounds::FIELD),
             repo: run_repo(i),
             repos: gs(i, "local_repos")
                 .split(',')

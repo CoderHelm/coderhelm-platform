@@ -8551,7 +8551,7 @@ impl Replay {
     async fn a_machine_began(&self, round: u32, kind: RoundKind) {
         let t = self.tables();
         let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
-        let began = common::local_runs::rounds::began(&rec, round, kind, 100);
+        let began = common::local_runs::rounds::began(&rec, round, kind, false, 100);
         t.set_run(TEAM, &self.run, &[began]).await.unwrap();
     }
 }
@@ -8585,6 +8585,73 @@ fn the_runs_rounds_say_who_has_each() {
     });
 }
 
+/// A plan that a machine finished stays the machine's, and done, when the
+/// run goes on in the cloud with it.
+#[test]
+fn a_plan_done_on_a_machine_stays_done() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::api::machines::Executor;
+    use common::local_runs::{Tick, TickMessage};
+    deep(|| async {
+        let r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        r.a_machine_began(PLAN_ROUND, RoundKind::Plan).await;
+        let t = r.tables();
+        let plan = Draft {
+            text: good_plan(),
+            ..Default::default()
+        };
+        let key = Tables::blob_key(TEAM, &r.run, PLAN_ROUND, "plan");
+        t.put_blob(&key, &plan).await.unwrap();
+        let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
+        let done = common::local_runs::rounds::done(&rec, PLAN_ROUND).unwrap();
+        t.set_run(TEAM, &r.run, &[done]).await.unwrap();
+        let m = TickMessage {
+            round: PLAN_ROUND,
+            tick: Tick::ToCloud {
+                reason: "plan_done".into(),
+                epoch: None,
+            },
+            ..r.given()
+        };
+        tick::run(&r.state, m).await.unwrap();
+        assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+        let rounds = r.rounds();
+        assert_eq!(rounds.len(), 1, "{rounds:?}");
+        assert_eq!(rounds[0].executor, Executor::Local, "{rounds:?}");
+        assert_eq!(rounds[0].state, "done", "{rounds:?}");
+    });
+}
+
+/// A round the cloud had is written down as done after its step, and not
+/// after a step that was at work when the round came to the cloud.
+#[test]
+fn a_round_of_the_cloud_is_done_after_its_step() {
+    use crate::passes::local_run::rounds_over;
+    use common::local_runs::rounds;
+    deep(|| async {
+        let r = Replay::new().await;
+        let rec = common::local_runs::store::RunRecord::default();
+        let why = RouteReason::HandedBack;
+        let moved = rounds::moved(&rec, 2, RoundKind::CiFix, why, 100).unwrap();
+        r.aws.store.put(
+            "runs",
+            &[
+                ("team_id", json!(TEAM)),
+                ("run_id", json!(r.run)),
+                ("status", json!("awaiting_ci")),
+                ("local_round", json!(2)),
+                ("local_rounds", json!(moved.1.as_s().unwrap())),
+            ],
+        );
+        for (began, state) in [(99, "working"), (100, "done")] {
+            rounds_over::after_step(&r.state, TEAM, &r.run, began).await;
+            assert_eq!(r.rounds()[0].state, state, "a step from {began}");
+        }
+    });
+}
+
 /// The merge rule goes by what landed: a machine's round in the list, of
 /// which nothing landed, doesn't make the run a machine's.
 #[test]
@@ -8594,7 +8661,7 @@ fn a_machines_round_that_landed_nothing_asks_for_no_review() {
         for landed in [false, true] {
             let r = Replay::new().await;
             let rec = common::local_runs::store::RunRecord::default();
-            let began = common::local_runs::rounds::began(&rec, 1, RoundKind::CiFix, 100);
+            let began = common::local_runs::rounds::began(&rec, 1, RoundKind::CiFix, false, 100);
             let writer = if landed { "Ana Moreau" } else { "" };
             r.aws.store.put(
                 "runs",

@@ -523,11 +523,15 @@ async fn handle_message(state: Arc<WorkerState>, message: models::WorkerMessage)
     // The run this work is for: a cancel stops it at once (`run_stop`).
     // (A fresh ticket's run is named once its work mints the id.)
     let run = message.agent_work().map(|(t, _, r)| (t.to_string(), r));
+    let (of, began) = (run.clone(), chrono::Utc::now().timestamp());
     // Sandbox builds are metered for the team whose work runs them (the
     // Free plan's build minutes; hosted only).
     let work = github_budget::scoped(label, Box::pin(handle_kept(Arc::clone(&state), message)));
     let work = common::billing::counter::metered(team.clone(), work);
     passes::run_stop::watched(&state, run, work).await;
+    if let Some((team, run_id)) = &of {
+        passes::local_run::rounds_over::after_step(&state, team, run_id, began).await;
+    }
     github_budget::scoped(
         common::github_budget::caller::DESCRIPTION,
         passes::description::reconcile_moved(&state, team.as_deref()),

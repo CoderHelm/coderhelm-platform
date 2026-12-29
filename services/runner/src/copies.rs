@@ -5,9 +5,8 @@
 //! starts: the runner's git in a copy ([`command`]) is told both folders
 //! from this record and runs in the checks' sandbox, and the run itself
 //! can't write git's own files ([`guarded`], for Claude's profile and the
-//! checks). Of a repository a run put inside its copy ([`nested`]) the files
-//! are part of its work when it was made there ([`made_there`]); any other is
-//! left out of it.
+//! checks). A repository a run put inside its copy is left out of its work
+//! ([`nested`]).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -441,124 +440,6 @@ pub fn nested(worktree: &Path) -> Result<Vec<String>, GitError> {
     Ok(out)
 }
 
-/// Whether the repository `n` in the copy was made there (`git init`, or a
-/// tool that starts a project): it comes from nowhere else, so it has no
-/// remote. Read from its settings as text; one that can't be read, or that
-/// names other files, counts as somebody else's.
-pub fn made_there(worktree: &Path, n: &str) -> bool {
-    if of(worktree).is_none() {
-        return false;
-    }
-    let git = worktree.join(n).join(".git");
-    let real = |p: &Path, dir: bool| {
-        std::fs::symlink_metadata(p).is_ok_and(|m| if dir { m.is_dir() } else { m.is_file() })
-    };
-    let config = git.join("config");
-    if !real(&git, true) || !real(&config, false) {
-        return false;
-    }
-    std::fs::read_to_string(config).is_ok_and(|c| {
-        !c.to_ascii_lowercase().lines().any(|l| {
-            let l = l.trim_start();
-            l.starts_with("[remote") || l.starts_with("[include") || l.starts_with("[url")
-        })
-    })
-}
-
-/// The repositories in the repository `n` of the copy, named from there. Asked
-/// with an index of no files, so one that is in the copy's own index, or is
-/// not yet, says the same.
-pub fn inside(worktree: &Path, n: &str) -> Result<Vec<String>, GitError> {
-    let own = of(worktree).ok_or(GitError { class: "failed" })?.own;
-    let mut c = git::cmd(Some(worktree));
-    c.env("GIT_INDEX_FILE", own.join("no-files.index"))
-        .env("GIT_WORK_TREE", worktree.join(n))
-        .args(["ls-files", "-z", "--others", "--exclude-standard"]);
-    let out = git::run(c)?;
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .split('\0')
-        .filter_map(|p| p.strip_suffix('/').map(str::to_string))
-        .collect())
-}
-
-/// The repositories `nested` in the copy, and those inside one that was
-/// [`made_there`]: the ones made there, each before what is in it, and the
-/// others.
-pub fn made_and_others(
-    worktree: &Path,
-    nested: &[String],
-) -> Result<(Vec<String>, Vec<String>), GitError> {
-    let mut todo = nested.to_vec();
-    let (mut made, mut others) = (Vec::new(), Vec::new());
-    while let Some(n) = todo.pop() {
-        if made_there(worktree, &n) {
-            todo.extend(inside(worktree, &n)?.iter().map(|d| format!("{n}/{d}")));
-            made.push(n);
-        } else {
-            others.push(n);
-        }
-    }
-    made.sort();
-    others.sort();
-    Ok((made, others))
-}
-
-/// What a commit of the copy doesn't hold though it was worked on: a
-/// repository from somewhere else ([`made_there`]), and a submodule with
-/// changes or commits of its own.
-pub fn beside(worktree: &Path) -> Result<Vec<String>, GitError> {
-    let (_, mut out) = made_and_others(worktree, &nested(worktree)?)?;
-    let Some(c) = of(worktree) else {
-        return Ok(Vec::new());
-    };
-    if c.links.is_empty() {
-        return Ok(out);
-    }
-    let base = if c.base.is_empty() { "HEAD" } else { &c.base };
-    let at = list(worktree, &["ls-tree", "-r", "-z", base])?;
-    for (file, says) in &c.links {
-        let Some(sub) = file.parent() else {
-            continue;
-        };
-        let Ok(rel) = sub.strip_prefix(worktree) else {
-            continue;
-        };
-        let rel = rel.to_string_lossy().to_string();
-        if link(file).as_ref() != Some(says) {
-            // It says something else now, so what changed in there can't be
-            // told. A folder that went, or is empty, has nothing to keep.
-            let real = std::fs::symlink_metadata(sub).is_ok_and(|m| m.is_dir());
-            if real && std::fs::read_dir(sub).map_or(true, |mut d| d.next().is_some()) {
-                out.push(rel);
-            }
-            continue;
-        }
-        let Some(own) = says.trim().strip_prefix("gitdir: ") else {
-            continue;
-        };
-        let own = sub.join(own);
-        let git = |args: &[&str]| {
-            let mut c = git::cmd(Some(worktree));
-            c.env("GIT_DIR", &own)
-                .env_remove("GIT_COMMON_DIR")
-                .env("GIT_WORK_TREE", sub)
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .args(args);
-            git::run(c).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        };
-        let head = git(&["rev-parse", "HEAD"]).unwrap_or_default();
-        let same = at.iter().any(|l| {
-            let named = l.split_once('\t').is_some_and(|(_, p)| p == rel);
-            named && !head.is_empty() && l.contains(&head)
-        });
-        // One git can't read counts as changed.
-        if !same || git(&["status", "--porcelain"]).map_or(true, |s| !s.is_empty()) {
-            out.push(rel);
-        }
-    }
-    Ok(out)
-}
-
 /// The submodules the copy's base commit has.
 fn submodules(worktree: &Path) -> Result<Vec<String>, GitError> {
     let base = of(worktree).map(|c| c.base).unwrap_or_default();
@@ -610,18 +491,6 @@ pub fn drop_nested(worktree: &Path) {
 
 /// Says once per copy and folder that a nested repository was left out.
 pub fn say_left_out(worktree: &Path, nested: &[String]) {
-    for n in nested {
-        say(worktree, n, &left_out(n));
-    }
-}
-
-/// Says once per copy and folder that its files are part of the change.
-pub fn say_taken_in(worktree: &Path, n: &str) {
-    let line = format!("{n} was made as a git repository of its own. Its files are part of the change, without its history.");
-    say(worktree, n, &line);
-}
-
-fn say(worktree: &Path, n: &str, line: &str) {
     static SAID: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
     let run = worktree
         .strip_prefix(home::work_dir())
@@ -629,14 +498,16 @@ fn say(worktree: &Path, n: &str, line: &str) {
         .and_then(|r| r.components().next())
         .map(|c| crate::handover::run_in(&c.as_os_str().to_string_lossy()).to_string());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (worktree.to_path_buf(), n.to_string());
-    if said.contains(&key) {
-        return;
+    for n in nested {
+        let key = (worktree.to_path_buf(), n.clone());
+        if said.contains(&key) {
+            continue;
+        }
+        if let Some(run) = &run {
+            crate::runlog::write(run, "git", &left_out(n));
+        }
+        said.push(key);
     }
-    if let Some(run) = &run {
-        crate::runlog::write(run, "git", line);
-    }
-    said.push(key);
 }
 
 /// Why a folder isn't in the run's change.
@@ -735,18 +606,9 @@ mod tests {
         let made = home::root().join("elsewhere").join(name);
         repo(&made);
         let ran = with_a_filter(&made.join(".git"), wt);
-        std::fs::create_dir_all(wt.join(name).parent().unwrap()).unwrap();
         std::fs::rename(&made, wt.join(name)).unwrap();
         std::fs::write(wt.join(name).join("a.txt"), "b\n").unwrap();
         ran
-    }
-
-    /// The repository at `at` was cloned.
-    fn comes_from_elsewhere(at: &Path) {
-        let config = at.join(".git/config");
-        let mut says = std::fs::read_to_string(&config).unwrap();
-        says.push_str("[remote \"origin\"]\n\turl = https://github.com/larkspur/tool\n");
-        std::fs::write(config, says).unwrap();
     }
 
     fn files(wt: &Path) -> Vec<String> {
@@ -814,7 +676,6 @@ mod tests {
     fn a_repository_put_in_the_copy_is_left_out() {
         let (_h, _clone, wt, base) = copy("copies-nested");
         let ran = put_in(&wt, "nest");
-        comes_from_elsewhere(&wt.join("nest"));
         std::fs::write(wt.join("mine.txt"), "x\n").unwrap();
         assert_eq!(nested(&wt).unwrap(), ["nest"]);
         let snap = git::snapshot(&wt, &home::run_dir().join("run_1"), "checkpoint").unwrap();
@@ -845,76 +706,6 @@ mod tests {
         );
         assert!(!ran.exists());
         assert!(left_out("nest").contains("left out"));
-    }
-
-    /// A tool started a project with a repository of its own: its files are
-    /// in every checkpoint and in the round's commits, now and after more
-    /// work, and nothing of that repository's settings runs.
-    #[test]
-    fn the_files_of_a_repository_the_run_made_are_part_of_the_change() {
-        let (_h, _clone, wt, base) = copy("copies-made");
-        let ran = put_in(&wt, "apps/new");
-        std::fs::write(wt.join("apps/new/.gitignore"), "out/\n").unwrap();
-        std::fs::create_dir_all(wt.join("apps/new/out")).unwrap();
-        std::fs::write(wt.join("apps/new/out/big.js"), "x\n").unwrap();
-        // It holds another one made there, and one that was cloned.
-        let _ = put_in(&wt, "deeper");
-        std::fs::rename(wt.join("deeper"), wt.join("apps/new/deeper")).unwrap();
-        let _ = put_in(&wt, "tools");
-        comes_from_elsewhere(&wt.join("tools"));
-        std::fs::rename(wt.join("tools"), wt.join("apps/new/deeper/tools")).unwrap();
-        let cloned = ["apps/new/deeper/tools"];
-        assert_eq!(beside(&wt).unwrap(), cloned);
-        let snap = git::snapshot(&wt, &home::run_dir().join("run_1"), "checkpoint").unwrap();
-        let tree = list(&wt, &["ls-tree", "-r", "-z", "--name-only", &snap]).unwrap();
-        let there = |t: &[String]| -> Vec<String> {
-            t.iter()
-                .filter(|f| f.starts_with("apps"))
-                .cloned()
-                .collect()
-        };
-        let first = [
-            "apps/new/.gitignore",
-            "apps/new/a.txt",
-            "apps/new/deeper/a.txt",
-        ];
-        assert_eq!(there(&tree), first);
-        // Its own git folder is as it was.
-        assert!(wt.join("apps/new/.git/config").exists());
-
-        assert!(git::commit_all(&wt, "work").unwrap());
-        assert_eq!(there(&files(&wt)), there(&tree));
-        assert!(!git::commit_all(&wt, "work").unwrap(), "nothing is new");
-        assert_eq!(beside(&wt).unwrap(), cloned);
-        // More work in it, and a file that goes.
-        std::fs::write(wt.join("apps/new/b.txt"), "b\n").unwrap();
-        std::fs::remove_file(wt.join("apps/new/a.txt")).unwrap();
-        assert!(git::commit_all(&wt, "more").unwrap());
-        let now = there(&files(&wt));
-        let then = [
-            "apps/new/.gitignore",
-            "apps/new/b.txt",
-            "apps/new/deeper/a.txt",
-        ];
-        assert_eq!(now, then);
-        // Added and committed by the run itself, as a link to it.
-        let _ = put_in(&wt, "tool");
-        git::out(&wt, &["add", "tool"]).unwrap();
-        git::out(&wt, &["commit", "-q", "-m", "with it"]).unwrap();
-        assert!(git::commit_all(&wt, "work").unwrap());
-        assert!(files(&wt).contains(&"tool/a.txt".to_string()));
-        let _ = std::fs::remove_file(&ran);
-        let up = crate::upload::commits(&wt, &base).unwrap();
-        let sent = up.iter().flat_map(|c| c.files.iter());
-        let sent: Vec<&str> = sent
-            .filter(|f| f.content_b64.is_some())
-            .map(|f| f.path.as_str())
-            .collect();
-        assert!(
-            sent.contains(&"apps/new/b.txt") && sent.contains(&"tool/a.txt"),
-            "{sent:?}"
-        );
-        assert!(!ran.exists());
     }
 
     /// Two runs on one repository share its clone: it goes with the last of
@@ -970,46 +761,6 @@ mod tests {
         std::fs::write(wt.join("ui/.git"), "gitdir: ../g\n").unwrap();
         drop_nested(&wt);
         assert!(wt.join("lib/.git").is_file() && !wt.join("ui/.git").exists());
-    }
-
-    /// No commit of the copy has what the run did in a submodule: files that
-    /// changed, a commit of its own, or anything once its `.git` says
-    /// something else.
-    #[test]
-    fn work_in_a_submodule_is_beside_the_change() {
-        let (_h, _clone, wt, _) = copy("copies-sub-work");
-        let modules = of(&wt).unwrap().own.join("modules");
-        std::fs::create_dir_all(&modules).unwrap();
-        for name in ["lib", "own", "tool"] {
-            let made = home::root().join("elsewhere").join(name);
-            repo(&made);
-            let head = git::out(&made, &["rev-parse", "HEAD"]).unwrap();
-            std::fs::rename(made.join(".git"), modules.join(name)).unwrap();
-            std::fs::rename(&made, wt.join(name)).unwrap();
-            let says = format!("gitdir: {}\n", modules.join(name).display());
-            std::fs::write(wt.join(name).join(".git"), says).unwrap();
-            let entry = format!("160000,{},{name}", head.trim());
-            git::out(&wt, &["update-index", "--add", "--cacheinfo", &entry]).unwrap();
-        }
-        git::out(&wt, &["commit", "-q", "-m", "with submodules"]).unwrap();
-        let base = git::out(&wt, &["rev-parse", "HEAD"]).unwrap();
-        remember(&wt, base.trim()).unwrap();
-        note_submodules(&wt);
-        assert_eq!(beside(&wt).unwrap(), Vec::<String>::new());
-
-        std::fs::write(wt.join("lib/a.txt"), "changed\n").unwrap();
-        assert_eq!(beside(&wt).unwrap(), ["lib"]);
-        let mut c = git::committing(&wt);
-        c.env("GIT_DIR", modules.join("own"))
-            .env_remove("GIT_COMMON_DIR")
-            .env("GIT_WORK_TREE", wt.join("own"))
-            .args(["commit", "-q", "--allow-empty", "-m", "of its own"]);
-        git::run(c).unwrap();
-        assert_eq!(beside(&wt).unwrap(), ["lib", "own"]);
-        std::fs::write(wt.join("tool/.git"), "gitdir: ../g\n").unwrap();
-        assert_eq!(beside(&wt).unwrap(), ["lib", "own", "tool"]);
-        std::fs::remove_dir_all(wt.join("tool")).unwrap();
-        assert_eq!(beside(&wt).unwrap(), ["lib", "own"]);
     }
 
     #[test]
