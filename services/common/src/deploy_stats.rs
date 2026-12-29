@@ -310,16 +310,519 @@ fn resolve_expression(raw: &str, run: &Value) -> Option<String> {
     }
 }
 
-/// A job from GitHub's list of a run's jobs matches a workflow job by its
+/// Whether a job GitHub lists (`ran`) is the workflow's job `def`, by its
 /// name (a matrix job is "name (value)").
+fn is_job(def: &JobDef, ran: &str) -> bool {
+    ran == def.name
+        || ran == def.key
+        || ran.starts_with(&format!("{} (", def.name))
+        || ran.starts_with(&format!("{} / ", def.name))
+}
+
+/// The job of a run that is the workflow's job `def`.
 fn job_ran<'a>(def: &JobDef, ran: &'a [Value]) -> Option<&'a Value> {
-    ran.iter().find(|j| {
-        let n = j["name"].as_str().unwrap_or("");
-        n == def.name
-            || n == def.key
-            || n.starts_with(&format!("{} (", def.name))
-            || n.starts_with(&format!("{} / ", def.name))
-    })
+    ran.iter()
+        .find(|j| is_job(def, j["name"].as_str().unwrap_or("")))
+}
+
+/// Where running a run's failed jobs again could deploy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    /// Every job that would run is known to stay out of production.
+    NotProduction,
+    /// This job deploys to production.
+    Production(String),
+    /// Where this job deploys can't be told.
+    Unknown(String),
+}
+
+/// Where a name says a deploy goes. A name that holds production beside
+/// another environment ("Deploy staging and production") is production.
+pub fn strictest_env(name: &str) -> Option<Env> {
+    let w = words(name);
+    let production = w.iter().enumerate().any(|(i, x)| {
+        matches!(x.as_str(), "prod" | "production" | "prd" | "live")
+            && !(i > 0 && w[i - 1] == "pre")
+    });
+    if production {
+        Some(Env::Production)
+    } else {
+        env_of(name)
+    }
+}
+
+/// The strictest of several places: production, then one that isn't known,
+/// then the rest.
+fn strictest(envs: impl IntoIterator<Item = Option<Env>>) -> Option<Env> {
+    let known = |e: &Option<Env>| matches!(e, Some(Env::Staging | Env::Preview));
+    let all: Vec<Option<Env>> = envs.into_iter().collect();
+    all.iter()
+        .find(|e| **e == Some(Env::Production))
+        .or_else(|| all.iter().find(|e| !known(e)))
+        .or(all.first())
+        .copied()
+        .flatten()
+}
+
+/// Where an `environment:` goes. In an expression every value it can take
+/// must be a quoted word: `a && 'staging' || 'preview'` says where it goes,
+/// `inputs.where || 'staging'` and `staging-${{ github.ref }}` don't.
+fn written_env(raw: &str) -> Option<Env> {
+    if !raw.contains("${{") {
+        return strictest_env(raw);
+    }
+    let inside = raw
+        .trim()
+        .strip_prefix("${{")
+        .and_then(|r| r.strip_suffix("}}"))
+        .filter(|r| !r.contains("${{"))?;
+    let picks: Vec<&str> = inside.split("||").collect();
+    let last = picks.len() - 1;
+    strictest(picks.iter().enumerate().map(|(i, pick)| {
+        let mut parts = pick.rsplit("&&");
+        let value = parts.next().unwrap_or("").trim();
+        // With its condition not met, the last pick has no value.
+        let settles = i < last || parts.next().is_none();
+        let word = value.strip_prefix('\'')?.strip_suffix('\'')?;
+        let env = strictest_env(word).filter(|_| !word.contains('\''))?;
+        (settles || env == Env::Production).then_some(env)
+    }))
+}
+
+/// Words beside an environment's name that only say which one it is
+/// ("staging-eu", "stg-us-east-1").
+const REGIONS: &[&str] = &[
+    "env",
+    "environment",
+    "eu",
+    "us",
+    "uk",
+    "ca",
+    "ap",
+    "sa",
+    "me",
+    "af",
+    "au",
+    "asia",
+    "europe",
+    "emea",
+    "apac",
+    "east",
+    "west",
+    "north",
+    "south",
+    "central",
+    "northeast",
+    "northwest",
+    "southeast",
+    "southwest",
+];
+
+/// Whether a name counts a pipeline's stages ("stage-2") and names no place.
+fn numbered_stage(name: &str) -> bool {
+    words(name)
+        .windows(2)
+        .any(|w| w[0] == "stage" && w[1].chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Where a workflow's name or file name says it goes.
+fn workflow_place(name: &str) -> Option<Env> {
+    strictest_env(name).filter(|e| *e == Env::Production || !numbered_stage(name))
+}
+
+/// Where a job goes by a name of its own that puts it outside production:
+/// one that says it deploys there ("deploy-staging"), or that is nothing but
+/// the place ("staging-eu"). "promote-staging" may promote what staging
+/// holds, so it says nothing.
+fn named_place(name: &str) -> Option<Env> {
+    if numbered_stage(name) {
+        return None;
+    }
+    let only_the_place = || {
+        words(name).iter().all(|w| {
+            let bare = w.trim_end_matches(|c: char| c.is_ascii_digit());
+            bare.is_empty() || env_of(w).is_some() || w == "pre" || REGIONS.contains(&bare)
+        })
+    };
+    strictest_env(name)
+        .filter(|e| matches!(e, Env::Staging | Env::Preview))
+        .filter(|_| says_deploy(name) || only_the_place())
+}
+
+/// The workflow file in this repository each job runs instead of steps of
+/// its own (`uses:`), as its path; empty for one of another repository.
+fn called_files(yaml: &str) -> HashMap<String, String> {
+    let doc: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap_or_default();
+    let jobs = doc.get("jobs").and_then(|j| j.as_mapping());
+    jobs.into_iter()
+        .flatten()
+        .filter_map(|(k, v)| {
+            let path = v.get("uses")?.as_str().unwrap_or("").strip_prefix("./");
+            Some((k.as_str()?.to_string(), path.unwrap_or("").to_string()))
+        })
+        .collect()
+}
+
+/// The `name:` a workflow file gives itself.
+fn workflow_name(yaml: &str) -> Option<String> {
+    let doc: serde_yaml::Value = serde_yaml::from_str(yaml).ok()?;
+    Some(doc.get("name")?.as_str()?.to_string())
+}
+
+/// The workflow files of this repository that a workflow file's jobs run:
+/// what [`rerun_reach`] needs beside the file itself, each file's own too.
+pub fn calls(yaml: &str) -> Vec<String> {
+    let mut out: Vec<String> = called_files(yaml).into_values().collect();
+    out.retain(|p| !p.is_empty());
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// How deep called workflows are followed; GitHub allows no more.
+const CALLS_DEEP: usize = 10;
+
+/// One job that runs steps: a job of the workflow file, or one of a workflow
+/// it calls.
+#[derive(Debug, Clone, Default)]
+struct InnerJob {
+    /// Its display name and key, and those of the jobs that call it.
+    own: Vec<String>,
+    callers: Vec<String>,
+    environment: String,
+    /// It says it deploys, or its file has no other job and neither has a
+    /// file that calls it.
+    speaks: bool,
+    /// The workflow it stands for can't be read.
+    unread: bool,
+}
+
+/// The jobs that run when `def` does.
+fn steps_of(
+    def: &JobDef,
+    only: bool,
+    called: &HashMap<String, String>,
+    files: &HashMap<String, String>,
+    callers: &[String],
+) -> Vec<InnerJob> {
+    let own = vec![def.name.clone(), def.key.clone()];
+    let step = InnerJob {
+        speaks: only || own.iter().any(|n| says_deploy(n)),
+        own,
+        callers: callers.to_vec(),
+        environment: def.environment.clone(),
+        unread: false,
+    };
+    let Some(path) = called.get(&def.key) else {
+        return vec![step];
+    };
+    // A called file that names production goes there, whatever its jobs say.
+    let title = files.get(path).and_then(|y| workflow_name(y));
+    let says = [Some(path.clone()), title];
+    let live = |n: &String| strictest_env(n) == Some(Env::Production);
+    if says.iter().flatten().any(live) {
+        return vec![InnerJob {
+            callers: says.into_iter().flatten().collect(),
+            ..step
+        }];
+    }
+    let inner = files
+        .get(path)
+        .filter(|_| callers.len() < 2 * CALLS_DEEP)
+        .and_then(|y| Some((y, parse_workflow(y).filter(|j| !j.is_empty())?)));
+    let Some((yaml, jobs)) = inner else {
+        return vec![InnerJob {
+            unread: true,
+            ..step
+        }];
+    };
+    let callers = [callers, &step.own].concat();
+    let deeper = called_files(yaml);
+    let alone = jobs.len() == 1 && step.speaks;
+    jobs.iter()
+        .flat_map(|d| steps_of(d, alone, &deeper, files, &callers))
+        .collect()
+}
+
+/// Where the workflow a job is in says it goes.
+#[derive(Clone, Copy)]
+struct Place {
+    env: Option<Env>,
+    /// A person's setting says it, which holds for every job.
+    set: bool,
+}
+
+/// Where one job goes.
+#[derive(Clone, Copy, Default)]
+struct Goes {
+    /// `None` when that isn't known: a job that says nothing of it may
+    /// release, promote or publish.
+    env: Option<Env>,
+    /// Only the name of its workflow, or of the job that calls it, says so.
+    by_name: bool,
+    /// It has a place that can't be read.
+    hidden: bool,
+}
+
+fn step_env(step: &InnerJob, place: Place) -> Goes {
+    let to = |env| Goes {
+        env,
+        ..Goes::default()
+    };
+    let hidden = Goes {
+        hidden: true,
+        ..Goes::default()
+    };
+    if step.unread {
+        return hidden;
+    }
+    let mut names = step.own.iter().chain(&step.callers);
+    if names.any(|n| strictest_env(n) == Some(Env::Production)) {
+        return to(Some(Env::Production));
+    }
+    if !step.environment.is_empty() {
+        return written_env(&step.environment).map_or(hidden, |e| to(Some(e)));
+    }
+    if place.env == Some(Env::Production) {
+        return to(place.env);
+    }
+    // A name filled in when it runs can name any place.
+    if step
+        .own
+        .iter()
+        .chain(&step.callers)
+        .any(|n| n.contains("${{"))
+    {
+        return to(place.env.filter(|_| place.set));
+    }
+    if let Some(e) = step.own.iter().find_map(|n| named_place(n)) {
+        return to(Some(e));
+    }
+    if place.set {
+        return to(place.env);
+    }
+    let caller = step.callers.iter().rev().find_map(|n| named_place(n));
+    match caller.or(place.env).filter(|_| step.speaks) {
+        Some(e) => Goes {
+            by_name: true,
+            ..to(Some(e))
+        },
+        None => to(None),
+    }
+}
+
+/// Each job of a workflow file with the jobs it waits on.
+fn waits_on(yaml: &str) -> HashMap<String, Vec<String>> {
+    let doc: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap_or_default();
+    let jobs = doc.get("jobs").and_then(|j| j.as_mapping());
+    jobs.into_iter()
+        .flatten()
+        .filter_map(|(k, v)| {
+            let needs = match v.get("needs") {
+                Some(serde_yaml::Value::Sequence(l)) => l
+                    .iter()
+                    .filter_map(|n| n.as_str().map(str::to_string))
+                    .collect(),
+                Some(n) => n.as_str().map(str::to_string).into_iter().collect(),
+                None => Vec::new(),
+            };
+            Some((k.as_str()?.to_string(), needs))
+        })
+        .collect()
+}
+
+/// Where a run's failed jobs, run again, could deploy, and where the failed
+/// ones themselves do (`None`: at least one of them isn't known). GitHub
+/// runs the jobs that wait on a failed one too, also those that ran the
+/// first time, so a staging job run again can go on to production: every
+/// job of the workflow file (`yaml`) that would run is looked at, and one
+/// that doesn't say where it goes is not known to be harmless.
+///
+/// A job that calls another workflow goes wherever that one's jobs go
+/// (`files`: the called files by path; one that isn't there can't be read),
+/// and a production in any name GitHub lists for it counts, whatever its own
+/// name says. The workflow's name or file name speaks for a job that doesn't
+/// say where it goes only when that job says it deploys or is the file's
+/// only one, every other job that would run says where it goes, and no job
+/// of the file names production or hides its place; a name that says
+/// production always counts.
+///
+/// `ran`: GitHub's jobs of the run; empty for a workflow that would start
+/// from the beginning. `setting`: the repository's deploy workflows.
+pub fn rerun_reach(
+    run: &Value,
+    yaml: &str,
+    ran: &[Value],
+    files: &HashMap<String, String>,
+    setting: &HashMap<String, String>,
+) -> (Option<Env>, Reach) {
+    let unknown = |what: &str| (None, Reach::Unknown(what.to_string()));
+    let Some(jobs) = parse_workflow(yaml).filter(|j| !j.is_empty()) else {
+        return unknown("its workflow file");
+    };
+    let path = run["path"].as_str().unwrap_or("");
+    let file = path.split('@').next().unwrap_or("");
+    let file = file.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    let set = setting.get(&file).filter(|e| !e.is_empty());
+    let place = Place {
+        env: match set {
+            Some(e) => strictest_env(e),
+            None => {
+                let said = [run["name"].as_str().unwrap_or(""), &file].map(workflow_place);
+                let production = said.contains(&Some(Env::Production));
+                production
+                    .then_some(Env::Production)
+                    .or(said.into_iter().flatten().next())
+            }
+        },
+        set: set.is_some(),
+    };
+    let name = |j: &Value| j["name"].as_str().unwrap_or("").to_string();
+    let ended = |j: &Value| j["conclusion"].as_str().unwrap_or("").to_string();
+    // A job of the run the file doesn't show: nothing is known of it.
+    if let Some(j) = ran
+        .iter()
+        .find(|j| ended(j) != "success" && !jobs.iter().any(|d| is_job(d, &name(j))))
+    {
+        return unknown(&name(j));
+    }
+    let conclusions = |def: &JobDef| -> Vec<String> {
+        let of_def = ran.iter().filter(|j| is_job(def, &name(j)));
+        of_def.map(ended).collect()
+    };
+    let mut again: Vec<&str> = jobs
+        .iter()
+        .filter(|d| {
+            let c = conclusions(d);
+            c.is_empty() || c.iter().any(|c| c != "success")
+        })
+        .map(|d| d.key.as_str())
+        .collect();
+    let waits = waits_on(yaml);
+    let mut more = true;
+    while more {
+        more = false;
+        for def in &jobs {
+            let waits_on_one = waits
+                .get(&def.key)
+                .is_some_and(|n| n.iter().any(|n| again.contains(&n.as_str())));
+            if waits_on_one && !again.contains(&def.key.as_str()) {
+                again.push(&def.key);
+                more = true;
+            }
+        }
+    }
+    let failed_first = |def: &JobDef| {
+        let c = conclusions(def);
+        c.iter().any(|c| outcome(c) == Some("failed"))
+    };
+    // Each job of the file with where the ones it stands for go.
+    let called = called_files(yaml);
+    let goes: Vec<(&JobDef, Vec<Goes>)> = jobs
+        .iter()
+        .map(|def| {
+            let listed = |j: &Value| {
+                is_job(def, &name(j)) && strictest_env(&name(j)) == Some(Env::Production)
+            };
+            if ran.iter().any(listed) {
+                let env = Some(Env::Production);
+                let there = Goes {
+                    env,
+                    ..Goes::default()
+                };
+                return (def, vec![there]);
+            }
+            let steps = steps_of(def, jobs.len() == 1, &called, files, &[]);
+            (def, steps.iter().map(|s| step_env(s, place)).collect())
+        })
+        .collect();
+    let runs_again = |def: &JobDef| again.contains(&def.key.as_str());
+    // The workflow's name may leave a job out: it speaks for none while one
+    // that would run doesn't say where it goes, or any of the file names
+    // production or hides its place.
+    let silent = goes.iter().any(|(def, steps)| {
+        steps.iter().any(|g| {
+            g.hidden || g.env == Some(Env::Production) || (g.env.is_none() && runs_again(def))
+        })
+    });
+    let mut own: Vec<Option<Env>> = Vec::new();
+    let mut all: Vec<Option<Env>> = Vec::new();
+    let mut production = None;
+    // The job that isn't known, before one the name can't speak for then.
+    let (mut hidden, mut unsaid) = (None, None);
+    for (def, steps) in goes.iter().filter(|(d, _)| runs_again(d)) {
+        let env = strictest(
+            steps
+                .iter()
+                .map(|g| g.env.filter(|_| !(g.by_name && silent))),
+        );
+        all.push(env);
+        if failed_first(def) {
+            own.push(env);
+        }
+        match env {
+            Some(Env::Staging | Env::Preview) => {}
+            Some(Env::Production) => production = production.or(Some(&def.name)),
+            Some(Env::Other) | None if steps.iter().any(|g| g.env.is_none()) => {
+                hidden = hidden.or(Some(&def.name))
+            }
+            Some(Env::Other) | None => unsaid = unsaid.or(Some(&def.name)),
+        }
+    }
+    let reach = match (production, hidden.or(unsaid)) {
+        (Some(job), _) => Reach::Production(job.clone()),
+        (None, Some(job)) => Reach::Unknown(job.clone()),
+        (None, None) => Reach::NotProduction,
+    };
+    // Which job failed isn't known: any of them may have.
+    let own = if own.is_empty() { all } else { own };
+    (strictest(own), reach)
+}
+
+/// Whether a workflow file starts when another finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Starts {
+    No,
+    /// It does; its own name (empty when it has none).
+    Yes(String),
+    /// The file can't be read, so it may.
+    Unread,
+}
+
+/// Whether a workflow file starts when workflow `name` finishes
+/// (`on: workflow_run`).
+pub fn started_by(yaml: &str, name: &str) -> Starts {
+    let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(yaml) else {
+        return Starts::Unread;
+    };
+    let Some(on) = doc
+        .get("on")
+        .or_else(|| doc.get(serde_yaml::Value::Bool(true)))
+    else {
+        return Starts::Unread;
+    };
+    let on_run = match on {
+        serde_yaml::Value::Mapping(_) => match on.get("workflow_run") {
+            Some(w) => w,
+            None => return Starts::No,
+        },
+        _ => return Starts::No,
+    };
+    let names: Option<Vec<&str>> = match on_run.get("workflows") {
+        Some(serde_yaml::Value::Sequence(l)) => l.iter().map(|n| n.as_str()).collect(),
+        Some(v) => v.as_str().map(|n| vec![n]),
+        None => None,
+    };
+    let Some(names) = names else {
+        return Starts::Unread;
+    };
+    // A pattern may name it too.
+    if names.iter().any(|n| *n == name || n.contains('*')) {
+        let own = doc.get("name").and_then(|n| n.as_str());
+        Starts::Yes(own.unwrap_or("").to_string())
+    } else {
+        Starts::No
+    }
 }
 
 fn outcome(conclusion: &str) -> Option<&'static str> {
@@ -1446,6 +1949,332 @@ jobs:
             assert!(l.detail.contains("since 2026-11-06T21:26:48Z"));
             assert_eq!(loop_of("recording", "x", "", 0, None).state, State::Ok);
             assert_eq!(loop_of("", "", "", 0, None).state, State::Idle);
+        }
+    }
+
+    const STAGING_THEN: &str = "name: Deploy\non: push\njobs:\n  build:\n    steps: []\n  staging:\n    needs: build\n    environment: staging\n    steps: []\n";
+
+    #[test]
+    fn a_failed_job_run_again_can_go_on_to_production() {
+        let run =
+            json!({"name": "Deploy", "path": ".github/workflows/deploy.yml", "event": "push"});
+        let ran = |after: &str| {
+            let mut v = vec![
+                json!({"name": "build", "conclusion": "success"}),
+                json!({"name": "staging", "conclusion": "failure"}),
+            ];
+            if !after.is_empty() {
+                v.push(json!({"name": after, "conclusion": "skipped"}));
+            }
+            v
+        };
+        let (none, no_files) = (HashMap::new(), HashMap::new());
+        let reach = |yaml: &str, ran: &[Value]| rerun_reach(&run, yaml, ran, &no_files, &none);
+        assert_eq!(
+            reach(STAGING_THEN, &ran("")),
+            (Some(Env::Staging), Reach::NotProduction)
+        );
+        // The job after it, by its environment, its name, or a choice.
+        for next in [
+            "  live-site:\n    needs: staging\n    environment: production\n    steps: []\n",
+            "  prod:\n    needs: staging\n    steps: []\n",
+            "  pick:\n    needs: staging\n    environment: ${{ inputs.live && 'production' || 'staging' }}\n    steps: []\n",
+        ] {
+            let (own, r) = reach(&format!("{STAGING_THEN}{next}"), &ran(""));
+            assert_eq!(own, Some(Env::Staging));
+            assert!(matches!(r, Reach::Production(_)), "{next}: {r:?}");
+        }
+        // A deploy that doesn't say where, a file it can't see into.
+        for next in [
+            "  deploy-it:\n    needs: staging\n    steps: []\n",
+            "  rest:\n    needs: staging\n    uses: ./.github/workflows/rest.yml\n",
+        ] {
+            let (_, r) = reach(&format!("{STAGING_THEN}{next}"), &ran(""));
+            assert!(matches!(r, Reach::Unknown(_)), "{next}: {r:?}");
+        }
+        // A job that says nothing of where it goes is not known to be
+        // harmless, also one that ran the first time and would run again.
+        for (next, ended) in [("promote", "skipped"), ("release", "success")] {
+            let yaml = format!("{STAGING_THEN}  {next}:\n    needs: [staging]\n    steps: []\n");
+            let mut jobs = ran("");
+            jobs.push(json!({"name": next, "conclusion": ended}));
+            assert_eq!(
+                reach(&yaml, &jobs),
+                (Some(Env::Staging), Reach::Unknown(next.into()))
+            );
+        }
+        // Two failed jobs: the one that isn't known decides.
+        let two = format!("{STAGING_THEN}  other:\n    steps: []\n");
+        let mut jobs = ran("");
+        jobs.insert(0, json!({"name": "other", "conclusion": "failure"}));
+        assert_eq!(reach(&two, &jobs).0, None);
+        // One the file doesn't show.
+        jobs[0]["name"] = json!("elsewhere");
+        assert_eq!(reach(&two, &jobs).1, Reach::Unknown("elsewhere".into()));
+        // The failed job itself, with nothing that says where it goes.
+        let bare = "name: Ship\njobs:\n  ship:\n    steps: []\n";
+        let shipped = [json!({"name": "ship", "conclusion": "failure"})];
+        let (own, r) = rerun_reach(&json!({"name": "Ship"}), bare, &shipped, &no_files, &none);
+        assert_eq!(own, None);
+        assert!(matches!(r, Reach::Unknown(_)));
+        // The workflow's name says it only while no other job is unsaid; a
+        // name that says production always counts.
+        let named = |name: &str, yaml: &str| {
+            rerun_reach(&json!({"name": name}), yaml, &shipped, &no_files, &none)
+        };
+        assert_eq!(
+            named("Ship to staging", bare),
+            (Some(Env::Staging), Reach::NotProduction)
+        );
+        let beside = format!("{bare}  pack:\n    steps: []\n");
+        let (own, r) = named("Ship to staging", &beside);
+        assert_eq!(own, None);
+        assert!(matches!(r, Reach::Unknown(_)), "{r:?}");
+        assert_eq!(
+            named("Ship to production", &beside).0,
+            Some(Env::Production)
+        );
+        // The repository's own setting says it.
+        let set = parse_deploy_workflows("ship.yml=staging");
+        let at = json!({"name": "Ship", "path": ".github/workflows/ship.yml"});
+        assert_eq!(
+            rerun_reach(&at, bare, &shipped, &no_files, &set),
+            (Some(Env::Staging), Reach::NotProduction)
+        );
+        assert!(matches!(reach("not: [yaml", &[]).1, Reach::Unknown(_)));
+    }
+
+    const CALLS: &str = "name: Deploy\non: push\njobs:\n  deploy-staging:\n    uses: ./.github/workflows/release.yml\n";
+    const RELEASE: &str = ".github/workflows/release.yml";
+
+    /// GitHub's jobs of a run, each with how it ended.
+    fn listed(jobs: &[(&str, &str)]) -> Vec<Value> {
+        jobs.iter()
+            .map(|(n, c)| json!({"name": n, "conclusion": c}))
+            .collect()
+    }
+
+    /// Where a run of `yaml` goes, its workflow of this name in this file.
+    fn goes(
+        (name, file): (&str, &str),
+        yaml: &str,
+        jobs: &[(&str, &str)],
+        called: &[(&str, &str)],
+    ) -> (Option<Env>, Reach) {
+        let run = json!({"name": name, "path": format!(".github/workflows/{file}")});
+        let files = called
+            .iter()
+            .map(|(p, y)| (p.to_string(), y.to_string()))
+            .collect();
+        rerun_reach(&run, yaml, &listed(jobs), &files, &HashMap::new())
+    }
+
+    const SAFE: (Option<Env>, Reach) = (Some(Env::Staging), Reach::NotProduction);
+
+    #[test]
+    fn a_production_among_the_listed_names_wins() {
+        let inner =
+            "on: workflow_call\njobs:\n  staging:\n    environment: staging\n    steps: []\n";
+        let at = ("Deploy", "deploy.yml");
+        let one = ("deploy-staging / staging", "failure");
+        assert_eq!(goes(at, CALLS, &[one], &[(RELEASE, inner)]), SAFE);
+        // The file as it was read doesn't show the second one.
+        let two = [one, ("deploy-staging / production", "skipped")];
+        let (own, reach) = goes(at, CALLS, &two, &[(RELEASE, inner)]);
+        assert_eq!(own, Some(Env::Production));
+        assert_eq!(reach, Reach::Production("deploy-staging".into()));
+        // The same of a job that runs once for each place.
+        let each =
+            "jobs:\n  staging:\n    strategy:\n      matrix:\n        to: [a, b]\n    steps: []\n";
+        let ran = [
+            ("staging (a)", "failure"),
+            ("staging (production)", "cancelled"),
+        ];
+        assert!(matches!(goes(at, each, &ran, &[]).1, Reach::Production(_)));
+    }
+
+    #[test]
+    fn a_job_that_calls_a_workflow_goes_where_its_jobs_go() {
+        let at = ("Deploy", "deploy.yml");
+        let job = |key: &str, more: &str| format!("  {key}:\n{more}    steps: []\n");
+        let file = |jobs: &[String]| format!("on: workflow_call\njobs:\n{}", jobs.concat());
+        // Nothing is listed of the second job.
+        let ran = [("deploy-staging / staging", "failure")];
+        let staging = job("staging", "    environment: staging\n");
+        let live = job("ship", "    needs: staging\n    environment: production\n");
+        let both = file(&[staging.clone(), live.clone()]);
+        let r = goes(at, CALLS, &ran, &[(RELEASE, &both)]);
+        assert_eq!(r.1, Reach::Production("deploy-staging".into()));
+        // One that says nothing, a file that can't be read, one that isn't
+        // there, and one of another repository.
+        let plain = file(&[staging.clone(), job("ship", "")]);
+        let away = CALLS.replace("./.github", "fernway/flows/.github");
+        for (yaml, called) in [
+            (CALLS, vec![(RELEASE, plain.as_str())]),
+            (CALLS, vec![(RELEASE, "jobs: [")]),
+            (CALLS, vec![]),
+            (away.as_str(), vec![(RELEASE, staging.as_str())]),
+        ] {
+            let r = goes(at, yaml, &ran, &called);
+            let not_known = (None, Reach::Unknown("deploy-staging".into()));
+            assert_eq!(r, not_known, "{yaml} {called:?}");
+        }
+        // The caller's name speaks for the only job of the file it calls.
+        let run = file(&[job("run", "")]);
+        assert_eq!(goes(at, CALLS, &ran, &[(RELEASE, &run)]), SAFE);
+        // A called file that calls on, and one that calls itself.
+        let on = "jobs:\n  go:\n    uses: ./.github/workflows/last.yml\n";
+        let last = file(&[staging, live]);
+        let called = [(RELEASE, on), (".github/workflows/last.yml", last.as_str())];
+        let r = goes(at, CALLS, &ran, &called);
+        assert!(matches!(r.1, Reach::Production(_)), "{r:?}");
+        let r = goes(at, CALLS, &ran, &[(RELEASE, CALLS)]);
+        assert!(matches!(r.1, Reach::Unknown(_)), "{r:?}");
+        // One whose file or own name says production.
+        let named = format!("name: Production release\n{run}");
+        let far = CALLS.replace("release.yml", "deploy-production.yml");
+        let far_file = ".github/workflows/deploy-production.yml";
+        for (yaml, called) in [
+            (CALLS, [(RELEASE, named.as_str())]),
+            (far.as_str(), [(far_file, run.as_str())]),
+        ] {
+            let r = goes(at, yaml, &ran, &called);
+            assert_eq!(r.1, Reach::Production("deploy-staging".into()), "{yaml}");
+        }
+        assert_eq!(calls(CALLS), [RELEASE]);
+        assert!(calls(&away).is_empty());
+    }
+
+    #[test]
+    fn a_name_is_a_place_only_when_it_deploys_or_says_nothing_else() {
+        for n in [
+            "staging",
+            "staging-eu",
+            "stg-us-east-1",
+            "Deploy to staging",
+            "preview",
+            "pr-12",
+        ] {
+            assert!(named_place(n).is_some(), "{n}");
+        }
+        for n in [
+            "promote-staging",
+            "staging-release",
+            "publish preview",
+            "production",
+            "deploy",
+            "eu",
+        ] {
+            assert!(named_place(n).is_none(), "{n}");
+        }
+        // A pipeline's second stage is no place.
+        for n in ["stage", "stage-eu", "staging-2"] {
+            assert!(named_place(n).is_some(), "{n}");
+        }
+        for n in ["stage-2", "stage 1", "Deploy stage 2"] {
+            assert!(named_place(n).is_none(), "{n}");
+        }
+        let ship = "jobs:\n  deploy:\n    steps: []\n";
+        let failed = [("deploy", "failure")];
+        assert_eq!(goes(("Stage 2", "ship.yml"), ship, &failed, &[]).0, None);
+        let yaml = "jobs:\n  staging:\n    steps: []\n  promote-staging:\n    needs: staging\n    steps: []\n";
+        let ran = [("staging", "failure"), ("promote-staging", "skipped")];
+        assert_eq!(
+            goes(("Deploy", "deploy.yml"), yaml, &ran, &[]),
+            (Some(Env::Staging), Reach::Unknown("promote-staging".into()))
+        );
+    }
+
+    #[test]
+    fn a_workflows_name_speaks_only_for_a_job_that_deploys_with_nothing_unsaid() {
+        let at = ("Deploy staging", "deploy-staging.yml");
+        let (built, failed) = (("build", "success"), ("deploy", "failure"));
+        let job = |key: &str, more: &str| format!("  {key}:\n{more}    steps: []\n");
+        let of = |jobs: &[String]| format!("jobs:\n{}", jobs.concat());
+        let (build, deploy) = (job("build", ""), job("deploy", "    needs: build\n"));
+        let two = of(&[build.clone(), deploy.clone()]);
+        assert_eq!(goes(at, &two, &[built, failed], &[]), SAFE);
+        // The file's name does as well as the workflow's.
+        let file_only = ("Ship it", "deploy-staging.yml");
+        assert_eq!(goes(file_only, &two, &[built, failed], &[]), SAFE);
+        let live = ("Deploy staging", "deploy-production.yml");
+        assert_eq!(
+            goes(live, &two, &[built, failed], &[]),
+            (Some(Env::Production), Reach::Production("deploy".into()))
+        );
+        // A job that failed and says nothing: that it failed isn't enough.
+        let ran = [("build", "failure"), ("deploy", "skipped")];
+        let not_build = (None, Reach::Unknown("build".into()));
+        assert_eq!(goes(at, &two, &ran, &[]), not_build);
+        // Another that runs again and says nothing.
+        let after = of(&[
+            build.clone(),
+            deploy.clone(),
+            job("notify", "    needs: deploy\n"),
+        ]);
+        let ran = [built, failed, ("notify", "success")];
+        let not_notify = (None, Reach::Unknown("notify".into()));
+        assert_eq!(goes(at, &after, &ran, &[]), not_notify);
+        // One that doesn't run again, but names production or hides a place.
+        for (key, more) in [
+            ("smoke-production", ""),
+            ("smoke", "    environment: production\n"),
+            ("smoke", "    environment: ${{ inputs.where }}\n"),
+            (
+                "smoke",
+                "    uses: fernway/flows/.github/workflows/smoke.yml@v1\n",
+            ),
+        ] {
+            let beside = of(&[build.clone(), deploy.clone(), job(key, more)]);
+            let r = goes(at, &beside, &[built, failed, (key, "success")], &[]);
+            assert_eq!(r, (None, Reach::Unknown("deploy".into())), "{key} {more}");
+        }
+    }
+
+    #[test]
+    fn a_workflow_started_by_another_is_found() {
+        let yaml = "name: Live\non:\n  workflow_run:\n    workflows: [Deploy]\n    types: [completed]\njobs: {}\n";
+        assert_eq!(started_by(yaml, "Deploy"), Starts::Yes("Live".into()));
+        assert_eq!(started_by(yaml, "Checks"), Starts::No);
+        assert_eq!(started_by(STAGING_THEN, "Deploy"), Starts::No);
+        // A file that can't be read may start.
+        for bad in [
+            "on: [push\n",
+            "",
+            "on:\n  workflow_run:\n    types: [completed]\n",
+        ] {
+            assert_eq!(started_by(bad, "Deploy"), Starts::Unread, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_place_is_known_only_when_every_part_says_it() {
+        for (name, env) in [
+            ("Deploy staging and production", Some(Env::Production)),
+            ("staging", Some(Env::Staging)),
+            ("pre-production", Some(Env::Staging)),
+            ("pre-prod and prod", Some(Env::Production)),
+            ("promote", None),
+        ] {
+            assert_eq!(strictest_env(name), env, "{name}");
+        }
+        for (raw, env) in [
+            ("staging", Some(Env::Staging)),
+            (
+                "${{ github.event_name == 'push' && 'staging' || 'preview' }}",
+                Some(Env::Staging),
+            ),
+            (
+                "${{ inputs.live && 'production' || 'staging' }}",
+                Some(Env::Production),
+            ),
+            ("${{ inputs.where || 'staging' }}", None),
+            ("${{ inputs.live && inputs.where || 'staging' }}", None),
+            ("${{ inputs.live && 'staging' }}", None),
+            ("${{ inputs.live && 'blue' || 'staging' }}", None),
+            ("staging-${{ github.ref_name }}", None),
+        ] {
+            assert_eq!(written_env(raw), env, "{raw}");
         }
     }
 }

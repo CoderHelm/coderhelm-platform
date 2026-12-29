@@ -1573,6 +1573,7 @@ mod cross_repo;
 pub mod customer_guard;
 pub mod dead_base;
 pub mod dep_fix;
+pub(crate) mod deploy_failure;
 /// The repository's deploy label, read for the preview of CoderHelm's own
 /// pull request and the auto-merge gate (`common::deploy_label`).
 pub mod deploy_label;
