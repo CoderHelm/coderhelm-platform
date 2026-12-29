@@ -50,7 +50,7 @@ fn ticket_list() -> Value {
 
 /// A machine with CoderHelm's clone of the shop, so nothing is fetched, and
 /// a ticket that starts from its commit.
-fn with_tickets(name: &str, clone_from: &str) -> (Machine, Seen) {
+pub(super) fn with_tickets(name: &str, clone_from: &str) -> (Machine, Seen) {
     with_list(name, clone_from, ticket_list(), None)
 }
 

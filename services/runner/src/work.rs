@@ -28,6 +28,8 @@ pub enum State {
     Running,
     Done,
     Failed,
+    /// Its round ended before it answered.
+    Stopped,
 }
 
 /// A line under a step.
@@ -96,6 +98,10 @@ pub struct Work {
     /// Calls that add or change one of its steps to do: the subject, or
     /// the step and its new state.
     pending: HashMap<String, Value>,
+    /// The calls that run tests, with the framework a command names.
+    tests: HashMap<String, &'static str>,
+    /// The id of Claude's newest answer.
+    answer: String,
 }
 
 fn scrub(s: &str) -> String {
@@ -227,6 +233,7 @@ fn own_tool(tool: &str, arg: &str) -> (String, String) {
                 String::new(),
             )
         }
+        "ask_coderhelm" => return ("Ask CoderHelm:".into(), question(&arg)),
         "ticket_details" => "Ticket",
         "logs_search" => "Logs",
         "db_query" | "my_db_query" => "Database",
@@ -261,6 +268,21 @@ fn own_tool(tool: &str, arg: &str) -> (String, String) {
         }
     }
     (big(&words(tool)), arg)
+}
+
+/// A question without what only tells CoderHelm which run asks ("For FERN-1
+/// (plan-1a2b): what is...").
+fn question(q: &str) -> String {
+    let rest = q
+        .strip_prefix("For ")
+        .and_then(|r| r.split_once(": "))
+        .filter(|(who, _)| who.len() <= 60 && who.chars().any(|c| c.is_ascii_digit()))
+        .map_or(q, |(_, r)| r);
+    let mut c = rest.trim().chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
 }
 
 /// A tool's answer in JSON as lines a person reads: "status: open". Any
@@ -303,6 +325,36 @@ fn reports(name: &str) -> bool {
         && ["step", "progress", "report"]
             .iter()
             .any(|w| name.contains(w))
+}
+
+fn running(w: &What) -> bool {
+    matches!(
+        w,
+        What::Tool {
+            state: State::Running,
+            ..
+        }
+    )
+}
+
+/// How the tests of a run went, from what they wrote: "2 failed, 41 passed".
+fn tests_went(framework: &str, out: &str) -> Option<String> {
+    // A long output comes with its middle left out: then a sum is wrong.
+    if out.contains("truncated") {
+        return None;
+    }
+    let framework = if framework.is_empty() {
+        "vitest"
+    } else {
+        framework
+    };
+    let (passed, failed, _) = crate::stream::test_counts(framework, out)?;
+    match (passed, failed) {
+        (0, 0) => None,
+        (p, 0) => Some(format!("{p} passed")),
+        (0, f) => Some(format!("{f} failed")),
+        (p, f) => Some(format!("{f} failed, {p} passed")),
+    }
 }
 
 impl Work {
@@ -359,6 +411,28 @@ impl Work {
         }
     }
 
+    /// How many of Claude's own steps go on at once.
+    pub fn at_once(&self) -> usize {
+        self.tools
+            .values()
+            .filter(|n| self.items.get(**n).is_some_and(|i| running(&i.what)))
+            .count()
+    }
+
+    /// Nothing asked for so far goes on any more: it is `to` now.
+    fn settle(&mut self, to: State) {
+        let on: Vec<usize> = self.tools.values().copied().collect();
+        for n in on {
+            if self.items.get(n).is_some_and(|i| running(&i.what)) {
+                self.change(n, |w| {
+                    if let What::Tool { state, .. } = w {
+                        *state = to;
+                    }
+                });
+            }
+        }
+    }
+
     fn now_does(&mut self, s: impl Into<String>, at: &str) {
         self.doing = s.into();
         self.doing_at = at.to_string();
@@ -372,6 +446,10 @@ impl Work {
                 let r = r.trim_start_matches('/');
                 return if r.is_empty() { ".".into() } else { r.into() };
             }
+        }
+        if p.contains("/.coderhelm/work/") {
+            // The run's own copy, wherever this start of Claude stands.
+            return crate::plain::short_path(&p);
         }
         let home = crate::home::user_home();
         match p.strip_prefix(&*home.to_string_lossy()) {
@@ -401,6 +479,7 @@ impl Work {
             ("system", "init") => {
                 self.cwd = v["cwd"].as_str().unwrap_or("").to_string();
                 self.starts += 1;
+                self.settle(State::Stopped);
                 self.now_does("Reading the task", &at);
             }
             ("system", "api_retry") => {
@@ -412,6 +491,13 @@ impl Work {
                 self.add(id, &at, What::Note(State::Done, t));
             }
             ("assistant", _) => {
+                // Claude answers again only once it has every result: what
+                // it asked for in the answer before is over.
+                let answer = v["message"]["id"].as_str().unwrap_or("");
+                if by.is_empty() && !answer.is_empty() && answer != self.answer {
+                    self.settle(State::Done);
+                    self.answer = answer.to_string();
+                }
                 for (n, b) in blocks(&v).iter().enumerate() {
                     match b["type"].as_str() {
                         Some("text") if by.is_empty() => {
@@ -439,6 +525,7 @@ impl Work {
             }
             ("result", _) => {
                 self.doing.clear();
+                self.settle(State::Stopped);
                 if v["is_error"].as_bool() == Some(true) {
                     let t = lines_of(v["result"].as_str().unwrap_or("")).join(" ");
                     let t = if t.trim().is_empty() {
@@ -507,9 +594,22 @@ impl Work {
                 let cmd = lines_of(s("command"));
                 let one = cmd.join(" ");
                 let what = scrub(s("description"));
+                let (class, framework) = crate::stream::classify_command(past_cd(&one));
+                if class == runner_api::progress::CommandClass::Test {
+                    self.tests.insert(id.clone(), framework);
+                }
                 if what.trim().is_empty() {
-                    let one = past_cd(&one).to_string();
-                    ("Run".into(), one.clone(), format!("Running {one}"))
+                    match crate::plain::command(&cmd.join("\n")) {
+                        Some(w) => {
+                            full = one;
+                            ("Run".into(), w.does, w.doing)
+                        }
+                        // What isn't certain stays the command it is.
+                        None => {
+                            let one = past_cd(&one).to_string();
+                            ("Run".into(), one.clone(), format!("Running {one}"))
+                        }
+                    }
                 } else {
                     full = one;
                     ("Run".into(), what.clone(), what)
@@ -615,7 +715,11 @@ impl Work {
                 self.change(n, |w| {
                     if let What::Tool { lines, short, .. } = w {
                         if lines.len() < KIDS {
-                            lines.push(Under::Text(format!("{verb} {on}")));
+                            lines.push(Under::Text(if full.is_empty() {
+                                format!("{verb} {on}")
+                            } else {
+                                on.clone()
+                            }));
                         }
                         let n = short
                             .split(' ')
@@ -716,7 +820,7 @@ impl Work {
             "steps".into(),
             at,
             What::Tool {
-                verb: "Steps".into(),
+                verb: "To do list".into(),
                 on: String::new(),
                 state: State::Done,
                 short: format!("{done} of {} done", lines.len()),
@@ -756,6 +860,10 @@ impl Work {
         let as_is = matches!(&self.items[n].what,
             What::Tool { verb, .. } if verb == "Run" || verb == "Read");
         let text = if as_is { text } else { readable(&text) };
+        let went = self
+            .tests
+            .remove(id)
+            .and_then(|framework| tests_went(framework, &text));
         let mut got = lines_of(
             text.trim()
                 .trim_start_matches("<tool_use_error>")
@@ -779,7 +887,7 @@ impl Work {
                 // What went wrong is what there is to read.
                 *tail = verb == "Run";
                 *short = if *tail {
-                    "failed".into()
+                    went.unwrap_or_else(|| "failed".into())
                 } else {
                     "didn't work".into()
                 };
@@ -807,6 +915,7 @@ impl Work {
                             )
                         };
                     }
+                    "Run" if went.is_some() => *short = went.unwrap_or_default(),
                     "Run" if got.iter().all(|l| l.is_empty()) => *short = "no output".into(),
                     _ => {}
                 }
@@ -986,7 +1095,7 @@ mod tests {
         ]);
         assert_eq!(
             said(&w),
-            ["Read x [1 line] Done", "Steps  [1 of 2 done] Done"]
+            ["Read x [1 line] Done", "To do list  [1 of 2 done] Done"]
         );
         // The same list told one task at a time.
         let w = work(&[
@@ -998,7 +1107,7 @@ mod tests {
                 json!({"taskId": "7", "status": "completed"}),
             ),
         ]);
-        assert_eq!(said(&w), ["Steps  [1 of 1 done] Done"]);
+        assert_eq!(said(&w), ["To do list  [1 of 1 done] Done"]);
     }
 
     #[test]
@@ -1027,6 +1136,67 @@ mod tests {
             answer("1", "key ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5", false),
         ]);
         assert!(!format!("{:?}", w.items).contains("ghp_aB3"));
+    }
+
+    #[test]
+    fn a_command_without_words_of_its_own_gets_them_where_it_is_certain() {
+        let w = work(&[
+            call("1", "Bash", json!({"command": "sed -n 10,20p src/cart.ts"})),
+            answer("1", "x", false),
+            call("2", "Bash", json!({"command": "check 99"})),
+            answer("2", "x", false),
+            call("3", "Bash", json!({"command": "npm test -- cart"})),
+            answer("3", " RUN  cart\n Tests  2 failed | 41 passed (43)", true),
+            call("4", "Bash", json!({"command": "npx vitest run"})),
+            answer("4", " Tests  43 passed (43)", false),
+            call(
+                "5",
+                "mcp__coderhelm__ask_coderhelm",
+                json!({"question": "For FERN-12 (plan-1a2b): which list is right?"}),
+            ),
+        ]);
+        assert_eq!(
+            said(&w),
+            [
+                "Run Read src/cart.ts, lines 10 to 20 [] Done",
+                "Run check 99 [] Done",
+                "Run Run the tests [2 failed, 41 passed] Failed",
+                "Run Run the tests [43 passed] Done",
+                "Ask CoderHelm: Which list is right? [] Running",
+            ]
+        );
+        let What::Tool { full, .. } = &w.items[0].what else {
+            panic!()
+        };
+        assert_eq!(full, "sed -n 10,20p src/cart.ts");
+    }
+
+    /// Results can come late, or never: a step before Claude's newest answer
+    /// doesn't look as if it still worked.
+    #[test]
+    fn a_step_is_over_once_claude_goes_on_or_its_round_ends() {
+        let asks = |answer: &str, id: &str| {
+            json!({"type": "assistant", "message": {"id": answer, "content": [
+                {"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": id}}]}})
+            .to_string()
+        };
+        let mut w = work(&[asks("m1", "a"), asks("m1", "b")]);
+        assert_eq!(w.at_once(), 2);
+        w.feed(&asks("m2", "c"));
+        assert_eq!(
+            said(&w),
+            ["Read a [] Done", "Read b [] Done", "Read c [] Running"]
+        );
+        assert_eq!(w.at_once(), 1);
+        // The round was interrupted, or began again after a restart.
+        for end in [
+            r#"{"type":"result","subtype":"error_during_execution"}"#,
+            r#"{"type":"system","subtype":"init","cwd":"/w"}"#,
+        ] {
+            let mut w = work(&[asks("m1", "a")]);
+            w.feed(end);
+            assert_eq!(said(&w), ["Read a [] Stopped"]);
+        }
     }
 
     #[test]

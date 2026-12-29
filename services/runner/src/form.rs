@@ -15,6 +15,7 @@
 //! Keys come through [`Keys`] and text goes to any `Write`, so every
 //! question is tested with [`Script`] and a buffer instead of a terminal.
 
+use crate::field::Field;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 
@@ -44,6 +45,22 @@ pub enum Key {
     Quit,
     /// Ctrl-S.
     Now,
+    /// Option or Ctrl with left or right.
+    WordLeft,
+    WordRight,
+    /// Ctrl-A and Ctrl-E: only a text knows them.
+    LineStart,
+    LineEnd,
+    /// The character after the cursor (Backspace takes the one before).
+    Delete,
+    /// Ctrl-W, or Option with Backspace: the word before.
+    CutWord,
+    /// Ctrl-U and Ctrl-K: all before the cursor, all after it.
+    CutBefore,
+    CutAfter,
+    /// Around what is pasted, where the terminal was asked to say so.
+    PasteStart,
+    PasteEnd,
     Char(char),
     Other,
 }
@@ -59,6 +76,8 @@ pub trait Keys {
     fn end(&mut self) {}
     /// Throws away what was typed or pasted and not read yet.
     fn drain(&mut self) {}
+    /// A text is typed from here on: a pasted line break is part of it.
+    fn typing(&mut self) {}
 }
 
 /// Keys and lines given in advance: what tests type.
@@ -739,17 +758,36 @@ impl<'a> Ui<'a> {
                 }
             }
         }
-        let mut typed = String::new();
+        let mut typed = Field::default();
         let mut said = String::new();
         self.keys.begin();
+        self.keys.typing();
         let r = loop {
             let mut lines = self.head(question, help);
-            let shown = if typed.is_empty() {
+            let empty = typed.string().is_empty();
+            let room = self.look.width.saturating_sub(5).max(4);
+            let (left, (before, on, after), right) = typed.row(room);
+            let before = if empty {
                 self.look.dim(default)
+            } else if left {
+                self.look.dim(self.look.sym("…", "<")) + &before
             } else {
-                typed.clone()
+                before
             };
-            lines.push(self.row(&format!("{shown}_")));
+            let more = if right {
+                self.look.dim(self.look.sym("…", ">"))
+            } else {
+                String::new()
+            };
+            // Without colours the cursor is a line between two letters.
+            let cursor = if self.look.color {
+                format!("\x1b[7m{on}\x1b[0m")
+            } else if after.is_empty() && on == " " {
+                "_".into()
+            } else {
+                format!("_{on}")
+            };
+            lines.push(self.row(&format!("{before}{cursor}{after}{more}")));
             if !said.is_empty() {
                 lines.push(format!(
                     "{}  {}",
@@ -763,22 +801,17 @@ impl<'a> Ui<'a> {
             match self.key() {
                 Err(c) => break Err(c),
                 Ok(Key::Enter) => {
-                    let t = if typed.trim().is_empty() {
+                    let t = if typed.is_blank() {
                         default.to_string()
                     } else {
-                        typed.trim().to_string()
+                        typed.string().trim().to_string()
                     };
                     match check(&t) {
                         Ok(v) => break Ok(v),
                         Err(why) => said = why,
                     }
                 }
-                Ok(Key::Backspace) => {
-                    typed.pop();
-                }
-                Ok(Key::Space) => typed.push(' '),
-                Ok(Key::Char(c)) => typed.push(c),
-                Ok(_) => {}
+                Ok(k) => typed.on_key(&k),
             }
         };
         self.keys.end();
@@ -873,6 +906,11 @@ pub struct Tty {
     fd: i32,
     saved: Option<libc::termios>,
     pending: VecDeque<u8>,
+    /// A text is typed, and in it something is being pasted.
+    typing: bool,
+    pasting: bool,
+    /// The character before was a carriage return.
+    cr: bool,
 }
 
 impl Tty {
@@ -885,6 +923,9 @@ impl Tty {
                 fd: 0,
                 saved: None,
                 pending: VecDeque::new(),
+                typing: false,
+                pasting: false,
+                cr: false,
             });
         }
         let f = crate::term::open_terminal()?;
@@ -895,6 +936,9 @@ impl Tty {
             fd,
             saved: None,
             pending: VecDeque::new(),
+            typing: false,
+            pasting: false,
+            cr: false,
         })
     }
 
@@ -959,7 +1003,12 @@ pub(crate) fn raw_of(saved: libc::termios) -> libc::termios {
 pub fn parse_key(first: u8, next: &mut dyn FnMut(bool) -> Option<u8>) -> Key {
     match first {
         3 | 4 => Key::Quit,
+        1 => Key::LineStart,
+        5 => Key::LineEnd,
+        11 => Key::CutAfter,
         19 => Key::Now,
+        21 => Key::CutBefore,
+        23 => Key::CutWord,
         b'\r' | b'\n' => Key::Enter,
         b'\t' => Key::Tab,
         b' ' => Key::Space,
@@ -984,7 +1033,21 @@ pub fn parse_key(first: u8, next: &mut dyn FnMut(bool) -> Option<u8>) -> Key {
                             None => break 0,
                         }
                     };
+                    // `1;3C`: 3 is Option, 5 Ctrl, 9 Command; Shift alone (2)
+                    // changes nothing here.
+                    let with = seq.iter().position(|b| *b == b';').and_then(|i| {
+                        let n = std::str::from_utf8(&seq[i + 1..]).ok()?;
+                        n.parse::<u8>().ok()
+                    });
+                    let word = with.is_some_and(|m| m.saturating_sub(1) & 0b1110 != 0);
                     match (seq.as_slice(), last) {
+                        (_, b'C') if word => Key::WordRight,
+                        (_, b'D') if word => Key::WordLeft,
+                        (b"3", b'~') => Key::Delete,
+                        // Option or Ctrl with it takes one character too.
+                        ([b'3', b';', ..], b'~') => Key::Delete,
+                        (b"200", b'~') => Key::PasteStart,
+                        (b"201", b'~') => Key::PasteEnd,
                         (b"1" | b"7", b'~') => Key::Home,
                         (b"4" | b"8", b'~') => Key::End,
                         (b"5", b'~') => Key::PageUp,
@@ -1000,6 +1063,9 @@ pub fn parse_key(first: u8, next: &mut dyn FnMut(bool) -> Option<u8>) -> Key {
                 }
                 _ => Key::Other,
             },
+            Some(b'b') => Key::WordLeft,
+            Some(b'f') => Key::WordRight,
+            Some(8 | 127) => Key::CutWord,
             Some(_) => Key::Other,
         },
         b if b < 0x20 => Key::Other,
@@ -1036,7 +1102,21 @@ impl Keys for Tty {
         // What follows Escape comes within a tenth of a second, or Escape
         // was pressed alone.
         let mut next = |_: bool| self.byte(Some(1)).ok().flatten();
-        Ok(parse_key(first, &mut next))
+        let k = parse_key(first, &mut next);
+        let cr = std::mem::replace(&mut self.cr, first == b'\r');
+        match k {
+            Key::PasteStart | Key::PasteEnd => {
+                self.pasting = k == Key::PasteStart;
+                Ok(Key::Other)
+            }
+            // Only a key a person presses ends the text.
+            // A line break of two characters is one.
+            Key::Enter if self.pasting && first == b'\n' && cr => Ok(Key::Other),
+            Key::Enter | Key::Tab if self.pasting => Ok(Key::Space),
+            Key::Char(_) | Key::Space | Key::Quit => Ok(k),
+            _ if self.pasting => Ok(Key::Other),
+            k => Ok(k),
+        }
     }
 
     fn line(&mut self) -> io::Result<Option<String>> {
@@ -1084,7 +1164,19 @@ impl Keys for Tty {
         }
     }
 
+    fn typing(&mut self) {
+        // The terminal says where a paste begins and ends.
+        self.typing = true;
+        let _ = io::stdout().write_all(b"\x1b[?2004h");
+        let _ = io::stdout().flush();
+    }
+
     fn end(&mut self) {
+        if std::mem::take(&mut self.typing) {
+            self.pasting = false;
+            let _ = io::stdout().write_all(b"\x1b[?2004l");
+            let _ = io::stdout().flush();
+        }
         if let Some(t) = self.saved.take() {
             // SAFETY: restores what `begin` read.
             unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &t) };
@@ -1281,7 +1373,7 @@ mod tests {
         assert_eq!(key(b"\x1b[A"), Key::Up);
         assert_eq!(key(b"\x1bOB"), Key::Down);
         assert_eq!(key(b"\x1b"), Key::Esc);
-        assert_eq!(key(b"\x1b[3~"), Key::Other);
+        assert_eq!(key(b"\x1b[2~"), Key::Other);
         assert_eq!(key(b"\x1b[1~"), Key::Home);
         assert_eq!(key(&[3]), Key::Quit);
         assert_eq!(key(&[4]), Key::Quit);
@@ -1289,6 +1381,57 @@ mod tests {
         assert_eq!(key(&[127]), Key::Backspace);
         assert_eq!(key("é".as_bytes()), Key::Char('é'));
         assert_eq!(key(b" "), Key::Space);
+        for (bytes, want) in [
+            // Option with an arrow, as the terminals send it.
+            (&b"\x1bb"[..], Key::WordLeft),
+            (b"\x1bf", Key::WordRight),
+            (b"\x1b[1;3D", Key::WordLeft),
+            (b"\x1b[1;3C", Key::WordRight),
+            (b"\x1b[1;5D", Key::WordLeft),
+            (b"\x1b[1;5C", Key::WordRight),
+            (b"\x1b[1;9D", Key::WordLeft),
+            // Shift alone, and the others with a modifier, stay plain.
+            (b"\x1b[1;2D", Key::Left),
+            (b"\x1b[1;5A", Key::Up),
+            (b"\x1b[1;3B", Key::Down),
+            (b"\x1b[1;5H", Key::Home),
+            (b"\x1b[D", Key::Left),
+            (b"\x1bOC", Key::Right),
+            (b"\x1b[3~", Key::Delete),
+            (b"\x1b[3;5~", Key::Delete),
+            (b"\x1b\x7f", Key::CutWord),
+            (b"\x17", Key::CutWord),
+            (b"\x15", Key::CutBefore),
+            (b"\x0b", Key::CutAfter),
+            (b"\x01", Key::LineStart),
+            (b"\x05", Key::LineEnd),
+            (b"\x13", Key::Now),
+            (b"\x1b[200~", Key::PasteStart),
+            (b"\x1b[201~", Key::PasteEnd),
+        ] {
+            assert_eq!(key(bytes), want, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_is_corrected_in_its_middle() {
+        let mut k: Vec<Key> = "acme".chars().map(Key::Char).collect();
+        k.extend([Key::Left, Key::Left, Key::Char('x'), Key::Home, Key::Delete]);
+        k.extend([Key::End, Key::Char('!'), Key::Enter]);
+        let look = Look::test();
+        let (got, out) = run(look, &mut Script::keys(&k), |ui| {
+            ui.text("Name", "", "", &|t| Ok(t.to_string()))
+        });
+        assert_eq!(got.unwrap(), "cxme!");
+        assert!(out.contains("acx_me"), "{out}");
+        let look = Look {
+            color: true,
+            ..look
+        };
+        let (_, out) = run(look, &mut Script::keys(&k), |ui| {
+            ui.text("Name", "", "", &|t| Ok(t.to_string()))
+        });
+        assert!(out.contains("acx\x1b[7mm\x1b[0me"), "{out}");
     }
 
     #[test]

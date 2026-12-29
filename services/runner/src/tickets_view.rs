@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use runner_api::tickets::{TicketList, TicketRow, TicketState};
 
+use crate::field::Field;
 use crate::form::Key;
 use crate::own_tickets;
 use crate::screen::{Event, Screen};
@@ -17,7 +18,7 @@ use crate::steer_cli::Remote;
 use crate::style::{cut, width, wrap, Line, Paint, Tone};
 use crate::take_session::{self, From, Outcome};
 use crate::view::{self, Foot, Hint, Page};
-use crate::watch::{Typed, READ_FIRST};
+use crate::watch::READ_FIRST;
 use crate::{give, handover};
 
 /// How the person left.
@@ -51,7 +52,7 @@ enum Act {
 enum Mode {
     #[default]
     Keys,
-    Search(Typed),
+    Search(Field),
     /// Which repository a ticket's work goes to.
     Where {
         row: Box<TicketRow>,
@@ -302,8 +303,7 @@ impl View {
         let foot = match (&self.mode, &self.note) {
             (Mode::Search(t), _) => Foot::Input {
                 ask: "Search".into(),
-                text: t.string(),
-                at: t.at,
+                text: t.clone(),
                 hints: vec![("enter", "search"), ("esc", "back")],
             },
             (Mode::TakeOver(t), _) => Foot::Confirm {
@@ -335,7 +335,8 @@ impl View {
             h,
             wide: 0,
             p,
-            peek: &[],
+            steps: &[],
+            doing: None,
         };
         let inner = g.inner();
         if let Mode::Where { row, repos, at } = &self.mode {
@@ -589,7 +590,7 @@ impl View {
             Key::PageDown => self.pick(i + 10),
             Key::Home => self.pick(0),
             Key::End | Key::Char('G') => self.pick(usize::MAX),
-            Key::Char('/') => self.mode = Mode::Search(Typed::default()),
+            Key::Char('/') => self.mode = Mode::Search(Field::default()),
             Key::Enter => return self.enter(),
             Key::Char('r') => return Act::Read(self.word.clone()),
             Key::Char('o') => {

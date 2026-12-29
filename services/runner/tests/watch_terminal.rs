@@ -922,7 +922,7 @@ fn a_run_is_interrupted_goes_on_and_is_tried_again() {
             .collect::<Vec<_>>()
     };
     t.press("\x1b[B\x1b[B");
-    t.shows("▎FERN-128");
+    t.until("the mark on it", |_| mark(&t).contains("FERN-128"));
     t.press("i");
     t.shows("Interrupting FERN-128.");
     assert_eq!(orders(), ["\"interrupt\""]);
@@ -974,7 +974,7 @@ fn the_screen_shows_the_runs_and_takes_keys() {
     for w in [
         "#412",
         "Ready",
-        "2 of 2 running",
+        "2 runs here, no room for more",
         "Running",
         "3 of 7 tasks",
         "Needs you",
@@ -991,7 +991,7 @@ fn the_screen_shows_the_runs_and_takes_keys() {
     assert!(s.alternate && !s.cursor);
     assert!(!t.cooked());
     // What needs a word is first and picked: allow it once.
-    t.shows("▎FERN-131");
+    t.shows("▎? FERN-131");
     read();
     t.press("y");
     t.shows("Allowed this once.");
@@ -1008,8 +1008,8 @@ fn the_screen_shows_the_runs_and_takes_keys() {
     assert!(m.state().join("start/FERN-133").exists());
     // Inside the working run: its plan, its log, a word to it.
     t.shows("Starting FERN-133");
-    t.press("\x1b[A");
-    t.shows("▎FERN-128");
+    t.press("\x1b[A\x1b[A\x1b[A");
+    t.until("the mark on it", |_| mark(&t).contains("FERN-128"));
     t.press("\r");
     let s = t.shows("Task 4 started").text();
     assert!(s.contains("416k tokens on your Claude plan"), "{s}");
@@ -1248,6 +1248,11 @@ fn the_arrows_work_everywhere_and_after_everything() {
     t.press("q");
     // Inside a run, with more steps than fit and with fewer.
     for size in [(100, 24), (120, 60)] {
+        // The service still writes, however long the keys above took.
+        m.status(
+            json!([held("r1", "FERN-128"), held("r2", "FERN-131")]),
+            json!({}),
+        );
         let mut t = m.open(&["attach", "r1"], size, &[]);
         t.shows("Editing src/cart/SavedItems.tsx");
         t.press("\x1b[A\x1b[A\x1b[A");
@@ -1279,7 +1284,7 @@ fn one_run_says_there_is_no_other() {
     for key in ["\x1b[A", "\x1bOB"] {
         let mut t = m.open(&["watch"], (100, 30), &[]);
         // What it does is on the list too.
-        t.shows("Edit src/cart/SavedItems.tsx");
+        t.shows("Editing src/cart/SavedItems.tsx");
         t.press(key);
         t.shows("This is the only run.");
         t.press("\r");
@@ -1468,7 +1473,7 @@ fn shots() {
             t.shows("making this run's copy");
             keep("the-start", &t);
             let t = m.open(&["watch"], size, &[]);
-            t.shows("1 of 2 running");
+            t.shows("FERN-128");
             keep("one-run", &t);
         }
     }
@@ -1568,6 +1573,9 @@ fn shots() {
     t.shows("No tickets have run here yet");
     keep("empty", &t);
 }
+
+#[path = "watch_terminal/states.rs"]
+mod states;
 
 #[path = "watch_terminal/takeover.rs"]
 mod takeover;
