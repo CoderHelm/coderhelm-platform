@@ -84,6 +84,8 @@ pub(crate) struct Git {
     pub only_read: Vec<&'static str>,
     /// The pull request has more commits than GitHub lists.
     pub endless_commits: bool,
+    /// Commits that are on `main` besides those here.
+    pub on_main: Vec<String>,
     /// Who asks for changes, after every approval.
     pub objects: Option<&'static str>,
     /// The person who opened the pull request and wrote its commits.
@@ -135,6 +137,7 @@ impl Git {
             approvals_change: None,
             only_read: vec![],
             endless_commits: false,
+            on_main: vec![],
             objects: None,
             opened_by: None,
             fails_reading_the_pulls_commits: false,
@@ -874,6 +877,10 @@ impl Git {
                     merged: false,
                 });
                 Some((201, self.pull_json()))
+            }
+            ("GET", ["commits"]) if query.contains("sha=main&since=") => {
+                let all = self.on_main.iter().map(|c| json!({"sha": c}));
+                Some((200, json!(all.collect::<Vec<_>>())))
             }
             ("GET", ["pulls"]) if query.contains("&base=") => {
                 let into = query.split('&').find_map(|q| q.strip_prefix("base="))?;

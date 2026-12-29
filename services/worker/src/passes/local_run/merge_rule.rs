@@ -221,7 +221,7 @@ fn since(pr: &serde_json::Value, commits: &[serde_json::Value]) -> i64 {
 }
 
 /// Reads the pull request `number`, and to the end what came into it from
-/// others: those merged into its branch, the one it lands again
+/// others: those merged into its branch and not in its base yet, the one it lands again
 /// (`dead_base`), and those a run of it was built on, unless they are in its
 /// base already or it goes into them.
 async fn work_in(
@@ -241,6 +241,9 @@ async fn work_in(
     let mut work = Work::default();
     let mut seen = std::collections::BTreeSet::from([number]);
     let mut todo = vec![(number, pr.clone())];
+    let into_base = branch(pr, "base");
+    // What is on the base already, and since when that was read.
+    let mut there = (i64::MAX, std::collections::HashSet::new());
     while let Some((n, pr)) = todo.pop() {
         if seen.len() > MOST_FOLLOWED {
             work.not_all = Some(TOO_FAR);
@@ -262,9 +265,22 @@ async fn work_in(
         // A branch of a fork has the same name as one here.
         let here = pr["head"]["repo"]["full_name"].as_str();
         if here.is_none_or(|h| h.eq_ignore_ascii_case(&full)) && !head.is_empty() {
-            let merged = github.pulls_merged_into(owner, repo, &head, since(&pr, &commits));
+            let from = since(&pr, &commits);
+            let merged = github.pulls_merged_into(owner, repo, &head, from);
             let merged = merged.await.map_err(|e| unread(n, e))?;
             for into in merged {
+                // A long lived branch had others merged into it that went to
+                // the base before. One that is found in neither counts as in.
+                let sha = into["merge_commit_sha"].as_str().unwrap_or_default();
+                if !sha.is_empty() && !commits.iter().any(|c| c["sha"] == sha) {
+                    if from < there.0 {
+                        let read = github.commits_since(owner, repo, &into_base, from).await;
+                        there = (from, read.map_err(|e| unread(n, e))?);
+                    }
+                    if there.1.contains(sha) {
+                        continue;
+                    }
+                }
                 if let Some(m) = into["number"].as_u64().filter(|m| seen.insert(*m)) {
                     todo.push((m, into));
                 }

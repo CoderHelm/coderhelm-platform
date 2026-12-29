@@ -9063,6 +9063,7 @@ mod who_approves {
     fn pull(n: u64, head: &str, base: &str, merged: bool) -> Value {
         json!({"number": n, "state": "closed", "merged": merged,
             "merged_at": merged.then_some("2030-01-01T00:00:00Z"),
+            "merge_commit_sha": format!("m-{n}"),
             "head": {"ref": head}, "base": {"ref": base}})
     }
 
@@ -9130,22 +9131,34 @@ mod who_approves {
     }
 
     /// A person's release: Ana's work went into Devon's branch, and that one
-    /// into the release's, as one of a few or of very many.
+    /// into the release's, as one of a few or of very many. What reached the
+    /// base before is no part of it.
     #[test]
     fn a_release_names_everybody_or_leaves_the_merge_to_a_person() {
-        for many in [false, true] {
+        // How many merged into it, whether they are found among its commits,
+        // and how many reached the base before.
+        for (now, found, before) in [(5, false, 0), (36, true, 0), (2, true, 40)] {
             deep(move || async move {
                 let r = the_clouds_pull_request().await;
                 {
                     let mut g = r.git.lock().unwrap();
+                    let of = |n: u64| {
+                        json!({"sha": format!("m-{n}"), "author": {"login": "devon-li"},
+                            "committer": {"login": "web-flow"},
+                            "commit": {"message": "Merge", "author": {"name": "Devon Li"}}})
+                    };
+                    g.on_main = (100..100 + before).map(|n| format!("m-{n}")).collect();
                     let mut add = |n: u64, head: &str, base: &str, commits| {
                         let one = pull(n, head, base, n != 60);
                         g.others.insert(n, (one, commits));
                     };
-                    add(60, "develop", "main", vec![]);
-                    add(50, "anas", "devons", vec![anas_commit()]);
+                    let into = 10..10 + now;
+                    let brings = if found { into.clone() } else { 0..0 };
+                    add(60, "develop", "main", brings.map(of).collect());
+                    // Its number is one the others don't have.
+                    add(99, "anas", "devons", vec![anas_commit()]);
                     add(10, "devons", "develop", vec![]);
-                    for n in 11..=(if many { 45 } else { 14 }) {
+                    for n in into.skip(1).chain(100..100 + before) {
                         add(n, &format!("n-{n}"), "develop", vec![]);
                     }
                 }
@@ -9154,12 +9167,12 @@ mod who_approves {
                     let gh = r.github();
                     let said = merge_rule::check(&r.state, &gh, TEAM, on, approved, true);
                     let line = said.await.unwrap().waits.unwrap_or_default();
-                    let says = if many {
+                    let says = if now > 30 {
                         "a person merges this one"
                     } else {
                         "someone other than ana-moreau"
                     };
-                    assert!(line.contains(says), "many: {many}, {approved:?}: {line}");
+                    assert!(line.contains(says), "{now} {before} {approved:?}: {line}");
                 }
             });
         }
@@ -9381,6 +9394,11 @@ mod who_approves {
             let on = ("fernway", "shop", 1);
             let said = merge_rule::check(&r.state, &r.github(), TEAM, on, &by, true).await;
             assert!(said.is_err(), "{said:?}");
+            // The team's runs as well.
+            r.git.lock().unwrap().fails_reading_the_pulls_commits = false;
+            r.aws.store.fail_reads("runs", TEAM);
+            let said = merge_rule::check(&r.state, &r.github(), TEAM, on, &by, true).await;
+            assert!(said.is_err(), "the runs: {said:?}");
         });
     }
 }

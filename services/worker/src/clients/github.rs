@@ -7288,6 +7288,34 @@ impl GitHubClient {
             .unwrap_or_default())
     }
 
+    /// The commits on `branch` made since `since` (Unix seconds), by their
+    /// sha: the newest thousand at most.
+    pub async fn commits_since(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        since: i64,
+    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let at = urlencoding::encode(branch);
+        let since = chrono::DateTime::from_timestamp(since, 0).ok_or("no such time")?;
+        let since = since.format("%Y-%m-%dT%H:%M:%SZ");
+        let mut all = std::collections::HashSet::new();
+        for page in 1..=10 {
+            let url = format!(
+                "{API_BASE}/repos/{owner}/{repo}/commits?sha={at}&since={since}&per_page=100&page={page}"
+            );
+            let read = self.get(&url).await?;
+            let commits = read.as_array().ok_or("GitHub listed no commits")?;
+            let shas = commits.iter().filter_map(|c| c["sha"].as_str());
+            all.extend(shas.map(str::to_string));
+            if commits.len() < 100 {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
     /// The pull requests that merged into `branch` since `since` (Unix
     /// seconds), all of them, as GitHub lists them.
     pub async fn pulls_merged_into(
