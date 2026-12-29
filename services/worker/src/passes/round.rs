@@ -65,8 +65,8 @@ pub(crate) struct Ended {
     /// Another step of the round may run (`Round::may_continue`).
     pub may_continue: bool,
     /// The round may still take a step for the checks and the push alone,
-    /// with no model call (`held_fix::HeldFix::checks_owed`): it hasn't
-    /// had one for this fix yet.
+    /// with no model call (`held_fix::HeldFix::checks_owed`): the code as
+    /// it is now hasn't had one yet.
     pub check_left: bool,
 }
 

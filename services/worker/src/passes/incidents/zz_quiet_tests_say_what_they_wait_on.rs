@@ -152,18 +152,18 @@ fn quiet_checkout_tests_name_the_host_they_waited_on() {
 fn the_same_quiet_stop_twice_is_a_named_blocker_not_a_third_build() {
     let mut end = super::fixture::Ending::default();
     let stop = || outcome_from_log(&checkout_log(), "SUCCEEDED", &[]);
-    let (first, o1) = counted(None, stop());
+    let (first, o1) = counted(None, stop(), "a");
     assert!(o1.blocker.is_none());
     let RecordChange::Keep(r1) = first else {
         panic!("{first:?}")
     };
     // The next step of the run (another invocation) reads the same record.
-    let (second, o2) = counted(Some(r1), stop());
+    let (second, o2) = counted(Some(r1), stop(), "b");
     let RecordChange::Keep(r2) = second else {
         panic!("{second:?}")
     };
     assert!(o2.blocker.is_some());
-    let third = blocked_by(Some(r2)).expect("no third build");
+    let third = blocked_by(Some(r2), "c").expect("no third build");
     assert!(!third.ran);
     end.said(third.page_line().unwrap());
     assert!(end.says(&format!("Blocked: The tests waited on {PAY_HOST}")));

@@ -1564,7 +1564,7 @@ mod branch_update;
 /// A run waiting for another change to merge (`common::change_wait`).
 pub mod change_wait;
 mod check_plan;
-mod checks;
+pub(crate) mod checks;
 pub(crate) mod ci_repro;
 pub mod code_graph;
 /// The repository's code map: brought to the base before planning, given
