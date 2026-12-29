@@ -1,0 +1,5 @@
+# zz. `zz_a_plan_asks_only_for_the_read_it_needs`
+
+**What happened:** A run found the cause of a bug, settled that the fix is in the code and wrote a complete plan. On the way, AWS refused its role one read that the plan didn't use. The run put the finished plan aside, asked a person to grant that read and waited.
+
+**The guarantee:** A finished plan that doesn't depend on a refused AWS read goes on to coding. The read is one line in the run's notes, with where to grant it, and a line in the pull request when a reviewer should know of it. The stop judge decides whether the plan can be built as written without the read, with the plan and the refused reads in view; when its answer can't be read, a plan whose fix the planner settled is built and one without a settled fix asks. A plan that can't know the fix without the read still asks before any code, granting the read still starts the run again, and that run plans with the read instead of building the plan written without it. The decision that asks is the one the run waits on, so the question on the run page always carries its grant. A fix round that changed nothing is held to the same decision.

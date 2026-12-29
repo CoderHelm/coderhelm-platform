@@ -1,0 +1,361 @@
+//! zz. A run found the cause of a bug, settled that the fix is in the code
+//! and wrote a complete plan. On the way, AWS refused its role one read the
+//! plan didn't use. The run put the finished plan aside, asked a person to
+//! grant that read and waited.
+//!
+//! Guarantee, replayed from the queue message on (an invented storefront;
+//! nothing from a real run): a finished plan that doesn't depend on the
+//! refused read goes on to coding, with the read in one line of the run's
+//! notes; a plan that can't know the fix without it still asks before any
+//! code, the grant wakes that run, and the plan written without the read is
+//! never built. When the stop judge's answer can't be read, a plan whose fix
+//! the planner settled is built and one without a settled fix asks.
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+
+use crate::models::{TicketMessage, TicketSource};
+use crate::replay_git::Git;
+use crate::replay_local::{self, deep, streamed, TEAM};
+use crate::WorkerState;
+
+const SPEC: &str = "e2e/gift-note.spec.ts";
+const KEY: &str = "SHOP-52";
+const ACCOUNT: &str = "123456789012";
+const TICKET: &str = "The gift note test fails about one run in five.";
+const FIXED: &str = "test(\"the gift note shows\", async ({ page }) => {\n  await page.goto(\"/cart\");\n  await expect(page.getByTestId(\"note\")).toBeVisible();\n});\n";
+
+/// What the stop judge answers about the refused read.
+#[derive(Clone, Copy, PartialEq)]
+enum Judge {
+    NotNeeded,
+    Needed,
+    Unreadable,
+}
+
+impl Judge {
+    fn says(self) -> String {
+        let answer = |verdict: &str, assumption: &str| {
+            json!({"verdict": verdict, "assumption": assumption,
+                "question": "Can someone allow the read the plan rests on?",
+                "person_only": "access", "tried": ["made the read: refused"],
+                "options": ["Allow it", "Skip it"], "default": "Allow it", "deadline_hours": 4,
+                "blocker": "", "evidence": [], "category": "", "location": ""})
+            .to_string()
+        };
+        match self {
+            Judge::NotNeeded => answer(
+                "proceed",
+                "the test reads the note before the page has drawn it, as its code shows",
+            ),
+            Judge::Needed => answer("ask", ""),
+            Judge::Unreadable => "nothing anyone can read".to_string(),
+        }
+    }
+}
+
+fn writes_the_fix() -> String {
+    let input = json!({"path": SPEC, "content": FIXED, "message": "Wait for the gift note",
+        "reason": "The test read the note too early."});
+    [
+        json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"x",
+            "content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"tool_use","id":"t0","name":"write_file","input":{}}}),
+        json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"input_json_delta","partial_json":input.to_string()}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ]
+    .iter()
+    .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+    .collect()
+}
+
+struct Run {
+    /// Never dropped: later steps ask for services the stand-in doesn't have.
+    aws: std::mem::ManuallyDrop<crate::fake_aws::Fake>,
+    state: WorkerState,
+    asked: Arc<Mutex<Vec<Value>>>,
+    id: String,
+}
+
+impl Run {
+    /// The step after planning of a run whose plan is written and whose role
+    /// was refused one read while it was. `settled`: the planner said where
+    /// the fix goes.
+    async fn planned(judge: Judge, settled: bool) -> Run {
+        std::env::set_var("ANALYTICS_TABLE_NAME", "analytics");
+        let aws = crate::fake_aws::start().await;
+        let mut git = Git::new();
+        git.main_moves(SPEC, "test(\"the gift note shows\", async () => {});\n");
+        let git = Mutex::new(git);
+        let http = replay_local::github(Arc::new(move |m: &str, p: &str, b: &[u8]| {
+            git.lock().unwrap().answer(m, p, b)
+        }))
+        .await;
+        let asked: Arc<Mutex<Vec<Value>>> = Default::default();
+        let heard = asked.clone();
+        let key = format!("replay-{}", ulid::Ulid::new());
+        let reply = move |req: &Value| {
+            heard.lock().unwrap().push(req.clone());
+            if req["system"].to_string().contains("stop judge") {
+                return streamed(&judge.says());
+            }
+            if codes(req) && !req["messages"].to_string().contains("tool_result") {
+                return writes_the_fix();
+            }
+            streamed("{}")
+        };
+        replay_local::serve_model(&key, Arc::new(reply)).await;
+        let state =
+            crate::fake_aws_state::state_with(&aws.url, http, &replay_local::self_signed().0);
+
+        let id = ulid::Ulid::new().to_string();
+        let now = chrono::Utc::now().to_rfc3339();
+        let put = |table: &str, item: Value| {
+            let item: Vec<(&str, Value)> = item
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect();
+            aws.store.put(table, &item);
+        };
+        put(
+            "settings",
+            json!({"pk": TEAM, "sk": "SETTINGS#MODEL_PROVIDER", "api_key": key}),
+        );
+        put(
+            "repos",
+            json!({"pk": TEAM, "sk": "REPO#fernway/shop", "repo_name": "fernway/shop", "enabled": true}),
+        );
+        put(
+            "runs",
+            json!({"team_id": TEAM, "run_id": id, "ticket_id": KEY, "ticket_source": "jira",
+                "title": "Flaky gift note test", "ticket_body": TICKET, "status": "running",
+                "current_pass": "plan",
+                "repo": "fernway/shop", "base_branch": "main", "installation_id": 7,
+                "issue_number": 0, "pr_number": 0, "created_at": now, "updated_at": now}),
+        );
+        // Refused while the plan was written: after the step's start.
+        let need = need();
+        put(
+            "settings",
+            json!({"pk": TEAM, "sk": format!("AWS_NEED#{id}#{ACCOUNT}#{}", need.scope),
+                "record_type": "aws_access_need", "need": serde_json::to_string(&need).unwrap(),
+                "at": chrono::Utc::now().timestamp_millis() + 3_600_000}),
+        );
+        let prefix = crate::passes::openspec_prefix(TEAM, KEY, "fernway", "shop");
+        let fix = json!({"fix_location": "code", "intent": "bug",
+            "cause": "The test reads the note before the page has drawn it.",
+            "evidence": {"looked_up": [format!("{SPEC}: reads the note once, with no wait")],
+                "code_rule": "The note shows once the cart has loaded", "basis": "code",
+                "producer": {"kind": "code", "where": format!("fernway/shop:{SPEC}:1")},
+                "scope": "one test"}});
+        let mut files = vec![
+            (
+                "proposal.md",
+                "# Wait for the gift note\n\n## Scope\n- In: the test.\n".to_string(),
+            ),
+            (
+                "design.md",
+                format!("## Smallest change\nThe wait in `{SPEC}`.\n"),
+            ),
+            (
+                "tasks.md",
+                format!("- [ ] `{SPEC}`: [modify] Wait until the note is visible\n"),
+            ),
+            (
+                "spec.md",
+                "Given a gift note, when the cart opens, then it shows.\n".to_string(),
+            ),
+            (crate::passes::plan::PLAN_RUN_FILE, id.clone()),
+            (
+                crate::passes::plan::PLAN_KEY_FILE,
+                "the plan's key".to_string(),
+            ),
+        ];
+        if settled {
+            files.push((crate::passes::fix_location::FILE, fix.to_string()));
+        }
+        for (name, text) in files {
+            aws.store
+                .put_object("bucket", &format!("{prefix}/{name}"), text.into_bytes());
+        }
+        let triage = json!({"triage": {"complexity": "simple", "summary": "A flaky test.",
+            "branch_slug": "gift-note", "clarity": "clear", "questions": [], "intent": "bug"}});
+        aws.store.put_object(
+            "bucket",
+            &crate::passes::run_triage_key(TEAM, KEY, &id),
+            triage.to_string().into_bytes(),
+        );
+        let run = Run {
+            aws: std::mem::ManuallyDrop::new(aws),
+            state,
+            asked,
+            id,
+        };
+        if let Err(e) = Box::pin(crate::passes::orchestrate_ticket(&run.state, run.next())).await {
+            eprintln!("the step ended with: {e}");
+        }
+        run
+    }
+
+    /// The message that goes on with the run after its plan.
+    fn next(&self) -> TicketMessage {
+        TicketMessage {
+            team_id: TEAM.into(),
+            ticket_id: KEY.into(),
+            title: "Flaky gift note test".into(),
+            body: TICKET.into(),
+            source: TicketSource::Jira,
+            installation_id: 7,
+            base_branch: "main".into(),
+            repo_owner: "fernway".into(),
+            repo_name: "shop".into(),
+            continuation: 1,
+            continuation_run_id: Some(self.id.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn row(&self) -> Value {
+        let rows = self.aws.store.rows("runs");
+        rows.into_iter()
+            .find(|r| r["run_id"] == json!(self.id))
+            .expect("the run")
+    }
+
+    fn coded(&self) -> bool {
+        self.asked.lock().unwrap().iter().any(codes)
+    }
+
+    fn story(&self) -> String {
+        let asked = self.asked.lock().unwrap();
+        let systems: Vec<String> = asked
+            .iter()
+            .map(|r| r["system"].to_string().chars().take(120).collect())
+            .collect();
+        format!("{:#}\nmodel calls: {systems:#?}", self.row())
+    }
+
+    /// The run went on to code its plan, and told the refused read once.
+    fn went_on(&self) {
+        assert!(self.coded(), "nothing was coded\n{}", self.story());
+        let row = self.row();
+        assert_ne!(row["status"], json!("needs_input"), "{}", self.story());
+        assert!(
+            row[common::run_questions::FIELD_QUESTIONS].is_null(),
+            "{}",
+            self.story()
+        );
+        let notes = row["progress_notes"].to_string();
+        assert_eq!(notes.matches("AWS refused").count(), 1, "{notes}");
+        assert!(notes.contains("API Gateway in account 123456789012"));
+        assert!(notes.contains("/settings/integrations/aws/access/?account=123456789012"));
+    }
+
+    /// The run waits on the grant, with nothing coded.
+    async fn waits(&self) {
+        let row = self.row();
+        assert_eq!(row["status"], json!("needs_input"), "{}", self.story());
+        assert!(!self.coded(), "coded before the read\n{}", self.story());
+        let item = self
+            .state
+            .dynamo
+            .get_item()
+            .table_name("runs")
+            .key("team_id", crate::passes::attr_s(TEAM))
+            .key("run_id", crate::passes::attr_s(&self.id))
+            .send()
+            .await
+            .unwrap()
+            .item
+            .unwrap();
+        // Granting the read wakes it, and nothing less does.
+        let items = [item];
+        let waits = crate::passes::run_wake::aws_access_waits(&items);
+        assert_eq!(waits.len(), 1, "{}", self.story());
+        let grant = common::run_wake::aws_grant_of(&items[0]).expect("the grant it asks for");
+        let wait = common::run_wait::WaitingOn::of_item(&items[0]).unwrap_or_default();
+        let wakes = |scopes: &[&str]| {
+            let held = common::aws_access::Access {
+                scopes: scopes.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            };
+            common::run_wake::aws_access_wakes(
+                "needs_input",
+                &wait.handback,
+                Some(&grant),
+                ACCOUNT,
+                |n| common::aws_access::covers(&held, n),
+            )
+        };
+        assert!(!wakes(&[]));
+        assert!(wakes(&["apigateway"]));
+        // The run it starts plans with the read: the plan written without it
+        // is nobody's, by run or by key.
+        assert!(
+            crate::passes::load_run_plan(&self.state, &self.next(), &self.id)
+                .await
+                .is_none(),
+            "the plan written without the read would be built"
+        );
+        let prefix = crate::passes::openspec_prefix(TEAM, KEY, "fernway", "shop");
+        let key = format!("{prefix}/{}", crate::passes::plan::PLAN_KEY_FILE);
+        assert!(self.aws.store.object("bucket", &key).is_none());
+    }
+}
+
+/// The read AWS refused.
+fn need() -> common::aws_access::Need {
+    common::aws_access::need_for(
+        ACCOUNT,
+        "apigateway:GET",
+        "arn:aws:apigateway:us-east-1::/apis",
+    )
+    .unwrap()
+}
+
+/// A request of a step that writes code.
+fn codes(req: &Value) -> bool {
+    req["tools"]
+        .as_array()
+        .is_some_and(|t| t.iter().any(|t| t["name"] == "write_file"))
+}
+
+#[test]
+fn a_complete_plan_goes_on_without_the_read_it_never_needed() {
+    deep(|| async {
+        let r = Run::planned(Judge::NotNeeded, true).await;
+        r.went_on();
+        // The judge had the plan and the refused read in view.
+        let asked = r.asked.lock().unwrap();
+        let seen = asked
+            .iter()
+            .find(|q| q["system"].to_string().contains("stop judge"))
+            .expect("the judge was asked")["messages"]
+            .to_string();
+        assert!(seen.contains("Wait until the note is visible"), "{seen}");
+        assert!(seen.contains("before the page has drawn it"), "{seen}");
+        assert!(seen.contains("AWS refused apigateway:GET"), "{seen}");
+    });
+}
+
+#[test]
+fn a_plan_that_rests_on_the_read_asks_and_the_grant_wakes_it() {
+    deep(|| async { Run::planned(Judge::Needed, true).await.waits().await });
+}
+
+#[test]
+fn an_unreadable_decision_builds_a_settled_plan() {
+    deep(|| async { Run::planned(Judge::Unreadable, true).await.went_on() });
+}
+
+#[test]
+fn an_unreadable_decision_asks_when_the_plan_settled_no_fix() {
+    deep(|| async { Run::planned(Judge::Unreadable, false).await.waits().await });
+}

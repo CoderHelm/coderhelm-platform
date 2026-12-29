@@ -5110,9 +5110,13 @@ async fn run_passes(
     }
 
     // An AWS read the planner was refused is asked up front, before any
-    // code: the run waits on one plain question with a grant button
+    // code, when the plan can't be built as written without it: the run
+    // waits on one plain question with a grant button
     // (`stop_judge::plan_needs_aws` settles it), never the coder hitting the
-    // same refusal halfway.
+    // same refusal halfway. A finished plan that doesn't depend on the read
+    // is built, and the read is one line in the run's notes. The stop judge
+    // decides which, with the plan in view; when its answer can't be read, a
+    // plan with its fix decided is built and one without asks.
     if !plan_result.tasks.starts_with("CLARIFICATION_NEEDED:") && !run_id.is_empty() {
         let needs = common::aws_access::store::needs_since(
             &state.dynamo,
@@ -5123,11 +5127,43 @@ async fn run_passes(
         )
         .await;
         if let Some(ask) = plan_aws_ask(&needs, &msg.answers) {
-            info!(
-                run_id,
-                "The plan needs an AWS read the role lacks: asking first"
+            let picture = stop_judge::aws_reads_picture(
+                &stop_judge::Work {
+                    what: "plan",
+                    title: &msg.title,
+                    body: &msg.body,
+                    written: &plan_in_short(&plan_result),
+                },
+                &needs,
             );
-            plan_result.tasks = ask;
+            if stop_judge::needs_aws_reads(
+                state,
+                &provider,
+                usage,
+                &msg.team_id,
+                run_id,
+                picture,
+                !fix_is_decided(&plan_result),
+            )
+            .await
+            {
+                info!(
+                    run_id,
+                    "The plan needs an AWS read the role lacks: asking first"
+                );
+                // Written without the read: the run the grant starts plans
+                // again with it, never builds this one.
+                plan::drop_saved_plan(state, msg).await;
+                plan_result.tasks = ask;
+            } else {
+                info!(run_id, "The plan doesn't need the AWS read it was refused");
+                let note = stop_judge::aws_reads_note(
+                    "plan",
+                    &needs,
+                    common::public_urls::app_url(&state.config.stage),
+                );
+                add_progress_note(state, &msg.team_id, run_id, &note).await;
+            }
         }
     }
 
@@ -5135,7 +5171,11 @@ async fn run_passes(
     // The planner's questions go to the stop judge first: it proceeds on a
     // written assumption unless only a person has the answer. A proceed
     // plans again once with the assumption as the answer; a plan that still
-    // asks after that is a planner failure, never a question.
+    // asks after that is a planner failure, never a question. A decision that
+    // doesn't proceed is the one the run waits on: decided a second time, on a
+    // picture without the question, it lost the grant the first one carried,
+    // and granting the read never started the run again.
+    let mut stops: Option<stop_judge::Judged> = None;
     if plan_result.tasks.starts_with("CLARIFICATION_NEEDED:") {
         let detail = plan_result
             .tasks
@@ -5199,25 +5239,11 @@ async fn run_passes(
                 );
                 return plan_again_or_stop(state, msg, run_id, &mut ps, &why).await;
             }
+        } else {
+            stops = Some(judged);
         }
     }
-    if plan_result.tasks.starts_with("CLARIFICATION_NEEDED:") {
-        let judged = stop_judge::decide(
-            state,
-            &provider,
-            usage,
-            &msg.team_id,
-            &stop_judge::run_subject(run_id),
-            "",
-            stop_judge::ask_picture(
-                "plan",
-                "the planner still asks after an assumption",
-                msg,
-                &[],
-            ),
-        )
-        .await;
-
+    if let Some(judged) = stops {
         let detail = plan_result
             .tasks
             .strip_prefix("CLARIFICATION_NEEDED:")
@@ -15003,9 +15029,47 @@ async fn record_questions(
     }
 }
 
-/// The questions a plan's `CLARIFICATION_NEEDED:` text asks, less those
-/// people answered already. When it asks only answered ones, one question
-/// says the answers didn't settle it.
+/// Whether the planner itself settled where the fix goes and wrote code tasks
+/// for it. A location CoderHelm worked out from the tasks, because the plan
+/// carried no decision that reads, isn't one.
+fn fix_is_decided(plan: &plan::PlanResult) -> bool {
+    plan.fix.as_ref().is_some_and(|d| {
+        d.planner_failure.trim().is_empty()
+            && d.effective_location() != fix_location::FixLocation::Unknown
+    }) && fix_location::plans_code(&plan.tasks)
+}
+
+/// The plan as the stop judge reads it: where the fix goes and why, what is
+/// still open, the tasks and the design.
+fn plan_in_short(plan: &plan::PlanResult) -> String {
+    let mut s = String::new();
+    if let Some(d) = &plan.fix {
+        s.push_str(&format!(
+            "Where the fix goes: {}\nCause: {}\n",
+            d.effective_location().as_str(),
+            common::truncate_str(d.cause.trim(), 600)
+        ));
+        for (head, lines) in [
+            ("Looked up", &d.evidence.looked_up),
+            ("Still open", &d.open_gaps),
+            ("Question for a person", &d.questions),
+        ] {
+            for l in lines.iter().take(6) {
+                s.push_str(&format!(
+                    "{head}: {}\n",
+                    common::truncate_str(l.trim(), 200)
+                ));
+            }
+        }
+    }
+    s.push_str(&format!(
+        "\nTasks:\n{}\n\nDesign:\n{}",
+        common::truncate_str(plan.tasks.trim(), 2200),
+        common::truncate_str(plan.design.trim(), 1200)
+    ));
+    s
+}
+
 /// The plan's `CLARIFICATION_NEEDED:` for the AWS reads it was refused,
 /// unless a person already answered that question (the export instead).
 fn plan_aws_ask(
@@ -15026,6 +15090,9 @@ fn plan_aws_ask(
     ))
 }
 
+/// The questions a plan's `CLARIFICATION_NEEDED:` text asks, less those
+/// people answered already. When it asks only answered ones, one question
+/// says the answers didn't settle it.
 fn clarification_questions(
     detail: &str,
     answers: &[common::run_questions::Answer],

@@ -55,6 +55,28 @@ pub async fn unmark_plan_run(state: &WorkerState, msg: &TicketMessage) {
     write_plan_run(state, msg, "").await
 }
 
+/// The saved plan is not to be built: neither the run that starts next (by
+/// its run or by its key) nor a later step of this one takes it up.
+pub async fn drop_saved_plan(state: &WorkerState, msg: &TicketMessage) {
+    unmark_plan_run(state, msg).await;
+    let prefix = crate::passes::openspec_prefix(
+        &msg.team_id,
+        &msg.ticket_id,
+        &msg.repo_owner,
+        &msg.repo_name,
+    );
+    if let Err(e) = state
+        .s3
+        .delete_object()
+        .bucket(&state.config.bucket_name)
+        .key(format!("{prefix}/{PLAN_KEY_FILE}"))
+        .send()
+        .await
+    {
+        warn!(error = %e, "Could not drop the saved plan's key");
+    }
+}
+
 async fn write_plan_run(state: &WorkerState, msg: &TicketMessage, run_id: &str) {
     let prefix = crate::passes::openspec_prefix(
         &msg.team_id,

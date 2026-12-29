@@ -1406,9 +1406,10 @@ Rules:
     let mut dismissed: Vec<String> = Vec::new();
     let mut commit_subject = String::new();
     let wrote = *executor.files_modified.lock().unwrap() || checks_only;
-    // A round that changed nothing because AWS refused a read it needs
-    // waits on the one plain question with a grant button, like the other
-    // steps; it starts again by itself once the read is granted.
+    // A round that changed nothing because AWS refused a read it needs (the
+    // stop judge says so; an answered comment needs none) waits on the one
+    // plain question with a grant button, like the other steps; it starts
+    // again by itself once the read is granted.
     if !wrote
         && held_work.is_none()
         && super::stop_judge::hold_for_aws_access(
@@ -1420,6 +1421,17 @@ Rules:
             "feedback",
             round_started_ms,
             &common::run_ending::pr_url(&msg.repo_owner, &msg.repo_name, msg.pr_number),
+            &super::stop_judge::Work {
+                what: "fix round",
+                title: &ticket_info.title,
+                body: &ticket_info.body,
+                written: &format!(
+                    "The round answered these comments and changed no file:\n{}\n\nWhat it \
+                     said:\n{}",
+                    common::truncate_str(&formatted, 2500),
+                    common::truncate_str(&response, 3000)
+                ),
+            },
         )
         .await
     {

@@ -1776,7 +1776,8 @@ pub struct Grant {
     pub needs: Vec<Need>,
 }
 
-fn and_list(v: &[String]) -> String {
+/// "A, B and C".
+pub fn and_list(v: &[String]) -> String {
     match v {
         [] => String::new(),
         [one] => one.clone(),
@@ -1803,6 +1804,24 @@ impl Grant {
             account,
             needs: out,
         })
+    }
+
+    /// One grant for each account in `needs`, in the order they were
+    /// refused.
+    pub fn by_account(needs: &[Need]) -> Vec<Grant> {
+        let mut out: Vec<Grant> = Vec::new();
+        for n in needs {
+            if out.iter().any(|g| g.account == n.account) {
+                continue;
+            }
+            let here: Vec<Need> = needs
+                .iter()
+                .filter(|o| o.account == n.account)
+                .cloned()
+                .collect();
+            out.extend(Grant::of(&here));
+        }
+        out
     }
 
     pub fn labels(&self) -> Vec<String> {
