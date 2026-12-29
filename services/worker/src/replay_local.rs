@@ -8422,6 +8422,15 @@ fn a_message_stays_open_while_a_repository_is_owed() {
             plan_repo: "fernway/shop".into(),
             parts: vec![part("fernway/shop", 1), part("fernway/mail", 0)],
         };
+        // As a plan across repositories leaves it: each has a coder of its own,
+        // and none of them says it for the others.
+        let mut word = r.messages().remove(0);
+        word.coded = false;
+        let left = serde_json::to_string(&[word]).unwrap();
+        let t = r.tables();
+        t.set_run(TEAM, &r.run, &[("steer", text(&left))])
+            .await
+            .unwrap();
         words::followed_in_all(&r.state, TEAM, &r.run, &plan, 1).await;
         let word = r.messages().remove(0);
         assert!(word.unread() && word.done_at.is_empty(), "{word:?}");

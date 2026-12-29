@@ -872,8 +872,9 @@ impl Git {
                     .collect();
                 Some((200, json!(all)))
             }
-            ("GET", ["commits", at, "check-runs"]) => {
-                let sha = self.commit_of(at)?;
+            // By its id or by its branch, whose name may have a slash.
+            ("GET", ["commits", at @ .., "check-runs"]) => {
+                let sha = self.commit_of(&at.join("/"))?;
                 let runs = match (self.pull.is_some() && sha == self.head(), self.ci) {
                     (false, _) => vec![],
                     (true, None) => vec![
@@ -888,7 +889,7 @@ impl Git {
                 };
                 Some((200, json!({"total_count": runs.len(), "check_runs": runs})))
             }
-            ("GET", ["commits", _, "status"]) => Some((
+            ("GET", ["commits", .., "status"]) => Some((
                 200,
                 json!({"state": "pending", "total_count": 0, "statuses": []}),
             )),
