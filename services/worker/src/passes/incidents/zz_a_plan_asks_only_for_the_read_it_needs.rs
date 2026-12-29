@@ -111,6 +111,13 @@ impl Run {
     }
 
     async fn with(judge: Judge, plan: Plan) -> Run {
+        let run = Run::ready(judge, plan).await;
+        run.step(1).await;
+        run
+    }
+
+    /// The same before that step.
+    async fn ready(judge: Judge, plan: Plan) -> Run {
         std::env::set_var("ANALYTICS_TABLE_NAME", "analytics");
         let aws = crate::fake_aws::start().await;
         let mut git = Git::new();
@@ -140,6 +147,9 @@ impl Run {
                     .replace("cart/summary", "cart/note")
                     .replace("[modify]", "[create]");
                 return streamed(&new);
+            }
+            if req["system"].to_string().contains("ticket triage agent") {
+                return streamed(&triage()["triage"].to_string());
             }
             if req["system"].to_string().contains("stop judge") {
                 return streamed(&judge.says());
@@ -244,21 +254,17 @@ impl Run {
             aws.store
                 .put_object("bucket", &format!("{prefix}/{name}"), text.into_bytes());
         }
-        let triage = json!({"triage": {"complexity": "simple", "summary": "A flaky test.",
-            "branch_slug": "gift-note", "clarity": "clear", "questions": [], "intent": "bug"}});
         aws.store.put_object(
             "bucket",
             &crate::passes::run_triage_key(TEAM, KEY, &id),
-            triage.to_string().into_bytes(),
+            triage().to_string().into_bytes(),
         );
-        let run = Run {
+        Run {
             aws: std::mem::ManuallyDrop::new(aws),
             state,
             asked,
             id,
-        };
-        run.step(1).await;
-        run
+        }
     }
 
     async fn step(&self, nth: u32) {
@@ -445,6 +451,12 @@ fn refuse(store: &crate::fake_aws::Store, run: &str, need: &common::aws_access::
     );
 }
 
+/// What triage says of the ticket.
+fn triage() -> Value {
+    json!({"triage": {"complexity": "simple", "summary": "A flaky test.",
+        "branch_slug": "gift-note", "clarity": "clear", "questions": [], "intent": "bug"}})
+}
+
 /// The read AWS refused.
 fn need() -> common::aws_access::Need {
     common::aws_access::need_for(
@@ -523,6 +535,46 @@ fn a_plan_written_anew_is_judged_too() {
         let r = Run::with(Judge::Needed, Plan::Anew).await;
         assert!(r.judged(), "{}", r.story());
         r.waits().await;
+    });
+}
+
+/// What somebody wrote to the run stays with it while it waits for the read:
+/// the run the grant starts plans with it.
+#[test]
+fn the_plan_after_the_grant_still_has_what_was_written() {
+    use common::steer::{self, Message, Route, Source};
+    deep(|| async {
+        let r = Run::ready(Judge::Needed, Plan::Anew).await;
+        let said = "Keep the note on one line";
+        let word = Message::new("u1", "Priya", Source::Page, said, Route::Carried);
+        let kept = steer::append(&r.state.dynamo, "runs", TEAM, &r.id, &word);
+        kept.await.unwrap();
+        r.step(1).await;
+        let planner = |from: usize| {
+            let asked = r.asked.lock().unwrap();
+            let plans = |q: &&Value| q["system"].to_string().contains("planning engineer");
+            let first = asked[from..].iter().find(plans).cloned();
+            first.map(|q| q["messages"].to_string())
+        };
+        let first = planner(0).expect("the first plan");
+        assert!(first.contains(said), "{first}");
+        assert_eq!(r.row()["status"], json!("needs_input"), "{}", r.story());
+        assert!(!r.coded(), "{}", r.story());
+
+        let from = r.asked.lock().unwrap().len();
+        let woken = TicketMessage {
+            continuation: 0,
+            continuation_run_id: None,
+            new_run_id: Some(ulid::Ulid::new().to_string()),
+            resume_from: Some(r.id.clone()),
+            ..r.next()
+        };
+        let step = Box::pin(crate::passes::orchestrate_ticket(&r.state, woken));
+        if let Err(e) = step.await {
+            eprintln!("the step ended with: {e}");
+        }
+        let again = planner(from).unwrap_or_else(|| panic!("no new plan: {}", r.story()));
+        assert!(again.contains(said), "{again}");
     });
 }
 

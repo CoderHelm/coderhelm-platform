@@ -164,10 +164,13 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>, Coder) 
             asked: req["messages"].to_string(),
         });
         let writes = codes.lock().unwrap().clone();
-        if let Some((text, message)) = writes.filter(|_| can_write(req)) {
-            let file = json!({"path": "src/cart/summary.ts", "content": text,
-                "message": message, "reason": "The ticket asks for it."});
-            return asks_for_tools(&[("write_file", file)]);
+        if !writes.is_empty() && can_write(req) {
+            let file = |(path, text, message): &(&str, String, String)| {
+                let file = json!({"path": path, "content": text, "message": message,
+                    "reason": "The ticket asks for it."});
+                ("write_file", file)
+            };
+            return asks_for_tools(&writes.iter().map(file).collect::<Vec<_>>());
         }
         streamed(&match step {
             "plan" => planned.lock().unwrap().clone(),
@@ -191,9 +194,9 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>, Coder) 
     (calls, plan, coder)
 }
 
-/// What the cloud's coder writes into the cart's summary, and its commit's
+/// What the cloud's coder writes: each file's path, its text and its commit's
 /// message; nothing at first.
-type Coder = Arc<Mutex<Option<(String, String)>>>;
+type Coder = Arc<Mutex<Vec<(&'static str, String, String)>>>;
 
 /// A coder's first turn.
 fn can_write(req: &Value) -> bool {
@@ -8301,9 +8304,22 @@ fn wrote(text: &str) -> common::steer::Message {
 }
 
 impl Replay {
-    /// The cloud's coder writes `text` and commits it as `message`.
+    /// The cloud's coder writes `text` into the cart's summary and commits it
+    /// as `message`.
     fn codes(&self, text: &str, message: &str) {
-        *self.coder.lock().unwrap() = Some((text.into(), message.into()));
+        *self.coder.lock().unwrap() = vec![("src/cart/summary.ts", text.into(), message.into())];
+    }
+
+    /// It writes the plan's test too, so that nothing of the plan is left.
+    fn codes_the_plan(&self, text: &str, message: &str) {
+        self.codes(text, message);
+        let test = "it('shows a note', () => {});\n".to_string();
+        let test = (
+            "src/cart/summary.test.ts",
+            test,
+            "Cover the note".to_string(),
+        );
+        self.coder.lock().unwrap().push(test);
     }
 
     /// What the cloud's coder was asked in this run, its later calls last.
@@ -8390,7 +8406,7 @@ fn a_message_stands_beside_the_answers_and_in_the_writers_words() {
     deep(|| async {
         let mut r = Replay::new().await;
         r.step(r.ticket(None)).await;
-        r.codes(NOTED, "Show the note");
+        r.codes_the_plan(NOTED, "Show the note");
         let from = r.called();
         r.retries_in("failed", |m| {
             m.words = vec![wrote("Show it in italics")];
@@ -8408,11 +8424,10 @@ fn a_message_stands_beside_the_answers_and_in_the_writers_words() {
         assert!(first.contains("Which label does the note get?"), "{first}");
         assert!(first.contains("Gift message"), "{first}");
         assert_eq!(first.matches("Show it in italics").count(), 1, "{first}");
-        let calls = r.calls.lock().unwrap();
         let writes = |c: &&Call| c.asked.contains("Write a concise pull request description");
-        let writer = calls[from..].iter().find(writes);
-        let writer = writer.unwrap_or_else(|| panic!("no writer: {}", r.story()));
-        let told = &writer.asked;
+        let writer = r.calls.lock().unwrap()[from..].iter().find(writes).cloned();
+        let told = writer.unwrap_or_else(|| panic!("no writer: {}", r.whole_story()));
+        let told = told.asked;
         assert!(told.contains("Show it in italics"), "{told}");
         assert!(told.contains("does differently from the plan"), "{told}");
     });
@@ -9013,12 +9028,12 @@ fn a_message_isnt_quoted_by_a_comments_round_in_the_cloud() {
         assert_eq!(r.holds(&branch, path).as_deref(), Some(SHORTER), "{story}");
         let git = r.git.lock().unwrap();
         assert!(git.messages().count() > before + 1, "{story}");
+        let body = &git.pull.as_ref().expect("a pull request").body;
+        assert!(!body.contains(said), "{body}");
+        assert!(body.contains("what was asked for"), "{body}\n{story}");
         for message in git.messages() {
             assert!(!message.contains(said), "{message}");
         }
-        let body = &git.pull.as_ref().expect("a pull request").body;
-        assert!(body.contains("what was asked for"), "{body}\n{story}");
-        assert!(!body.contains(said), "{body}");
     });
 }
 
