@@ -393,6 +393,10 @@ impl Look {
         if tips.is_empty() {
             return Ok(true);
         }
+        // One of them that isn't there is an error; a known one may be missing.
+        let mut there = vec!["rev-list", "--no-walk"];
+        there.extend(tips.iter().map(String::as_str));
+        self.ask(&there)?;
         let mut args = vec!["rev-list", "--ignore-missing", "-n", "1"];
         args.extend(tips.iter().map(String::as_str));
         args.push("--not");
