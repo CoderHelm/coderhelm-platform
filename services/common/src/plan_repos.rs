@@ -34,6 +34,11 @@ pub const FIELD: &str = "plan_repos";
 /// while it is absent or 0 (`run_ending::PLAN_GATE`).
 pub const OWED_FIELD: &str = "plan_owed";
 
+/// The same count while a Retry has taken up an earlier run's plan and not
+/// yet coded it: it may still ask a person something, and is never written
+/// as done (`run_ending::DONE_GATE`).
+pub const TAKEN_UP_FIELD: &str = "plan_taken_up";
+
 /// The tasks a task list holds, done and in all: `- [x]` and `- [ ]` lines.
 pub fn count_tasks(md: &str) -> (u32, u32) {
     md.lines().fold((0, 0), |(d, t), l| {
