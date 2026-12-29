@@ -558,8 +558,12 @@ pub fn note(st: &super::State, checks_url: &str) -> String {
         .filter(|(_, u)| !u.is_empty())
         .map(|(t, u)| format!("[{t}]({u})"))
         .collect();
+    // On their own line, where a long repository's name can't cut them; one
+    // line each when both don't fit.
     if !links.is_empty() {
-        out.push_str(&format!(" {}.", links.join(", ")));
+        let one = links.join(", ");
+        let fits = one.chars().count() <= crate::comment_style::MAX_LINE_CHARS;
+        out.push_str(&format!("\n{}", if fits { one } else { links.join("\n") }));
     }
     let frames = super::present::comment_frames(st);
     if !frames.is_empty() {
@@ -987,7 +991,7 @@ mod tests {
         st.why = String::new();
         let said = note(&st, "https://example.com/c");
         assert!(
-            said.ends_with("[Every frame](https://example.com/c)."),
+            said.ends_with("\n[Every frame](https://example.com/c)"),
             "{said}"
         );
         assert!(crate::comment_style::lint(&said).is_empty(), "{said}");
@@ -1039,19 +1043,40 @@ mod tests {
             "{block}"
         );
 
-        // What reaches GitHub: the comment's style, then the ids' rules.
+        // The longest names GitHub and Expo take keep both links whole.
+        let long = State {
+            session: video.replace("shop-app", &"s".repeat(100)),
+            ..st.clone()
+        };
+        let far = format!(
+            "https://github.com/{}/{}/pull/7/checks",
+            "o".repeat(39),
+            "r".repeat(100)
+        );
         let place = crate::conversation::Place::Github {
             repo: "acme/shop-app".into(),
             number: 7,
         };
+        let said = crate::comment_style::for_thread(&note(&long, &far), &place, 5).unwrap();
+        assert!(
+            said.contains(&format!("\n[Every frame]({far})\n")),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!("\n[Video]({})\n", long.session)),
+            "{said}"
+        );
+        assert!(said.contains(&frame), "{said}");
+
+        // What reaches GitHub: the comment's style, then the ids' rules.
         let checks = "https://github.com/acme/shop-app/pull/7/checks";
         let said = crate::comment_style::for_thread(&note(&st, checks), &place, 5).unwrap();
         assert_eq!(crate::outbound_text::scrub(&said), said);
         assert_eq!(
             said,
             format!(
-                "UI proof of `abcdef1`: 1 of 1 checked: it works on this pull request. \
-                 [Every frame]({checks}), [Video]({video}).\n\
+                "UI proof of `abcdef1`: 1 of 1 checked: it works on this pull request.\n\
+                 [Every frame]({checks}), [Video]({video})\n\
                  <img src=\"{frame}\" width=\"260\" alt=\"This pull request\">"
             )
         );
