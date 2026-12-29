@@ -55,9 +55,19 @@ pub async fn unmark_plan_run(state: &WorkerState, msg: &TicketMessage) {
     write_plan_run(state, msg, "").await
 }
 
+/// The run field that says its saved plan is not to be built.
+const PLAN_DROPPED: &str = "plan_dropped";
+
 /// The saved plan is not to be built: neither the run that starts next (by
-/// its run or by its key) nor a later step of this one takes it up.
-pub async fn drop_saved_plan(state: &WorkerState, msg: &TicketMessage) {
+/// its run or by its key) nor a later step of this one takes it up. Said on
+/// the run as well as on the plan's files, so that one write that fails
+/// doesn't bring the plan back ([`is_dropped`]).
+pub async fn drop_saved_plan(state: &WorkerState, msg: &TicketMessage, run_id: &str) {
+    let said = [(PLAN_DROPPED, crate::passes::attr_s("yes"))];
+    let runs = crate::passes::local_run::tables(state);
+    if let Err(e) = runs.set_run(&msg.team_id, run_id, &said).await {
+        warn!(run_id, error = %e, "Could not say on the run that its plan is dropped");
+    }
     unmark_plan_run(state, msg).await;
     let prefix = crate::passes::openspec_prefix(
         &msg.team_id,
@@ -75,6 +85,16 @@ pub async fn drop_saved_plan(state: &WorkerState, msg: &TicketMessage) {
     {
         warn!(error = %e, "Could not drop the saved plan's key");
     }
+}
+
+/// Whether the plan whose run file names `owner` was dropped: it belongs to
+/// no run ([`unmark_plan_run`]), or that run dropped it.
+pub async fn is_dropped(state: &WorkerState, team_id: &str, owner: &str) -> bool {
+    let owner = owner.trim();
+    owner.is_empty()
+        || !crate::passes::local_run::land::rec_text(state, team_id, owner, PLAN_DROPPED)
+            .await
+            .is_empty()
 }
 
 async fn write_plan_run(state: &WorkerState, msg: &TicketMessage, run_id: &str) {

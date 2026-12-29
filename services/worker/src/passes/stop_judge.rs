@@ -352,14 +352,13 @@ pub fn ask_picture(
     p
 }
 
-/// The questions to post for a judged ask: the judge's own (with options,
-/// a default and a deadline), else what the step proposed.
 /// A step of run `run_id` other than the plan (a fix round) that changed
 /// nothing and was refused AWS reads since `since_ms`: when its work needs
-/// them ([`needs_aws_reads`]), the run waits on the one plain question with
-/// a grant button, and starts again by itself once it is granted
-/// (`run_wake::wake_aws_access_waits`). A read it didn't need is one line in
-/// the run's notes. `true` when the run now waits.
+/// them ([`needs_aws_reads`]), the run is marked as needing a person and its
+/// notes say which read to grant and where. The round's own end is written
+/// over the mark and the grant isn't kept on the run, so granting the read
+/// starts nothing by itself. A read it didn't need is one line in the
+/// run's notes too. `true` when the round needs the read.
 #[allow(clippy::too_many_arguments)]
 pub async fn hold_for_aws_access(
     state: &WorkerState,
@@ -430,18 +429,35 @@ pub async fn hold_for_aws_access(
         .await
         .is_ok();
     if wrote {
-        info!(
-            run_id,
-            step, "The step needs AWS access: the run waits on the grant"
+        info!(run_id, step, "The step needs an AWS read it was refused");
+        let note = aws_reads_wanted(
+            work.what,
+            &needs,
+            common::public_urls::app_url(&state.config.stage),
         );
+        super::add_progress_note(state, team_id, run_id, &note).await;
         super::webhooks::emit_run(state, team_id, run_id, "needs_input").await;
     }
     wrote
 }
 
-/// The step name of the decision whether work needs the AWS reads it was
+/// The step name of the decision whether a plan needs the AWS reads it was
 /// refused.
 pub const AWS_READS: &str = "aws_reads";
+
+/// The same for a fix round that changed nothing.
+pub const AWS_READS_ROUND: &str = "aws_reads_round";
+
+/// `text` in at most `max` bytes, saying so when some of it is left out: a
+/// judge that doesn't know reads a cut plan as an unfinished one.
+pub fn cut(text: &str, max: usize) -> String {
+    let text = text.trim();
+    let shown = common::truncate_str(text, max);
+    match text[shown.len()..].chars().count() {
+        0 => shown.to_string(),
+        more => format!("{shown}\n(cut here to fit: {more} more characters are written)"),
+    }
+}
 
 /// What the judge decides about work that was refused AWS reads.
 const AWS_READS_QUESTION: &str = "Can this work be finished as it is written here without the AWS \
@@ -449,12 +465,13 @@ reads it was refused? Decide only that, from the work itself. Proceed when it ca
 its cause are settled by what was read, and the refused read would only have confirmed them or \
 added detail. Ask for access only when the right change can't be known without the read: the work \
 guesses at what it would have shown, or leaves the change open until somebody reads it. When you \
-proceed, `assumption` says in one sentence what the work rests on instead, and `evidence` lists \
-the refused reads a reviewer of the pull request should know were not read (an empty list when \
-they don't bear on the change).";
+proceed, `assumption` says in one sentence what the work rests on instead: it can stand in a \
+public pull request, so it names no account number and no AWS resource.";
 
 /// Work that was refused AWS reads, as the judge reads it.
 pub struct Work<'a> {
+    /// The decision's step: [`AWS_READS`], [`AWS_READS_ROUND`].
+    pub step: &'a str,
     /// `plan`, `fix round`.
     pub what: &'a str,
     pub title: &'a str,
@@ -475,7 +492,7 @@ pub fn aws_reads_picture(work: &Work<'_>, needs: &[common::aws_access::Need]) ->
     }
     let mut p = Picture::new(
         Kind::Ask,
-        AWS_READS,
+        work.step,
         &format!(
             "The {} was made without reading {}, which AWS refused to CoderHelm's role",
             work.what,
@@ -510,19 +527,24 @@ pub fn aws_reads_picture(work: &Work<'_>, needs: &[common::aws_access::Need]) ->
 }
 
 /// Pure: what the judge decided about [`aws_reads_picture`]: the work needs
-/// the reads, or it doesn't. `None` when that can't be read from its answer
-/// (no usable answer, or a question about something else).
+/// the reads, or it doesn't. Any ask or hold is a "don't go on", whatever it
+/// asks about and also when it broke a rule of its form. `None` when the
+/// model gave no decision at all.
 pub fn aws_reads_needed(judged: &Judged) -> Option<bool> {
-    use judge::{PersonOnly, Source, Verdict};
+    use judge::{Source, Verdict};
+    let said = judged.replies().last().and_then(|r| r["verdict"].as_str());
+    if matches!(said, Some("ask" | "hold")) {
+        return Some(true);
+    }
     match (judged.verdict(), judged.source()) {
-        (Verdict::Proceed { .. }, Source::Model | Source::ModelReasked) => Some(false),
-        (Verdict::Ask(q), _) if q.person_only == PersonOnly::Access => Some(true),
-        _ => None,
+        (_, Source::Fallback(_)) => None,
+        (Verdict::Proceed { .. }, _) => Some(false),
+        (Verdict::Ask(_) | Verdict::Hold(_), _) => Some(true),
     }
 }
 
 /// Whether work goes no further without the AWS reads it was refused.
-/// `unread`: the answer when the judge's can't be read.
+/// `unread`: the answer when the judge gave none.
 pub async fn needs_aws_reads(
     state: &WorkerState,
     provider: &ModelProvider,
@@ -545,9 +567,8 @@ pub async fn needs_aws_reads(
     aws_reads_needed(&judged).unwrap_or(unread)
 }
 
-/// Pure: the run's one line about AWS reads its work went on without, with
-/// where they are granted.
-pub fn aws_reads_note(what: &str, needs: &[common::aws_access::Need], app: &str) -> String {
+/// The refused reads by account, and where each is granted.
+fn refused_and_links(needs: &[common::aws_access::Need], app: &str) -> (String, String) {
     use common::aws_access::{and_list, Grant};
     let grants = Grant::by_account(needs);
     let refused: Vec<String> = grants
@@ -558,34 +579,46 @@ pub fn aws_reads_note(what: &str, needs: &[common::aws_access::Need], app: &str)
         .iter()
         .map(|g| format!("{}{}", app.trim_end_matches('/'), g.path()))
         .collect();
+    (and_list(&refused), and_list(&links))
+}
+
+/// Pure: the run's one line about AWS reads its work went on without, with
+/// where they are granted.
+pub fn aws_reads_note(what: &str, needs: &[common::aws_access::Need], app: &str) -> String {
+    let (refused, links) = refused_and_links(needs, app);
     format!(
-        "AWS refused CoderHelm's role a read of {}. The {what} goes on without it; the read can \
-         be granted for later runs at {}",
-        and_list(&refused),
-        and_list(&links)
+        "AWS refused CoderHelm's role a read of {refused}. The {what} goes on without it; the \
+         read can be granted for later runs at {links}"
     )
 }
 
-/// Pure: what the pull request says about AWS reads the work went on
-/// without; `None` when the judge named none a reviewer should know of.
-pub fn aws_reads_item(r: &Record) -> Option<String> {
-    let rests_on = if r.source.starts_with("fallback:") {
-        "The work rests on what was read".to_string()
-    } else {
-        let cited = serde_json::from_str::<Vec<Value>>(&r.replies)
-            .ok()
-            .and_then(|a| Some(a.last()?["evidence"].as_array()?.len()))
-            .unwrap_or(0);
-        if cited == 0 {
-            return None;
-        }
-        r.detail.trim().trim_end_matches('.').to_string()
+/// Pure: the run's one line about AWS reads its work can't be done without.
+pub fn aws_reads_wanted(what: &str, needs: &[common::aws_access::Need], app: &str) -> String {
+    let (refused, links) = refused_and_links(needs, app);
+    format!(
+        "The {what} needs a read AWS refused CoderHelm's role: {refused}. Grant it at {links}, \
+         then comment on the pull request to start the {what} again"
+    )
+}
+
+/// Pure: what the pull request says about AWS reads the plan was built
+/// without: which, and what the plan rests on instead. A pull request can
+/// be public, so account numbers and resource names are taken out, and the
+/// judge's sentence with them when they can't be told apart.
+pub fn aws_reads_item(r: &Record) -> String {
+    let needs = serde_json::from_str::<Picture>(&r.picture).map(|p| p.aws_needs);
+    let rests_on = match &needs {
+        Ok(_) if !r.source.starts_with("fallback:") => r.detail.trim().trim_end_matches('.'),
+        _ => "The plan rests on what was read",
     };
-    Some(format!(
-        "{}. {rests_on}. The read can be granted under Settings, Integrations, AWS; this change \
-         doesn't wait for it.",
-        r.reason.trim().trim_end_matches('.')
-    ))
+    common::aws_access::without_names(
+        &format!(
+            "{}. {rests_on}. The read can be granted under Settings, Integrations, AWS; this \
+             change doesn't wait for it.",
+            r.reason.trim().trim_end_matches('.')
+        ),
+        needs.as_deref().unwrap_or_default(),
+    )
 }
 
 /// Pure: the ask a step proposes for the AWS reads it was refused, in the
@@ -610,6 +643,8 @@ fn attr(v: &str) -> aws_sdk_dynamodb::types::AttributeValue {
     aws_sdk_dynamodb::types::AttributeValue::S(v.to_string())
 }
 
+/// The questions to post for a judged ask: the judge's own (with options,
+/// a default and a deadline), else what the step proposed.
 pub fn questions_for(
     judged: &Judged,
     proposed: &[common::run_questions::Question],
@@ -716,8 +751,12 @@ pub async fn assumptions(
 pub fn assumption_items(records: &[Record]) -> Vec<super::proof::Finding> {
     let mut out: Vec<super::proof::Finding> = Vec::new();
     for r in records.iter().filter(|r| r.verdict == "proceed") {
+        // A round that changed nothing has nothing to tell a reviewer.
+        if r.step == AWS_READS_ROUND {
+            continue;
+        }
         let detail = if r.step == AWS_READS {
-            aws_reads_item(r).unwrap_or_default()
+            aws_reads_item(r)
         } else {
             r.detail.clone()
         };
@@ -1198,6 +1237,7 @@ mod tests {
 
     fn a_round<'a>(written: &'a str) -> Work<'a> {
         Work {
+            step: AWS_READS_ROUND,
             what: "fix round",
             title: "Show the gift note",
             body: "The note shows in the cart.",
@@ -1219,8 +1259,9 @@ mod tests {
     }
 
     /// The decision is the judge's, never a rule's or a word's: the same
-    /// refused read is needed or not by what the judge says of the work. A
-    /// question about something else, or no answer, decides nothing.
+    /// refused read is needed or not by what the judge says of the work. Any
+    /// ask or hold is a "don't go on", also one about something else and one
+    /// that broke the rules twice; only no decision at all is unread.
     #[tokio::test]
     async fn the_judge_says_whether_the_work_needs_a_refused_read() {
         // One read a scope grants, one only an added statement does.
@@ -1233,35 +1274,80 @@ mod tests {
             let yes = judged(vec![ask], &needs).await;
             assert_eq!(aws_reads_needed(&yes), Some(true), "{:?}", yes.source());
             let other = judged(vec![answer("ask", "product_choice", &[])], &needs).await;
-            assert_eq!(aws_reads_needed(&other), None);
+            assert_eq!(aws_reads_needed(&other), Some(true));
+            let readings = judged(vec![answer("ask", "divergent_readings", &[])], &needs).await;
+            assert_eq!(aws_reads_needed(&readings), Some(true));
+            let mut hold = answer("hold", "", &["E1"]);
+            hold["blocker"] = "nobody knows yet what the total is made of".into();
+            let hold = judged(vec![hold], &needs).await;
+            assert!(hold.hold().is_some(), "{:?}", hold.source());
+            assert_eq!(aws_reads_needed(&hold), Some(true));
+            let mut broken = answer("ask", "product_choice", &[]);
+            broken["options"] = serde_json::json!([]);
+            let broken = judged(vec![broken.clone(), broken], &needs).await;
+            assert!(matches!(broken.source(), judge::Source::Fallback(_)));
+            assert_eq!(aws_reads_needed(&broken), Some(true));
             assert_eq!(aws_reads_needed(&judged(vec![], &needs).await), None);
         }
     }
 
-    /// The pull request names a read the work went on without only when a
-    /// reviewer should know of it, as a note and never as a person's item.
+    /// The pull request says which read a plan was built without, always, as
+    /// a note and never as a person's item. It can be public: no account
+    /// number and no resource name reaches it, the judge's own words
+    /// included. A fix round that changed nothing tells it nothing.
     #[tokio::test]
-    async fn the_pull_request_names_a_refused_read_only_when_it_matters() {
-        let needs = refused("apigateway:GET");
-        let item = |j: &Judged| {
-            let p = aws_reads_picture(&a_round("Nothing changed."), &needs);
-            assumption_items(&[Record::new(&run_subject("01RUN"), j, &p, "")])
+    async fn the_pull_request_names_the_read_and_nothing_private() {
+        let arn = "arn:aws:s3:::fernway-orders-export/2026/totals.csv";
+        let needs = vec![common::aws_access::Need {
+            account: "123456789012".into(),
+            action: "s3:ListBucket".into(),
+            resource: arn.into(),
+            ..Default::default()
+        }];
+        let item = |j: &Judged, step: &str| {
+            let mut work = a_round("- [ ] `src/cart.ts`: [modify] Show the note");
+            (work.step, work.what) = (step, "plan");
+            let p = aws_reads_picture(&work, &needs);
+            let mut r = Record::new(&run_subject("01RUN"), j, &p, "");
+            r.step = step.to_string();
+            assumption_items(&[r])
         };
-        assert!(item(&judged(vec![answer("proceed", "", &[])], &needs).await).is_empty());
-        for j in [
-            judged(vec![answer("proceed", "", &["E1"])], &needs).await,
-            judged(vec![], &needs).await,
+        let mut says = answer("proceed", "", &[]);
+        says["assumption"] = format!(
+            "the code sums the lines, as {arn} in account 123456789012 (1234-5678-9012) and the \
+             bucket Fernway-Orders-Export would show"
+        )
+        .into();
+        let told = judged(vec![says], &needs).await;
+        assert!(item(&told, AWS_READS_ROUND).is_empty());
+        for (j, words) in [
+            (told, "the code sums the lines, as"),
+            (judged(vec![], &needs).await, "rests on what was read"),
         ] {
-            let items = item(&j);
+            let items = item(&j, AWS_READS);
             assert_eq!(items.len(), 1);
-            assert!(items[0].detail.contains("without reading API Gateway"));
-            assert!(items[0].detail.contains("doesn't wait for it"));
-            // An account's number stays out of a pull request.
-            assert!(!items[0].detail.contains("123456789012"));
+            let d = &items[0].detail;
+            assert!(d.contains("The plan was made without reading"), "{d}");
+            assert!(d.contains(words), "{d}");
+            assert!(d.contains("doesn't wait for it"), "{d}");
+            for private in ["123456789012", "1234-5678-9012", "arn:", "totals.csv"] {
+                assert!(!d.contains(private), "{private} in {d}");
+            }
+            assert!(!d.to_lowercase().contains("fernway-orders"), "{d}");
             let (open, noted) = super::super::settle::gate_assumptions(&items);
             assert!(open.is_empty(), "{open:?}");
             assert_eq!(noted.len(), 1);
         }
+    }
+
+    /// A judge is told when what it reads was cut, so it doesn't take a cut
+    /// plan for an unfinished one.
+    #[test]
+    fn a_cut_text_says_so() {
+        assert_eq!(cut(" - [ ] one ", 20), "- [ ] one");
+        let long = cut(&"é".repeat(30), 21);
+        assert!(long.starts_with(&"é".repeat(10)));
+        assert!(long.contains("20 more characters are written"), "{long}");
     }
 
     #[test]
@@ -1280,16 +1366,23 @@ mod tests {
             "https://app.example/settings/integrations/aws/access/?account=123456789012"
         ));
         assert!(!n.contains('\n'));
+        let w = aws_reads_wanted("fix round", &needs, "https://app.example/");
+        assert!(
+            w.contains("in account 210987654321. Grant it at https://app.example/"),
+            "{w}"
+        );
+        assert!(w.contains("comment on the pull request"), "{w}");
     }
 
-    /// A fix round that changed nothing (it answered a comment) waits on a
-    /// refused read only when its work needs it; an answer that can't be
-    /// read asks, as the round showed no way on without it.
+    /// A fix round that changed nothing (it answered a comment) asks for a
+    /// refused read only when its work needs it; with no answer it asks, as
+    /// the round showed no way on without it.
     #[tokio::test]
-    async fn a_fix_round_waits_only_for_a_read_it_needs() {
+    async fn a_fix_round_asks_only_for_a_read_it_needs() {
         for (says, waits) in [
             (answer("proceed", "", &[]).to_string(), false),
             (answer("ask", "access", &[]).to_string(), true),
+            (answer("ask", "product_choice", &[]).to_string(), true),
             ("nothing anyone can read".to_string(), true),
         ] {
             let aws = crate::fake_aws::start().await;
@@ -1341,8 +1434,10 @@ mod tests {
             let row = aws.store.rows("runs").remove(0);
             let status = if waits { "needs_input" } else { "running" };
             assert_eq!(row["status"], s(status), "{says}");
-            let told = row["progress_notes"].to_string().contains("AWS refused");
-            assert_eq!(told, !waits, "{row:#}");
+            let notes = row["progress_notes"].to_string();
+            assert_eq!(notes.contains("goes on without it"), !waits, "{row:#}");
+            assert_eq!(notes.contains("Grant it at "), waits, "{row:#}");
+            assert_eq!(notes.matches("AWS refused").count(), 1, "{row:#}");
         }
     }
 

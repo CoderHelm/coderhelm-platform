@@ -1407,12 +1407,10 @@ Rules:
     let mut commit_subject = String::new();
     let wrote = *executor.files_modified.lock().unwrap() || checks_only;
     // A round that changed nothing because AWS refused a read it needs (the
-    // stop judge says so; an answered comment needs none) waits on the one
-    // plain question with a grant button, like the other steps; it starts
-    // again by itself once the read is granted.
-    if !wrote
-        && held_work.is_none()
-        && super::stop_judge::hold_for_aws_access(
+    // stop judge says so; an answered comment needs none) says on the run
+    // which read to grant, and goes on to its replies.
+    if !wrote && held_work.is_none() {
+        super::stop_judge::hold_for_aws_access(
             state,
             &provider,
             &mut usage,
@@ -1422,24 +1420,17 @@ Rules:
             round_started_ms,
             &common::run_ending::pr_url(&msg.repo_owner, &msg.repo_name, msg.pr_number),
             &super::stop_judge::Work {
+                step: super::stop_judge::AWS_READS_ROUND,
                 what: "fix round",
                 title: &ticket_info.title,
                 body: &ticket_info.body,
                 written: &format!(
                     "The round answered these comments and changed no file:\n{}\n\nWhat it \
                      said:\n{}",
-                    common::truncate_str(&formatted, 2500),
-                    common::truncate_str(&response, 3000)
+                    super::stop_judge::cut(&formatted, 2500),
+                    super::stop_judge::cut(&response, 3000)
                 ),
             },
-        )
-        .await
-    {
-        super::add_progress_note(
-            state,
-            &msg.team_id,
-            &msg.run_id,
-            "The fix round needs AWS access it was refused: the run asks for it and carries on once it is granted.",
         )
         .await;
     }

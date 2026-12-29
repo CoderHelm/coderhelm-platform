@@ -1903,6 +1903,76 @@ impl Grant {
     }
 }
 
+/// What stands where an AWS name was in [`without_names`].
+pub const NAME_LEFT_OUT: &str = "(name left out)";
+
+/// Pure: `text` as it may stand in a pull request, which can be public: no
+/// account number, no ARN and no name of a resource AWS refused in `needs`.
+pub fn without_names(text: &str, needs: &[Need]) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static ARN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"arn:aws[a-z-]*:[^\s"'`,;)]+"#).expect("valid pattern"));
+    static IN_ACCOUNT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(in|of|from|for) (?:the )?(?:AWS )?account \d{4}[ -]?\d{4}[ -]?\d{4}\b")
+            .expect("valid pattern")
+    });
+    static ACCOUNT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b\d{4}[ -]?\d{4}[ -]?\d{4}\b").expect("valid pattern"));
+    let mut out = ARN.replace_all(text, NAME_LEFT_OUT).into_owned();
+    let mut names: Vec<String> = needs
+        .iter()
+        .flat_map(|n| resource_names(&n.resource))
+        .collect();
+    // The longest first: a path before its last part.
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    names.dedup();
+    for n in names {
+        let Ok(re) = Regex::new(&format!("(?i){}", regex::escape(&n))) else {
+            continue;
+        };
+        out = re.replace_all(&out, NAME_LEFT_OUT).into_owned();
+    }
+    let out = IN_ACCOUNT.replace_all(&out, "$1 the AWS account");
+    ACCOUNT.replace_all(&out, "(number left out)").into_owned()
+}
+
+/// The names in a refused resource's ARN: `orders-export` and
+/// `orders-export/2026/a.csv` for an object, `/aws/lambda/checkout` and
+/// `checkout` for a log group. Never the type before it.
+fn resource_names(arn: &str) -> Vec<String> {
+    let parts: Vec<&str> = arn.splitn(6, ':').collect();
+    let [_, _, service, _, _, resource] = parts.as_slice() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let pieces: Vec<&str> = resource.split(':').collect();
+    for (i, piece) in pieces.iter().enumerate() {
+        // `log-group:<name>`, `table/<name>`: the first word is the type.
+        let named = if i == 0 && pieces.len() > 1 {
+            continue;
+        } else if i == 0 && *service != "s3" && !piece.starts_with('/') {
+            piece.split_once('/').map_or(*piece, |(_, rest)| rest)
+        } else {
+            piece
+        };
+        out.push(named.to_string());
+        let inside: Vec<&str> = named.split('/').filter(|p| !p.is_empty()).collect();
+        if *service == "s3" {
+            out.extend(inside.first().map(|p| p.to_string()));
+        }
+        // An API's path alternates types and ids; elsewhere the last part
+        // is the name.
+        if *service == "apigateway" {
+            out.extend(inside.iter().skip(1).step_by(2).map(|p| p.to_string()));
+        } else {
+            out.extend(inside.last().map(|p| p.to_string()));
+        }
+    }
+    out.retain(|n| n.chars().filter(|c| c.is_alphanumeric()).count() > 3 && !n.contains('*'));
+    out
+}
+
 /// Pure: the role CoderHelm reads through for `account`'s access: the
 /// account's own connection, or, when the team adopted a hand-made
 /// `CoderhelmReadOnly` role, that role as one of the team's data sources

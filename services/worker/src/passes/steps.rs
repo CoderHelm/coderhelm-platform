@@ -284,6 +284,14 @@ pub struct PlanState {
     /// usable (see [`MAX_PLAN_RETRIES`]).
     #[serde(default)]
     pub plan_retries: u32,
+    /// When planning started (Unix milliseconds): an AWS read refused from
+    /// then on was refused to this plan, whichever step builds it. 0 on a
+    /// state from before it was kept.
+    #[serde(default)]
+    pub started_ms: i64,
+    /// Whether the plan needs the AWS reads it was refused is decided.
+    #[serde(default)]
+    pub reads_settled: bool,
 }
 
 impl PlanState {

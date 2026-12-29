@@ -8,8 +8,9 @@
 //! refused read goes on to coding, with the read in one line of the run's
 //! notes; a plan that can't know the fix without it still asks before any
 //! code, the grant wakes that run, and the plan written without the read is
-//! never built. When the stop judge's answer can't be read, a plan whose fix
-//! the planner settled is built and one without a settled fix asks.
+//! never built. Any question the stop judge has is a "don't go on". When it
+//! gives no answer, a plan whose fix the planner settled is built and one
+//! without a settled fix, or with something open, asks.
 
 use std::sync::{Arc, Mutex};
 
@@ -31,15 +32,17 @@ const FIXED: &str = "test(\"the gift note shows\", async ({ page }) => {\n  awai
 enum Judge {
     NotNeeded,
     Needed,
+    /// A question about something else than the read.
+    Choice,
     Unreadable,
 }
 
 impl Judge {
     fn says(self) -> String {
-        let answer = |verdict: &str, assumption: &str| {
+        let answer = |verdict: &str, only: &str, assumption: &str| {
             json!({"verdict": verdict, "assumption": assumption,
                 "question": "Can someone allow the read the plan rests on?",
-                "person_only": "access", "tried": ["made the read: refused"],
+                "person_only": only, "tried": ["made the read: refused"],
                 "options": ["Allow it", "Skip it"], "default": "Allow it", "deadline_hours": 4,
                 "blocker": "", "evidence": [], "category": "", "location": ""})
             .to_string()
@@ -47,9 +50,11 @@ impl Judge {
         match self {
             Judge::NotNeeded => answer(
                 "proceed",
+                "",
                 "the test reads the note before the page has drawn it, as its code shows",
             ),
-            Judge::Needed => answer("ask", ""),
+            Judge::Needed => answer("ask", "access", ""),
+            Judge::Choice => answer("ask", "product_choice", ""),
             Judge::Unreadable => "nothing anyone can read".to_string(),
         }
     }
@@ -140,14 +145,23 @@ impl Run {
                 "repo": "fernway/shop", "base_branch": "main", "installation_id": 7,
                 "issue_number": 0, "pr_number": 0, "created_at": now, "updated_at": now}),
         );
-        // Refused while the plan was written: after the step's start.
-        let need = need();
-        put(
-            "settings",
-            json!({"pk": TEAM, "sk": format!("AWS_NEED#{id}#{ACCOUNT}#{}", need.scope),
-                "record_type": "aws_access_need", "need": serde_json::to_string(&need).unwrap(),
-                "at": chrono::Utc::now().timestamp_millis() + 3_600_000}),
-        );
+        // Refused while an earlier step wrote the plan, which this one takes
+        // up; another read, in another account, before planning started.
+        let refused = |need: &common::aws_access::Need, ago: i64| {
+            json!({"pk": TEAM,
+                "sk": format!("AWS_NEED#{id}#{}#{}", need.account, need.scope),
+                "record_type": "aws_access_need", "need": serde_json::to_string(need).unwrap(),
+                "at": chrono::Utc::now().timestamp_millis() - ago})
+        };
+        put("settings", refused(&need(), 60_000));
+        let mut before = need();
+        before.account = "012345678901".into();
+        put("settings", refused(&before, 300_000));
+        let mut planned = crate::passes::steps::PlanState::new("fernway", "shop", "main");
+        planned.planned(&[]);
+        planned.checked = true;
+        planned.started_ms = chrono::Utc::now().timestamp_millis() - 120_000;
+        crate::passes::steps::save_plan(&state, TEAM, &id, &planned).await;
         let prefix = crate::passes::openspec_prefix(TEAM, KEY, "fernway", "shop");
         let fix = json!({"fix_location": "code", "intent": "bug",
             "cause": "The test reads the note before the page has drawn it.",
@@ -243,7 +257,7 @@ impl Run {
     }
 
     /// The run went on to code its plan, and told the refused read once.
-    fn went_on(&self) {
+    async fn went_on(&self) {
         assert!(self.coded(), "nothing was coded\n{}", self.story());
         let row = self.row();
         assert_ne!(row["status"], json!("needs_input"), "{}", self.story());
@@ -251,6 +265,11 @@ impl Run {
             row[common::run_questions::FIELD_QUESTIONS].is_null(),
             "{}",
             self.story()
+        );
+        let steps = crate::passes::steps::load(&self.state, TEAM, &self.id).await;
+        assert!(
+            steps.planning().is_none_or(|p| p.reads_settled),
+            "a later step would decide it again"
         );
         let notes = row["progress_notes"].to_string();
         assert_eq!(notes.matches("AWS refused").count(), 1, "{notes}");
@@ -280,6 +299,7 @@ impl Run {
         let waits = crate::passes::run_wake::aws_access_waits(&items);
         assert_eq!(waits.len(), 1, "{}", self.story());
         let grant = common::run_wake::aws_grant_of(&items[0]).expect("the grant it asks for");
+        assert_eq!(grant.account, ACCOUNT, "the grant of an earlier refusal");
         let wait = common::run_wait::WaitingOn::of_item(&items[0]).unwrap_or_default();
         let wakes = |scopes: &[&str]| {
             let held = common::aws_access::Access {
@@ -305,8 +325,37 @@ impl Run {
             "the plan written without the read would be built"
         );
         let prefix = crate::passes::openspec_prefix(TEAM, KEY, "fernway", "shop");
-        let key = format!("{prefix}/{}", crate::passes::plan::PLAN_KEY_FILE);
+        let file = |name: &str| format!("{prefix}/{name}");
+        let key = file(crate::passes::plan::PLAN_KEY_FILE);
         assert!(self.aws.store.object("bucket", &key).is_none());
+        // Nor when the plan's files couldn't be changed.
+        let by_key = || {
+            crate::passes::load_existing_plan(
+                &self.state,
+                TEAM,
+                KEY,
+                "fernway",
+                "shop",
+                "the ticket",
+                "the plan's key",
+            )
+        };
+        self.aws
+            .store
+            .put_object("bucket", &key, b"the plan's key".to_vec());
+        assert!(by_key().await.plan.is_none(), "taken up by its key");
+        self.aws.store.put_object(
+            "bucket",
+            &file(crate::passes::plan::PLAN_RUN_FILE),
+            self.id.clone().into_bytes(),
+        );
+        assert!(by_key().await.plan.is_none(), "taken up by its key");
+        assert!(
+            crate::passes::load_run_plan(&self.state, &self.next(), &self.id)
+                .await
+                .is_none(),
+            "taken up by its run"
+        );
     }
 }
 
@@ -331,7 +380,7 @@ fn codes(req: &Value) -> bool {
 fn a_complete_plan_goes_on_without_the_read_it_never_needed() {
     deep(|| async {
         let r = Run::planned(Judge::NotNeeded, true).await;
-        r.went_on();
+        r.went_on().await;
         // The judge had the plan and the refused read in view.
         let asked = r.asked.lock().unwrap();
         let seen = asked
@@ -351,8 +400,48 @@ fn a_plan_that_rests_on_the_read_asks_and_the_grant_wakes_it() {
 }
 
 #[test]
+fn a_question_about_something_else_is_no_go_ahead() {
+    deep(|| async { Run::planned(Judge::Choice, true).await.waits().await });
+}
+
+/// A plan is settled only with nothing left open on it.
+#[test]
+fn an_open_gap_or_question_is_not_a_settled_plan() {
+    let plan = |gaps: &[&str], questions: &[&str]| crate::passes::plan::PlanResult {
+        tasks: format!("- [ ] `{SPEC}`: [modify] Wait until the note is visible\n"),
+        fix: serde_json::from_value(json!({"fix_location": "code", "cause": "Read too early.",
+            "open_gaps": gaps, "questions": questions}))
+        .ok(),
+        ..Default::default()
+    };
+    assert!(crate::passes::fix_is_decided(&plan(&[], &[])));
+    assert!(!crate::passes::fix_is_decided(&plan(
+        &["who calls it wasn't read"],
+        &[]
+    )));
+    assert!(!crate::passes::fix_is_decided(&plan(
+        &[],
+        &["Which total does the note show?"]
+    )));
+}
+
+/// The judge is told when the plan it reads was cut.
+#[test]
+fn a_cut_plan_says_so_to_the_judge() {
+    let task = format!("- [ ] `{SPEC}`: [modify] Wait until the note is visible\n");
+    let plan = |n: usize| {
+        crate::passes::plan_in_short(&crate::passes::plan::PlanResult {
+            tasks: task.repeat(n),
+            ..Default::default()
+        })
+    };
+    assert!(!plan(2).contains("cut here"));
+    assert!(plan(80).contains("cut here to fit"));
+}
+
+#[test]
 fn an_unreadable_decision_builds_a_settled_plan() {
-    deep(|| async { Run::planned(Judge::Unreadable, true).await.went_on() });
+    deep(|| async { Run::planned(Judge::Unreadable, true).await.went_on().await });
 }
 
 #[test]
