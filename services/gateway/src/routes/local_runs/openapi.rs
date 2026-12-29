@@ -42,6 +42,7 @@ refresh token). Saves that carry a `version` take it back in `If-Match`. Errors 
         super::steer::say,
         super::steer::cancel,
         super::steer::retry,
+        super::steer::answer,
         super::steer::start,
         super::tickets::list,
         super::tickets::start,

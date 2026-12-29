@@ -1590,3 +1590,117 @@ async fn an_older_run_is_found_by_its_ticket() {
     assert!(!has(&found(&state, &tok, "").await));
     assert!(has(&found(&state, &tok, "SHOP-77").await));
 }
+
+/// `coderhelm show` has what a run asked and `coderhelm answer` answers it
+/// as the machine's person, for a run in the cloud and one on a machine:
+/// the page's own path, once.
+#[tokio::test]
+async fn a_runs_questions_are_read_and_answered_from_the_terminal_once() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    f.store.put(
+        "main",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("META")),
+            ("github_install_id", json!(7)),
+        ],
+    );
+    let asked = json!({"questions": [
+        {"id": "q1", "question": "Which stores get the new total?", "why": "Each has its own page.",
+         "suggestions": ["Online only", "Every store"], "changes": "One page or three.",
+         "checked": ["pages/total.tsx is read by all three"], "evidence": ["pages/total.tsx:4"]},
+        {"id": "q2", "question": "Is tax shown?"}
+    ]});
+    let set = |id: &str, status: &str, more: &[(&str, Value)]| {
+        let mut all = vec![
+            ("repo", json!("larkspur/checkout")),
+            ("ticket_source", json!("jira")),
+            ("ticket_body", json!("Show it.")),
+            ("installation_id", json!(7)),
+            ("assignee_id", json!(PRIYA)),
+            ("questions", json!(asked.to_string())),
+        ];
+        all.extend(more.iter().cloned());
+        put_run(&f, id, status, &all);
+    };
+    let answer = |id: &'static str, given: Value| {
+        let (state, tok) = (state.clone(), tok.clone());
+        async move {
+            let post = serde_json::from_value(json!({ "answers": given })).unwrap();
+            read(steer::answer(State(state), bearer(&tok), Path(id.into()), Json(post)).await).await
+        }
+    };
+    let good = || json!([{"question_id": "q1", "answer": "Online only"}]);
+    set("RUNQ1", "needs_input", &[]);
+    set(
+        "RUNQ2",
+        "needs_input",
+        &[
+            ("executor", json!("local")),
+            ("runner_machine", json!("Priya's MacBook")),
+        ],
+    );
+    for id in ["RUNQ1", "RUNQ2"] {
+        let q = rows(&state, &tok, id, false).await[0]["questions"].clone();
+        assert_eq!(
+            q[0],
+            json!({"id": "q1", "question": "Which stores get the new total?",
+                "why": "Each has its own page.", "suggestions": ["Online only", "Every store"],
+                "changes": "One page or three.",
+                "checked": ["pages/total.tsx is read by all three"]})
+        );
+        assert_eq!((&q[1]["why"], &q[1]["checked"]), (&json!(""), &json!([])));
+        // Refused in words, and nothing goes on.
+        for bad in [
+            json!([]),
+            json!([{"question_id": "q1", "answer": " "}]),
+            json!([{"question_id": "q9", "answer": "Yes"}]),
+        ] {
+            let (s, v) = answer(id, bad).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+            assert!(!v["message"].as_str().unwrap().is_empty());
+        }
+        let (s, v) = answer(id, good()).await;
+        assert_eq!(
+            (s, &v["status"]),
+            (StatusCode::OK, &json!("continuing")),
+            "{v}"
+        );
+        let next = v["run_id"].as_str().unwrap();
+        assert!(!next.is_empty() && next != id);
+        // Kept as this person's, and only once.
+        let row = &rows(&state, &tok, id, false).await[0];
+        assert_eq!(row["status"], "retried");
+        assert!(row.get("questions").is_none(), "{row}");
+        let (s, v) = answer(id, good()).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    }
+    // The new run of each gets the answer, and gets it once.
+    let sent = f.store.sent();
+    let given = sent.iter().filter(|m| m.contains("Online only")).count();
+    assert_eq!(given, 2, "{sent:?}");
+    // Their own access: a role that can't start work can't answer.
+    set("RUNQ5", "needs_input", &[]);
+    super::tests::member(&f, PRIYA, "viewer", Some("priya-raman"), "active");
+    let (s, v) = answer("RUNQ5", good()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    super::tests::member(&f, PRIYA, "member", Some("priya-raman"), "active");
+    // With a person, or no longer waiting: nothing to answer, and why.
+    set(
+        "RUNQ3",
+        "needs_input",
+        &[("local_state", json!("taken_over"))],
+    );
+    set("RUNQ4", "running", &[]);
+    for id in ["RUNQ3", "RUNQ4"] {
+        assert!(rows(&state, &tok, id, false).await[0]
+            .get("questions")
+            .is_none());
+        let (s, v) = answer(id, good()).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    }
+    // Not 404: the command reads that as an older server.
+    let (s, v) = answer("RUNNO", good()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+}

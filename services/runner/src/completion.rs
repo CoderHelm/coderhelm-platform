@@ -37,7 +37,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("continue", "let an interrupted run go on"),
     ("diff", "what a run changed so far"),
     ("retry", "try a run again"),
-    ("show", "one run: its state, plan and changed files"),
+    (
+        "show",
+        "one run: its state, plan, questions and changed files",
+    ),
+    ("answer", "answer what a run asked; it goes on"),
     ("wait", "wait until a run ends or needs you"),
     ("cancel", "end a run"),
     ("takeover", "take your run over on this machine"),
