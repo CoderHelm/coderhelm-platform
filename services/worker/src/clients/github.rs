@@ -7277,7 +7277,21 @@ impl GitHubClient {
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let url =
             format!("{API_BASE}/repos/{owner}/{repo}/commits/{git_ref}/check-runs?per_page=100");
-        self.get(&url).await
+        let mut all = self.get(&url).await?;
+        // GitHub lists 100 at a time, and at most 1,000.
+        for page in 2..=10 {
+            let listed = all["check_runs"].as_array().map_or(0, Vec::len);
+            if listed < (page - 1) * 100 {
+                break;
+            }
+            let mut more = self.get(&format!("{url}&page={page}")).await?;
+            let more = more["check_runs"].as_array_mut().map(std::mem::take);
+            let more = more.ok_or("GitHub's list of checks couldn't be read")?;
+            if let Some(runs) = all["check_runs"].as_array_mut() {
+                runs.extend(more);
+            }
+        }
+        Ok(all)
     }
 
     /// Create a check run on `head_sha` (needs the app's checks:write

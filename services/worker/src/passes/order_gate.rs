@@ -170,7 +170,7 @@ async fn run_ticket_of_pr(
     team_id: &str,
     repo: &str,
     number: u64,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     use aws_sdk_dynamodb::types::AttributeValue as A;
     let mut start = None;
     for _ in 0..RUN_PAGES {
@@ -192,7 +192,7 @@ async fn run_ticket_of_pr(
             Ok(o) => o,
             Err(e) => {
                 warn!(team_id, repo, number, error = %e, "The run of a pull request couldn't be read");
-                return None;
+                return Err(e.to_string());
             }
         };
         if let Some(t) = out
@@ -201,12 +201,14 @@ async fn run_ticket_of_pr(
             .find_map(|i| i.get("ticket_id").and_then(|v| v.as_s().ok()).cloned())
             .filter(|t| !t.is_empty())
         {
-            return Some(t);
+            return Ok(Some(t));
         }
         start = out.last_evaluated_key().cloned();
-        start.as_ref()?;
+        if start.is_none() {
+            break;
+        }
     }
-    None
+    Ok(None)
 }
 
 /// Pages of a repository's runs read to find one pull request's run.
@@ -214,37 +216,36 @@ const RUN_PAGES: usize = 20;
 
 /// A pull request about to merge (or enter the merge queue): when a binding
 /// deploy rule on one of its tickets is not met, or not known, the words that
-/// say what it waits on. `None`: nothing holds it, or the rules can't be read
-/// (CoderHelm's own trouble never holds a merge). The pull request is read
-/// only when the team has a deploy rule at all.
+/// say what it waits on. `None`: nothing holds it. What can't be read is an
+/// error, never "no order". The pull request is read only when the team has a
+/// deploy rule at all.
 pub async fn merge_hold(
     state: &WorkerState,
     msg: &common::messages::AwaitMergeMessage,
     github: &GitHubClient,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let team_id = msg.team_id.as_str();
-    let all = match rules(state).read(team_id).await {
-        Ok(s) => s.rules,
-        Err(e) => {
-            warn!(team_id, error = %e, "Order rules couldn't be read: not holding the merge");
-            return None;
-        }
+    let unread = |e: String| {
+        warn!(team_id, error = %e, "Order rules couldn't be read: not merging yet");
+        "couldn't read whether the deploy order holds this pull request".to_string()
     };
+    let all = rules(state).read(team_id).await.map_err(unread)?.rules;
     let deploys =
         |r: &order_rules::Rule| r.binding && r.kind == common::course_model::RuleKind::DeployAfter;
     if !all.iter().any(deploys) {
-        return None;
+        return Ok(None);
     }
     let pr = github
         .get_pull_request(&msg.repo_owner, &msg.repo_name, msg.pr_number)
         .await
-        .ok()?;
+        .map_err(|e| unread(e.to_string()))?;
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
     let mut keys = course_state::keys_of_pr(
         pr["title"].as_str().unwrap_or(""),
         pr["head"]["ref"].as_str().unwrap_or(""),
     );
-    if let Some(t) = run_ticket_of_pr(state, team_id, &repo, msg.pr_number).await {
+    let ticket = run_ticket_of_pr(state, team_id, &repo, msg.pr_number).await;
+    if let Some(t) = ticket.map_err(unread)? {
         if let Some(k) = order_rules::valid_key(&t) {
             if !keys.contains(&k) {
                 keys.push(k);
@@ -274,10 +275,10 @@ pub async fn merge_hold(
             lines.push(format!("{subject}: {}", b.text));
         }
     }
-    (!lines.is_empty()).then(|| {
+    Ok((!lines.is_empty()).then(|| {
         format!(
             "Held to deploy order. {}. CoderHelm merges this pull request when that holds.",
             lines.join("; ")
         )
-    })
+    }))
 }

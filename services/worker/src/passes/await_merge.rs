@@ -223,7 +223,8 @@ async fn ci_summary(
     sha: &str,
 ) -> Result<CheckSummary, BoxError> {
     let runs = github.list_check_runs_for_ref(owner, repo, sha).await?;
-    let runs = runs["check_runs"].as_array().cloned().unwrap_or_default();
+    let runs = runs["check_runs"].as_array().cloned();
+    let runs = runs.ok_or("GitHub's list of checks couldn't be read")?;
     let mut summary = classify_check_runs(&runs);
     // Without the statuses permission the check runs alone decide.
     if let Some(status) = github.commit_statuses(owner, repo, sha).await? {
@@ -1982,7 +1983,7 @@ async fn evaluate(
         repo,
         msg.pr_number,
     )
-    .await
+    .await?
     {
         if decision.action == Action::Merge {
             decision.action = Action::WaitForPeople;
@@ -2157,7 +2158,7 @@ async fn say_left_queue(
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
     let asked =
         super::review_fix::pr_constraints(state, &msg.team_id, owner, repo, msg.pr_number).await;
-    if record.status_body.is_empty() || !asked.may_comment() {
+    if record.status_body.is_empty() || !asked.is_ok_and(|a| a.may_comment()) {
         return;
     }
     let body = left_queue(&record.status_body, &msg.base_branch);
@@ -2231,7 +2232,7 @@ async fn merge(
     // ticket and the review thread, see `review_fix::constraints`): the gate
     // never merges it, whatever the team's on-approve setting.
     let asked =
-        super::review_fix::pr_constraints(state, &msg.team_id, owner, repo, msg.pr_number).await;
+        super::review_fix::pr_constraints(state, &msg.team_id, owner, repo, msg.pr_number).await?;
     if !asked.may_merge() {
         let reason = format!(
             "The requester asked not to merge this pull request (\"{}\")",
@@ -2266,7 +2267,7 @@ async fn merge(
             "",
             true,
         )
-        .await
+        .await?
         .filter(|r| !r.blocking.is_empty())
         {
             let reason = format!(
@@ -2290,7 +2291,7 @@ async fn merge(
     // Navigator: a deploy rule on this pull request's ticket holds the merge
     // (and the queue entry) until the ticket it goes after is deployed. The
     // gate reads again on the slow timer and on every deploy event's check.
-    if let Some(held) = super::order_gate::merge_hold(state, msg, github).await {
+    if let Some(held) = super::order_gate::merge_hold(state, msg, github).await? {
         info!(pr = msg.pr_number, held = %held, "await-merge: held to deploy order");
         lines.push((Mark::Waiting, held.clone()));
         set_state(

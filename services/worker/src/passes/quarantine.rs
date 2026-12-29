@@ -225,7 +225,10 @@ pub async fn gate(
         return Gate::Real;
     }
     // A failing legacy commit status isn't a test run.
-    if let Ok(Some(v)) = github.commit_statuses(owner, repo, git_ref).await {
+    let Ok(statuses) = github.commit_statuses(owner, repo, git_ref).await else {
+        return Gate::Real;
+    };
+    if let Some(v) = statuses {
         let any = v["statuses"].as_array().is_some_and(|s| !s.is_empty());
         if any && matches!(v["state"].as_str(), Some("failure" | "error")) {
             return Gate::Real;

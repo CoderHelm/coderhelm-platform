@@ -10732,6 +10732,84 @@ mod who_approves {
         });
     }
 
+    /// What could speak against the merge and can't be read holds it, and the
+    /// gate merges once it can.
+    #[test]
+    fn what_the_gate_cant_read_never_merges() {
+        let index = "index repo-index";
+        let asked = format!("{TEAM}#constraints");
+        let order = format!("{TEAM}|{}", common::order_rules::SK_PREFIX);
+        for (table, row) in [("settings", &asked), ("settings", &order)]
+            .into_iter()
+            .chain([("runs", &index.to_string())])
+        {
+            let row = row.clone();
+            deep(move || async move {
+                let r = ready_to_merge().await;
+                r.git.lock().unwrap().approved_by = vec!["devon-li"];
+                r.aws.store.fail_reads(table, &row);
+                r.merge_gate().await;
+                assert!(!r.merged(), "{row}: {}", r.gate_says());
+                r.aws.store.works_again();
+                r.merge_gate().await;
+                assert!(r.merged(), "{row}: {}", r.gate_says());
+            });
+        }
+    }
+
+    /// After its last try the gate says what it couldn't read.
+    #[test]
+    fn the_gate_says_what_it_couldnt_read() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            r.git.lock().unwrap().approved_by = vec!["devon-li"];
+            r.aws
+                .store
+                .fail_reads("settings", &format!("{TEAM}#constraints"));
+            r.merge_gate_looks(false, true, 99).await;
+            let says = r.gate_says();
+            assert!(!r.merged(), "{says}");
+            assert!(says.contains("asked not to merge"), "{says}");
+        });
+    }
+
+    /// The change can't be read for its links right before the merge.
+    #[test]
+    fn links_that_cant_be_checked_never_merge() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            let branch = r.git.lock().unwrap().pull.as_ref().unwrap().branch.clone();
+            let change: &'static str = format!("/compare/main...{branch}").leak();
+            {
+                let mut g = r.git.lock().unwrap();
+                g.approved_by = vec!["devon-li"];
+                g.refuses = Some(change);
+            }
+            r.merge_gate().await;
+            assert!(!r.merged(), "{}", r.gate_says());
+            r.git.lock().unwrap().refuses = None;
+            r.merge_gate().await;
+            assert!(r.merged(), "{}", r.gate_says());
+        });
+    }
+
+    #[test]
+    fn a_failed_check_after_the_first_hundred_holds_the_merge() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            {
+                let mut g = r.git.lock().unwrap();
+                g.approved_by = vec!["devon-li"];
+                g.failed_late = true;
+            }
+            r.merge_gate().await;
+            assert!(!r.merged(), "{}", r.gate_says());
+            r.git.lock().unwrap().failed_late = false;
+            r.merge_gate().await;
+            assert!(r.merged(), "{}", r.gate_says());
+        });
+    }
+
     /// One read that fails says nothing; a second in a row does.
     #[test]
     fn a_pull_request_that_cant_be_read_twice_leaves_the_queue() {
