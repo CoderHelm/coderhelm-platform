@@ -259,7 +259,9 @@ mod tests {
         }
         rec.status = "awaiting_ci".into();
         assert!(settled(&rec, true).is_none(), "a fix waits");
-        rec = after(&rec, settled(&rec, false).unwrap());
+        let over = settled(&rec, false);
+        assert!(over.is_some(), "its round is over");
+        rec = after(&rec, over.unwrap());
         assert!(settled(&rec, false).is_none(), "once");
         rec.status = "running".into();
         assert_eq!(shown(&rec, true)[0].state, "done");
