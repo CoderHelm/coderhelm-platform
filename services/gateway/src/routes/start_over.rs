@@ -79,6 +79,17 @@ impl Work<'_> {
         if at.is_empty() {
             return Err(Stays::Unread("GitHub named no commit".into()));
         }
+        let r = ask(format!("/repos/{repo}")).await?.unwrap_or_default();
+        let default = r["default_branch"].as_str().unwrap_or("");
+        if default.is_empty() {
+            return Err(Stays::Unread("GitHub named no default branch".into()));
+        }
+        if branch == default {
+            return Err(Stays::Theirs(format!(
+                "`{branch}` is the repository's default branch, and Start over would delete it. \
+                 Nothing changed."
+            )));
+        }
         let open = text("/state") == "open" && text("/head/ref") == branch;
         if let Some(who) = taken_on(runs, &branch) {
             return Err(Stays::Theirs(self.kept(&branch, &[who], open)));
@@ -90,12 +101,7 @@ impl Work<'_> {
         }
         // No pull request, or what it was stacked on is gone.
         if ahead.is_none() {
-            let r = ask(format!("/repos/{repo}")).await?.unwrap_or_default();
-            let base = r["default_branch"].as_str().unwrap_or("");
-            if base.is_empty() {
-                return Err(Stays::Unread("GitHub named no default branch".into()));
-            }
-            ahead = compare(&ask, repo, base, &at).await?;
+            ahead = compare(&ask, repo, default, &at).await?;
         }
         let Some(ahead) = ahead else {
             return Err(Stays::Unread("GitHub couldn't compare the branch".into()));
