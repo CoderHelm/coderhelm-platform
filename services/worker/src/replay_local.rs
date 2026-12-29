@@ -323,7 +323,12 @@ pub(crate) async fn github(answers: GitHubAnswer) -> reqwest::Client {
                 };
                 if let Some((method, path, sent)) = read_request(&mut s).await {
                     let (status, body) = answers(&method, &path, &sent);
-                    answer(&mut s, status, "application/json", &body.to_string()).await;
+                    // A job's log is text, not JSON.
+                    let text = match &body {
+                        Value::String(log) if path.ends_with("/logs") => log.clone(),
+                        v => v.to_string(),
+                    };
+                    answer(&mut s, status, "application/json", &text).await;
                 }
             });
         }

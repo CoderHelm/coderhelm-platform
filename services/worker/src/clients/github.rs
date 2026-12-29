@@ -7871,6 +7871,32 @@ impl GitHubClient {
             .unwrap_or_default())
     }
 
+    /// The runs of one workflow (by its file name) created since `since`
+    /// (RFC 3339) that succeeded, newest first: on `branch`, or on any branch
+    /// or tag when it is empty.
+    pub async fn list_passed_runs_since(
+        &self,
+        owner: &str,
+        repo: &str,
+        workflow_file: &str,
+        branch: &str,
+        since: &str,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let on = match branch {
+            "" => String::new(),
+            b => format!("&branch={}", urlencoding::encode(b)),
+        };
+        let url = format!(
+            "{API_BASE}/repos/{owner}/{repo}/actions/workflows/{}/runs?status=success{on}&created={}&per_page=100",
+            urlencoding::encode(workflow_file),
+            urlencoding::encode(&format!(">={since}"))
+        );
+        Ok(self.get(&url).await?["workflow_runs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// Runs a whole workflow run again (every job, so a skipped one is
     /// evaluated again).
     pub async fn rerun_workflow_run(

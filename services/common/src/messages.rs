@@ -1346,6 +1346,65 @@ pub struct HealthCheckMessage {
     /// never quiet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
+    /// The failure whose jobs CoderHelm ran again on this merge, in the
+    /// comment's words: said on the verdict that follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_again: Option<RanAgain>,
+    /// Set once the failure was reported: only whether a later deploy that
+    /// holds the merge passes is still looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub later: Option<LaterDeploy>,
+}
+
+/// A failed deploy whose jobs were run again (`worker::passes::deploy_failure`).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct RanAgain {
+    /// The failure, in one line.
+    pub failure: String,
+    /// Its workflows, for the repository's record of flaky checks.
+    #[serde(default)]
+    pub workflows: Vec<String>,
+    /// The jobs that had failed.
+    #[serde(default)]
+    pub jobs: Vec<String>,
+    /// GitHub took the request to run them again.
+    #[serde(default)]
+    pub taken: bool,
+}
+
+/// A job a later deploy must pass before it says anything about a failure.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaterJob {
+    pub name: String,
+    /// The step it failed at, which a later deploy must have run: a job can
+    /// pass with it skipped.
+    #[serde(default)]
+    pub step: String,
+    /// The path of the workflow it failed in: a job of the same name in
+    /// another workflow is another job.
+    pub workflow: String,
+    /// The tag it failed on, with its numbers left out ("v#.#.#"); empty
+    /// for a deploy of the base branch.
+    #[serde(default)]
+    pub tag: String,
+    /// When it failed, epoch seconds.
+    pub failed_at: i64,
+}
+
+/// The look for a later deploy that makes a revert unneeded.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaterDeploy {
+    /// The open revert pull request, 0 when none was opened.
+    #[serde(default)]
+    pub revert: u64,
+    /// The jobs that failed.
+    pub jobs: Vec<LaterJob>,
+    /// When the failure was reported and when GitHub is asked next, epoch
+    /// seconds.
+    pub since: i64,
+    pub next: i64,
+    /// The comment on the merged pull request as it stands.
+    pub comment: String,
 }
 
 /// One step of watching a merged change (`worker::passes::after_deploy`).

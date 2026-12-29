@@ -112,6 +112,9 @@ pub fn plan(
 pub enum Cause {
     /// The merge commit's deploy failed on checks that passed before it.
     DeployFailed,
+    /// The same, and the failure's log does not show that the merge broke
+    /// it: the revert is there because what is live may be broken.
+    DeployFailedUnconfirmed,
     /// The merge turned the default branch red, and a person asked for the
     /// revert from For you.
     MainRed,
@@ -156,6 +159,12 @@ pub fn body(
              failing before the merge.",
             short(merge_sha)
         ),
+        Cause::DeployFailedUnconfirmed => format!(
+            "The deploy of `{}` (the merge of #{pr_number}) failed on checks that were not \
+             failing before the merge. **The cause isn't confirmed**: the failure doesn't show \
+             that this change broke it.",
+            short(merge_sha)
+        ),
         Cause::MainRed => format!(
             "The default branch turned red at `{}` (the merge of #{pr_number}), on checks that \
              were not failing before it.",
@@ -193,6 +202,23 @@ pub fn body(
          approves any pull request. Closing it keeps the original change.",
     );
     out
+}
+
+/// Marks a description that already says a later deploy passed.
+pub const LATER_PASSED: &str = "<!-- coderhelm:later-deploy-passed -->";
+
+/// The revert's description with `line` (a later deploy that holds the
+/// merge passed) under the pull request it reverts, `None` when it says so
+/// already.
+pub fn with_later_pass(body: &str, line: &str) -> Option<String> {
+    if body.contains(LATER_PASSED) {
+        return None;
+    }
+    let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
+    Some(format!(
+        "{first}\n\n**Probably not needed** {line} {LATER_PASSED}\n\n{}",
+        rest.trim_start()
+    ))
 }
 
 /// What became of the proposal.

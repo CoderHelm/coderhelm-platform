@@ -795,7 +795,7 @@ async fn workflow_jobs(
 }
 
 /// The repository's deploy workflows setting, from its review config.
-async fn deploy_workflows_setting(
+pub(super) async fn deploy_workflows_setting(
     state: &WorkerState,
     team_id: &str,
     repo: &str,
