@@ -242,6 +242,24 @@ fn a_machines_plan_waits_for_the_limit_before_the_cloud_codes_it() {
     });
 }
 
+/// What a person wrote to a run that waits before its first step is on the
+/// run: whoever starts the ticket again meanwhile takes it along.
+#[test]
+fn a_message_is_kept_while_its_run_waits_for_the_limit() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.limit_is(1000);
+        let mut m = r.ticket(None);
+        m.words = vec![wrote("Use the Note component")];
+        r.step(m).await;
+        r.waits_for_the_limit().await;
+        let kept = r.messages();
+        assert_eq!(kept.len(), 1, "{}", r.whole_story());
+        assert_eq!(kept[0].text, "Use the Note component");
+        assert!(kept[0].unread(), "{kept:?}");
+    });
+}
+
 /// Limits that are raised and used up again pause the run again, from the same
 /// place, and no pause counts as a step without progress.
 #[test]
@@ -381,9 +399,16 @@ fn a_comments_round_goes_on_from_its_work_after_the_limit() {
         r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
         // The month's count comes a moment after the call it refuses.
         refuses(&calls, true);
-        r.delivers(comment_on(&r, 2)).await;
+        let mut comment = comment_on(&r, 2);
+        comment.said = vec![common::messages::Said {
+            on_pull: true,
+            ..common::messages::Said::now("bo-lindqvist", "Say it shorter.")
+        }];
+        r.delivers(comment).await;
         r.limit_is(1000);
         r.waits_for_the_limit().await;
+        let asked = r.messages().pop().expect("the run keeps what was asked");
+        assert!(asked.done_at.is_empty(), "{asked:?}");
         let wip = common::run_round::wip_branch(r.row()["branch"].as_str().unwrap());
         let story = r.whole_story();
         assert_eq!(r.holds(&wip, PATH).as_deref(), Some(HALF), "{story}");
@@ -398,8 +423,14 @@ fn a_comments_round_goes_on_from_its_work_after_the_limit() {
         });
         let back = back.unwrap_or_else(|| panic!("{}", r.whole_story()));
         assert!(back.round_attempt > 0, "it goes on: {}", r.whole_story());
+        let from = r.aws.store.sent().len();
         r.delivers(back).await;
         let story = r.whole_story();
+        // The round answers it once it is done, in this step or a later one.
+        let later = r.aws.store.sent()[from..].join("\n").contains(&asked.id);
+        let answered = |m: &common::steer::Message| m.id == asked.id && !m.done_at.is_empty();
+        let done = r.messages().iter().any(answered);
+        assert!(done || later, "nobody answers it: {story}");
         let asked = r.steps();
         assert!(!asked.is_empty(), "{story}");
         let branch = r.row()["branch"].as_str().unwrap().to_string();

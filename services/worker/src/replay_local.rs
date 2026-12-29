@@ -8838,6 +8838,40 @@ fn a_bots_review_never_counts_over_a_persons_message() {
     });
 }
 
+/// A machine's work that is put on a branch before it is done says what it
+/// does there, never what somebody wrote to the run.
+#[test]
+fn a_message_isnt_quoted_where_a_machines_work_is_kept() {
+    use crate::passes::local_run::tick;
+    let said = "Show the gift note in italics on the cart";
+    deep(move || async move {
+        let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+        let r = Replay::half_a_fix_was_sent(RoundKind::HumanReview, path, half).await;
+        let runs = r.state.config.runs_table_name.as_str();
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &wrote(said));
+        kept.await.unwrap();
+        let t = r.tables();
+        let key = r.row()["local_checkpoint"].as_str().unwrap().to_string();
+        let mut work: Accepted = t.blob(&key).await.unwrap().expect("the work");
+        work.commits[0].message = format!("SHOP-42: Notes\n\n{said}");
+        t.put_blob(&key, &work).await.unwrap();
+        let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+        tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let wip = common::run_round::wip_branch(&branch);
+        assert_eq!(
+            r.holds(&wip, path).as_deref(),
+            Some(half),
+            "{}",
+            r.whole_story()
+        );
+        let git = r.git.lock().unwrap();
+        let message = git.message(&git.refs[&format!("heads/{wip}")]);
+        assert!(message.starts_with("SHOP-42: Notes"), "{message}");
+        assert!(!message.contains(said), "{message}");
+    });
+}
+
 /// The same in the cloud: CI's round there, and the run's own review.
 #[test]
 fn a_message_on_the_pull_request_counts_in_the_clouds_rounds() {

@@ -185,7 +185,7 @@ async fn put(
     beside: Option<&str>,
 ) -> Result<Put, String> {
     let run_id = rec.run_id.as_str();
-    let Some(acc) = t.blob::<land::Accepted>(key).await? else {
+    let Some(mut acc) = t.blob::<land::Accepted>(key).await? else {
         let gone = Put::gone("CoderHelm doesn't have it any more");
         return Ok(Put {
             missing: true,
@@ -231,6 +231,7 @@ async fn put(
     let (sha, left) = match before.strip_prefix(&of).and_then(|b| b.split_once(' ')) {
         Some((sha, left)) => (sha.to_string(), left.to_string()),
         None => {
+            land::in_own_words(state, team, run_id, &mut acc).await;
             let author = land::person_identity(&github, &person).await?;
             let committer = land::bot_identity(&github).await?;
             let made = land::rebuild_kept(

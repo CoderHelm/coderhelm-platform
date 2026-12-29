@@ -55,6 +55,19 @@ fn db(state: &WorkerState) -> (&aws_sdk_dynamodb::Client, &str) {
     (&state.dynamo, &state.config.runs_table_name)
 }
 
+/// Keeps the words the run's message brought on its record. When that can't be
+/// done, [`open`] says so before anything is made without them.
+pub(crate) async fn arrived(state: &WorkerState, msg: &TicketMessage, run_id: &str) {
+    if msg.words.is_empty() {
+        return;
+    }
+    let (dynamo, table) = db(state);
+    let kept = steer::keep_carried(dynamo, table, &msg.team_id, run_id, &msg.words).await;
+    if let Err(e) = kept {
+        warn!(run_id, error = %e, "What was written to the run isn't on its record yet");
+    }
+}
+
 /// The run's open words: those its message brought are kept on its record
 /// first.
 pub(crate) async fn open(

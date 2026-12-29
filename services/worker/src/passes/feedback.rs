@@ -627,10 +627,13 @@ pub async fn run(
     }
 
     let formatted = format_review_comments(&msg.review_body, &comments);
-    // With what else was asked of this run, for the rounds after this one.
-    if msg.round_attempt == 0 {
-        let found = super::words::keep_asked(state, &msg, &comments).await;
-        msg.asked.extend(found);
+    // With what else was asked of this run, for the rounds after this one. A
+    // round that waited goes on with the message as it first came, which
+    // doesn't say what the round found.
+    for id in super::words::keep_asked(state, &msg, &comments).await {
+        if !msg.asked.contains(&id) {
+            msg.asked.push(id);
+        }
     }
 
     // What the person asked CoderHelm not to do ("don't comment", "don't

@@ -2803,6 +2803,9 @@ async fn run_passes(
     // progress change the approach: the plan in hand is built as it stands,
     // its open gaps going to the pull request as assumptions
     // (`steps::settle_plan_stall`); only a run with no plan at all stops.
+    // What people wrote is the run's before it can wait or stop: a run that
+    // goes on after it finds it there.
+    words::arrived(state, msg, run_id).await;
     // A step that only waits for the token limit is no planning step without
     // progress.
     let limited = over_limit(state, &msg.team_id, run_id).await;

@@ -1126,7 +1126,12 @@ async fn same_there(
 }
 
 /// No commit message of the machine's quotes what people wrote to the run.
-async fn in_own_words(state: &WorkerState, team: &str, run_id: &str, work: &mut Accepted) {
+pub(super) async fn in_own_words(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    work: &mut Accepted,
+) {
     for c in work.commits.iter_mut() {
         c.message = crate::passes::words::in_own_words(state, team, run_id, &c.message).await;
     }
