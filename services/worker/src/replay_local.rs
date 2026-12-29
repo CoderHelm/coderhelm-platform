@@ -8784,12 +8784,15 @@ mod who_approves {
     fn a_first_round_that_the_cloud_finishes_is_its_persons() {
         deep(|| async {
             let mut r = Replay::new().await;
-            let look = r.sleeps_over_the_checks().await;
+            r.reach_the_code().await;
+            let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+            let (branch, _) = keeps(&r, "initial", path, half).await;
+            let works = [("local_state", text("running"))];
+            r.tables().set_run(TEAM, &r.run, &works).await.unwrap();
             r.forgets_its_machine().await;
-            r.aws.store.refuse_sends("\"LocalLand\"");
-            tick::run(&r.state, look).await.unwrap();
-            let there = r.branch_file("src/cart/summary.ts");
-            assert_eq!(there.as_deref(), Some(NOTED), "{}", r.whole_story());
+            tick::run(&r.state, r.moves()).await.unwrap();
+            let there = r.holds(&branch, path);
+            assert_eq!(there.as_deref(), Some(half), "{}", r.whole_story());
             r.has_a_pull_request().await;
             r.needs_somebody_else("carried over").await;
         });
@@ -8846,7 +8849,10 @@ mod who_approves {
             r.forgets_its_machine().await;
             r.is_the_clouds().await;
             r.git.lock().unwrap().has_authors(was);
-            r.needs_somebody_else_in("shop", "a commit").await;
+            // Only GitHub's name for her is known here.
+            let own = r.rule_in("shop", ANAS).await;
+            assert!(own.as_ref().is_some_and(|l| l.contains(ANAS)), "{own:?}");
+            assert_eq!(r.rule_in("shop", "devon-li").await, None);
         });
     }
 
