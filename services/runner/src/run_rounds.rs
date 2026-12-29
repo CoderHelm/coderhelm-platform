@@ -484,7 +484,9 @@ fn another_repositorys_work_stays_when_the_round_ends_early() {
 #[test]
 fn a_round_whose_work_cant_be_committed_lands_nothing() {
     let w = World::new("round-not-saved");
-    let is_final = |u: &Value| u["kind"] == "final";
+    // Another repository's work lands with the round's own, never alone.
+    let own = |u: &Value| u["repo"].as_str().unwrap_or("").is_empty();
+    let is_final = |u: &Value| u["kind"] == "final" && own(u);
     for (run, locked) in [("run_1", "checkout"), ("run_2", "payments")] {
         let steps = json!({"in": ["checkout", "payments"], "locked": locked});
         let r = w.round(run, &w.main, "", steps, "");
