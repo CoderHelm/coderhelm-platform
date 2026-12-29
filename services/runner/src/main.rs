@@ -65,6 +65,7 @@ fn main() {
         "continue" => coderhelm_runner::steer_cli::cmd_continue(rest),
         "retry" => coderhelm_runner::steer_cli::cmd_retry(rest),
         "show" => coderhelm_runner::one::cmd_show(rest),
+        "answer" => coderhelm_runner::one::cmd_answer(rest),
         "wait" => coderhelm_runner::one::cmd_wait(rest),
         "diff" => coderhelm_runner::steer_cli::cmd_diff(rest),
         "stop" => coderhelm_runner::steer_cli::cmd_stop(rest),
