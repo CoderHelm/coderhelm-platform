@@ -290,7 +290,9 @@ pub async fn answer(
         &given,
     )
     .await;
-    let comment_url = post_reply(state, &item, &person.public, &answers).await;
+    let reply = Box::pin(post_reply(state, &item, &person.public, &answers));
+    let comment_url =
+        super::ticket_comments::writing_for(state, &claims.team_id, run_id, reply).await;
     let posted = comment_url.is_some();
     if let Some(Some(url)) = &comment_url {
         let _ = state
@@ -940,6 +942,37 @@ mod tests {
             updates.last().unwrap()["ExpressionAttributeValues"][":u"]["S"],
             "https://example.atlassian.net/browse/ABC-7?focusedCommentId=10042"
         );
+    }
+
+    /// What looks like a secret in an answer isn't written on the ticket, and
+    /// the run's page says that something was left out.
+    #[tokio::test]
+    async fn a_secret_in_an_answer_stays_off_the_ticket() {
+        use common::left_out::{LEFT_OUT, PAGE_LINE};
+        // Built here, so no file holds one.
+        let token = format!("{}_{}", "ghp", "R8kq2ZxV7mWb4Lt9Nc3Yf6Hd1Ps5Jg0Ae8Uo");
+        for (says, left_out) in [
+            (format!("Use {token} there."), true),
+            ("Use 40.".into(), false),
+        ] {
+            let (fake, state) = fixture("needs_input").await;
+            let out = answer(&state, &claims("member"), RUN, body(&[("q2", &says)])).await;
+            assert!(out.unwrap().posted);
+            let f = fake.lock().unwrap();
+            let posted = f.ops("/jira-comment");
+            let text = posted[0]["comment"].as_str().unwrap();
+            assert!(!posted[0].to_string().contains(&token), "{text}");
+            assert_eq!(
+                text.contains(&format!("A: Use {LEFT_OUT} there.")),
+                left_out,
+                "{text}"
+            );
+            let noted = f
+                .ops("UpdateItem")
+                .iter()
+                .any(|u| u.to_string().contains(PAGE_LINE));
+            assert_eq!(noted, left_out);
+        }
     }
 
     /// The open pull request notice, answered with its "Open my own" button:

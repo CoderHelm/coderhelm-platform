@@ -8397,6 +8397,70 @@ async fn jira_app(r: &Replay) -> Arc<Mutex<Vec<Value>>> {
     wrote
 }
 
+/// What looks like a secret in a text of a run reaches neither GitHub nor the
+/// ticket, a commit's message included; the run's page says once that
+/// something was left out, never what. A text without one says nothing.
+#[test]
+fn a_secret_in_a_runs_texts_is_left_out() {
+    use crate::replay_git::BASE;
+    use common::left_out::{LEFT_OUT, PAGE_LINE};
+    deep(|| async {
+        // Built here, so no file holds one.
+        let token = format!("{}_{}", "ghp", "R8kq2ZxV7mWb4Lt9Nc3Yf6Hd1Ps5Jg0Ae8Uo");
+        for held in [false, true] {
+            let r = Replay::first_round_landed().await;
+            let wrote = jira_app(&r).await;
+            let gh = crate::clients::github::GitHubClient::new(
+                &r.state.secrets.github_app_id,
+                &r.state.secrets.github_private_key,
+                4242,
+                &r.state.http,
+            )
+            .unwrap();
+            let words = match held {
+                true => format!("Signs in with {token} now"),
+                false => "Signs in with 5140682c224b0d3a22bfd597aa11bb22cc33dd44 now".to_string(),
+            };
+            let mut commits = vec![];
+            for _ in 0..2 {
+                let run = Some((TEAM.to_string(), r.run.clone()));
+                let writes = async {
+                    let parents = [BASE.to_string()];
+                    let made = gh
+                        .put_commit("fernway", "shop", &words, BASE, &parents)
+                        .await;
+                    commits.push(made.unwrap());
+                    let said = gh.create_issue_comment("fernway", "shop", 7, &words).await;
+                    said.unwrap();
+                    let say = common::conversation::Say::note("note", words.clone());
+                    let on = crate::passes::conversation::jira(
+                        &r.state, TEAM, "SHOP-42", say, "note", "Note",
+                    );
+                    Box::pin(on).await.unwrap();
+                };
+                crate::passes::run_stop::watched(&r.state, run, writes).await;
+            }
+            let want = words.replace(&token, LEFT_OUT);
+            assert_eq!(commits.len(), 2);
+            for sha in &commits {
+                let at = format!("/repos/fernway/shop/git/commits/{sha}");
+                let made = r.git.lock().unwrap().answer("GET", &at, b"").1;
+                assert_eq!(made["message"], json!(want));
+            }
+            let said = r.git.lock().unwrap().said.clone();
+            assert!(said.ends_with(&[want.clone(), want.clone()]), "{said:?}");
+            let on_ticket = wrote.lock().unwrap().clone();
+            assert!(!on_ticket.is_empty());
+            for c in &on_ticket {
+                assert!(c["comment"].as_str().unwrap().contains(&want), "{c}");
+            }
+            let page = r.row()["progress_notes"].to_string();
+            assert_eq!(page.matches(PAGE_LINE).count(), usize::from(held), "{page}");
+            assert!(!page.contains(&token), "{page}");
+        }
+    });
+}
+
 /// On a Jira ticket a yes is answered in a comment of its own that links the
 /// run's page, once for the comments of the same hour, and starts no run.
 #[test]

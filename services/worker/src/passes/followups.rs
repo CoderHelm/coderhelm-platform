@@ -203,13 +203,13 @@ pub(crate) async fn open_in_jira(
         .post(&j.create_url)
         .header("Content-Type", "application/json")
         .body(
-            json!({
+            common::left_out::clean(&json!({
                 "projectKey": project,
                 "summary": common::truncate_str(title, 250),
                 "description": body,
                 "labels": labels,
                 "forge_secret": j.secret,
-            })
+            }))
             .to_string(),
         )
         .timeout(CALL)
@@ -1057,12 +1057,12 @@ async fn jira_list(state: &WorkerState, j: &Jira, project: &str, source: &str) -
     if j.create_url.is_empty() {
         return Vec::new();
     }
-    let body = json!({
+    let body = common::left_out::clean(&json!({
         "projectKey": project,
         "summary": "",
         "forge_secret": j.secret,
         "followup": { "source": source, "list": true },
-    });
+    }));
     let Ok(r) = state
         .http
         .post(&j.create_url)
@@ -1243,7 +1243,7 @@ async fn file_one(
     }
     let filed = match tracker {
         Tracker::Jira { project, site } => {
-            let body = json!({
+            let body = common::left_out::clean(&json!({
                 "projectKey": project,
                 "summary": draft.summary,
                 "description": description,
@@ -1255,7 +1255,7 @@ async fn file_one(
                     "source": source,
                     "link": matches!(msg.source, TicketSource::Jira),
                 },
-            });
+            }));
             let sent = state
                 .http
                 .post(&j.create_url)

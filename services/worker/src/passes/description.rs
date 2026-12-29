@@ -1393,9 +1393,14 @@ pub async fn reconcile_moved(state: &WorkerState, team_id: Option<&str>) {
         else {
             continue;
         };
-        if let Reconciled::Failed(why) =
-            reconcile_run(state, &github, team_id, &run_id, &m.owner, &m.repo, number).await
-        {
+        let stop = common::run_stop::Stop::new(&run_id, 0);
+        let written = common::run_stop::scope(
+            std::sync::Arc::clone(&stop),
+            reconcile_run(state, &github, team_id, &run_id, &m.owner, &m.repo, number),
+        )
+        .await;
+        super::run_stop::say_left_out(state, team_id, &run_id, &stop).await;
+        if let Reconciled::Failed(why) = written {
             warn!(pr_number = number, why, "The description could not be rebuilt after a push; the next step that reads it rebuilds it");
         }
     }

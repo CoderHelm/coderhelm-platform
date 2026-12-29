@@ -143,7 +143,7 @@ impl JiraChannel<'_> {
             at_ms: now_ms(),
             meta: meta.clone(),
             // Kept short: enough to rewrite a question as answered.
-            body: crate::truncate_str(body, 4_000).to_string(),
+            body: crate::truncate_str(&crate::left_out::without_secrets(body), 4_000).to_string(),
             node_id: String::new(),
         });
         let drop = said.len().saturating_sub(conversation::MAX_SAID);
@@ -197,7 +197,7 @@ impl JiraChannel<'_> {
             .http
             .post(&self.url)
             .header("Content-Type", "application/json")
-            .body(payload.to_string())
+            .body(crate::left_out::clean(&payload).to_string())
             .send()
             .await
             .map_err(|e| e.to_string())?;

@@ -165,6 +165,71 @@ pub fn stop_action() -> String {
     )
 }
 
+/// What the check finds and what it lets through, for every test of it.
+#[cfg(test)]
+pub(crate) mod samples {
+    // Every token-shaped value is built at run time from its parts, so no
+    // file in this repository holds one.
+    pub(crate) fn aws_key() -> String {
+        format!("{}{}", "AK", "IAQ4ZT7RWX2N6PLMV3")
+    }
+    pub(crate) fn github_token() -> String {
+        format!("{}_{}", "ghp", "R8kq2ZxV7mWb4Lt9Nc3Yf6Hd1Ps5Jg0Ae8Uo")
+    }
+    pub(crate) fn slack_token() -> String {
+        format!(
+            "{}-{}",
+            "xoxb", "2741958306-8812047731-Qk7RtZp3VwXm9Ls2Nb4Hc6Df"
+        )
+    }
+    pub(crate) fn random40() -> String {
+        format!("{}{}", "q7Rk2ZxV9mWb4Lt8Nc3Y", "f6Hd1Ps5Jg0Ae7Uo2Kz4")
+    }
+
+    /// Lines (and their file) that hold no secret.
+    pub(crate) fn no_secrets() -> Vec<(&'static str, String)> {
+        let r = random40();
+        vec![
+            // Read from somewhere else.
+            (
+                "src/app.ts",
+                "const token = process.env.GITHUB_TOKEN_FOR_THE_APP;".to_string(),
+            ),
+            (
+                ".env.example",
+                "API_TOKEN=${API_TOKEN_FROM_THE_VAULT_STORE}".to_string(),
+            ),
+            (
+                "ci.yml",
+                "  token: ${{ secrets.DEPLOY_TOKEN_FOR_PROD }}".to_string(),
+            ),
+            // A name, not a value.
+            (
+                "src/app.py",
+                "TOKEN_HEADER = \"X-Request-Token-Header-Name\"".to_string(),
+            ),
+            (
+                "src/app.ts",
+                "const passwordField = 'input[name=password_confirm]';".to_string(),
+            ),
+            // Placeholders and documented examples.
+            (
+                ".env.example",
+                "API_KEY=your_api_key_goes_here_please".to_string(),
+            ),
+            ("README.md", format!("AWS key: {}EXAMPLE", "AKIAIOSFODNN7")),
+            (
+                "src/app.py",
+                "secret = \"xxxxxxxxxxxxxxxxxxxxxxxx\"".to_string(),
+            ),
+            // A random value under a name that says nothing about secrets.
+            ("src/app.ts", format!("const buildId = \"{r}\";")),
+            // An unquoted value in code is a call or a name, never read.
+            ("src/app.py", format!("api_key = load_key({r})")),
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -187,25 +252,8 @@ mod tests {
             );
         }
     }
+    use super::samples::*;
     use super::*;
-
-    // Every token-shaped value is built at run time from its parts, so no
-    // file in this repository holds one.
-    fn aws_key() -> String {
-        format!("{}{}", "AK", "IAQ4ZT7RWX2N6PLMV3")
-    }
-    fn github_token() -> String {
-        format!("{}_{}", "ghp", "R8kq2ZxV7mWb4Lt9Nc3Yf6Hd1Ps5Jg0Ae8Uo")
-    }
-    fn slack_token() -> String {
-        format!(
-            "{}-{}",
-            "xoxb", "2741958306-8812047731-Qk7RtZp3VwXm9Ls2Nb4Hc6Df"
-        )
-    }
-    fn random40() -> String {
-        format!("{}{}", "q7Rk2ZxV9mWb4Lt8Nc3Y", "f6Hd1Ps5Jg0Ae7Uo2Kz4")
-    }
 
     fn kinds(path: &str, text: &str) -> Vec<&'static str> {
         secret_hits(path, text)
@@ -271,45 +319,7 @@ mod tests {
 
     #[test]
     fn plain_code_and_references_are_not_secrets() {
-        let r = random40();
-        for (path, line) in [
-            // Read from somewhere else.
-            (
-                "src/app.ts",
-                "const token = process.env.GITHUB_TOKEN_FOR_THE_APP;".to_string(),
-            ),
-            (
-                ".env.example",
-                "API_TOKEN=${API_TOKEN_FROM_THE_VAULT_STORE}".to_string(),
-            ),
-            (
-                "ci.yml",
-                "  token: ${{ secrets.DEPLOY_TOKEN_FOR_PROD }}".to_string(),
-            ),
-            // A name, not a value.
-            (
-                "src/app.py",
-                "TOKEN_HEADER = \"X-Request-Token-Header-Name\"".to_string(),
-            ),
-            (
-                "src/app.ts",
-                "const passwordField = 'input[name=password_confirm]';".to_string(),
-            ),
-            // Placeholders and documented examples.
-            (
-                ".env.example",
-                "API_KEY=your_api_key_goes_here_please".to_string(),
-            ),
-            ("README.md", format!("AWS key: {}EXAMPLE", "AKIAIOSFODNN7")),
-            (
-                "src/app.py",
-                "secret = \"xxxxxxxxxxxxxxxxxxxxxxxx\"".to_string(),
-            ),
-            // A random value under a name that says nothing about secrets.
-            ("src/app.ts", format!("const buildId = \"{r}\";")),
-            // An unquoted value in code is a call or a name, never read.
-            ("src/app.py", format!("api_key = load_key({r})")),
-        ] {
+        for (path, line) in no_secrets() {
             assert!(secret_hits(path, &line).is_empty(), "{path}: {line}");
         }
     }
