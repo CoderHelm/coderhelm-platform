@@ -9243,7 +9243,7 @@ fn a_message_isnt_quoted_by_what_is_written_later() {
 #[test]
 fn a_message_isnt_quoted_by_the_plans_files() {
     deep(|| async {
-        let mut r = Replay::new().await;
+        let r = Replay::new().await;
         let on = [
             ("pk", json!(TEAM)),
             ("sk", json!("SETTINGS#WORKFLOW")),
