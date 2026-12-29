@@ -599,6 +599,17 @@ pub fn script(steps: &[Step]) -> String {
     out
 }
 
+/// [`script`] with logs of its own. A sandbox runs one script at a time;
+/// tests run side by side and would read each other's logs.
+#[cfg(test)]
+pub(crate) fn script_apart(steps: &[Step]) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let logs = format!("/tmp/coderhelm-test-{}-{run}-", std::process::id());
+    script(steps).replace("/tmp/coderhelm-step-", &logs)
+}
+
 /// Each step's exit code from a script run's output, in step order. `None`
 /// for a step whose line isn't there (the run timed out or was cut short).
 pub fn step_results(output: &str, steps: usize) -> Vec<Option<i32>> {
@@ -1919,7 +1930,7 @@ jobs:
     fn ran(steps: &[Step]) -> String {
         let out = std::process::Command::new("bash")
             .arg("-c")
-            .arg(script(steps))
+            .arg(script_apart(steps))
             .output()
             .expect("bash runs");
         String::from_utf8_lossy(&out.stdout).to_string()

@@ -121,7 +121,7 @@ fn a_step_that_failed_before_the_stop_still_holds_the_fix() {
     let steps = steps();
     let mut sh = std::process::Command::new("bash")
         .arg("-c")
-        .arg(crate::passes::checks::script(&steps))
+        .arg(crate::passes::checks::script_apart(&steps))
         .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("bash runs");
@@ -271,7 +271,7 @@ fn a_finished_run_says_a_failure_once() {
     }];
     let out = std::process::Command::new("bash")
         .arg("-c")
-        .arg(crate::passes::checks::script(&steps))
+        .arg(crate::passes::checks::script_apart(&steps))
         .output()
         .expect("bash runs");
     let out = String::from_utf8_lossy(&out.stdout).to_string();
