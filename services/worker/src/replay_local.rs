@@ -8583,6 +8583,11 @@ mod who_approves {
             self.tables().set_run(TEAM, &self.run, &sets).await.unwrap();
         }
 
+        /// What the pull request says of the merge.
+        fn gate_says(&self) -> String {
+            self.git.lock().unwrap().on_the_pull.clone()
+        }
+
         async fn rule_in(&self, repo: &str, approved: &str) -> Option<String> {
             let on = ("fernway", repo, 1);
             let by = [approved.to_string()];
@@ -8851,10 +8856,19 @@ mod who_approves {
             let r = the_clouds_pull_request().await;
             has_another_run(&r, "01CARRIED", &[("status", json!("running"))]);
             marks(&r, "01CARRIED").await;
-            let to = |n| theirs::joins(&r.state, (TEAM, "01CARRIED"), ("fernway/shop", n));
-            assert!(to(77).await.is_err(), "nothing is known of #77");
-            to(1).await.unwrap();
+            let t = r.tables();
+            let to = |run| theirs::joins(&t, (TEAM, run), ("fernway/shop", 1));
+            assert!(to("no-such-run").await.is_err());
+            to("01CARRIED").await.unwrap();
             r.needs_somebody_else_in("shop", "carried over").await;
+            // Also in a run that goes on from there, on a pull request of
+            // its own.
+            has_another_run(&r, "01RETRY", &[("status", json!("running"))]);
+            theirs::goes_on_from(&t, (TEAM, "01RETRY"), &r.run)
+                .await
+                .unwrap();
+            let rec = t.run_local(TEAM, "01RETRY").await.unwrap().unwrap();
+            assert_eq!(rec.wrote.people, [ANA]);
         });
     }
 
@@ -8874,7 +8888,7 @@ mod who_approves {
             has_another_run(&r, "01BELOW", &on);
             marks(&r, "01BELOW").await;
             let run = (TEAM, r.run.as_str());
-            theirs::builds_on(&r.state, run, ("fernway/shop", 9))
+            theirs::builds_on(&r.tables(), run, ("fernway/shop", 9))
                 .await
                 .unwrap();
             r.git.lock().unwrap().other = Some(nine(false));
@@ -8928,6 +8942,13 @@ mod who_approves {
         deep(|| async {
             let r = the_clouds_pull_request().await;
             r.git.lock().unwrap().endless_commits = true;
+            // Nothing shows a machine: an approval of the last commit does.
+            let by = ["devon-li".to_string()];
+            let on = ("fernway", "shop", 1);
+            let said = merge_rule::check(&r.state, &r.github(), TEAM, on, true, &by, true).await;
+            let said = said.unwrap();
+            assert!(said.cut && said.waits.is_none(), "{said:?}");
+            marks(&r, &r.run).await;
             let line = r.rule_in("shop", "devon-li").await.unwrap_or_default();
             assert!(line.contains("more commits than GitHub lists"), "{line}");
         });
@@ -8947,16 +8968,155 @@ mod who_approves {
         });
     }
 
-    /// Who may only read the repository can say yes, and it is no review.
+    /// Who may only read the repository can say yes, and it is no approval,
+    /// of the cloud's work as well.
     #[test]
-    fn a_reader_of_the_repository_is_nobody_elses_review() {
+    fn only_who_can_write_approves() {
+        use crate::passes::review_actions::{fetch_approvals, lacks_person};
         deep(|| async {
-            let r = Replay::first_round_landed().await;
-            r.has_a_pull_request().await;
-            r.git.lock().unwrap().only_read = vec!["devon-li"];
-            let line = r.rule_in("shop", "devon-li").await.unwrap_or_default();
-            assert!(line.contains("someone other than Ana Moreau"), "{line}");
+            let r = the_clouds_pull_request().await;
+            let head = {
+                let mut g = r.git.lock().unwrap();
+                g.only_read = vec!["devon-li"];
+                g.approved_by = vec!["devon-li"];
+                g.head()
+            };
+            let on = ("fernway", "shop", 1);
+            let gh = r.github();
+            let pr = gh.get_pull_request(on.0, on.1, on.2).await.unwrap();
+            assert!(lacks_person(&gh, on.0, on.1, &pr, &head).await.unwrap());
+            let a = fetch_approvals(&gh, on.0, on.1, on.2, &head).await.unwrap();
+            assert!(a.approved_by.is_empty() && a.approved_on.is_empty());
+            assert_eq!(a.cant_write, ["devon-li"]);
+            // It is asked once for a commit.
+            r.git.lock().unwrap().only_read = vec![];
+            assert!(lacks_person(&gh, on.0, on.1, &pr, &head).await.unwrap());
+            let gh = r.github();
+            assert!(!lacks_person(&gh, on.0, on.1, &pr, &head).await.unwrap());
+            // What can't be read is no yes.
+            r.git.lock().unwrap().refuses = Some("devon-li/permission");
+            let gh = r.github();
+            assert!(lacks_person(&gh, on.0, on.1, &pr, &head).await.is_err());
         });
+    }
+
+    /// The pull request says whose approval doesn't count, and why.
+    #[test]
+    fn the_gate_says_why_an_approval_doesnt_count() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            {
+                let mut g = r.git.lock().unwrap();
+                g.only_read = vec!["devon-li"];
+                g.approved_by = vec!["devon-li"];
+            }
+            r.merge_gate().await;
+            assert!(!r.merged(), "{}", r.whole_story());
+            let says =
+                "devon-li's approval doesn't count here: they can't write to this repository.";
+            assert!(r.gate_says().contains(says), "{}", r.gate_says());
+            r.git.lock().unwrap().approved_by = vec![ANAS];
+            r.merge_gate().await;
+            assert!(!r.merged(), "{}", r.whole_story());
+            let says = "ana-moreau's approval doesn't count here: some of this was written on their machine.";
+            assert!(r.gate_says().contains(says), "{}", r.gate_says());
+        });
+    }
+
+    /// An approval that is taken back takes the pull request out of the merge
+    /// queue again, and a new one puts it back in.
+    #[test]
+    fn a_queued_pull_request_leaves_the_queue_with_its_approval() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            let approves = |who: &[&'static str]| {
+                let mut g = r.git.lock().unwrap();
+                g.queue.get_or_insert(false);
+                g.approved_by = who.to_vec();
+            };
+            let queued = || r.git.lock().unwrap().queue;
+            approves(&["devon-li"]);
+            r.merge_gate().await;
+            assert_eq!(queued(), Some(true), "{}", r.gate_says());
+            for left in [&[][..], &[ANAS][..]] {
+                approves(left);
+                r.merge_gate().await;
+                assert_eq!(queued(), Some(false), "{left:?}: {}", r.gate_says());
+                approves(&["devon-li"]);
+                r.merge_gate().await;
+                assert_eq!(queued(), Some(true), "again: {}", r.gate_says());
+            }
+        });
+    }
+
+    /// Pull request `n` from `head` into `base`.
+    fn pull(n: u64, head: &str, base: &str, merged: bool) -> Value {
+        json!({"number": n, "state": "closed", "merged": merged,
+            "merged_at": merged.then_some("2030-01-01T00:00:00Z"),
+            "head": {"ref": head}, "base": {"ref": base}})
+    }
+
+    /// A commit CoderHelm made from the work of Ana's machine.
+    fn anas_commit() -> Value {
+        json!({"sha": "a1", "author": {"login": ANAS}, "committer": {"login": "coderhelm[bot]"},
+            "commit": {"message": "Half", "author": {"name": "Ana Moreau"}}})
+    }
+
+    /// What came with it is followed to the end, by the commits as well.
+    #[test]
+    fn work_is_followed_through_every_pull_request_it_came_with() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let on = |n: u64| {
+                [
+                    ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                    ("pr_number", json!(n)),
+                ]
+            };
+            has_another_run(&r, "01NINE", &on(9));
+            let t = r.tables();
+            for (run, below) in [(r.run.as_str(), 9), ("01NINE", 8)] {
+                let below = ("fernway/shop", below);
+                theirs::builds_on(&t, (TEAM, run), below).await.unwrap();
+            }
+            assert!(r.rule_in("shop", ANAS).await.is_none(), "nobody's yet");
+            {
+                let mut g = r.git.lock().unwrap();
+                g.others.insert(9, (pull(9, "nine", "main", false), vec![]));
+                let eight = pull(8, "coderhelm/land-7", "main", false);
+                g.others.insert(8, (eight, vec![]));
+                let seven = pull(7, "seven", "old", true);
+                g.others.insert(7, (seven, vec![anas_commit()]));
+            }
+            let own = r.rule_in("shop", ANAS).await.unwrap_or_default();
+            assert!(own.contains("someone other than ana-moreau"), "{own}");
+            assert_eq!(r.rule_in("shop", "devon-li").await, None);
+        });
+    }
+
+    /// Somebody squashed another pull request into this one's branch.
+    #[test]
+    fn work_merged_into_the_branch_is_its_persons() {
+        for many in [false, true] {
+            deep(move || async move {
+                let r = the_clouds_pull_request().await;
+                let on = [
+                    ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                    ("pr_number", json!(10)),
+                ];
+                has_another_run(&r, "01TEN", &on);
+                marks(&r, "01TEN").await;
+                {
+                    let mut g = r.git.lock().unwrap();
+                    let into = g.pull.as_ref().unwrap().branch.clone();
+                    for n in 10..=(if many { 40 } else { 10 }) {
+                        let ten = pull(n, &format!("coderhelm/n-{n}"), &into, true);
+                        g.others.insert(n, (ten, vec![]));
+                    }
+                }
+                r.needs_somebody_else_in("shop", "merged into it").await;
+            });
+        }
     }
 
     /// The machine's work is on its pull request, and CI passed.

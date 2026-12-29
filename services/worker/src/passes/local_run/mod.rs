@@ -142,9 +142,7 @@ pub(crate) async fn github_permission(
     repo: &str,
     login: &str,
 ) -> String {
-    let valid = !login.is_empty()
-        && login.len() <= 39
-        && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let valid = !login.is_empty() && login.len() <= 39 && login.chars().all(is_login_char);
     if !valid {
         return "none".into();
     }
@@ -167,19 +165,24 @@ pub(crate) async fn github_permission(
 /// GitHub didn't answer the access check (an outage, a rate limit).
 pub(crate) const UNCHECKED: &str = "unchecked";
 
-/// The permission in GitHub's answer; `None` when it failed for any reason
+/// What a GitHub login is made of; an organization's own accounts have an
+/// underscore.
+pub(crate) fn is_login_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+/// The permission in GitHub's answer: the role, or for an organization's own
+/// role the one it is based on. `None` when it failed for any reason
 /// but "not a collaborator" (404), so it is asked again.
 pub(crate) fn permission_of(
     r: Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>>,
 ) -> Option<String> {
     match r {
-        Ok(v) => Some(
-            v["role_name"]
-                .as_str()
-                .or(v["permission"].as_str())
-                .unwrap_or("none")
-                .to_string(),
-        ),
+        Ok(v) => {
+            let role = v["role_name"].as_str().filter(|r| can_read(r));
+            let based_on = v["permission"].as_str();
+            Some(role.or(based_on).unwrap_or("none").to_string())
+        }
         Err(e) if crate::clients::github::is_not_found(e.as_ref()) => Some("none".into()),
         Err(_) => None,
     }
@@ -611,6 +614,14 @@ mod tests {
             permission_of(Ok(serde_json::json!({"role_name": "write"}))).as_deref(),
             Some("write")
         );
+        let own = |based_on: &str| {
+            let v = serde_json::json!({"role_name": "release-captain", "permission": based_on});
+            permission_of(Ok(v)).unwrap()
+        };
+        assert!(can_write(&own("write")) && can_write(&own("admin")));
+        assert!(!can_write(&own("read")) && can_read(&own("read")));
+        assert!("ana-moreau_fernway".chars().all(is_login_char));
+        assert!(!"ana/moreau".chars().all(is_login_char));
         assert!(may_route_local("read"));
         assert!(may_route_local(UNCHECKED));
         assert!(!may_route_local("none"));

@@ -6,8 +6,6 @@
 use common::local_runs::store::{RunRecord, Tables};
 use common::local_runs::wrote;
 
-use crate::WorkerState;
-
 /// The run says whose work this is.
 pub(crate) struct Marked(());
 
@@ -64,10 +62,10 @@ pub(crate) async fn goes_on_from(
     (team, run): (&str, &str),
     earlier: &str,
 ) -> Result<(), String> {
-    let Some(rec) = t.run_local(team, earlier).await? else {
-        return Ok(());
-    };
-    t.set_run(team, run, &marks_of(&rec)).await
+    for rec in t.wrote_in(team, earlier).await?.unwrap_or_default() {
+        t.set_run(team, run, &marks_of(&rec)).await?;
+    }
+    Ok(())
 }
 
 fn marks_of(rec: &RunRecord) -> Vec<Mark> {
@@ -75,27 +73,16 @@ fn marks_of(rec: &RunRecord) -> Vec<Mark> {
     all.into_iter().flatten().collect()
 }
 
-/// The work of `run` goes on the branch of pull request `number` of `repo`
-/// next: the runs of that one say whose it is, before it is there.
+/// The work of `run` goes on the branch of pull request `on` (its repository
+/// and number) next: that one says whose it is, before it is there.
 pub(crate) async fn joins(
-    state: &WorkerState,
+    t: &Tables,
     (team, run): (&str, &str),
-    (repo, number): (&str, u64),
+    on: (&str, u64),
 ) -> Result<(), String> {
-    let t = super::tables(state);
-    let rec = t.run_local(team, run).await?;
-    let marks = marks_of(&rec.ok_or_else(|| format!("there is no run {run}"))?);
-    if marks.is_empty() {
-        return Ok(());
-    }
-    let on = crate::passes::pr_holder::every_run_on(state, team, repo, &[number], "").await?;
-    if on.is_empty() {
-        return Err(format!(
-            "no run of {repo}#{number} was found to say whose work it is"
-        ));
-    }
-    for r in &on {
-        t.set_run(team, &r.run_id, &marks).await?;
+    let has = t.wrote_in(team, run).await?;
+    for rec in has.ok_or_else(|| format!("there is no run {run}"))? {
+        t.mark_wrote_on(team, on, &marks_of(&rec)).await?;
     }
     Ok(())
 }
@@ -103,10 +90,10 @@ pub(crate) async fn joins(
 /// The run's branch starts from pull request `number` of `repo`, which isn't
 /// its own: should that never merge, what it has comes with this run's.
 pub(crate) async fn builds_on(
-    state: &WorkerState,
+    t: &Tables,
     (team, run): (&str, &str),
     (repo, number): (&str, u64),
 ) -> Result<(), String> {
     let on = [wrote::built_on(repo, number)];
-    super::tables(state).set_run(team, run, &on).await
+    t.set_run(team, run, &on).await
 }

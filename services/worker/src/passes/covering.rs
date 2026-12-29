@@ -564,7 +564,8 @@ impl Cover for GhCover<'_> {
     async fn brings_along(&self, number: u64) -> Result<(), String> {
         let repo = format!("{}/{}", self.owner, self.repo);
         let run = (self.team_id, self.run_id);
-        super::local_run::theirs::joins(self.state, run, (&repo, number)).await
+        let t = super::local_run::tables(self.state);
+        super::local_run::theirs::joins(&t, run, (&repo, number)).await
     }
 
     async fn raw_fast_forward(&self, branch: &str, lease: &str, to: &str) -> Result<bool, Error> {

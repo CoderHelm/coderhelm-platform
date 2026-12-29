@@ -1028,6 +1028,9 @@ pub struct GitHubClient {
     /// The commits CoderHelm wrote from its machines' work, as the run names
     /// them ([`Self::set_own_commits`]).
     own_commits: Mutex<Vec<common::local_runs::landing::Own>>,
+    /// Who may approve ([`Self::may_approve`]), by repository, login and
+    /// commit.
+    approvers: tokio::sync::Mutex<HashMap<String, bool>>,
     /// A person asked for the round now writing: their ask is their answer,
     /// so their own lines may change ([`Self::set_person_asked`]).
     person_asked: std::sync::atomic::AtomicBool,
@@ -1266,6 +1269,7 @@ impl GitHubClient {
             validators: Mutex::new(None),
             person_edits: tokio::sync::Mutex::new(HashMap::new()),
             own_commits: Mutex::new(Vec::new()),
+            approvers: Default::default(),
             person_asked: std::sync::atomic::AtomicBool::new(false),
             hold: Mutex::new(None),
             green_fixes: Default::default(),
@@ -5570,7 +5574,7 @@ impl GitHubClient {
     pub async fn can_read(&self, owner: &str, repo: &str, login: &str) -> bool {
         let valid = !login.is_empty()
             && login.len() <= 39
-            && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            && login.chars().all(crate::passes::local_run::is_login_char);
         if !valid {
             return false;
         }
@@ -5606,7 +5610,7 @@ impl GitHubClient {
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let valid = !login.is_empty()
             && login.len() <= 39
-            && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            && login.chars().all(crate::passes::local_run::is_login_char);
         if !valid {
             return Ok(false);
         }
@@ -5616,6 +5620,25 @@ impl GitHubClient {
             Err(e) if is_not_found(e.as_ref()) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether an approval by `login` counts: they can write to the
+    /// repository. Asked once for each commit approved.
+    pub async fn may_approve(
+        &self,
+        owner: &str,
+        repo: &str,
+        login: &str,
+        sha: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let key = format!("{owner}/{repo} {login} {sha}");
+        let mut known = self.approvers.lock().await;
+        if let Some(may) = known.get(&key) {
+            return Ok(*may);
+        }
+        let may = self.write_access(owner, repo, login).await?;
+        known.insert(key, may);
+        Ok(may)
     }
 
     /// The commits on a pull request (first 100).
@@ -5994,6 +6017,26 @@ impl GitHubClient {
             )
             .await?;
         Ok(common::merge_standing::enqueue_outcome(&v).into())
+    }
+
+    /// Takes a PR (`id`: its node id) out of the merge queue it is in.
+    pub async fn dequeue_pull_request(
+        &self,
+        id: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let v = self
+            .post(
+                &format!("{API_BASE}/graphql"),
+                &serde_json::json!({
+                    "query": "mutation($id:ID!){ dequeuePullRequest(input:{id:$id}){ mergeQueueEntry{ state } } }",
+                    "variables": { "id": id },
+                }),
+            )
+            .await?;
+        match v["errors"].as_array().filter(|e| !e.is_empty()) {
+            Some(e) => Err(format!("GitHub didn't take it out of the merge queue: {e:?}").into()),
+            None => Ok(()),
+        }
     }
 
     /// The PR's place in its base branch's merge queue, and the reason it
@@ -7239,6 +7282,37 @@ impl GitHubClient {
             .as_array()
             .cloned()
             .unwrap_or_default())
+    }
+
+    /// The pull requests that merged into `branch` since `since` (Unix
+    /// seconds), all of them, as GitHub lists them.
+    pub async fn pulls_merged_into(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        since: i64,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let base = urlencoding::encode(branch);
+        let before = |v: &serde_json::Value| {
+            let at = v.as_str().map(chrono::DateTime::parse_from_rfc3339);
+            matches!(at, Some(Ok(at)) if at.timestamp() < since)
+        };
+        let mut merged = Vec::new();
+        for page in 1.. {
+            let url = format!(
+                "{API_BASE}/repos/{owner}/{repo}/pulls?state=closed&base={base}&sort=updated&direction=desc&per_page=100&page={page}"
+            );
+            let read = self.get(&url).await?;
+            let pulls = read.as_array().ok_or("GitHub listed no pull requests")?;
+            let of = pulls.iter().filter(|p| p["merged_at"].is_string());
+            merged.extend(of.filter(|p| !before(&p["merged_at"])).cloned());
+            let last = pulls.last().is_none_or(|p| before(&p["updated_at"]));
+            if last || pulls.len() < 100 {
+                break;
+            }
+        }
+        Ok(merged)
     }
 
     /// List the files changed between base and head (compare API). The

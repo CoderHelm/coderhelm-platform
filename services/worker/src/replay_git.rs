@@ -64,6 +64,12 @@ pub(crate) struct Git {
     pub pull: Option<Pull>,
     /// Another pull request, as GitHub answers it.
     pub other: Option<Value>,
+    /// More of them, each with its commits.
+    pub others: BTreeMap<u64, (Value, Vec<Value>)>,
+    /// `main` has a merge queue, and whether the pull request is in it.
+    pub queue: Option<bool>,
+    /// The last comment written on the pull request.
+    pub on_the_pull: String,
     /// What was said on issue 7.
     pub said: Vec<String>,
     /// The `tests` check on the pull request's head: `None` while it runs.
@@ -115,6 +121,9 @@ impl Git {
             made: 0,
             pull: None,
             other: None,
+            others: BTreeMap::new(),
+            queue: None,
+            on_the_pull: String::new(),
             said: vec![],
             ci: None,
             approved_by: vec![],
@@ -576,6 +585,28 @@ impl Git {
                     json!({"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": false}}}}),
                 ));
             }
+            if q.contains("enqueuePullRequest") {
+                self.queue = Some(true);
+                return Some((
+                    200,
+                    json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}}),
+                ));
+            }
+            if q.contains("dequeuePullRequest") {
+                self.queue = Some(false);
+                return Some((200, json!({"data": {"dequeuePullRequest": {}}})));
+            }
+            if q.contains("mergeQueueEntry") {
+                let entry =
+                    (self.queue == Some(true)).then(|| json!({"state": "QUEUED", "position": 1}));
+                return Some((
+                    200,
+                    json!({"data": {"repository": {"pullRequest": {
+                        "merged": false, "headRefOid": self.head(), "mergeQueueEntry": entry,
+                        "timelineItems": {"nodes": []}
+                    }}}}),
+                ));
+            }
             return Some((
                 200,
                 json!({"data": {"repository": {"pullRequest": {
@@ -789,6 +820,9 @@ impl Git {
             }
             ("GET", ["branches"]) => Some((200, json!([]))),
             // Merges need the `tests` check, as the repository's rule says.
+            ("GET", ["rules", "branches", ..]) if self.queue.is_some() => {
+                Some((200, json!([{"type": "merge_queue", "parameters": {}}])))
+            }
             ("GET", ["rules", "branches", ..]) => Some((
                 200,
                 json!([{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "tests"}]}}]),
@@ -816,6 +850,22 @@ impl Git {
                     merged: false,
                 });
                 Some((201, self.pull_json()))
+            }
+            ("GET", ["pulls"]) if query.contains("&base=") => {
+                let into = query.split('&').find_map(|q| q.strip_prefix("base="))?;
+                let into = into.replace("%2F", "/");
+                let others = self.others.values().map(|(pr, _)| pr);
+                let list: Vec<&Value> = others
+                    .filter(|p| p["base"]["ref"] == into.as_str())
+                    .collect();
+                Some((200, json!(list)))
+            }
+            ("GET", ["pulls", n]) if self.others.contains_key(&n.parse().ok()?) => {
+                Some((200, self.others[&n.parse().ok()?].0.clone()))
+            }
+            ("GET", ["pulls", n, "commits"]) if *n != "1" => {
+                let of = self.others.get(&n.parse().ok()?);
+                Some((200, json!(of.map(|(_, c)| c.clone()).unwrap_or_default())))
             }
             ("GET", ["pulls"]) => {
                 let closed = query.contains("state=closed");
@@ -859,6 +909,10 @@ impl Git {
                     .is_some_and(|o| o["number"].as_u64() == n.parse().ok()) =>
             {
                 Some((200, self.other.clone()?))
+            }
+            ("POST", ["issues", "1", "comments"]) | ("PATCH", ["issues", "comments", _]) => {
+                self.on_the_pull = s("body");
+                Some((201, json!({"id": 1})))
             }
             ("POST", ["issues", "7", "comments"]) => {
                 self.said.push(s("body"));

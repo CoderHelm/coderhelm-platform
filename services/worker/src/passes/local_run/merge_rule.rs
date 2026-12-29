@@ -95,7 +95,7 @@ pub(crate) fn holds(f: &Facts) -> Option<String> {
     }
     if !other {
         return Some(format!(
-            "Needs a review from someone other than {} before merge.",
+            "Needs a review from someone other than {} before merge. If nobody else can review it, merge it on GitHub.",
             super::multi::names(&f.writers)
         ));
     }
@@ -181,58 +181,118 @@ async fn writers(
     Ok(all)
 }
 
-/// The other pull requests whose work is in this one: what it lands again
-/// (`dead_base`), and those a run of it was built on that haven't merged and
-/// that it doesn't go into.
-async fn brought(
-    github: &GitHubClient,
-    (owner, repo, number): (&str, &str, u64),
-    pr: &serde_json::Value,
-    runs: &[RunRecord],
-) -> Result<Vec<u64>, String> {
-    let branch = |pr: &serde_json::Value, end: &str| {
-        let at = pr[end]["ref"].as_str();
-        at.unwrap_or_default().to_string()
-    };
-    let landed = branch(pr, "head");
-    let landed = landed.strip_prefix(crate::passes::dead_base::LAND_PREFIX);
-    let mut others: Vec<u64> = landed.and_then(|n| n.parse().ok()).into_iter().collect();
-    let here = common::run_prs::pr_key(&format!("{owner}/{repo}"), 0);
-    let here = here.trim_end_matches('0');
-    let mut on: Vec<u64> = runs
-        .iter()
-        .flat_map(|r| &r.wrote.built_on)
-        .filter_map(|k| k.strip_prefix(here)?.parse().ok())
-        .filter(|n| *n != number)
-        .collect();
-    on.sort_unstable();
-    on.dedup();
-    for n in on {
-        let other = github.get_pull_request(owner, repo, n).await;
-        let other =
-            other.map_err(|e| format!("#{n}, which this is built on, wasn't read ({e})"))?;
-        let merged = other["merged"].as_bool() == Some(true) || other["merged_at"].is_string();
-        if !merged && branch(&other, "head") != branch(pr, "base") {
-            others.push(n);
-        }
-    }
-    Ok(others)
+/// The work that is in a pull request.
+#[derive(Default)]
+struct Work {
+    /// The runs that worked on the pull request itself.
+    runs: Vec<RunRecord>,
+    /// Those, the runs of every other pull request whose work came into it,
+    /// and what was written down on those.
+    all: Vec<RunRecord>,
+    commits: Vec<serde_json::Value>,
+    /// GitHub didn't list all the commits.
+    cut: bool,
 }
 
-/// Those of `logins` who can write to the repository now. An approval of
-/// anybody else is no review.
-async fn who_can_write(
+fn branch(pr: &serde_json::Value, end: &str) -> String {
+    let at = pr[end]["ref"].as_str();
+    at.unwrap_or_default().to_string()
+}
+
+/// The pull requests merged into one branch that are read one by one.
+const MOST_MERGED: usize = 20;
+
+/// When the work in a pull request began at the latest: its oldest commit or
+/// its own beginning, and a month for commits that were written anew.
+fn since(pr: &serde_json::Value, commits: &[serde_json::Value]) -> i64 {
+    let at = |v: &serde_json::Value| {
+        let at = chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok()?;
+        Some(at.timestamp())
+    };
+    let of = commits.iter().map(|c| at(&c["commit"]["author"]["date"]));
+    let all = of.chain([at(&pr["created_at"])]).flatten();
+    all.min().unwrap_or(0) - 30 * 86_400
+}
+
+/// Reads the pull request `number`, and to the end what came into it from
+/// others: those merged into its branch, the one it lands again
+/// (`dead_base`), and those a run of it was built on, unless they are in its
+/// base already or it goes into them.
+async fn work_in(
+    state: &WorkerState,
     github: &GitHubClient,
-    (owner, repo): (&str, &str),
-    logins: &[String],
-) -> Vec<String> {
-    let mut can = Vec::new();
-    for l in logins {
-        if super::can_write(&super::github_permission(github, owner, repo, l).await) {
-            can.push(l.clone());
+    team: &str,
+    (owner, repo, number): (&str, &str, u64),
+    pr: &serde_json::Value,
+) -> Result<Work, String> {
+    use common::run_prs::{branch_key, pr_key};
+    let full = format!("{owner}/{repo}");
+    let t = super::tables(state);
+    let listed = t.every_run(team).await?;
+    let unread = |n: u64, e: Box<dyn std::error::Error + Send + Sync>| {
+        format!("whose work is on #{n} wasn't read ({e})")
+    };
+    let mut work = Work::default();
+    let mut seen = std::collections::BTreeSet::from([number]);
+    let mut todo = vec![(number, pr.clone())];
+    while let Some((n, pr)) = todo.pop() {
+        let (head, base) = (branch(&pr, "head"), branch(&pr, "base"));
+        let keys = [pr_key(&full, n), branch_key(&full, &head)];
+        let mut runs = t.runs_among(team, &listed, &keys).await?;
+        if n == number {
+            work.runs = runs.clone();
         }
+        runs.extend(t.wrote_on(team, (&full, n)).await?);
+        let commits = github.list_pr_commits_all(owner, repo, n).await;
+        let commits = commits.map_err(|e| unread(n, e))?;
+        work.cut |= commits.len() >= common::branch_commits::LISTED;
+        // A branch of a fork has the same name as one here.
+        let here = pr["head"]["repo"]["full_name"].as_str();
+        if here.is_none_or(|h| h.eq_ignore_ascii_case(&full)) && !head.is_empty() {
+            let merged = github.pulls_merged_into(owner, repo, &head, since(&pr, &commits));
+            let merged = merged.await.map_err(|e| unread(n, e))?;
+            // A branch that many merge into (a release's): their runs say
+            // whose work it is, and nobody reads each of them on GitHub.
+            let shared = merged.len() > MOST_MERGED;
+            for into in merged {
+                let Some(m) = into["number"].as_u64().filter(|m| !seen.contains(m)) else {
+                    continue;
+                };
+                seen.insert(m);
+                if shared {
+                    let keys = [pr_key(&full, m)];
+                    runs.extend(t.runs_among(team, &listed, &keys).await?);
+                    runs.extend(t.wrote_on(team, (&full, m)).await?);
+                } else {
+                    todo.push((m, into));
+                }
+            }
+        }
+        work.commits.extend(commits);
+        let mut from = Vec::new();
+        let again = head.strip_prefix(crate::passes::dead_base::LAND_PREFIX);
+        from.extend(again.and_then(|n| Some((n.parse::<u64>().ok()?, false))));
+        let prefix = pr_key(&full, 0);
+        let prefix = prefix.trim_end_matches('0');
+        let on = runs.iter().flat_map(|r| &r.wrote.built_on);
+        from.extend(on.filter_map(|k| Some((k.strip_prefix(prefix)?.parse::<u64>().ok()?, true))));
+        for (other, built_on) in from {
+            if seen.contains(&other) {
+                continue;
+            }
+            let read = github.get_pull_request(owner, repo, other).await;
+            let read = read.map_err(|e| unread(other, e))?;
+            let merged = read["merged"].as_bool() == Some(true) || read["merged_at"].is_string();
+            let in_base = merged && branch(&read, "base") == base;
+            if built_on && (in_base || branch(&read, "head") == base) {
+                continue;
+            }
+            seen.insert(other);
+            todo.push((other, read));
+        }
+        work.all.extend(runs);
     }
-    can
+    Ok(work)
 }
 
 /// What [`check`] says of a pull request.
@@ -244,12 +304,18 @@ pub(crate) struct Said {
     /// before the merge doesn't count their approvals
     /// (`review_actions::lacks_somebody_else`).
     pub writers: Vec<String>,
+    /// GitHub didn't list all the commits, and nothing shows that a machine
+    /// wrote any: only an approval of the last commit covers them.
+    pub cut: bool,
 }
+
+/// Said when [`Said::cut`] and nobody approved the last commit.
+pub(crate) const LAST_COMMIT: &str = "This pull request has more commits than GitHub lists: it needs an approval of its last commit before merge.";
 
 /// The rule for pull request `number`, read now. Nothing for one that no
 /// machine wrote any of. What can't be read is an error, never a yes.
 /// `approved_by`: the people whose own approval covers the change as it is
-/// (`review_actions::whose_approval_holds`).
+/// (`review_actions::whose_approval_holds`), each able to write here.
 pub(crate) async fn check(
     state: &WorkerState,
     github: &GitHubClient,
@@ -259,31 +325,20 @@ pub(crate) async fn check(
     approved_by: &[String],
     ci_passed: bool,
 ) -> Result<Said, String> {
-    use crate::passes::pr_holder::every_run_on;
     let full = format!("{owner}/{repo}");
     let said = |e: Box<dyn std::error::Error + Send + Sync>| {
         format!("whose work is on the pull request wasn't read ({e})")
     };
     let pr = github.get_pull_request(owner, repo, number).await;
     let pr = pr.map_err(said)?;
-    let branch = pr["head"]["ref"].as_str().unwrap_or_default();
-    let runs = every_run_on(state, team, &full, &[number], branch).await?;
-    if runs.is_empty() && !by_app {
+    let app = github.app_bot_login().await.map_err(said)?;
+    let on = (owner, repo, number);
+    let work = work_in(state, github, team, on, &pr).await?;
+    if work.all.is_empty() && !by_app {
         return Ok(Said::default());
     }
-    let app = github.app_bot_login().await.map_err(said)?;
-    let commits = github.list_pr_commits_all(owner, repo, number).await;
-    let commits = commits.map_err(said)?;
-    if commits.len() >= common::branch_commits::LISTED {
-        return Ok(Said {
-            waits: Some(TOO_MANY.to_string()),
-            ..Said::default()
-        });
-    }
-    let others = brought(github, (owner, repo, number), &pr, &runs).await?;
-    let mut all = every_run_on(state, team, &full, &others, "").await?;
-    all.extend(runs.iter().cloned());
-    let wrote = writers(state, team, &all, &commits, &app).await?;
+    let wrote = writers(state, team, &work.all, &work.commits, &app).await?;
+    let runs = work.runs;
     let on_a_machine = |r: &&RunRecord| {
         r.executor == Executor::Local
             || r.has_a_persons_work()
@@ -291,7 +346,17 @@ pub(crate) async fn check(
     };
     let rec = runs.iter().find(on_a_machine);
     if rec.is_none() && wrote.names.is_empty() && wrote.unknown.is_empty() {
-        return Ok(Said::default());
+        return Ok(Said {
+            cut: work.cut,
+            ..Said::default()
+        });
+    }
+    if work.cut {
+        return Ok(Said {
+            waits: Some(TOO_MANY.to_string()),
+            writers: wrote.logins,
+            cut: true,
+        });
     }
     let of_run = rec.map(|r| r.person.as_str()).unwrap_or_default();
     let (name, login) = match super::find_member(state, team, of_run).await? {
@@ -354,9 +419,13 @@ pub(crate) async fn check(
         writers: everybody.names,
         logins: everybody.logins,
         unknown: everybody.unknown,
-        approved_by: who_can_write(github, (owner, repo), approved_by).await,
+        approved_by: approved_by.to_vec(),
     });
-    Ok(Said { waits, writers })
+    Ok(Said {
+        waits,
+        writers,
+        cut: false,
+    })
 }
 
 /// Whether the upload gate flagged something on a landed round of the run.

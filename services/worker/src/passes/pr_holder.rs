@@ -170,63 +170,6 @@ async fn runs_on(
     Ok(runs)
 }
 
-/// Every run of the team that worked on one of the pull requests `numbers`
-/// of `repo`, or on `branch` ("" for none), whatever became of it. The whole
-/// team is read, as it is now: a run of several repositories is listed under
-/// one of them only, and a list that is cut says nothing.
-pub(crate) async fn every_run_on(
-    state: &WorkerState,
-    team_id: &str,
-    repo: &str,
-    numbers: &[u64],
-    branch: &str,
-) -> Result<Vec<common::local_runs::store::RunRecord>, String> {
-    use common::run_prs::{branch_key, pr_key};
-    let mut any = Vec::new();
-    let mut values = vec![
-        (":t".to_string(), attr_s(team_id)),
-        (":tr".to_string(), attr_s(&format!("{team_id}#{repo}"))),
-    ];
-    for (i, n) in numbers.iter().enumerate() {
-        any.push(format!("(team_repo = :tr AND pr_number = :n{i})"));
-        any.push(format!("contains(pr_keys, :k{i})"));
-        any.push(format!("contains(pr_urls, :u{i})"));
-        let url = format!("https://github.com/{repo}/pull/{n}");
-        values.push((format!(":n{i}"), attr_n(n)));
-        values.push((format!(":k{i}"), attr_s(&pr_key(repo, *n))));
-        values.push((format!(":u{i}"), attr_s(&url)));
-    }
-    if !branch.is_empty() {
-        any.push("(team_repo = :tr AND branch = :b)".to_string());
-        any.push("contains(branch_keys, :bk)".to_string());
-        values.push((":b".to_string(), attr_s(branch)));
-        values.push((":bk".to_string(), attr_s(&branch_key(repo, branch))));
-    }
-    if any.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (any, values) = (&any.join(" OR "), &values);
-    let items = super::team_runs::read_all(|start| async move {
-        let mut q = state
-            .dynamo
-            .query()
-            .table_name(&state.config.runs_table_name)
-            .key_condition_expression("team_id = :t")
-            .filter_expression(any)
-            .consistent_read(true)
-            .set_exclusive_start_key(start);
-        for (k, v) in values {
-            q = q.expression_attribute_values(k, v.clone());
-        }
-        let page = q.send().await;
-        let page = page.map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(e).to_string())?;
-        Ok((page.items().to_vec(), page.last_evaluated_key().cloned()))
-    })
-    .await?;
-    let of = common::local_runs::store::RunRecord::from_item;
-    Ok(items.iter().map(of).collect())
-}
-
 /// The team's open runs with `repo#number` among several pull requests:
 /// such a run is listed under one of its repositories only.
 async fn open_in_several(

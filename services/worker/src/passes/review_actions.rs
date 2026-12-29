@@ -262,6 +262,9 @@ pub struct Approvals {
     /// `(login, commit)`. A dismissal clears a verdict, so they are named
     /// when the gate waits on a person.
     pub dismissed: Vec<(String, String)>,
+    /// People who approve and can't write to the repository. They are in none
+    /// of the lists of who approved ([`fetch_approvals`]).
+    pub cant_write: Vec<String>,
 }
 
 impl Approvals {
@@ -337,11 +340,13 @@ pub fn approval_state(reviews: &serde_json::Value, head_sha: &str) -> Approvals 
         bot_dismissed_at_head: bot_at_head == Some("DISMISSED"),
         approved_on: on("APPROVED"),
         dismissed: on("DISMISSED"),
+        cant_write: Vec::new(),
     }
 }
 
-/// Every review on the PR, read into its approval state. An unreadable
-/// review list is an error, never "no objections".
+/// Every review on the PR, read into its approval state. Only the approval of
+/// somebody who can write to the repository now is one. An unreadable review
+/// list is an error, never "no objections", and so is an unread permission.
 pub(crate) async fn fetch_approvals(
     github: &GitHubClient,
     owner: &str,
@@ -350,7 +355,46 @@ pub(crate) async fn fetch_approvals(
     head_sha: &str,
 ) -> Result<Approvals, Box<dyn std::error::Error + Send + Sync>> {
     let reviews = github.list_pr_reviews(owner, repo, pr).await?;
-    Ok(approval_state(&reviews, head_sha))
+    let mut a = approval_state(&reviews, head_sha);
+    for login in &a.approved_by {
+        if !github.may_approve(owner, repo, login, head_sha).await? {
+            a.cant_write.push(login.clone());
+        }
+    }
+    let can = |login: &String| !a.cant_write.contains(login);
+    a.approved_by.retain(can);
+    a.approved_at_head.retain(can);
+    a.approved_on.retain(|(login, _)| can(login));
+    Ok(a)
+}
+
+/// Said of an approval by somebody who can't write to the repository.
+pub(crate) fn no_say(login: &str) -> String {
+    format!("{login}'s approval doesn't count here: they can't write to this repository.")
+}
+
+/// Why approvals of the pull request don't count, one line each. `writers`:
+/// the logins of those whose machines wrote some of it.
+pub(crate) async fn why_not_counted(
+    github: &GitHubClient,
+    (owner, repo): (&str, &str),
+    (base, head_sha): (&str, &str),
+    a: &Approvals,
+    writers: &[String],
+) -> Vec<String> {
+    let mut lines: Vec<String> = a.cant_write.iter().map(|l| no_say(l)).collect();
+    let holds = whose_approval_holds(github, owner, repo, base, head_sha, a).await;
+    for by in &a.approved_by {
+        let why = if writers.iter().any(|w| w.eq_ignore_ascii_case(by)) {
+            "some of this was written on their machine."
+        } else if !holds.contains(by) {
+            "it is of an earlier commit, and the change is another one since."
+        } else {
+            continue;
+        };
+        lines.push(format!("{by}'s approval doesn't count here: {why}"));
+    }
+    lines
 }
 
 /// Whether a pull request's or review's `user` is an app, not a person.
@@ -470,7 +514,7 @@ pub(crate) async fn lacks_person(
 }
 
 /// The same last look at work that the machines of `writers` (logins) wrote
-/// some of: whether nobody but them approved it who may write here.
+/// some of: whether nobody but them approved it.
 pub(crate) async fn lacks_somebody_else(
     github: &GitHubClient,
     owner: &str,
@@ -479,7 +523,6 @@ pub(crate) async fn lacks_somebody_else(
     head_sha: &str,
     writers: &[String],
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    use super::local_run::{can_write, github_permission};
     if writers.is_empty() {
         return Ok(false);
     }
@@ -491,13 +534,9 @@ pub(crate) async fn lacks_somebody_else(
         return Ok(true);
     }
     let base = pr["base"]["ref"].as_str().unwrap_or("");
-    for by in whose_approval_holds(github, owner, repo, base, head_sha, &a).await {
-        let wrote = writers.iter().any(|w| w.eq_ignore_ascii_case(&by));
-        if !wrote && can_write(&github_permission(github, owner, repo, &by).await) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let holds = whose_approval_holds(github, owner, repo, base, head_sha, &a).await;
+    let wrote = |by: &String| writers.iter().any(|w| w.eq_ignore_ascii_case(by));
+    Ok(holds.iter().all(wrote))
 }
 
 /// On an APPROVE verdict, ARM the async auto-merge gate (if the repo enabled it).
