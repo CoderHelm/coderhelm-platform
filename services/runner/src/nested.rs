@@ -739,6 +739,14 @@ mod tests {
         let at = wt.join("lib").to_string_lossy().to_string();
         sh(&wt, &["clone", "-q", "--depth", "1", &from, &at]);
         assert!(held(&wt).is_empty(), "{:?}", stays(&wt));
+        // Or without any branch.
+        let one = wt.join("one");
+        std::fs::create_dir_all(&one).unwrap();
+        sh(&one, &["init", "-q", "-b", "main"]);
+        sh(&one, &["remote", "add", "origin", &from]);
+        sh(&one, &["fetch", "-q", "--depth", "1", &from, "main"]);
+        sh(&one, &["checkout", "-q", "FETCH_HEAD"]);
+        assert!(held(&wt).is_empty(), "{:?}", stays(&wt));
         assert!(crate::project::remove_worktree_of(&clone, &wt));
     }
 
@@ -875,7 +883,8 @@ mod tests {
         let locked = wt.join("locked.txt");
         std::fs::write(&locked, "x").unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
-        assert!(git::commit_all(&wt, "work").unwrap());
+        let made = git::commit_all(&wt, "work");
+        assert!(matches!(made, Ok(true)), "{made:?}");
         let now = files(&wt);
         assert!(now.contains(&"mine.txt".to_string()), "{now:?}");
         assert!(!now.contains(&"locked.txt".to_string()), "{now:?}");
