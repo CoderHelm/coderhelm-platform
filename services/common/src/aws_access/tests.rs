@@ -562,3 +562,68 @@ fn a_run_asks_in_one_plain_line_and_waits_for_a_person() {
     };
     assert_eq!(run_q.aws_grant.as_ref().unwrap().account, ACCOUNT);
 }
+
+/// Text for a pull request loses the account's number and the names of
+/// what AWS refused, and keeps the rest of the sentence.
+#[test]
+fn a_public_text_names_no_account_and_no_resource() {
+    let need = |resource: &str| Need {
+        account: "123456789012".into(),
+        action: "logs:FilterLogEvents".into(),
+        resource: resource.into(),
+        ..Default::default()
+    };
+    let needs = [
+        need("arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/checkout-total:*"),
+        need("arn:aws:dynamodb:us-east-1:123456789012:table/fernway-carts"),
+        need("arn:aws:s3:::fernway-exports/2026/totals.csv"),
+        need("arn:aws:apigateway:us-east-1::/apis/a1b2c3d4e5/routes"),
+        need("arn:aws:dynamodb:us-east-1:123456789012:table/data/index/by-fernway-day"),
+        need("arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/fernway-front/50dc6c495c0c9188"),
+        need("arn:aws:s3:::fernway-exports/at/09:30-carts.csv"),
+        need("arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/fernway-key-AbC123"),
+        need("*"),
+    ];
+    let said = |t: &str| without_names(t, &needs);
+    assert_eq!(
+        said("the total is summed in code, not read from Lambda in account 123456789012"),
+        "the total is summed in code, not read from Lambda in the AWS account"
+    );
+    for t in [
+        "read arn:aws:sqs:eu-west-1:210987654321:other-queue first",
+        "the log group /aws/lambda/checkout-total",
+        "what checkout-total writes",
+        "the table fernway-carts",
+        "s3://fernway-exports/2026/totals.csv",
+        "the API a1b2c3d4e5",
+        "the index by-fernway-day",
+        "the load balancer fernway-front",
+        "its id 50dc6c495c0c9188",
+        "the key 09:30-carts.csv",
+        "the secret fernway-key",
+        "the table data",
+        "account number 1234 5678 9012",
+    ] {
+        let out = said(t);
+        assert!(out.contains("left out)"), "{out}");
+        for private in [
+            "arn:",
+            "210987654321",
+            "total",
+            "carts",
+            "exports",
+            "a1b2c3d4e5",
+            "5678",
+            "fernway",
+            "50dc6c",
+            "09:30",
+            "table data",
+        ] {
+            assert!(!out.to_lowercase().contains(private), "{private} in {out}");
+        }
+    }
+    let plain = "the routes, the table and the log group are named in the code (1735400000)";
+    assert_eq!(said(plain), plain);
+    let inside = "the database, its index and metadata_table are described in the code";
+    assert_eq!(said(inside), inside);
+}
