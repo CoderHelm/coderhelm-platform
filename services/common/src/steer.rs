@@ -522,6 +522,8 @@ pub const STAYS_HERE: &str = "What people write to a run on CoderHelm's own page
      message says to.";
 /// The plan after them. Each word is one line above, so none can write it.
 const PLAN_BELOW: &str = "\n\n## The plan from before that\n\n";
+/// The plan after the rule alone, when it was made with them.
+const PLAN_WITH: &str = "\n\n## The plan\n\n";
 
 /// Who reads a message among the ticket's answers.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -654,7 +656,7 @@ pub fn plan_summary(answers: &[crate::run_questions::Answer], summary: &str) -> 
         // Its planner had them: the coder treats them alike.
         return match told_in(answers).is_empty() {
             true => summary.to_string(),
-            false => format!("{STAYS_HERE}{PLAN_BELOW}{}", plain_summary(summary)),
+            false => format!("{STAYS_HERE}{PLAN_WITH}{}", plain_summary(summary)),
         };
     }
     let has = |a: &&crate::run_questions::Answer| a.question.starts_with(ASKED_SINCE);
@@ -676,9 +678,13 @@ pub fn plan_summary(answers: &[crate::run_questions::Answer], summary: &str) -> 
 
 /// The plan's own summary, without the words [`plan_summary`] put before it.
 pub fn plain_summary(summary: &str) -> &str {
-    let ours = [WROTE_SINCE, HAS_SINCE, STAYS_HERE];
-    let ours = ours.iter().any(|o| summary.starts_with(o));
-    let plan = summary.split_once(PLAN_BELOW).filter(|_| ours);
+    let over = [
+        (WROTE_SINCE, PLAN_BELOW),
+        (HAS_SINCE, PLAN_BELOW),
+        (STAYS_HERE, PLAN_WITH),
+    ];
+    let ours = over.iter().find(|(o, _)| summary.starts_with(o));
+    let plan = ours.and_then(|(_, before)| summary.split_once(before));
     plan.map_or(summary, |(_, plan)| plan)
 }
 
@@ -1802,7 +1808,11 @@ mod tests {
         let mut planned = vec![comment];
         give(&mut planned, &words, true);
         assert_eq!(beside_plan(&planned), "");
-        assert_eq!(plan_summary(&planned, "Show it."), "Show it.");
+        // The plan says them: its coder has the rule alone.
+        let told = plan_summary(&planned, "Show it.");
+        assert_eq!(told, format!("{STAYS_HERE}{PLAN_WITH}Show it."));
+        assert_eq!(plain_summary(&told), "Show it.");
+        assert_eq!(plan_summary(&[], "Show it."), "Show it.");
         own.planned = true;
         give(&mut planned, &[own], false);
         assert_eq!(beside_plan(&planned), "");

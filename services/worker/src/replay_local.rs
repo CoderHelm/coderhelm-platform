@@ -9145,7 +9145,7 @@ fn a_round_says_that_it_could_not_read_the_messages() {
             r.aws.store.fail_field_reads("runs", TEAM, "steer");
             let (calls, store) = (r.calls.clone(), r.aws.store.clone());
             let mending = tokio::spawn(async move {
-                let coder = |c: &Call| c.asked.contains("Say it shorter.");
+                let coder = |c: &Call| c.asked.contains("Keep replies SHORT");
                 while !(mends && calls.lock().unwrap()[from..].iter().any(coder)) {
                     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                 }
@@ -9176,7 +9176,8 @@ fn a_message_isnt_quoted_by_what_is_written_later() {
         let r = Replay::first_round_landed().await;
         r.has_a_pull_request().await;
         let runs = &r.state.config.runs_table_name;
-        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &wrote(SAID));
+        let word = wrote(SAID);
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &word);
         kept.await.unwrap();
         r.git.lock().unwrap().own_review = Some("What I said before.".into());
         let gh = crate::clients::github::GitHubClient::new(
@@ -9189,7 +9190,7 @@ fn a_message_isnt_quoted_by_what_is_written_later() {
         let told = words::told(&r.state, TEAM, &r.run).await;
         let review: common::messages::ReviewMessage = serde_json::from_value(json!({
             "team_id": TEAM, "installation_id": 7, "repo_owner": "fernway",
-            "repo_name": "shop", "pr_number": 1}))
+            "repo_name": "shop", "pr_number": 1, "head_sha": "abcdef1234"}))
         .unwrap();
         let body = format!("One note. {SAID}");
         let body = (body.as_str(), "Plain.");
