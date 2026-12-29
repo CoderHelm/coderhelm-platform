@@ -551,6 +551,14 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
     assert_eq!(claimed["epoch"], 1);
     assert_eq!(claimed["clone"]["token"], super::e2e::CLONE_TOKEN);
     assert_eq!(claimed["brief"]["plan"][0]["id"], "t1");
+    // The run's list says who has the round from here on.
+    let rec = tables(&state).run_local(TEAM, "RUN1").await.unwrap();
+    let list = rec.unwrap().rounds;
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(
+        (list[0].round, list[0].executor, list[0].state.as_str()),
+        (1, runner_api::machines::Executor::Local, "working")
+    );
     let run_token = claimed["run_token"].as_str().unwrap();
     let rc =
         super::token::read_run(run_token, &state.secrets.jwt_secret, super::now() as u64).unwrap();

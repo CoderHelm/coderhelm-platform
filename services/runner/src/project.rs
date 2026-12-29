@@ -1488,15 +1488,25 @@ pub fn worktree_from_clone(
 /// when its person took it over, or when a round's work in it is nowhere else
 /// ([`crate::kept::let_go`]).
 pub fn remove_worktree_of(clone: &Path, worktree: &Path) -> bool {
+    remove_if(clone, worktree, &|| true)
+}
+
+/// [`remove_worktree_of`], when `still` says so. It is asked right before the
+/// copy goes: keeping its work, and waiting for the clone, take a while.
+fn remove_if(clone: &Path, worktree: &Path, still: &dyn Fn() -> bool) -> bool {
     if crate::handover::keeps(worktree) || !crate::kept::let_go(worktree) {
         return false;
     }
+    let of_a_clone = clone.join(".git").is_dir();
+    let _lock = of_a_clone.then(|| CloneLock::take(clone, Duration::from_secs(60)));
+    if crate::handover::keeps(worktree) || !still() {
+        return false;
+    }
     crate::copies::forget(worktree);
-    if !clone.join(".git").is_dir() {
+    if !of_a_clone {
         home::remove(worktree);
         return true;
     }
-    let _lock = CloneLock::take(clone, Duration::from_secs(60));
     let mut c = git::cmd(Some(clone));
     c.args(["worktree", "remove", "--force"]).arg(worktree);
     let _ = run_for(c, 60);
@@ -2005,17 +2015,9 @@ pub fn brought_of(run_id: &str) -> Vec<String> {
 pub fn sweep_copies(held: &[String]) -> u32 {
     let work = home::work_dir();
     let mut n = 0;
-    // Asked again right before each copy goes: keeping the work of the one
-    // before it takes a while, and a round can begin meanwhile.
-    let goes = |root: &Path, run: &str| {
-        // A round the daemon recovers on its next start.
-        let begun = crate::run::journal_path(run).exists() || crate::handover::keeps(root);
-        let age = std::fs::metadata(root)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok());
-        !begun && age.is_some_and(|a| a > Duration::from_secs(pj::STALE_COPY_HOURS * 3600))
-    };
+    // A round that works, or that the daemon recovers on its next start.
+    let begun =
+        |root: &Path, run: &str| crate::window::round_here(run) || crate::handover::keeps(root);
     for e in std::fs::read_dir(&work).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if name.starts_with('.') || held.contains(&name) {
@@ -2024,19 +2026,33 @@ pub fn sweep_copies(held: &[String]) -> u32 {
         // A run's later copies are named `<run>.2` and on
         // (`crate::handover::folder_for`).
         let run = crate::handover::run_in(&name).to_string();
-        if held.contains(&run) || !goes(&e.path(), &run) {
+        let root = e.path();
+        let old = std::fs::metadata(&root)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(pj::STALE_COPY_HOURS * 3600));
+        if !old || held.contains(&run) || begun(&root, &run) {
             continue;
         }
+        // A round that begins meanwhile makes its copy under the same name.
+        let was = Made::of(&root);
+        let still = || !begun(&root, &run) && was.is_there_or_gone(&root);
+        let inside = || {
+            let mut all = crate::copies::under(std::slice::from_ref(&root));
+            all.retain(|(_, c)| c.worktree != root);
+            all
+        };
         // A round over several repositories has one copy of each in there.
-        let root = e.path();
-        for (_, c) in crate::copies::under(std::slice::from_ref(&root)) {
-            if c.worktree != root {
-                let clone = c.common.parent().unwrap_or(&c.common);
-                remove_worktree_of(clone, &c.worktree);
-            }
+        for (_, c) in inside() {
+            let clone = c.common.parent().unwrap_or(&c.common);
+            let made = Made::of(&c.worktree);
+            remove_if(clone, &c.worktree, &|| {
+                still() && made.is_there_or_gone(&c.worktree)
+            });
         }
-        let clone = owner_clone(&root);
-        n += u32::from(remove_worktree_of(&clone.unwrap_or_default(), &root));
+        let clone = owner_clone(&root).unwrap_or_default();
+        n += u32::from(remove_if(&clone, &root, &|| still() && inside().is_empty()));
     }
     let more = [work.join(".scratch"), home::root().join("fresh")];
     let more = more.iter().filter_map(|d| std::fs::read_dir(d).ok());
@@ -2049,6 +2065,23 @@ pub fn sweep_copies(held: &[String]) -> u32 {
     n
 }
 
+/// Which folder is at a path: another one made there later isn't the same.
+struct Made(Option<(u64, u64, Option<std::time::SystemTime>)>);
+
+impl Made {
+    fn of(p: &Path) -> Made {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(p).ok();
+        Made(m.map(|m| (m.dev(), m.ino(), m.created().ok())))
+    }
+
+    /// Whether it is still the one at `p`, or nothing is there any more.
+    fn is_there_or_gone(&self, p: &Path) -> bool {
+        let now = Made::of(p).0;
+        now.is_none() || now == self.0
+    }
+}
+
 /// The clone a run's copy was made from ([`crate::copies`]).
 pub fn owner_clone(worktree: &Path) -> Option<PathBuf> {
     Some(crate::copies::of(worktree)?.common.parent()?.to_path_buf())
@@ -2057,6 +2090,72 @@ pub fn owner_clone(worktree: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sweep keeps an old copy's work first, and waits for its clone. A
+    /// round that begins meanwhile has its copy under the same name: that one
+    /// stays, whether the round's work has begun or not.
+    #[test]
+    fn a_copy_made_while_the_sweep_waits_stays() {
+        let sh = |at: &Path, args: &[&str]| {
+            let (name, email) = ("user.name=t", "user.email=t@t.test");
+            let mut c = git::cmd(Some(at));
+            let o = c.args(["-c", name, "-c", email]).args(args).output();
+            let o = o.unwrap();
+            assert!(o.status.success(), "{args:?}: {o:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        // What the next round does meanwhile.
+        for next in ["nothing", "makes its copy", "works"] {
+            let _h = home::testenv::home("sweep-twice");
+            home::ensure().unwrap();
+            let clone = home::clone_dir("fernway/shop");
+            std::fs::create_dir_all(&clone).unwrap();
+            sh(&clone, &["init", "-q", "-b", "main"]);
+            std::fs::write(clone.join("cart.ts"), "one\n").unwrap();
+            sh(&clone, &["add", "-A"]);
+            sh(&clone, &["commit", "-qm", "base"]);
+            let base = sh(&clone, &["rev-parse", "HEAD"]);
+            let copy = home::work_dir().join("r1");
+            git::add_worktree(&clone, &copy, "coderhelm/r1", &base).unwrap();
+            let work = [("fernway/shop", copy.as_path(), base.as_str())];
+            assert!(crate::kept::begins("r1", "FERN-12", &work));
+            std::fs::write(copy.join("cart.ts"), "two\n").unwrap();
+            let days_ago = std::time::SystemTime::now() - Duration::from_secs(9 * 86_400);
+            let folder = std::fs::File::open(&copy).unwrap();
+            folder.set_modified(days_ago).unwrap();
+
+            let clone = owner_clone(&copy).unwrap();
+            let turn = CloneLock::take(&clone, Duration::from_secs(1)).unwrap();
+            let went = std::thread::scope(|s| {
+                let sweep = s.spawn(|| sweep_copies(&[]));
+                let from = Instant::now();
+                let kept = || crate::kept::newest("r1", "FERN-12", "fernway/shop");
+                while kept().is_none() {
+                    assert!(from.elapsed() < Duration::from_secs(40), "{next}: not kept");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                match next {
+                    "makes its copy" => {
+                        git::add_worktree(&clone, &copy, "coderhelm/r1", &base).unwrap();
+                        std::fs::write(copy.join("new.ts"), "new\n").unwrap();
+                    }
+                    "works" => {
+                        let journal = crate::run::journal_path("r1");
+                        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+                        std::fs::write(journal, "{}").unwrap();
+                    }
+                    _ => {}
+                }
+                drop(turn);
+                sweep.join().unwrap()
+            });
+            let stays = next != "nothing";
+            assert_eq!(went, u32::from(!stays), "{next}");
+            assert_eq!(copy.join("cart.ts").exists(), stays, "{next}");
+            assert_eq!(copy.join("new.ts").exists(), next == "makes its copy");
+            assert_eq!(crate::copies::of(&copy).is_some(), stays, "{next}");
+        }
+    }
 
     #[test]
     fn a_guarded_or_aliased_clone_is_not_gone() {

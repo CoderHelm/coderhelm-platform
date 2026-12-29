@@ -531,10 +531,7 @@ fn add_all(
     git: &dyn Fn(&[&str]) -> Result<String, GitError>,
 ) -> Result<(), GitError> {
     let nested = copies::nested(worktree)?;
-    let (made, others): (Vec<String>, Vec<String>) = nested
-        .iter()
-        .cloned()
-        .partition(|n| copies::made_there(worktree, n));
+    let (made, others) = copies::made_and_others(worktree, &nested)?;
     copies::say_left_out(worktree, &others);
     for n in &nested {
         git(&["update-index", "--force-remove", "--", n])?;
@@ -572,7 +569,7 @@ const NO_FILES: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// The files of the repository `n` in the copy as a tree in the copy's own
 /// git, which reads nothing of the git folder in there. What `n` ignores, and
-/// repositories inside it, are left out.
+/// repositories inside it ([`copies::inside`]), aren't in it.
 fn tree_in(worktree: &Path, n: &str) -> Result<String, GitError> {
     let own = copies::of(worktree)
         .ok_or(GitError { class: "failed" })?
@@ -586,14 +583,7 @@ fn tree_in(worktree: &Path, n: &str) -> Result<String, GitError> {
         run(c).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
     let made = (|| {
-        let there = git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
-        let deeper: Vec<&str> = there
-            .split('\0')
-            .filter_map(|p| p.strip_suffix('/'))
-            .collect();
-        let named: Vec<String> = deeper.iter().map(|d| format!("{n}/{d}")).collect();
-        copies::say_left_out(worktree, &named);
-        let left: Vec<String> = deeper
+        let left: Vec<String> = copies::inside(worktree, n)?
             .iter()
             .map(|d| format!(":(top,exclude,literal){d}"))
             .collect();

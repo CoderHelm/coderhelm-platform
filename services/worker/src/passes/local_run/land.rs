@@ -1170,7 +1170,7 @@ async fn land(
     }
     if brief.kind == RoundKind::Conflict {
         return land_merge(
-            state, t, m, hold, &ticket, &brief, &accepted, &github, &person,
+            state, t, m, hold, rec, &ticket, &brief, &accepted, &github, &person,
         )
         .await
         .map(|()| None);
@@ -1531,6 +1531,7 @@ async fn land_merge(
     t: &Tables,
     m: &LandMessage,
     hold: &Hold,
+    rec: &common::local_runs::store::RunRecord,
     ticket: &TicketMessage,
     brief: &Brief,
     accepted: &Accepted,

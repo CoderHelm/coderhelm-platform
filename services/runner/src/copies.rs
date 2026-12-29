@@ -465,12 +465,49 @@ pub fn made_there(worktree: &Path, n: &str) -> bool {
     })
 }
 
+/// The repositories in the repository `n` of the copy, named from there. Asked
+/// with an index of no files, so one that is in the copy's own index, or is
+/// not yet, says the same.
+pub fn inside(worktree: &Path, n: &str) -> Result<Vec<String>, GitError> {
+    let own = of(worktree).ok_or(GitError { class: "failed" })?.own;
+    let mut c = git::cmd(Some(worktree));
+    c.env("GIT_INDEX_FILE", own.join("no-files.index"))
+        .env("GIT_WORK_TREE", worktree.join(n))
+        .args(["ls-files", "-z", "--others", "--exclude-standard"]);
+    let out = git::run(c)?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter_map(|p| p.strip_suffix('/').map(str::to_string))
+        .collect())
+}
+
+/// The repositories `nested` in the copy, and those inside one that was
+/// [`made_there`]: the ones made there, each before what is in it, and the
+/// others.
+pub fn made_and_others(
+    worktree: &Path,
+    nested: &[String],
+) -> Result<(Vec<String>, Vec<String>), GitError> {
+    let mut todo = nested.to_vec();
+    let (mut made, mut others) = (Vec::new(), Vec::new());
+    while let Some(n) = todo.pop() {
+        if made_there(worktree, &n) {
+            todo.extend(inside(worktree, &n)?.iter().map(|d| format!("{n}/{d}")));
+            made.push(n);
+        } else {
+            others.push(n);
+        }
+    }
+    made.sort();
+    others.sort();
+    Ok((made, others))
+}
+
 /// What a commit of the copy doesn't hold though it was worked on: a
 /// repository from somewhere else ([`made_there`]), and a submodule with
 /// changes or commits of its own.
 pub fn beside(worktree: &Path) -> Result<Vec<String>, GitError> {
-    let mut out = nested(worktree)?;
-    out.retain(|n| !made_there(worktree, n));
+    let (_, mut out) = made_and_others(worktree, &nested(worktree)?)?;
     let Some(c) = of(worktree) else {
         return Ok(Vec::new());
     };
@@ -811,8 +848,14 @@ mod tests {
         std::fs::write(wt.join("apps/new/.gitignore"), "out/\n").unwrap();
         std::fs::create_dir_all(wt.join("apps/new/out")).unwrap();
         std::fs::write(wt.join("apps/new/out/big.js"), "x\n").unwrap();
+        // It holds another one made there, and one that was cloned.
         let _ = put_in(&wt, "deeper");
         std::fs::rename(wt.join("deeper"), wt.join("apps/new/deeper")).unwrap();
+        let _ = put_in(&wt, "tools");
+        comes_from_elsewhere(&wt.join("tools"));
+        std::fs::rename(wt.join("tools"), wt.join("apps/new/deeper/tools")).unwrap();
+        let cloned = ["apps/new/deeper/tools"];
+        assert_eq!(beside(&wt).unwrap(), cloned);
         let snap = git::snapshot(&wt, &home::run_dir().join("run_1"), "checkpoint").unwrap();
         let tree = list(&wt, &["ls-tree", "-r", "-z", "--name-only", &snap]).unwrap();
         let there = |t: &[String]| -> Vec<String> {
@@ -821,19 +864,30 @@ mod tests {
                 .cloned()
                 .collect()
         };
-        assert_eq!(there(&tree), ["apps/new/.gitignore", "apps/new/a.txt"]);
+        let first = [
+            "apps/new/.gitignore",
+            "apps/new/a.txt",
+            "apps/new/deeper/a.txt",
+        ];
+        assert_eq!(there(&tree), first);
         // Its own git folder is as it was.
         assert!(wt.join("apps/new/.git/config").exists());
 
         assert!(git::commit_all(&wt, "work").unwrap());
         assert_eq!(there(&files(&wt)), there(&tree));
-        assert!(!git::commit_all(&wt, "work").unwrap());
+        assert!(!git::commit_all(&wt, "work").unwrap(), "nothing is new");
+        assert_eq!(beside(&wt).unwrap(), cloned);
         // More work in it, and a file that goes.
         std::fs::write(wt.join("apps/new/b.txt"), "b\n").unwrap();
         std::fs::remove_file(wt.join("apps/new/a.txt")).unwrap();
         assert!(git::commit_all(&wt, "more").unwrap());
         let now = there(&files(&wt));
-        assert_eq!(now, ["apps/new/.gitignore", "apps/new/b.txt"]);
+        let then = [
+            "apps/new/.gitignore",
+            "apps/new/b.txt",
+            "apps/new/deeper/a.txt",
+        ];
+        assert_eq!(now, then);
         // Added and committed by the run itself, as a link to it.
         let _ = put_in(&wt, "tool");
         git::out(&wt, &["add", "tool"]).unwrap();

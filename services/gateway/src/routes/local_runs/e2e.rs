@@ -4940,7 +4940,15 @@ async fn a_plan_is_written_on_priyas_machine_end_to_end() {
         .iter()
         .any(|m| matches!(m, WorkerMessage::LocalLand(_))));
     assert!(!w.dump().contains("/upload"), "a plan uploads nothing");
-    assert!(w.record().await.origin_executor.is_empty());
+    let rec = w.record().await;
+    assert!(rec.origin_executor.is_empty());
+    // The run's list has the plan as done by the machine.
+    let list: Vec<_> = rec
+        .rounds
+        .iter()
+        .map(|r| (r.kind, r.state.as_str()))
+        .collect();
+    assert_eq!(list, [(RoundKind::Plan, "done")], "{}", w.dump());
     w.check_no_secret_stored().await;
 }
 
