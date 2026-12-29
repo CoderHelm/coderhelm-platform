@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use runner_api::run::RoundKind;
-use runner_api::steer::RunRow;
+use runner_api::steer::{RunQuestion, RunRow};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::{read_status, Status};
@@ -524,6 +524,8 @@ pub struct Row {
     /// Why it ended as it did, in one line, when that is known.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,
+    /// What it waits for a person to answer (`coderhelm answer`).
+    pub questions: Vec<RunQuestion>,
     /// Nothing works on it yet: it waits for its turn.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
@@ -919,6 +921,10 @@ pub fn rows(
                 } else {
                     String::new()
                 },
+                questions: match says {
+                    Some(s) if !running => s.questions.clone(),
+                    _ => Vec::new(),
+                },
                 queued: false,
                 runs: 1,
                 earlier: false,
@@ -1030,6 +1036,7 @@ fn with_you(
         r.outcome = r.said.words.clone();
         r.action.clear();
         r.reason.clear();
+        r.questions.clear();
         r.place = "here".into();
         r.at = at;
         r.since = 0;
@@ -1192,6 +1199,7 @@ pub fn elsewhere(r: &RunRow, server: &str, now: i64) -> Row {
         } else {
             reason_of(&Entry::default(), Some(r))
         },
+        questions: r.questions.clone(),
         queued,
         runs: 1,
         ..Default::default()

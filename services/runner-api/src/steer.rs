@@ -101,6 +101,53 @@ pub struct RetryAnswer {
     pub status: String,
 }
 
+/// A question a run waits on (`coderhelm show`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RunQuestion {
+    /// Stable within the run: `q1`, `q2`, ...
+    pub id: String,
+    pub question: String,
+    /// Why it matters: what it blocks. Empty when the run didn't say.
+    #[serde(default)]
+    pub why: String,
+    /// Answers the run found in the code or the data.
+    #[serde(default)]
+    pub suggestions: Vec<String>,
+    /// How the work differs with the answer.
+    #[serde(default)]
+    pub changes: String,
+    /// What the run looked at before it asked.
+    #[serde(default)]
+    pub checked: Vec<String>,
+}
+
+/// `POST /api/runner/runs/{run_id}/answer`: answers to a run's questions.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AnswerPost {
+    /// One for each question answered; one left out or blank stays open.
+    pub answers: Vec<GivenAnswer>,
+}
+
+/// The answer to one [`RunQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct GivenAnswer {
+    pub question_id: String,
+    pub answer: String,
+}
+
+/// The answer to [`AnswerPost`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AnswerDone {
+    /// `continuing`.
+    pub status: String,
+    /// The run that goes on with the answers.
+    pub run_id: String,
+}
+
 /// The answer to [`SayPost`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -237,6 +284,10 @@ pub struct RunRow {
     /// can't take them) means that they may not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub takes_back: bool,
+    /// What it waits for a person to answer, empty when nothing can be
+    /// answered now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<RunQuestion>,
 }
 
 fn is_zero(n: &u64) -> bool {

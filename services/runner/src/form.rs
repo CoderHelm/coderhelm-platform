@@ -57,6 +57,8 @@ pub trait Keys {
     /// A question starts and ends: the real terminal goes raw between.
     fn begin(&mut self) {}
     fn end(&mut self) {}
+    /// Throws away what was typed or pasted and not read yet.
+    fn drain(&mut self) {}
 }
 
 /// Keys and lines given in advance: what tests type.
@@ -1061,6 +1063,14 @@ impl Keys for Tty {
             }
         };
         Ok((n > 0).then_some(s))
+    }
+
+    fn drain(&mut self) {
+        // The rest of a long paste may still be on its way.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        self.pending.clear();
+        // SAFETY: tcflush on our own terminal fd has no preconditions.
+        unsafe { libc::tcflush(self.fd, libc::TCIFLUSH) };
     }
 
     fn begin(&mut self) {
