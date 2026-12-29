@@ -2,10 +2,10 @@
 //! elsewhere while this copy still had changes nobody had. The copy goes,
 //! as always; what was in it stays here as one patch per repository
 //! (`~/.coderhelm/kept`), named in the run's log. When git can't make the
-//! patch, the copy itself moves there instead, and the log says so: work is
-//! never dropped without a word. When that can't be done either the copy stays
-//! where it is ([`let_go`]). It never leaves the machine, and goes with
-//! everything else when the machine is removed.
+//! patch, or a repository inside the copy has work no patch has, the copy
+//! stays where it is and the log says why ([`let_go`]): work is never dropped
+//! without a word. It never leaves the machine, and goes with everything else
+//! when the machine is removed.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::{copies, git, home, runlog};
 
-/// The newest patches (and copies) kept.
+/// The newest patches kept.
 const MOST: usize = 20;
 /// What one git command gets while work is kept: a machine that keeps the
 /// work of its last runs asks for new ones after it.
@@ -38,12 +38,12 @@ fn patch(
     Ok((!p.is_empty()).then_some(p))
 }
 
+fn plain(s: &str) -> String {
+    let one = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
+    s.chars().map(one).collect()
+}
+
 fn stem(run: &str, ticket: &str, repo: &str) -> String {
-    let plain = |s: &str| -> String {
-        s.chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect()
-    };
     let name = repo.rsplit('/').next().unwrap_or(repo);
     format!("{}-{}-{}", plain(ticket), plain(name), plain(run))
 }
@@ -132,7 +132,7 @@ pub fn is_of(run: &str, ticket: &str, (repo, copy, base): (&str, &Path, &str)) -
         ticket: ticket.into(),
         repo: repo.into(),
         base: base.into(),
-        said: false,
+        stays: String::new(),
     };
     copies::set_work(copy, Some(work))
 }
@@ -177,23 +177,49 @@ pub fn let_go(worktree: &Path) -> bool {
             }
             _ => {}
         }
-        if keep(&w.run, &w.ticket, (&w.repo, &copy, &w.base)).is_ok() {
+        let kept = keep(&w.run, &w.ticket, (&w.repo, &copy, &w.base));
+        let why = match kept {
+            Ok(_) => git::each_within(EACH, || held_by(&copy)),
+            Err(_) => format!(
+                "its unsent work in {} couldn't be kept as a patch",
+                name_of(&w.repo)
+            ),
+        };
+        if why.is_empty() {
             continue;
         }
         all = false;
-        if !w.said {
-            runlog::write(
-                &w.run,
-                "error",
-                &format!(
-                    "Its unsent work in {} couldn't be kept as a patch, so its copy stays: {}",
-                    name_of(&w.repo),
-                    copy.display()
-                ),
-            );
-            copies::set_work(&copy, Some(copies::Work { said: true, ..w }));
+        if w.stays != why {
+            let line = format!("{why}, so its copy stays: {}", copy.display());
+            runlog::write(&w.run, "error", &line);
+            copies::set_work(&copy, Some(copies::Work { stays: why, ..w }));
         }
     }
+    all
+}
+
+/// What in `copy` no patch has, as why it stays; empty when nothing does.
+fn held_by(copy: &Path) -> String {
+    let Ok(all) = crate::nested::stays(copy) else {
+        return "the repositories inside it couldn't be read".into();
+    };
+    let more = all.len().saturating_sub(3);
+    let named = all.iter().take(3).map(|s| format!("{} {}", s.at, s.why));
+    let mut why = named.collect::<Vec<_>>().join("; ");
+    if more > 0 {
+        why.push_str(&format!("; {more} more"));
+    }
+    why
+}
+
+/// The copies in the work folder that stay for work nobody else has, and why.
+pub fn staying() -> Vec<(PathBuf, String)> {
+    let all = copies::with_work(&home::work_dir()).into_iter();
+    let mut all: Vec<_> = all
+        .filter(|(p, w)| !w.stays.is_empty() && p.is_dir() && !crate::handover::keeps(p))
+        .map(|(p, w)| (p, w.stays))
+        .collect();
+    all.sort();
     all
 }
 
@@ -201,10 +227,9 @@ fn name_of(repo: &str) -> &str {
     repo.rsplit('/').next().unwrap_or(repo)
 }
 
-/// Keeps the work of `run` in `copy` as a patch, or the copy whole when no
-/// patch can be made of it, and says where in the run's log. Answers what was
-/// kept, `None` when there is nothing new; `Err` when neither could be done:
-/// the copy is as it was.
+/// Keeps the work of `run` in `copy` as a patch, and says where in the run's
+/// log. Answers what was kept, `None` when there is nothing new; `Err` when no
+/// patch could be made. The copy is as it was.
 pub fn keep(
     run: &str,
     ticket: &str,
@@ -213,22 +238,6 @@ pub fn keep(
     let kept = git::each_within(EACH, || one(run, ticket, (repo, copy, base)));
     trim(run);
     kept
-}
-
-/// Moves `from` here under a free name of its own. Its files only: git's in
-/// it may say what the run wanted, and the clone they point to can go.
-fn moved(from: &Path, run: &str, ticket: &str, name: &str) -> Result<PathBuf, &'static str> {
-    home::private_dir(&dir()).map_err(|_| "folder")?;
-    let mut free = names(run, ticket, name).map(|p| p.with_extension(""));
-    let to = free.find(|p| !p.exists()).ok_or("names")?;
-    std::fs::rename(from, &to).map_err(|_| "move")?;
-    copies::drop_nested(&to);
-    home::remove(&to.join(".git"));
-    // It counts from now, however old its files are.
-    if let Ok(d) = std::fs::File::open(&to) {
-        let _ = d.set_modified(SystemTime::now());
-    }
-    Ok(to)
 }
 
 fn one(
@@ -276,25 +285,17 @@ fn one(
         Err(why) => why,
     };
     crate::log::event("work_not_kept", &[("run", run), ("error", why)]);
-    if crate::handover::keeps(copy) {
-        // Its person took it over: it stays where it is.
-        return Err(why);
-    }
-    let whole = moved(copy, run, ticket, repo).map_err(|_| why)?;
-    runlog::write(
-        run,
-        "kept",
-        &format!(
-            "Its unsent work in {name} couldn't be made into a patch. \
-             All of its files are kept instead, without git's: {}",
-            whole.display()
-        ),
-    );
-    Ok(Some(whole))
+    Err(why)
 }
 
-/// Only the newest stay. `run`'s log says which went for its own.
+/// Only the newest stay, and all of `run`'s own. Its log says which went.
 fn trim(run: &str) {
+    let own = format!("-{}", plain(run));
+    let its = |p: &Path| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        let name = name.trim_end_matches(".patch");
+        name.ends_with(&own) || name.contains(&format!("{own}-"))
+    };
     let Ok(d) = std::fs::read_dir(dir()) else {
         return;
     };
@@ -304,7 +305,7 @@ fn trim(run: &str) {
         .collect();
     all.sort();
     let over = all.len().saturating_sub(MOST);
-    for (_, p) in &all[..over] {
+    for (_, p) in all.iter().filter(|(_, p)| !its(p)).take(over) {
         home::remove(p);
         let line = format!(
             "This machine keeps the newest {MOST} pieces of unsent work. The oldest was removed: {}",
@@ -464,15 +465,13 @@ mod tests {
             let f = std::fs::File::options().write(true).open(&p).unwrap();
             f.set_modified(ago(n + 1)).unwrap();
         }
-        let made = home::root().join("made");
-        std::fs::create_dir_all(&made).unwrap();
-        std::fs::File::open(&made)
-            .unwrap()
-            .set_modified(ago(900))
-            .unwrap();
-        let to = moved(&made, "r1", "FERN-12", "fernway/shop").unwrap();
+        // This run's own, older than any: it was kept for work just now.
+        let own = dir().join("FERN-12-shop-r1-2.patch");
+        std::fs::write(&own, "x").unwrap();
+        let f = std::fs::File::options().write(true).open(&own).unwrap();
+        f.set_modified(ago(900)).unwrap();
         trim("r1");
-        assert!(to.is_dir());
+        assert!(own.exists());
         let gone = format!("old-{}.patch", MOST - 1);
         assert!(!dir().join(&gone).exists() && dir().join("old-0.patch").exists());
         let (log, _) = runlog::read_from("r1", 0);
@@ -480,9 +479,9 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_no_patch_can_be_made_of_is_kept_whole_and_said() {
+    fn a_copy_no_patch_can_be_made_of_stays_and_that_is_said() {
         let _h = home::testenv::home("kept-whole");
-        let repo = home::root().join("copy");
+        let repo = home::work_dir().join("r1");
         std::fs::create_dir_all(&repo).unwrap();
         sh(&repo, &["init", "-q"]);
         std::fs::write(repo.join("cart.ts"), "one\n").unwrap();
@@ -491,17 +490,15 @@ mod tests {
         std::fs::write(repo.join("cart.ts"), "two\n").unwrap();
         // A base git doesn't have.
         let gone = "0123456789012345678901234567890123456789";
-        let kept = keep("r1", "FERN-12", ("fernway/shop", &repo, gone));
-        let kept = kept.unwrap().unwrap();
-        assert!(!repo.exists());
-        let saved = std::fs::read_to_string(kept.join("cart.ts")).unwrap();
-        assert_eq!(saved, "two\n");
-        assert!(!kept.join(".git").exists());
+        assert!(is_of("r1", "FERN-12", ("fernway/shop", &repo, gone)));
+        for _ in 0..2 {
+            assert!(!let_go(&repo));
+        }
+        let there = std::fs::read_to_string(repo.join("cart.ts")).unwrap();
+        assert!(there == "two\n" && repo.join(".git").is_dir());
         let (log, _) = runlog::read_from("r1", 0);
-        assert!(
-            log.iter()
-                .any(|l| l.text.contains("All of its files are kept")),
-            "{log:?}"
-        );
+        let said = log.iter().filter(|l| l.text.contains("so its copy stays"));
+        assert_eq!(said.count(), 1, "{log:?}");
+        assert_eq!(staying().len(), 1);
     }
 }

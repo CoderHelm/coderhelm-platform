@@ -124,7 +124,7 @@ pub fn path(folder: &str) -> PathBuf {
 }
 
 /// The folder in the work folder a copy is, or is in.
-fn folder_of(copy: &Path) -> Option<String> {
+pub(crate) fn folder_of(copy: &Path) -> Option<String> {
     let mut inside = copy.strip_prefix(home::work_dir()).ok()?.components();
     Some(inside.next()?.as_os_str().to_string_lossy().to_string())
 }

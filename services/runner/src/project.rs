@@ -2079,6 +2079,36 @@ pub fn sweep_copies(held: &[String]) -> u32 {
     n
 }
 
+/// Removes the run folder named `folder` with the work in it that nobody else
+/// has, which kept it ([`crate::kept::staying`]): its person says so.
+pub fn remove_staying(folder: &str) -> Result<(), String> {
+    let root = home::work_dir().join(folder);
+    let run = crate::handover::run_in(folder);
+    let staying = crate::kept::staying();
+    if folder.is_empty() || !staying.iter().any(|(p, _)| p.starts_with(&root)) {
+        return Err(format!(
+            "No copy named {folder} is kept here for its work. See: coderhelm project clean"
+        ));
+    }
+    if crate::window::round_here(run) || crate::handover::keeps(&root) {
+        return Err(format!("{folder} is in use."));
+    }
+    for (_, c) in crate::copies::under(std::slice::from_ref(&root)) {
+        if staying.iter().any(|(p, _)| *p == c.worktree) {
+            crate::copies::set_work(&c.worktree, None);
+        }
+        let clone = c.common.parent().unwrap_or(&c.common);
+        remove_worktree_of(clone, &c.worktree);
+    }
+    if root.exists() && crate::copies::under(std::slice::from_ref(&root)).is_empty() {
+        home::remove(&root);
+    }
+    match root.exists() {
+        true => Err(format!("{folder} couldn't be removed.")),
+        false => Ok(()),
+    }
+}
+
 /// Which folder is at a path: another one made there later isn't the same.
 struct Made(Option<(u64, u64, Option<std::time::SystemTime>)>);
 

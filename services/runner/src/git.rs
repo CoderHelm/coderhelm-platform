@@ -187,13 +187,23 @@ fn output_within(mut c: Command, most: Duration) -> std::io::Result<Option<Outpu
     }))
 }
 
-pub(crate) fn run(mut c: Command) -> Result<Output, GitError> {
+pub(crate) fn run(c: Command) -> Result<Output, GitError> {
+    let out = answer(c)?;
+    if out.status.success() {
+        Ok(out)
+    } else {
+        let class = classify(&String::from_utf8_lossy(&out.stderr));
+        Err(GitError { class })
+    }
+}
+
+/// What a command said, however it ended.
+pub(crate) fn answer(mut c: Command) -> Result<Output, GitError> {
     let ran = match AT_MOST.get() {
         Some(most) => output_within(c, most).transpose(),
         None => Some(c.output()),
     };
-    let out = ran
-        .ok_or(GitError { class: "stalled" })?
+    ran.ok_or(GitError { class: "stalled" })?
         .map_err(|e| GitError {
             // Only a git that isn't there is "missing"; one that didn't start
             // for another reason is a plain failure.
@@ -202,13 +212,7 @@ pub(crate) fn run(mut c: Command) -> Result<Output, GitError> {
             } else {
                 "failed"
             },
-        })?;
-    if out.status.success() {
-        Ok(out)
-    } else {
-        let class = classify(&String::from_utf8_lossy(&out.stderr));
-        Err(GitError { class })
-    }
+        })
 }
 
 /// [`run`] for a command that reads `sent`: its output. In a copy, git can't
@@ -523,14 +527,32 @@ pub fn uncommitted(worktree: &Path) -> bool {
     !out(worktree, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty())
 }
 
-/// `git add -A` through `git`, without the repositories the run put in its
-/// copy ([`copies::nested`]).
+/// The files git would commit in the copy but can't read.
+pub fn unreadable(worktree: &Path) -> Result<Vec<String>, GitError> {
+    let new = ["--modified", "--others", "--exclude-standard"];
+    let all = out(worktree, &[&["ls-files", "-z"], &new[..]].concat())?;
+    let locked = |f: &&str| {
+        let p = worktree.join(f);
+        std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file())
+            && std::fs::File::open(&p)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    };
+    let mut out: Vec<String> = all.split('\0').filter(locked).map(str::to_string).collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// `git add -A` through `git`. Of the repositories the run put in its copy
+/// ([`copies::nested`]) one it made there goes in as plain files; any other
+/// is left out, and so is a file nobody can read.
 fn add_all(
     worktree: &Path,
     git: &dyn Fn(&[&str]) -> Result<String, GitError>,
 ) -> Result<(), GitError> {
     let nested = copies::nested(worktree)?;
-    copies::say_left_out(worktree, &nested);
+    let (made, others) = crate::nested::made_and_others(worktree, &nested)?;
+    copies::say_left_out(worktree, &others);
     for n in &nested {
         git(&["update-index", "--force-remove", "--", n])?;
     }
@@ -540,7 +562,33 @@ fn add_all(
         .collect();
     let mut args = vec!["add", "-A", "--", ":(top)"];
     args.extend(left.iter().map(String::as_str));
-    git(&args).map(|_| ())
+    if let Err(e) = git(&args) {
+        // One file that can't be read doesn't keep the others out.
+        let locked = unreadable(worktree)?;
+        if locked.is_empty() {
+            return Err(e);
+        }
+        let but: Vec<String> = locked
+            .iter()
+            .map(|f| format!(":(top,exclude,literal){f}"))
+            .collect();
+        args.extend(but.iter().map(String::as_str));
+        git(&args)?;
+        for f in &locked {
+            copies::say_unreadable(worktree, f);
+        }
+    }
+    for n in &made {
+        let tree = crate::nested::tree_of(worktree, n)?;
+        let there = format!(":(top,literal){n}");
+        let had = ["rm", "-r", "-q", "-f", "--cached", "--ignore-unmatch"];
+        git(&[&had[..], &["--", &there]].concat())?;
+        if tree != crate::nested::NO_FILES {
+            git(&["read-tree", &format!("--prefix={n}/"), &tree])?;
+        }
+        copies::say_taken_in(worktree, n);
+    }
+    Ok(())
 }
 
 /// Commits whatever Claude left uncommitted (a checkpoint, or the end of a
