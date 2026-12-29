@@ -192,6 +192,7 @@ async fn put(
             ..gone
         });
     };
+    land::in_own_words(state, team, run_id, &mut acc).await;
     let branch = land::read_text(state, team, run_id, "local_pr_branch").await?;
     if acc.commits.is_empty() {
         return Ok(Put::gone("nothing is in it"));
@@ -231,7 +232,6 @@ async fn put(
     let (sha, left) = match before.strip_prefix(&of).and_then(|b| b.split_once(' ')) {
         Some((sha, left)) => (sha.to_string(), left.to_string()),
         None => {
-            land::in_own_words(state, team, run_id, &mut acc).await;
             let author = land::person_identity(&github, &person).await?;
             let committer = land::bot_identity(&github).await?;
             let made = land::rebuild_kept(

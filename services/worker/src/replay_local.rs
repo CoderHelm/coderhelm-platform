@@ -8848,7 +8848,8 @@ fn a_message_isnt_quoted_where_a_machines_work_is_kept() {
         let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
         let r = Replay::half_a_fix_was_sent(RoundKind::HumanReview, path, half).await;
         let runs = r.state.config.runs_table_name.as_str();
-        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &wrote(said));
+        let word = wrote(said);
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &word);
         kept.await.unwrap();
         let t = r.tables();
         let key = r.row()["local_checkpoint"].as_str().unwrap().to_string();

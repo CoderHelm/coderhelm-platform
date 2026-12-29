@@ -247,7 +247,7 @@ fn a_machines_plan_waits_for_the_limit_before_the_cloud_codes_it() {
 #[test]
 fn a_message_is_kept_while_its_run_waits_for_the_limit() {
     deep(|| async {
-        let mut r = Replay::new().await;
+        let r = Replay::new().await;
         r.limit_is(1000);
         let mut m = r.ticket(None);
         m.words = vec![wrote("Use the Note component")];
