@@ -727,9 +727,7 @@ pub(super) async fn resume(
         "attribute_exists(run_id)"
     };
     // Their changes may be in what goes on from here.
-    let theirs = [given.by, rec.taken_by.as_str()];
-    let theirs = theirs.into_iter().find(|p| !p.is_empty());
-    let theirs = theirs.map(common::local_runs::wrote::by);
+    let theirs = common::local_runs::wrote::marks(rec, &[given.by, &rec.taken_by]);
     let wrote = theirs
         .as_ref()
         .map(|(field, _)| format!(" ADD {field} :wrote"));

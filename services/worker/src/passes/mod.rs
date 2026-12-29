@@ -4131,6 +4131,11 @@ async fn run_passes(
         msg.base_branch = dep.branch.clone();
         stacked_on = Some(dep.clone());
     }
+    if let Some(d) = &stacked_on {
+        let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+        let run = (msg.team_id.as_str(), run_id);
+        local_run::theirs::builds_on(state, run, (&repo, d.number)).await?;
+    }
 
     // The ticket's history (read before the repo was chosen) goes to the
     // planner.
@@ -6709,6 +6714,9 @@ false,
                     ),
                 )
                 .await;
+                let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+                let run = (msg.team_id.as_str(), run_id);
+                local_run::theirs::builds_on(state, run, (&repo, d.number)).await?;
                 stacked_on = Some(d);
             }
         }
@@ -9134,6 +9142,11 @@ false,
             usage,
         )
         .await?;
+        if let Some(d) = &stacked_on {
+            let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+            let run = (msg.team_id.as_str(), run_id);
+            local_run::theirs::builds_on(state, run, (&repo, d.number)).await?;
+        }
         let pass_start = std::time::Instant::now();
         let usage_before = usage.clone();
         let opening_evidence = impl_result.evidence.clone();

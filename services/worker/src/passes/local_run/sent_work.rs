@@ -575,8 +575,12 @@ async fn put_aside(
     let on = (pr.owner, pr.repo, pr.branch);
     // Its own person, or the run's when it can't be read any more.
     let sent = t.blob::<land::Accepted>(key).await?;
-    let person = sent.map_or(rec.person.clone(), |a| a.person_id);
-    let theirs = super::theirs::mark(t, pr.run, &person).await?;
+    let person = sent.map(|a| a.person_id).filter(|p| !p.trim().is_empty());
+    let person = person.unwrap_or_else(|| rec.person.clone());
+    let theirs = match person.trim() {
+        "" => super::theirs::mark_unnamed(t, pr.run).await?,
+        person => super::theirs::mark(t, pr.run, person).await?,
+    };
     let kept = aside(pr.github, &theirs, on, its_round(rec, key), &head).await?;
     t.work_ends(team, run_id, &with_its_round(rec, key), &kept)
         .await?;

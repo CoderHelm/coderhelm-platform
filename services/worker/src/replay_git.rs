@@ -70,6 +70,14 @@ pub(crate) struct Git {
     pub ci: Option<&'static str>,
     /// Who approved the head.
     pub approved_by: Vec<&'static str>,
+    /// Who approved an earlier commit, and which.
+    pub approved_before: Vec<(&'static str, String)>,
+    /// After so many more reads of the reviews, only this person approves.
+    pub approvals_change: Option<(u32, &'static str)>,
+    /// People who may only read the repository.
+    pub only_read: Vec<&'static str>,
+    /// The pull request has more commits than GitHub lists.
+    pub endless_commits: bool,
     pub fails_reading_the_pulls_commits: bool,
     pub unknown: Vec<String>,
     /// GitHub answers every request for a path that ends so with an error.
@@ -110,6 +118,10 @@ impl Git {
             said: vec![],
             ci: None,
             approved_by: vec![],
+            approved_before: vec![],
+            approvals_change: None,
+            only_read: vec![],
+            endless_commits: false,
             fails_reading_the_pulls_commits: false,
             unknown: vec![],
             refuses: None,
@@ -789,6 +801,9 @@ impl Git {
                 ))
             }
             ("GET", ["branches", _, "protection", ..]) => Some(missing()),
+            ("GET", ["collaborators", who, "permission"]) if self.only_read.contains(who) => {
+                Some((200, json!({"permission": "read", "role_name": "read"})))
+            }
             ("GET", ["collaborators", _, "permission"]) => {
                 Some((200, json!({"permission": "write", "role_name": "write"})))
             }
@@ -863,6 +878,10 @@ impl Git {
             ("GET", ["pulls", "1", "commits"]) if self.fails_reading_the_pulls_commits => {
                 Some((422, json!({"message": "Not now"})))
             }
+            ("GET", ["pulls", "1", "commits"]) if self.endless_commits => {
+                let one = self.commit_json(&self.head());
+                Some((200, json!(vec![one; 100])))
+            }
             ("GET", ["pulls", "1", "commits"]) => {
                 let of = self.between(BASE, &self.head());
                 Some((
@@ -871,12 +890,17 @@ impl Git {
                 ))
             }
             ("GET", ["pulls", "1", "reviews"]) => {
+                match &mut self.approvals_change {
+                    Some((0, who)) => self.approved_by = vec![*who],
+                    Some((left, _)) => *left -= 1,
+                    None => {}
+                }
                 let head = self.head();
-                let all: Vec<Value> = self
-                    .approved_by
-                    .iter()
-                    .map(|l| {
-                        json!({"id": 3, "state": "APPROVED", "commit_id": head, "body": "",
+                let before = self.approved_before.iter().map(|(l, at)| (l, at));
+                let all: Vec<Value> = before
+                    .chain(self.approved_by.iter().map(|l| (l, &head)))
+                    .map(|(l, at)| {
+                        json!({"id": 3, "state": "APPROVED", "commit_id": at, "body": "",
                                "submitted_at": "2030-01-02T00:00:00Z", "author_association": "MEMBER",
                                "user": {"login": l, "type": "User", "id": 8}})
                     })

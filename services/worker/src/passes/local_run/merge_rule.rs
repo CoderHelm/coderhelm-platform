@@ -8,6 +8,7 @@
 
 use common::local_runs::api::machines::Executor;
 use common::local_runs::store::RunRecord;
+use common::local_runs::wrote;
 
 use crate::clients::github::GitHubClient;
 use crate::WorkerState;
@@ -101,6 +102,9 @@ pub(crate) fn holds(f: &Facts) -> Option<String> {
     None
 }
 
+/// Said of a pull request whose commits GitHub doesn't list to the end.
+const TOO_MANY: &str = "This pull request has more commits than GitHub lists, so CoderHelm can't tell whose work is in all of them; a person merges this one.";
+
 /// Whose machines wrote some of a pull request.
 #[derive(Default)]
 struct Writers {
@@ -126,28 +130,32 @@ impl Writers {
 /// CoderHelm wrote from a machine's work have that person as their author.
 async fn writers(
     state: &WorkerState,
-    github: &GitHubClient,
     team: &str,
-    (owner, repo, number): (&str, &str, u64),
     runs: &[RunRecord],
+    commits: &[serde_json::Value],
+    app: &str,
 ) -> Result<Writers, String> {
     let mut all = Writers::default();
     let mut ids: Vec<String> = runs.iter().flat_map(|r| r.writers()).collect();
     ids.sort();
     ids.dedup();
+    let mut only_named: Vec<String> = Vec::new();
     for id in &ids {
+        if let Some(name) = wrote::only_a_name(id) {
+            only_named.push(name.to_string());
+            continue;
+        }
+        if id == wrote::NOT_KNOWN {
+            all.add("somebody", "");
+            continue;
+        }
         match super::find_member(state, team, id).await? {
             Some(m) => all.add(&super::person_label(&m), &m.github_login),
             None => all.add("somebody who left the team", ""),
         }
     }
-    let said = |e: Box<dyn std::error::Error + Send + Sync>| {
-        format!("whose work is on the pull request wasn't read ({e})")
-    };
-    let app = github.app_bot_login().await.map_err(said)?;
-    let commits = github.list_pr_commits_all(owner, repo, number).await;
-    for c in commits.map_err(said)? {
-        match common::branch_commits::from_a_machine(&c, &app) {
+    for c in commits {
+        match common::branch_commits::from_a_machine(c, app) {
             Some(Ok(login)) => all.add(&login, &login),
             Some(Err(name)) if !all.names.contains(&name) => all.add(&name, ""),
             _ => {}
@@ -157,8 +165,15 @@ async fn writers(
     // is nobody's above, that person can't be told from who approved.
     for r in runs.iter().filter(|r| r.wrote.people.is_empty()) {
         let name = &r.wrote.name;
-        if !name.is_empty() && !all.names.contains(name) && !ids.contains(name) {
-            all.add(name, "");
+        if !name.is_empty() && !ids.contains(name) {
+            only_named.push(name.clone());
+        } else if name.is_empty() && r.writers().is_empty() && r.has_a_persons_work() {
+            all.add("somebody", "");
+        }
+    }
+    for name in only_named {
+        if !all.names.contains(&name) {
+            all.add(&name, "");
         }
     }
     all.unknown.sort();
@@ -166,8 +181,64 @@ async fn writers(
     Ok(all)
 }
 
+/// The other pull requests whose work is in this one: what it lands again
+/// (`dead_base`), and those a run of it was built on that haven't merged and
+/// that it doesn't go into.
+async fn brought(
+    github: &GitHubClient,
+    (owner, repo, number): (&str, &str, u64),
+    pr: &serde_json::Value,
+    runs: &[RunRecord],
+) -> Result<Vec<u64>, String> {
+    let branch = |pr: &serde_json::Value, end: &str| {
+        let at = pr[end]["ref"].as_str();
+        at.unwrap_or_default().to_string()
+    };
+    let landed = branch(pr, "head");
+    let landed = landed.strip_prefix(crate::passes::dead_base::LAND_PREFIX);
+    let mut others: Vec<u64> = landed.and_then(|n| n.parse().ok()).into_iter().collect();
+    let here = common::run_prs::pr_key(&format!("{owner}/{repo}"), 0);
+    let here = here.trim_end_matches('0');
+    let mut on: Vec<u64> = runs
+        .iter()
+        .flat_map(|r| &r.wrote.built_on)
+        .filter_map(|k| k.strip_prefix(here)?.parse().ok())
+        .filter(|n| *n != number)
+        .collect();
+    on.sort_unstable();
+    on.dedup();
+    for n in on {
+        let other = github.get_pull_request(owner, repo, n).await;
+        let other =
+            other.map_err(|e| format!("#{n}, which this is built on, wasn't read ({e})"))?;
+        let merged = other["merged"].as_bool() == Some(true) || other["merged_at"].is_string();
+        if !merged && branch(&other, "head") != branch(pr, "base") {
+            others.push(n);
+        }
+    }
+    Ok(others)
+}
+
+/// Those of `logins` who can write to the repository now. An approval of
+/// anybody else is no review.
+async fn who_can_write(
+    github: &GitHubClient,
+    (owner, repo): (&str, &str),
+    logins: &[String],
+) -> Vec<String> {
+    let mut can = Vec::new();
+    for l in logins {
+        if super::can_write(&super::github_permission(github, owner, repo, l).await) {
+            can.push(l.clone());
+        }
+    }
+    can
+}
+
 /// The rule for pull request `number`, read now. `None` for one that no
 /// machine wrote any of. What can't be read is an error, never a yes.
+/// `approved_by`: the people whose own approval covers the change as it is
+/// (`review_actions::whose_approval_holds`).
 pub(crate) async fn check(
     state: &WorkerState,
     github: &GitHubClient,
@@ -177,12 +248,28 @@ pub(crate) async fn check(
     approved_by: &[String],
     ci_passed: bool,
 ) -> Result<Option<String>, String> {
+    use crate::passes::pr_holder::every_run_on;
     let full = format!("{owner}/{repo}");
-    let runs = crate::passes::pr_holder::every_run_on(state, team, (&full, number)).await?;
+    let said = |e: Box<dyn std::error::Error + Send + Sync>| {
+        format!("whose work is on the pull request wasn't read ({e})")
+    };
+    let pr = github.get_pull_request(owner, repo, number).await;
+    let pr = pr.map_err(said)?;
+    let branch = pr["head"]["ref"].as_str().unwrap_or_default();
+    let runs = every_run_on(state, team, &full, &[number], branch).await?;
     if runs.is_empty() && !by_app {
         return Ok(None);
     }
-    let wrote = writers(state, github, team, (owner, repo, number), &runs).await?;
+    let app = github.app_bot_login().await.map_err(said)?;
+    let commits = github.list_pr_commits_all(owner, repo, number).await;
+    let commits = commits.map_err(said)?;
+    if commits.len() >= common::branch_commits::LISTED {
+        return Ok(Some(TOO_MANY.to_string()));
+    }
+    let others = brought(github, (owner, repo, number), &pr, &runs).await?;
+    let mut all = every_run_on(state, team, &full, &others, "").await?;
+    all.extend(runs.iter().cloned());
+    let wrote = writers(state, team, &all, &commits, &app).await?;
     let on_a_machine = |r: &&RunRecord| {
         r.executor == Executor::Local
             || r.has_a_persons_work()
@@ -252,7 +339,7 @@ pub(crate) async fn check(
         writers: everybody.names,
         logins: everybody.logins,
         unknown: everybody.unknown,
-        approved_by: approved_by.to_vec(),
+        approved_by: who_can_write(github, (owner, repo), approved_by).await,
     }))
 }
 

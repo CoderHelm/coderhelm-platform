@@ -8722,6 +8722,33 @@ mod who_approves {
         });
     }
 
+    /// Also once the run is done and only waits for an approval, and after
+    /// its commits were made into one of CoderHelm's.
+    #[test]
+    fn a_finished_run_still_says_it_in_each_repository() {
+        deep(|| async {
+            let (mut r, landing) = two_repositories_done().await;
+            land::run(&r.state, landing).await.unwrap();
+            r.go_on().await;
+            for status in ["completed", "success", "awaiting_ci"] {
+                let is = [
+                    ("status", text(status)),
+                    ("status_run_id", text(&format!("{status}#{}", r.run))),
+                ];
+                r.tables().set_run(TEAM, &r.run, &is).await.unwrap();
+                {
+                    let mut g = r.git.lock().unwrap();
+                    g.squashed_by_coderhelm();
+                    g.mail.as_mut().unwrap().squashed_by_coderhelm();
+                }
+                for repo in ["shop", "mail"] {
+                    let what = format!("{status}, {repo}");
+                    r.needs_somebody_else_in(repo, &what).await;
+                }
+            }
+        });
+    }
+
     /// A commit CoderHelm wrote from a machine's work says it too, when the
     /// run has nothing of that.
     #[test]
@@ -8738,6 +8765,258 @@ mod who_approves {
             assert!(own.as_ref().is_some_and(|l| l.contains(ANAS)), "{own:?}");
             assert_eq!(r.rule_in("shop", "devon-li").await, None);
         });
+    }
+
+    /// The cloud's round starts clean, and what a machine sent of it gets a
+    /// branch of its own.
+    #[test]
+    fn work_put_aside_is_its_persons() {
+        deep(|| async {
+            let r = half_a_fix_is_put_aside(|_| vec![]).await;
+            r.needs_somebody_else("put aside").await;
+        });
+    }
+
+    /// The same when nothing says any more whose it is: a person merges what
+    /// comes of the run.
+    #[test]
+    fn work_of_nobody_we_know_is_put_aside_as_well() {
+        deep(|| async {
+            let r = half_a_fix_is_put_aside(|key| vec![key.to_string()]).await;
+            r.is_the_clouds().await;
+            for who in [ANAS, "devon-li"] {
+                let line = r.rule_in("shop", who).await.unwrap_or_default();
+                assert!(line.contains("a person merges this one"), "{who}: {line}");
+            }
+        });
+    }
+
+    /// A machine sent half a fix, the cloud took it over, and its branch is
+    /// about to go. `lost`: what is no longer there of the sent work.
+    async fn half_a_fix_is_put_aside(lost: impl Fn(&str) -> Vec<String>) -> Replay {
+        use crate::passes::local_run::sent_work;
+        let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+        let r = Replay::half_a_fix_was_sent(RoundKind::ReviewFix, path, half).await;
+        let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+        tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+        r.forgets_its_machine().await;
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let wip = common::run_round::wip_branch(&branch);
+        let t = r.tables();
+        let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
+        let lost = lost(rec.kept.on(&wip).unwrap());
+        for key in &lost {
+            let gone = t.s3.delete_object().bucket(&t.bucket).key(key);
+            gone.send().await.unwrap();
+        }
+        if !lost.is_empty() {
+            let nobody = [("runner_person", text(""))];
+            t.set_run(TEAM, &r.run, &nobody).await.unwrap();
+        }
+        let github = r.github();
+        let pr = r.on_the_pull(&github, &branch);
+        let left = sent_work::before_it_goes(&pr, &wip).await;
+        assert_eq!(left, Ok(None), "{}", r.whole_story());
+        let aside = r.holds(&format!("{branch}-machine-2"), path);
+        assert_eq!(aside.as_deref(), Some(half), "{}", r.whole_story());
+        r
+    }
+
+    /// Another run of the team, with these fields.
+    fn has_another_run(r: &Replay, run: &str, fields: &[(&str, Value)]) {
+        let mut all = vec![("team_id", json!(TEAM)), ("run_id", json!(run))];
+        all.extend(fields.iter().cloned());
+        r.aws.store.put("runs", &all);
+    }
+
+    /// A run of the cloud with a pull request.
+    async fn the_clouds_pull_request() -> Replay {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        r.forgets_its_machine().await;
+        r.is_the_clouds().await;
+        r
+    }
+
+    async fn marks(r: &Replay, run: &str) {
+        theirs::mark(&r.tables(), (TEAM, run), ANA).await.unwrap();
+    }
+
+    /// Work carried over to another pull request is one new commit of
+    /// CoderHelm's there, so that one's runs say whose it is.
+    #[test]
+    fn work_carried_to_another_pull_request_is_its_persons() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            has_another_run(&r, "01CARRIED", &[("status", json!("running"))]);
+            marks(&r, "01CARRIED").await;
+            let to = |n| theirs::joins(&r.state, (TEAM, "01CARRIED"), ("fernway/shop", n));
+            assert!(to(77).await.is_err(), "nothing is known of #77");
+            to(1).await.unwrap();
+            r.needs_somebody_else_in("shop", "carried over").await;
+        });
+    }
+
+    /// What a branch was built on comes with it, unless that merged.
+    #[test]
+    fn a_pull_request_built_on_a_persons_work_is_theirs_as_well() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let nine = |merged: bool| {
+                json!({"number": 9, "state": "closed", "merged": merged,
+                    "head": {"ref": "coderhelm/shop-41"}, "base": {"ref": "main"}})
+            };
+            let on = [
+                ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                ("pr_number", json!(9)),
+            ];
+            has_another_run(&r, "01BELOW", &on);
+            marks(&r, "01BELOW").await;
+            let run = (TEAM, r.run.as_str());
+            theirs::builds_on(&r.state, run, ("fernway/shop", 9))
+                .await
+                .unwrap();
+            r.git.lock().unwrap().other = Some(nine(false));
+            r.needs_somebody_else_in("shop", "built on").await;
+            r.git.lock().unwrap().other = Some(nine(true));
+            assert_eq!(r.rule_in("shop", ANAS).await, None, "it merged");
+        });
+    }
+
+    /// So does what a pull request lands once more on another branch.
+    #[test]
+    fn work_that_lands_once_more_is_still_its_persons() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let on = [
+                ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                ("pr_number", json!(9)),
+            ];
+            has_another_run(&r, "01BEFORE", &on);
+            marks(&r, "01BEFORE").await;
+            {
+                let mut g = r.git.lock().unwrap();
+                let head = g.head();
+                g.refs.insert("heads/coderhelm/land-9".into(), head);
+                g.pull.as_mut().unwrap().branch = "coderhelm/land-9".into();
+            }
+            r.needs_somebody_else_in("shop", "landed once more").await;
+        });
+    }
+
+    /// However many runs worked on the pull request since.
+    #[test]
+    fn a_long_list_of_runs_is_read_to_its_end() {
+        deep(|| async {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let on = [
+                ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                ("pr_number", json!(1)),
+            ];
+            for n in 0..30 {
+                // Newer than the run of the machine.
+                has_another_run(&r, &format!("7ZZZZZZZZZ{n:03}"), &on);
+            }
+            r.needs_somebody_else("thirty runs").await;
+        });
+    }
+
+    #[test]
+    fn more_commits_than_github_lists_wait_for_a_person() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            r.git.lock().unwrap().endless_commits = true;
+            let line = r.rule_in("shop", "devon-li").await.unwrap_or_default();
+            assert!(line.contains("more commits than GitHub lists"), "{line}");
+        });
+    }
+
+    /// The next landing writes its own name in the place of the last one's.
+    #[test]
+    fn who_landed_before_there_were_marks_is_still_named() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let landed = [("local_written_by", text("Priya Raman"))];
+            r.tables().set_run(TEAM, &r.run, &landed).await.unwrap();
+            marks(&r, &r.run).await;
+            r.is_the_clouds().await;
+            let line = r.rule_in("shop", "devon-li").await.unwrap_or_default();
+            assert!(line.contains("Priya Raman"), "{line}");
+        });
+    }
+
+    /// Who may only read the repository can say yes, and it is no review.
+    #[test]
+    fn a_reader_of_the_repository_is_nobody_elses_review() {
+        deep(|| async {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            r.git.lock().unwrap().only_read = vec!["devon-li"];
+            let line = r.rule_in("shop", "devon-li").await.unwrap_or_default();
+            assert!(line.contains("someone other than Ana Moreau"), "{line}");
+        });
+    }
+
+    /// The machine's work is on its pull request, and CI passed.
+    async fn ready_to_merge() -> Replay {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        r.go_on().await;
+        r.git.lock().unwrap().ci = Some("success");
+        r.go_on().await;
+        r.git.lock().unwrap().pull.as_mut().unwrap().draft = false;
+        r
+    }
+
+    /// Each approval counts for the commit it was given on: somebody else's
+    /// of an earlier one says nothing of what came since, and still counts
+    /// when only the base came in.
+    #[test]
+    fn an_approval_is_of_what_its_person_saw() {
+        for (newer_work, merges) in [(true, false), (false, true)] {
+            deep(move || async move {
+                let r = ready_to_merge().await;
+                {
+                    let mut g = r.git.lock().unwrap();
+                    let seen = g.head();
+                    let branch = g.pull.as_ref().unwrap().branch.clone();
+                    g.approved_before = vec![("devon-li", seen)];
+                    g.approved_by = vec![ANAS];
+                    if newer_work {
+                        let more = ("src/cart/more.ts", "export const more = 1;\n");
+                        g.coderhelm_writes(&branch, more, "SHOP-42: More");
+                    }
+                    g.main_moves("README.md", "Moved\n");
+                }
+                let github = r.github();
+                let branch = r.row()["branch"].as_str().unwrap().to_string();
+                let brought = github.merge_branch("fernway", "shop", &branch, "main", "Merge main");
+                assert!(brought.await.unwrap());
+                r.merge_gate().await;
+                assert_eq!(r.merged(), merges, "{}", r.whole_story());
+            });
+        }
+    }
+
+    /// Somebody else's yes that is taken back while the gate works is gone.
+    #[test]
+    fn an_approval_taken_back_meanwhile_merges_nothing() {
+        for reads in 1..=3 {
+            deep(move || async move {
+                let r = ready_to_merge().await;
+                {
+                    let mut g = r.git.lock().unwrap();
+                    g.approved_by = vec!["devon-li"];
+                    g.approvals_change = Some((reads, ANAS));
+                }
+                r.merge_gate().await;
+                let left = r.git.lock().unwrap().approvals_change;
+                assert!(left.is_some_and(|(n, _)| n == 0), "{left:?}");
+                assert!(!r.merged(), "after {reads}: {}", r.whole_story());
+            });
+        }
     }
 
     /// Retry makes a new run of the ticket, which goes on from the branch.

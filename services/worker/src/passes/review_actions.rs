@@ -359,27 +359,39 @@ pub fn by_app(user: &serde_json::Value) -> bool {
     user["type"].as_str() == Some("Bot") || login.ends_with("[bot]") || login.contains("coderhelm")
 }
 
-/// Every commit since a person's approval only brought the base in: the
-/// change is the one they approved.
-pub(crate) async fn earlier_approval_holds(
+/// The people whose own approval covers the change at `head_sha`: given on
+/// this very commit, or on one since which only the base came in. Each
+/// approval is judged by its own commit; one that can't be read isn't there.
+pub(crate) async fn whose_approval_holds(
     github: &GitHubClient,
     owner: &str,
     repo: &str,
     base: &str,
     head_sha: &str,
     approvals: &Approvals,
-) -> bool {
+) -> Vec<String> {
+    let mut who = approvals.approved_at_head.clone();
+    let has = |who: &[String], login: &str| who.iter().any(|l| l == login);
+    let mut earlier = approvals.approved_on.clone();
+    earlier.retain(|(login, commit)| !commit.is_empty() && !has(&who, login));
+    if earlier.is_empty() || base.is_empty() {
+        return who;
+    }
     let Ok(now) = github.get_diff(owner, repo, base, head_sha).await else {
-        return false;
+        return who;
     };
-    for (_, commit) in approvals.approved_on.iter().take(3) {
-        if let Ok(then) = github.get_diff(owner, repo, base, commit).await {
-            if super::review_scope::same_own_change(&then, &now) {
-                return true;
-            }
+    let mut same = std::collections::HashMap::new();
+    for (login, commit) in earlier {
+        if !same.contains_key(&commit) {
+            let then = github.get_diff(owner, repo, base, &commit).await;
+            let holds = then.is_ok_and(|then| super::review_scope::same_own_change(&then, &now));
+            same.insert(commit.clone(), holds);
+        }
+        if same[&commit] {
+            who.push(login);
         }
     }
-    false
+    who
 }
 
 /// What a refused merge says when no person has approved the change.
@@ -426,9 +438,9 @@ pub(crate) async fn person_approved(
 ) -> bool {
     a.human_key_at_head()
         || (a.blocking_by.is_empty()
-            && !a.approved_by.is_empty()
-            && !base.is_empty()
-            && earlier_approval_holds(github, owner, repo, base, head_sha, a).await)
+            && !whose_approval_holds(github, owner, repo, base, head_sha, a)
+                .await
+                .is_empty())
 }
 
 /// The last look before GitHub is asked to merge or queue a pull request:
