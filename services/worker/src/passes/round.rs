@@ -65,8 +65,8 @@ pub(crate) struct Ended {
     /// Another step of the round may run (`Round::may_continue`).
     pub may_continue: bool,
     /// The round may still take a step for the checks and the push alone,
-    /// with no model call (`held_fix::HeldFix::checks_owed`): it hasn't
-    /// had one for this fix yet.
+    /// with no model call (`held_fix::HeldFix::checks_owed`): the code as
+    /// it is now hasn't had one yet.
     pub check_left: bool,
 }
 
@@ -156,8 +156,14 @@ pub(crate) async fn fold_churn(github: &GitHubClient, owner: &str, repo: &str, b
 }
 
 /// Writes the round on the run record. A new round also clears an earlier
-/// round's "didn't finish": it is being worked again.
-pub(crate) async fn record(state: &WorkerState, team_id: &str, run_id: &str, round: &Round) {
+/// round's "didn't finish": it is being worked again. False when it isn't on
+/// the record: the run ended meanwhile, so no round follows.
+pub(crate) async fn record(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    round: &Round,
+) -> bool {
     let first = round.attempt <= 1;
     let expr = if first {
         "SET #round = :r, updated_at = :t REMOVE #inc"
@@ -180,9 +186,13 @@ pub(crate) async fn record(state: &WorkerState, team_id: &str, run_id: &str, rou
     if first {
         req = req.expression_attribute_names("#inc", run_round::INCOMPLETE_FIELD);
     }
-    if let Err(e) = req.send().await {
-        if !common::run_fail::is_condition_failed(&e) {
-            warn!(run_id, error = %e, "Could not record the fix round");
+    match req.send().await {
+        Ok(_) => true,
+        Err(e) => {
+            if !common::run_fail::is_condition_failed(&e) {
+                warn!(run_id, error = %e, "Could not record the fix round");
+            }
+            false
         }
     }
 }
@@ -569,6 +579,7 @@ pub(crate) async fn open_wip(
     reuse: &str,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
+    super::local_run::land::knows_own_commits(pr.state, github, pr.run).await;
     if !reuse.is_empty() && github.get_ref(owner, repo, reuse).await.is_ok() {
         return Ok(reuse.to_string());
     }
@@ -590,6 +601,55 @@ pub(crate) async fn drop_wip(pr: &Pr<'_>, wip: &str) {
     }
 }
 
+/// The team's token limit refused the round's model calls. A round with work
+/// on its branch stays on the run, parked as it was: what it saved, or a
+/// machine sent, is what it goes on from once the limit allows it. So does one
+/// that a look at the pull request wouldn't ask for again. Any other begins
+/// again from the pull request as it is then. Whether it stays.
+pub(crate) async fn waits_for_the_limit(pr: &Pr<'_>, round: &Round) -> bool {
+    let (team, run_id) = pr.run;
+    let only_here = matches!(round.kind, Kind::SecurityFix | Kind::PlannedWork);
+    if only_here || has_work(pr, &round.wip_branch).await {
+        record(pr.state, team, run_id, &round.parked(false)).await;
+        return true;
+    }
+    drop_wip(pr, &round.wip_branch).await;
+    clear(pr.state, team, run_id).await;
+    false
+}
+
+/// Whether the run `item` has a parked fix that goes on by itself: a comment
+/// waits for it, as its own round would begin on the fix's branch and in the
+/// fix's place on the run. A comment's own round isn't waited for.
+pub(crate) fn a_fix_goes_first(
+    item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+) -> bool {
+    use common::run_status::{AWAITING_CI, PENDING, QUEUED, RUNNING};
+    let parked = Round::from_item(item).is_some_and(|r| {
+        let only_here = matches!(r.kind, Kind::SecurityFix | Kind::PlannedWork);
+        r.state == run_round::State::Pending
+            && r.kind != Kind::Feedback
+            && (only_here || !r.wip_branch.is_empty())
+    });
+    let status = item.get("status").and_then(|v| v.as_s().ok());
+    let goes_on = status
+        .is_some_and(|s| [AWAITING_CI, PENDING, QUEUED, RUNNING].contains(&s.as_str()))
+        || super::token_room::is_token_wait(item);
+    parked && goes_on
+}
+
+/// Whether `wip` has commits that the pull request doesn't. One that can't be
+/// read may have.
+pub(crate) async fn has_work(pr: &Pr<'_>, wip: &str) -> bool {
+    if wip.is_empty() || wip == pr.branch {
+        return false;
+    }
+    match pr.github.get_diff(pr.owner, pr.repo, pr.branch, wip).await {
+        Ok(c) => c["ahead_by"].as_u64() != Some(0),
+        Err(e) => !crate::clients::github::is_not_found(&*e),
+    }
+}
+
 async fn goes(pr: &Pr<'_>, wip: &str) -> Result<(), String> {
     use super::local_run::sent_work;
     if wip.is_empty() || wip == pr.branch {
@@ -603,7 +663,7 @@ async fn goes(pr: &Pr<'_>, wip: &str) -> Result<(), String> {
             return Err(e.to_string());
         }
     }
-    sent_work::it_went(pr, wip, &last).await
+    sent_work::it_went(pr, wip, last.as_deref()).await
 }
 
 /// How the errors of [`make_room`] start.
@@ -1148,6 +1208,7 @@ pub(crate) async fn land_agreeing(
 /// pull request's head as it is then.
 pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) -> Landed {
     let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
+    super::local_run::land::knows_own_commits(pr.state, github, pr.run).await;
     if wip.is_empty() || wip == pr.branch || base_sha.is_empty() {
         return Landed::Refused("the round has no WIP branch to land".into());
     }

@@ -1814,6 +1814,15 @@ pub fn failure_comment(reason: &str, run_url: &str, markdown: bool) -> String {
     }
 }
 
+/// The comment on a ticket whose run waits and goes on by itself.
+pub fn waiting_comment(words: &str, run_url: &str, markdown: bool) -> String {
+    if markdown {
+        format!("**CoderHelm is waiting:** {words}\n\n[View the run]({run_url})")
+    } else {
+        format!("CoderHelm is waiting: {words}\n\nThe run: {run_url}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

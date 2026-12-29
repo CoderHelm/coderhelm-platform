@@ -544,7 +544,7 @@ fn failing_texts(steps: &[checks::Step], codes: &[Option<i32>], output: &str) ->
                 .map(|c| format!("--- {} failed (exit {c}), last output ---", s.label()))
         })
         .collect();
-    texts_under(heads, output, "=== CoderHelm check summary ===")
+    texts_under(heads, output, checks::SUMMARY)
 }
 
 /// The text under each step's header (`None`: no header to look for),

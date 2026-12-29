@@ -161,8 +161,9 @@ fn build_estimate_from(samples: &[Duration]) -> Duration {
 }
 
 /// The most build time one step is asked for: what a fresh step has after
-/// its start and [`DEADLINE_BUFFER`].
-const FULL_STEP_BUILD: Duration = Duration::from_secs(10 * 60);
+/// [`DEADLINE_BUFFER`] and its start, which reads the run and the branch and
+/// may take minutes. More than that and the command never starts again.
+const FULL_STEP_BUILD: Duration = Duration::from_secs(510);
 
 /// How long one check command takes in this run, kept next to the run's
 /// source so every step reads it. The estimate of every build in the
@@ -282,6 +283,9 @@ pub struct CheckOutcome {
     /// third time: the blocker, named for people.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker: Option<String>,
+    /// What a stopped build had finished before the stop (`checks::so_far`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub finished: String,
 }
 
 impl CheckOutcome {
@@ -298,6 +302,7 @@ impl CheckOutcome {
             broken: false,
             stall: None,
             blocker: None,
+            finished: String::new(),
         }
     }
 
@@ -319,6 +324,7 @@ impl CheckOutcome {
             broken: true,
             stall: None,
             blocker: None,
+            finished: String::new(),
         }
     }
 
@@ -976,6 +982,12 @@ pub async fn stop_in_flight(state: &crate::WorkerState) -> usize {
 pub struct StallRecord {
     pub signature: String,
     pub stall: Stall,
+    /// The code the last stopped build checked, and what it had finished on
+    /// it: a step that failed there stands when the command isn't run again.
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub finished: String,
 }
 
 impl StallRecord {
@@ -987,7 +999,17 @@ impl StallRecord {
             Some(p) if p.signature == signature => p.stall.times + 1,
             _ => 1,
         };
-        StallRecord { signature, stall }
+        StallRecord {
+            signature,
+            stall,
+            ..Default::default()
+        }
+    }
+
+    /// Only the step's time ran out, nothing the command waits on: it says
+    /// nothing about other code.
+    fn for_its_code_only(&self) -> bool {
+        self.stall.kind == StallKind::Deadline && self.stall.hosts.is_empty()
     }
 
     /// The command isn't run again.
@@ -997,10 +1019,19 @@ impl StallRecord {
 }
 
 /// The outcome without a build when the run's record of a command blocks
-/// it: the same stop [`MAX_SAME_STALL`] times. `None`: build.
-pub fn blocked_by(rec: Option<StallRecord>) -> Option<CheckOutcome> {
+/// it: the same stop [`MAX_SAME_STALL`] times. `None`: build. `source` is
+/// the code to check: what the last build had finished on it still counts.
+pub fn blocked_by(rec: Option<StallRecord>, source: &str) -> Option<CheckOutcome> {
     let rec = rec.filter(StallRecord::blocks)?;
-    Some(CheckOutcome::blocked(rec.stall))
+    let same = rec.source == source;
+    if rec.for_its_code_only() && !same {
+        return None;
+    }
+    let mut o = CheckOutcome::blocked(rec.stall);
+    if same {
+        o.finished = rec.finished;
+    }
+    Some(o)
 }
 
 /// What a build does to the run's record of its command.
@@ -1015,11 +1046,31 @@ pub enum RecordChange {
 }
 
 /// After a build: the record's change and the outcome with its stop
-/// counted (and named as the blocker once it is the same stop again).
-pub fn counted(prev: Option<StallRecord>, mut o: CheckOutcome) -> (RecordChange, CheckOutcome) {
+/// counted (and named as the blocker once it is the same stop again). A stop
+/// at the step's own time counts for the code it checked (`source`): newer
+/// code still gets its checks.
+pub fn counted(
+    prev: Option<StallRecord>,
+    mut o: CheckOutcome,
+    source: &str,
+) -> (RecordChange, CheckOutcome) {
+    let prev = prev.filter(|p| !p.for_its_code_only() || p.source == source);
     match o.stall.clone() {
         Some(stall) => {
-            let rec = StallRecord::after(prev, stall);
+            // A stop before anything ended takes back nothing an earlier
+            // build had finished on the same code.
+            let before = prev
+                .as_ref()
+                .filter(|p| p.source == source)
+                .map(|p| p.finished.clone())
+                .unwrap_or_default();
+            let mut rec = StallRecord::after(prev, stall);
+            rec.source = source.to_string();
+            rec.finished = if o.finished.is_empty() {
+                before
+            } else {
+                o.finished.clone()
+            };
             if let Some(st) = o.stall.as_mut() {
                 st.times = rec.stall.times;
             }
@@ -1374,7 +1425,7 @@ impl<'a> SandboxClient<'a> {
     /// were stopped the same way [`MAX_SAME_STALL`] times: the named blocker.
     async fn blocked(&self, source_key: &str, checks_cmd: &str) -> Option<CheckOutcome> {
         let key = stall_key(source_key, checks_cmd)?;
-        let o = blocked_by(self.read_json::<StallRecord>(&key).await)?;
+        let o = blocked_by(self.read_json::<StallRecord>(&key).await, source_key)?;
         warn!(key = %key, "sandbox: the same stop again, not running the command a third time");
         self.tell_page(&o).await;
         Some(o)
@@ -1397,7 +1448,7 @@ impl<'a> SandboxClient<'a> {
         } else {
             None
         };
-        let (change, o) = counted(prev, o);
+        let (change, o) = counted(prev, o, source_key);
         match change {
             RecordChange::Keep(rec) => self.write_json(&key, &rec).await,
             RecordChange::Clear => {
@@ -2087,6 +2138,7 @@ impl<'a> SandboxClient<'a> {
                             stall_from_log(StallKind::TimedOut, &log),
                             &log_tail(&log, LOG_TAIL_LINES),
                         );
+                        o.finished = finished_before(&log);
                     }
                 }
                 if matches!(&outcome, Ok(o) if o.ran) {
@@ -2132,6 +2184,7 @@ impl<'a> SandboxClient<'a> {
                     }
                 );
                 o.output = o.reason.clone();
+                o.finished = finished_before(&log);
                 return Ok(o);
             }
             let Some(s) = screen else {
@@ -2831,6 +2884,7 @@ pub fn stall_from_log(kind: StallKind, log: &str) -> Stall {
             let t = l.trim();
             !t.is_empty()
                 && t != MARKER_START
+                && !crate::passes::checks::is_mark(t)
                 && !t.starts_with("[Container]")
                 && !t.starts_with(common::stop_rules::tooling::EGRESS_BLOCKED)
         })
@@ -2844,15 +2898,22 @@ pub fn stall_from_log(kind: StallKind, log: &str) -> Stall {
     }
 }
 
+/// What a stopped build's checks had finished, from its log.
+fn finished_before(log: &str) -> String {
+    crate::passes::checks::so_far(&extract_window(log))
+}
+
 /// What a finished check build came to, read from its whole log.
 pub fn outcome_from_log(full: &str, status_str: &str, phases: &[String]) -> CheckOutcome {
     // The command went quiet and the watch stopped it: what it waited on,
     // never "killed" or a code failure.
     if let Some(stall) = quiet_report(full) {
-        return CheckOutcome::stalled(stall, &log_tail(full, LOG_TAIL_LINES));
+        let mut o = CheckOutcome::stalled(stall, &log_tail(full, LOG_TAIL_LINES));
+        o.finished = finished_before(full);
+        return o;
     }
     let exit = parse_exit(full);
-    let window = extract_window(full);
+    let window = crate::passes::checks::said_once(&extract_window(full));
     let output = common::tail_str(&window, CHECK_OUTPUT_CHARS).to_string();
     match exit {
         // A kill signal is a SANDBOX RESOURCE problem, not the agent's code:
@@ -2876,6 +2937,7 @@ pub fn outcome_from_log(full: &str, status_str: &str, phases: &[String]) -> Chec
             broken: false,
             stall: None,
             blocker: None,
+            finished: String::new(),
         },
         // A finished build with no result line: the check commands never
         // reached the end (download or extract failed, image error).
@@ -3429,15 +3491,15 @@ mod tests {
             o.stall.as_mut().unwrap().times = 0;
             o
         };
-        assert_eq!(blocked_by(None), None);
-        let (c1, o1) = counted(None, stop(&["api.pay.example"]));
+        assert_eq!(blocked_by(None, "a"), None);
+        let (c1, o1) = counted(None, stop(&["api.pay.example"]), "a");
         let RecordChange::Keep(r1) = c1 else {
             panic!("{c1:?}")
         };
         assert_eq!(r1.stall.times, 1);
         assert_eq!(o1.blocker, None);
-        assert_eq!(blocked_by(Some(r1.clone())), None);
-        let (c2, o2) = counted(Some(r1.clone()), stop(&["api.pay.example"]));
+        assert_eq!(blocked_by(Some(r1.clone()), "a"), None);
+        let (c2, o2) = counted(Some(r1.clone()), stop(&["api.pay.example"]), "b");
         let RecordChange::Keep(r2) = c2 else {
             panic!("{c2:?}")
         };
@@ -3447,7 +3509,7 @@ mod tests {
             .as_deref()
             .unwrap()
             .starts_with("Blocked: The tests waited on api.pay.example"));
-        let third = blocked_by(Some(r2.clone())).expect("not run a third time");
+        let third = blocked_by(Some(r2.clone()), "c").expect("not run a third time");
         assert!(!third.ran && !third.broken);
         assert!(
             third.reason.contains("doesn't run it a third time"),
@@ -3456,7 +3518,7 @@ mod tests {
         );
         assert_eq!(third.page_line(), third.blocker.clone());
         // A different stop starts the count again.
-        let (c3, _) = counted(Some(r1), stop(&["cdn.other.example"]));
+        let (c3, _) = counted(Some(r1), stop(&["cdn.other.example"]), "a");
         let RecordChange::Keep(r3) = c3 else {
             panic!("{c3:?}")
         };
@@ -3467,9 +3529,9 @@ mod tests {
             "SUCCEEDED",
             &[],
         );
-        assert_eq!(counted(Some(r2.clone()), green).0, RecordChange::Clear);
+        assert_eq!(counted(Some(r2.clone()), green, "a").0, RecordChange::Clear);
         assert_eq!(
-            counted(Some(r2), CheckOutcome::not_run("no time")).0,
+            counted(Some(r2), CheckOutcome::not_run("no time"), "a").0,
             RecordChange::Leave
         );
     }

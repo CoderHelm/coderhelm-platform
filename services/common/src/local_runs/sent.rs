@@ -65,17 +65,27 @@ impl Kept {
     }
 
     /// What a round that only checks found in the work at `newer`, which is
-    /// that round's or the very work it checks: each key, and whether the work
-    /// was begun from it.
+    /// that round's or the very work it checks ([`Self::checked_by`]).
     fn checked(&self, newer: &str) -> Vec<(&str, bool)> {
         let mut words = self.checks.split(' ');
         let round = words.next().and_then(|r| r.parse().ok());
-        let Some(first) = words.next().filter(|_| round.is_some()) else {
-            return Vec::new();
-        };
-        if newer != first && round_of(newer) != round {
+        let theirs = round_of(newer) == round || words.next() == Some(newer);
+        match round.filter(|_| theirs) {
+            Some(round) => self.checked_by(round),
+            None => Vec::new(),
+        }
+    }
+
+    /// What `round` has when it only checks: the work it checks and what that
+    /// had, each key with whether the work was begun from it.
+    fn checked_by(&self, round: u32) -> Vec<(&str, bool)> {
+        let mut words = self.checks.split(' ');
+        if words.next().and_then(|r| r.parse().ok()) != Some(round) {
             return Vec::new();
         }
+        let Some(first) = words.next() else {
+            return Vec::new();
+        };
         let of = |w| match str::strip_prefix(w, '+') {
             Some(from) => (from, true),
             None => (w, false),
@@ -290,9 +300,12 @@ impl RunRecord {
         open.filter(|k| self.has(key, k)).collect()
     }
 
-    /// The open work a person's copy of this round has.
+    /// The open work a person's copy of this round has: what the round sent,
+    /// and for a round that only checks the work it began from.
     pub fn work_in_the_copy(&self) -> Vec<&str> {
-        let here = |k: &&str| round_of(k) == Some(self.round) && *k != self.left_out;
+        let checked = self.kept.checked_by(self.round);
+        let has = |k: &str| round_of(k) == Some(self.round) || checked.iter().any(|(c, _)| *c == k);
+        let here = |k: &&str| has(k) && *k != self.left_out;
         let open = self.kept.open.iter().map(String::as_str);
         open.filter(here).collect()
     }
@@ -506,6 +519,13 @@ mod tests {
                 assert_eq!(begun.contains(&A), !from.is_empty());
             }
             assert_eq!(r.work_in("local-runs/1/R/5/upload-1.json"), [""; 0]);
+            // Its person takes the round over: the copy began from that work.
+            let copy = r.work_in_the_copy();
+            assert!(copy.contains(&DONE) && copy.contains(&B), "{copy:?}");
+            assert_eq!(copy.contains(&A), known);
+            r.round = 5;
+            assert_eq!(r.work_in_the_copy(), [""; 0]);
+            r.round = 4;
             // A round that codes took the number instead.
             r.kept.checks = codes().1;
             assert_eq!(r.work_in(next), [""; 0]);

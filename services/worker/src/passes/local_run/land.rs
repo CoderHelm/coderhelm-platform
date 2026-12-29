@@ -719,6 +719,9 @@ struct Hold {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Built {
     pub(super) sha: String,
+    /// The commit it was written on.
+    #[serde(default)]
+    pub(super) base: String,
     /// What was left out of it, as the run says it. Empty: nothing was.
     #[serde(default)]
     pub(super) left: String,
@@ -727,6 +730,44 @@ pub(super) struct Built {
     /// the second.
     #[serde(default)]
     pub(super) checked: BTreeMap<String, String>,
+}
+
+/// The run's record of its own commits with `built` in it, unless a person
+/// made the work at `key`.
+pub(super) async fn own_commit(
+    t: &Tables,
+    (team, run_id): (&str, &str),
+    key: &str,
+    repo: &str,
+    built: &Built,
+) -> Result<Option<(&'static str, aws_sdk_dynamodb::types::AttributeValue)>, String> {
+    if landing::is_a_persons(key) {
+        return Ok(None);
+    }
+    let rec = t.run_local(team, run_id).await?.ok_or("no such run")?;
+    let new = landing::Own {
+        repo: repo.to_string(),
+        base: built.base.clone(),
+        tip: built.sha.clone(),
+    };
+    Ok(landing::with_own(&rec, new))
+}
+
+/// Tells `github` which commits on the run's branches CoderHelm wrote from a
+/// machine's work, so no write is held for them as for a person's. When that
+/// can't be read they count as their author's.
+pub(crate) async fn knows_own_commits(
+    state: &WorkerState,
+    github: &GitHubClient,
+    (team, run_id): (&str, &str),
+) {
+    match super::tables(state).run_local(team, run_id).await {
+        Ok(rec) => {
+            let own = rec.map(|r| r.own_commits).unwrap_or_default();
+            github.set_own_commits(own).await
+        }
+        Err(e) => warn!(run_id, error = %e, "Local runs: the run's own commits weren't read"),
+    }
 }
 
 /// The commits a landing wrote so far.
@@ -758,7 +799,8 @@ impl Hold {
     ) -> Result<(), String> {
         self.built.insert(repo.to_string(), built.clone());
         let text = serde_json::to_string(&self.built).unwrap_or_default();
-        let sets = [(landing::BUILT, s(&text))];
+        let mut sets = vec![(landing::BUILT, s(&text))];
+        sets.extend(own_commit(t, (&m.team_id, &m.run_id), &m.upload_key, repo, built).await?);
         match t
             .fenced(&m.team_id, &m.run_id, LAND_HOLDER, self.epoch, &sets, None)
             .await?
@@ -921,7 +963,7 @@ async fn land_or_ask(
     };
     let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
     let _ = t.delete_work(team, &rec.person, run_id).await;
-    let Err(e) = check_there::offer(state, t, m, rec, &ask).await else {
+    let Err(e) = check_there::offer(state, t, m, rec, &ask, hold.epoch).await else {
         return Ok(Ended::Asked);
     };
     warn!(run_id, error = %e, "Local runs: the machine wasn't asked to check again");
@@ -1175,6 +1217,7 @@ async fn land(
             .await;
             let built = Built {
                 sha,
+                base: base.to_string(),
                 left,
                 ..Default::default()
             };
@@ -1663,6 +1706,7 @@ async fn land_parts(
                 .await;
                 let built = Built {
                     sha,
+                    base: from.to_string(),
                     left,
                     ..Default::default()
                 };

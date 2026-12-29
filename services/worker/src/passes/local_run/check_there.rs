@@ -105,13 +105,15 @@ pub(crate) async fn machine(
     }
 }
 
-/// Offers the round. An error leaves the checks to the cloud.
+/// Offers the round, for the landing that holds the run's lease at `epoch`.
+/// An error leaves the checks to the cloud.
 pub(crate) async fn offer(
     state: &WorkerState,
     t: &Tables,
     m: &LandMessage,
     rec: &RunRecord,
     ask: &Ask,
+    epoch: u64,
 ) -> Result<(), String> {
     let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
     let key = |round, name| Tables::blob_key(team, run_id, round, name);
@@ -147,7 +149,11 @@ pub(crate) async fn offer(
     t.put_blob(&key(round, FIRST), m).await?;
     // Before anyone can take the round: what it has, nobody says later.
     let has = sent::checks(rec, round, &m.upload_key);
-    t.set_run(team, run_id, &has).await?;
+    let holder = common::local_runs::landing::HOLDER;
+    match t.fenced(team, run_id, holder, epoch, &has, None).await? {
+        Write::Done => {}
+        Write::Refused => return Err("the landing is somebody else's now".into()),
+    }
     // What a fix round goes on from in the cloud.
     for name in ["message", "parts"] {
         if let Some(v) = t.blob::<serde_json::Value>(&key(m.round, name)).await? {

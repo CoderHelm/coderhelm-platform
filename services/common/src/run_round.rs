@@ -757,10 +757,16 @@ pub const RETRY_RED_CI_FIELD: &str = "ci_retry_fresh";
 /// its fix loop counts afresh, as Retry promises: the run's CI ending, the
 /// signature of the last failure the stall rule compares with (kept, the
 /// first cycle after Retry counted as a repeat and one push with the same
-/// error ended it), and the fixes pushed per failing test (the test
-/// ledger, which stops a test after its count of pushes). What the earlier
+/// error ended it), the fixes pushed per failing test (the test ledger,
+/// which stops a test after its count of pushes), and the rounds run again
+/// after a fault. What the earlier
 /// fixes learned (`held_fix`) stays: Retry goes on from it.
-pub const RETRY_RED_CI_REMOVES: [&str; 3] = ["ci_end", "last_error_sig", "ci_test_fixes"];
+pub const RETRY_RED_CI_REMOVES: [&str; 4] = [
+    "ci_end",
+    "last_error_sig",
+    "ci_test_fixes",
+    "round_redrives",
+];
 
 /// The update a person's Retry of a red CI stop makes on the run record:
 /// waiting on CI again, the push, stall and cycle counts afresh
@@ -983,7 +989,7 @@ mod tests {
     fn a_retry_counts_the_fix_loop_afresh_and_keeps_what_was_learned() {
         let u = retry_red_ci_update();
         let removes = &u[u.find(" REMOVE ").expect("removes") + 8..];
-        for field in ["ci_end", "last_error_sig", "ci_test_fixes"] {
+        for field in RETRY_RED_CI_REMOVES {
             assert!(removes.split(", ").any(|f| f == field), "{field}: {u}");
         }
         for counted in [

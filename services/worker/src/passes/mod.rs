@@ -616,8 +616,11 @@ async fn try_auto_continue(
     if state.config.ticket_queue_url.is_empty() {
         return Handoff::Stopped("no queue to continue on".into());
     }
-    if let Some(reason) = over_limit(state, &msg.team_id, run_id).await {
-        return Handoff::Stopped(reason);
+    // A run that comes to the cloud waits for the limit at its step's start.
+    if step != run_guard::NextStep::Moved {
+        if let Some(reason) = over_limit(state, &msg.team_id, run_id).await {
+            return Handoff::Stopped(reason);
+        }
     }
     if !steps::under_ceiling(msg.continuation) {
         return Handoff::Stopped(format!(
@@ -1207,8 +1210,13 @@ mod continuation_tests {
         // Offered, not started: like any run.
         assert!(!super::on_a_machine(&r, "mac"));
         r.lease.epoch = 1;
+        r.kind = common::local_runs::api::run::RoundKind::Plan;
         assert!(super::on_a_machine(&r, "mac"));
         assert!(!super::on_a_machine(&r, "cloud"));
+        // Its code round moved to the cloud, which hasn't begun.
+        r.kind = common::local_runs::api::run::RoundKind::Initial;
+        assert!(!super::on_a_machine(&r, "mac"));
+        r.kind = common::local_runs::api::run::RoundKind::Plan;
         // Its code went to the cloud.
         r.cloud_code_started_at = 1;
         assert!(!super::on_a_machine(&r, "mac"));
@@ -1548,7 +1556,7 @@ mod branch_update;
 /// A run waiting for another change to merge (`common::change_wait`).
 pub mod change_wait;
 mod check_plan;
-mod checks;
+pub(crate) mod checks;
 pub(crate) mod ci_repro;
 pub mod code_graph;
 /// The repository's code map: brought to the base before planning, given
@@ -1685,6 +1693,7 @@ pub mod pr_watch;
 pub mod preview;
 mod proof;
 pub(crate) mod proof_routes;
+pub(crate) mod pull_ended;
 mod push_checks;
 pub mod push_stop;
 pub mod quarantine;
@@ -2109,7 +2118,7 @@ pub async fn orchestrate_ticket(
             fail_run(state, &msg, &run_id, &reason, &usage, 0).await;
         } else {
             // No record to fail: the ticket still hears why.
-            notify_ticket_failed(state, &msg, &run_id, &reason).await;
+            notify_ticket_failed(state, &msg, &run_id, &reason, None).await;
         }
         release_ticket_lock(state, &msg.team_id, &msg.ticket_id).await;
         return Err(reason.into());
@@ -2785,12 +2794,16 @@ async fn run_passes(
     // progress change the approach: the plan in hand is built as it stands,
     // its open gaps going to the pull request as assumptions
     // (`steps::settle_plan_stall`); only a run with no plan at all stops.
+    // A step that only waits for the token limit is no planning step without
+    // progress.
+    let limited = over_limit(state, &msg.team_id, run_id).await;
     let plan_resume = if msg.same_run() {
         let st = steps::load(state, &msg.team_id, run_id).await;
         let mut resume = st.planning();
         let step = steps::step_number(msg.continuation);
         if let Some(ps) = resume
             .as_mut()
+            .filter(|_| limited.is_none())
             .filter(|p| msg.continuation > 0 && st.mark_step != step && !p.checked)
         {
             let stalled = steps::plan_stalled_after(st.mark.as_deref(), ps, st.stalled);
@@ -2892,7 +2905,7 @@ async fn run_passes(
     // (its continuation kept), and it goes on by itself when the month
     // turns or the limit is raised (`token_room`). The ending is written
     // here, once: nothing is returned for the error path to end again.
-    if let Some(reason) = over_limit(state, &msg.team_id, run_id).await {
+    if let Some(reason) = limited {
         info!(run_id, team_id = %msg.team_id, %reason, "Run paused: the token limit is reached");
         let duration = start.elapsed().as_secs();
         let _ = end_at_usage_limit(state, msg, run_id, &reason, usage, duration).await;
@@ -2918,6 +2931,7 @@ async fn run_passes(
         msg.installation_id,
         &state.http,
     )?;
+    local_run::land::knows_own_commits(state, &github, (&msg.team_id, run_id)).await;
 
     // Load must-rules (global + repo-specific)
     let rules = load_rules(state, msg).await;
@@ -4047,6 +4061,9 @@ async fn run_passes(
     let mut ps = plan_resume.clone().unwrap_or_else(|| {
         steps::PlanState::new(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
     });
+    if !resumed_plan {
+        ps.plans_from(chrono::Utc::now().timestamp_millis());
+    }
     if !plan_final {
         steps::save_plan(state, &msg.team_id, run_id, &ps).await;
     }
@@ -4214,6 +4231,7 @@ async fn run_passes(
         );
         match lookup.plan.clone() {
             Some(p) => Some(p),
+            None if saved_plan_dropped(state, &msg.team_id, &prefix).await => None,
             None => load_cached_plan_files(state, &prefix).await,
         }
         .filter(followups::reusable_findings)
@@ -4221,8 +4239,12 @@ async fn run_passes(
         None
     };
     let mut plan_was_reused = false;
-    // AWS reads refused from here on are the plan's (`plan_aws_ask`).
-    let plan_started_ms = chrono::Utc::now().timestamp_millis();
+    // AWS reads refused from here on are the plan's (`plan_aws_ask`), and
+    // those since it was started when an earlier step wrote it.
+    let plan_started_ms = match ps.started_ms {
+        0 => chrono::Utc::now().timestamp_millis(),
+        since => since,
+    };
     let mut plan_result = if let Some(run) = dep_run.as_ref() {
         // The bump list is the plan: one task per lockfile, kept as this
         // run's own so a continuation reads the same one. It comes first: a
@@ -5110,10 +5132,18 @@ async fn run_passes(
     }
 
     // An AWS read the planner was refused is asked up front, before any
-    // code: the run waits on one plain question with a grant button
-    // (`stop_judge::plan_needs_aws` settles it), never the coder hitting the
-    // same refusal halfway.
-    if !plan_result.tasks.starts_with("CLARIFICATION_NEEDED:") && !run_id.is_empty() {
+    // code, when the plan can't be built as written without it: the run
+    // waits on one plain question with a grant button, never the coder
+    // hitting the same refusal halfway. A finished plan that doesn't depend on the read
+    // is built, and the read is one line in the run's notes. The stop judge
+    // decides which, with the plan in view; when it gave no answer, a plan
+    // with its fix decided and nothing open is built and any other asks.
+    // Decided once for a plan, whichever step takes it up.
+    let mut refused: Vec<common::aws_access::Need> = Vec::new();
+    if !plan_result.tasks.starts_with("CLARIFICATION_NEEDED:")
+        && !run_id.is_empty()
+        && !ps.reads_settled
+    {
         let needs = common::aws_access::store::needs_since(
             &state.dynamo,
             &state.config.settings_table_name,
@@ -5123,11 +5153,45 @@ async fn run_passes(
         )
         .await;
         if let Some(ask) = plan_aws_ask(&needs, &msg.answers) {
-            info!(
-                run_id,
-                "The plan needs an AWS read the role lacks: asking first"
+            let picture = stop_judge::aws_reads_picture(
+                &stop_judge::Work {
+                    step: stop_judge::AWS_READS,
+                    what: "plan",
+                    title: &msg.title,
+                    body: &msg.body,
+                    written: &plan_in_short(&plan_result),
+                },
+                &needs,
             );
-            plan_result.tasks = ask;
+            if stop_judge::needs_aws_reads(
+                state,
+                &provider,
+                usage,
+                &msg.team_id,
+                run_id,
+                picture,
+                !fix_is_decided(&plan_result),
+            )
+            .await
+            {
+                info!(
+                    run_id,
+                    "The plan needs an AWS read the role lacks: asking first"
+                );
+                // Written without the read: the run the grant starts plans
+                // again with it, never builds this one.
+                plan::drop_saved_plan(state, msg, run_id).await;
+                plan_result.tasks = ask;
+                refused = needs;
+            } else {
+                info!(run_id, "The plan doesn't need the AWS read it was refused");
+                let note = stop_judge::aws_reads_note(
+                    "plan",
+                    &needs,
+                    common::public_urls::app_url(&state.config.stage),
+                );
+                add_progress_note(state, &msg.team_id, run_id, &note).await;
+            }
         }
     }
 
@@ -5135,7 +5199,11 @@ async fn run_passes(
     // The planner's questions go to the stop judge first: it proceeds on a
     // written assumption unless only a person has the answer. A proceed
     // plans again once with the assumption as the answer; a plan that still
-    // asks after that is a planner failure, never a question.
+    // asks after that is a planner failure, never a question. A decision that
+    // doesn't proceed is the one the run waits on: decided a second time, on a
+    // picture without the question, it lost the grant the first one carried,
+    // and granting the read never started the run again.
+    let mut stops: Option<stop_judge::Judged> = None;
     if plan_result.tasks.starts_with("CLARIFICATION_NEEDED:") {
         let detail = plan_result
             .tasks
@@ -5151,6 +5219,9 @@ async fn run_passes(
             &proposed,
         );
         picture.plan = plan_result.design.clone();
+        // The reads this plan was refused, not the run's earlier ones: they
+        // choose the account the grant is for.
+        picture.aws_needs = refused;
         let judged = stop_judge::decide(
             state,
             &provider,
@@ -5199,25 +5270,11 @@ async fn run_passes(
                 );
                 return plan_again_or_stop(state, msg, run_id, &mut ps, &why).await;
             }
+        } else {
+            stops = Some(judged);
         }
     }
-    if plan_result.tasks.starts_with("CLARIFICATION_NEEDED:") {
-        let judged = stop_judge::decide(
-            state,
-            &provider,
-            usage,
-            &msg.team_id,
-            &stop_judge::run_subject(run_id),
-            "",
-            stop_judge::ask_picture(
-                "plan",
-                "the planner still asks after an assumption",
-                msg,
-                &[],
-            ),
-        )
-        .await;
-
+    if let Some(judged) = stops {
         let detail = plan_result
             .tasks
             .strip_prefix("CLARIFICATION_NEEDED:")
@@ -5288,6 +5345,13 @@ async fn run_passes(
 
         close_memory(state, agent_memory.take()).await;
         return Ok(());
+    }
+    // The plan goes on, also when nothing was refused while it was made. A
+    // read the coder is refused later is never the plan's: a run across
+    // repositories keeps its planning state while it codes them.
+    if ps.started_ms > 0 && !ps.reads_settled {
+        ps.reads_settled = true;
+        steps::save_plan(state, &msg.team_id, run_id, &ps).await;
     }
 
     // Given from For you with "Draft a plan first" (`common::foryou`): the
@@ -5682,6 +5746,17 @@ async fn run_passes(
         // In the cloud: a person may still move it to a machine until the
         // cloud's coder first writes (`local_run::move_run`).
         local_run::hand_off::keep_for_move(state, msg, run_id, &branch_name, only).await;
+    }
+    // A machine planned it and the cloud writes its code: the limit, which
+    // didn't hold the plan, holds the run from here.
+    if !can_skip_implement {
+        if let Some(reason) = limit_after_a_machines_plan(state, &msg.team_id, run_id).await {
+            info!(run_id, team_id = %msg.team_id, %reason, "Run paused before its code: the token limit is reached");
+            close_memory(state, agent_memory.take()).await;
+            let duration = start.elapsed().as_secs();
+            let _ = end_at_usage_limit(state, msg, run_id, &reason, usage, duration).await;
+            return Ok(());
+        }
     }
     record_coder_memory_use(state, msg, run_id, &coder_memory_ids).await;
 
@@ -6408,8 +6483,11 @@ false,
                             .expression_attribute_values(":d", attr_n(duration))
                             .send()
                             .await;
-                        if usage_res.is_ok() {
-                            usage.mark_recorded(&delta);
+                        match usage_res {
+                            Ok(_) => usage.mark_recorded(&delta),
+                            Err(_) => {
+                                resume::record_usage(state, &msg.team_id, run_id, usage).await
+                            }
                         }
                         run_files::record_for(state, &github, msg, run_id, &branch_name).await;
 
@@ -7482,6 +7560,7 @@ false,
                         run_id,
                         "Multi-repo run cancelled during orchestration — not setting awaiting_ci"
                     );
+                    resume::record_usage(state, &msg.team_id, run_id, usage).await;
                     return Ok(());
                 }
                 return Err(e.into());
@@ -9463,17 +9542,18 @@ false,
         None
     };
     if let Some(round) = &planned_round {
-        round::record(state, &msg.team_id, run_id, round).await;
-        add_progress_note(
-            state,
-            &msg.team_id,
-            run_id,
-            &format!(
-                "{} planned task(s) are still not done: CoderHelm keeps working them on the pull request in rounds of its own",
-                planned_now
-            ),
-        )
-        .await;
+        if round::record(state, &msg.team_id, run_id, round).await {
+            add_progress_note(
+                state,
+                &msg.team_id,
+                run_id,
+                &format!(
+                    "{} planned task(s) are still not done: CoderHelm keeps working them on the pull request in rounds of its own",
+                    planned_now
+                ),
+            )
+            .await;
+        }
     }
 
     // The security fix there wasn't time for: a round of its own on the PR,
@@ -9516,7 +9596,8 @@ false,
              repo = :repo, team_repo = :tr, mcp_servers = :mcp",
         )
         .expression_attribute_names("#status", "status")
-        // Never flip a cancelled run back to awaiting_ci (would resume it).
+        // Never flip a run that ended meanwhile (cancelled, closed, merged)
+        // back to awaiting_ci: a late check result would resume it.
         .condition_expression(common::run_status::not_ended("#status"))
         .ended_values()
         .expression_attribute_values(":s", attr_s("awaiting_ci"))
@@ -9554,8 +9635,9 @@ false,
         if format!("{e:?}").contains("ConditionalCheckFailed") {
             info!(
                 run_id,
-                "Run cancelled during orchestration — not setting awaiting_ci"
+                "Run cancelled, closed or merged during orchestration — not setting awaiting_ci"
             );
+            resume::record_usage(state, &msg.team_id, run_id, usage).await;
             return Ok(());
         }
         return Err(e.into());
@@ -9665,6 +9747,8 @@ async fn plan_again_or_stop(
     }
     ps.plan_retries = ps.plan_retries.saturating_add(1);
     ps.checked = false;
+    ps.started_ms = 0;
+    ps.reads_settled = false;
     steps::save_plan(state, &msg.team_id, run_id, ps).await;
     plan::unmark_plan_run(state, msg).await;
     // A plan a person's machine wrote is asked of that machine again.
@@ -13546,12 +13630,27 @@ async fn over_limit(state: &WorkerState, team_id: &str, run_id: &str) -> Option<
     Some(reason)
 }
 
-/// Whether a person's machine is doing the run: it codes there, or it planned
-/// it and the cloud hasn't started its code.
+/// The refusal for a run that a machine planned and the cloud is to code.
+async fn limit_after_a_machines_plan(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Option<String> {
+    let plan_on = local_run::land::rec_text(state, team_id, run_id, "plan_on").await;
+    if plan_on != common::local_runs::api::plan_here::PlanOn::Mac.as_str() {
+        return None;
+    }
+    check_budget_exceeded(state, team_id).await
+}
+
+/// Whether a person's machine is doing the run: it codes there, or its plan
+/// was the last thing done and the cloud hasn't started its code. A run whose
+/// code round moved, or was given back, is the cloud's.
 fn on_a_machine(r: &common::local_runs::store::RunRecord, plan_on: &str) -> bool {
     use common::local_runs::api::machines::Executor;
     r.executor == Executor::Local
         || (plan_on == common::local_runs::api::plan_here::PlanOn::Mac.as_str()
+            && r.kind == common::local_runs::api::run::RoundKind::Plan
             && r.cloud_code_started_at == 0
             && r.lease.epoch > 0)
 }
@@ -13801,28 +13900,33 @@ async fn end_with(
     // Check token usage against limit and send warning if needed
     check_token_usage_warning(state, &msg.team_id, usage).await;
 
-    notify_ticket_failed(state, msg, run_id, &decided.said).await;
+    notify_ticket_failed(state, msg, run_id, &decided.said, decided.waits.as_deref()).await;
 }
 
 /// Tells the ticket the run failed and why: a GitHub issue comment or a Jira
-/// comment, with a link to the run.
+/// comment, with a link to the run. `waits`: said instead for a run that only
+/// waits and goes on by itself.
 async fn notify_ticket_failed(
     state: &WorkerState,
     msg: &TicketMessage,
     run_id: &str,
     error_msg: &str,
+    waits: Option<&str>,
 ) {
     // One live comment per ticket for the run: the failure rewrites the
     // run's earlier comment (saying what it said before), says what
     // happened in plain words, and gives the one next step for its cause.
-    use common::conversation::{cause_of, failure_comment, Say};
+    use common::conversation::{cause_of, failure_comment, waiting_comment, Say};
     let run_url = format!(
         "{}/runs/detail?id={run_id}",
         common::public_urls::app_url(&state.config.stage)
     );
-    let say = |markdown: bool| {
-        Say::status("run", failure_comment(error_msg, &run_url, markdown))
-            .meaning(format!("failed {:?} {error_msg}", cause_of(error_msg)))
+    let say = |markdown: bool| match waits {
+        // The same wait again changes nothing on the ticket.
+        Some(words) => Say::status("run", waiting_comment(words, &run_url, markdown))
+            .meaning(format!("waits {words}")),
+        None => Say::status("run", failure_comment(error_msg, &run_url, markdown))
+            .meaning(format!("failed {:?} {error_msg}", cause_of(error_msg))),
     };
     // Someone who asked since (a retry, "why did it stop?") is answered
     // with the recorded reason; with nobody asking, the status stands.
@@ -13834,10 +13938,14 @@ async fn notify_ticket_failed(
                 .to_string(),
             common::truncate_str(msg.body.trim(), 1_500).to_string(),
         )
-        .state("the run failed and stopped")
-        .stopped(common::truncate_str(error_msg, 1_200))
-        .decision(common::conversation::next_step(cause_of(error_msg)))
         .link(&run_url);
+    let facts = match waits {
+        Some(words) => facts.state(format!("the run waits and goes on by itself: {words}")),
+        None => facts
+            .state("the run failed and stopped")
+            .stopped(common::truncate_str(error_msg, 1_200))
+            .decision(common::conversation::next_step(cause_of(error_msg))),
+    };
     if matches!(msg.source, TicketSource::Github) && msg.issue_number > 0 {
         if let Ok(gh) = GitHubClient::new(
             &state.secrets.github_app_id,
@@ -13860,13 +13968,17 @@ async fn notify_ticket_failed(
             }
         }
     } else if matches!(msg.source, TicketSource::Jira) && !msg.ticket_id.is_empty() {
+        let (look, title) = match waits {
+            Some(_) => ("status", "Waiting"),
+            None => ("error", "Run failed"),
+        };
         if let Err(e) = Box::pin(conversation::reply_jira(
             &replier,
             &msg.ticket_id,
             say(false),
             &facts,
-            "error",
-            "Run failed",
+            look,
+            title,
         ))
         .await
         {
@@ -15003,9 +15115,50 @@ async fn record_questions(
     }
 }
 
-/// The questions a plan's `CLARIFICATION_NEEDED:` text asks, less those
-/// people answered already. When it asks only answered ones, one question
-/// says the answers didn't settle it.
+/// Whether the planner itself settled where the fix goes, left nothing open
+/// and wrote code tasks for it. A location CoderHelm worked out from the
+/// tasks, because the plan carried no decision that reads, isn't one.
+fn fix_is_decided(plan: &plan::PlanResult) -> bool {
+    let none = |lines: &[String]| lines.iter().all(|l| l.trim().is_empty());
+    plan.fix.as_ref().is_some_and(|d| {
+        d.planner_failure.trim().is_empty()
+            && none(&d.open_gaps)
+            && none(&d.questions)
+            && d.effective_location() != fix_location::FixLocation::Unknown
+    }) && fix_location::plans_code(&plan.tasks)
+}
+
+/// The plan as the stop judge reads it: where the fix goes and why, what is
+/// still open, the tasks and the design.
+fn plan_in_short(plan: &plan::PlanResult) -> String {
+    let mut s = String::new();
+    if let Some(d) = &plan.fix {
+        s.push_str(&format!(
+            "Where the fix goes: {}\nCause: {}\n",
+            d.effective_location().as_str(),
+            stop_judge::cut(&d.cause, 600)
+        ));
+        for (head, lines) in [
+            ("Looked up", &d.evidence.looked_up),
+            ("Still open", &d.open_gaps),
+            ("Question for a person", &d.questions),
+        ] {
+            for l in lines.iter().take(6) {
+                s.push_str(&format!("{head}: {}\n", stop_judge::cut(l, 200)));
+            }
+            if lines.len() > 6 {
+                s.push_str(&format!("{head}: {} more, not shown\n", lines.len() - 6));
+            }
+        }
+    }
+    s.push_str(&format!(
+        "\nTasks:\n{}\n\nDesign:\n{}",
+        stop_judge::cut(&plan.tasks, 2200),
+        stop_judge::cut(&plan.design, 1200)
+    ));
+    s
+}
+
 /// The plan's `CLARIFICATION_NEEDED:` for the AWS reads it was refused,
 /// unless a person already answered that question (the export instead).
 fn plan_aws_ask(
@@ -15026,6 +15179,9 @@ fn plan_aws_ask(
     ))
 }
 
+/// The questions a plan's `CLARIFICATION_NEEDED:` text asks, less those
+/// people answered already. When it asks only answered ones, one question
+/// says the answers didn't settle it.
 fn clarification_questions(
     detail: &str,
     answers: &[common::run_questions::Answer],
@@ -17315,6 +17471,10 @@ async fn load_existing_plan(
     // fix belongs that plans must now have.
     let stored_key = read_s3_text(state, &format!("{prefix}/{}", plan::PLAN_KEY_FILE)).await;
     let plan = match stored_key {
+        Some(_) if saved_plan_dropped(state, team_id, &prefix).await => {
+            info!("Cached plan was dropped — re-planning");
+            None
+        }
         Some(k) if k.trim() == plan_key => {
             load_cached_plan_files(state, &prefix).await.filter(|p| {
                 let decided = p.fix.is_some();
@@ -17334,6 +17494,15 @@ async fn load_existing_plan(
         plan,
         hash_changed: false,
         previous_ticket_text: None,
+    }
+}
+
+/// Whether the plan saved under `prefix` is not to be taken up again
+/// (`plan::is_dropped`). One from before the run file existed is.
+async fn saved_plan_dropped(state: &WorkerState, team_id: &str, prefix: &str) -> bool {
+    match read_s3_text(state, &format!("{prefix}/{}", plan::PLAN_RUN_FILE)).await {
+        Some(owner) => plan::is_dropped(state, team_id, &owner).await,
+        None => false,
     }
 }
 
@@ -17432,6 +17601,10 @@ pub(crate) async fn load_run_plan(
     let owner = read_s3_text(state, &format!("{prefix}/{}", plan::PLAN_RUN_FILE)).await?;
     if owner.trim() != run_id {
         info!(run_id, plan_run = %owner.trim(), "Cached plan belongs to another run — planning again");
+        return None;
+    }
+    if plan::is_dropped(state, &msg.team_id, run_id).await {
+        info!(run_id, "The run dropped its plan — planning again");
         return None;
     }
     let plan = load_cached_plan_files(state, &prefix).await?;

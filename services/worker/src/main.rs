@@ -662,6 +662,11 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 if passes::feedback::wait_for_github(&state, &retry_msg, &*e).await {
                     return;
                 }
+                // The team's token limit refused it: the run waits for the
+                // limit, and what was asked for is worked on after it.
+                if passes::feedback::wait_for_limit(&state, &retry_msg, err, &started).await {
+                    return;
+                }
                 if common::model_retry::is_transient_model_error(err)
                     && passes::feedback::requeue_after_model_error(&state, &retry_msg).await
                 {

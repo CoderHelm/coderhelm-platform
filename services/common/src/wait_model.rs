@@ -152,6 +152,19 @@ pub fn hold(spec: HoldSpec) -> Result<DraftHold, Refused> {
     Ok(h)
 }
 
+/// The hold with its deadline brought forward to `at` (RFC 3339), when what
+/// it waits for ends sooner than the kind's own deadline: a wait counted in
+/// minutes is looked at again when they are over. Never moved later.
+pub fn due_by(mut h: DraftHold, at: &str) -> DraftHold {
+    let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    if let Some(sooner) = time(at) {
+        if time(&h.deadline).is_none_or(|d| sooner < d) {
+            h.deadline = at.to_string();
+        }
+    }
+    h
+}
+
 /// A spec with the kind's own deadline, woken by the sweep.
 pub fn spec(
     kind: Kind,
@@ -272,6 +285,23 @@ pub fn stale_waits(r: &RunWaits) -> Vec<StaleWait> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_deadline_is_only_brought_forward() {
+        let h = hold(spec(
+            Kind::Waiting,
+            vec![Reason::new("the deploy is running", "")],
+            1,
+            "",
+            Required::decided(),
+        ))
+        .unwrap();
+        let in_mins = |m: i64| (chrono::Utc::now() + chrono::Duration::minutes(m)).to_rfc3339();
+        let soon = in_mins(6);
+        assert_eq!(due_by(h.clone(), &soon).deadline, soon);
+        assert_eq!(due_by(h.clone(), &in_mins(600)).deadline, h.deadline);
+        assert_eq!(due_by(h.clone(), "").deadline, h.deadline);
+    }
+
     use super::*;
 
     fn reasons() -> Vec<Reason> {

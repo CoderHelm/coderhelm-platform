@@ -1676,7 +1676,7 @@ mod tests {
             let arg = call_args(text, open);
             expression(code, start + open, arg, &mut w.condition, &mut w.unread);
             if arg.contains("not_ended(") {
-                w.condition.push(":ended_cancelled :ended_closed".into());
+                w.condition.push(st::not_ended("#s").replace("#s", ""));
             }
             // A shared condition is a constant: its own text is read, so a
             // value it stops using is found here too.
@@ -1711,7 +1711,13 @@ mod tests {
         };
         gives(
             text.contains("ended_values("),
-            &[":ended_cancelled", ":ended_closed"],
+            &[
+                ":ended_cancelled",
+                ":ended_closed",
+                ":ended_merged",
+                ":ended_none",
+                ":ended_one",
+            ],
             &mut w.values,
         );
         gives(
