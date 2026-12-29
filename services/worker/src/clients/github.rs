@@ -5828,6 +5828,9 @@ impl GitHubClient {
     /// `judged_base`: the base tip the gate judged unable to change this
     /// head's build (`passes::base_change::judge`), or `None`. A moved base
     /// merges only when its tip is still exactly that commit.
+    ///
+    /// `writers`: whose machines wrote some of it. Somebody else approved it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn merge_pull_request(
         &self,
         owner: &str,
@@ -5836,6 +5839,7 @@ impl GitHubClient {
         sha: &str,
         merge_method: &str,
         judged_base: Option<&str>,
+        writers: &[String],
     ) -> Result<MergeOutcome, Box<dyn std::error::Error + Send + Sync>> {
         if self.is_kept_pr(owner, repo, pr_number) {
             return Err(
@@ -5881,6 +5885,11 @@ impl GitHubClient {
                 )
                 .into());
             }
+        }
+        if crate::passes::review_actions::lacks_somebody_else(self, owner, repo, &pr, sha, writers)
+            .await?
+        {
+            return Ok(MergeOutcome::NeedsPerson);
         }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/merge");
         let headers = self.auth_headers().await?;
@@ -5936,13 +5945,15 @@ impl GitHubClient {
     /// GitHub refuses a head that moved). The queue then tests the PR merged
     /// with the base and the entries ahead of it, and merges it when those
     /// checks pass. `Queued` when it is in the queue (already, or now); the
-    /// customer details guard holds it like any merge.
+    /// customer details guard holds it like any merge. `writers`: as for
+    /// [`Self::merge_pull_request`].
     pub async fn enqueue_pull_request(
         &self,
         owner: &str,
         repo: &str,
         pr_number: u64,
         sha: &str,
+        writers: &[String],
     ) -> Result<MergeOutcome, Box<dyn std::error::Error + Send + Sync>> {
         if self.is_kept_pr(owner, repo, pr_number) {
             return Err(
@@ -5968,6 +5979,11 @@ impl GitHubClient {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or("the pull request has no node id")?;
+        if crate::passes::review_actions::lacks_somebody_else(self, owner, repo, &pr, sha, writers)
+            .await?
+        {
+            return Ok(MergeOutcome::NeedsPerson);
+        }
         let v = self
             .post(
                 &format!("{API_BASE}/graphql"),

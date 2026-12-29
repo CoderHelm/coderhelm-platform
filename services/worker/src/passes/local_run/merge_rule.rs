@@ -71,17 +71,17 @@ pub(crate) fn holds(f: &Facts) -> Option<String> {
             f.person_name
         ));
     }
-    if !f.person_writes {
-        return Some(format!(
-            "{} can't write to this repository now; a person with write access merges this one.",
-            f.person_name
-        ));
-    }
     // An approval can't be told from their own.
     if !f.unknown.is_empty() {
         return Some(format!(
             "CoderHelm doesn't know the GitHub account of everybody whose machine wrote some of this ({}); a person merges this one.",
             f.unknown.join(", ")
+        ));
+    }
+    if !f.person_writes {
+        return Some(format!(
+            "{} can't write to this repository now; a person with write access merges this one.",
+            f.person_name
         ));
     }
     let wrote = |l: &String| f.logins.iter().any(|w| w.eq_ignore_ascii_case(l));
@@ -235,7 +235,18 @@ async fn who_can_write(
     can
 }
 
-/// The rule for pull request `number`, read now. `None` for one that no
+/// What [`check`] says of a pull request.
+#[derive(Debug, Default)]
+pub(crate) struct Said {
+    /// What the merge waits for; `None` when CoderHelm may merge.
+    pub waits: Option<String>,
+    /// The logins of those whose machines wrote some of it. The last look
+    /// before the merge doesn't count their approvals
+    /// (`review_actions::lacks_somebody_else`).
+    pub writers: Vec<String>,
+}
+
+/// The rule for pull request `number`, read now. Nothing for one that no
 /// machine wrote any of. What can't be read is an error, never a yes.
 /// `approved_by`: the people whose own approval covers the change as it is
 /// (`review_actions::whose_approval_holds`).
@@ -247,7 +258,7 @@ pub(crate) async fn check(
     by_app: bool,
     approved_by: &[String],
     ci_passed: bool,
-) -> Result<Option<String>, String> {
+) -> Result<Said, String> {
     use crate::passes::pr_holder::every_run_on;
     let full = format!("{owner}/{repo}");
     let said = |e: Box<dyn std::error::Error + Send + Sync>| {
@@ -258,13 +269,16 @@ pub(crate) async fn check(
     let branch = pr["head"]["ref"].as_str().unwrap_or_default();
     let runs = every_run_on(state, team, &full, &[number], branch).await?;
     if runs.is_empty() && !by_app {
-        return Ok(None);
+        return Ok(Said::default());
     }
     let app = github.app_bot_login().await.map_err(said)?;
     let commits = github.list_pr_commits_all(owner, repo, number).await;
     let commits = commits.map_err(said)?;
     if commits.len() >= common::branch_commits::LISTED {
-        return Ok(Some(TOO_MANY.to_string()));
+        return Ok(Said {
+            waits: Some(TOO_MANY.to_string()),
+            ..Said::default()
+        });
     }
     let others = brought(github, (owner, repo, number), &pr, &runs).await?;
     let mut all = every_run_on(state, team, &full, &others, "").await?;
@@ -277,7 +291,7 @@ pub(crate) async fn check(
     };
     let rec = runs.iter().find(on_a_machine);
     if rec.is_none() && wrote.names.is_empty() && wrote.unknown.is_empty() {
-        return Ok(None);
+        return Ok(Said::default());
     }
     let of_run = rec.map(|r| r.person.as_str()).unwrap_or_default();
     let (name, login) = match super::find_member(state, team, of_run).await? {
@@ -321,7 +335,8 @@ pub(crate) async fn check(
     if !login.is_empty() {
         everybody.add(&name, &login);
     }
-    Ok(holds(&Facts {
+    let writers = everybody.logins.clone();
+    let waits = holds(&Facts {
         ci_silent: !ci_passed
             && there
                 .iter()
@@ -340,7 +355,8 @@ pub(crate) async fn check(
         logins: everybody.logins,
         unknown: everybody.unknown,
         approved_by: who_can_write(github, (owner, repo), approved_by).await,
-    }))
+    });
+    Ok(Said { waits, writers })
 }
 
 /// Whether the upload gate flagged something on a landed round of the run.

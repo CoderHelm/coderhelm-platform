@@ -1921,9 +1921,12 @@ async fn evaluate(
     // Work written on a person's machine is the person's: it merges only
     // with someone else's approval, their write access and no gate flag
     // (`local_run::merge_rule`).
+    let mut writers = Vec::new();
     let ci_passed = quarantined.is_some() || view.ci.as_ref().is_some_and(|c| c.passed > 0);
     if decision.action == Action::Merge {
-        if let Some(line) = holds_a_machines_work(state, github, msg, (by_app, ci_passed)).await? {
+        let said = a_machines_work(state, github, msg, (by_app, ci_passed)).await?;
+        writers = said.writers;
+        if let Some(line) = said.waits {
             decision.action = Action::WaitForPeople;
             decision.state = STATE_WAITING_APPROVAL;
             decision.lines.push((Mark::Waiting, line));
@@ -2019,21 +2022,21 @@ async fn evaluate(
                 &cfg,
                 decision.lines,
                 quarantined,
-                (by_app, ci_passed),
+                &writers,
             )
             .await
         }
     }
 }
 
-/// What a merge of work that a person's machine wrote some of still waits
-/// for (`local_run::merge_rule`), with the approvals as they are now.
-async fn holds_a_machines_work(
+/// What the rule for work that a person's machine wrote some of says
+/// (`local_run::merge_rule`), with the approvals as they are now.
+async fn a_machines_work(
     state: &WorkerState,
     github: &GitHubClient,
     msg: &AwaitMergeMessage,
     (by_app, ci_passed): (bool, bool),
-) -> Result<Option<String>, BoxError> {
+) -> Result<super::local_run::merge_rule::Said, BoxError> {
     use super::review_actions::whose_approval_holds;
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
     let (base, head) = (&msg.base_branch, &msg.head_sha);
@@ -2054,7 +2057,7 @@ async fn merge(
     cfg: &OnApproveConfig,
     mut lines: Vec<(Mark, String)>,
     quarantined: Option<Vec<String>>,
-    by_app_and_ci_passed: (bool, bool),
+    writers: &[String],
 ) -> Result<Next, BoxError> {
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
     // The person who asked for the work said not to merge it (read from the
@@ -2140,17 +2143,13 @@ async fn merge(
         publish_status(state, github, msg, record, &body).await;
         return Ok(Next::Recheck);
     }
-    // An approval may have been taken back since the gate read them.
-    if let Some(line) = holds_a_machines_work(state, github, msg, by_app_and_ci_passed).await? {
-        return waits_with(state, github, msg, record, lines, line).await;
-    }
     // A base branch with a merge queue: the queue tests the pull request
     // merged with the base and every entry ahead of it, and merges it once
     // those checks pass. CoderHelm adds it to the queue and reads the
     // queue's answer as the proof; it never merges the base into the branch
     // for it, and never calls the merge endpoint.
     if queue_on(github, msg).await? {
-        return through_queue(state, github, msg, record, lines).await;
+        return through_queue(state, github, msg, record, lines, writers).await;
     }
     // One merge attempt per head at a time: two wakes that arrive at once
     // both reach here, and only one asks GitHub to merge. The other reads
@@ -2188,6 +2187,7 @@ async fn merge(
                 &msg.head_sha,
                 &cfg.merge_method,
                 judged.as_deref(),
+                writers,
             )
             .await;
         if let (Ok(MergeOutcome::BaseMoved(base)), None) = (&outcome, &judged) {
@@ -2394,25 +2394,13 @@ async fn waits_for_person(
     github: &GitHubClient,
     msg: &AwaitMergeMessage,
     record: &mut GateRecord,
-    lines: Vec<(Mark, String)>,
+    mut lines: Vec<(Mark, String)>,
 ) -> Result<Next, BoxError> {
     warn!(
         pr = msg.pr_number,
         "await-merge: no person approved this change, not merging"
     );
     let line = super::review_actions::NO_PERSON.to_string();
-    waits_with(state, github, msg, record, lines, line).await
-}
-
-/// The merge waits for a person, for the reason in `line`.
-async fn waits_with(
-    state: &WorkerState,
-    github: &GitHubClient,
-    msg: &AwaitMergeMessage,
-    record: &mut GateRecord,
-    mut lines: Vec<(Mark, String)>,
-    line: String,
-) -> Result<Next, BoxError> {
     set_state(state, msg, STATE_WAITING_APPROVAL, &line).await;
     lines.push((Mark::Waiting, line));
     let body = render_status(
@@ -2437,6 +2425,7 @@ async fn through_queue(
     msg: &AwaitMergeMessage,
     record: &mut GateRecord,
     mut lines: Vec<(Mark, String)>,
+    writers: &[String],
 ) -> Result<Next, BoxError> {
     use common::merge_standing::{queue_read, queue_step, QueueStep};
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
@@ -2445,7 +2434,7 @@ async fn through_queue(
     let mut step = queue_step(&read, &msg.head_sha, &record.queue_head);
     if step == QueueStep::Enqueue {
         match github
-            .enqueue_pull_request(owner, repo, msg.pr_number, &msg.head_sha)
+            .enqueue_pull_request(owner, repo, msg.pr_number, &msg.head_sha, writers)
             .await?
         {
             MergeOutcome::Queued => {

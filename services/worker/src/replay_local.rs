@@ -1292,12 +1292,12 @@ fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
         let head = r.git.lock().unwrap().head();
         let gh = r.github();
         let direct = gh
-            .merge_pull_request("fernway", "shop", 1, &head, "squash", None)
+            .merge_pull_request("fernway", "shop", 1, &head, "squash", None, &[])
             .await
             .unwrap();
         assert!(matches!(direct, MergeOutcome::NeedsPerson), "{direct:?}");
         let queued = gh
-            .enqueue_pull_request("fernway", "shop", 1, &head)
+            .enqueue_pull_request("fernway", "shop", 1, &head, &[])
             .await
             .unwrap();
         assert!(matches!(queued, MergeOutcome::NeedsPerson), "{queued:?}");
@@ -8589,6 +8589,7 @@ mod who_approves {
             merge_rule::check(&self.state, &self.github(), TEAM, on, true, &by, true)
                 .await
                 .unwrap()
+                .waits
         }
 
         /// Ana's own yes is not enough for what her machine wrote, and
@@ -8998,6 +8999,23 @@ mod who_approves {
                 assert_eq!(r.merged(), merges, "{}", r.whole_story());
             });
         }
+    }
+
+    /// Neither the merge nor the queue takes the yes of whose machine it was.
+    #[test]
+    fn the_merge_call_and_the_queue_ask_for_somebody_else() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            r.git.lock().unwrap().approved_by = vec![ANAS];
+            let head = r.git.lock().unwrap().head();
+            let (gh, hers) = (r.github(), [ANAS.to_string()]);
+            let merge = gh.merge_pull_request("fernway", "shop", 1, &head, "squash", None, &hers);
+            let said = merge.await.unwrap();
+            assert!(matches!(said, MergeOutcome::NeedsPerson), "{said:?}");
+            let queue = gh.enqueue_pull_request("fernway", "shop", 1, &head, &hers);
+            let said = queue.await.unwrap();
+            assert!(matches!(said, MergeOutcome::NeedsPerson), "{said:?}");
+        });
     }
 
     /// Somebody else's yes that is taken back while the gate works is gone.

@@ -469,6 +469,37 @@ pub(crate) async fn lacks_person(
     Ok(!person_approved(github, owner, repo, base, head_sha, &a).await)
 }
 
+/// The same last look at work that the machines of `writers` (logins) wrote
+/// some of: whether nobody but them approved it who may write here.
+pub(crate) async fn lacks_somebody_else(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    pr: &serde_json::Value,
+    head_sha: &str,
+    writers: &[String],
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    use super::local_run::{can_write, github_permission};
+    if writers.is_empty() {
+        return Ok(false);
+    }
+    let number = pr["number"]
+        .as_u64()
+        .ok_or("the pull request has no number")?;
+    let a = fetch_approvals(github, owner, repo, number, head_sha).await?;
+    if !a.blocking_by.is_empty() {
+        return Ok(true);
+    }
+    let base = pr["base"]["ref"].as_str().unwrap_or("");
+    for by in whose_approval_holds(github, owner, repo, base, head_sha, &a).await {
+        let wrote = writers.iter().any(|w| w.eq_ignore_ascii_case(&by));
+        if !wrote && can_write(&github_permission(github, owner, repo, &by).await) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// On an APPROVE verdict, ARM the async auto-merge gate (if the repo enabled it).
 /// The actual merge happens in `await_merge` only once BOTH keys are present
 /// (bot APPROVE + human approval) AND every CI check is green — it waits for
