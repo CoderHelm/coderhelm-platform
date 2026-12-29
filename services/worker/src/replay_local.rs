@@ -9190,7 +9190,7 @@ fn a_message_isnt_quoted_by_what_is_written_later() {
         let told = words::told(&r.state, TEAM, &r.run).await;
         let review: common::messages::ReviewMessage = serde_json::from_value(json!({
             "team_id": TEAM, "installation_id": 7, "repo_owner": "fernway",
-            "repo_name": "shop", "pr_number": 1, "head_sha": "abcdef1234"}))
+            "repo_name": "shop", "pr_number": 1, "head_sha": "abcdef1234", "label": ""}))
         .unwrap();
         let body = format!("One note. {SAID}");
         let body = (body.as_str(), "Plain.");
