@@ -1965,6 +1965,11 @@ async fn evaluate(
         }
         decision.lines.push((Mark::Waiting, line));
     }
+    // A comment holds a few lines and is cut after them
+    // (`common::comment_style`): what is still open comes first.
+    if decision.action == Action::WaitForPeople {
+        decision.lines.sort_by_key(|(m, _)| *m == Mark::Done);
+    }
     // What the gate waits on, for the run page: the first item not done.
     let detail = decision
         .lines
