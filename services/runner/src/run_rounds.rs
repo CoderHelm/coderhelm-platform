@@ -483,7 +483,6 @@ fn another_repositorys_work_stays_when_the_round_ends_early() {
 /// it is after a restart as well.
 #[test]
 fn a_round_whose_work_cant_be_committed_lands_nothing() {
-    use std::os::unix::fs::PermissionsExt;
     let w = World::new("round-not-saved");
     let is_final = |u: &Value| u["kind"] == "final";
     for (run, locked) in [("run_1", "checkout"), ("run_2", "payments")] {
@@ -494,22 +493,19 @@ fn a_round_whose_work_cant_be_committed_lands_nothing() {
         let (log, _) = crate::runlog::read_from(run, 0);
         let said = |l: &crate::runlog::Line| l.text.contains("couldn't be committed");
         assert!(log.iter().any(said), "{locked}: {log:?}");
-        let kept = std::fs::read_dir(crate::kept::dir()).unwrap().flatten();
-        let mut kept = kept.map(|e| e.path()).filter(|p| {
-            let name = p.file_name().unwrap().to_string_lossy().to_string();
-            name.contains(run) && name.contains(locked)
-        });
-        let copy = home::work_dir().join(run).join(locked);
-        let there = copy.join("change.txt").is_file();
-        assert!(there || kept.next().is_some(), "{locked}: it is gone");
+        let repo = if locked == "checkout" { REPO } else { PART };
+        let kept = kept_of(run, repo);
+        assert!(kept.is_some_and(|k| k.contains("+changed")), "{locked}");
     }
 
     *w.heard.own_refused.lock().unwrap() = Some(503);
     w.round("run_3", &w.main, "", json!({}), "");
     assert!(journal_path("run_3").exists(), "it is sent later");
-    let locked = home::work_dir().join("run_3/locked.txt");
-    std::fs::write(&locked, "x").unwrap();
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+    let copy = home::work_dir().join("run_3");
+    // The session's file is committed by now; this one isn't.
+    std::fs::write(copy.join("late.txt"), "late\n").unwrap();
+    let own = crate::copies::of(&copy).unwrap().own;
+    std::fs::write(own.join("index.lock"), "").unwrap();
     *w.heard.own_refused.lock().unwrap() = None;
     w.heard.posts.lock().unwrap().clear();
     let api = Api::signed_in(&w.server);
