@@ -421,9 +421,6 @@ pub async fn run(
     // What was written after the plan was made stands before the plan, in
     // every round of the run: a fix never takes it out again.
     let beside_plan = common::steer::beside_plan(&msg.answers);
-    if let Some(run_id) = run_id.filter(|_| !msg.answers.is_empty()) {
-        super::words::given(state, &msg.team_id, run_id, "cloud").await;
-    }
     let continuation_note = if let Some(note) = msg.ticket_update_note.as_deref() {
         note
     } else if msg.continuation > 0 || msg.retry_of_run {
@@ -1179,6 +1176,12 @@ pub async fn run(
                 }
             }
         }
+    }
+
+    // From here on a model codes: a step for the checks alone has no coder to
+    // read what was written.
+    if let Some(run_id) = run_id.filter(|_| !msg.answers.is_empty()) {
+        super::words::given(state, &msg.team_id, run_id, "cloud").await;
     }
 
     // A fix round's step: its check build starts now, on the branch as the
