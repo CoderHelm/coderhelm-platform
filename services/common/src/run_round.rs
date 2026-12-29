@@ -808,10 +808,12 @@ pub struct RetryUpdate {
 /// [`RETRY_RED_CI_REMOVES`] gone. `round`: the held round, which goes on
 /// first in place of its ending.
 pub fn retry_ci_fix(run_id: &str, now: &str, round: Option<&Round>) -> RetryUpdate {
-    let waiting = crate::run_ending::working(crate::run_ending::Working::AwaitingCi, run_id);
     let mut set = vec![
         ("status", s("awaiting_ci")),
-        ("status_run_id", waiting.sri_attr()),
+        (
+            "status_run_id",
+            crate::run_ending::working(crate::run_ending::Working::AwaitingCi, run_id).sri_attr(),
+        ),
         ("current_pass", s("awaiting_ci")),
         ("updated_at", s(now)),
         (RETRY_RED_CI_FIELD, s(now)),
