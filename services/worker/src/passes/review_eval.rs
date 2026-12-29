@@ -379,6 +379,7 @@ impl Sim {
             thread_root_id: None,
             mentioned: false,
             requested_by: String::new(),
+            by_person: false,
             check_head: String::new(),
             attempt: 0,
             wait_secs: 0,

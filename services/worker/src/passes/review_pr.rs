@@ -491,6 +491,11 @@ const RATING_FOOTER: &str =
 CoderHelm dashboard so the reviewer learns. Reply **@coderhelm re-review** to re-run against the \
 latest commit, or **@coderhelm <question>** to ask._";
 
+/// A review of CoderHelm's own pull request, and one finding of it, when nobody
+/// can say whether they quote what somebody wrote to the run.
+const PLAIN_REVIEW: &str = "CoderHelm reviewed this change. The run's page has the whole review.";
+const PLAIN_FINDING: &str = "CoderHelm found something here. The run's page says what.";
+
 /// The review's last line: rate it (one click on the PR's review page, where
 /// the rating reaches the reviewer's learning) or talk to it.
 pub(crate) fn rating_footer(app: &str, owner: &str, name: &str, pr: u64) -> String {
@@ -5633,6 +5638,17 @@ async fn run_once(
         d => d,
     };
     let should_comment = matches!(decision, super::review_verdict::Decision::Post { .. });
+    // A review is on GitHub: what people wrote to the run isn't in it.
+    let told = match &own_run {
+        Some(run_id) => super::words::told(state, &msg.team_id, run_id).await,
+        None => common::steer::Told::known(Vec::new(), ""),
+    };
+    let plain = format!("{PLAIN_REVIEW}{footer}");
+    let said = told.clean(&full_body, &plain);
+    let mut inline = postable.inline.clone();
+    for c in &mut inline {
+        c.body = told.clean(&c.body, PLAIN_FINDING);
+    }
     let mut posted_event: Option<&'static str> = None;
     // The posted review's link, for the session and the check.
     let mut review_url = String::new();
@@ -5647,8 +5663,8 @@ async fn run_once(
             &head_sha,
             event,
             dismiss_stale,
-            &full_body,
-            &postable.inline,
+            &said,
+            &inline,
             &final_verdict,
             review_judged.as_ref(),
         )
@@ -5672,7 +5688,8 @@ async fn run_once(
         // Nothing new to post for this commit (same verdict, CoderHelm's own
         // push): the earlier review must not keep standing with what it
         // said about the older commit. Its body becomes this review.
-        super::review_verdict::refresh_standing(&github, &msg, &head_sha, &full_body).await;
+        let body = (full_body.as_str(), plain.as_str());
+        super::review_verdict::refresh_standing(&github, &msg, &head_sha, body, &told).await;
     }
     // Resolve the earlier threads this head fixed, posted or not (after the
     // review is up when there is one, so the "N fixed" note is visible when
@@ -6463,6 +6480,7 @@ pub async fn review_for_run(
         thread_root_id: None,
         mentioned: false,
         requested_by: String::new(),
+        by_person: false,
         check_head: String::new(),
         attempt: 0,
         wait_secs: 0,
@@ -7165,6 +7183,16 @@ pub(crate) fn keeps_job_claim<E>(out: &Result<Outcome, E>) -> bool {
     )
 }
 
+/// What `msg` asks, for the run's later rounds too. An app's ask is its own
+/// round's alone.
+fn persons_ask(msg: &ReviewMessage, ask: &str) -> Vec<common::messages::Said> {
+    let said = msg.by_person.then(|| common::messages::Said {
+        on_pull: true,
+        ..common::messages::Said::comment(&msg.requested_by, ask)
+    });
+    said.into_iter().collect()
+}
+
 /// Hand a person's fix request on CoderHelm's own PR to the run's fix loop,
 /// addressed to them so the loop replies on the PR. False when there is no
 /// run or no queue (the caller answers the person itself).
@@ -7200,6 +7228,7 @@ async fn forward_ask_to_fix_loop(state: &WorkerState, msg: &ReviewMessage, ask: 
         "review_body": ask,
         "comments": [],
         "trigger_author": msg.requested_by,
+        "said": persons_ask(msg, ask),
     });
     match state
         .sqs
@@ -7545,8 +7574,9 @@ pub(crate) fn own_ticket_section(text: &str) -> String {
          raise a finding that asks for something these rule out: where the code follows the \
          ticket, a comment on it or the plan, that is the work asked for, not a defect. Where \
          they disagree with each other, the newest comment wins. When you think the ticket is \
-         wrong, say so in a note naming the words; it never holds the merge.\n",
-        common::truncate_str(text.trim(), 12_000)
+         wrong, say so in a note, which never holds the merge. {}\n",
+        common::truncate_str(text.trim(), 12_000),
+        common::steer::STAYS_HERE
     )
 }
 
@@ -9190,6 +9220,7 @@ mod superseded_tests {
             thread_root_id: None,
             mentioned: false,
             requested_by: String::new(),
+            by_person: false,
             check_head: String::new(),
             attempt: 0,
             wait_secs: 0,
@@ -9595,6 +9626,7 @@ mod failure_tests {
             thread_root_id: None,
             mentioned: false,
             requested_by: String::new(),
+            by_person: false,
             check_head: String::new(),
             attempt: 0,
             wait_secs: 0,

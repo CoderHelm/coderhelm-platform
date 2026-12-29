@@ -758,6 +758,7 @@ fn asked_in(threads: &[Value], reviews: &Value, talk: &[Value], c: &Care) -> Vec
             comment: OpenComment {
                 id,
                 by: who,
+                person: last["author"]["__typename"] == common::standing::PERSON,
                 path: t["path"].as_str().unwrap_or("").to_string(),
                 line: t["line"].as_u64().or(t["originalLine"].as_u64()),
                 body: body.to_string(),
@@ -957,6 +958,11 @@ fn feedback_for(
                 comment_id: Some(a.id),
                 node_id: None,
                 is_context: false,
+                at: String::new(),
+                author_type: match a.person {
+                    true => common::standing::PERSON.to_string(),
+                    false => String::new(),
+                },
             })
             .collect(),
         ..Default::default()
@@ -1311,6 +1317,7 @@ mod tests {
                 path: "src/price.ts".into(),
                 line: Some(4),
                 body: "Round".into(),
+                person: true,
                 ..Default::default()
             },
             OpenComment {
@@ -1323,6 +1330,7 @@ mod tests {
         let m = feedback_for("t", &care_of(), "fernway", "shop", &asks);
         assert_eq!(m.comments.len(), 1);
         assert_eq!(m.comments[0].comment_id, Some(1));
+        assert_eq!(m.comments[0].author_type, common::standing::PERSON);
         assert_eq!(
             (m.review_body.as_str(), m.trigger_author.as_str()),
             ("Show the date first", "bo")

@@ -475,6 +475,8 @@ pub struct OpenComment {
     pub id: u64,
     /// Who wrote it.
     pub by: String,
+    /// GitHub says that is a person's account.
+    pub person: bool,
     pub path: String,
     pub line: Option<u64>,
     pub body: String,

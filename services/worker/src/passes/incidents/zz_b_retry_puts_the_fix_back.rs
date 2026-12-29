@@ -44,8 +44,8 @@ use serde_json::{json, Value};
 
 use crate::models::{TicketMessage, TicketSource, TokenUsage};
 use crate::passes::local_run::plan_here::{after_round, Draft};
-use crate::replay_git::{Git, Pull, BASE};
-use crate::replay_local::{self, deep, good_plan, streamed, ANA, TEAM};
+use crate::replay_git::{Git, Pull};
+use crate::replay_local::{self, asks_for_tools, deep, good_plan, streamed, ANA, TEAM};
 use crate::WorkerState;
 
 pub(super) const REPO: &str = "/repos/fernway/shop";
@@ -134,7 +134,7 @@ fn commit_by(
 fn on_main(git: &mut Git, text: &str) -> String {
     let main = format!("{REPO}/git/refs/heads/main");
     let at = git.answer("GET", &main, b"").1["object"]["sha"].clone();
-    let at = at.as_str().unwrap_or(BASE).to_string();
+    let at = at.as_str().map_or(git.base.clone(), str::to_string);
     let sha = commit_by(git, "Devon Li", &at, "Hero", &[(HERO, text)]);
     git.answer("PATCH", &main, json!({"sha": sha}).to_string().as_bytes());
     sha
@@ -250,7 +250,7 @@ fn github(
         ("GET", ["pulls", "1", "files"]) => {
             let (status, mut c) = git.answer(method, path, sent);
             let head = git.head();
-            patches(git, &mut c, BASE, &head);
+            patches(git, &mut c, &git.base, &head);
             (status, c)
         }
         _ => git.answer(method, path, sent),
@@ -260,26 +260,6 @@ fn github(
 }
 
 // ── The model: it always wants the old value ───────────────────────────
-
-pub(super) fn asks_for_tools(calls: &[(&str, Value)]) -> String {
-    let mut events = vec![
-        json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"x",
-        "content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
-    ];
-    for (i, (name, input)) in calls.iter().enumerate() {
-        events.push(json!({"type":"content_block_start","index":i,
-            "content_block":{"type":"tool_use","id":format!("t{i}"),"name":name,"input":{}}}));
-        events.push(json!({"type":"content_block_delta","index":i,
-            "delta":{"type":"input_json_delta","partial_json":input.to_string()}}));
-        events.push(json!({"type":"content_block_stop","index":i}));
-    }
-    events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}));
-    events.push(json!({"type":"message_stop"}));
-    events
-        .iter()
-        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
-        .collect()
-}
 
 /// Whether a request is a coding model's.
 pub(super) fn writes_code(req: &Value) -> bool {
@@ -358,7 +338,7 @@ impl Shop {
         let mut git = Git::new();
         let start = match first {
             Some(text) => on_main(&mut git, &text),
-            None => BASE.to_string(),
+            None => git.base.clone(),
         };
         let built = commit(
             &mut git,
@@ -1445,7 +1425,8 @@ fn a_landing_picked_up_after_a_squash_moves_nothing() {
             let read = |p: &str| g.read(BRANCH, p).unwrap();
             let (h, s, f) = (read(HERO), read(SPEC), read(FOOTER));
             let files = [(HERO, h.as_str()), (SPEC, &s), (FOOTER, &f)];
-            commit_by(&mut g, "sam", BASE, "Restyle the hero", &files)
+            let base = g.base.clone();
+            commit_by(&mut g, "sam", &base, "Restyle the hero", &files)
         };
         r.somebody_moves_it_to(&squashed);
         land::run(&r.state, landing).await.unwrap();
@@ -1842,7 +1823,8 @@ fn a_branch_squashed_after_the_push_stays_as_it_is() {
             let read = |p: &str| g.read(BRANCH, p).unwrap();
             let (h, s, f) = (read(HERO), read(SPEC), read(FOOTER));
             let files = [(HERO, h.as_str()), (SPEC, &s), (FOOTER, &f)];
-            commit_by(&mut g, "sam", BASE, "Restyle the hero", &files)
+            let base = g.base.clone();
+            commit_by(&mut g, "sam", &base, "Restyle the hero", &files)
         };
         r.somebody_moves_it_to(&squashed);
         r.to_the_cloud(&landing).await;
@@ -1877,12 +1859,13 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         let git = r.github();
         let paths = [HERO.to_string()];
         const LEFT: &str = "src/left.ts";
+        let base = r.git.lock().unwrap().base.clone();
         let (work, own, alike) = {
             let mut g = r.git.lock().unwrap();
-            let work = commit(&mut g, BASE, "The work", &[(HERO, &hero(40))]);
+            let work = commit(&mut g, &base, "The work", &[(HERO, &hero(40))]);
             let mut earlier = |shade: String| {
                 let files = [(HERO, shade.as_str()), (LEFT, "export {};\n")];
-                commit(&mut g, BASE, "An earlier try", &files)
+                commit(&mut g, &base, "An earlier try", &files)
             };
             let (own, alike) = (earlier(hero(10)), earlier(hero(40)));
             (work, own, alike)
@@ -1964,7 +1947,7 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         // CoderHelm's own too, but not what the round was offered on.
         make("feature/c", &own);
         let on = ("fernway", "shop", "feature/c");
-        let e = put_on_branch(&git, on, &work, Earlier::UpTo(BASE), &paths).await;
+        let e = put_on_branch(&git, on, &work, Earlier::UpTo(&base), &paths).await;
         assert!(e.unwrap_err().contains("didn't expect"));
         assert_eq!((head("feature/c"), made_for_it()), (own, 0));
 
@@ -1980,13 +1963,13 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         let squash = {
             let mut g = r.git.lock().unwrap();
             let message = "Restyle\n\nCo-authored-by: Sam <sam@fernway.example>";
-            commit(&mut g, BASE, message, &[(HERO, &hero(20))])
+            commit(&mut g, &base, message, &[(HERO, &hero(20))])
         };
         make("feature/g", &squash);
-        let e = git.own_head("fernway", "shop", "feature/g", BASE).await;
+        let e = git.own_head("fernway", "shop", "feature/g", &base).await;
         assert!(e.unwrap_err().to_string().contains("didn't make"));
         make("feature/h", &work);
-        let own = git.own_head("fernway", "shop", "feature/h", BASE).await;
+        let own = git.own_head("fernway", "shop", "feature/h", &base).await;
         assert_eq!(own.unwrap(), work);
         // Nor is it started over, with no pull request to keep it: only what
         // is CoderHelm's own is.

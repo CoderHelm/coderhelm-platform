@@ -1591,6 +1591,117 @@ async fn an_older_run_is_found_by_its_ticket() {
     assert!(has(&found(&state, &tok, "SHOP-77").await));
 }
 
+/// `words`, written before the run started, are on the run and in its brief.
+/// `before`: another machine had the round with them.
+async fn written_to(state: &crate::AppState, run: &str, words: &str, before: bool) {
+    use common::steer::{Message, Route, Source};
+    let t = tables(state);
+    let mut m = Message::new(PRIYA, "Priya Raman", Source::Page, words, Route::Carried);
+    let key = common::local_runs::store::Tables::blob_key(TEAM, run, 1, "brief");
+    let mut brief: runner_api::run::Brief = t.blob(&key).await.unwrap().unwrap();
+    let mut told = Vec::new();
+    common::steer::give(&mut told, std::slice::from_ref(&m), false);
+    brief.answers = told
+        .into_iter()
+        .map(|a| runner_api::run::Answered {
+            question: a.question,
+            answer: a.answer,
+        })
+        .collect();
+    t.put_blob(&key, &brief).await.unwrap();
+    if before {
+        m.picked_at = "2026-12-27T14:00:00Z".into();
+        m.picked_by = "local:other".into();
+    }
+    let kept = serde_json::to_string(&[m]).unwrap();
+    let sets = [(common::steer::FIELD, text(&kept))];
+    t.set_run(TEAM, run, &sets).await.unwrap();
+}
+
+/// A round starts again on a machine, from the work it sent before or without
+/// it: what was written to the run is there both times, and so is that an
+/// earlier round had it.
+#[tokio::test]
+async fn a_message_goes_along_with_and_without_the_sent_work() {
+    for again in [false, true] {
+        let run = format!("RUNV{}", u8::from(again));
+        let (f, state) = setup().await;
+        let (tok, _) = interrupted(&f, &state, &run).await;
+        let words = "Use the Total component";
+        written_to(&state, &run, words, true).await;
+        let t = tables(&state);
+        let mut w = t.work(TEAM, PRIYA, &run).await.unwrap().unwrap();
+        w.begin_again = again;
+        t.put_work(&w).await.unwrap();
+        let (_, v) = poll(&state, &tok, goes_on()).await;
+        let offer_id = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+        let claim = super::runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path(run.clone()),
+            Json(ClaimRequest { offer_id }),
+        );
+        let (code, c) = read(claim.await).await;
+        assert_eq!(code, StatusCode::OK, "{c}");
+        assert_eq!(c["sent"].is_object(), !again, "{c}");
+        let told = &c["brief"]["answers"][0];
+        assert_eq!(told["answer"], words, "{c}");
+        let said = told["question"].as_str().unwrap();
+        assert!(said.contains("An earlier round was given it too"), "{said}");
+        let runs = &state.config.runs_table_name;
+        let kept = common::steer::read(&state.dynamo, runs, TEAM, &run).await;
+        let kept = kept.unwrap().unwrap();
+        assert!(kept.len() == 1 && kept[0].unread(), "{kept:?}");
+    }
+}
+
+/// What a person wrote before the run started is in the machine's brief: the
+/// claim notes that this machine has it, a brief taken once more says so,
+/// and no beat gives it a second time.
+#[tokio::test]
+async fn a_claim_notes_what_was_written_before_the_run() {
+    for before in [false, true] {
+        let (f, state) = setup().await;
+        let (tok, _, device) = enrol(&state, "Priya's MacBook").await;
+        seed_run(&f, &state, "RUNW1", "SHOP-503").await;
+        f.store.put(
+            "main",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("META")),
+                ("github_install_id", json!(7)),
+            ],
+        );
+        let words = "Use the Total component";
+        written_to(&state, "RUNW1", words, before).await;
+
+        let (_, v) = poll(&state, &tok, beat()).await;
+        let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+        let claim = super::runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUNW1".into()),
+            Json(ClaimRequest { offer_id: offer }),
+        );
+        let (code, c) = read(claim.await).await;
+        assert_eq!(code, StatusCode::OK, "{c}");
+        let told = &c["brief"]["answers"][0];
+        assert_eq!(told["answer"], words, "{c}");
+        let said = told["question"].as_str().unwrap();
+        assert_eq!(said.contains("An earlier round was given it too"), before);
+        let runs = &state.config.runs_table_name;
+        let kept = common::steer::read(&state.dynamo, runs, TEAM, "RUNW1").await;
+        let kept = kept.unwrap().unwrap();
+        let by = match before {
+            true => "local:other".to_string(),
+            false => format!("local:{device}"),
+        };
+        assert_eq!(kept[0].picked_by, by);
+        assert!(!kept[0].waiting() && kept[0].open());
+        assert!(kept[0].unread(), "taking the round is no work yet");
+    }
+}
+
 /// `coderhelm show` has what a run asked and `coderhelm answer` answers it
 /// as the machine's person, for a run in the cloud and one on a machine:
 /// the page's own path, once.

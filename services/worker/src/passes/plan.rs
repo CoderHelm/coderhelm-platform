@@ -470,6 +470,8 @@ pub async fn run(
         planner_pick.budget_tokens,
     );
     let system = format!("{system}{}", planner_pick.block(_planner_budget.is_some()));
+    // Later texts are made from the plan, and its files may go on the branch.
+    let system = format!("{system}\n\n{}", common::steer::STAYS_HERE);
 
     let complexity_guidance = match triage.complexity.as_str() {
         "simple" => {

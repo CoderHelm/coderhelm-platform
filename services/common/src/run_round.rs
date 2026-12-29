@@ -271,6 +271,11 @@ pub struct Round {
     pub checkpoint: String,
     /// What the last step changed, for the round's one status line.
     pub last_progress: String,
+    /// The requests on the run (`crate::steer`) the round is to answer: a round
+    /// that takes its work up answers them too.
+    pub asked: Vec<String>,
+    /// The review comments its last coder had. `None` when it isn't known.
+    pub comments: Option<Vec<String>>,
 }
 
 /// The branch a round on `pr_branch` keeps its checkpoints on: a branch of
@@ -320,6 +325,16 @@ fn get_n(m: &HashMap<String, AttributeValue>, k: &str) -> u32 {
         .unwrap_or(0)
 }
 
+fn list_of(l: &[String]) -> AttributeValue {
+    AttributeValue::L(l.iter().map(|v| s(v)).collect())
+}
+
+fn get_list(m: &HashMap<String, AttributeValue>, k: &str) -> Vec<String> {
+    let list = m.get(k).and_then(|v| v.as_l().ok());
+    let texts = list.into_iter().flatten().filter_map(|v| v.as_s().ok());
+    texts.cloned().collect()
+}
+
 /// A round's instructions as the record keeps them (at most
 /// [`MAX_FEEDBACK_CHARS`]).
 pub fn cut_feedback(text: &str) -> String {
@@ -360,6 +375,8 @@ impl Round {
             ci_only: String::new(),
             checkpoint: String::new(),
             last_progress: String::new(),
+            asked: Vec::new(),
+            comments: None,
         }
     }
 
@@ -421,7 +438,7 @@ impl Round {
     }
 
     pub fn to_attr(&self) -> AttributeValue {
-        AttributeValue::M(HashMap::from([
+        let mut m = HashMap::from([
             ("kind".to_string(), s(self.kind.as_str())),
             ("number".to_string(), n(self.number)),
             ("attempt".to_string(), n(self.attempt)),
@@ -449,7 +466,12 @@ impl Round {
                 "last_progress".to_string(),
                 s(&cut(&self.last_progress, 300)),
             ),
-        ]))
+            ("asked".to_string(), list_of(&self.asked)),
+        ]);
+        if let Some(ids) = &self.comments {
+            m.insert("comments".to_string(), list_of(ids));
+        }
+        AttributeValue::M(m)
     }
 
     pub fn from_attr(v: &AttributeValue) -> Option<Round> {
@@ -477,14 +499,12 @@ impl Round {
             last_head: get_s(m, "last_head"),
             idle: get_n(m, "idle"),
             failing: get_s(m, "failing"),
-            open: m
-                .get("open")
-                .and_then(|v| v.as_l().ok())
-                .map(|l| l.iter().filter_map(|f| f.as_s().ok().cloned()).collect())
-                .unwrap_or_default(),
+            open: get_list(m, "open"),
             ci_only: get_s(m, "ci_only"),
             checkpoint: get_s(m, "checkpoint"),
             last_progress: get_s(m, "last_progress"),
+            asked: get_list(m, "asked"),
+            comments: m.contains_key("comments").then(|| get_list(m, "comments")),
         })
     }
 
@@ -526,6 +546,8 @@ pub struct Incomplete {
     /// The round finished its work but CoderHelm's checks held it from
     /// landing; the work waits on `wip_branch`, whole.
     pub held: bool,
+    /// The requests the round was to answer ([`Round::asked`]).
+    pub asked: Vec<String>,
 }
 
 impl Incomplete {
@@ -543,6 +565,7 @@ impl Incomplete {
             wip_branch: round.wip_branch.clone(),
             base_sha: round.base_sha.clone(),
             held: false,
+            asked: round.asked.clone(),
         }
     }
 
@@ -594,6 +617,7 @@ impl Incomplete {
             ("wip_branch".to_string(), s(&self.wip_branch)),
             ("base_sha".to_string(), s(&self.base_sha)),
             ("held".to_string(), AttributeValue::Bool(self.held)),
+            ("asked".to_string(), list_of(&self.asked)),
         ]))
     }
 
@@ -635,6 +659,7 @@ impl Incomplete {
                 .and_then(|v| v.as_bool().ok())
                 .copied()
                 .unwrap_or(false),
+            asked: get_list(m, "asked"),
         })
     }
 
@@ -652,6 +677,7 @@ impl Incomplete {
             now,
         );
         r.wip_branch = self.wip_branch.clone();
+        r.asked = self.asked.clone();
         Some(r.parked(false))
     }
 
@@ -1093,6 +1119,26 @@ mod tests {
         assert!(may_resume_kept("completed", 7, &left));
         let resumed = kept.resume_round(now).expect("a round");
         assert_eq!(resumed.wip_branch, "coderhelm-wip/feat/cart");
+    }
+
+    /// Whoever takes up a round's work answers what the round was asked.
+    #[test]
+    fn a_round_keeps_which_requests_it_answers() {
+        let mut round = Round::start(Kind::Feedback, 1, "abc", "Say it shorter.", false, now());
+        round.wip_branch = wip_branch("feat/cart");
+        round.asked = vec!["review-comment-31".into(), "said-t-0".into()];
+        let back = Round::from_attr(&round.parked(true).to_attr()).unwrap();
+        assert_eq!(back.asked, round.asked);
+        assert_eq!(back.comments, None);
+        round.comments = Some(Vec::new());
+        let back = Round::from_attr(&round.to_attr()).unwrap();
+        assert_eq!(back.comments, round.comments);
+        let left = Incomplete::of(&back, "out of time", "t");
+        let left = Incomplete::from_attr(&left.to_attr()).unwrap();
+        assert_eq!(left.asked, round.asked);
+        assert_eq!(left.resume_round(now()).unwrap().asked, round.asked);
+        let work = crate::held_work::Outstanding::from_incomplete(&left).unwrap();
+        assert_eq!(work.asked, round.asked);
     }
 
     use super::*;

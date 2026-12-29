@@ -5566,6 +5566,19 @@ async fn fix_context(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
+    let mut answers = super::ticket_comments::know_decisions(
+        state,
+        msg.installation_id,
+        &msg.team_id,
+        t.ticket_id,
+        &format!("{}/{}", t.owner, t.repo),
+        "",
+        &[],
+    )
+    .await;
+    let asked = super::words::asked_since(state, &msg.team_id, &msg.run_id).await;
+    common::steer::give_round(&mut answers, &asked);
+
     // Build a minimal TicketMessage for the implement/review passes
     let ticket_msg = TicketMessage {
         github_wait: Default::default(),
@@ -5603,18 +5616,11 @@ async fn fix_context(
         ),
         coder_learning: String::new(),
         person_direction: None,
+        words: Vec::new(),
         // What people answered on the ticket: every fix and review round
         // builds with it, and the description never lists it as pending.
-        answers: super::ticket_comments::know_decisions(
-            state,
-            msg.installation_id,
-            &msg.team_id,
-            t.ticket_id,
-            &format!("{}/{}", t.owner, t.repo),
-            "",
-            &[],
-        )
-        .await,
+        // With what was asked for since the plan was made.
+        answers,
         related: Vec::new(),
         new_run_id: None,
         assignee_id: None,
@@ -6580,12 +6586,14 @@ async fn run_fix_round(
                     // The files outside the plan's the round edited, with
                     // why, are on the pull request.
                     if files > 0 {
+                        let told = super::words::told(state, &msg.team_id, &msg.run_id).await;
                         super::habits_check::record_outside(
                             &ctx.github,
                             pr.owner,
                             pr.repo,
                             pr.number,
                             &outside_plan,
+                            &told,
                         )
                         .await;
                     }

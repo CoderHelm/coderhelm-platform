@@ -25,14 +25,12 @@ use common::run_round::{self, Incomplete, Kind, Round};
 use common::whose_failure::StepRun;
 use serde_json::{json, Value};
 
-use super::zz_b_retry_puts_the_fix_back::{
-    asks_for_tools, commit, writes_code, Shop, Step, BRANCH, REPO,
-};
+use super::zz_b_retry_puts_the_fix_back::{commit, writes_code, Shop, Step, BRANCH, REPO};
 use crate::passes::checks::{CheckKind, SUMMARY};
 use crate::passes::held_fix::{to_record, HeldFix, Waiting};
 use crate::passes::proof::{SandboxRecord, StepSeen};
-use crate::replay_git::{Git, Pull, BASE};
-use crate::replay_local::{deep, streamed};
+use crate::replay_git::{Git, Pull};
+use crate::replay_local::{asks_for_tools, deep, streamed};
 
 const CART: &str = "src/cart/summary.ts";
 const OLD: &str = "export const summary = (c: Cart) => c.lines.map((l) => l.id);\n";
@@ -83,9 +81,10 @@ async fn shop_with(held: bool, red: Arc<AtomicBool>) -> Shop {
     aws.store
         .run_builds(move |cmd| printed(cmd, red.load(Ordering::SeqCst)));
     let mut git = Git::new();
+    let base = git.base.clone();
     let main = commit(
         &mut git,
-        BASE,
+        &base,
         "Lint",
         &[(".github/workflows/lint.yml", LINT)],
     );
@@ -656,6 +655,32 @@ fn a_second_run_that_gave_nothing_hides_no_red() {
     };
     let said = old.held_before("abc", &broke);
     assert_eq!(said.as_deref(), Some("`npm test` failed on it"));
+}
+
+/// A person changed a file of the held fix meanwhile: that is a clash, and
+/// what they wrote stays.
+#[test]
+fn retry_writes_over_nobody() {
+    const THEIRS: &str = "export const summary = (c: Cart) => c.lines.length;\n";
+    deep(|| async {
+        let red = Arc::new(AtomicBool::new(false));
+        let mut r = shop_with(false, red.clone()).await;
+        writes_it_once(&r, &red, false);
+        looks(&mut r).await;
+        not_on_the_pull_request(&r);
+        {
+            let mut git = r.git.lock().unwrap();
+            let head = git.head();
+            let theirs = commit(&mut git, &head, "Count the lines", &[(CART, THEIRS)]);
+            let to = json!({ "sha": theirs }).to_string();
+            let at = format!("{REPO}/git/refs/heads/{BRANCH}");
+            git.answer("PATCH", &at, to.as_bytes());
+        }
+        red.store(false, Ordering::SeqCst);
+        retry(&mut r).await;
+        let on = r.git.lock().unwrap().read(BRANCH, CART);
+        assert_eq!(on.as_deref(), Some(THEIRS), "{}", r.story());
+    });
 }
 
 /// The same with a run an earlier version ended: its record says why the fix

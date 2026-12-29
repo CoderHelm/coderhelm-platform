@@ -3747,6 +3747,8 @@ pub(crate) async fn retry_message_as(
         attempt: None,
         voyage_item: common::voyage_run::voyage_item_of(item),
         origin: common::start_work::origin_of(item),
+        // What people wrote to it that no pull request has yet.
+        words: common::steer::left_over(item),
         ..Default::default()
     };
     // The run routes as the one it follows did: its assignee, an unsettled

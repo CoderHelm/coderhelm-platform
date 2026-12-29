@@ -5275,10 +5275,31 @@
             ],
             "type": "string"
           },
+          "by_bot": {
+            "description": "An app wrote it, not a person: its own round reads it, and no other.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
           "by_name": {
             "description": "The name people read.",
             "examples": [
               "Dana Ortiz"
+            ],
+            "type": "string"
+          },
+          "coded": {
+            "description": "A coder finished its work with it, and that work was taken. A round\nthat only got it says nothing here.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "done_at": {
+            "description": "When the work done with it was in a pull request (RFC 3339).",
+            "examples": [
+              "2026-12-18T15:40:00Z"
             ],
             "type": "string"
           },
@@ -5288,6 +5309,25 @@
               ""
             ],
             "type": "string"
+          },
+          "given_before": {
+            "description": "An earlier run's coder had it, and that work never became a pull\nrequest.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "had_in": {
+            "description": "The repositories of a plan across several whose coder had it.",
+            "examples": [
+              [
+                "fernway/shop"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "id": {
             "description": "Unique within the run, in time order (a ULID).",
@@ -5310,6 +5350,13 @@
             ],
             "type": "string"
           },
+          "planned": {
+            "description": "The run's plan was made with it.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
           "reply": {
             "description": "The agent's first words after it read the message.",
             "examples": [
@@ -5318,14 +5365,14 @@
             "type": "string"
           },
           "route": {
-            "description": "`live`, `fix_round`, `retry` or `pr_round` ([`Route`]).",
+            "description": "`live`, `fix_round`, `retry`, `pr_round` or `carried` ([`Route`]).",
             "examples": [
               "live"
             ],
             "type": "string"
           },
           "source": {
-            "description": "`page`, `cli`, `mcp`, `api` or `pr_comment`.",
+            "description": "`page`, `cli`, `mcp`, `api`, `pr_comment`, `pr_review`, `ticket` or\n`voyage`.",
             "examples": [
               "page"
             ],

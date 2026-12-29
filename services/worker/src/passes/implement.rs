@@ -419,7 +419,11 @@ pub async fn run(
     // holds work, and the agent must change it to match the new ticket.
     // What people answered on the ticket is settled for every round, the
     // build and each fix: never built against, never asked again.
-    let answers_note = common::run_questions::answers_note(&msg.answers);
+    let others = common::steer::other_answers(&msg.answers);
+    let answers_note = common::run_questions::answers_note(&others);
+    // What was written after the plan was made stands before the plan, in
+    // every round of the run: a fix never takes it out again.
+    let beside_plan = common::steer::beside_plan(&msg.answers);
     let continuation_note = if let Some(note) = msg.ticket_update_note.as_deref() {
         note
     } else if msg.continuation > 0 || msg.retry_of_run {
@@ -477,7 +481,7 @@ pub async fn run(
         simple: complexity == "simple",
         number: msg.issue_number,
         title: &msg.title,
-        design: design_note,
+        design: &format!("{design_note}{beside_plan}"),
         continuation: continuation_note,
         openspec: &openspec_block,
         files_hint: &files_hint,
@@ -1092,7 +1096,11 @@ pub async fn run(
                 provider.scope.ctx(common::agent_policy::Agent::Coder),
                 deadline,
             )),
-            commits: (conventions, tokens),
+            commits: super::words::CommitWords {
+                conventions,
+                tokens,
+                told: common::steer::Told::known(common::steer::told_in(&msg.answers), &msg.title),
+            },
         },
         mcp_plugins: &loaded_mcp_plugins,
         lambda: &state.lambda,
@@ -1257,6 +1265,12 @@ pub async fn run(
                 }
             }
         }
+    }
+
+    // From here on a model codes: a step for the checks alone has no coder to
+    // read what was written.
+    if let Some(run_id) = run_id.filter(|_| !msg.answers.is_empty()) {
+        super::words::given(state, &msg.team_id, run_id, "cloud").await;
     }
 
     // A fix round's step: its check build starts now, on the branch as the
@@ -1860,8 +1874,10 @@ pub(crate) fn coder_system(
     format!(
         "You are the implementation engineer for the {owner}/{repo} repository. \
          {stance}Implement every task from the checklist and see it through: the change \
-         written, checked and working. Follow existing code patterns exactly.{repo_context}{team}{tests_block}",
+         written, checked and working. Follow existing code patterns exactly. \
+         {own_words}{repo_context}{team}{tests_block}",
         stance = super::ownership::coder_stance(),
+        own_words = common::steer::STAYS_HERE,
         team = super::team_instructions_block(team_instructions),
     )
 }
@@ -2607,12 +2623,8 @@ struct WriteToolExecutor<'a> {
     /// Agent permissions for the sandbox: each command run_checks and
     /// run_codegen would run is asked of the gate first.
     policy: Option<common::agent_policy::Gate>,
-    /// The team's git conventions and this ticket's tokens: every commit
-    /// message follows the team's commit template.
-    commits: (
-        common::git_conventions::GitConventions,
-        common::git_conventions::Tokens,
-    ),
+    /// How its commit messages read.
+    commits: super::words::CommitWords,
 }
 
 /// How many times the generated-file guard rejects edits to the SAME path
@@ -2762,10 +2774,8 @@ fn tool_write_paths(input: &serde_json::Value) -> Vec<String> {
 }
 
 impl<'a> WriteToolExecutor<'a> {
-    /// The commit message for the agent's own `message`, in the team's
-    /// commit template when it set one.
     fn commit_message(&self, message: &str) -> String {
-        self.commits.0.commit_message(&self.commits.1, message)
+        self.commits.message(message)
     }
 
     async fn execute_tool(
@@ -6120,6 +6130,8 @@ mod task_prompt_tests {
         assert!(with.find("## Repository Instructions") < with.find("## Your team's instructions"));
         let without = coder_system("acme", "web", "", "  \n", "");
         assert!(!without.contains("team's instructions"));
+        // What people write to a run stays inside CoderHelm, for every coder.
+        assert!(without.contains(common::steer::STAYS_HERE));
         // Every coder owns the outcome, with the human-only list as its only stop.
         assert!(without.contains(&super::super::ownership::coder_stance()));
     }
