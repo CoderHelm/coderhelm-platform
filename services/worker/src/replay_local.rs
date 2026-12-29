@@ -1693,9 +1693,11 @@ fn a_conflict_with_the_base_is_settled_on_the_machine() {
             "nothing is pushed before the machine settles it"
         );
 
+        r.a_machine_began(2, RoundKind::Conflict).await;
         r.machine_settles(2, BOTH)
             .await
             .unwrap_or_else(|e| panic!("{e}\n{}", r.whole_story()));
+        assert_eq!(r.rounds()[0].state, "done", "{}", r.whole_story());
         {
             let g = r.git.lock().unwrap();
             let branch = g.pull.as_ref().unwrap().branch.clone();
@@ -2068,9 +2070,11 @@ fn a_commit_in_one_of_two_repositories_stays() {
 fn a_ticket_across_two_repositories_is_checked_on_the_machine_in_each() {
     deep(|| async {
         let (mut r, landing) = two_repositories_done().await;
+        r.a_machine_began(1, RoundKind::Initial).await;
         crate::passes::local_run::land::run(&r.state, landing)
             .await
             .unwrap();
+        assert_eq!(r.rounds()[0].state, "done", "{}", r.whole_story());
         r.go_on().await;
         let story = r.whole_story();
         {
@@ -8542,6 +8546,14 @@ impl Replay {
     fn rounds(&self) -> Vec<common::local_runs::api::machines::RoundView> {
         serde_json::from_str(self.row()["local_rounds"].as_str().unwrap_or("[]")).unwrap()
     }
+
+    /// As the gateway's claim writes it.
+    async fn a_machine_began(&self, round: u32, kind: RoundKind) {
+        let t = self.tables();
+        let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
+        let began = common::local_runs::rounds::began(&rec, round, kind, 100);
+        t.set_run(TEAM, &self.run, &[began]).await.unwrap();
+    }
 }
 
 /// A round that moves to the cloud is the cloud's in the run's list from
@@ -8554,10 +8566,7 @@ fn the_runs_rounds_say_who_has_each() {
         for lands in [false, true] {
             let mut r = Replay::new().await;
             r.reach_the_code().await;
-            // As the gateway's claim writes it.
-            let rec = r.tables().run_local(TEAM, &r.run).await.unwrap().unwrap();
-            let began = common::local_runs::rounds::began(&rec, 1, RoundKind::Initial, 100);
-            r.tables().set_run(TEAM, &r.run, &[began]).await.unwrap();
+            r.a_machine_began(1, RoundKind::Initial).await;
             if lands {
                 r.machine_sends(1, NOTED, Some(all_passed())).await;
             } else {

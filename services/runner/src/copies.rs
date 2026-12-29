@@ -517,13 +517,22 @@ pub fn beside(worktree: &Path) -> Result<Vec<String>, GitError> {
     let base = if c.base.is_empty() { "HEAD" } else { &c.base };
     let at = list(worktree, &["ls-tree", "-r", "-z", base])?;
     for (file, says) in &c.links {
-        let Some(sub) = file.parent().filter(|_| link(file).as_ref() == Some(says)) else {
+        let Some(sub) = file.parent() else {
             continue;
         };
         let Ok(rel) = sub.strip_prefix(worktree) else {
             continue;
         };
         let rel = rel.to_string_lossy().to_string();
+        if link(file).as_ref() != Some(says) {
+            // It says something else now, so what changed in there can't be
+            // told. A folder that went, or is empty, has nothing to keep.
+            let real = std::fs::symlink_metadata(sub).is_ok_and(|m| m.is_dir());
+            if real && std::fs::read_dir(sub).map_or(true, |mut d| d.next().is_some()) {
+                out.push(rel);
+            }
+            continue;
+        }
         let Some(own) = says.trim().strip_prefix("gitdir: ") else {
             continue;
         };
@@ -961,6 +970,46 @@ mod tests {
         std::fs::write(wt.join("ui/.git"), "gitdir: ../g\n").unwrap();
         drop_nested(&wt);
         assert!(wt.join("lib/.git").is_file() && !wt.join("ui/.git").exists());
+    }
+
+    /// No commit of the copy has what the run did in a submodule: files that
+    /// changed, a commit of its own, or anything once its `.git` says
+    /// something else.
+    #[test]
+    fn work_in_a_submodule_is_beside_the_change() {
+        let (_h, _clone, wt, _) = copy("copies-sub-work");
+        let modules = of(&wt).unwrap().own.join("modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        for name in ["lib", "own", "tool"] {
+            let made = home::root().join("elsewhere").join(name);
+            repo(&made);
+            let head = git::out(&made, &["rev-parse", "HEAD"]).unwrap();
+            std::fs::rename(made.join(".git"), modules.join(name)).unwrap();
+            std::fs::rename(&made, wt.join(name)).unwrap();
+            let says = format!("gitdir: {}\n", modules.join(name).display());
+            std::fs::write(wt.join(name).join(".git"), says).unwrap();
+            let entry = format!("160000,{},{name}", head.trim());
+            git::out(&wt, &["update-index", "--add", "--cacheinfo", &entry]).unwrap();
+        }
+        git::out(&wt, &["commit", "-q", "-m", "with submodules"]).unwrap();
+        let base = git::out(&wt, &["rev-parse", "HEAD"]).unwrap();
+        remember(&wt, base.trim()).unwrap();
+        note_submodules(&wt);
+        assert_eq!(beside(&wt).unwrap(), Vec::<String>::new());
+
+        std::fs::write(wt.join("lib/a.txt"), "changed\n").unwrap();
+        assert_eq!(beside(&wt).unwrap(), ["lib"]);
+        let mut c = git::committing(&wt);
+        c.env("GIT_DIR", modules.join("own"))
+            .env_remove("GIT_COMMON_DIR")
+            .env("GIT_WORK_TREE", wt.join("own"))
+            .args(["commit", "-q", "--allow-empty", "-m", "of its own"]);
+        git::run(c).unwrap();
+        assert_eq!(beside(&wt).unwrap(), ["lib", "own"]);
+        std::fs::write(wt.join("tool/.git"), "gitdir: ../g\n").unwrap();
+        assert_eq!(beside(&wt).unwrap(), ["lib", "own", "tool"]);
+        std::fs::remove_dir_all(wt.join("tool")).unwrap();
+        assert_eq!(beside(&wt).unwrap(), ["lib", "own"]);
     }
 
     #[test]

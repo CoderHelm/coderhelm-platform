@@ -2091,11 +2091,25 @@ pub fn owner_clone(worktree: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_copy_nobody_wants_goes_after_its_work_is_kept() {
+        sweeps_while_a_round("does nothing");
+    }
+
+    #[test]
+    fn a_copy_made_while_the_sweep_waits_stays() {
+        sweeps_while_a_round("makes its copy");
+    }
+
+    #[test]
+    fn a_copy_a_round_works_in_since_the_sweep_waits_stays() {
+        sweeps_while_a_round("works");
+    }
+
     /// The sweep keeps an old copy's work first, and waits for its clone. A
     /// round that begins meanwhile has its copy under the same name: that one
     /// stays, whether the round's work has begun or not.
-    #[test]
-    fn a_copy_made_while_the_sweep_waits_stays() {
+    fn sweeps_while_a_round(next: &str) {
         let sh = |at: &Path, args: &[&str]| {
             let (name, email) = ("user.name=t", "user.email=t@t.test");
             let mut c = git::cmd(Some(at));
@@ -2104,57 +2118,54 @@ mod tests {
             assert!(o.status.success(), "{args:?}: {o:?}");
             String::from_utf8_lossy(&o.stdout).trim().to_string()
         };
-        // What the next round does meanwhile.
-        for next in ["nothing", "makes its copy", "works"] {
-            let _h = home::testenv::home("sweep-twice");
-            home::ensure().unwrap();
-            let clone = home::clone_dir("fernway/shop");
-            std::fs::create_dir_all(&clone).unwrap();
-            sh(&clone, &["init", "-q", "-b", "main"]);
-            std::fs::write(clone.join("cart.ts"), "one\n").unwrap();
-            sh(&clone, &["add", "-A"]);
-            sh(&clone, &["commit", "-qm", "base"]);
-            let base = sh(&clone, &["rev-parse", "HEAD"]);
-            let copy = home::work_dir().join("r1");
-            git::add_worktree(&clone, &copy, "coderhelm/r1", &base).unwrap();
-            let work = [("fernway/shop", copy.as_path(), base.as_str())];
-            assert!(crate::kept::begins("r1", "FERN-12", &work));
-            std::fs::write(copy.join("cart.ts"), "two\n").unwrap();
-            let days_ago = std::time::SystemTime::now() - Duration::from_secs(9 * 86_400);
-            let folder = std::fs::File::open(&copy).unwrap();
-            folder.set_modified(days_ago).unwrap();
+        let _h = home::testenv::home("sweep-twice");
+        home::ensure().unwrap();
+        let clone = home::clone_dir("fernway/shop");
+        std::fs::create_dir_all(&clone).unwrap();
+        sh(&clone, &["init", "-q", "-b", "main"]);
+        std::fs::write(clone.join("cart.ts"), "one\n").unwrap();
+        sh(&clone, &["add", "-A"]);
+        sh(&clone, &["commit", "-qm", "base"]);
+        let base = sh(&clone, &["rev-parse", "HEAD"]);
+        let copy = home::work_dir().join("r1");
+        git::add_worktree(&clone, &copy, "coderhelm/r1", &base).unwrap();
+        let work = [("fernway/shop", copy.as_path(), base.as_str())];
+        assert!(crate::kept::begins("r1", "FERN-12", &work));
+        std::fs::write(copy.join("cart.ts"), "two\n").unwrap();
+        let days_ago = std::time::SystemTime::now() - Duration::from_secs(9 * 86_400);
+        let folder = std::fs::File::open(&copy).unwrap();
+        folder.set_modified(days_ago).unwrap();
 
-            let clone = owner_clone(&copy).unwrap();
-            let turn = CloneLock::take(&clone, Duration::from_secs(1)).unwrap();
-            let went = std::thread::scope(|s| {
-                let sweep = s.spawn(|| sweep_copies(&[]));
-                let from = Instant::now();
-                let kept = || crate::kept::newest("r1", "FERN-12", "fernway/shop");
-                while kept().is_none() {
-                    assert!(from.elapsed() < Duration::from_secs(40), "{next}: not kept");
-                    std::thread::sleep(Duration::from_millis(50));
+        let clone = owner_clone(&copy).unwrap();
+        let turn = CloneLock::take(&clone, Duration::from_secs(1)).unwrap();
+        let went = std::thread::scope(|s| {
+            let sweep = s.spawn(|| sweep_copies(&[]));
+            let from = Instant::now();
+            let kept = || crate::kept::newest("r1", "FERN-12", "fernway/shop");
+            while kept().is_none() {
+                assert!(from.elapsed() < Duration::from_secs(40), "{next}: not kept");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            match next {
+                "makes its copy" => {
+                    git::add_worktree(&clone, &copy, "coderhelm/r1", &base).unwrap();
+                    std::fs::write(copy.join("new.ts"), "new\n").unwrap();
                 }
-                match next {
-                    "makes its copy" => {
-                        git::add_worktree(&clone, &copy, "coderhelm/r1", &base).unwrap();
-                        std::fs::write(copy.join("new.ts"), "new\n").unwrap();
-                    }
-                    "works" => {
-                        let journal = crate::run::journal_path("r1");
-                        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
-                        std::fs::write(journal, "{}").unwrap();
-                    }
-                    _ => {}
+                "works" => {
+                    let journal = crate::run::journal_path("r1");
+                    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+                    std::fs::write(journal, "{}").unwrap();
                 }
-                drop(turn);
-                sweep.join().unwrap()
-            });
-            let stays = next != "nothing";
-            assert_eq!(went, u32::from(!stays), "{next}");
-            assert_eq!(copy.join("cart.ts").exists(), stays, "{next}");
-            assert_eq!(copy.join("new.ts").exists(), next == "makes its copy");
-            assert_eq!(crate::copies::of(&copy).is_some(), stays, "{next}");
-        }
+                _ => {}
+            }
+            drop(turn);
+            sweep.join().unwrap()
+        });
+        let stays = next != "does nothing";
+        assert_eq!(went, u32::from(!stays), "{next}");
+        assert_eq!(copy.join("cart.ts").exists(), stays, "{next}");
+        assert_eq!(copy.join("new.ts").exists(), next == "makes its copy");
+        assert_eq!(crate::copies::of(&copy).is_some(), stays, "{next}");
     }
 
     #[test]
