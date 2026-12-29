@@ -4047,8 +4047,8 @@ async fn run_passes(
     let mut ps = plan_resume.clone().unwrap_or_else(|| {
         steps::PlanState::new(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
     });
-    if ps.started_ms == 0 && !resumed_plan {
-        ps.started_ms = chrono::Utc::now().timestamp_millis();
+    if !resumed_plan {
+        ps.plans_from(chrono::Utc::now().timestamp_millis());
     }
     if !plan_final {
         steps::save_plan(state, &msg.team_id, run_id, &ps).await;
@@ -5177,10 +5177,6 @@ async fn run_passes(
                     common::public_urls::app_url(&state.config.stage),
                 );
                 add_progress_note(state, &msg.team_id, run_id, &note).await;
-                if ps.started_ms > 0 {
-                    ps.reads_settled = true;
-                    steps::save_plan(state, &msg.team_id, run_id, &ps).await;
-                }
             }
         }
     }
@@ -5335,6 +5331,13 @@ async fn run_passes(
 
         close_memory(state, agent_memory.take()).await;
         return Ok(());
+    }
+    // The plan goes on, also when nothing was refused while it was made. A
+    // read the coder is refused later is never the plan's: a run across
+    // repositories keeps its planning state while it codes them.
+    if ps.started_ms > 0 && !ps.reads_settled {
+        ps.reads_settled = true;
+        steps::save_plan(state, &msg.team_id, run_id, &ps).await;
     }
 
     // Given from For you with "Draft a plan first" (`common::foryou`): the

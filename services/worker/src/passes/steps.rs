@@ -312,6 +312,15 @@ impl PlanState {
         serde_json::from_str(s).ok()
     }
 
+    /// This step writes a plan: it goes on with planning that isn't done, or
+    /// starts anew at `now` when the plan that was settled is gone.
+    pub fn plans_from(&mut self, now: i64) {
+        if self.started_ms == 0 || self.reads_settled {
+            self.started_ms = now;
+            self.reads_settled = false;
+        }
+    }
+
     /// One more finished plan, with its open gaps.
     pub fn planned(&mut self, open_gaps: &[String]) {
         self.revision = self.revision.saturating_add(1);
@@ -680,6 +689,19 @@ mod tests {
             why.contains("revision 1 with 2 open gaps in acme/web"),
             "{why}"
         );
+    }
+
+    #[test]
+    fn a_plan_written_anew_is_judged_from_its_own_start() {
+        let mut p = PlanState::new("acme", "web", "main");
+        p.plans_from(10);
+        assert_eq!((p.started_ms, p.reads_settled), (10, false));
+        // The next step goes on with the same planning.
+        p.plans_from(20);
+        assert_eq!((p.started_ms, p.reads_settled), (10, false));
+        p.reads_settled = true;
+        p.plans_from(30);
+        assert_eq!((p.started_ms, p.reads_settled), (30, false));
     }
 
     #[test]

@@ -79,6 +79,20 @@ fn writes_the_fix() -> String {
     .collect()
 }
 
+/// The plan the run comes with.
+#[derive(Clone, Copy, PartialEq)]
+enum Plan {
+    /// The planner said where the fix goes; a read was refused meanwhile.
+    Settled,
+    /// It didn't.
+    NoFix,
+    /// Settled, for two repositories, with nothing refused.
+    Two,
+    /// The plan that passed is gone: this step's planner writes one anew
+    /// and is refused a read while it does.
+    Anew,
+}
+
 struct Run {
     /// Never dropped: later steps ask for services the stand-in doesn't have.
     aws: std::mem::ManuallyDrop<crate::fake_aws::Fake>,
@@ -92,10 +106,20 @@ impl Run {
     /// was refused one read while it was. `settled`: the planner said where
     /// the fix goes.
     async fn planned(judge: Judge, settled: bool) -> Run {
+        let plan = if settled { Plan::Settled } else { Plan::NoFix };
+        Run::with(judge, plan).await
+    }
+
+    async fn with(judge: Judge, plan: Plan) -> Run {
         std::env::set_var("ANALYTICS_TABLE_NAME", "analytics");
         let aws = crate::fake_aws::start().await;
         let mut git = Git::new();
         git.main_moves(SPEC, "test(\"the gift note shows\", async () => {});\n");
+        if plan == Plan::Two {
+            let mut mail = Git::named("mail");
+            mail.main_moves(SPEC, "test(\"the gift note shows\", async () => {});\n");
+            git.mail = Some(Box::new(mail));
+        }
         let git = Mutex::new(git);
         let http = replay_local::github(Arc::new(move |m: &str, p: &str, b: &[u8]| {
             git.lock().unwrap().answer(m, p, b)
@@ -104,8 +128,19 @@ impl Run {
         let asked: Arc<Mutex<Vec<Value>>> = Default::default();
         let heard = asked.clone();
         let key = format!("replay-{}", ulid::Ulid::new());
+        let id = ulid::Ulid::new().to_string();
+        let (store, run) = (aws.store.clone(), id.clone());
         let reply = move |req: &Value| {
             heard.lock().unwrap().push(req.clone());
+            if plan == Plan::Anew && req["system"].to_string().contains("planning engineer") {
+                refuse(&store, &run, &need(), 0);
+                // Files it creates: the stand-in has no answer for whether
+                // a file is there on HEAD.
+                let new = replay_local::good_plan()
+                    .replace("cart/summary", "cart/note")
+                    .replace("[modify]", "[create]");
+                return streamed(&new);
+            }
             if req["system"].to_string().contains("stop judge") {
                 return streamed(&judge.says());
             }
@@ -118,7 +153,6 @@ impl Run {
         let state =
             crate::fake_aws_state::state_with(&aws.url, http, &replay_local::self_signed().0);
 
-        let id = ulid::Ulid::new().to_string();
         let now = chrono::Utc::now().to_rfc3339();
         let put = |table: &str, item: Value| {
             let item: Vec<(&str, Value)> = item
@@ -145,22 +179,25 @@ impl Run {
                 "repo": "fernway/shop", "base_branch": "main", "installation_id": 7,
                 "issue_number": 0, "pr_number": 0, "created_at": now, "updated_at": now}),
         );
-        // Refused while an earlier step wrote the plan, which this one takes
-        // up; another read, in another account, before planning started.
-        let refused = |need: &common::aws_access::Need, ago: i64| {
-            json!({"pk": TEAM,
-                "sk": format!("AWS_NEED#{id}#{}#{}", need.account, need.scope),
-                "record_type": "aws_access_need", "need": serde_json::to_string(need).unwrap(),
-                "at": chrono::Utc::now().timestamp_millis() - ago})
-        };
-        put("settings", refused(&need(), 60_000));
-        let mut before = need();
-        before.account = "012345678901".into();
-        put("settings", refused(&before, 300_000));
+        if plan == Plan::Two {
+            put(
+                "repos",
+                json!({"pk": TEAM, "sk": "REPO#fernway/mail", "repo_name": "fernway/mail", "enabled": true}),
+            );
+        } else {
+            // Refused while an earlier step wrote the plan, which this one
+            // takes up; another read, in another account, before planning
+            // started.
+            refuse(&aws.store, &id, &need(), 60_000);
+            let mut before = need();
+            before.account = "012345678901".into();
+            refuse(&aws.store, &id, &before, 300_000);
+        }
         let mut planned = crate::passes::steps::PlanState::new("fernway", "shop", "main");
         planned.planned(&[]);
         planned.checked = true;
         planned.started_ms = chrono::Utc::now().timestamp_millis() - 120_000;
+        planned.reads_settled = plan == Plan::Anew;
         crate::passes::steps::save_plan(&state, TEAM, &id, &planned).await;
         let prefix = crate::passes::openspec_prefix(TEAM, KEY, "fernway", "shop");
         let fix = json!({"fix_location": "code", "intent": "bug",
@@ -178,21 +215,29 @@ impl Run {
                 "design.md",
                 format!("## Smallest change\nThe wait in `{SPEC}`.\n"),
             ),
-            (
-                "tasks.md",
-                format!("- [ ] `{SPEC}`: [modify] Wait until the note is visible\n"),
-            ),
+            ("tasks.md", {
+                let task = format!("- [ ] `{SPEC}`: [modify] Wait until the note is visible\n");
+                match plan {
+                    Plan::Two => {
+                        format!("## fernway/shop\n\n{task}\n## fernway/mail\n\n{task}")
+                    }
+                    _ => task,
+                }
+            }),
             (
                 "spec.md",
                 "Given a gift note, when the cart opens, then it shows.\n".to_string(),
             ),
-            (crate::passes::plan::PLAN_RUN_FILE, id.clone()),
+            (
+                crate::passes::plan::PLAN_RUN_FILE,
+                if plan == Plan::Anew { "" } else { &id }.to_string(),
+            ),
             (
                 crate::passes::plan::PLAN_KEY_FILE,
                 "the plan's key".to_string(),
             ),
         ];
-        if settled {
+        if plan != Plan::NoFix {
             files.push((crate::passes::fix_location::FILE, fix.to_string()));
         }
         for (name, text) in files {
@@ -212,10 +257,28 @@ impl Run {
             asked,
             id,
         };
-        if let Err(e) = Box::pin(crate::passes::orchestrate_ticket(&run.state, run.next())).await {
+        run.step(1).await;
+        run
+    }
+
+    async fn step(&self, nth: u32) {
+        let msg = TicketMessage {
+            continuation: nth,
+            ..self.next()
+        };
+        if let Err(e) = Box::pin(crate::passes::orchestrate_ticket(&self.state, msg)).await {
             eprintln!("the step ended with: {e}");
         }
-        run
+    }
+
+    /// The judge was asked whether the plan needs a refused read.
+    fn judged(&self) -> bool {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().any(|q| {
+            q["messages"]
+                .to_string()
+                .contains("without the AWS reads it was refused")
+        })
     }
 
     /// The message that goes on with the run after its plan.
@@ -356,7 +419,30 @@ impl Run {
                 .is_none(),
             "taken up by its run"
         );
+        // A plan the run saves after that is its own again.
+        crate::passes::plan::mark_plan_run(&self.state, &self.next(), &self.id).await;
+        assert!(
+            crate::passes::load_run_plan(&self.state, &self.next(), &self.id)
+                .await
+                .is_some(),
+            "the run's new plan is refused too"
+        );
     }
+}
+
+/// Keeps a read run `run` was refused `ago` milliseconds ago.
+fn refuse(store: &crate::fake_aws::Store, run: &str, need: &common::aws_access::Need, ago: i64) {
+    let sk = format!("AWS_NEED#{run}#{}#{}", need.account, need.scope);
+    store.put(
+        "settings",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!(sk)),
+            ("record_type", json!("aws_access_need")),
+            ("need", json!(serde_json::to_string(need).unwrap())),
+            ("at", json!(chrono::Utc::now().timestamp_millis() - ago)),
+        ],
+    );
 }
 
 /// The read AWS refused.
@@ -402,6 +488,42 @@ fn a_plan_that_rests_on_the_read_asks_and_the_grant_wakes_it() {
 #[test]
 fn a_question_about_something_else_is_no_go_ahead() {
     deep(|| async { Run::planned(Judge::Choice, true).await.waits().await });
+}
+
+/// Across repositories the run keeps its planning state while it codes: a
+/// read the coder is refused in one step is not the plan's in the next.
+#[test]
+fn a_coders_refused_read_never_drops_a_plan_across_repositories() {
+    deep(|| async {
+        let r = Run::with(Judge::Needed, Plan::Two).await;
+        assert!(r.coded(), "{}", r.story());
+        assert!(!r.judged(), "nothing was refused yet");
+        let steps = crate::passes::steps::load(&r.state, TEAM, &r.id).await;
+        let planning = steps.planning().expect("the planning state is kept");
+        assert!(planning.reads_settled);
+        refuse(&r.aws.store, &r.id, &need(), 0);
+        r.step(2).await;
+        assert!(!r.judged(), "judged as the plan's\n{}", r.story());
+        assert!(
+            crate::passes::load_run_plan(&r.state, &r.next(), &r.id)
+                .await
+                .is_some(),
+            "the plan was dropped\n{}",
+            r.story()
+        );
+        assert_ne!(r.row()["status"], json!("needs_input"), "{}", r.story());
+    });
+}
+
+/// A plan written anew is judged on its own refused reads, whatever was
+/// settled about the one before it.
+#[test]
+fn a_plan_written_anew_is_judged_too() {
+    deep(|| async {
+        let r = Run::with(Judge::Needed, Plan::Anew).await;
+        assert!(r.judged(), "{}", r.story());
+        r.waits().await;
+    });
 }
 
 /// A plan is settled only with nothing left open on it.

@@ -1928,7 +1928,13 @@ pub fn without_names(text: &str, needs: &[Need]) -> String {
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
     names.dedup();
     for n in names {
-        let Ok(re) = Regex::new(&format!("(?i){}", regex::escape(&n))) else {
+        // Whole words, as AWS writes them: a table `data` leaves "database".
+        let edge = |c: Option<char>| match c {
+            Some(c) if c.is_alphanumeric() || c == '_' => r"\b",
+            _ => "",
+        };
+        let (before, after) = (edge(n.chars().next()), edge(n.chars().last()));
+        let Ok(re) = Regex::new(&format!("{before}{}{after}", regex::escape(&n))) else {
             continue;
         };
         out = re.replace_all(&out, NAME_LEFT_OUT).into_owned();
@@ -1945,8 +1951,12 @@ fn resource_names(arn: &str) -> Vec<String> {
     let [_, _, service, _, _, resource] = parts.as_slice() else {
         return Vec::new();
     };
+    // An object's key can hold a colon; elsewhere it ends a part.
+    let pieces: Vec<&str> = match *service {
+        "s3" => vec![resource],
+        _ => resource.split(':').collect(),
+    };
     let mut out: Vec<String> = Vec::new();
-    let pieces: Vec<&str> = resource.split(':').collect();
     for (i, piece) in pieces.iter().enumerate() {
         // `log-group:<name>`, `table/<name>`: the first word is the type.
         let named = if i == 0 && pieces.len() > 1 {
@@ -1958,15 +1968,33 @@ fn resource_names(arn: &str) -> Vec<String> {
         };
         out.push(named.to_string());
         let inside: Vec<&str> = named.split('/').filter(|p| !p.is_empty()).collect();
-        if *service == "s3" {
-            out.extend(inside.first().map(|p| p.to_string()));
-        }
-        // An API's path alternates types and ids; elsewhere the last part
-        // is the name.
-        if *service == "apigateway" {
-            out.extend(inside.iter().skip(1).step_by(2).map(|p| p.to_string()));
-        } else {
-            out.extend(inside.last().map(|p| p.to_string()));
+        let names: Vec<&str> = match *service {
+            "s3" => inside
+                .first()
+                .into_iter()
+                .chain(inside.last())
+                .copied()
+                .collect(),
+            // Types and names take turns: `/apis/<id>/routes`,
+            // `table/<name>/index/<name>`.
+            "apigateway" => inside.iter().skip(1).step_by(2).copied().collect(),
+            "dynamodb" => inside.iter().step_by(2).copied().collect(),
+            // `loadbalancer/app/<name>/<id>`.
+            "elasticloadbalancing" => inside,
+            _ => inside.last().into_iter().copied().collect(),
+        };
+        out.extend(names.iter().map(|n| n.to_string()));
+        // AWS adds a dash and six characters to a secret's name.
+        if *service == "secretsmanager" {
+            let own = |n: &str| {
+                Some(
+                    n.rsplit_once('-')
+                        .filter(|(_, s)| s.len() == 6)?
+                        .0
+                        .to_string(),
+                )
+            };
+            out.extend([named].into_iter().chain(names).filter_map(own));
         }
     }
     out.retain(|n| n.chars().filter(|c| c.is_alphanumeric()).count() > 3 && !n.contains('*'));

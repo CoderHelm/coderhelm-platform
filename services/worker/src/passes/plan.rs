@@ -46,7 +46,11 @@ const OUTSIDE_TOOLS: &[&str] = &[
 ];
 
 pub async fn mark_plan_run(state: &WorkerState, msg: &TicketMessage, run_id: &str) {
-    write_plan_run(state, msg, run_id).await
+    write_plan_run(state, msg, run_id).await;
+    // This plan is the run's now, whatever it dropped before.
+    if is_dropped(state, &msg.team_id, run_id).await {
+        say_dropped(state, msg, run_id, "").await;
+    }
 }
 
 /// The cached plan belongs to no run: the run's next step plans again
@@ -63,11 +67,7 @@ const PLAN_DROPPED: &str = "plan_dropped";
 /// the run as well as on the plan's files, so that one write that fails
 /// doesn't bring the plan back ([`is_dropped`]).
 pub async fn drop_saved_plan(state: &WorkerState, msg: &TicketMessage, run_id: &str) {
-    let said = [(PLAN_DROPPED, crate::passes::attr_s("yes"))];
-    let runs = crate::passes::local_run::tables(state);
-    if let Err(e) = runs.set_run(&msg.team_id, run_id, &said).await {
-        warn!(run_id, error = %e, "Could not say on the run that its plan is dropped");
-    }
+    say_dropped(state, msg, run_id, "yes").await;
     unmark_plan_run(state, msg).await;
     let prefix = crate::passes::openspec_prefix(
         &msg.team_id,
@@ -84,6 +84,14 @@ pub async fn drop_saved_plan(state: &WorkerState, msg: &TicketMessage, run_id: &
         .await
     {
         warn!(error = %e, "Could not drop the saved plan's key");
+    }
+}
+
+async fn say_dropped(state: &WorkerState, msg: &TicketMessage, run_id: &str, said: &str) {
+    let sets = [(PLAN_DROPPED, crate::passes::attr_s(said))];
+    let runs = crate::passes::local_run::tables(state);
+    if let Err(e) = runs.set_run(&msg.team_id, run_id, &sets).await {
+        warn!(run_id, error = %e, "Could not say on the run whether its plan is dropped");
     }
 }
 

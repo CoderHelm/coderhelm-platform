@@ -532,8 +532,13 @@ pub fn aws_reads_picture(work: &Work<'_>, needs: &[common::aws_access::Need]) ->
 /// model gave no decision at all.
 pub fn aws_reads_needed(judged: &Judged) -> Option<bool> {
     use judge::{Source, Verdict};
-    let said = judged.replies().last().and_then(|r| r["verdict"].as_str());
-    if matches!(said, Some("ask" | "hold")) {
+    let stops = |r: &Value| matches!(r["verdict"].as_str(), Some("ask" | "hold"));
+    // With no answer that kept the rules, each one counts; else the last.
+    let said = match judged.source() {
+        Source::Fallback(_) => judged.replies().iter().any(stops),
+        _ => judged.replies().last().is_some_and(stops),
+    };
+    if said {
         return Some(true);
     }
     match (judged.verdict(), judged.source()) {
@@ -608,16 +613,15 @@ pub fn aws_reads_wanted(what: &str, needs: &[common::aws_access::Need], app: &st
 pub fn aws_reads_item(r: &Record) -> String {
     let needs = serde_json::from_str::<Picture>(&r.picture).map(|p| p.aws_needs);
     let rests_on = match &needs {
-        Ok(_) if !r.source.starts_with("fallback:") => r.detail.trim().trim_end_matches('.'),
-        _ => "The plan rests on what was read",
+        Ok(n) if !r.source.starts_with("fallback:") => {
+            common::aws_access::without_names(r.detail.trim().trim_end_matches('.'), n)
+        }
+        _ => "The plan rests on what was read".to_string(),
     };
-    common::aws_access::without_names(
-        &format!(
-            "{}. {rests_on}. The read can be granted under Settings, Integrations, AWS; this \
-             change doesn't wait for it.",
-            r.reason.trim().trim_end_matches('.')
-        ),
-        needs.as_deref().unwrap_or_default(),
+    format!(
+        "{}. {rests_on}. The read can be granted under Settings, Integrations, AWS; this change \
+         doesn't wait for it.",
+        r.reason.trim().trim_end_matches('.')
     )
 }
 
@@ -1287,6 +1291,19 @@ mod tests {
             let broken = judged(vec![broken.clone(), broken], &needs).await;
             assert!(matches!(broken.source(), judge::Source::Fallback(_)));
             assert_eq!(aws_reads_needed(&broken), Some(true));
+            let mut empty = answer("proceed", "", &[]);
+            empty["assumption"] = "".into();
+            let mut first = answer("ask", "product_choice", &[]);
+            first["options"] = serde_json::json!([]);
+            let first = judged(vec![first, empty.clone()], &needs).await;
+            assert!(matches!(first.source(), judge::Source::Fallback(_)));
+            assert_eq!(
+                aws_reads_needed(&first),
+                Some(true),
+                "the first answer asked"
+            );
+            let none = judged(vec![empty.clone(), empty], &needs).await;
+            assert_eq!(aws_reads_needed(&none), None);
             assert_eq!(aws_reads_needed(&judged(vec![], &needs).await), None);
         }
     }
@@ -1315,7 +1332,7 @@ mod tests {
         let mut says = answer("proceed", "", &[]);
         says["assumption"] = format!(
             "the code sums the lines, as {arn} in account 123456789012 (1234-5678-9012) and the \
-             bucket Fernway-Orders-Export would show"
+             bucket fernway-orders-export would show"
         )
         .into();
         let told = judged(vec![says], &needs).await;
