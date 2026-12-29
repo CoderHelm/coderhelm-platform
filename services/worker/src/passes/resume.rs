@@ -6940,6 +6940,10 @@ pub(super) async fn start_conflict_round_on(
     installation_id: u64,
     run_id: &str,
 ) -> bool {
+    if let Err(e) = super::shared_branch::of_run(state, team_id, installation_id, run_id).await {
+        info!(run_id, why = %e, "No conflict round: the base isn't brought into this branch");
+        return false;
+    }
     let round = run_round::Round::start(
         run_round::Kind::Conflict,
         1,
@@ -7196,6 +7200,11 @@ async fn run_conflict_round(
         if super::pr_care::let_go(state, &msg.run_id, super::pr_care::End::Stopped(&why)).await {
             return RoundEnd::Incomplete;
         }
+    }
+    if let Some(shared) = e.downcast_ref::<super::shared_branch::SharedBranch>() {
+        let why = shared.for_a_person(&base);
+        super::round::finish_incomplete(state, &msg.team_id, &msg.run_id, &gh, round, &why).await;
+        return RoundEnd::Incomplete;
     }
     let Some(refused) = refused else {
         // Any other failure is CoderHelm's own: recorded, never a person's.

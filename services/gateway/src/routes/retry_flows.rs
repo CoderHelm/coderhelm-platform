@@ -992,3 +992,29 @@ async fn the_worker_is_tested_with_the_messages_queued_here() {
         );
     }
 }
+
+/// Start over never deletes the repository's default branch, whatever is on
+/// it.
+#[tokio::test]
+async fn start_over_never_deletes_the_default_branch() {
+    let w = World::with_run_stopped_in("implement").await;
+    let on_main = [
+        ("repo", json!("acme/shop")),
+        ("branch", json!("main")),
+        ("status", json!("failed")),
+    ];
+    change(&w, &on_main);
+    w.on_github(false, &[]);
+    let gh = github();
+    gh.says(
+        "GET /repos/acme/shop/git/ref/heads/main",
+        vec![(200, json!({"object": {"sha": "abc1"}}))],
+    );
+    let gone = "DELETE /repos/acme/shop/git/refs/heads/main";
+    gh.says(gone, vec![(204, json!({}))]);
+    let (code, answer) = w.start_over().await;
+    assert_eq!(code, StatusCode::CONFLICT, "{answer}");
+    let why = answer["error"].as_str().unwrap();
+    assert!(why.contains("default branch"), "{why}");
+    assert!(!gh.was_asked(gone));
+}

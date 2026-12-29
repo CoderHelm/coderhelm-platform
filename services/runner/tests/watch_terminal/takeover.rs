@@ -116,6 +116,8 @@ fn fern_listed(name: &str, does: &str, more: Value, row: Value) -> Fern {
     git(&first, &["commit", "-q", "-m", "Add the saved list"]);
     let to = hub.to_string_lossy().to_string();
     git(&first, &["clone", "-q", "--bare", ".", &to]);
+    // As on GitHub: `main` is the default, whatever was checked out.
+    git(&hub, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     for k in ["allowFilter", "allowAnySHA1InWant"] {
         git(&hub, &["config", &format!("uploadpack.{k}"), "true"]);
     }

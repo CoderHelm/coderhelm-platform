@@ -399,9 +399,13 @@ async fn resume_planned(
             b => b.to_string(),
         };
         let branch = s(item, "branch");
-        let merged = gh
-            .merge_branch(o, r, branch, &base, &format!("Merge {base} into {branch}"))
-            .await;
+        let merged = match super::shared_branch::check(state, gh, team_id, o, r, branch).await {
+            Ok(()) => {
+                let message = format!("Merge {base} into {branch}");
+                gh.merge_branch(o, r, branch, &base, &message).await
+            }
+            Err(e) => Err(e),
+        };
         if !matches!(merged, Ok(true)) {
             // The conflict pass takes it: the round still starts.
             warn!(
