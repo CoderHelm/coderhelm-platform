@@ -286,7 +286,8 @@ pub async fn check_comment(
         // Feedback goes on to change the code; say what was learned first.
         let run = (msg.team_id.as_str(), msg.run_id.as_str());
         let said = (j.where_.as_str(), j.lesson.as_str());
-        let (where_, lesson) = super::words::outside_the_code(state, run.0, run.1, said).await;
+        let told = super::words::told(state, run.0, run.1).await;
+        let (where_, lesson) = super::words::outside_the_code(&told, said);
         let j = Judgment {
             where_,
             lesson,

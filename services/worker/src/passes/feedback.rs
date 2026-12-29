@@ -4171,9 +4171,10 @@ pub(crate) async fn close_own_pr_outside(
     cause: &str,
 ) -> bool {
     use super::fix_location::{self, FixDecision, FixLocation, OutsideChange};
-    let run = (pr_ref.team_id, pr_ref.run_id);
-    let said = super::words::outside_the_code(state, run.0, run.1, (where_, cause)).await;
-    let (where_, cause) = (said.0.as_str(), said.1.as_str());
+    // The run keeps both as they are; GitHub gets them without a message
+    // somebody wrote to the run.
+    let told = super::words::told(state, pr_ref.team_id, pr_ref.run_id).await;
+    let (place, why) = super::words::outside_the_code(&told, (where_, cause));
     let pr = match github
         .get_pull_request(pr_ref.owner, pr_ref.repo, pr_ref.pr_number)
         .await
@@ -4189,18 +4190,21 @@ pub(crate) async fn close_own_pr_outside(
         return false;
     }
     let replier = super::conversation::Replier::new(state, pr_ref.team_id);
-    let facts = Facts::default()
-        .github_pr(
-            &format!("{}/{}", pr_ref.owner, pr_ref.repo),
-            pr_ref.pr_number,
-            pr["title"].as_str().unwrap_or(""),
-            "open",
-        )
-        .decision(format!(
-            "The fix belongs outside the code ({}): {}",
-            where_.trim(),
-            cause.trim()
-        ));
+    let facts_of = |where_: &str, cause: &str| {
+        Facts::default()
+            .github_pr(
+                &format!("{}/{}", pr_ref.owner, pr_ref.repo),
+                pr_ref.pr_number,
+                pr["title"].as_str().unwrap_or(""),
+                "open",
+            )
+            .decision(format!(
+                "The fix belongs outside the code ({}): {}",
+                where_.trim(),
+                cause.trim()
+            ))
+    };
+    let facts = facts_of(&place, &why);
     if pr["state"].as_str() == Some("open") {
         let _ = Box::pin(crate::passes::conversation::reply_github(
             &replier,
@@ -4210,7 +4214,7 @@ pub(crate) async fn close_own_pr_outside(
             pr_ref.pr_number,
             common::conversation::Say::reply_all(
                 "feedback",
-                super::lessons::closing_note(where_, cause),
+                super::lessons::closing_note(&place, &why),
             ),
             &facts,
         ))
@@ -4299,7 +4303,7 @@ pub(crate) async fn close_own_pr_outside(
                         "feedback",
                         fix_location::jira_text(&format!("{body}{closed_line}")),
                     ),
-                    &facts,
+                    &facts_of(where_, cause),
                     "clarification",
                     "Needs a change outside the code",
                 ))
@@ -4310,6 +4314,7 @@ pub(crate) async fn close_own_pr_outside(
                 }
             }
             "github" if issue_number > 0 => {
+                let body = told.clean(&body, "The run's page says why.");
                 let _ = Box::pin(crate::passes::conversation::reply_github(
                     &replier,
                     github,
@@ -4416,7 +4421,7 @@ async fn finish_without_change(state: &WorkerState, msg: &FeedbackMessage) {
 /// the pull request (done by CoderHelm where it can, the rest once under
 /// "Needed from you"), and true is returned. False when there is no code to
 /// keep: the caller closes the pull request as before.
-async fn keep_code_with_outside(
+pub(crate) async fn keep_code_with_outside(
     state: &WorkerState,
     github: &GitHubClient,
     msg: &FeedbackMessage,
@@ -4450,10 +4455,13 @@ async fn keep_code_with_outside(
         return false;
     }
     let run = (msg.team_id.as_str(), msg.run_id.as_str());
-    let said = super::words::outside_the_code(state, run.0, run.1, (where_, cause)).await;
-    let (where_, cause) = (said.0.as_str(), said.1.as_str());
+    // The run keeps both as they are; the pull request gets them without a
+    // message somebody wrote to the run.
     let d = fix_location::with_outside_part(planned.as_ref(), where_, cause);
     super::outside_exec::save(state, &msg.team_id, &msg.run_id, &d).await;
+    let told = super::words::told(state, run.0, run.1).await;
+    let (place, why) = super::words::outside_the_code(&told, (where_, cause));
+    let d = fix_location::with_outside_part(planned.as_ref(), &place, &why);
     super::outside_exec::refresh_pr(github, &msg.repo_owner, &msg.repo_name, msg.pr_number, &d)
         .await;
     super::add_progress_note(

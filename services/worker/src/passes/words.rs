@@ -280,13 +280,7 @@ pub(crate) async fn read_by_now(
 }
 
 /// Where a fix belongs outside the code and why, as a pull request may say it.
-pub(crate) async fn outside_the_code(
-    state: &WorkerState,
-    team: &str,
-    run_id: &str,
-    (place, cause): (&str, &str),
-) -> (String, String) {
-    let told = told(state, team, run_id).await;
+pub(crate) fn outside_the_code(told: &Told, (place, cause): (&str, &str)) -> (String, String) {
     let cause = told.clean(cause, "The run's page says why.");
     (told.clean(place, ""), cause)
 }

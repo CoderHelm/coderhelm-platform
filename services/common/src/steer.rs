@@ -915,8 +915,63 @@ fn is_quoted(text: &str, at: &std::ops::Range<usize>) -> bool {
 /// wrote it. The rule is the agents' own ([`STAYS_HERE`]); this is the net
 /// below it, and takes out only what is no accident: a whole message, or two
 /// or more of its sentences or lines on end. A short sentence that names the
-/// change stays, and so do paths, links, code and what `stands`.
+/// change stays, and so do paths, links, code and what `stands`. The inside of
+/// a suggestion is code somebody may accept with one press: it is as it is.
 pub fn in_own_words(text: &str, told: &[(String, String)], stands: &[String]) -> String {
+    let mut out = String::new();
+    for (piece, suggested) in by_suggestion(text) {
+        match suggested {
+            true => out.push_str(piece),
+            false => out.push_str(&without_messages(piece, told, stands)),
+        }
+    }
+    out
+}
+
+/// `text` in pieces, each with whether it is a suggestion block (its fences
+/// with it).
+fn by_suggestion(text: &str) -> Vec<(&str, bool)> {
+    let fence = |line: &str| {
+        let line = line.trim().trim_start_matches(['>', ' ']);
+        let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let rest = line.trim_start_matches(mark);
+        let long = line.len() - rest.len();
+        (long >= 3).then(|| (mark, long, rest.trim().to_string()))
+    };
+    let mut out = Vec::new();
+    let mut open: Option<(char, usize, bool)> = None;
+    let (mut from, mut at) = (0, 0);
+    for line in text.split_inclusive('\n') {
+        let next = at + line.len();
+        if let Some((mark, long, says)) = fence(line) {
+            match open {
+                None => {
+                    let suggests = says.starts_with("suggestion");
+                    open = Some((mark, long, suggests));
+                    if suggests {
+                        out.push((&text[from..at], false));
+                        from = at;
+                    }
+                }
+                Some((m, l, suggests)) if m == mark && long >= l && says.is_empty() => {
+                    open = None;
+                    if suggests {
+                        out.push((&text[from..next], true));
+                        from = next;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        at = next;
+    }
+    let suggested = open.is_some_and(|(_, _, suggests)| suggests);
+    out.push((&text[from..], suggested));
+    out
+}
+
+/// [`in_own_words`] for a text without a suggestion in it.
+fn without_messages(text: &str, told: &[(String, String)], stands: &[String]) -> String {
     let words = words_of(text);
     let key = |s: &str| -> Vec<String> { words_of(s).into_iter().map(|(_, w)| w).collect() };
     let stands: Vec<Vec<String>> = stands.iter().map(|s| key(s)).collect();
@@ -1973,6 +2028,13 @@ mod tests {
         ] {
             assert_eq!(in_own_words(&text, &words(message), &[]), text);
         }
+        // Code somebody may accept as it is, and the words around it.
+        let word = "Show the gift note in italics. Leave the receipt as it is.";
+        let block = format!("```suggestion\n// {word}\n// Ana asked for it\n```\n");
+        let review = format!("{word}\n\n{block}{word}");
+        let instead = "what was asked for.";
+        let clean = format!("{instead}\n\n{block}{instead}");
+        assert_eq!(in_own_words(&review, &words(word), &[]), clean);
         let title = "Show the gift note under each line of the cart. Leave the receipt as it is.";
         let line = format!("Source ticket: SHOP-42: {title}");
         assert!(!in_own_words(&line, &words(title), &[]).contains("receipt"));

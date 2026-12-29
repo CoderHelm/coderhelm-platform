@@ -978,6 +978,7 @@ fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
         assert!(p
             .system
             .contains("You are the planning engineer for the fernway/shop"));
+        assert!(p.system.contains(common::steer::STAYS_HERE));
         assert!(p.ask.contains("Add the gift note to the cart summary"));
         assert!(p.ask.contains("shows the gift note under"));
         assert!(p.ask.contains(BEFORE_PLANNING));
@@ -9171,7 +9172,7 @@ fn a_round_says_that_it_could_not_read_the_messages() {
 /// plan, and where a fix belongs instead.
 #[test]
 fn a_message_isnt_quoted_by_what_is_written_later() {
-    use crate::passes::{habits_check, review_verdict, words};
+    use crate::passes::{feedback, habits_check, review_verdict, words};
     deep(|| async {
         let r = Replay::first_round_landed().await;
         r.has_a_pull_request().await;
@@ -9206,10 +9207,35 @@ fn a_message_isnt_quoted_by_what_is_written_later() {
         assert!(body.contains("Asked: what was asked for"), "{body}");
         assert!(!body.contains(SAID), "{body}");
 
-        let place = ("the price list", SAID);
-        let (place, cause) = words::outside_the_code(&r.state, TEAM, &r.run, place).await;
-        assert_eq!(place, "the price list");
-        assert_eq!(cause, "what was asked for.");
+        // The run keeps why as it was said; the pull request doesn't say it.
+        let place = "the price list";
+        let round = comment_on(&r, 2);
+        let on_it = feedback::keep_code_with_outside(&r.state, &gh, &round, place, SAID).await;
+        let story = r.whole_story();
+        assert!(on_it, "{story}");
+        let kept = r.row()["fix_decision"].to_string();
+        assert!(kept.contains(SAID), "{kept}");
+        let body = r.git.lock().unwrap().pull.as_ref().unwrap().body.clone();
+        assert!(body.contains(place) && !body.contains(SAID), "{body}");
+
+        let from = r.called();
+        let pr = feedback::OwnPr {
+            team_id: TEAM,
+            run_id: &r.run,
+            owner: "fernway",
+            repo: "shop",
+            pr_number: 1,
+        };
+        let closed = feedback::close_own_pr_outside(&r.state, &gh, &pr, place, SAID).await;
+        assert!(closed, "{}", r.whole_story());
+        let report = r.row()["outside_change_report"].to_string();
+        assert!(report.contains(SAID), "{report}");
+        let calls = r.calls.lock().unwrap()[from..].to_vec();
+        let note = calls
+            .iter()
+            .find(|c| c.asked.contains("Closing this pull request"));
+        let note = &note.expect("the closing note").asked;
+        assert!(!note.contains(SAID), "{note}");
     });
 }
 
