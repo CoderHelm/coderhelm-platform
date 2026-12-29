@@ -3255,7 +3255,8 @@ async fn record_queue(
         .table_name(&state.config.settings_table_name)
         .key("pk", attr_s(&msg.team_id))
         .key("sk", attr_s(&record_key(msg)))
-        .update_expression(format!("SET {field} = :h"))
+        .update_expression("SET #f = :h")
+        .expression_attribute_names("#f", field)
         .expression_attribute_values(":h", attr_s(&msg.head_sha))
         .send()
         .await?;
