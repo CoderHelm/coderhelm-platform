@@ -156,24 +156,27 @@ impl Remote {
         }
     }
 
-    /// Answers a run's questions, as its page does.
+    /// Answers a run's questions, as its page does. A refusal comes with
+    /// the exit code: 6 when it isn't known whether the answer arrived.
     pub fn answer_questions(
         &self,
         run: &str,
         post: &runner_api::steer::AnswerPost,
-    ) -> Result<runner_api::steer::AnswerDone, String> {
+    ) -> Result<runner_api::steer::AnswerDone, (String, i32)> {
         let path = format!("/api/runner/runs/{}/answer", clean(run));
         match self.api.call(&self.dev, &path, post) {
             // A server from before this command has no such route.
-            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err(
+            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err((
                 "This CoderHelm can't take answers from here yet. Open the run's page and answer it there."
                     .into(),
-            ),
-            // It may have arrived before the connection went.
-            Err(ApiError::Net(_)) => Err(format!(
-                "CoderHelm didn't say whether it got the answer. Look before you send it again: coderhelm show {run}"
+                5,
             )),
-            r => r.map_err(words),
+            // It may have arrived before the connection or the server went.
+            Err(ApiError::Net(_) | ApiError::Bad(500..) | ApiError::Refused { status: 500.., .. }) => Err((
+                format!("CoderHelm didn't say whether it got the answer. Look before you send it again: coderhelm show {run}"),
+                6,
+            )),
+            r => r.map_err(|e| (words(e), 5)),
         }
     }
 
@@ -703,16 +706,19 @@ fn changes(run: &str, colour: bool, patch: bool) -> Result<String, String> {
 /// whole id or their ticket.
 fn found(r: &Remote, key: &str) -> Result<Vec<RunRow>, String> {
     let mut rows = r.runs()?;
-    let by_id = |rows: &[RunRow]| rows.iter().any(|x| x.run_id == key);
-    if key.len() == 26 && !by_id(&rows) {
-        rows.extend(r.runs_of(&[key.to_string()])?);
-    }
-    if !by_id(&rows) {
-        for x in r.matching(key)? {
-            if !rows.iter().any(|y| y.run_id == x.run_id) {
+    let by_id = |rows: &[RunRow], id: &str| rows.iter().any(|x| x.run_id == id);
+    let add = |rows: &mut Vec<RunRow>, more: Vec<RunRow>| {
+        for x in more {
+            if !by_id(rows, &x.run_id) {
                 rows.push(x);
             }
         }
+    };
+    if key.len() == 26 && !by_id(&rows, key) {
+        add(&mut rows, r.runs_of(&[key.to_string()])?);
+    }
+    if !by_id(&rows, key) {
+        add(&mut rows, r.matching(key)?);
     }
     Ok(rows)
 }
@@ -760,6 +766,18 @@ pub(crate) fn anywhere(key: Option<&String>, usage: &str) -> Result<crate::runs:
     one_named(key, usage, false)
 }
 
+/// Of the runs this machine knows, the one `key` names without a question
+/// to CoderHelm: by its id, else the one it `worked` on. It also knows the
+/// person's runs in the cloud; a ticket doesn't mean those here.
+fn on_this_machine(
+    here: &[crate::runs::Row],
+    worked: &[String],
+    key: &str,
+) -> Option<crate::runs::Row> {
+    let by_id = here.iter().find(|r| r.run_id == key).cloned();
+    by_id.or_else(|| standing(here.iter().filter(|r| worked.contains(&r.run_id)).cloned()))
+}
+
 fn one_named(key: Option<&String>, usage: &str, here_first: bool) -> Result<crate::runs::Row, i32> {
     let Some(key) = key.map(|k| k.trim()) else {
         eprintln!("Which run? {usage} (coderhelm runs lists them)");
@@ -767,8 +785,12 @@ fn one_named(key: Option<&String>, usage: &str, here_first: bool) -> Result<crat
     };
     let mut here = crate::runs::rows_with(&crate::runs::known());
     here.retain(|r| is_named(r, key));
-    if here.iter().any(|r| here_first || r.run_id == key) {
-        return standing(here.into_iter()).ok_or(4);
+    let worked: Vec<String> = match here_first {
+        true => crate::runs::list().into_iter().map(|e| e.run_id).collect(),
+        false => Vec::new(),
+    };
+    if let Some(r) = on_this_machine(&here, &worked, key) {
+        return Ok(r);
     }
     match all_named(key) {
         Ok(rows) => {
@@ -1275,6 +1297,25 @@ mod tests {
             status: status.into(),
             ..Default::default()
         }
+    }
+
+    /// The person's newer run in the cloud is known here too: interrupt
+    /// means the one this machine works on.
+    #[test]
+    fn a_ticket_means_the_run_worked_on_here() {
+        let known = |id: &str| crate::runs::Row {
+            run_id: id.into(),
+            ticket: "SHOP-411".into(),
+            group: crate::runs::Group::Working,
+            ..Default::default()
+        };
+        let here = [known("01JRUNHERE"), known("01JRUNZCLOUD")];
+        let worked = ["01JRUNHERE".to_string()];
+        let of =
+            |worked: &[String], key: &str| on_this_machine(&here, worked, key).map(|r| r.run_id);
+        assert_eq!(of(&worked, "SHOP-411").as_deref(), Some("01JRUNHERE"));
+        assert_eq!(of(&worked, "01JRUNZCLOUD").as_deref(), Some("01JRUNZCLOUD"));
+        assert_eq!(of(&[], "SHOP-411"), None);
     }
 
     impl Talk for Fake {

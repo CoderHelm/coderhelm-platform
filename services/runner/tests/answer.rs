@@ -7,9 +7,11 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -169,9 +171,9 @@ impl World {
         World { home, posts }
     }
 
-    fn coderhelm(&self, args: &[&str], stdin: &str) -> Ran {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_coderhelm"))
-            .args(args)
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_coderhelm"));
+        c.args(args)
             .env_clear()
             .env("HOME", &self.home)
             .env("PATH", "/usr/bin:/bin")
@@ -181,7 +183,69 @@ impl World {
             .env("CODERHELM_KEYSTORE_KEY", KEY)
             .env("CODERHELM_NO_UNIT", "1")
             .env("CODERHELM_NOTIFY", "off")
-            .env("CODERHELM_NO_BROWSER", "1")
+            .env("CODERHELM_NO_BROWSER", "1");
+        c
+    }
+
+    /// The command in a terminal. Each step waits for words on the screen,
+    /// then types: all of it at once, as a paste arrives.
+    fn in_a_terminal(&self, args: &[&str], steps: &[(&str, &str)]) -> (Option<i32>, String) {
+        let (mut a, mut b) = (0, 0);
+        let none = std::ptr::null_mut();
+        // SAFETY: openpty fills two descriptors that are owned from here.
+        let (mut at, line) = unsafe {
+            let made = libc::openpty(
+                &mut a,
+                &mut b,
+                none,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert_eq!(made, 0);
+            (std::fs::File::from_raw_fd(a), OwnedFd::from_raw_fd(b))
+        };
+        let end = || Stdio::from(line.try_clone().unwrap());
+        let mut child = self
+            .command(args)
+            .env("TERM", "xterm-256color")
+            .stdin(end())
+            .stdout(end())
+            .stderr(end())
+            .spawn()
+            .unwrap();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (mut from, to) = (at.try_clone().unwrap(), bytes.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Some(n) = from.read(&mut buf).ok().filter(|n| *n > 0) {
+                to.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        let said = || String::from_utf8_lossy(&bytes.lock().unwrap()).to_string();
+        let started = Instant::now();
+        let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+            while !done() {
+                assert!(started.elapsed().as_secs() < 60, "{what}: {}", said());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        for (words, typed) in steps {
+            wait(words, &mut || said().contains(words));
+            at.write_all(typed.as_bytes()).unwrap();
+        }
+        let mut code = None;
+        wait("its end", &mut || {
+            code = child.try_wait().unwrap();
+            code.is_some()
+        });
+        // What it said last is still on its way through the terminal.
+        std::thread::sleep(Duration::from_millis(100));
+        (code.and_then(|c| c.code()), said())
+    }
+
+    fn coderhelm(&self, args: &[&str], stdin: &str) -> Ran {
+        let mut c = self
+            .command(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -295,6 +359,7 @@ fn an_answer_that_cannot_go_says_why_and_sends_nothing() {
             2,
             "no option --jsno",
         ),
+        (vec!["answer", ONE, "-json"], "", 2, "no option -json"),
         (vec!["answer", ONE, " "], "", 2, "Write an answer"),
         (vec!["answer", "FERN-5", "Yes"], "", 2, BOTH[0]),
         (vec!["answer", "FERN-99", "Yes"], "", 4, "No run FERN-99"),
@@ -330,4 +395,23 @@ fn an_answer_that_cannot_go_says_why_and_sends_nothing() {
     let r = old.coderhelm(&["answer", "FERN-1", "Yes"], "");
     assert_eq!((r.code, r.out.as_str()), (Some(3), ""), "{}", r.err);
     assert!(r.err.contains("couldn't be reached"), "{}", r.err);
+}
+
+/// A terminal hands a paste over key by key, and its line ends are Enter.
+#[test]
+fn a_pasted_answer_waits_for_a_yes() {
+    let w = World::new("paste", true);
+    let paste = "Online only\rbut not the outlet\r";
+    let ask = "Send this answer?";
+    let down = "\u{1b}[B\r";
+    let (code, said) = w.in_a_terminal(&["answer", ONE], &[("Your answer", paste), (ask, down)]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("Nothing was sent."), "{said}");
+    assert!(w.posted().is_empty(), "{said}");
+    let (code, said) = w.in_a_terminal(&["answer", ONE], &[("Your answer", paste), (ask, "\r")]);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(
+        w.posted()[0].1,
+        json!({"answers": [{"question_id": "q1", "answer": "Online only"}]})
+    );
 }

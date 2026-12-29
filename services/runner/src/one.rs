@@ -220,6 +220,8 @@ fn asked_here(
         let mut ui = form::Ui::new(&mut *keys, &mut *out, look);
         let said = ui.text("Your answer", "", OPEN, &|t| Ok(t.to_string()));
         let answer = said.ok()?;
+        // The lines after the first of a paste answer no other question.
+        keys.drain();
         if answer != OPEN {
             answers.push(GivenAnswer {
                 question_id: q.id.clone(),
@@ -227,14 +229,18 @@ fn asked_here(
             });
         }
     }
-    // Two pasted lines answer two questions: a look before they go out.
-    if questions.len() > 1 && !answers.is_empty() {
+    // Enter ends an answer, also inside a paste: a look before it goes out.
+    if !answers.is_empty() {
         let mut ui = form::Ui::new(keys, out, look);
         for a in &answers {
             ui.note(&format!("{}: {}", a.question_id, a.answer));
         }
-        let opts = [form::Opt::new("Send them"), form::Opt::new("Send nothing")];
-        if ui.select("Send these answers?", "", &opts, 0).ok()? != 0 {
+        let (ask, send) = match answers.len() {
+            1 => ("Send this answer?", "Send it"),
+            _ => ("Send these answers?", "Send them"),
+        };
+        let opts = [form::Opt::new(send), form::Opt::new("Send nothing")];
+        if ui.select(ask, "", &opts, 0).ok()? != 0 {
             return None;
         }
     }
@@ -247,15 +253,13 @@ fn asked_here(
 fn typed(args: &[String]) -> Result<(Option<&String>, Option<String>, bool), String> {
     let (mut as_json, mut key, mut words, mut all) = (false, None, Vec::new(), false);
     for a in args {
-        let option = a.starts_with("--") || (a.starts_with('-') && a.len() == 2);
+        let option = (a.strip_prefix('-'))
+            .is_some_and(|o| o.starts_with(|c: char| c == '-' || c.is_alphabetic()));
         match a.as_str() {
             _ if all => words.push(a.as_str()),
             "--" => all = true,
             "--json" => as_json = true,
-            w if option
-                && !w.contains(' ')
-                && !w[1..].starts_with(|c: char| c.is_ascii_digit()) =>
-            {
+            w if option && !w.contains(char::is_whitespace) => {
                 return Err(format!(
                     "There is no option {w} here. To send it as words: coderhelm answer <run> -- \"{w}\""
                 ));
@@ -291,7 +295,10 @@ fn that_asks(key: &str) -> Result<Row, (String, i32)> {
 /// this machine's person, and the work goes on in a new run.
 pub fn cmd_answer(args: &[String]) -> i32 {
     answered(args).unwrap_or_else(|(why, code)| {
-        eprintln!("{why}");
+        // It may hold a name or a title: anybody's text.
+        for l in why.lines() {
+            eprintln!("{}", style::clean(l));
+        }
         code
     })
 }
@@ -338,16 +345,17 @@ fn answered(args: &[String]) -> Result<i32, (String, i32)> {
             let mut tty = form::Tty::open().ok_or_else(left)?;
             let look = form::Look::detect(false, tty.width());
             let mut out = std::io::stdout();
-            asked_here(&mut tty, &mut out, look, &row.questions)
-                .filter(|p| !p.answers.is_empty())
-                .ok_or_else(left)?
+            let said = asked_here(&mut tty, &mut out, look, &row.questions);
+            // Nothing that is left reaches the shell as a command.
+            form::Keys::drain(&mut tty);
+            said.filter(|p| !p.answers.is_empty()).ok_or_else(left)?
         }
     };
     let cfg = home::Config::load();
     let remote = remote_of(&cfg).ok_or_else(|| ("Run: coderhelm setup".to_string(), 1))?;
     let done = remote
         .answer_questions(&row.run_id, &post)
-        .map_err(|e| (format!("{}: {e}", row.ticket), 5))?;
+        .map_err(|(e, code)| (format!("{}: {e}", row.ticket), code))?;
     if as_json {
         println!(
             "{}",
@@ -575,14 +583,35 @@ mod tests {
         vec![q("q1"), q("q2")]
     }
 
-    fn typed_in(lines: &[&str]) -> Option<Vec<(String, String)>> {
-        let mut keys = form::Script {
-            lines: lines.iter().map(|l| l.to_string()).collect(),
-            ..Default::default()
-        };
+    /// What reaches the terminal at once, a paste of several lines too.
+    struct Bursts(Vec<Vec<String>>);
+
+    impl form::Keys for Bursts {
+        fn key(&mut self) -> std::io::Result<form::Key> {
+            Ok(form::Key::Quit)
+        }
+        fn line(&mut self) -> std::io::Result<Option<String>> {
+            self.0.retain(|b| !b.is_empty());
+            Ok(self.0.first_mut().map(|b| b.remove(0)))
+        }
+        fn drain(&mut self) {
+            // The burst that was begun: the next one isn't typed yet.
+            if !self.0.is_empty() {
+                self.0.remove(0);
+            }
+        }
+    }
+
+    fn typed_in(bursts: &[&str]) -> Option<Vec<(String, String)>> {
+        typed_to(&two(), bursts)
+    }
+
+    fn typed_to(asked: &[RunQuestion], bursts: &[&str]) -> Option<Vec<(String, String)>> {
+        let lines = |b: &&str| b.split('\n').map(str::to_string).collect();
+        let mut keys = Bursts(bursts.iter().map(lines).collect());
         let mut out = Vec::new();
         let look = form::Look::detect(true, None);
-        let post = asked_here(&mut keys, &mut out, look, &two())?;
+        let post = asked_here(&mut keys, &mut out, look, asked)?;
         let given = post.answers.into_iter();
         Some(given.map(|a| (a.question_id, a.answer)).collect())
     }
@@ -591,7 +620,16 @@ mod tests {
     fn typed_answers_go_out_only_once_the_person_says_so() {
         let q2 = || vec![("q2".to_string(), "Every store".to_string())];
         assert_eq!(typed_in(&["", "Every store", "1"]), Some(q2()));
-        // Two pasted lines, then a look: not these.
+        // A paste answers one question with its first line, and the look
+        // shows that: its other lines neither answer nor agree.
+        let one = &two()[..1];
+        assert_eq!(typed_to(one, &["Online\n1"]), None);
+        assert_eq!(typed_to(one, &["Online\nnot the outlet", "2"]), None);
+        assert_eq!(typed_in(&["Online\nin store", "", "2"]), None);
+        assert_eq!(
+            typed_to(one, &["Online", "1"]),
+            Some(vec![("q1".into(), "Online".into())])
+        );
         assert_eq!(typed_in(&["Online", "and in store", "2"]), None);
         // Left halfway, and nothing answered.
         assert_eq!(typed_in(&["Online"]), None);
@@ -604,7 +642,7 @@ mod tests {
             let args: Vec<String> = a.iter().map(|x| x.to_string()).collect();
             typed(&args).map(|(k, t, j)| (k.cloned().unwrap_or_default(), t, j))
         };
-        for bad in ["--help", "-h", "--jsno"] {
+        for bad in ["--help", "-h", "--jsno", "-help", "-json"] {
             assert!(of(&["FERN-1", bad]).is_err(), "{bad}");
         }
         for words in ["-1", "- only online", "--json is fine"] {
