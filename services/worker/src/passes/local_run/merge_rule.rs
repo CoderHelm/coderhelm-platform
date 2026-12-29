@@ -7,8 +7,8 @@
 //! merge waits for a person, and the status says what for.
 
 use common::local_runs::api::machines::Executor;
+use common::local_runs::store::RunRecord;
 
-use super::tables;
 use crate::clients::github::GitHubClient;
 use crate::WorkerState;
 
@@ -22,7 +22,11 @@ pub(crate) struct Facts {
     /// The flag's line, when the gate said one.
     pub hold_line: String,
     pub person_name: String,
-    pub person_login: String,
+    /// Everybody whose machine wrote some of it, and their logins.
+    pub writers: Vec<String>,
+    pub logins: Vec<String>,
+    /// Those of them whose GitHub account isn't known.
+    pub unknown: Vec<String>,
     /// The person can write to the repository now.
     pub person_writes: bool,
     /// Logins whose latest review approves.
@@ -72,10 +76,15 @@ pub(crate) fn holds(f: &Facts) -> Option<String> {
             f.person_name
         ));
     }
-    let other = f
-        .approved_by
-        .iter()
-        .any(|l| !l.eq_ignore_ascii_case(&f.person_login) && !l.is_empty());
+    // An approval can't be told from their own.
+    if !f.unknown.is_empty() {
+        return Some(format!(
+            "CoderHelm doesn't know the GitHub account of everybody whose machine wrote some of this ({}); a person merges this one.",
+            f.unknown.join(", ")
+        ));
+    }
+    let wrote = |l: &String| f.logins.iter().any(|w| w.eq_ignore_ascii_case(l));
+    let other = f.approved_by.iter().any(|l| !l.is_empty() && !wrote(l));
     if !other && !f.only_there.is_empty() {
         return Some(format!(
             "No CI job here checks {}, which ran only on {}'s machine. Needs a review from someone else before merge.",
@@ -86,76 +95,130 @@ pub(crate) fn holds(f: &Facts) -> Option<String> {
     if !other {
         return Some(format!(
             "Needs a review from someone other than {} before merge.",
-            f.person_name
+            super::multi::names(&f.writers)
         ));
     }
     None
 }
 
-/// The rule for the run behind pull request `number`, read now. `None`
-/// for a pull request no local run wrote.
-#[allow(clippy::too_many_arguments)]
+/// Whose machines wrote some of a pull request.
+#[derive(Default)]
+struct Writers {
+    names: Vec<String>,
+    logins: Vec<String>,
+    /// Those whose GitHub account isn't known.
+    unknown: Vec<String>,
+}
+
+impl Writers {
+    fn add(&mut self, name: &str, login: &str) {
+        let has = |l: &String| l.eq_ignore_ascii_case(login);
+        if login.is_empty() {
+            self.unknown.push(name.to_string());
+        } else if !self.logins.iter().any(has) {
+            self.logins.push(login.to_string());
+            self.names.push(name.to_string());
+        }
+    }
+}
+
+/// From the runs that worked on the pull request, and from its commits: those
+/// CoderHelm wrote from a machine's work have that person as their author.
+async fn writers(
+    state: &WorkerState,
+    github: &GitHubClient,
+    team: &str,
+    (owner, repo, number): (&str, &str, u64),
+    runs: &[RunRecord],
+) -> Result<Writers, String> {
+    let mut all = Writers::default();
+    let mut ids: Vec<String> = runs.iter().flat_map(|r| r.writers()).collect();
+    ids.sort();
+    ids.dedup();
+    for id in &ids {
+        match super::find_member(state, team, id).await? {
+            Some(m) => all.add(&super::person_label(&m), &m.github_login),
+            None => all.add("somebody who left the team", ""),
+        }
+    }
+    let said = |e: Box<dyn std::error::Error + Send + Sync>| {
+        format!("whose work is on the pull request wasn't read ({e})")
+    };
+    let app = github.app_bot_login().await.map_err(said)?;
+    let commits = github.list_pr_commits_all(owner, repo, number).await;
+    for c in commits.map_err(said)? {
+        match common::branch_commits::from_a_machine(&c, &app) {
+            Some(Ok(login)) => all.add(&login, &login),
+            Some(Err(name)) if !all.names.contains(&name) => all.add(&name, ""),
+            _ => {}
+        }
+    }
+    // A run from before the marks keeps only the last landing's name. When it
+    // is nobody's above, that person can't be told from who approved.
+    for r in runs.iter().filter(|r| r.wrote.people.is_empty()) {
+        let name = &r.wrote.name;
+        if !name.is_empty() && !all.names.contains(name) && !ids.contains(name) {
+            all.add(name, "");
+        }
+    }
+    all.unknown.sort();
+    all.unknown.dedup();
+    Ok(all)
+}
+
+/// The rule for pull request `number`, read now. `None` for one that no
+/// machine wrote any of. What can't be read is an error, never a yes.
 pub(crate) async fn check(
     state: &WorkerState,
     github: &GitHubClient,
     team: &str,
-    owner: &str,
-    repo: &str,
-    number: u64,
+    (owner, repo, number): (&str, &str, u64),
+    by_app: bool,
     approved_by: &[String],
     ci_passed: bool,
-) -> Option<String> {
-    let run_id =
-        crate::passes::review_pr::lookup_run_by_pr(state, team, owner, repo, number).await?;
-    let rec = tables(state)
-        .run_local(team, &run_id)
-        .await
-        .ok()
-        .flatten()?;
-    let landed = super::land::rec_text(state, team, &run_id, "local_written_by").await;
-    // By what landed, never by a round that a machine only had.
-    let local = rec.executor == Executor::Local || !landed.is_empty();
-    if !local {
-        return None;
+) -> Result<Option<String>, String> {
+    let full = format!("{owner}/{repo}");
+    let runs = crate::passes::pr_holder::every_run_on(state, team, (&full, number)).await?;
+    if runs.is_empty() && !by_app {
+        return Ok(None);
     }
-    let person = super::member(state, team, &rec.person).await;
-    let (name, login) = match &person {
-        Some(m) => (super::person_label(m), m.github_login.clone()),
-        None => (
-            if rec.person_name.is_empty() {
-                "the assignee".to_string()
-            } else {
-                rec.person_name.clone()
-            },
-            String::new(),
-        ),
+    let wrote = writers(state, github, team, (owner, repo, number), &runs).await?;
+    // By whose work there is, never by a round that a machine only had.
+    let on_a_machine = |r: &&RunRecord| r.executor == Executor::Local || r.has_a_persons_work();
+    let rec = runs.iter().find(on_a_machine);
+    if rec.is_none() && wrote.names.is_empty() && wrote.unknown.is_empty() {
+        return Ok(None);
+    }
+    let of_run = rec.map(|r| r.person.as_str()).unwrap_or_default();
+    let (name, login) = match super::find_member(state, team, of_run).await? {
+        Some(m) => (super::person_label(&m), m.github_login),
+        None => match (wrote.names.first(), wrote.logins.first()) {
+            (Some(name), Some(login)) => (name.clone(), login.clone()),
+            _ => {
+                let named = rec.map(|r| r.person_name.clone());
+                let named = named.filter(|n| !n.is_empty());
+                (named.unwrap_or("the assignee".into()), String::new())
+            }
+        },
     };
     let writes = if login.is_empty() {
         false
     } else {
         super::can_write(&super::github_permission(github, owner, repo, &login).await)
     };
-    let hold = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", super::s(team))
-        .key("run_id", super::s(&run_id))
-        .projection_expression("local_merge_hold")
-        .send()
-        .await
-        .ok()
-        .and_then(|r| r.item)
-        .and_then(|i| {
-            i.get("local_merge_hold")
-                .and_then(|v| v.as_bool().ok())
-                .copied()
-        })
-        .unwrap_or(false);
+    let mut hold = None;
+    for r in &runs {
+        if held(state, team, &r.run_id).await? {
+            hold = Some(r);
+            break;
+        }
+    }
     // The repository's CI decides the rest: `await_merge` comes here only
     // with no check red or running, and `ci_passed` says one of them passed.
-    let there =
-        super::machine_checks::load_in(state, team, &run_id, &format!("{owner}/{repo}")).await;
+    let there = match rec {
+        Some(r) => super::machine_checks::load_in(state, team, &r.run_id, &full).await,
+        None => None,
+    };
     let outside = |failed: bool| -> Vec<String> {
         there
             .iter()
@@ -164,25 +227,46 @@ pub(crate) async fn check(
             .map(|s| s.label.clone())
             .collect()
     };
-    holds(&Facts {
+    let mut everybody = wrote;
+    if !login.is_empty() {
+        everybody.add(&name, &login);
+    }
+    Ok(holds(&Facts {
         ci_silent: !ci_passed
             && there
                 .iter()
                 .any(|k| k.recheck.steps.iter().any(|s| s.in_ci)),
         only_there: outside(false),
         failed_there: outside(true),
-        local,
-        hold,
-        hold_line: rec
-            .gate
-            .first()
+        local: true,
+        hold: hold.is_some(),
+        hold_line: hold
+            .and_then(|r| r.gate.first())
             .map(|g| g.message.clone())
             .unwrap_or_default(),
         person_name: name,
-        person_login: login,
         person_writes: writes,
+        writers: everybody.names,
+        logins: everybody.logins,
+        unknown: everybody.unknown,
         approved_by: approved_by.to_vec(),
-    })
+    }))
+}
+
+/// Whether the upload gate flagged something on a landed round of the run.
+async fn held(state: &WorkerState, team: &str, run_id: &str) -> Result<bool, String> {
+    let read = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", super::s(team))
+        .key("run_id", super::s(run_id))
+        .projection_expression("local_merge_hold")
+        .send()
+        .await
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+    let flag = read.item.unwrap_or_default().remove("local_merge_hold");
+    Ok(flag.is_some_and(|v| v.as_bool().is_ok_and(|b| *b)))
 }
 
 #[cfg(test)]
@@ -193,7 +277,8 @@ mod tests {
         Facts {
             local: true,
             person_name: "Priya Raman".into(),
-            person_login: "priya-raman".into(),
+            writers: vec!["Priya Raman".into()],
+            logins: vec!["priya-raman".into()],
             person_writes: true,
             approved_by: vec!["devon-li".into()],
             ..Default::default()
@@ -230,6 +315,30 @@ mod tests {
             ..facts()
         };
         assert!(holds(&none).is_some());
+    }
+
+    #[test]
+    fn nobody_whose_machine_wrote_some_of_it_approves_it() {
+        let both = Facts {
+            writers: vec!["Priya Raman".into(), "Devon Li".into()],
+            logins: vec!["priya-raman".into(), "devon-li".into()],
+            ..facts()
+        };
+        let line = holds(&both).unwrap();
+        assert!(
+            line.contains("Priya Raman") && line.contains("Devon Li"),
+            "{line}"
+        );
+        let third = Facts {
+            approved_by: vec!["devon-li".into(), "sam-ito".into()],
+            ..both.clone()
+        };
+        assert_eq!(holds(&third), None);
+        let unknown = Facts {
+            unknown: vec!["Ana Moreau".into()],
+            ..third
+        };
+        assert!(holds(&unknown).unwrap().contains("Ana Moreau"));
     }
 
     #[test]

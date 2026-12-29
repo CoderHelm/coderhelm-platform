@@ -8654,39 +8654,259 @@ fn a_round_of_the_cloud_is_done_after_its_step() {
     });
 }
 
-/// The merge rule goes by what landed: a machine's round in the list, of
-/// which nothing landed, doesn't make the run a machine's.
-#[test]
-fn a_machines_round_that_landed_nothing_asks_for_no_review() {
-    use crate::passes::local_run::merge_rule;
-    deep(|| async {
-        for landed in [false, true] {
-            let r = Replay::new().await;
-            let rec = common::local_runs::store::RunRecord::default();
-            let began = common::local_runs::rounds::began(&rec, 1, RoundKind::CiFix, false, 100);
-            let writer = if landed { "Ana Moreau" } else { "" };
-            r.aws.store.put(
-                "runs",
-                &[
-                    ("team_id", json!(TEAM)),
-                    ("run_id", json!(r.run)),
-                    ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
-                    ("pr_number", json!(1)),
-                    ("status", json!("awaiting_ci")),
-                    ("executor", json!("cloud")),
-                    ("runner_person", json!(ANA)),
-                    ("runner_person_name", json!("Ana Moreau")),
-                    ("local_rounds", json!(began.1.as_s().unwrap())),
-                    ("local_written_by", json!(writer)),
-                ],
-            );
-            let github = r.github();
-            let approved = ["ana-moreau".to_string()];
-            let says = merge_rule::check(
-                &r.state, &github, TEAM, "fernway", "shop", 1, &approved, true,
-            )
-            .await;
-            assert_eq!(says.is_some(), landed, "{says:?}");
+/// Who may approve what a person's machine wrote some of.
+mod who_approves {
+    use super::*;
+    use crate::passes::local_run::{land, merge_rule, theirs, tick};
+
+    const ANAS: &str = "ana-moreau";
+
+    impl Replay {
+        /// Nothing says any more that a machine wrote what the run has so far.
+        async fn forgets_its_machine(&self) {
+            self.git.lock().unwrap().squashed_by_coderhelm();
+            let runs = &self.state.config.runs_table_name;
+            let at = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+            self.state
+                .dynamo
+                .update_item()
+                .table_name(runs)
+                .key("team_id", at(TEAM))
+                .key("run_id", at(&self.run))
+                .update_expression("REMOVE local_wrote")
+                .send()
+                .await
+                .unwrap();
         }
-    });
+
+        /// The run went on in the cloud, and only the mark is left of what a
+        /// machine wrote.
+        async fn is_the_clouds(&self) {
+            self.git.lock().unwrap().squashed_by_coderhelm();
+            let zero = || aws_sdk_dynamodb::types::AttributeValue::N("0".into());
+            let sets = [
+                ("executor", text("cloud")),
+                ("local_state", text("moved_to_cloud")),
+                ("runner_person", text("")),
+                ("local_written_by", text("")),
+                ("local_landed_at", zero()),
+                ("local_own_commits", text("[]")),
+                ("local_work_at", text("")),
+                ("local_sent_at", zero()),
+                ("local_work_went", text("")),
+                ("local_checkpoint", text("")),
+            ];
+            self.tables().set_run(TEAM, &self.run, &sets).await.unwrap();
+        }
+
+        async fn rule_in(&self, repo: &str, approved: &str) -> Option<String> {
+            let on = ("fernway", repo, 1);
+            let by = [approved.to_string()];
+            merge_rule::check(&self.state, &self.github(), TEAM, on, true, &by, true)
+                .await
+                .unwrap()
+        }
+
+        /// Ana's own yes is not enough for what her machine wrote, and
+        /// somebody else's is.
+        async fn needs_somebody_else_in(&self, repo: &str, what: &str) {
+            let own = self.rule_in(repo, ANAS).await;
+            let own = own
+                .unwrap_or_else(|| panic!("{what}: nobody else is asked\n{}", self.whole_story()));
+            let says = "someone other than Ana Moreau before";
+            assert!(own.contains(says), "{what}: {own}");
+            assert_eq!(self.rule_in(repo, "devon-li").await, None, "{what}");
+        }
+
+        async fn needs_somebody_else(&self, what: &str) {
+            self.is_the_clouds().await;
+            self.needs_somebody_else_in("shop", what).await;
+        }
+    }
+
+    /// Work of the cloud alone needs nobody but whoever approves it.
+    #[test]
+    fn a_run_of_the_cloud_alone_is_no_machines() {
+        deep(|| async {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            r.forgets_its_machine().await;
+            r.is_the_clouds().await;
+            assert_eq!(r.rule_in("shop", ANAS).await, None, "{}", r.whole_story());
+        });
+    }
+
+    #[test]
+    fn a_first_round_that_landed_is_its_persons() {
+        deep(|| async {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            r.needs_somebody_else("landed").await;
+        });
+    }
+
+    #[test]
+    fn a_settled_conflict_is_its_persons() {
+        deep(|| async {
+            let mut r = Replay::new().await;
+            r.conflicting().await;
+            r.go_on().await;
+            r.forgets_its_machine().await;
+            let settled = r.machine_settles(2, BOTH).await;
+            settled.unwrap_or_else(|e| panic!("{e}\n{}", r.whole_story()));
+            r.needs_somebody_else("a conflict").await;
+        });
+    }
+
+    #[test]
+    fn a_half_done_fix_that_the_cloud_goes_on_from_is_its_persons() {
+        for kind in [
+            RoundKind::ReviewFix,
+            RoundKind::CiFix,
+            RoundKind::HumanReview,
+        ] {
+            deep(move || async move {
+                let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+                let r = Replay::half_a_fix_was_sent(kind, path, half).await;
+                r.forgets_its_machine().await;
+                let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+                tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+                let branch = r.row()["branch"].as_str().unwrap().to_string();
+                let wip = common::run_round::wip_branch(&branch);
+                let there = r.holds(&wip, path);
+                assert_eq!(there.as_deref(), Some(half), "{}", r.whole_story());
+                r.needs_somebody_else(kind.as_str()).await;
+            });
+        }
+    }
+
+    #[test]
+    fn a_first_round_that_the_cloud_finishes_is_its_persons() {
+        deep(|| async {
+            let mut r = Replay::new().await;
+            let look = r.sleeps_over_the_checks().await;
+            r.forgets_its_machine().await;
+            r.aws.store.refuse_sends("\"LocalLand\"");
+            tick::run(&r.state, look).await.unwrap();
+            let there = r.branch_file("src/cart/summary.ts");
+            assert_eq!(there.as_deref(), Some(NOTED), "{}", r.whole_story());
+            r.has_a_pull_request().await;
+            r.needs_somebody_else("carried over").await;
+        });
+    }
+
+    #[test]
+    fn a_copy_that_was_given_back_is_its_persons() {
+        deep(|| async {
+            let r = Replay::a_copy_given_back_landed().await;
+            r.has_a_pull_request().await;
+            r.needs_somebody_else("given back").await;
+        });
+    }
+
+    /// What CoderHelm kept of a run its person took over goes on the branch
+    /// their copy is made from.
+    #[test]
+    fn kept_work_put_on_the_branch_is_its_persons() {
+        deep(|| async {
+            let mut r = Replay::new().await;
+            r.reach_the_code().await;
+            let (branch, key) = keeps(&r, "initial", "src/cart/half.ts", OTHER).await;
+            r.forgets_its_machine().await;
+            let put = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+            assert_eq!(put, Ok(true), "{}", r.whole_story());
+            r.has_a_pull_request().await;
+            r.needs_somebody_else("kept").await;
+        });
+    }
+
+    #[test]
+    fn each_of_several_repositories_is_its_persons() {
+        deep(|| async {
+            let (mut r, landing) = two_repositories_done().await;
+            land::run(&r.state, landing).await.unwrap();
+            r.go_on().await;
+            for repo in ["shop", "mail"] {
+                let own = r.rule_in(repo, ANAS).await;
+                assert!(own.is_some(), "{repo}: {}", r.whole_story());
+            }
+            let wrote = r.tables().run_local(TEAM, &r.run).await.unwrap();
+            assert_eq!(wrote.unwrap().wrote.people, [ANA], "{}", r.whole_story());
+        });
+    }
+
+    /// A commit CoderHelm wrote from a machine's work says it too, when the
+    /// run has nothing of that.
+    #[test]
+    fn a_machines_commit_is_its_persons_without_a_mark() {
+        deep(|| async {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let was = r.git.lock().unwrap().authors();
+            r.forgets_its_machine().await;
+            r.is_the_clouds().await;
+            r.git.lock().unwrap().has_authors(was);
+            r.needs_somebody_else_in("shop", "a commit").await;
+        });
+    }
+
+    /// Retry makes a new run of the ticket, which goes on from the branch.
+    #[test]
+    fn a_retry_keeps_whose_work_it_goes_on_from() {
+        deep(|| async {
+            let mut r = Replay::first_round_landed().await;
+            let first = r.run.clone();
+            r.retries("failed").await;
+            assert_ne!(r.run, first);
+            let t = r.tables();
+            let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
+            assert_eq!(rec.wrote.people, [ANA], "{}", r.whole_story());
+        });
+    }
+
+    /// The mark is there before the work is on any branch, and without it the
+    /// work isn't put there.
+    #[test]
+    fn work_that_cant_be_marked_goes_on_no_branch() {
+        deep(|| async {
+            let r = Replay::new().await;
+            let t = r.tables();
+            assert!(theirs::mark(&t, (TEAM, "no-such-run"), ANA).await.is_err());
+            assert!(theirs::mark(&t, (TEAM, &r.run), " ").await.is_err());
+        });
+    }
+
+    /// The rule never says yes when it couldn't read whose work it is.
+    #[test]
+    fn a_rule_that_cant_read_says_no() {
+        deep(|| async {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            r.git.lock().unwrap().fails_reading_the_pulls_commits = true;
+            let by = ["devon-li".to_string()];
+            let on = ("fernway", "shop", 1);
+            let said = merge_rule::check(&r.state, &r.github(), TEAM, on, true, &by, true).await;
+            assert!(said.is_err(), "{said:?}");
+        });
+    }
+
+    /// A machine's round in the list, of which nothing landed, doesn't make
+    /// the run a machine's.
+    #[test]
+    fn a_machines_round_that_landed_nothing_asks_for_no_review() {
+        deep(|| async {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            r.forgets_its_machine().await;
+            r.is_the_clouds().await;
+            r.a_machine_began(2, RoundKind::CiFix).await;
+            assert_eq!(r.rule_in("shop", ANAS).await, None, "{}", r.whole_story());
+            let sets = [
+                ("runner_person", text(ANA)),
+                ("local_written_by", text("Ana Moreau")),
+            ];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            r.needs_somebody_else_in("shop", "landed").await;
+        });
+    }
 }

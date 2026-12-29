@@ -3574,6 +3574,14 @@ async fn run_passes(
 
     // --- Checkpoint Resume: skip expensive passes if we've already completed them ---
     let checkpoint = load_checkpoint(state, &msg.team_id, run_id).await;
+    // Whose work the run that is retried has, before anything of it is taken
+    // up here.
+    if let Some(prev) = msg.resume_from.as_deref() {
+        if !msg.same_run() && !prev.is_empty() && prev != run_id {
+            let t = local_run::tables(state);
+            local_run::theirs::goes_on_from(&t, (&msg.team_id, run_id), prev).await?;
+        }
+    }
     // A person's Retry of a run that finished its work (implemented, its
     // branch kept, stopped after: the pull request GitHub refused, a check)
     // goes on from that work: the earlier run's checkpoint becomes this

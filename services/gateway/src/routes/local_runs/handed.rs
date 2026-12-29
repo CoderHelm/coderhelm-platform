@@ -726,6 +726,14 @@ pub(super) async fn resume(
     } else {
         "attribute_exists(run_id)"
     };
+    // Their changes may be in what goes on from here.
+    let theirs = [given.by, rec.taken_by.as_str()];
+    let theirs = theirs.into_iter().find(|p| !p.is_empty());
+    let theirs = theirs.map(common::local_runs::wrote::by);
+    let wrote = theirs
+        .as_ref()
+        .map(|(field, _)| format!(" ADD {field} :wrote"));
+    let wrote = wrote.unwrap_or_default();
     // Only while still taken over: a second give-back finds it done.
     let q = state
         .dynamo
@@ -734,7 +742,7 @@ pub(super) async fn resume(
         .key("team_id", s(team))
         .key("run_id", s(run_id))
         .update_expression(
-            format!("SET local_state = :running, {}, local_give_back_at = :e, local_handed_device = :e, local_landing = :e, local_landing_built = :e, local_held_upload = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on", sent::EMPTIED),
+            format!("SET local_state = :running, {}, local_give_back_at = :e, local_handed_device = :e, local_landing = :e, local_landing_built = :e, local_held_upload = :e, local_given_branch = :gb, local_given_head = :gh, local_given_by = :gp, local_given_sent_at = :gt, local_given_sends = :zero, local_given_start_at = :zero, #s = :st, status_run_id = :sri, updated_at = :t REMOVE waiting_on{wrote}", sent::EMPTIED),
         )
         .condition_expression(format!(
             "local_state = :taken AND NOT (#s IN (:merged, :retried, :archived)) AND {} AND {same_press} AND {as_seen}",
@@ -759,6 +767,10 @@ pub(super) async fn resume(
         .expression_attribute_values(":gp", s(given.by))
         .expression_attribute_values(":gt", AttributeValue::N(super::now().to_string()))
         .expression_attribute_values(":zero", AttributeValue::N("0".into()));
+    let q = match theirs {
+        Some((_, person)) => q.expression_attribute_values(":wrote", person),
+        None => q,
+    };
     let q = match no_copy {
         Some(n) => q
             .expression_attribute_values(":told", s(&n.told))
