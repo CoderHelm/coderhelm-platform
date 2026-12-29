@@ -27,6 +27,7 @@ pub(crate) mod pick_here;
 pub(crate) mod plan_here;
 pub(crate) mod sent_work;
 pub(crate) mod team;
+pub(crate) mod theirs;
 pub(crate) mod tick;
 
 use aws_sdk_dynamodb::types::AttributeValue;

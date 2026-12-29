@@ -47,6 +47,7 @@ pub mod sent;
 pub mod store;
 pub mod team_route;
 pub mod trust;
+pub mod wrote;
 
 pub use runner_api as api;
 

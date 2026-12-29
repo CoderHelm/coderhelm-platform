@@ -1067,7 +1067,16 @@ async fn write_kept(
     if now.state != Some(LocalState::TakenOver) || kept != key {
         return Ok(false);
     }
-    land::put_on_branch(&github, on, &sha, earlier(rec.kind, &offered), &paths).await?;
+    let theirs = super::theirs::mark(t, (team, run_id), &acc.person_id).await?;
+    land::put_on_branch(
+        &github,
+        &theirs,
+        on,
+        &sha,
+        earlier(rec.kind, &offered),
+        &paths,
+    )
+    .await?;
     Ok(true)
 }
 
@@ -1353,7 +1362,17 @@ async fn carry_work(
         }
     };
     let paths = land::touched(&acc.commits);
-    match land::put_on_branch(&github, on, &sha, earlier(mv.kind, &part.offered), &paths).await {
+    let theirs = super::theirs::mark(t, (mv.team, mv.run_id), &acc.person_id).await?;
+    match land::put_on_branch(
+        &github,
+        &theirs,
+        on,
+        &sha,
+        earlier(mv.kind, &part.offered),
+        &paths,
+    )
+    .await
+    {
         Err(why) if land::clashed(&why) => {
             let aside = format!("{branch}-machine-{}", l.round);
             // Refused when an earlier try made it.

@@ -1925,13 +1925,12 @@ async fn evaluate(
             state,
             github,
             &msg.team_id,
-            owner,
-            repo,
-            msg.pr_number,
+            (owner, repo, msg.pr_number),
+            by_app,
             &view.approvals.approved_by,
             quarantined.is_some() || view.ci.as_ref().is_some_and(|c| c.passed > 0),
         )
-        .await
+        .await?
         {
             decision.action = Action::WaitForPeople;
             decision.state = STATE_WAITING_APPROVAL;
