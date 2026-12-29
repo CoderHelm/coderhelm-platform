@@ -200,7 +200,7 @@ fn a_failed_deploy_gets_a_revert_ready_for_approval_with_the_evidence() {
     let build = fn_src(src, "\nasync fn build<");
     assert!(build.contains("find_open_pr_for_branch("), "one per merge");
     let run = fn_src(include_str!("../health_check.rs"), "\npub async fn run(");
-    assert!(run.contains("propose_revert(state, &github, &msg, jobs)"));
+    assert!(run.contains("propose_revert(state, &github, &msg, &confirmed, &runs, last)"));
 }
 
 #[test]

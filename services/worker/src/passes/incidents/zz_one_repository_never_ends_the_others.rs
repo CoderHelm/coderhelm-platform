@@ -96,7 +96,7 @@ fn the_loop_builds_the_rest_before_it_asks() {
     let from = src.find("let mut asked: Vec<AskedPr>").expect("the loop");
     let part = &src[from..];
     let built = part.find("let piped = run_repo_pipeline(").unwrap();
-    let kept = part.find("plan_continue::record(").unwrap();
+    let kept = built + part[built..].find("plan_continue::record(").unwrap();
     let whole = part.find("if let Some(e) = whole_run {").unwrap();
     let next = part
         .find("The plan still has tasks in {}: the next step builds them")
