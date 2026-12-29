@@ -1101,7 +1101,7 @@ fn record_key(what: &str, source_key: &str, checks_cmd: &str) -> Option<String> 
     if !folder.starts_with("sandbox/") || !file.starts_with("src-") {
         return None;
     }
-    let cmd = common::sha256_hex(&[checks_cmd]);
+    let cmd = common::sha256_hex(&[&common::whose_failure::READING.to_string(), checks_cmd]);
     Some(format!("{folder}/{what}-{}.json", &cmd[..16]))
 }
 
@@ -2669,7 +2669,8 @@ struct WarmBuild {
 
 /// The S3 keys of a check run's result and of the build started before a
 /// step, for one tree and one command: a check of the same tree with the
-/// same command is the same result.
+/// same command is the same result, as long as CoderHelm reads checks the
+/// same way (`whose_failure::READING`).
 pub fn check_keys(run_id: &str, tree: &str, checks_cmd: &str) -> (String, String) {
     let safe = |s: &str| {
         s.chars()
@@ -2682,7 +2683,7 @@ pub fn check_keys(run_id: &str, tree: &str, checks_cmd: &str) -> (String, String
             })
             .collect::<String>()
     };
-    let cmd = common::sha256_hex(&[checks_cmd]);
+    let cmd = common::sha256_hex(&[&common::whose_failure::READING.to_string(), checks_cmd]);
     let cmd = &cmd[..16];
     let base = format!("sandbox/{}/checks-{}-{cmd}", safe(run_id), safe(tree));
     (format!("{base}.json"), format!("{base}.warm.json"))

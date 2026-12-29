@@ -67,6 +67,12 @@ pub(crate) struct HeldFix {
     /// The pushed fixes every check passed after, with the error before
     /// each: why the code is as it is (`green_fix`).
     pub green: Vec<GreenNote>,
+    /// The `whose_failure::READING` its results were read under.
+    pub reading: u32,
+    /// What held it was read an earlier way: the round's next step runs the
+    /// checks again before anything else ([`HeldFix::read_anew`]). Holds the
+    /// fix's own account.
+    pub recheck: Option<String>,
 }
 
 /// A fix every check passed after.
@@ -96,6 +102,29 @@ pub(crate) struct Waiting {
 }
 
 impl HeldFix {
+    /// A result kept from an earlier way of reading the checks holds
+    /// nothing: the fix stays, and its checks run again. Red again, it is
+    /// held again.
+    fn read_anew(mut self) -> Self {
+        if self.reading == whose_failure::READING {
+            return self;
+        }
+        self.reading = whose_failure::READING;
+        let red = |w: &Waiting| !w.sandbox.holding().is_empty();
+        let notes = if self.waiting.as_ref().is_some_and(red) {
+            self.checks_owed = false;
+            self.waiting.take().map(|w| w.notes)
+        } else {
+            None
+        };
+        if self.waiting.is_none() && !self.why.is_empty() {
+            self.recheck = Some(notes.unwrap_or_default());
+            self.failures.clear();
+            self.same = 0;
+        }
+        self
+    }
+
     /// The facts of a round starting now. `going_on`: it continues an
     /// earlier one's unlanded work, so what held that stays known.
     pub fn begin(
@@ -145,6 +174,7 @@ impl HeldFix {
         self.why = why.trim().to_string();
         self.waiting = waiting;
         self.checks_owed = false;
+        self.recheck = None;
         self
     }
 
@@ -157,6 +187,7 @@ impl HeldFix {
             self.check_head = waiting.head.clone();
         }
         self.waiting = Some(waiting);
+        self.recheck = None;
         self.checks_owed = true;
         self.check_steps += 1;
         self
@@ -167,6 +198,7 @@ impl HeldFix {
     pub fn owe_push(mut self, waiting: Waiting) -> Self {
         self.waiting = Some(waiting);
         self.checks_owed = false;
+        self.recheck = None;
         self
     }
 
@@ -284,9 +316,15 @@ impl HeldFix {
         if self.why.is_empty() {
             return String::new();
         }
+        let anew = if self.recheck.is_some() {
+            " CoderHelm runs the repository's checks another way since then: run them first, and \
+             change nothing for a failure that is gone."
+        } else {
+            ""
+        };
         format!(
             "{HELD_START}The fix on this branch was made but not pushed: {}. Go on from it, never \
-             start over: deal with what held it, then run the checks once on your last edit.",
+             start over: deal with what held it, then run the checks once on your last edit.{anew}",
             self.why.trim_end_matches('.')
         )
     }
@@ -357,12 +395,27 @@ async fn write(state: &WorkerState, team_id: &str, run_id: &str, field: &str, va
 }
 
 pub(crate) async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> HeldFix {
-    serde_json::from_str(&read(state, team_id, run_id, FIELD).await).unwrap_or_default()
+    from_record(&read(state, team_id, run_id, FIELD).await)
+}
+
+/// [`HeldFix`] as a run's record holds it.
+pub(crate) fn from_record(text: &str) -> HeldFix {
+    serde_json::from_str::<HeldFix>(text)
+        .unwrap_or_default()
+        .read_anew()
+}
+
+/// `held` for the run's record.
+pub(crate) fn to_record(held: &HeldFix) -> String {
+    serde_json::to_string(&HeldFix {
+        reading: whose_failure::READING,
+        ..held.clone()
+    })
+    .unwrap_or_default()
 }
 
 pub(crate) async fn save(state: &WorkerState, team_id: &str, run_id: &str, held: &HeldFix) {
-    let text = serde_json::to_string(held).unwrap_or_default();
-    write(state, team_id, run_id, FIELD, text).await;
+    write(state, team_id, run_id, FIELD, to_record(held)).await;
 }
 
 /// The fix landed: nothing is held any more. What the rounds learned

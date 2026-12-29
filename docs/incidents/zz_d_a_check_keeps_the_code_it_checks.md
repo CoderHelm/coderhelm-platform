@@ -1,0 +1,5 @@
+# zz. `zz_d_a_check_keeps_the_code_it_checks`
+
+**What happened:** A repository's lint step wrote a report to a path that starts with a variable, and read its own exit code. CoderHelm runs CI's checks on the files a branch changes. It took the word with the variable for the list of those files, so the linter wrote its report over the first changed file, a test. That file then failed lint and the test run. A finished fix looked red twice, was not pushed, and the run gave up.
+
+**The guarantee:** A variable stands for a list of files only when it is known to be one: filled from `git diff`, from a step that lists the changed files, or fed through `xargs`. A value the workflow sets is put in its place. A command that needs something only CI knows is left to CI, and the check lines say so. A command that names what it checks is not narrowed. A script that reads its own exit code runs whole, so its result means what it means in CI. Whatever a check writes over is put back before the next check. A result kept from before this change holds no fix: the checks run again first, and a check that is red then holds the fix as before.

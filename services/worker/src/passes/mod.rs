@@ -1558,6 +1558,7 @@ pub mod change_wait;
 mod check_plan;
 pub(crate) mod checks;
 pub(crate) mod ci_repro;
+pub(crate) mod ci_shell;
 pub mod code_graph;
 /// The repository's code map: brought to the base before planning, given
 /// to the planner and the coder (`common::code_map`).

@@ -1109,6 +1109,38 @@ pub async fn run(
         _ => None,
     };
     if let Some(held) = &ci_fix {
+        // Held on a result read an earlier way: its checks run again first.
+        // Whatever they say now goes to the push gate, green or red. No
+        // result is none, and the step goes on as any other.
+        if let Some(notes) = &held.recheck {
+            tracing::info!(
+                run_id,
+                "The held fix's checks run again before anything else"
+            );
+            let _ = executor
+                .write_executor
+                .run_checks_impl(CheckScope::Branch)
+                .await;
+            let mut sandbox = executor
+                .write_executor
+                .sandbox_record
+                .lock()
+                .unwrap()
+                .clone();
+            if sandbox.failure.is_none() && !sandbox.ran.is_empty() {
+                executor
+                    .write_executor
+                    .compare_with_before(&mut sandbox, held)
+                    .await;
+                let checks = executor
+                    .write_executor
+                    .check_results
+                    .lock()
+                    .unwrap()
+                    .clone();
+                return Ok(checked_alone(notes.clone(), checks, sandbox));
+            }
+        }
         if let Some(waiting) = held.waiting.clone() {
             let head = github
                 .get_ref(&msg.repo_owner, &msg.repo_name, branch)
@@ -4270,7 +4302,8 @@ impl<'a> WriteToolExecutor<'a> {
                 // check a fix round is spent on.
                 let judged = super::check_plan::judge(&plan, &steps, &changed, &o.output);
                 let codes = judged.codes.clone();
-                let lines = judged.lines(&steps);
+                let mut lines = judged.lines(&steps);
+                lines.extend(super::checks::left_to_ci(&self.ci_commands));
                 let mut record = super::proof::SandboxRecord::from_steps(&steps, &codes);
                 record.failure = judged.unchecked_reason();
                 record.steps = super::check_plan::step_runs(&steps, &judged, &o.output);
