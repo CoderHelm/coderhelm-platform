@@ -8615,8 +8615,10 @@ fn a_plan_done_on_a_machine_stays_done() {
             },
             ..r.given()
         };
+        assert_eq!(r.row()["executor"], json!("local"), "{}", r.whole_story());
         tick::run(&r.state, m).await.unwrap();
-        assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+        // The move went through: nobody has the run until its next round.
+        assert!(r.row()["executor"].is_null(), "{}", r.whole_story());
         let rounds = r.rounds();
         assert_eq!(rounds.len(), 1, "{rounds:?}");
         assert_eq!(rounds[0].executor, Executor::Local, "{rounds:?}");

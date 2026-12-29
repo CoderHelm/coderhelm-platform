@@ -2205,7 +2205,7 @@ mod tests {
             sweep.join().unwrap()
         });
         if next == "writes more" {
-            let last = std::fs::read_to_string(kept().unwrap()).unwrap();
+            let last = std::fs::read_to_string(kept().unwrap().1).unwrap();
             assert!(last.contains("+late"), "{last}");
         }
         let stays = !["does nothing", "writes more"].contains(&next);
