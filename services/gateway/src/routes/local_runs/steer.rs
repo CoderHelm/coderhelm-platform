@@ -268,6 +268,9 @@ fn row_of(i: &Item, person: &str) -> RunRow {
         can_retry: crate::routes::api::RETRIED_FROM.contains(&status.as_str()),
         can_move: mine && move_run::may_move(&rec, &status, move_run::MoveTo::Assignee).is_ok(),
         questions: questions_of(i, &status),
+        // Said by `team_runs`, which knows who asks.
+        waits_since: String::new(),
+        place: 0,
         status,
     }
 }
@@ -391,6 +394,19 @@ pub async fn team_runs(
     match named(&state, team, &ids).await {
         Ok(items) => runs.extend(items.iter().map(|i| row_of(i, person))),
         Err(e) => return unread(e),
+    }
+    if runs.iter().any(|r| r.queued && r.status == "running") {
+        match super::runner::line_of(&state, &c).await {
+            Ok(line) => {
+                for r in runs.iter_mut().filter(|r| r.queued) {
+                    if let Some((since, place)) = line.get(&r.run_id) {
+                        (r.waits_since, r.place) = (since.clone(), *place);
+                    }
+                }
+            }
+            // The rows are right without it: they only say less.
+            Err(e) => tracing::warn!(error = %e, "Waiting rounds not read for a terminal"),
+        }
     }
     ok(RunRows { runs })
 }
