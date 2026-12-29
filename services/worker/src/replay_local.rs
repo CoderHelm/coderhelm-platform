@@ -10120,7 +10120,10 @@ mod who_approves {
             for status in ["completed", "success", "awaiting_ci"] {
                 let is = [
                     ("status", text(status)),
-                    ("status_run_id", text(&format!("{status}#{}", r.run))),
+                    (
+                        "status_run_id",
+                        common::run_ending::restored_sri(status, &r.run),
+                    ),
                 ];
                 r.tables().set_run(TEAM, &r.run, &is).await.unwrap();
                 {
