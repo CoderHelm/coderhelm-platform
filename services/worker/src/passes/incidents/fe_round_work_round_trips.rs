@@ -136,7 +136,7 @@ fn a_new_round_goes_on_from_unfinished_work_on_the_same_head() {
     // The review fix round too: run_fix_round reads a set WIP branch as a
     // continuing round.
     assert!(ci.contains(
-        "fix_round.wip_branch =\n                super::round::carried(&github, &repo_owner, &repo_name, &branch).await?;"
+        "fix_round.wip_branch =\n                super::round::carried(&github, &repo_owner, &repo_name, &branch).await;"
     ));
     let fix = fn_src(src, "async fn run_fix_round(");
     assert!(fix.contains("let continuing = !round.wip_branch.is_empty();"));

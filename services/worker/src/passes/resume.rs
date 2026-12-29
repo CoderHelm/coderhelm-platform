@@ -3596,9 +3596,7 @@ pub async fn run(
         // A round that didn't finish on this same head left its work on
         // the WIP branch: this round goes on from it instead of resetting
         // that branch to the head and doing the work again.
-        // Not known is no answer: beginning without it would forget the held
-        // fix and reset its branch, so this waits for GitHub first.
-        let carried = super::round::carried(&github, &repo_owner, &repo_name, &branch).await?;
+        let carried = super::round::carried(&github, &repo_owner, &repo_name, &branch).await;
         // What CI reported and what held an earlier fix (`held_fix`): the
         // push gate and the round's next steps read it.
         let held = super::held_fix::load(state, &msg.team_id, &msg.run_id)
@@ -4577,8 +4575,7 @@ pub async fn run(
                 // wouldn't give back, a refused push, GitHub busy) keeps the
                 // WIP branch and the round's starting point for the next try
                 // (`round::keeps_work`): deleting it threw the work away.
-                let clean =
-                    !unopened && (fault_plan.clean || next != super::round::AfterFault::RetryClean);
+                let clean = fault_plan.clean && !unopened;
                 if clean {
                     super::round::drop_wip(&round_pr, &ci_round.wip_branch).await;
                 }
@@ -5322,7 +5319,7 @@ pub async fn run(
             // the WIP branch: this one goes on from it (`run_fix_round` reads
             // it as a continuing round), never from a reset one.
             fix_round.wip_branch =
-                super::round::carried(&github, &repo_owner, &repo_name, &branch).await?;
+                super::round::carried(&github, &repo_owner, &repo_name, &branch).await;
             let mut ctx = FixContext {
                 ticket_msg,
                 provider,
@@ -13329,7 +13326,7 @@ async fn resume_multi_repo(
                             // A round that didn't finish on this head left its
                             // work on its WIP branch: this one goes on from it.
                             let carried =
-                                super::round::carried(&github, owner, repo, &p.branch).await?;
+                                super::round::carried(&github, owner, repo, &p.branch).await;
                             let checks =
                                 super::push_checks::failing_keys(&[], &red.logs, &red.checks);
                             let held = super::held_fix::load(state, &msg.team_id, &msg.run_id)

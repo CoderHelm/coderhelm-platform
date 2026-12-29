@@ -544,25 +544,25 @@ pub(crate) fn picks_up(compare: &serde_json::Value) -> bool {
 /// The WIP branch a new round on `pr_branch` goes on from, when one is
 /// left there with unlanded work on the head ([`picks_up`]); "" for a
 /// fresh one. A head that moved since (a person's push, a landed round)
-/// starts fresh: that work was written on an older head. An error is no
-/// answer: the caller waits, and never begins a fresh one on it.
+/// starts fresh: that work was written on an older head.
 pub(crate) async fn carried(
     github: &GitHubClient,
     owner: &str,
     repo: &str,
     pr_branch: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+) -> String {
     let wip = run_round::wip_branch(pr_branch);
-    let c = github.get_diff(owner, repo, pr_branch, &wip).await?;
-    if !picks_up(&c) {
-        return Ok(String::new());
+    match github.get_diff(owner, repo, pr_branch, &wip).await {
+        Ok(c) if picks_up(&c) => {
+            info!(
+                wip,
+                ahead = c["ahead_by"].as_u64().unwrap_or(0),
+                "Going on from the unfinished round's WIP branch"
+            );
+            wip
+        }
+        _ => String::new(),
     }
-    info!(
-        wip,
-        ahead = c["ahead_by"].as_u64().unwrap_or(0),
-        "Going on from the unfinished round's WIP branch"
-    );
-    Ok(wip)
 }
 
 /// What a round that picks up an earlier one's work is told first.

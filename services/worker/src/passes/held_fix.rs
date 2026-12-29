@@ -215,6 +215,7 @@ impl HeldFix {
             .filter(|r| r.head == head && !r.notes.trim().is_empty());
         self.recheck = Some(of_the_fix.map_or(notes.to_string(), |r| r.notes.clone()));
         self.again_head = head.to_string();
+        self.waiting = None;
         self
     }
 
@@ -260,10 +261,13 @@ impl HeldFix {
     }
 
     /// A fix is held on the round's branch, by what the last steps kept.
-    /// (`why` alone may be the words of one whose work went before.)
+    /// (`why` alone may be the words of one whose work went before, and a
+    /// step that ran nothing may have changed nothing.)
     pub fn has_fix(&self) -> bool {
+        let checked = |w: &Waiting| !w.sandbox.ran.is_empty() || w.sandbox.failure.is_some();
         self.recheck.is_some()
-            || self.waiting.is_some()
+            || self.checks_owed
+            || self.waiting.as_ref().is_some_and(checked)
             || self.red_on.is_some()
             || self.same > 0
             || !self.failures.is_empty()

@@ -528,31 +528,27 @@ fn a_failed_read_lets_no_red_fix_out() {
     }
 }
 
-/// A round that begins on red CI asks first whether an earlier one left its
-/// fix. A read that failed is no "no": the fix and its branch stay.
+/// GitHub refuses the landing until the attempts of this step are used: only
+/// the landing failed, so the branch keeps the fix, and the next look lands it.
 #[test]
-fn a_failed_read_throws_no_kept_fix_away() {
+fn a_fix_whose_landing_failed_is_kept() {
     deep(|| async {
-        let r = shop(true, false).await;
+        let mut r = shop(true, false).await;
         let wip = run_round::wip_branch(BRANCH);
-        let was = held_of(&r);
-        let read = format!("/compare/{BRANCH}...{wip}");
-        r.git.lock().unwrap().refuses_once = refused(read);
+        r.git.lock().unwrap().refuses = refused(format!("/git/refs/heads/{BRANCH}"));
         r.time_passes();
         r.resume(r.look()).await;
-        let left = r.git.lock().unwrap().refuses_once;
-        assert!(left.is_none(), "nothing read it\n{}", r.story());
+        not_on_the_pull_request(&r);
         let on = r.git.lock().unwrap().read(&wip, CART);
         assert_eq!(on.as_deref(), Some(FIX), "{}", r.story());
-        let held = held_of(&r);
-        assert_eq!(
-            (&held["why"], &held["failures"]),
-            (&was["why"], &was["failures"])
-        );
+        r.git.lock().unwrap().refuses = None;
+        looks(&mut r).await;
+        let on = r.git.lock().unwrap().read(BRANCH, CART);
+        assert_eq!(on.as_deref(), Some(FIX), "it never landed\n{}", r.story());
     });
 }
 
-/// The same when the branch is known and only can't be opened.
+/// A round's branch that is there and only can't be opened stays.
 #[test]
 fn a_branch_that_cant_be_opened_stays() {
     deep(|| async {
@@ -645,6 +641,11 @@ fn a_second_run_that_gave_nothing_hides_no_red() {
     assert!(!unread.is_on("def", "src-def"));
     assert!(unread.is_on("abc", "src-abc"));
     assert_eq!(unread.red_on.as_ref().unwrap().head, "abc");
+    // A step that ran nothing, kept the same way, is no fix to look for.
+    let idle = HeldFix::default().read_again(Waiting::default());
+    assert!(idle.waiting.is_some() && !idle.has_fix());
+    assert!(unread.has_fix());
+    assert!(unread.run_again("abc", "").waiting.is_none());
     use crate::passes::held_fix::{needed, GONE};
     assert!(!needed(GONE, "wip").contains("is kept"));
     // An earlier version kept only the words.
