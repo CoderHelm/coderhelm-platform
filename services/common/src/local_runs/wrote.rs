@@ -122,7 +122,11 @@ mod tests {
         ] {
             let named = run(&[ana.clone(), sign.clone()]);
             assert_eq!(named.writers(), ["USER#ana"], "{}", sign.0);
-            assert!(run(&[sign.clone()]).has_a_persons_work(), "{}", sign.0);
+            assert!(
+                run(std::slice::from_ref(&sign)).has_a_persons_work(),
+                "{}",
+                sign.0
+            );
         }
         for none in [
             ("local_landed_at", n("0")),
