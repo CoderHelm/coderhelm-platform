@@ -120,5 +120,10 @@ fn every_description_write_settles_with_what_the_run_knows() {
     assert!(passes.contains("msg.answers = ticket_comments::know_decisions("));
     assert!(include_str!("../resume.rs").contains("super::ticket_comments::know_decisions("));
     assert!(include_str!("../feedback.rs").contains("super::ticket_comments::know_decisions("));
-    assert!(include_str!("../implement.rs").contains("answers_note(&msg.answers)"));
+    // The coder gets them in two parts: what was written after its plan was
+    // made stands before the plan.
+    let coder = include_str!("../implement.rs");
+    assert!(coder.contains("steer::other_answers(&msg.answers)"));
+    assert!(coder.contains("answers_note(&others)"));
+    assert!(coder.contains("steer::beside_plan(&msg.answers)"));
 }

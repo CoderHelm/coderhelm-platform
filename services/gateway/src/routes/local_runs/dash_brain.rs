@@ -140,7 +140,7 @@ pub async fn plan(
             "ticket": ticket,
             "repo": repo,
             "plan_version": b.brain.plan_version,
-            "summary": b.plan_summary,
+            "summary": common::steer::plain_summary(&b.plan_summary),
             "tasks": b.plan,
             "approach": b.brain.approach,
             "rationale": b.brain.rationale,

@@ -847,6 +847,7 @@ async fn process_jira_payload(
                         pr_number: pr.pr_number,
                         review_id: 0,
                         review_body: format!("Jira ticket edited by {sender}: {note}"),
+                        said: persons_edit(&payload["user"], &sender, &note),
                         comments: vec![],
                         trigger_author: String::new(),
                         ..Default::default()
@@ -1537,6 +1538,10 @@ async fn handle_jira_comment(
             pr_number,
             review_id: 0,
             review_body: format!("Jira comment by {comment_author}: {comment_body}"),
+            said: vec![common::messages::Said::comment(
+                comment_author,
+                comment_body,
+            )],
             comments: vec![],
             // Not a GitHub comment: nobody to address on the PR.
             trigger_author: String::new(),
@@ -1951,10 +1956,39 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(input).ok()
 }
 
+/// An edit of the ticket, for the run's later rounds too when a person made
+/// it. Without a known type (`accountType`) it is this round's alone, like an
+/// app's.
+fn persons_edit(user: &Value, sender: &str, note: &str) -> Vec<common::messages::Said> {
+    let kind = user["accountType"].as_str().unwrap_or("");
+    let person = matches!(kind, "atlassian" | "customer")
+        && common::ticket_comments::is_person(
+            common::ticket_comments::Source::Jira,
+            sender,
+            kind,
+            "",
+        );
+    let said = person.then(|| common::messages::Said::now(sender, note));
+    said.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Only a person's edit is something later rounds were asked for.
+    #[test]
+    fn an_edit_is_kept_only_when_a_person_is_known_to_have_made_it() {
+        let kept = |user: Value| persons_edit(&user, "Priya Raman", "Make it red").len();
+        assert_eq!(kept(json!({"displayName": "Priya Raman"})), 0);
+        assert_eq!(kept(json!({"accountType": "app"})), 0);
+        assert_eq!(kept(json!({"accountType": "something new"})), 0);
+        assert_eq!(kept(json!({"accountType": "atlassian"})), 1);
+        assert_eq!(kept(json!({"accountType": "customer"})), 1);
+        let own = json!({"accountType": "atlassian"});
+        assert!(persons_edit(&own, "CoderHelm for Jira", "Make it red").is_empty());
+    }
 
     #[test]
     fn a_ticket_is_coderhelms_by_its_label_or_its_assignee() {

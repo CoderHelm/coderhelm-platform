@@ -178,7 +178,8 @@ pub(crate) async fn fill(
             b.approach = approach_text(saved.as_ref(), &words.design);
             b.rationale = rationale_of(&words.proposal);
             let titles: Vec<String> = brief.plan.iter().map(|p| p.title.clone()).collect();
-            b.plan_version = plan_version(&brief.plan_summary, &titles);
+            b.plan_version =
+                plan_version(common::steer::plain_summary(&brief.plan_summary), &titles);
         }
         None => {
             let first: Option<Brief> = t
@@ -198,7 +199,8 @@ pub(crate) async fn fill(
             }
             if b.plan_version.is_empty() && !brief.plan.is_empty() {
                 let titles: Vec<String> = brief.plan.iter().map(|p| p.title.clone()).collect();
-                b.plan_version = plan_version(&brief.plan_summary, &titles);
+                b.plan_version =
+                    plan_version(common::steer::plain_summary(&brief.plan_summary), &titles);
             }
         }
     }

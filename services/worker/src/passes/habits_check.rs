@@ -1231,10 +1231,14 @@ pub async fn record_outside(
     repo: &str,
     number: u64,
     entries: &[(String, String)],
+    told: &common::steer::Told,
 ) {
     if entries.is_empty() {
         return;
     }
+    // Why is the coder's own account: it quotes nobody either.
+    let why = |why: &str| told.clean(why, "needed for what was asked for");
+    let entries: Vec<_> = entries.iter().map(|(f, w)| (f.clone(), why(w))).collect();
     let body = match github.get_pull_request(owner, repo, number).await {
         Ok(p) => p["body"].as_str().unwrap_or("").to_string(),
         Err(e) => {
@@ -1242,7 +1246,7 @@ pub async fn record_outside(
             return;
         }
     };
-    let updated = with_outside(&body, entries);
+    let updated = with_outside(&body, &entries);
     if updated != body {
         if let Err(e) = super::description::save(github, owner, repo, number, &updated).await {
             warn!(error = %e, "Could not record the files changed outside the plan on the PR");

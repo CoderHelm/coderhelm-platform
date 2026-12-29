@@ -8,9 +8,6 @@ use std::collections::{BTreeMap, HashMap};
 use base64::Engine;
 use serde_json::{json, Value};
 
-/// The commit the default branch starts on.
-pub(crate) const BASE: &str = "1111111111111111111111111111111111111111";
-
 pub(crate) const FILES: &[(&str, &str)] = &[
     (
         "src/cart/summary.ts",
@@ -54,6 +51,9 @@ pub(crate) struct Git {
     name: &'static str,
     /// The ticket's second repository, when it has one.
     pub mail: Option<Box<Git>>,
+    /// The commit the default branch starts on: its own id in every
+    /// stand-in, as the client keeps what it read by id ([`Git::sha`]).
+    pub base: String,
     commits: HashMap<String, Commit>,
     trees: HashMap<String, Files>,
     blobs: HashMap<String, Vec<u8>>,
@@ -68,6 +68,8 @@ pub(crate) struct Git {
     pub said: Vec<String>,
     /// The `tests` check on the pull request's head: `None` while it runs.
     pub ci: Option<&'static str>,
+    /// CoderHelm's own review of an older commit.
+    pub own_review: Option<String>,
     /// Who approved the head.
     pub approved_by: Vec<&'static str>,
     pub unknown: Vec<String>,
@@ -99,12 +101,14 @@ impl Git {
             name,
             nth: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             mail: None,
+            base: String::new(),
             commits: HashMap::new(),
             trees: HashMap::new(),
             blobs: HashMap::new(),
             refs: BTreeMap::new(),
             made: 0,
             pull: None,
+            own_review: None,
             other: None,
             said: vec![],
             ci: None,
@@ -116,6 +120,8 @@ impl Git {
             at_commit: None,
             published: BTreeMap::new(),
         };
+        g.base = format!("1111111{:09x}{:024x}", g.nth, 0);
+        let base = g.base.clone();
         let mut files = Files::new();
         for (p, t) in FILES {
             let sha = g.blob(t.as_bytes().to_vec());
@@ -123,7 +129,7 @@ impl Git {
         }
         let tree = g.tree(files);
         g.commits.insert(
-            BASE.into(),
+            base.clone(),
             Commit {
                 tree,
                 parents: vec![],
@@ -132,7 +138,7 @@ impl Git {
                 committer: json!({"name": "Devon Li", "date": "2030-01-01T00:00:00Z"}),
             },
         );
-        g.refs.insert("heads/main".into(), BASE.into());
+        g.refs.insert("heads/main".into(), base);
         g
     }
 
@@ -203,6 +209,16 @@ impl Git {
     pub fn read(&self, branch: &str, path: &str) -> Option<String> {
         let (_, sha) = self.files(branch)?.get(path)?;
         Some(self.text(sha))
+    }
+
+    /// The message of a commit.
+    pub fn message(&self, sha: &str) -> String {
+        self.commits[sha].message.clone()
+    }
+
+    /// Every commit's message, also of those no branch has any more.
+    pub fn messages(&self) -> impl Iterator<Item = &String> {
+        self.commits.values().map(|c| &c.message)
     }
 
     /// The author's name of a commit.
@@ -848,10 +864,10 @@ impl Git {
             }
             ("GET", ["pulls", "1", "files"]) => {
                 let head = self.head();
-                Some((200, json!(self.changed(BASE, &head))))
+                Some((200, json!(self.changed(&self.base, &head))))
             }
             ("GET", ["pulls", "1", "commits"]) => {
-                let of = self.between(BASE, &self.head());
+                let of = self.between(&self.base, &self.head());
                 Some((
                     200,
                     json!(of.iter().map(|c| self.commit_json(c)).collect::<Vec<_>>()),
@@ -867,11 +883,21 @@ impl Git {
                                "submitted_at": "2030-01-02T00:00:00Z", "author_association": "MEMBER",
                                "user": {"login": l, "type": "User", "id": 8}})
                     })
+                    .chain(self.own_review.iter().map(|body| {
+                        json!({"id": 4, "state": "COMMENTED", "commit_id": "0ld", "body": body,
+                               "submitted_at": "2030-01-01T00:00:00Z", "author_association": "NONE",
+                               "user": {"login": "coderhelm[bot]", "type": "Bot", "id": 9}})
+                    }))
                     .collect();
                 Some((200, json!(all)))
             }
-            ("GET", ["commits", at, "check-runs"]) => {
-                let sha = self.commit_of(at)?;
+            ("PUT", ["pulls", "1", "reviews", "4"]) => {
+                self.own_review = Some(s("body"));
+                Some((200, json!({"id": 4, "body": s("body")})))
+            }
+            // By its id or by its branch, whose name may have a slash.
+            ("GET", ["commits", at @ .., "check-runs"]) => {
+                let sha = self.commit_of(&at.join("/"))?;
                 let runs = match (self.pull.is_some() && sha == self.head(), self.ci) {
                     (false, _) => vec![],
                     (true, None) => vec![
@@ -886,7 +912,7 @@ impl Git {
                 };
                 Some((200, json!({"total_count": runs.len(), "check_runs": runs})))
             }
-            ("GET", ["commits", _, "status"]) => Some((
+            ("GET", ["commits", .., "status"]) => Some((
                 200,
                 json!({"state": "pending", "total_count": 0, "statuses": []}),
             )),

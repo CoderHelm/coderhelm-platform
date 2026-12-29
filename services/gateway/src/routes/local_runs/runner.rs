@@ -1591,6 +1591,32 @@ pub async fn poll(
 
 // ── Claim ──────────────────────────────────────────────────────────────
 
+/// What people wrote before this run started is in the brief, and the machine
+/// has it from here. A round that starts once more says so.
+async fn words_given(
+    state: &AppState,
+    (team, run_id): (&str, &str),
+    brief: &mut runner_api::run::Brief,
+    device: &str,
+) {
+    let runs = state.config.runs_table_name.as_str();
+    let had = common::steer::read(&state.dynamo, runs, team, run_id).await;
+    let had = had.ok().flatten().unwrap_or_default();
+    let again = |m: &common::steer::Message| m.is_carried() && !m.picked_at.is_empty();
+    if had.iter().any(again) {
+        for a in brief.answers.iter_mut() {
+            if let Some(q) = common::steer::given_again(&a.question) {
+                a.question = q;
+            }
+        }
+    }
+    let by = format!("local:{device}");
+    let db = (&state.dynamo, runs);
+    if let Err(e) = common::steer::mark_given(db, (team, run_id), &by).await {
+        warn!(run_id, error = %e, "Not noted that the machine has what was written to the run");
+    }
+}
+
 /// Claim an offer: a new lease (epoch), a run token, a read-only clone
 /// token for the one repository, and the brief.
 #[utoipa::path(post, path = "/api/runner/runs/{run_id}/claim", tag = "Runner", request_body = ClaimRequest,
@@ -1837,6 +1863,10 @@ pub async fn claim(
             return unavailable("Clone token not minted", e);
         }
     };
+    if matches!(w.kind(), RoundKind::Initial | RoundKind::Answer) {
+        let run = (team_id.as_str(), run_id.as_str());
+        on_heap(|| words_given(&state, run, &mut brief, &c.device.device_id)).await;
+    }
     let rec = RunRecord {
         run_id: run_id.clone(),
         round: w.round,
