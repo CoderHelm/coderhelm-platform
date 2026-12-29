@@ -1181,7 +1181,8 @@ fn opened(cmd: &str) -> &str {
     let cmd = CASE.find(cmd).map_or(cmd, |m| &cmd[m.end()..]);
     let chars: Vec<char> = cmd.chars().collect();
     let (bare_at, _) = outside(&chars);
-    let find = |x: char| (0..chars.len()).filter(|&i| bare_at[i] && chars[i] == x);
+    let (bare, all) = (&bare_at, &chars);
+    let find = |x: char| (0..all.len()).filter(move |&i| bare[i] && all[i] == x);
     let Some(end) = find(')').next() else {
         return cmd;
     };

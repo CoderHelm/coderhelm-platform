@@ -1106,6 +1106,17 @@ pub(crate) fn changed_from_trees(
     out
 }
 
+/// Whether two commits hold the same files. One that can't be read may not.
+async fn same_files(github: &GitHubClient, owner: &str, repo: &str, a: &str, b: &str) -> bool {
+    match (
+        github.get_tree_sha(owner, repo, a).await,
+        github.get_tree_sha(owner, repo, b).await,
+    ) {
+        (Ok(a), Ok(b)) => !a.is_empty() && a == b,
+        _ => false,
+    }
+}
+
 /// Every file at `git_ref` with its blob. A list GitHub cut short is an error:
 /// a file missing from it, or without its blob, would read as unchanged.
 async fn blobs(
@@ -1252,6 +1263,9 @@ pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) 
                     .into(),
             );
         }
+        // A run that ended made its commits one: another head, the same
+        // files. Nobody changed anything the round could clash with.
+        Ok(head) if head != base_sha && same_files(github, owner, repo, &head, base_sha).await => {}
         Ok(head) if head != base_sha => {
             let theirs: Vec<String> = github
                 .get_diff(owner, repo, base_sha, &head)
