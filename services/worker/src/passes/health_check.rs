@@ -33,10 +33,18 @@
 //!
 //! One comment per merge, edited in place on a later verdict. It reports; it
 //! never rolls back a shared branch.
+//!
+//! A failed deploy of CoderHelm's own change is read before a revert is
+//! proposed (`deploy_failure`): its jobs may run again once first. After the
+//! failure was reported, the watch asks GitHub once an hour for two days
+//! ([`later_look`]) whether a later deploy that holds the merge passed, and
+//! says on the comment and the revert that it is probably not needed. It
+//! closes nothing.
 
 use crate::clients::github::GitHubClient;
 use crate::models::{FollowedDeploy, HealthCheckMessage};
 use crate::WorkerState;
+use common::messages::{LaterDeploy, LaterJob, RanAgain};
 use std::collections::HashSet;
 use tracing::{error, info, warn};
 
@@ -67,6 +75,8 @@ const FAILING: [&str; 4] = ["failure", "timed_out", "cancelled", "startup_failur
 /// One check or job of the deploy being judged.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Job {
+    /// The check run's id: an Actions job's own id too.
+    pub id: u64,
     pub name: String,
     pub status: String,
     pub conclusion: String,
@@ -87,6 +97,7 @@ impl Job {
     pub fn from_check_run(v: &serde_json::Value) -> Job {
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
         Job {
+            id: v["id"].as_u64().unwrap_or(0),
             name: s("name"),
             status: s("status"),
             conclusion: s("conclusion"),
@@ -153,6 +164,8 @@ pub struct WfRun {
     pub run_started_at: String,
     pub updated_at: String,
     pub suite_id: u64,
+    /// Its workflow's file.
+    pub path: String,
 }
 
 impl WfRun {
@@ -172,6 +185,7 @@ impl WfRun {
             run_started_at: s("run_started_at"),
             updated_at: s("updated_at"),
             suite_id: v["check_suite_id"].as_u64().unwrap_or(0),
+            path: s("path"),
         }
     }
 
@@ -690,7 +704,7 @@ fn waiting_line(j: &Job) -> String {
     }
 }
 
-fn job_line(j: &Job) -> String {
+pub(super) fn job_line(j: &Job) -> String {
     let what = if j.done() {
         j.conclusion.replace('_', " ")
     } else {
@@ -1198,6 +1212,10 @@ pub async fn run(state: &WorkerState, msg: HealthCheckMessage) -> Result<(), Box
     )?;
     let now = chrono::Utc::now().timestamp();
     let mut msg = msg;
+    if msg.later.is_some() {
+        later_look(state, &github, msg, now).await;
+        return Ok(());
+    }
     let merged_at = *msg.merged_at.get_or_insert(now);
 
     let (jobs, follows, carried, runs) = match read_deploy(&github, &msg).await {
@@ -1311,7 +1329,10 @@ pub async fn run(state: &WorkerState, msg: HealthCheckMessage) -> Result<(), Box
                 mut notes,
                 confirmed,
             } = settle(verdict, old, blames);
-            if !speaks(msg.quiet, Some(&verdict)) {
+            // A deploy that was run again after it failed is spoken for: its
+            // comment says red until this look.
+            let ran_again = msg.ran_again.clone();
+            if !speaks(msg.quiet && ran_again.is_none(), Some(&verdict)) {
                 info!(pr = msg.pr_number, sha = %msg.merge_sha, ?verdict, "Health check: quiet watch, nothing failed because of the merge, nothing to report");
                 return Ok(());
             }
@@ -1320,22 +1341,59 @@ pub async fn run(state: &WorkerState, msg: HealthCheckMessage) -> Result<(), Box
             notes.off_default = off_default(&github, &msg).await;
             let mut body = render_with(&msg.merge_sha, &verdict, &follows, &notes);
             // A failed deploy of CoderHelm's own change, new, attributable
-            // to this merge and confirmed: the revert is opened, ready for
-            // the team's approval, with these failures as its evidence.
-            // Never merged here, and never for a failure not confirmed.
-            let mut again = false;
+            // to this merge and confirmed: its log is read, its jobs may run
+            // again once, and the revert is opened, ready for the team's
+            // approval, with what was read as its evidence. Never merged
+            // here, and never for a failure not confirmed.
+            let mut did = None;
             if let (Verdict::Failed(_), false) = (&verdict, confirmed.is_empty()) {
-                let jobs = &confirmed;
-                if let Some((line, retry)) = propose_revert(state, &github, &msg, jobs).await {
-                    body = with_revert_line(&body, &line);
-                    again = retry;
+                let last = !revert_looks_again(now, merged_at);
+                match propose_revert(state, &github, &msg, &confirmed, &runs, last).await {
+                    Did::NotOurs => {}
+                    // Its revert is open and its comment says so. The worker
+                    // that did it may have died before its next message: the
+                    // look for a later deploy goes on from here too.
+                    Did::SaidAlready { revert, comment } => {
+                        msg.later =
+                            later_of(&github, &msg, &confirmed, &runs, (revert, comment), now)
+                                .await;
+                        if msg.later.is_some() {
+                            send_tick(state, &msg, LATER_EVERY_SECS).await;
+                        }
+                        return Ok(());
+                    }
+                    Did::Said(s) => {
+                        body = told(&body, &s.brief, &s.line);
+                        did = Some(s);
+                    }
                 }
+            } else if let Some(r) = &ran_again {
+                body = with_revert_line(&body, &passed_again_line(&verdict, r));
+                passed_again(state, &msg, &verdict, r).await;
             }
             upsert_comment(&github, &msg, &body).await;
-            // GitHub failed for a moment while the revert was built: the
-            // watch looks again, and that look builds it (one per merge).
-            if again && revert_looks_again(now, merged_at) {
-                send_tick(state, &msg, backoff(msg.attempts)).await;
+            match did {
+                // The jobs run again, or GitHub failed for a moment while
+                // the revert was built: the watch looks again, and that look
+                // builds it (one per merge).
+                Some(Said {
+                    again: Some(delay),
+                    ran_again,
+                    ..
+                }) => {
+                    msg.ran_again = ran_again.or(msg.ran_again.take());
+                    if revert_looks_again(now, merged_at) {
+                        send_tick(state, &msg, delay).await;
+                    }
+                }
+                Some(s) => {
+                    msg.later =
+                        later_of(&github, &msg, &confirmed, &runs, (s.revert, body), now).await;
+                    if msg.later.is_some() {
+                        send_tick(state, &msg, LATER_EVERY_SECS).await;
+                    }
+                }
+                None => {}
             }
             info!(pr = msg.pr_number, sha = %msg.merge_sha, ?verdict, "Health check reported");
         }
@@ -1365,6 +1423,56 @@ pub fn with_revert_line(body: &str, line: &str) -> String {
     }
 }
 
+/// The comment on a failure that was read: what failed, what is live and
+/// what CoderHelm did about it. A comment shows five lines and anything past
+/// them is cut, so the decision keeps its place: what `body` says beside the
+/// failure is added only where there is room, but a deploy from another
+/// branch is always said.
+pub fn told(body: &str, brief: &[String], line: &str) -> String {
+    const MAX: usize = common::comment_style::MAX_LINES;
+    let mut parts = body.split("\n\n");
+    let head = parts.next().unwrap_or("").trim().to_string();
+    let rest: Vec<&str> = parts
+        .map(str::trim)
+        .filter(|p| !p.starts_with("- ") && !p.contains(" Rolling a deploy back needs"))
+        .collect();
+    let (mark, rest): (Vec<&str>, Vec<&str>) =
+        rest.into_iter().partition(|p| p.starts_with("<!--"));
+    let (warned, rest): (Vec<&str>, Vec<&str>) = rest.into_iter().partition(|p| p.starts_with('⚠'));
+    let mut brief = brief.to_vec();
+    let fixed = 1 + warned.len() + line.lines().count();
+    brief.truncate(MAX.saturating_sub(fixed).max(1));
+    let room = MAX.saturating_sub(fixed + brief.len());
+    let mut out = vec![head];
+    out.extend(warned.iter().map(|p| p.to_string()));
+    out.extend(brief);
+    out.push(line.to_string());
+    out.extend(rest.iter().take(room).map(|p| p.to_string()));
+    out.extend(mark.iter().map(|p| p.to_string()));
+    out.join("\n\n")
+}
+
+/// [`told`] once a later deploy that holds the change passed: that goes
+/// first, then what failed and what was done about it.
+fn told_later(comment: &str, later: &str, merge_sha: &str) -> String {
+    let lines: Vec<&str> = comment
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("<!--"))
+        .collect();
+    let mut out = vec![lines.first().copied().unwrap_or(""), later];
+    out.extend(lines.iter().find(|l| l.starts_with("- ")));
+    if let Some(last) = lines
+        .last()
+        .filter(|l| lines.len() > 1 && !l.starts_with("- "))
+    {
+        out.push(last);
+    }
+    let mark = marker(merge_sha);
+    out.push(&mark);
+    out.join("\n\n")
+}
+
 /// Whether a revert GitHub failed to build for a moment is built again on
 /// a later look: while the merge is inside the watch's safety ceiling, the
 /// same bound every other look of the watch has.
@@ -1372,57 +1480,489 @@ pub fn revert_looks_again(now: i64, merged_at: i64) -> bool {
     now - merged_at < SAFETY_CEILING_SECS
 }
 
+/// What was done about a failed deploy.
+enum Did {
+    /// Somebody else's pull request: nothing but the report.
+    NotOurs,
+    /// The revert is open and the comment names it.
+    SaidAlready {
+        revert: u64,
+        comment: String,
+    },
+    Said(Said),
+}
+
+struct Said {
+    /// What failed and what is live, for the comment.
+    brief: Vec<String>,
+    /// What the comment says about it.
+    line: String,
+    /// Look again in this many seconds: nothing is settled yet.
+    again: Option<i64>,
+    ran_again: Option<RanAgain>,
+    /// The open revert, 0 for none.
+    revert: u64,
+}
+
 /// The deploy of a merge failed on checks that passed before it. When the
-/// merged pull request is CoderHelm's own, the revert pull request is
-/// opened (or found) and its line returned, with whether the watch should
-/// look again to build it (GitHub failed for a moment,
-/// `deploy_revert::Outcome::Retry`); `None` for anyone else's.
+/// merged pull request is CoderHelm's own, the failure is read
+/// (`deploy_failure::read`) and the revert pull request is opened (or
+/// found) where it calls for one, with what was read as its evidence. The
+/// watch looks again while the failed jobs run a second time, or to build
+/// the revert when GitHub failed for a moment
+/// (`deploy_revert::Outcome::Retry`).
 async fn propose_revert(
     state: &WorkerState,
     github: &GitHubClient,
     msg: &HealthCheckMessage,
     failed: &[Job],
-) -> Option<(String, bool)> {
-    let run_id = super::review_pr::lookup_run_by_pr(
+    runs: &[WfRun],
+    last: bool,
+) -> Did {
+    let Some(run_id) = super::review_pr::lookup_run_by_pr(
         state,
         &msg.team_id,
         &msg.repo_owner,
         &msg.repo_name,
         msg.pr_number,
     )
-    .await?;
-    let evidence: Vec<String> = failed.iter().map(job_line).collect();
-    let outcome = super::deploy_revert::propose(
-        github,
-        &super::deploy_revert::Request {
-            owner: &msg.repo_owner,
-            repo: &msg.repo_name,
-            pr_number: msg.pr_number,
-            merge_sha: &msg.merge_sha,
-            base_branch: &msg.base_branch,
-            cause: super::deploy_revert::Cause::DeployFailed,
-            evidence: &evidence,
-        },
-    )
-    .await;
-    let line = super::deploy_revert::report_line(&outcome);
+    .await
+    else {
+        return Did::NotOurs;
+    };
+    if let Some((revert, comment)) = revert_said(github, msg).await {
+        return Did::SaidAlready { revert, comment };
+    }
+    let read = super::deploy_failure::read(state, github, msg, &run_id, failed, runs, last).await;
+    let mut said = Said {
+        brief: read.brief,
+        line: String::new(),
+        again: None,
+        ran_again: None,
+        revert: 0,
+    };
+    let line = match read.next {
+        super::deploy_failure::Next::Wait { line, secs, ran } => {
+            said.again = Some(secs);
+            said.ran_again = Some(ran);
+            line
+        }
+        super::deploy_failure::Next::Report(line) => line,
+        super::deploy_failure::Next::Revert { confirmed } => {
+            let outcome = super::deploy_revert::propose(
+                github,
+                &super::deploy_revert::Request {
+                    owner: &msg.repo_owner,
+                    repo: &msg.repo_name,
+                    pr_number: msg.pr_number,
+                    merge_sha: &msg.merge_sha,
+                    base_branch: &msg.base_branch,
+                    cause: if confirmed {
+                        super::deploy_revert::Cause::DeployFailed
+                    } else {
+                        super::deploy_revert::Cause::DeployFailedUnconfirmed
+                    },
+                    evidence: &read.evidence,
+                },
+            )
+            .await;
+            if matches!(outcome, super::deploy_revert::Outcome::Retry(_)) && !last {
+                said.again = Some(backoff(msg.attempts));
+            }
+            if let super::deploy_revert::Outcome::Opened { number, .. }
+            | super::deploy_revert::Outcome::Exists { number, .. } = &outcome
+            {
+                said.revert = *number;
+            }
+            let line = super::deploy_revert::report_line(&outcome);
+            if confirmed {
+                line
+            } else {
+                format!("The cause isn't confirmed: the failure doesn't show that this change broke it. {line}")
+            }
+        }
+    };
     super::add_progress_note(
         state,
         &msg.team_id,
         &run_id,
         &format!(
-            "The deploy of the merge `{}` failed on checks that passed before it ({}). {line}",
+            "The deploy of the merge `{}` failed on checks that passed before it ({}). {}",
             short(&msg.merge_sha),
             failed
                 .iter()
                 .map(|j| j.name.as_str())
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            line.replace('\n', " ")
         ),
     )
     .await;
-    let again = matches!(outcome, super::deploy_revert::Outcome::Retry(_));
-    Some((line, again))
+    said.line = line;
+    Did::Said(said)
+}
+
+/// Whether the merge's revert is open and the comment on the merged pull
+/// request names it: a look that comes twice has nothing to add. The
+/// revert's number and that comment.
+async fn revert_said(github: &GitHubClient, msg: &HealthCheckMessage) -> Option<(u64, String)> {
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let branch = super::deploy_revert::branch(msg.pr_number, &msg.merge_sha);
+    let open = github
+        .find_open_pr_for_branch(owner, repo, &branch)
+        .await
+        .ok()??;
+    let number = open["number"].as_u64()?;
+    let revert = format!("#{number}");
+    // `#4` is not named by `#41`.
+    let names = |b: &str| {
+        b.match_indices(&revert)
+            .any(|(i, m)| !b[i + m.len()..].starts_with(|c: char| c.is_ascii_digit()))
+    };
+    // The comment's own slot: posting it drops every other marker.
+    let mark = format!("health:{}", msg.merge_sha);
+    github
+        .list_issue_comments(owner, repo, msg.pr_number)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|c| c["body"].as_str())
+        .find(|b| b.contains(&mark) && names(b))
+        .map(|b| (number, b.to_string()))
+}
+
+/// What is said of a deploy that failed, was run again and did not fail.
+fn passed_again_line(v: &Verdict, r: &RanAgain) -> String {
+    let how = match v {
+        Verdict::Green | Verdict::NotBlamed(_) if r.taken => {
+            "It failed once and passed when CoderHelm ran the failed jobs again on the same \
+             commit, so no revert was opened."
+        }
+        Verdict::Green | Verdict::NotBlamed(_) => {
+            "It failed once and then passed on the same commit, so no revert was opened."
+        }
+        _ if !r.taken => "It failed once.",
+        _ => "It failed once and CoderHelm ran the failed jobs again on the same commit.",
+    };
+    format!("{how} The first time: {}", r.failure)
+}
+
+/// A deploy that failed and passed on one commit goes on the repository's
+/// record of flaky checks, which later failures are judged with.
+async fn passed_again(state: &WorkerState, msg: &HealthCheckMessage, v: &Verdict, r: &RanAgain) {
+    if *v != Verdict::Green {
+        return;
+    }
+    super::flaky::observe(
+        state,
+        &msg.team_id,
+        &format!("{}/{}", msg.repo_owner, msg.repo_name),
+        &r.workflows,
+        &common::flaky_checks::Observation {
+            kind: common::flaky_checks::Kind::PassedOnRerun,
+            at: chrono::Utc::now().to_rfc3339(),
+            pr: msg.pr_number,
+            sha: msg.merge_sha.clone(),
+            line: String::new(),
+        },
+    )
+    .await;
+}
+
+/// How often GitHub is asked for a later deploy, and for how long.
+const LATER_EVERY_SECS: i64 = 3600;
+const LATER_FOR_SECS: i64 = 2 * 24 * 3600;
+/// Later commits compared with the merge in one look.
+const LATER_COMMITS: usize = 10;
+
+/// One look for a later deploy that holds the merge and passed the jobs
+/// that failed. Found, the comment and the revert's description say the
+/// revert is probably not needed; it stays open for people to decide. No
+/// event reaches the worker for a deploy a person's merge starts, so it is
+/// asked once an hour. A queue message waits 15 minutes at most: the ones in
+/// between ask nothing.
+async fn later_look(
+    state: &WorkerState,
+    github: &GitHubClient,
+    mut msg: HealthCheckMessage,
+    now: i64,
+) {
+    let Some(mut l) = msg.later.clone() else {
+        return;
+    };
+    if now >= l.next {
+        let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+        let mut revert_body = None;
+        if l.revert > 0 {
+            match github.get_pull_request(owner, repo, l.revert).await {
+                Ok(p) if p["state"].as_str() != Some("open") => return,
+                Ok(p) => revert_body = Some(p["body"].as_str().unwrap_or("").to_string()),
+                Err(e) => {
+                    warn!(pr = l.revert, error = %e, "Health check: could not read the revert")
+                }
+            }
+        }
+        match later_pass(github, &msg, &l).await {
+            Ok(Some((sha, url))) => {
+                let run = if url.is_empty() {
+                    "A later deploy".to_string()
+                } else {
+                    format!("[A later deploy]({url})")
+                };
+                let what = format!(
+                    "{run} passed on `{}`, which holds this change: {}.",
+                    short(&sha),
+                    l.jobs
+                        .iter()
+                        .map(|j| format!("`{}`", j.name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                let mut said = what.clone();
+                if let Some(body) = revert_body {
+                    said.push_str(&format!(
+                        "\nThe revert #{} is probably not needed. CoderHelm leaves it open: \
+                         people decide.",
+                        l.revert
+                    ));
+                    let line = format!("{what} CoderHelm leaves this open: people decide.");
+                    if let Some(b) = super::deploy_revert::with_later_pass(&body, &line) {
+                        if let Err(e) =
+                            super::description::save(github, owner, repo, l.revert, &b).await
+                        {
+                            warn!(pr = l.revert, error = %e, "Health check: could not say on the revert that a later deploy passed");
+                        }
+                    }
+                }
+                let body = told_later(&l.comment, &said, &msg.merge_sha);
+                upsert_comment(github, &msg, &body).await;
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(pr = msg.pr_number, error = %e, "Health check: could not look for a later deploy")
+            }
+        }
+        l.next = now + LATER_EVERY_SECS;
+    }
+    if l.next - l.since > LATER_FOR_SECS {
+        return;
+    }
+    let delay = l.next - now;
+    msg.later = Some(l);
+    send_tick(state, &msg, delay).await;
+}
+
+/// A tag's name with its numbers left out: `v1.2.3` and `v1.10.0` are the
+/// same kind of release, `v1.2.3-rc.1` is another.
+fn tag_kind(tag: &str) -> String {
+    let mut out = String::new();
+    for c in tag.chars() {
+        match c {
+            c if !c.is_ascii_digit() => out.push(c),
+            _ if out.ends_with('#') => {}
+            _ => out.push('#'),
+        }
+    }
+    out
+}
+
+/// What a later deploy must pass to say anything about this failure. `None`
+/// when a failed job's workflow or the step it failed at isn't known:
+/// nothing could be compared.
+async fn later_of(
+    github: &GitHubClient,
+    msg: &HealthCheckMessage,
+    failed: &[Job],
+    runs: &[WfRun],
+    (revert, comment): (u64, String),
+    now: i64,
+) -> Option<LaterDeploy> {
+    let at = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let mut listed: Option<(u64, Vec<serde_json::Value>)> = None;
+    let mut jobs: Vec<LaterJob> = Vec::new();
+    for j in failed {
+        let run = runs
+            .iter()
+            .find(|r| j.suite_id != 0 && r.suite_id == j.suite_id && !r.path.is_empty())?;
+        let of_run = match listed.take().filter(|(id, _)| *id == run.id) {
+            Some((_, l)) => l,
+            None => super::deploy_failure::jobs_of(github, at, run.id).await,
+        };
+        let step = of_run
+            .iter()
+            .find(|l| l["id"].as_u64() == Some(j.id))
+            .map(super::deploy_failure::failed_step)
+            .filter(|s| !s.is_empty())?;
+        listed = Some((run.id, of_run));
+        jobs.push(LaterJob {
+            name: j.name.clone(),
+            step,
+            workflow: workflow_path(run).to_string(),
+            tag: if run.head_branch == msg.base_branch {
+                String::new()
+            } else {
+                tag_kind(&run.head_branch)
+            },
+            failed_at: epoch(&j.completed_at).unwrap_or(now),
+        });
+    }
+    (!jobs.is_empty()).then_some(LaterDeploy {
+        revert,
+        jobs,
+        since: now,
+        next: now + LATER_EVERY_SECS,
+        comment,
+    })
+}
+
+/// Whether a run's job ran the step that had failed, and it passed. A job
+/// can pass with its deploy step skipped, and then nothing was deployed; so
+/// it is when a step after it or another job that says it deploys was.
+async fn passed_the_step(
+    github: &GitHubClient,
+    msg: &HealthCheckMessage,
+    job: &LaterJob,
+    run: u64,
+) -> bool {
+    let at = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let listed = super::deploy_failure::jobs_of(github, at, run).await;
+    let named = |l: &serde_json::Value| l["name"].as_str() == Some(job.name.as_str());
+    let left_out = |v: &serde_json::Value| {
+        v["conclusion"].as_str() == Some("skipped")
+            && common::deploy_stats::says_deploy(v["name"].as_str().unwrap_or(""))
+    };
+    let after = |l: &serde_json::Value| {
+        let steps = l["steps"].as_array().cloned().unwrap_or_default();
+        steps
+            .into_iter()
+            .skip_while(|s| s["name"].as_str() != Some(job.step.as_str()))
+            .skip(1)
+            .any(|s| left_out(&s))
+    };
+    if listed
+        .iter()
+        .any(|l| if named(l) { after(l) } else { left_out(l) })
+    {
+        return false;
+    }
+    let steps: Vec<&serde_json::Value> = listed
+        .iter()
+        .filter(|l| named(l))
+        .filter_map(|l| l["steps"].as_array())
+        .flatten()
+        .filter(|s| !job.step.is_empty() && s["name"].as_str() == Some(job.step.as_str()))
+        .collect();
+    !steps.is_empty()
+        && steps
+            .iter()
+            .all(|s| s["conclusion"].as_str() == Some("success"))
+}
+
+/// A run's workflow file, without the ref GitHub may add to it.
+fn workflow_path(r: &WfRun) -> &str {
+    r.path.split('@').next().unwrap_or("")
+}
+
+/// The successful runs that could pass `job` later: of its own workflow, on
+/// the base branch, or on a tag of the same kind when it failed on one. A
+/// pull request's own branch says nothing of a deploy.
+async fn runs_like(
+    github: &GitHubClient,
+    msg: &HealthCheckMessage,
+    job: &LaterJob,
+) -> Result<Vec<WfRun>, BoxErr> {
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let since = chrono::DateTime::from_timestamp(msg.merged_at.unwrap_or(job.failed_at) - 60, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let file = job.workflow.rsplit('/').next().unwrap_or("");
+    let branch = if job.tag.is_empty() {
+        msg.base_branch.as_str()
+    } else {
+        ""
+    };
+    let listed = github
+        .list_passed_runs_since(owner, repo, file, branch, &since)
+        .await?;
+    let listed: Vec<WfRun> = listed.iter().map(WfRun::from_json).collect();
+    let mut out = Vec::new();
+    for r in listed {
+        if workflow_path(&r) != job.workflow || !r.deploys_commit() {
+            continue;
+        }
+        let same_kind = if job.tag.is_empty() {
+            r.head_branch == msg.base_branch
+        } else {
+            // A branch can be named like a tag.
+            tag_kind(&r.head_branch) == job.tag
+                && github
+                    .resolve_ref(owner, repo, &format!("tags/{}", r.head_branch))
+                    .await
+                    .is_ok()
+        };
+        if same_kind {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+/// The commit and link of a deploy that holds the merge and passed every job
+/// that failed, with the step it failed at, each in its own workflow and
+/// after its failure: the merge's own, run again by a person, or a later one.
+async fn later_pass(
+    github: &GitHubClient,
+    msg: &HealthCheckMessage,
+    l: &LaterDeploy,
+) -> Result<Option<(String, String)>, BoxErr> {
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let mut by_job: Vec<(&LaterJob, Vec<WfRun>)> = Vec::new();
+    for job in &l.jobs {
+        by_job.push((job, runs_like(github, msg, job).await?));
+    }
+    let Some((_, first)) = by_job.first() else {
+        return Ok(None);
+    };
+    // Newest first, as GitHub lists them.
+    let mut commits: Vec<&str> = Vec::new();
+    for r in first {
+        if !commits.contains(&r.head_sha.as_str()) {
+            commits.push(&r.head_sha);
+        }
+    }
+    for sha in commits.into_iter().take(LATER_COMMITS) {
+        if sha != msg.merge_sha {
+            let status = github
+                .compare_status(owner, repo, &msg.merge_sha, sha)
+                .await?;
+            if status != "ahead" {
+                continue;
+            }
+        }
+        let checks = check_runs_of(github, msg, sha).await?;
+        let mut links: Vec<String> = Vec::new();
+        for (job, runs) in &by_job {
+            for r in runs.iter().filter(|r| r.head_sha == sha) {
+                let passed = checks.iter().any(|c| {
+                    c.name == job.name
+                        && c.suite_id == r.suite_id
+                        && c.conclusion == "success"
+                        && epoch(&c.completed_at).is_some_and(|t| t > job.failed_at)
+                });
+                if passed && passed_the_step(github, msg, job, r.id).await {
+                    links.push(r.url.clone());
+                    break;
+                }
+            }
+        }
+        if links.len() == by_job.len() {
+            let url = links.swap_remove(0);
+            return Ok(Some((sha.to_string(), url)));
+        }
+    }
+    Ok(None)
 }
 
 /// One comment per merge: edit the one already posted for this merge, or
@@ -1535,6 +2075,8 @@ pub async fn schedule(
         followed: Vec::new(),
         approval_seen_at: None,
         quiet: false,
+        ran_again: None,
+        later: None,
     };
     send_tick(state, &msg, backoff(0)).await
 }
@@ -1584,6 +2126,8 @@ pub async fn schedule_own(
         followed: Vec::new(),
         approval_seen_at: None,
         quiet: true,
+        ran_again: None,
+        later: None,
     };
     if send_tick(state, &msg, backoff(0)).await {
         true
@@ -1630,6 +2174,14 @@ async fn send_tick(state: &WorkerState, msg: &HealthCheckMessage, delay: i64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tag_is_like_another_of_its_kind_only() {
+        assert_eq!(tag_kind("v1.2.3"), "v#.#.#");
+        assert_eq!(tag_kind("v1.2.3"), tag_kind("v1.10.0"));
+        assert_ne!(tag_kind("v1.2.3"), tag_kind("v1.2.3-rc.1"));
+        assert_ne!(tag_kind("web-1.2.3"), tag_kind("api-1.2.3"));
+    }
 
     pub(crate) fn job(name: &str, status: &str, conclusion: &str, suite: u64, sha: &str) -> Job {
         Job {
