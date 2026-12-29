@@ -294,7 +294,7 @@ fn the_kept_output_of_a_failing_suite_has_its_errors() {
     ));
     let out = std::process::Command::new("bash")
         .arg("-c")
-        .arg(checks::script(&nine))
+        .arg(checks::script_apart(&nine))
         .output()
         .expect("bash runs");
     let out = String::from_utf8_lossy(&out.stdout);
