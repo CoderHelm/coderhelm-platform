@@ -84,6 +84,10 @@ pub(crate) struct Git {
     pub only_read: Vec<&'static str>,
     /// The pull request has more commits than GitHub lists.
     pub endless_commits: bool,
+    /// Who asks for changes, after every approval.
+    pub objects: Option<&'static str>,
+    /// The person who opened the pull request and wrote its commits.
+    pub opened_by: Option<&'static str>,
     pub fails_reading_the_pulls_commits: bool,
     pub unknown: Vec<String>,
     /// GitHub answers every request for a path that ends so with an error.
@@ -131,6 +135,8 @@ impl Git {
             approvals_change: None,
             only_read: vec![],
             endless_commits: false,
+            objects: None,
+            opened_by: None,
             fails_reading_the_pulls_commits: false,
             unknown: vec![],
             refuses: None,
@@ -497,7 +503,8 @@ impl Git {
             "merged": p.merged, "merged_at": p.merged.then_some("2030-01-02T00:00:00Z"),
             "mergeable": clean, "mergeable_state": if clean { "clean" } else { "dirty" }, "rebaseable": true,
             "html_url": format!("https://github.com/fernway/{name}/pull/1"),
-            "user": {"login": "coderhelm[bot]", "type": "Bot", "id": 7},
+            "user": self.opened_by.map_or(json!({"login": "coderhelm[bot]", "type": "Bot", "id": 7}),
+                |l| json!({"login": l, "type": "User", "id": 9})),
             "head": {"ref": p.branch, "sha": self.head(), "repo": repo},
             "base": {"ref": "main", "sha": self.refs["heads/main"], "repo": repo},
             "labels": [], "assignees": [], "requested_reviewers": [], "requested_teams": [],
@@ -936,6 +943,15 @@ impl Git {
                 let one = self.commit_json(&self.head());
                 Some((200, json!(vec![one; 100])))
             }
+            ("GET", ["pulls", "1", "commits"]) if self.opened_by.is_some() => {
+                let by = json!({"login": self.opened_by, "type": "User"});
+                let who = json!({"name": self.opened_by, "email": "someone@example.com"});
+                Some((
+                    200,
+                    json!([{"sha": self.head(), "author": by, "committer": by, "parents": [],
+                        "commit": {"message": "Mine", "author": who, "committer": who}}]),
+                ))
+            }
             ("GET", ["pulls", "1", "commits"]) => {
                 let of = self.between(BASE, &self.head());
                 Some((
@@ -953,8 +969,10 @@ impl Git {
                 let before = self.approved_before.iter().map(|(l, at)| (l, at));
                 let all: Vec<Value> = before
                     .chain(self.approved_by.iter().map(|l| (l, &head)))
-                    .map(|(l, at)| {
-                        json!({"id": 3, "state": "APPROVED", "commit_id": at, "body": "",
+                    .map(|(l, at)| (l, at, "APPROVED"))
+                    .chain(self.objects.iter().map(|l| (l, &head, "CHANGES_REQUESTED")))
+                    .map(|(l, at, state)| {
+                        json!({"id": 3, "state": state, "commit_id": at, "body": "",
                                "submitted_at": "2030-01-02T00:00:00Z", "author_association": "MEMBER",
                                "user": {"login": l, "type": "User", "id": 8}})
                     })

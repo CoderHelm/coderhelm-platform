@@ -989,6 +989,9 @@ struct GateRecord {
     last_touched: i64,
     /// The head CoderHelm last added to the base branch's merge queue.
     queue_head: String,
+    /// The head CoderHelm was about to add there: known also when the answer
+    /// couldn't be written down.
+    queue_asked: String,
     /// When CoderHelm last merged the base into the branch (epoch seconds).
     base_merge_at: Option<i64>,
     /// The last judgment of a moved base (`base_change::judge_base`): the
@@ -1041,6 +1044,7 @@ async fn load_record(state: &WorkerState, msg: &AwaitMergeMessage) -> Result<Gat
         head_sha: text(item, "head_sha"),
         last_touched: common::merge_gate::last_touched(item),
         queue_head: text(item, "queue_head"),
+        queue_asked: text(item, "queue_asked"),
         base_merge_at: num(item, "base_merge_at"),
         base_judged: text(item, "base_judged"),
         base_judged_reach: text(item, "base_judged_reach"),
@@ -1927,26 +1931,16 @@ async fn evaluate(
     // with someone else's approval, their write access and no gate flag
     // (`local_run::merge_rule`).
     let mut writers = Vec::new();
-    let mut lacks = view.require_human && !person_key(&view);
     let ci_passed = quarantined.is_some() || view.ci.as_ref().is_some_and(|c| c.passed > 0);
     if decision.action == Action::Merge {
-        let (said, why) = a_machines_work(state, github, msg, (by_app, ci_passed)).await?;
+        let (said, why) = a_machines_work(state, github, msg, ci_passed).await?;
         writers = said.writers;
         if let Some(line) = said.waits {
-            lacks = true;
             decision.action = Action::WaitForPeople;
             decision.state = STATE_WAITING_APPROVAL;
             let lines = why.into_iter().chain([line]);
             decision.lines.extend(lines.map(|l| (Mark::Waiting, l)));
         }
-    }
-    if lacks
-        && decision.action == Action::WaitForPeople
-        && leaves_queue(state, github, msg, record, &pr).await?
-    {
-        let base = &msg.base_branch;
-        let line = format!("Taken out of `{base}`'s merge queue until it is approved");
-        decision.lines.push((Mark::Waiting, line));
     }
     // A follow-up working on (or waiting for) the person's machine: the
     // status says so, and nothing merges before its round lands.
@@ -1962,6 +1956,14 @@ async fn evaluate(
         if decision.action == Action::Merge {
             decision.action = Action::WaitForPeople;
         }
+        decision.lines.push((Mark::Waiting, line));
+    }
+    // GitHub would merge what is queued all the same.
+    if decision.action == Action::WaitForPeople
+        && leaves_queue(state, github, msg, record, &pr).await?
+    {
+        let base = &msg.base_branch;
+        let line = format!("Taken out of `{base}`'s merge queue until nothing here is open");
         decision.lines.push((Mark::Waiting, line));
     }
     // A comment holds a few lines and is cut after them
@@ -2059,9 +2061,9 @@ async fn a_machines_work(
     state: &WorkerState,
     github: &GitHubClient,
     msg: &AwaitMergeMessage,
-    (by_app, ci_passed): (bool, bool),
+    ci_passed: bool,
 ) -> Result<(super::local_run::merge_rule::Said, Vec<String>), BoxError> {
-    use super::local_run::merge_rule::{check, LAST_COMMIT};
+    use super::local_run::merge_rule::check;
     use super::review_actions::{whose_approval_holds, why_not_counted};
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
     let (base, head) = (&msg.base_branch, &msg.head_sha);
@@ -2069,10 +2071,7 @@ async fn a_machines_work(
     let by = whose_approval_holds(github, owner, repo, base, head, &approvals).await;
     let on = (owner, repo, msg.pr_number);
     let team = msg.team_id.as_str();
-    let mut said = check(state, github, team, on, by_app, &by, ci_passed).await?;
-    if said.waits.is_none() && said.cut && !approvals.human_key_at_head() {
-        said.waits = Some(LAST_COMMIT.to_string());
-    }
+    let said = check(state, github, team, on, &by, ci_passed).await?;
     let mut why = Vec::new();
     if said.waits.is_some() {
         let at = (base.as_str(), head.as_str());
@@ -2081,9 +2080,9 @@ async fn a_machines_work(
     Ok((said, why))
 }
 
-/// Takes the pull request out of the merge queue CoderHelm put it in: its
-/// approval is gone, and GitHub would merge it all the same. Whether it was
-/// in there. It is added again once it is approved.
+/// Takes the pull request out of the merge queue CoderHelm put it in: it waits
+/// for a person again. Whether it was in there. It is added again once nothing
+/// is open.
 async fn leaves_queue(
     state: &WorkerState,
     github: &GitHubClient,
@@ -2091,7 +2090,8 @@ async fn leaves_queue(
     record: &mut GateRecord,
     pr: &serde_json::Value,
 ) -> Result<bool, BoxError> {
-    if record.queue_head.is_empty() || record.queue_head != msg.head_sha {
+    let head = &msg.head_sha;
+    if head.is_empty() || (record.queue_head != *head && record.queue_asked != *head) {
         return Ok(false);
     }
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
@@ -2106,19 +2106,21 @@ async fn leaves_queue(
         github.dequeue_pull_request(id).await?;
         info!(
             pr = msg.pr_number,
-            "await-merge: taken out of the merge queue, its approval is gone"
+            "await-merge: taken out of the merge queue, it waits for a person"
         );
     }
+    let asked = "REMOVE queue_head, queue_asked";
     state
         .dynamo
         .update_item()
         .table_name(&state.config.settings_table_name)
         .key("pk", attr_s(&msg.team_id))
         .key("sk", attr_s(&record_key(msg)))
-        .update_expression("REMOVE queue_head")
+        .update_expression(asked)
         .send()
         .await?;
     record.queue_head.clear();
+    record.queue_asked.clear();
     Ok(read.entry.is_some())
 }
 
@@ -2516,12 +2518,14 @@ async fn through_queue(
     let read = queue_read(&github.merge_queue_state(owner, repo, msg.pr_number).await?);
     let mut step = queue_step(&read, &msg.head_sha, &record.queue_head);
     if step == QueueStep::Enqueue {
+        record_queue(state, msg, "queue_asked").await?;
+        record.queue_asked = msg.head_sha.clone();
         match github
             .enqueue_pull_request(owner, repo, msg.pr_number, &msg.head_sha, writers)
             .await?
         {
             MergeOutcome::Queued => {
-                record_queue_sent(state, msg).await?;
+                record_queue(state, msg, "queue_head").await?;
                 record.queue_head = msg.head_sha.clone();
                 info!(pr = msg.pr_number, "await-merge: added to the merge queue");
                 step = QueueStep::InQueue {
@@ -2561,6 +2565,12 @@ async fn through_queue(
                 return Err(format!("unexpected answer from the merge queue: {other:?}").into())
             }
         }
+    }
+    // It is in there, and that CoderHelm put it there wasn't written down.
+    let in_queue = matches!(step, QueueStep::InQueue { .. });
+    if in_queue && record.queue_asked == msg.head_sha && record.queue_head != msg.head_sha {
+        record_queue(state, msg, "queue_head").await?;
+        record.queue_head = msg.head_sha.clone();
     }
     let line = queue_line(base, &step);
     let (gate_state, next) = match &step {
@@ -3191,16 +3201,21 @@ async fn record_base_merge(state: &WorkerState, msg: &AwaitMergeMessage, sha: &s
     }
 }
 
-/// Records the head CoderHelm added to the merge queue: a later read that
-/// finds it out of the queue, unmerged, is a dequeue.
-async fn record_queue_sent(state: &WorkerState, msg: &AwaitMergeMessage) -> Result<(), BoxError> {
+/// Records the head CoderHelm adds to the merge queue (`queue_asked`) or added
+/// to it (`queue_head`): a later read that finds that one out of the queue,
+/// unmerged, is a dequeue.
+async fn record_queue(
+    state: &WorkerState,
+    msg: &AwaitMergeMessage,
+    field: &str,
+) -> Result<(), BoxError> {
     state
         .dynamo
         .update_item()
         .table_name(&state.config.settings_table_name)
         .key("pk", attr_s(&msg.team_id))
         .key("sk", attr_s(&record_key(msg)))
-        .update_expression("SET queue_head = :h")
+        .update_expression(format!("SET {field} = :h"))
         .expression_attribute_values(":h", attr_s(&msg.head_sha))
         .send()
         .await?;

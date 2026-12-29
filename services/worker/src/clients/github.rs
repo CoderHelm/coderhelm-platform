@@ -5623,7 +5623,7 @@ impl GitHubClient {
     }
 
     /// Whether an approval by `login` counts: they can write to the
-    /// repository. Asked once for each commit approved.
+    /// repository. Asked once for each commit, and again right before a merge.
     pub async fn may_approve(
         &self,
         owner: &str,
@@ -5871,6 +5871,8 @@ impl GitHubClient {
             );
         }
         let pr = self.get_pull_request(owner, repo, pr_number).await?;
+        // Who can write here is asked again too.
+        self.approvers.lock().await.clear();
         // First of all, a person approved what CoderHelm or another app
         // wrote, whoever asks for this merge.
         if crate::passes::review_actions::lacks_person(self, owner, repo, &pr, sha).await? {
@@ -5985,6 +5987,8 @@ impl GitHubClient {
             );
         }
         let pr = self.get_pull_request(owner, repo, pr_number).await?;
+        // Who can write here is asked again too.
+        self.approvers.lock().await.clear();
         // First of all, a person approved what CoderHelm or another app
         // wrote, whoever asks for this merge.
         if crate::passes::review_actions::lacks_person(self, owner, repo, &pr, sha).await? {

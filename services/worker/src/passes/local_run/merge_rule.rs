@@ -105,6 +105,10 @@ pub(crate) fn holds(f: &Facts) -> Option<String> {
 /// Said of a pull request whose commits GitHub doesn't list to the end.
 const TOO_MANY: &str = "This pull request has more commits than GitHub lists, so CoderHelm can't tell whose work is in all of them; a person merges this one.";
 
+/// Said of a pull request that work came into from more others than
+/// [`MOST_FOLLOWED`].
+const TOO_FAR: &str = "Work from more pull requests is in this one than CoderHelm follows, so it can't tell whose work is in all of them; a person merges this one.";
+
 /// Whose machines wrote some of a pull request.
 #[derive(Default)]
 struct Writers {
@@ -190,8 +194,8 @@ struct Work {
     /// and what was written down on those.
     all: Vec<RunRecord>,
     commits: Vec<serde_json::Value>,
-    /// GitHub didn't list all the commits.
-    cut: bool,
+    /// Why it can't be told whose work is in all of it.
+    not_all: Option<&'static str>,
 }
 
 fn branch(pr: &serde_json::Value, end: &str) -> String {
@@ -199,8 +203,10 @@ fn branch(pr: &serde_json::Value, end: &str) -> String {
     at.unwrap_or_default().to_string()
 }
 
-/// The pull requests merged into one branch that are read one by one.
-const MOST_MERGED: usize = 20;
+/// The pull requests read for one: itself and every other whose work came into
+/// it. Each is two requests to GitHub or a few more, and a gate looks up to 60
+/// times an hour, of the 5,000 requests GitHub allows in one.
+const MOST_FOLLOWED: usize = 30;
 
 /// When the work in a pull request began at the latest: its oldest commit or
 /// its own beginning, and a month for commits that were written anew.
@@ -236,6 +242,10 @@ async fn work_in(
     let mut seen = std::collections::BTreeSet::from([number]);
     let mut todo = vec![(number, pr.clone())];
     while let Some((n, pr)) = todo.pop() {
+        if seen.len() > MOST_FOLLOWED {
+            work.not_all = Some(TOO_FAR);
+            break;
+        }
         let (head, base) = (branch(&pr, "head"), branch(&pr, "base"));
         let keys = [pr_key(&full, n), branch_key(&full, &head)];
         let mut runs = t.runs_among(team, &listed, &keys).await?;
@@ -245,25 +255,17 @@ async fn work_in(
         runs.extend(t.wrote_on(team, (&full, n)).await?);
         let commits = github.list_pr_commits_all(owner, repo, n).await;
         let commits = commits.map_err(|e| unread(n, e))?;
-        work.cut |= commits.len() >= common::branch_commits::LISTED;
+        if commits.len() >= common::branch_commits::LISTED {
+            work.not_all = Some(TOO_MANY);
+            break;
+        }
         // A branch of a fork has the same name as one here.
         let here = pr["head"]["repo"]["full_name"].as_str();
         if here.is_none_or(|h| h.eq_ignore_ascii_case(&full)) && !head.is_empty() {
             let merged = github.pulls_merged_into(owner, repo, &head, since(&pr, &commits));
             let merged = merged.await.map_err(|e| unread(n, e))?;
-            // A branch that many merge into (a release's): their runs say
-            // whose work it is, and nobody reads each of them on GitHub.
-            let shared = merged.len() > MOST_MERGED;
             for into in merged {
-                let Some(m) = into["number"].as_u64().filter(|m| !seen.contains(m)) else {
-                    continue;
-                };
-                seen.insert(m);
-                if shared {
-                    let keys = [pr_key(&full, m)];
-                    runs.extend(t.runs_among(team, &listed, &keys).await?);
-                    runs.extend(t.wrote_on(team, (&full, m)).await?);
-                } else {
+                if let Some(m) = into["number"].as_u64().filter(|m| seen.insert(*m)) {
                     todo.push((m, into));
                 }
             }
@@ -304,13 +306,7 @@ pub(crate) struct Said {
     /// before the merge doesn't count their approvals
     /// (`review_actions::lacks_somebody_else`).
     pub writers: Vec<String>,
-    /// GitHub didn't list all the commits, and nothing shows that a machine
-    /// wrote any: only an approval of the last commit covers them.
-    pub cut: bool,
 }
-
-/// Said when [`Said::cut`] and nobody approved the last commit.
-pub(crate) const LAST_COMMIT: &str = "This pull request has more commits than GitHub lists: it needs an approval of its last commit before merge.";
 
 /// The rule for pull request `number`, read now. Nothing for one that no
 /// machine wrote any of. What can't be read is an error, never a yes.
@@ -321,7 +317,6 @@ pub(crate) async fn check(
     github: &GitHubClient,
     team: &str,
     (owner, repo, number): (&str, &str, u64),
-    by_app: bool,
     approved_by: &[String],
     ci_passed: bool,
 ) -> Result<Said, String> {
@@ -334,8 +329,13 @@ pub(crate) async fn check(
     let app = github.app_bot_login().await.map_err(said)?;
     let on = (owner, repo, number);
     let work = work_in(state, github, team, on, &pr).await?;
-    if work.all.is_empty() && !by_app {
-        return Ok(Said::default());
+    // Whoever's work isn't seen isn't named, and could be the one who
+    // approved: a person decides.
+    if let Some(why) = work.not_all {
+        return Ok(Said {
+            waits: Some(why.to_string()),
+            writers: Vec::new(),
+        });
     }
     let wrote = writers(state, team, &work.all, &work.commits, &app).await?;
     let runs = work.runs;
@@ -346,17 +346,7 @@ pub(crate) async fn check(
     };
     let rec = runs.iter().find(on_a_machine);
     if rec.is_none() && wrote.names.is_empty() && wrote.unknown.is_empty() {
-        return Ok(Said {
-            cut: work.cut,
-            ..Said::default()
-        });
-    }
-    if work.cut {
-        return Ok(Said {
-            waits: Some(TOO_MANY.to_string()),
-            writers: wrote.logins,
-            cut: true,
-        });
+        return Ok(Said::default());
     }
     let of_run = rec.map(|r| r.person.as_str()).unwrap_or_default();
     let (name, login) = match super::find_member(state, team, of_run).await? {
@@ -421,11 +411,7 @@ pub(crate) async fn check(
         unknown: everybody.unknown,
         approved_by: approved_by.to_vec(),
     });
-    Ok(Said {
-        waits,
-        writers,
-        cut: false,
-    })
+    Ok(Said { waits, writers })
 }
 
 /// Whether the upload gate flagged something on a landed round of the run.
