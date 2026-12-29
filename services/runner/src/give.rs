@@ -23,7 +23,6 @@ use runner_api::handed::{HandedAnswer, HandedKind, HandedPost, NoPush, Pushed};
 use runner_api::upload::{self as up, Verdict};
 
 use crate::api::{Api, ApiError};
-#[cfg(test)]
 use crate::git;
 use crate::handover::{self, Handed};
 use crate::{home, log};
@@ -1015,7 +1014,7 @@ fn snapshot(h: &Handed) -> Result<String, Stuck> {
     let words = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
     let made = (|| {
         let head = read(wt, &["rev-parse", "HEAD"])?;
-        if std::fs::copy(Path::new(&real).join("index"), &index).is_err() {
+        if git::copy_index(&Path::new(&real).join("index"), &index).is_err() {
             with(&words(&["read-tree", "HEAD"]))?;
         }
         with(&adding(h)?)?;

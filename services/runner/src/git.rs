@@ -557,8 +557,16 @@ pub fn snapshot(worktree: &Path, index_dir: &Path, message: &str) -> Result<Stri
         .map(|s| PathBuf::from(s.trim()))
         .ok()
         .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()));
-        match real.map(|r| std::fs::copy(r, &index)) {
-            Some(Ok(_)) => {}
+        // With its time: a file written in the second the index was is only
+        // looked into when git sees that.
+        let copied = real.map(|r| {
+            let at = std::fs::metadata(&r)?.modified()?;
+            std::fs::copy(&r, &index)?;
+            let copy = std::fs::File::options().write(true).open(&index)?;
+            copy.set_modified(at)
+        });
+        match copied {
+            Some(Ok(())) => {}
             _ => {
                 with_index(&["read-tree", "HEAD"])?;
             }
@@ -661,6 +669,15 @@ pub fn snapshot_commit(repo: &Path, message: &str) -> Result<String, GitError> {
     r
 }
 
+/// Copies git's index with its time: git looks into a file written in the
+/// second the index was only when it sees that.
+pub fn copy_index(index: &Path, to: &Path) -> std::io::Result<()> {
+    let at = std::fs::metadata(index)?.modified()?;
+    std::fs::copy(index, to)?;
+    let copy = std::fs::File::options().write(true).open(to)?;
+    copy.set_modified(at)
+}
+
 /// A commit's message.
 pub fn message(worktree: &Path, commit: &str) -> Result<String, GitError> {
     out(worktree, &["log", "-1", "--format=%B", commit]).map(|s| s.trim().to_string())
@@ -669,6 +686,40 @@ pub fn message(worktree: &Path, commit: &str) -> Result<String, GitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change that leaves a file as long as it was, written in the same
+    /// second as git's own list of the files, is in a snapshot made later.
+    #[test]
+    fn a_snapshot_has_what_was_written_as_the_index_was() {
+        let _h = home::testenv::home("snapshot-second");
+        let repo = home::root().join("copy");
+        std::fs::create_dir_all(&repo).unwrap();
+        let sh = |args: &[&str]| {
+            let mut c = Command::new("git");
+            c.arg("-C").arg(&repo);
+            c.args(["-c", "user.name=t", "-c", "user.email=t@t.test"]);
+            assert!(c.args(args).output().unwrap().status.success(), "{args:?}");
+        };
+        sh(&["init", "-q"]);
+        let second = |p: &str| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(repo.join(p)).unwrap().mtime()
+        };
+        let file = repo.join("cart.ts");
+        let same = (0..20).any(|n| {
+            std::fs::write(&file, format!("one {n:02}\n")).unwrap();
+            sh(&["add", "-A"]);
+            sh(&["commit", "-qm", "base"]);
+            let listed = second("cart.ts");
+            std::fs::write(&file, format!("two {n:02}\n")).unwrap();
+            listed == second("cart.ts") && listed == second(".git/index")
+        });
+        assert!(same, "never within one second");
+        std::thread::sleep(Duration::from_millis(1100));
+        let made = snapshot(&repo, &home::state_dir(), "later").unwrap();
+        let has = out(&repo, &["show", &format!("{made}:cart.ts")]).unwrap();
+        assert!(has.starts_with("two"), "{has}");
+    }
 
     #[test]
     fn a_fetch_is_given_up_only_when_nothing_comes() {

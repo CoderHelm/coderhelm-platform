@@ -949,11 +949,13 @@ fn a_question_gives_the_terminal_back_when_it_is_stopped() {
     for (n, sig) in [libc::SIGTERM, libc::SIGHUP].into_iter().enumerate() {
         let (m, _) = afternoon(&format!("stopped-ask-{n}"));
         let mut c = Command::new("/bin/sh");
-        for (k, v) in m.command(&[], &[]).get_envs() {
+        c.env_clear();
+        let runner = m.command(&[], &[]);
+        for (k, v) in runner.get_envs() {
             c.env(k, v.unwrap_or_default());
         }
         // What starts it lives on, and says how it finds the terminal.
-        c.env("CH", env!("CARGO_BIN_EXE_coderhelm")).args([
+        c.env("CH", runner.get_program()).args([
             "-c",
             "sh -c 'echo $$ > \"$HOME/pid\"; exec \"$CH\" say r1'; stty -a > \"$HOME/left\"",
         ]);

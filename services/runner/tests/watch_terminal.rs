@@ -217,6 +217,7 @@ impl Machine {
     /// The same typed into a shell, as a person does.
     fn shell(&self, size: (u16, u16)) -> Tty {
         let mut c = Command::new("/bin/bash");
+        c.env_clear();
         for (k, v) in self.command(&[], &[]).get_envs() {
             c.env(k, v.unwrap_or_default());
         }
