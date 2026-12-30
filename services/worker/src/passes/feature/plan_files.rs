@@ -63,6 +63,9 @@ pub struct PlannedFile {
     pub action: Option<FileAction>,
     /// The untagged task's words read as creating the file (the old reading).
     pub reads_new: bool,
+    /// Every task on it waits for another change to merge: the file may
+    /// come with that change, so its absence today is no mistake.
+    pub waits: bool,
 }
 
 impl PlannedFile {
@@ -126,6 +129,12 @@ fn task_line(line: &str) -> Option<(String, Option<FileAction>, String)> {
     ))
 }
 
+/// The files the plan changes in `repo` (`owner/name`): a plan for several
+/// repositories keeps each one's tasks under its own heading.
+pub fn planned_in(tasks: &str, repo: &str) -> Vec<PlannedFile> {
+    planned_files(&common::plan_repos::tasks_in(tasks, repo))
+}
+
 /// Every file the checklist changes, deduped, in order. A path named by
 /// several tasks takes the first tag given; `create` wins over an untagged
 /// reading.
@@ -136,15 +145,18 @@ pub fn planned_files(tasks: &str) -> Vec<PlannedFile> {
             continue;
         };
         let new = reads_new(&desc);
+        let waits = common::change_wait::task_waits(&desc);
         match out.iter_mut().find(|f| f.path == path) {
             Some(f) => {
                 f.action = f.action.or(action);
                 f.reads_new |= new;
+                f.waits &= waits;
             }
             None => out.push(PlannedFile {
                 path,
                 action,
                 reads_new: new,
+                waits,
             }),
         }
     }
@@ -184,6 +196,9 @@ pub fn check(files: &[PlannedFile], exists: &HashMap<String, bool>) -> Vec<Probl
             continue;
         };
         if action.needs_existing() && !there {
+            if f.waits {
+                continue;
+            }
             out.push(Problem::Missing {
                 path: f.path.clone(),
                 action,

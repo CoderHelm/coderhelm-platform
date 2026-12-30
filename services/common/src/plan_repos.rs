@@ -53,6 +53,40 @@ pub fn count_tasks(md: &str) -> (u32, u32) {
     })
 }
 
+/// Whether a `## ` heading's words name a repository of `owner`'s.
+fn names_repo(heading: &str, owner: Option<&str>) -> bool {
+    heading.split_once('/').is_some_and(|(o, n)| {
+        !o.is_empty()
+            && !n.is_empty()
+            && !n.contains(' ')
+            && !o.contains(' ')
+            && !n.contains('/')
+            && owner.is_none_or(|w| w.eq_ignore_ascii_case(o))
+    })
+}
+
+/// The part of a task list that is `repo`'s: its own section, and whatever
+/// stands before the first repository's heading. A list with no such
+/// headings is all `repo`'s. Another repository's files are never looked up
+/// in this one.
+pub fn tasks_in(tasks_md: &str, repo: &str) -> String {
+    let owner = repo.split_once('/').map(|(o, _)| o);
+    let mut ours = true;
+    let mut out = String::new();
+    for line in tasks_md.lines() {
+        if let Some(h) = line.strip_prefix("## ").map(str::trim) {
+            if names_repo(h, owner) {
+                ours = h.eq_ignore_ascii_case(repo);
+            }
+        }
+        if ours {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// One repository of the plan.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Part {
@@ -155,14 +189,7 @@ impl PlanRepos {
         for line in tasks_md.lines() {
             if let Some(h) = line.strip_prefix("## ") {
                 let h = h.trim();
-                if h.split_once('/').is_some_and(|(o, n)| {
-                    !o.is_empty()
-                        && !n.is_empty()
-                        && !n.contains(' ')
-                        && !o.contains(' ')
-                        && !n.contains('/')
-                        && owner.is_none_or(|w| w.eq_ignore_ascii_case(o))
-                }) {
+                if names_repo(h, owner) {
                     parts.push(Part {
                         repo: h.to_string(),
                         ..Default::default()
