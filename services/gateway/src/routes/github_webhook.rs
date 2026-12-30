@@ -3825,21 +3825,8 @@ async fn handle_installation(
                 let now = chrono::Utc::now().to_rfc3339();
                 for repo in &repos {
                     let full = format!("{}/{}", repo.owner, repo.name);
-                    let _ = state
-                        .dynamo
-                        .put_item()
-                        .table_name(&state.config.repos_table_name)
-                        .item("pk", attr_s(&team_id))
-                        .item("sk", attr_s(&format!("REPO#{full}")))
-                        .item("repo_name", attr_s(&full))
-                        .item(
-                            "enabled",
-                            aws_sdk_dynamodb::types::AttributeValue::Bool(false),
-                        )
-                        .item("ticket_source", attr_s("github"))
-                        .item("created_at", attr_s(&now))
-                        .send()
-                        .await;
+                    // One that is there already keeps its settings.
+                    super::installation_link::list_repo(state, &team_id, &full, &now).await;
                 }
 
                 if !repos.is_empty() {
@@ -3863,38 +3850,16 @@ async fn handle_installation(
 
             // Find ALL teams linked to this installation and remove the link
             let team_ids = resolve_all_teams_by_installation(state, installation_id).await;
-            let now = chrono::Utc::now().to_rfc3339();
             for team_id in &team_ids {
-                // Remove from teams table
-                let _ = state
-                    .dynamo
-                    .update_item()
-                    .table_name(&state.config.teams_table_name)
-                    .key("team_id", attr_s(team_id))
-                    .key("sk", attr_s("META"))
-                    .update_expression(
-                        "REMOVE github_installation_id, github_org SET updated_at = :t",
-                    )
-                    .expression_attribute_values(":t", attr_s(&now))
-                    .send()
-                    .await;
-
-                // Remove from main table
-                let _ = state
-                    .dynamo
-                    .update_item()
-                    .table_name(&state.config.table_name)
-                    .key("pk", attr_s(team_id))
-                    .key("sk", attr_s("META"))
-                    .update_expression("REMOVE github_install_id, github_org SET updated_at = :t")
-                    .expression_attribute_values(":t", attr_s(&now))
-                    .send()
-                    .await;
-
-                info!(
-                    team_id,
-                    "GitHub installation unlinked from team (both tables)"
-                );
+                // Only while the team still has this one: it may have moved to
+                // another account since.
+                match super::installation_owner::unlink(state, team_id, installation_id).await {
+                    Ok(true) => info!(team_id, "GitHub installation unlinked from team"),
+                    Ok(false) => info!(team_id, "The team has another GitHub installation; kept"),
+                    Err(e) => {
+                        error!(team_id, error = %e, "An uninstalled GitHub app stayed on the team")
+                    }
+                }
             }
             if team_ids.is_empty() {
                 info!(
@@ -3980,21 +3945,8 @@ async fn handle_installation_repos(
     let now = chrono::Utc::now().to_rfc3339();
     for repo in &repos {
         let full = format!("{}/{}", repo.owner, repo.name);
-        let _ = state
-            .dynamo
-            .put_item()
-            .table_name(&state.config.repos_table_name)
-            .item("pk", attr_s(&team_id))
-            .item("sk", attr_s(&format!("REPO#{full}")))
-            .item("repo_name", attr_s(&full))
-            .item(
-                "enabled",
-                aws_sdk_dynamodb::types::AttributeValue::Bool(false),
-            )
-            .item("ticket_source", attr_s("github"))
-            .item("created_at", attr_s(&now))
-            .send()
-            .await;
+        // One that is there already keeps its settings.
+        super::installation_link::list_repo(state, &team_id, &full, &now).await;
     }
 
     let onboard = WorkerMessage::Onboard(OnboardMessage {
