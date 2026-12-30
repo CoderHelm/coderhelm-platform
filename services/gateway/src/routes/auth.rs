@@ -2511,15 +2511,17 @@ pub(crate) async fn github_sign_in_with_token(
     // Someone signed in is connecting GitHub, not signing in. Their session
     // came with the trip (the browser keeps the cookie back on the way from
     // GitHub), or the browser did send it.
-    let connect = intent.filter(|i| i.purpose == link_intent::Purpose::TeamLink);
-    if let Some(session) = trip_session(state, headers, connect.as_ref()) {
+    let connect = intent
+        .as_ref()
+        .filter(|i| i.purpose == link_intent::Purpose::TeamLink);
+    if let Some(session) = trip_session(state, headers, connect) {
         let who = GithubWho {
             id: github_id,
             login: github_login,
         };
-        return connect_team(state, session, connect.as_ref(), who, &all_installations).await;
+        return connect_team(state, session, connect, who, &all_installations).await;
     }
-    if let Some(i) = &connect {
+    if let Some(i) = connect {
         // Never a sign-in instead: that would start another team.
         warn!("GitHub connect: no standing session on the callback");
         let back = i.return_to.as_deref().unwrap_or(link_intent::GITHUB_PAGE);
