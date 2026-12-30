@@ -4763,11 +4763,9 @@ mod tests {
         assert!(mw.contains("oidc_signin::mark_session("));
         assert!(mw.contains("held_refusal(&state, &claims, handler)"));
         let auth = include_str!("auth.rs");
-        let gh = &auth[auth.find("async fn github_callback_inner(").unwrap()..];
-        assert!(
-            gh.find("Reason::TeamOnly").unwrap()
-                < gh.find("connect GitHub to their account").unwrap()
-        );
+        let gh = &auth[auth.find("async fn connect_team(").unwrap()..];
+        let gh = &gh[..gh.find("\n}\n").unwrap()];
+        assert!(gh.find("Reason::TeamOnly").unwrap() < gh.find("SET github_id = :gid").unwrap());
     }
 
     /// Finding 4: personal accounts follow the same documented rule.
