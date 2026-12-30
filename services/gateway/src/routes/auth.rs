@@ -1,3 +1,4 @@
+use super::installation_link::{GithubWho, Proof};
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -2149,9 +2150,10 @@ pub async fn github_login(
     // A personal link needs the person's session at the start, where the
     // click from the dashboard still carries it; without one the person signs
     // in and the link carries on (never an error page).
-    if let Some(r) = user_link_needs_sign_in(&state, &headers, &q) {
+    if let Some(r) = link_needs_sign_in(&state, &headers, &q) {
         return r;
     }
+    let q = connects_if_signed_in(&state, &headers, q).await;
     if !own_github_client(&state) && super::github_hybrid::available() {
         return super::github_hybrid::start(&state, &headers, &q).await;
     }
@@ -2194,7 +2196,10 @@ pub(crate) fn add_intent_cookie(
     if let Some(mut i) =
         link_intent::start(nonce, q.purpose.as_deref(), q.return_to.as_deref(), now)
     {
-        if i.purpose == link_intent::Purpose::UserLink {
+        if i.purpose == link_intent::Purpose::TeamLink {
+            i.installation = q.installation_id.as_deref().and_then(|v| v.parse().ok());
+        }
+        if i.purpose.needs_session() {
             i.session = extract_cookie(cookie_header(headers), "__Host-coderhelm_session")
                 .filter(|t| jwt::validate_token(t, &state.secrets.jwt_secret).is_ok())
                 .map(str::to_string);
@@ -2205,16 +2210,46 @@ pub(crate) fn add_intent_cookie(
     }
 }
 
-/// A personal link pressed without a standing session (it ended, or the
+/// `/auth/github` pressed by someone signed in, for no stated purpose, is the
+/// team's connection: they have no sign-in to make. It must say so from the
+/// start, because the session doesn't come back with them (`SameSite=Strict`)
+/// and without it GitHub's answer would start another team for them. An ended
+/// session isn't one: that person is signing in.
+async fn connects_if_signed_in(
+    state: &AppState,
+    headers: &HeaderMap,
+    mut q: GithubLoginQuery,
+) -> GithubLoginQuery {
+    if q.purpose.is_some() || q.return_to.is_some() {
+        return q;
+    }
+    let Some(token) = extract_cookie(cookie_header(headers), "__Host-coderhelm_session") else {
+        return q;
+    };
+    let Ok(claims) = jwt::validate_token(token, &state.secrets.jwt_secret) else {
+        return q;
+    };
+    let claims = super::oidc_signin::mark_session(
+        claims,
+        &jwt::read_proof(token, &state.secrets.jwt_secret),
+    );
+    if sign_in::check_member_session(state, &claims).await.is_ok() {
+        q.purpose = Some("team_link".into());
+    }
+    q
+}
+
+/// A link pressed without a standing session (it ended, or the
 /// cookie isn't sent): back to the page it began on with `github_link=signin`.
 /// The dashboard asks for sign-in there and sends the person on to the link
 /// once they are in.
-fn user_link_needs_sign_in(
+fn link_needs_sign_in(
     state: &AppState,
     headers: &HeaderMap,
     q: &GithubLoginQuery,
 ) -> Option<Response> {
-    if link_intent::Purpose::parse(q.purpose.as_deref()) != link_intent::Purpose::UserLink {
+    let purpose = link_intent::Purpose::parse(q.purpose.as_deref());
+    if !purpose.needs_session() {
         return None;
     }
     let live = extract_cookie(cookie_header(headers), "__Host-coderhelm_session")
@@ -2225,7 +2260,7 @@ fn user_link_needs_sign_in(
     warn!("GitHub link pressed without a session: sent to sign in first");
     let back = q.return_to.as_deref().and_then(link_intent::safe_return_to);
     let app = common::public_urls::app_url(&state.config.stage);
-    let to = link_intent::back_url(app, back.as_deref(), "/foryou/", "signin");
+    let to = link_intent::back_url(app, back.as_deref(), purpose.page(), "signin");
     Some((StatusCode::FOUND, [(header::LOCATION, to)]).into_response())
 }
 
@@ -2253,11 +2288,16 @@ pub(crate) fn link_failure_back(
     q: &GithubLoginQuery,
     reason: Reason,
 ) -> Option<Response> {
-    if link_intent::Purpose::parse(q.purpose.as_deref()) != link_intent::Purpose::UserLink {
+    let purpose = link_intent::Purpose::parse(q.purpose.as_deref());
+    if !purpose.needs_session() {
         return None;
     }
-    let back = q.return_to.as_deref().and_then(link_intent::safe_return_to);
-    Some(intent_failure_redirect(state, back.as_deref(), reason))
+    let back = q
+        .return_to
+        .as_deref()
+        .and_then(link_intent::safe_return_to)
+        .unwrap_or_else(|| purpose.page().to_string());
+    Some(intent_failure_redirect(state, Some(&back), reason))
 }
 
 fn intent_failure_redirect(state: &AppState, back: Option<&str>, reason: Reason) -> Response {
@@ -2276,9 +2316,13 @@ fn intent_failure_redirect(state: &AppState, back: Option<&str>, reason: Reason)
 pub struct GithubLoginQuery {
     #[serde(default)]
     pub return_to: Option<String>,
-    /// `user_link`: the person links their own GitHub account.
+    /// `user_link`: the person links their own GitHub account. `team_link`:
+    /// an admin connects the team's GitHub installation.
     #[serde(default)]
     pub purpose: Option<String>,
+    /// The installation a `team_link` is for.
+    #[serde(default)]
+    pub installation_id: Option<String>,
 }
 
 /// Whether a first GitHub sign-in may join `team` as a reader: the team lets
@@ -2327,11 +2371,12 @@ pub(crate) fn link_failed_or_redirect(
         returned_state.unwrap_or(""),
         chrono::Utc::now().timestamp(),
     )
-    .filter(|i| i.purpose == link_intent::Purpose::UserLink);
+    .filter(|i| i.purpose.needs_session());
     match intent {
         Some(i) => {
             warn!(step = f.step, reason = f.reason.code(), detail = %f.detail, "GitHub link did not finish");
-            intent_failure_redirect(state, i.return_to.as_deref(), f.reason)
+            let back = i.return_to.as_deref().unwrap_or(i.purpose.page());
+            intent_failure_redirect(state, Some(back), f.reason)
         }
         None => f.into_redirect(app),
     }
@@ -2464,222 +2509,27 @@ pub(crate) async fn github_sign_in_with_token(
         TokenFrom::Coderhelm => Vec::new(),
     };
 
-    // Check if user already has a session (connecting GitHub to existing account)
-    let session_token = extract_cookie(cookie_header(headers), "__Host-coderhelm_session");
-    let existing_claims =
-        session_token.and_then(|token| jwt::validate_token(token, &state.secrets.jwt_secret).ok());
-    let existing_proof = session_token
-        .map(|t| jwt::read_proof(t, &state.secrets.jwt_secret))
-        .unwrap_or_default();
-
+    // Someone signed in is connecting GitHub, not signing in. Their session
+    // came with the trip (the browser keeps the cookie back on the way from
+    // GitHub), or the browser did send it.
+    let who = GithubWho {
+        id: github_id,
+        login: github_login,
+        proof: Proof::Token(access_token),
+    };
+    let connect = intent
+        .as_ref()
+        .filter(|i| i.purpose == link_intent::Purpose::TeamLink);
+    if let Some(session) = trip_session(state, headers, connect) {
+        return connect_team(state, session, connect, who, &all_installations).await;
+    }
+    if let Some(i) = connect {
+        // Never a sign-in instead: that would start another team.
+        warn!("GitHub connect: no standing session on the callback");
+        let back = i.return_to.as_deref().unwrap_or(link_intent::GITHUB_PAGE);
+        return Ok(intent_failure_redirect(state, Some(back), Reason::Expired));
+    }
     let now = chrono::Utc::now().to_rfc3339();
-
-    // A session from a team's Okta (hosted) links no other sign-in: a GitHub
-    // account linked here would sign in later without the team hold.
-    if existing_claims.is_some()
-        && super::oidc_signin::is_held(&existing_proof, super::setup_checks::self_hosted())
-    {
-        return Err(SignInFailure::new(
-            P,
-            Reason::TeamOnly,
-            "connect",
-            "GitHub connect from a session a team's Okta signed in",
-        ));
-    }
-    if let Some(mut claims) = existing_claims {
-        // The session must still stand, the same checks every API request
-        // makes: not ended (a removal, a reset, a role change), and allowed
-        // by its team's Okta rule. A session that no longer counts links
-        // nothing and is not renewed here.
-        claims = super::oidc_signin::mark_session(claims, &existing_proof);
-        if let Err(r) = sign_in::check_member_session(state, &claims).await {
-            // A member record that couldn't be read is our failure, not an
-            // ended session.
-            if r.status().is_server_error() {
-                return Err(SignInFailure::new(
-                    P,
-                    Reason::Server,
-                    "connect",
-                    "GitHub connect: the member record couldn't be read",
-                ));
-            }
-            return Err(SignInFailure::new(
-                P,
-                Reason::Expired,
-                "connect",
-                "GitHub connect from a session that has ended",
-            ));
-        }
-        if super::require_sso::check_claims(state, &claims, &existing_proof)
-            .await
-            .is_err()
-        {
-            return Ok(super::require_sso::refused_for(state, &claims.team_id)
-                .await
-                .redirect(P, common::public_urls::app_url(&state.config.stage)));
-        }
-        // User is already logged in — connect GitHub to their account
-        // Update their user record with github_id and github_login
-        let _ = state
-            .dynamo
-            .update_item()
-            .table_name(&state.config.users_table_name)
-            .key("pk", attr_s(&claims.team_id))
-            .key("sk", attr_s(&claims.sub))
-            .update_expression(
-                "SET github_id = :gid, github_login = :gl, \
-                 gsi1pk = :g1pk, gsi1sk = :g1sk, updated_at = :now",
-            )
-            .expression_attribute_values(":gid", attr_n(github_id))
-            .expression_attribute_values(":gl", attr_s(github_login))
-            .expression_attribute_values(":g1pk", attr_s(&format!("GHUSER#{github_id}")))
-            .expression_attribute_values(":g1sk", attr_s(&claims.team_id))
-            .expression_attribute_values(":now", attr_s(&now))
-            .send()
-            .await;
-
-        // Link GitHub installations to the user's team in both tables. This
-        // is the one verified way an installation joins a team: GitHub just
-        // confirmed, with this user's own token, that they can access it.
-        // Linking changes the whole team, so it takes an admin, as it does
-        // in the dashboard.
-        let may_link_for_team = may_link_for_role(&claims.role);
-        if !may_link_for_team && !all_installations.is_empty() {
-            info!(
-                team_id = %claims.team_id,
-                role = %claims.role,
-                "GitHub connected by a non-admin — installations are not linked to the team"
-            );
-        }
-        let linkable: &[(u64, String)] = if may_link_for_team {
-            &all_installations
-        } else {
-            &[]
-        };
-        let mut linked = 0usize;
-        for (inst_id, org) in linkable {
-            let owner = super::github_webhook::resolve_team_by_installation(state, *inst_id).await;
-            // One Free team per GitHub account (hosted, while billing is
-            // enforced): the installation stays with the team that has it.
-            if super::plan_gate::link_refused(state, &claims.team_id, *inst_id).await {
-                warn!(
-                    installation_id = inst_id,
-                    team_id = %claims.team_id,
-                    "GitHub account already on the Free plan in another team; not linking it here"
-                );
-                continue;
-            }
-            if !may_link_installation(owner.as_deref(), &claims.team_id) {
-                warn!(
-                    installation_id = inst_id,
-                    org,
-                    team_id = %claims.team_id,
-                    owner = owner.as_deref().unwrap_or(""),
-                    "Installation already belongs to another team — not linking it here"
-                );
-                continue;
-            }
-            let _ = state
-                .dynamo
-                .update_item()
-                .table_name(&state.config.teams_table_name)
-                .key("team_id", attr_s(&claims.team_id))
-                .key("sk", attr_s("META"))
-                .update_expression(
-                    "SET github_installation_id = :iid, github_org = :org, updated_at = :now, \
-                     installation_linked_at = if_not_exists(installation_linked_at, :now)",
-                )
-                .expression_attribute_values(
-                    ":iid",
-                    aws_sdk_dynamodb::types::AttributeValue::N(inst_id.to_string()),
-                )
-                .expression_attribute_values(":org", attr_s(org))
-                .expression_attribute_values(":now", attr_s(&now))
-                .send()
-                .await;
-
-            // Also write to main table for worker compatibility
-            let _ = state
-                .dynamo
-                .update_item()
-                .table_name(&state.config.table_name)
-                .key("pk", attr_s(&claims.team_id))
-                .key("sk", attr_s("META"))
-                .update_expression(
-                    "SET github_install_id = :iid, github_org = :org, updated_at = :now",
-                )
-                .expression_attribute_values(
-                    ":iid",
-                    aws_sdk_dynamodb::types::AttributeValue::N(inst_id.to_string()),
-                )
-                .expression_attribute_values(":org", attr_s(org))
-                .expression_attribute_values(":now", attr_s(&now))
-                .send()
-                .await;
-
-            linked += 1;
-            info!(
-                installation_id = inst_id,
-                org,
-                team_id = %claims.team_id,
-                "Linked GitHub installation to team"
-            );
-
-            // Sync repos from the installation (only add repos not already present)
-            let repos = super::github_webhook::fetch_installation_repos(state, *inst_id).await;
-            for repo in &repos {
-                let full = format!("{}/{}", repo.owner, repo.name);
-                let _ = state
-                    .dynamo
-                    .put_item()
-                    .table_name(&state.config.repos_table_name)
-                    .item("pk", attr_s(&claims.team_id))
-                    .item("sk", attr_s(&format!("REPO#{full}")))
-                    .item("repo_name", attr_s(&full))
-                    .item(
-                        "enabled",
-                        aws_sdk_dynamodb::types::AttributeValue::Bool(false),
-                    )
-                    .item("ticket_source", attr_s("github"))
-                    .item("created_at", attr_s(&now))
-                    .condition_expression("attribute_not_exists(pk)")
-                    .send()
-                    .await;
-            }
-            info!(
-                installation_id = inst_id,
-                repos_synced = repos.len(),
-                team_id = %claims.team_id,
-                "Synced repos for connected GitHub installation"
-            );
-        }
-
-        // Re-issue JWT with github_login (keep the user's existing team and
-        // how they signed in)
-        let token = jwt::create_session_token(
-            &claims.sub,
-            &claims.team_id,
-            &claims.email,
-            &claims.role,
-            Some(github_login),
-            &existing_proof,
-            &state.secrets.jwt_secret,
-            SESSION_TTL_SECS,
-        )
-        .map_err(|e| SignInFailure::new(P, Reason::Server, "session_token", e))?;
-
-        info!(github_login, "GitHub connected to existing account");
-
-        // Say what happened to the installation the person meant to link,
-        // on the GitHub page, instead of landing on the dashboard as if it
-        // had worked whatever happened.
-        let outcome = link_outcome(may_link_for_team, all_installations.len(), linked);
-        let back = format!(
-            "{}/settings/integrations/github/?github_link={outcome}",
-            common::public_urls::app_url(&state.config.stage)
-        );
-        return Ok(session_redirect(P, &token, &back));
-    }
 
     // No existing session — GitHub-only login flow
     let github_user_id = format!("USER#{github_id}");
@@ -2989,100 +2839,14 @@ pub(crate) async fn github_sign_in_with_token(
         send_welcome_email(state, email).await;
     }
 
-    // Link GitHub installations to the team in the teams table — only when no
-    // OTHER team owns the installation already.
-    let link_target = match all_installations.first() {
-        // A reader never links an installation.
-        Some(_) if reader_team.is_some() => None,
-        Some(&(inst_id, _)) => {
-            let owner = super::github_webhook::resolve_team_by_installation(state, inst_id).await;
-            if super::plan_gate::link_refused(state, &team_id, inst_id).await {
-                warn!(
-                    installation_id = inst_id,
-                    team_id = %team_id,
-                    "GitHub account already on the Free plan in another team; not linking it here"
-                );
-                None
-            } else if may_link_installation(owner.as_deref(), &team_id) {
-                Some(inst_id)
-            } else {
-                warn!(
-                    github_login,
-                    installation_id = inst_id,
-                    team_id = %team_id,
-                    owner = owner.as_deref().unwrap_or(""),
-                    "Installation already belongs to another team — not linking it here"
-                );
-                None
-            }
-        }
-        None => None,
-    };
-    if link_target.is_some() {
-        let (inst_id, ref org) = all_installations[0];
-        let _ = state
-            .dynamo
-            .update_item()
-            .table_name(&state.config.teams_table_name)
-            .key("team_id", attr_s(&team_id))
-            .key("sk", attr_s("META"))
-            .update_expression(
-                "SET github_installation_id = :iid, github_org = :org, updated_at = :now, \
-                 installation_linked_at = if_not_exists(installation_linked_at, :now)",
-            )
-            .expression_attribute_values(
-                ":iid",
-                aws_sdk_dynamodb::types::AttributeValue::N(inst_id.to_string()),
-            )
-            .expression_attribute_values(":org", attr_s(org))
-            .expression_attribute_values(":now", attr_s(&now))
-            .send()
-            .await;
-
-        // Also write to main table for worker compatibility
-        let _ = state
-            .dynamo
-            .update_item()
-            .table_name(&state.config.table_name)
-            .key("pk", attr_s(&team_id))
-            .key("sk", attr_s("META"))
-            .update_expression("SET github_install_id = :iid, github_org = :org, updated_at = :now")
-            .expression_attribute_values(
-                ":iid",
-                aws_sdk_dynamodb::types::AttributeValue::N(inst_id.to_string()),
-            )
-            .expression_attribute_values(":org", attr_s(org))
-            .expression_attribute_values(":now", attr_s(&now))
-            .send()
-            .await;
-
-        info!(
-            github_login,
-            installation_id = inst_id,
-            org = org.as_str(),
-            team_id = %team_id,
-            "Linked GitHub installation to team"
-        );
-
-        // Sync repos from the installation (only add repos not already present)
-        let repos = super::github_webhook::fetch_installation_repos(state, inst_id).await;
-        for repo in &repos {
-            let full = format!("{}/{}", repo.owner, repo.name);
-            let _ = state
-                .dynamo
-                .put_item()
-                .table_name(&state.config.repos_table_name)
-                .item("pk", attr_s(&team_id))
-                .item("sk", attr_s(&format!("REPO#{full}")))
-                .item("repo_name", attr_s(&full))
-                .item(
-                    "enabled",
-                    aws_sdk_dynamodb::types::AttributeValue::Bool(false),
-                )
-                .item("ticket_source", attr_s("github"))
-                .item("created_at", attr_s(&now))
-                .condition_expression("attribute_not_exists(pk)")
-                .send()
+    // The team's owner or admin signed in with GitHub: a team without an
+    // installation gets the one GitHub shows them, and the one it has is read
+    // again. A sign-in never swaps a team's installation for another.
+    if reader_team.is_none() && may_link_for_role(&role) && !all_installations.is_empty() {
+        let has = super::installation_link::current(state, &team_id).await;
+        let theirs = |id: u64| all_installations.iter().any(|(i, _)| *i == id);
+        if matches!(&has, Ok(None)) || matches!(&has, Ok(Some((id, _))) if theirs(*id)) {
+            super::installation_link::link_one_of(state, &team_id, &all_installations, None, who)
                 .await;
         }
     }
@@ -3147,6 +2911,140 @@ pub(crate) async fn github_sign_in_with_token(
         Some(path) => format!("{}{path}", dashboard_url.trim_end_matches('/')),
         None => dashboard_url.to_string(),
     };
+    let mut resp = session_redirect(P, &token, &back);
+    resp.headers_mut()
+        .append(header::SET_COOKIE, link_intent::clear_cookie());
+    Ok(resp)
+}
+
+/// The standing session of whoever is back from GitHub: the one their trip
+/// carried, else the one the browser sent.
+pub(crate) fn trip_session<'a>(
+    state: &AppState,
+    headers: &'a HeaderMap,
+    trip: Option<&'a link_intent::Intent>,
+) -> Option<&'a str> {
+    trip.and_then(|i| i.session.as_deref())
+        .or_else(|| extract_cookie(cookie_header(headers), "__Host-coderhelm_session"))
+        .filter(|t| jwt::validate_token(t, &state.secrets.jwt_secret).is_ok())
+}
+
+/// Connects GitHub for someone signed in: their GitHub account on their own
+/// record and, for an owner or admin, the installation on their team.
+/// `visible` is what GitHub listed for their own token. The page they come
+/// back to says what happened (`github_link`).
+pub(crate) async fn connect_team(
+    state: &Arc<AppState>,
+    session: &str,
+    trip: Option<&link_intent::Intent>,
+    who: GithubWho<'_>,
+    visible: &[(u64, String)],
+) -> Result<Response, SignInFailure> {
+    const P: Provider = Provider::Github;
+    let claims = jwt::validate_token(session, &state.secrets.jwt_secret)
+        .map_err(|e| SignInFailure::new(P, Reason::Expired, "connect", e))?;
+    let existing_proof = jwt::read_proof(session, &state.secrets.jwt_secret);
+    // A session from a team's Okta (hosted) links no other sign-in: a GitHub
+    // account linked here would sign in later without the team hold.
+    if super::oidc_signin::is_held(&existing_proof, super::setup_checks::self_hosted()) {
+        return Err(SignInFailure::new(
+            P,
+            Reason::TeamOnly,
+            "connect",
+            "GitHub connect from a session a team's Okta signed in",
+        ));
+    }
+    // The session must still stand, the same checks every API request
+    // makes: not ended (a removal, a reset, a role change), and allowed
+    // by its team's Okta rule. A session that no longer counts links
+    // nothing and is not renewed here.
+    let claims = super::oidc_signin::mark_session(claims, &existing_proof);
+    if let Err(r) = sign_in::check_member_session(state, &claims).await {
+        // A member record that couldn't be read is our failure, not an
+        // ended session.
+        if r.status().is_server_error() {
+            return Err(SignInFailure::new(
+                P,
+                Reason::Server,
+                "connect",
+                "GitHub connect: the member record couldn't be read",
+            ));
+        }
+        return Err(SignInFailure::new(
+            P,
+            Reason::Expired,
+            "connect",
+            "GitHub connect from a session that has ended",
+        ));
+    }
+    if super::require_sso::check_claims(state, &claims, &existing_proof)
+        .await
+        .is_err()
+    {
+        return Ok(super::require_sso::refused_for(state, &claims.team_id)
+            .await
+            .redirect(P, common::public_urls::app_url(&state.config.stage)));
+    }
+    if let Err(e) = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.users_table_name)
+        .key("pk", attr_s(&claims.team_id))
+        .key("sk", attr_s(&claims.sub))
+        .update_expression(
+            "SET github_id = :gid, github_login = :gl, \
+             gsi1pk = :g1pk, gsi1sk = :g1sk, updated_at = :now",
+        )
+        .expression_attribute_values(":gid", attr_n(who.id))
+        .expression_attribute_values(":gl", attr_s(who.login))
+        .expression_attribute_values(":g1pk", attr_s(&format!("GHUSER#{}", who.id)))
+        .expression_attribute_values(":g1sk", attr_s(&claims.team_id))
+        .expression_attribute_values(":now", attr_s(&chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await
+    {
+        warn!(team_id = %claims.team_id, error = %common::run_fail::error_text(&e), "GitHub account not stored on the member's record");
+    }
+
+    // Linking changes the whole team, so it takes an admin, as it does in the
+    // dashboard. This is the verified way in: GitHub just listed the
+    // installation for this person's own token.
+    let outcome = if visible.is_empty() {
+        "none_visible"
+    } else if !may_link_for_role(&claims.role) {
+        "not_admin"
+    } else {
+        super::installation_link::link_one_of(
+            state,
+            &claims.team_id,
+            visible,
+            trip.and_then(|i| i.installation),
+            who,
+        )
+        .await
+        .map_or("none_visible", |l| l.word())
+    };
+    info!(team_id = %claims.team_id, github_login = who.login, visible = visible.len(), outcome, "GitHub connected to existing account");
+
+    // Re-issue JWT with github_login (keep the user's existing team and how
+    // they signed in)
+    let token = jwt::create_session_token(
+        &claims.sub,
+        &claims.team_id,
+        &claims.email,
+        &claims.role,
+        Some(who.login),
+        &existing_proof,
+        &state.secrets.jwt_secret,
+        SESSION_TTL_SECS,
+    )
+    .map_err(|e| SignInFailure::new(P, Reason::Server, "session_token", e))?;
+    let back = link_intent::back_url(
+        common::public_urls::app_url(&state.config.stage),
+        trip.and_then(|i| i.return_to.as_deref()),
+        link_intent::GITHUB_PAGE,
+        outcome,
+    );
     let mut resp = session_redirect(P, &token, &back);
     resp.headers_mut()
         .append(header::SET_COOKIE, link_intent::clear_cookie());
@@ -3338,7 +3236,7 @@ struct RecordUpdate {
 
 /// Every record on a users-table index under one key (paged). A failed read
 /// is logged and reads as none.
-async fn query_all(
+pub(crate) async fn query_all(
     state: &AppState,
     index: &str,
     key: &str,
@@ -3640,22 +3538,6 @@ pub(crate) async fn user_app_installations(
     Ok(out)
 }
 
-/// What linking did when someone connected GitHub while signed in, for the
-/// GitHub page to say: `linked`, `not_admin` (only owners and admins link),
-/// `owned_elsewhere` (another team has every installation they can see), or
-/// `none_visible` (GitHub shows them no installation of the app).
-pub(crate) fn link_outcome(may_link: bool, visible: usize, linked: usize) -> &'static str {
-    if visible == 0 {
-        "none_visible"
-    } else if !may_link {
-        "not_admin"
-    } else if linked == 0 {
-        "owned_elsewhere"
-    } else {
-        "linked"
-    }
-}
-
 /// The email a GitHub sign-in is matched by: the profile's public email,
 /// else the primary verified address from `GET /user/emails`, else any
 /// verified one. Unverified addresses never count.
@@ -3690,11 +3572,6 @@ fn our_installations(installs: &serde_json::Value, our_app_id: u64) -> Vec<(u64,
             Some((id, org.to_string()))
         })
         .collect()
-}
-
-/// A team may link an installation only when no other team owns it.
-fn may_link_installation(owner: Option<&str>, team_id: &str) -> bool {
-    owner.is_none_or(|o| o == team_id)
 }
 
 /// Where a first-time sign-in lands when their org's installation already
@@ -4331,13 +4208,6 @@ mod installation_link_tests {
     use super::*;
 
     #[test]
-    fn link_only_unowned_or_own_installations() {
-        assert!(may_link_installation(None, "TEAM#a"));
-        assert!(may_link_installation(Some("TEAM#a"), "TEAM#a"));
-        assert!(!may_link_installation(Some("TEAM#b"), "TEAM#a"));
-    }
-
-    #[test]
     fn only_owners_and_admins_link_installations() {
         assert!(may_link_for_role("owner"));
         assert!(may_link_for_role("admin"));
@@ -4870,7 +4740,7 @@ mod forgot_tests {
 
 #[cfg(test)]
 mod github_link_tests {
-    use super::{cognito_base, link_outcome, pick_github_email};
+    use super::{cognito_base, pick_github_email};
 
     #[test]
     fn cognito_prefix_domains_use_the_pools_region() {
@@ -4908,14 +4778,6 @@ mod github_link_tests {
         let unverified = json!([{"email": "x@acme.com", "verified": false, "primary": true}]);
         assert_eq!(pick_github_email(&private, &unverified), "");
         assert_eq!(pick_github_email(&private, &serde_json::Value::Null), "");
-    }
-
-    #[test]
-    fn connecting_github_says_what_linking_did() {
-        assert_eq!(link_outcome(true, 0, 0), "none_visible");
-        assert_eq!(link_outcome(false, 2, 0), "not_admin");
-        assert_eq!(link_outcome(true, 2, 0), "owned_elsewhere");
-        assert_eq!(link_outcome(true, 2, 1), "linked");
     }
 
     #[test]

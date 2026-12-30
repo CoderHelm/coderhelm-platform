@@ -24,6 +24,16 @@ pub async fn resolve_team_by_installation(
     state: &AppState,
     installation_id: u64,
 ) -> Option<String> {
+    installation_owner_of(state, installation_id)
+        .await
+        .unwrap_or_default()
+}
+
+/// The same, with a read that failed told apart from "no team has it".
+pub async fn installation_owner_of(
+    state: &AppState,
+    installation_id: u64,
+) -> Result<Option<String>, String> {
     let result = match state
         .dynamo
         .query()
@@ -41,7 +51,7 @@ pub async fn resolve_team_by_installation(
         Ok(r) => r,
         Err(e) => {
             tracing::error!(installation_id, error = %e, "Failed to query teams table for installation");
-            return None;
+            return Err("the installation's teams weren't read".into());
         }
     };
 
@@ -60,7 +70,7 @@ pub async fn resolve_team_by_installation(
         let recorded = super::installation_owner::recorded(state, installation_id).await;
         if let Some(owner) = super::installation_owner::choose(&team_ids, recorded.as_deref(), None)
         {
-            return Some(owner);
+            return Ok(Some(owner));
         }
         let mut candidates: Vec<InstallationCandidate> = items
             .iter()
@@ -95,7 +105,7 @@ pub async fn resolve_team_by_installation(
                     Ok(r) => r.count,
                     Err(e) => {
                         tracing::error!(installation_id, team_id = %c.team_id, error = %e, "Could not count team members — not routing this delivery");
-                        return None;
+                        return Err("a team's members weren't counted".into());
                     }
                 };
             }
@@ -122,12 +132,12 @@ pub async fn resolve_team_by_installation(
                 "Installation is linked to several teams: routing to its recorded owner; the other links are stale (Teams page in admin)"
             );
         }
-        return owner;
+        return Ok(owner);
     }
 
-    items
+    Ok(items
         .first()
-        .and_then(|item| item.get("team_id").and_then(|v| v.as_s().ok()).cloned())
+        .and_then(|item| item.get("team_id").and_then(|v| v.as_s().ok()).cloned()))
 }
 
 /// One team that carries an installation, as the owner choice sees it.
@@ -412,6 +422,17 @@ pub(crate) async fn process(
     r
 }
 
+/// Asks for the team's open pull requests to be read once, in the background.
+async fn ask_for_open_prs(state: &AppState, team: &str, installation_id: u64) {
+    let sync = WorkerMessage::PrRecordsSync(common::messages::PrRecordsSyncMessage {
+        team_id: team.to_string(),
+        installation_id,
+    });
+    if let Err(e) = send_to_queue(state, &state.config.ticket_queue_url, &sync).await {
+        warn!(error = ?e, "Could not ask for the team's open pull requests to be read");
+    }
+}
+
 /// Routes a verified event; returns the result and the team it went to.
 async fn route(
     state: &AppState,
@@ -422,6 +443,25 @@ async fn route(
 ) -> (Result<StatusCode, StatusCode>, String) {
     // Installation events handle their own team resolution/creation
     if event_type == "installation" || event_type == "installation_repositories" {
+        // Nobody has it yet: it joins the team of whoever installed the app,
+        // with its repositories, and there is nothing more to handle.
+        if resolve_team_by_installation(state, installation_id)
+            .await
+            .is_none()
+        {
+            if let Some(team) = super::installation_link::link_for_sender(
+                state,
+                event_type,
+                payload,
+                installation_id,
+            )
+            .await
+            {
+                ask_for_open_prs(state, &team, installation_id).await;
+                d.target = team.clone();
+                return (Ok(StatusCode::CREATED), team);
+            }
+        }
         let r = if event_type == "installation" {
             handle_installation(state, payload, installation_id).await
         } else {
@@ -453,13 +493,7 @@ async fn route(
                 Some("created" | "added" | "new_permissions_accepted" | "unsuspend")
             )
         {
-            let sync = WorkerMessage::PrRecordsSync(common::messages::PrRecordsSyncMessage {
-                team_id: team.clone(),
-                installation_id,
-            });
-            if let Err(e) = send_to_queue(state, &state.config.ticket_queue_url, &sync).await {
-                warn!(error = ?e, "Could not ask for the team's open pull requests to be read");
-            }
+            ask_for_open_prs(state, &team, installation_id).await;
         }
         d.target = team.clone();
         return (r, team);
@@ -3763,11 +3797,10 @@ async fn handle_installation(
             info!(installation_id, org, "GitHub App installed");
 
             // Only a team that already holds this installation (a reinstall)
-            // is synced here. A new installation is never linked from a
-            // webhook: who sent it, or which team once added a repo from the
-            // same org, says nothing about which team may have it. It is
-            // linked when an admin signs in with GitHub and GitHub confirms
-            // they can access it (auth::github_callback).
+            // is synced here. A new one joined its installer's team before
+            // this (`installation_link::link_for_sender`) or, when CoderHelm
+            // can't tell which team is theirs, waits for an admin to connect
+            // GitHub in the dashboard. An organization's name never decides.
             let team_id = resolve_team_by_installation(state, installation_id).await;
             if team_id.is_none() {
                 info!(
@@ -4519,80 +4552,61 @@ async fn handle_repository_event(
 }
 
 /// Fetch repos for an installation via GitHub API (used when "All repositories" is selected
-/// and the webhook payload doesn't include the repo list).
+/// and the webhook payload doesn't include the repo list). None when it can't be read.
 pub async fn fetch_installation_repos(state: &AppState, installation_id: u64) -> Vec<OnboardRepo> {
-    let token = match crate::auth::github_app::get_installation_token(state, installation_id).await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            error!("Failed to get installation token for repo fetch: {e}");
-            return vec![];
-        }
-    };
+    read_installation_repos(state, installation_id)
+        .await
+        .unwrap_or_else(|e| {
+            error!(installation_id, error = %e, "GitHub's list of the installation's repositories not read");
+            Vec::new()
+        })
+}
 
+/// Every repository the installation can reach, as GitHub lists them; an
+/// error when any page of it can't be read.
+pub async fn read_installation_repos(
+    state: &AppState,
+    installation_id: u64,
+) -> Result<Vec<OnboardRepo>, String> {
+    let token = crate::auth::github_app::get_installation_token(state, installation_id)
+        .await
+        .map_err(|e| format!("no installation token: {e}"))?;
     let mut repos = Vec::new();
     let mut page = 1u32;
     loop {
-        let url =
-            format!("https://api.github.com/installation/repositories?per_page=100&page={page}");
-        let resp = state
+        let body: Value = state
             .http
-            .get(&url)
+            .get(format!(
+                "https://api.github.com/installation/repositories?per_page=100&page={page}"
+            ))
             .header("Authorization", format!("Bearer {token}"))
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "Coderhelm-bot")
             .send()
-            .await;
-
-        let body: Value = match resp {
-            Ok(r) => match r.error_for_status() {
-                Ok(r) => match r.json().await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        error!("Failed to parse installation repos response: {e}");
-                        break;
-                    }
-                },
-                Err(e) => {
-                    error!("GitHub API error fetching installation repos: {e}");
-                    break;
-                }
-            },
-            Err(e) => {
-                error!("HTTP error fetching installation repos: {e}");
-                break;
-            }
-        };
-
-        let page_repos = body["repositories"].as_array();
-        if let Some(arr) = page_repos {
-            for r in arr {
-                if let Some(full_name) = r["full_name"].as_str() {
-                    let parts: Vec<&str> = full_name.splitn(2, '/').collect();
-                    if parts.len() == 2 {
-                        repos.push(OnboardRepo {
-                            owner: parts[0].to_string(),
-                            name: parts[1].to_string(),
-                            default_branch: r["default_branch"]
-                                .as_str()
-                                .unwrap_or("main")
-                                .to_string(),
-                        });
-                    }
-                }
-            }
-            // Stop when we got fewer than a full page
-            if arr.len() < 100 {
-                break;
-            }
-        } else {
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        let listed = body["repositories"]
+            .as_array()
+            .ok_or("an answer without repositories")?;
+        repos.extend(listed.iter().filter_map(|r| {
+            let (owner, name) = r["full_name"].as_str()?.split_once('/')?;
+            Some(OnboardRepo {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                default_branch: r["default_branch"].as_str().unwrap_or("main").to_string(),
+            })
+        }));
+        if listed.len() < 100 {
             break;
         }
         page += 1;
     }
-
     info!(count = repos.len(), "Fetched repos from GitHub API");
-    repos
+    Ok(repos)
 }
 
 fn extract_repos_from_installation(payload: &Value) -> Vec<OnboardRepo> {
