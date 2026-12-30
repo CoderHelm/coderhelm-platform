@@ -14,7 +14,6 @@
 use std::collections::{BTreeSet, HashMap};
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use futures::StreamExt;
 use serde_json::Value;
 use tracing::{info, warn};
 
@@ -279,34 +278,53 @@ async fn list_repos(state: &AppState, team: &str, id: u64) -> Option<usize> {
         }
     };
     let now = chrono::Utc::now().to_rfc3339();
-    let failed = futures::stream::iter(repos.iter().map(|r| {
-        let full = format!("{}/{}", r.owner, r.name);
-        let put = state
-            .dynamo
-            .put_item()
-            .table_name(&state.config.repos_table_name)
-            .item("pk", s(team))
-            .item("sk", s(&format!("REPO#{full}")))
-            .item("repo_name", s(&full))
-            .item("enabled", AttributeValue::Bool(false))
-            .item("ticket_source", s("github"))
-            .item("created_at", s(&now))
-            .condition_expression("attribute_not_exists(pk)");
-        async move {
-            match put.send().await {
-                Err(e) if !common::run_fail::is_condition_failed(&e) => {
-                    warn!(repo = %full, error = %common::run_fail::error_text(&e), "Repository not listed");
-                    1usize
-                }
-                _ => 0,
-            }
+    let mut failed = 0usize;
+    for some in repos.chunks(10) {
+        // Each write owns what it needs, so ten can run at once.
+        let mut puts = Vec::with_capacity(some.len());
+        for r in some {
+            puts.push(list_repo(
+                state,
+                team,
+                &format!("{}/{}", r.owner, r.name),
+                &now,
+            ));
         }
-    }))
-    .buffer_unordered(10)
-    .fold(0, |a, b| async move { a + b })
-    .await;
+        let done = futures::future::join_all(puts).await;
+        failed += done.iter().filter(|listed| !**listed).count();
+    }
     info!(installation_id = id, team_id = %team, repos_synced = repos.len() - failed, "Synced repos for connected GitHub installation");
     (failed == 0).then_some(repos.len())
+}
+
+/// Lists one repository, off, unless it is there; whether it is listed now.
+fn list_repo(
+    state: &AppState,
+    team: &str,
+    full: &str,
+    now: &str,
+) -> futures::future::BoxFuture<'static, bool> {
+    let put = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.repos_table_name)
+        .item("pk", s(team))
+        .item("sk", s(&format!("REPO#{full}")))
+        .item("repo_name", s(full))
+        .item("enabled", AttributeValue::Bool(false))
+        .item("ticket_source", s("github"))
+        .item("created_at", s(now))
+        .condition_expression("attribute_not_exists(pk)");
+    let full = full.to_string();
+    Box::pin(async move {
+        match put.send().await {
+            Err(e) if !common::run_fail::is_condition_failed(&e) => {
+                warn!(repo = %full, error = %common::run_fail::error_text(&e), "Repository not listed");
+                false
+            }
+            _ => true,
+        }
+    })
 }
 
 fn is_on(row: &Item) -> bool {
