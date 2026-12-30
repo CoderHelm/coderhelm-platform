@@ -73,6 +73,8 @@ pub mod github;
 pub mod github_hybrid;
 #[cfg(test)]
 mod github_link_flows;
+#[cfg(test)]
+mod installation_link_flows;
 pub mod github_webhook;
 pub mod give_queue;
 pub mod give_start;
@@ -88,6 +90,7 @@ pub mod hybrid_support;
 pub mod infra_security;
 pub mod infrastructure;
 pub mod install_progress;
+pub mod installation_link;
 pub mod installation_owner;
 pub mod integration_status;
 pub mod integrations;

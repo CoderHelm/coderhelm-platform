@@ -136,6 +136,16 @@ pub async fn release_stale(
     if owner.as_deref() == Some(team_id) || owner.is_none() {
         return Ok(false);
     }
+    unlink(state, team_id, installation_id).await
+}
+
+/// Takes `installation_id` off `team_id` (both tables), only while the team
+/// still carries it. The caller decides that it may.
+pub(super) async fn unlink(
+    state: &AppState,
+    team_id: &str,
+    installation_id: u64,
+) -> Result<bool, String> {
     let now = chrono::Utc::now().to_rfc3339();
     let res = state
         .dynamo
