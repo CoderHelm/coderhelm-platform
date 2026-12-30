@@ -1,3 +1,4 @@
+use super::installation_link::{GithubWho, Proof};
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -2511,14 +2512,15 @@ pub(crate) async fn github_sign_in_with_token(
     // Someone signed in is connecting GitHub, not signing in. Their session
     // came with the trip (the browser keeps the cookie back on the way from
     // GitHub), or the browser did send it.
+    let who = GithubWho {
+        id: github_id,
+        login: github_login,
+        proof: Proof::Token(access_token),
+    };
     let connect = intent
         .as_ref()
         .filter(|i| i.purpose == link_intent::Purpose::TeamLink);
     if let Some(session) = trip_session(state, headers, connect) {
-        let who = GithubWho {
-            id: github_id,
-            login: github_login,
-        };
         return connect_team(state, session, connect, who, &all_installations).await;
     }
     if let Some(i) = connect {
@@ -2844,14 +2846,8 @@ pub(crate) async fn github_sign_in_with_token(
         let has = super::installation_link::current(state, &team_id).await;
         let theirs = |id: u64| all_installations.iter().any(|(i, _)| *i == id);
         if matches!(&has, Ok(None)) || matches!(&has, Ok(Some((id, _))) if theirs(*id)) {
-            super::installation_link::link_one_of(
-                state,
-                &team_id,
-                &all_installations,
-                None,
-                github_id,
-            )
-            .await;
+            super::installation_link::link_one_of(state, &team_id, &all_installations, None, who)
+                .await;
         }
     }
 
@@ -2931,13 +2927,6 @@ pub(crate) fn trip_session<'a>(
     trip.and_then(|i| i.session.as_deref())
         .or_else(|| extract_cookie(cookie_header(headers), "__Host-coderhelm_session"))
         .filter(|t| jwt::validate_token(t, &state.secrets.jwt_secret).is_ok())
-}
-
-/// The GitHub account that just signed in on GitHub.
-#[derive(Clone, Copy)]
-pub(crate) struct GithubWho<'a> {
-    pub id: u64,
-    pub login: &'a str,
 }
 
 /// Connects GitHub for someone signed in: their GitHub account on their own
@@ -3030,7 +3019,7 @@ pub(crate) async fn connect_team(
             &claims.team_id,
             visible,
             trip.and_then(|i| i.installation),
-            who.id,
+            who,
         )
         .await
         .map_or("none_visible", |l| l.word())

@@ -11,8 +11,8 @@ use axum::{
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use super::auth::{connect_team, trip_session, GithubWho};
-use super::installation_link::{link_for_sender, link_one_of, Linked};
+use super::auth::{connect_team, trip_session};
+use super::installation_link::{link_for_sender, link_one_of, GithubWho, Linked, Proof};
 use super::link_intent::{self, Purpose};
 use crate::auth::jwt::{self, SignInProof};
 use crate::fake_aws::{self, Fake};
@@ -25,6 +25,7 @@ const GITHUB_ID: u64 = 777;
 const WHO: GithubWho = GithubWho {
     id: GITHUB_ID,
     login: "dana",
+    proof: Proof::Runs(&[30]),
 };
 
 struct World {
@@ -268,6 +269,11 @@ async fn choosing_repositories_connects_an_installation_nobody_has() {
     w.member(TEAM, USER, "owner", Some(GITHUB_ID));
     let mut p = installed(30, "acme", GITHUB_ID);
     p["action"] = json!("added");
+    // Adding some repositories says nothing of the others in it.
+    p["installation"]["repository_selection"] = json!("selected");
+    let r = link_for_sender(&w.state, "installation_repositories", &p, 30).await;
+    assert_eq!(r, None);
+    p["installation"]["repository_selection"] = json!("all");
     let r = link_for_sender(&w.state, "installation_repositories", &p, 30).await;
     assert_eq!(r.as_deref(), Some(TEAM));
     p["action"] = json!("removed");
@@ -320,13 +326,13 @@ async fn only_the_persons_own_unused_team_gives_an_installation_up() {
         w
     };
     let w = setup().await;
-    let r = link_one_of(&w.state, TEAM, &seen, None, GITHUB_ID).await;
+    let r = link_one_of(&w.state, TEAM, &seen, None, WHO).await;
     assert!(matches!(r, Some(Linked::Yes { .. })), "{r:?}");
     assert_eq!(w.installation(TEAM), Some(30));
     assert_eq!(w.installation("TEAM#stray"), None);
 
     let stays = |w: World| async move {
-        let r = link_one_of(&w.state, TEAM, &seen_acme(), None, GITHUB_ID).await;
+        let r = link_one_of(&w.state, TEAM, &seen_acme(), None, WHO).await;
         assert_eq!(w.installation("TEAM#stray"), Some(30));
         assert_eq!(w.installation(TEAM), None);
         r
@@ -350,6 +356,37 @@ async fn only_the_persons_own_unused_team_gives_an_installation_up() {
     let w = setup().await;
     w.f.store.fail_reads("users", "TEAM#stray");
     assert_eq!(stays(w).await, Some(Linked::Failed));
+}
+
+/// GitHub lists an installation to anybody who can read one repository in
+/// it. That never gives their team the organization's repositories.
+#[tokio::test]
+async fn an_organization_joins_only_the_team_of_someone_who_runs_it() {
+    let reader = GithubWho {
+        proof: Proof::Runs(&[]),
+        ..WHO
+    };
+    let both = [(10, "Dana".to_string()), (30, "acme".to_string())];
+    let w = world().await;
+    let r = link_one_of(&w.state, TEAM, &seen_acme(), Some(30), reader).await;
+    assert_eq!(r, Some(Linked::NotTheirs));
+    assert_eq!(w.installation(TEAM), None);
+    assert!(w.repos(TEAM).is_empty());
+    // Their own account still connects, never the organization listed first.
+    let r = link_one_of(&w.state, TEAM, &both, None, reader).await;
+    assert!(matches!(r, Some(Linked::Yes { .. })), "{r:?}");
+    assert_eq!(w.installation(TEAM), Some(10));
+    // Another team's stays theirs, whoever asks.
+    let w = world().await;
+    w.team("TEAM#acme", Some((30, "acme")));
+    w.member("TEAM#acme", "USER#lee", "owner", Some(778));
+    for who in [WHO, reader] {
+        let r = link_one_of(&w.state, TEAM, &seen_acme(), Some(30), who).await;
+        assert_eq!(r, Some(Linked::OtherTeam));
+    }
+    assert_eq!(w.installs(30, "acme", GITHUB_ID).await, None);
+    assert_eq!(w.installation(TEAM), None);
+    assert_eq!(w.installation("TEAM#acme"), Some(30));
 }
 
 fn seen_acme() -> [(u64, String); 1] {

@@ -8,6 +8,12 @@
 //! ([`link_for_sender`]). The second needs nothing more from the person, so
 //! installing the app is enough however they got to GitHub.
 //!
+//! Seeing an installation is not enough: GitHub lists one to anybody who can
+//! read a single repository in it, an outside collaborator included. An
+//! organization's is linked only for someone who is an admin of every
+//! repository it holds, so no team ever gets a repository its person doesn't
+//! already run.
+//!
 //! A team uses one installation. A team with no repository turned on moves
 //! to the one just connected; a team already at work keeps what it has.
 
@@ -51,6 +57,8 @@ pub enum Linked {
     PlanTaken,
     /// The team is at work with another installation.
     OtherAccount,
+    /// GitHub doesn't say the person runs everything the installation holds.
+    NotTheirs,
     /// Our own records couldn't be read or written.
     Failed,
 }
@@ -62,6 +70,7 @@ impl Linked {
             Linked::Yes { .. } => "linked",
             Linked::OtherTeam | Linked::PlanTaken => "owned_elsewhere",
             Linked::OtherAccount => "other_account",
+            Linked::NotTheirs => "not_yours",
             Linked::Failed => "server",
         }
     }
@@ -114,7 +123,7 @@ pub async fn link_one_of(
     team: &str,
     visible: &[(u64, String)],
     wanted: Option<u64>,
-    github_id: u64,
+    who: GithubWho<'_>,
 ) -> Option<Linked> {
     let now = match current(state, team).await {
         Ok(c) => c.map(|(id, _)| id),
@@ -125,7 +134,19 @@ pub async fn link_one_of(
     };
     let mut last = None;
     for (id, account) in to_try(visible, wanted, now) {
-        let r = link(state, team, id, &account, github_id, true).await;
+        // The one the team has was checked when it was linked.
+        let r = if now == Some(id) || account.eq_ignore_ascii_case(who.login) {
+            link(state, team, id, &account, who.id, true).await
+        } else {
+            match who.proof.runs(state, id).await {
+                Ok(true) => link(state, team, id, &account, who.id, true).await,
+                Ok(false) => not_theirs(state, team, id).await,
+                Err(e) => {
+                    warn!(installation_id = id, team_id = %team, error = %e, "GitHub didn't say who runs the installation; not linking");
+                    Linked::Failed
+                }
+            }
+        };
         if matches!(r, Linked::Yes { .. }) {
             return Some(r);
         }
@@ -134,9 +155,98 @@ pub async fn link_one_of(
     last
 }
 
+/// The GitHub account that just signed in on GitHub.
+#[derive(Clone, Copy)]
+pub struct GithubWho<'a> {
+    pub id: u64,
+    pub login: &'a str,
+    pub proof: Proof<'a>,
+}
+
+/// What GitHub is asked with whether the person runs an installation.
+#[derive(Clone, Copy)]
+pub enum Proof<'a> {
+    /// Their own GitHub token.
+    Token(&'a str),
+    /// The installations they run, in tests.
+    #[cfg(test)]
+    Runs(&'a [u64]),
+}
+
+impl Proof<'_> {
+    async fn runs(&self, state: &AppState, id: u64) -> Result<bool, String> {
+        match self {
+            // A self-hosted install is one organization with an app of its own.
+            Proof::Token(_) if super::setup_checks::self_hosted() => Ok(true),
+            Proof::Token(token) => runs_all_of_it(state, id, token).await,
+            #[cfg(test)]
+            Proof::Runs(ids) => Ok(ids.contains(&id)),
+        }
+    }
+}
+
+/// How many repositories `body` lists, on this page and in all, and whether
+/// the person is an admin of each on this page.
+fn admin_page(body: &Value) -> Option<(u64, usize, bool)> {
+    let listed = body["repositories"].as_array()?;
+    let admin = |r: &Value| r["permissions"]["admin"].as_bool() == Some(true);
+    Some((
+        body["total_count"].as_u64()?,
+        listed.len(),
+        listed.iter().all(admin),
+    ))
+}
+
+/// Whether the person behind `user_token` is an admin of every repository
+/// installation `id` holds: GitHub lists them as many as it lists the app,
+/// each with admin. An empty installation is nobody's to claim here.
+async fn runs_all_of_it(state: &AppState, id: u64, user_token: &str) -> Result<bool, String> {
+    let read = |token: String, url: String| async move {
+        match super::merge_control::gh_get(state, &token, &url).await? {
+            (200, body) => Ok(body),
+            (code, _) => Err(format!("GitHub answered {code}")),
+        }
+    };
+    let app = crate::auth::github_app::get_installation_token(state, id)
+        .await
+        .map_err(|e| format!("no installation token: {e}"))?;
+    let all = read(
+        app,
+        "https://api.github.com/installation/repositories?per_page=1".into(),
+    )
+    .await?["total_count"]
+        .as_u64()
+        .ok_or("an answer without a count")?;
+    let (mut seen, mut page) = (0u64, 1u32);
+    while seen < all {
+        let body = read(
+            user_token.to_string(),
+            format!("https://api.github.com/user/installations/{id}/repositories?per_page=100&page={page}"),
+        )
+        .await?;
+        let (total, listed, admin) = admin_page(&body).ok_or("an answer without repositories")?;
+        if total < all || listed == 0 || !admin {
+            return Ok(false);
+        }
+        seen += listed as u64;
+        page += 1;
+    }
+    Ok(all > 0)
+}
+
+/// Not the person's to link: whether another team has it, for the page.
+async fn not_theirs(state: &AppState, team: &str, id: u64) -> Linked {
+    warn!(installation_id = id, team_id = %team, "Not an admin of every repository the installation holds; not linking");
+    match super::github_webhook::installation_owner_of(state, id).await {
+        Ok(Some(other)) if other != team => Linked::OtherTeam,
+        Ok(_) => Linked::NotTheirs,
+        Err(_) => Linked::Failed,
+    }
+}
+
 /// Links installation `id` of `account` to `team`, and lists its
 /// repositories. The caller has GitHub's word that the person (`github_id`)
-/// can reach it, and has checked that they may link for the team.
+/// runs it, and has checked that they may link for the team.
 /// `may_move`: a team with no repository on may leave the one it has.
 pub async fn link(
     state: &AppState,
@@ -146,7 +256,13 @@ pub async fn link(
     github_id: u64,
     may_move: bool,
 ) -> Linked {
-    let owner = super::github_webhook::resolve_team_by_installation(state, id).await;
+    let owner = match super::github_webhook::installation_owner_of(state, id).await {
+        Ok(o) => o,
+        Err(e) => {
+            warn!(installation_id = id, team_id = %team, error = %e, "The installation's team not read; not linking");
+            return Linked::Failed;
+        }
+    };
     if let Some(other) = owner.as_deref().filter(|o| *o != team) {
         match give_up_empty_team(state, other, id, github_id).await {
             Ok(true) => {
@@ -433,10 +549,23 @@ fn gave_access(event_type: &str, payload: &Value) -> bool {
     ) && payload["sender"]["type"].as_str() == Some("User")
 }
 
+/// Whether the sender runs all the installation holds, from the event. Who
+/// installs the app chose every repository in it, and only an owner of the
+/// account restores it, accepts permissions or gives it every repository.
+/// Adding some says nothing of those already there, unless the account is
+/// the sender's own; they press Connect, which asks GitHub.
+fn sender_runs_it(event_type: &str, payload: &Value) -> bool {
+    event_type == "installation"
+        || payload["installation"]["repository_selection"].as_str() == Some("all")
+        || payload["installation"]["account"]["id"]
+            .as_u64()
+            .is_some_and(|a| payload["sender"]["id"].as_u64() == Some(a))
+}
+
 /// Someone gave the app access on GitHub and no team has the installation:
 /// it joins the team they run, when CoderHelm already verified that GitHub
 /// account and it runs exactly one. The event is GitHub's own (its signature
-/// was checked), and only a person who controls the installation can make it.
+/// was checked), made by a person who runs everything in the installation.
 /// Returns the team it joined.
 pub async fn link_for_sender(
     state: &AppState,
@@ -446,6 +575,7 @@ pub async fn link_for_sender(
 ) -> Option<String> {
     // A hybrid install's installations join through CoderHelm's hosted link.
     if !gave_access(event_type, payload)
+        || !sender_runs_it(event_type, payload)
         || common::hybrid::client::github_via_broker(&state.secrets.github_private_key)
     {
         return None;
@@ -466,10 +596,28 @@ pub async fn link_for_sender(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn seen() -> Vec<(u64, String)> {
         vec![(10, "dana".into()), (30, "acme".into()), (20, "old".into())]
+    }
+
+    #[test]
+    fn running_a_repository_takes_admin_on_every_one_listed() {
+        let repo = |admin: bool| json!({"permissions": {"admin": admin, "push": true}});
+        let page = |r: Vec<Value>| json!({"total_count": 2, "repositories": r});
+        assert_eq!(
+            admin_page(&page(vec![repo(true), repo(true)])),
+            Some((2, 2, true))
+        );
+        assert_eq!(
+            admin_page(&page(vec![repo(true), repo(false)])),
+            Some((2, 2, false))
+        );
+        assert_eq!(admin_page(&page(vec![json!({})])), Some((2, 1, false)));
+        assert_eq!(admin_page(&json!({"message": "Not Found"})), None);
     }
 
     #[test]

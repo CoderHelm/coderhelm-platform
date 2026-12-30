@@ -24,6 +24,16 @@ pub async fn resolve_team_by_installation(
     state: &AppState,
     installation_id: u64,
 ) -> Option<String> {
+    installation_owner_of(state, installation_id)
+        .await
+        .unwrap_or_default()
+}
+
+/// The same, with a read that failed told apart from "no team has it".
+pub async fn installation_owner_of(
+    state: &AppState,
+    installation_id: u64,
+) -> Result<Option<String>, String> {
     let result = match state
         .dynamo
         .query()
@@ -41,7 +51,7 @@ pub async fn resolve_team_by_installation(
         Ok(r) => r,
         Err(e) => {
             tracing::error!(installation_id, error = %e, "Failed to query teams table for installation");
-            return None;
+            return Err("the installation's teams weren't read".into());
         }
     };
 
@@ -60,7 +70,7 @@ pub async fn resolve_team_by_installation(
         let recorded = super::installation_owner::recorded(state, installation_id).await;
         if let Some(owner) = super::installation_owner::choose(&team_ids, recorded.as_deref(), None)
         {
-            return Some(owner);
+            return Ok(Some(owner));
         }
         let mut candidates: Vec<InstallationCandidate> = items
             .iter()
@@ -95,7 +105,7 @@ pub async fn resolve_team_by_installation(
                     Ok(r) => r.count,
                     Err(e) => {
                         tracing::error!(installation_id, team_id = %c.team_id, error = %e, "Could not count team members — not routing this delivery");
-                        return None;
+                        return Err("a team's members weren't counted".into());
                     }
                 };
             }
@@ -122,12 +132,12 @@ pub async fn resolve_team_by_installation(
                 "Installation is linked to several teams: routing to its recorded owner; the other links are stale (Teams page in admin)"
             );
         }
-        return owner;
+        return Ok(owner);
     }
 
-    items
+    Ok(items
         .first()
-        .and_then(|item| item.get("team_id").and_then(|v| v.as_s().ok()).cloned())
+        .and_then(|item| item.get("team_id").and_then(|v| v.as_s().ok()).cloned()))
 }
 
 /// One team that carries an installation, as the owner choice sees it.
