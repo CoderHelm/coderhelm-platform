@@ -319,6 +319,10 @@ pub async fn handle(
     )
     .await
     {
+        // An installation has one team here too, though its events are
+        // handled elsewhere. Asked after the event is on its way: what comes
+        // of it never holds the event up.
+        let _ = installation_owner_of(&state, installation_id).await;
         return Ok(code);
     }
 

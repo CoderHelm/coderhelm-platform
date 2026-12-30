@@ -477,3 +477,43 @@ async fn only_the_owner_keeps_an_installation_several_teams_had() {
         }
     }
 }
+
+/// The same when its events are handled by the organization's own install:
+/// the real handler forwards the event, and the others' links still go.
+#[tokio::test]
+async fn forwarded_events_also_leave_the_owner_alone_with_the_installation() {
+    use hmac::{Hmac, Mac};
+    let mut w = world().await;
+    {
+        let st = Arc::get_mut(&mut w.state).expect("the only holder");
+        st.secrets.github_webhook_secret = "ws".into();
+        st.secrets.hybrid_master_key = Some("k".repeat(32));
+    }
+    for t in ["TEAM#owner", "TEAM#old"] {
+        w.team(t, Some((30, "acme")));
+    }
+    let put = |pk: &str, sk: &str, k: &str, v: &str| {
+        let row = [("pk", json!(pk)), ("sk", json!(sk)), (k, json!(v))];
+        w.f.store.put("settings", &row);
+    };
+    put("INSTALLATION#30", "OWNER", "team_id", "TEAM#owner");
+    put("HYBRIDGH#30", "LINK", "install_id", "ins-1");
+
+    let body = r#"{"action":"queued","installation":{"id":30}}"#;
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(b"ws").unwrap();
+    mac.update(body.as_bytes());
+    let signed = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+    let mut headers = HeaderMap::new();
+    headers.insert("x-github-event", HeaderValue::from_static("workflow_job"));
+    headers.insert("x-hub-signature-256", signed.parse().unwrap());
+    let said =
+        super::github_webhook::handle(axum::extract::State(w.state.clone()), headers, body.into())
+            .await;
+    assert_eq!(said, Ok(axum::http::StatusCode::OK));
+    // It went the forwarding way: that is what keeps a record of it.
+    assert!(w.f.store.rows("settings").iter().any(|r| r["pk"]
+        .as_str()
+        .is_some_and(|k| k.contains("ins-1") && k != "HYBRIDGH#30")));
+    assert_eq!(w.installation("TEAM#owner"), Some(30));
+    assert_eq!(w.installation("TEAM#old"), None);
+}
