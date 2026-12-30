@@ -70,6 +70,8 @@ pub async fn installation_owner_of(
         let recorded = super::installation_owner::recorded(state, installation_id).await;
         if let Some(owner) = super::installation_owner::choose(&team_ids, recorded.as_deref(), None)
         {
+            super::installation_owner::release_others(state, installation_id, &owner, &team_ids)
+                .await;
             return Ok(Some(owner));
         }
         let mut candidates: Vec<InstallationCandidate> = items
