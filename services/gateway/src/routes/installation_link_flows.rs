@@ -420,3 +420,60 @@ async fn the_page_is_told_the_truth_when_nothing_was_connected() {
     assert_eq!(said(&w, "member", seen_acme().to_vec()).await, "not_admin");
     assert_eq!(w.installation(TEAM), None);
 }
+
+/// An installation has one team: its recorded owner.
+#[tokio::test]
+async fn only_the_owner_keeps_an_installation_several_teams_had() {
+    const ALL: [&str; 3] = ["TEAM#owner", "TEAM#old", "TEAM#older"];
+    let setup = |owner: &'static str| async move {
+        let w = world().await;
+        for t in ALL {
+            w.team(t, Some((30, "acme")));
+            w.member(t, &format!("USER#{t}"), "owner", None);
+        }
+        w.team("TEAM#side", Some((40, "side")));
+        w.repo("TEAM#old", "acme/web", true);
+        w.f.store.put(
+            "settings",
+            &[
+                ("pk", json!("INSTALLATION#30")),
+                ("sk", json!("OWNER")),
+                ("team_id", json!(owner)),
+            ],
+        );
+        w
+    };
+    let w = setup("TEAM#owner").await;
+    for _ in 0..2 {
+        let owner = super::github_webhook::installation_owner_of(&w.state, 30).await;
+        assert_eq!(owner.unwrap().as_deref(), Some("TEAM#owner"));
+        assert_eq!(w.installation("TEAM#owner"), Some(30));
+        assert_eq!(w.installation("TEAM#old"), None);
+        assert_eq!(w.installation("TEAM#older"), None);
+        assert_eq!(w.installation("TEAM#side"), Some(40), "another account's");
+    }
+    for (t, id) in [
+        ("TEAM#owner", Ok(30)),
+        ("TEAM#old", Err(axum::http::StatusCode::BAD_REQUEST)),
+        ("TEAM#older", Err(axum::http::StatusCode::BAD_REQUEST)),
+    ] {
+        let got = super::api::get_team_installation_id(&w.state, t).await;
+        assert_eq!(got, id, "{t}");
+    }
+    // Nothing else of theirs is touched, and which one it was is kept.
+    assert_eq!(w.repos("TEAM#old"), ["acme/web"]);
+    let rows = w.f.store.rows("teams");
+    let old = rows.iter().find(|r| r["team_id"] == "TEAM#old").unwrap();
+    assert_eq!(old["installation_released"], 30);
+
+    // An owner that no longer has it, or couldn't be read, cuts nobody off.
+    let gone = setup("TEAM#gone").await;
+    let unread = setup("TEAM#owner").await;
+    unread.f.store.fail_reads("settings", "INSTALLATION#30");
+    for w in [gone, unread] {
+        let _ = super::github_webhook::installation_owner_of(&w.state, 30).await;
+        for t in ALL {
+            assert_eq!(w.installation(t), Some(30), "{t}");
+        }
+    }
+}

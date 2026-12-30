@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::AppState;
 
@@ -139,6 +139,33 @@ pub async fn release_stale(
     unlink(state, team_id, installation_id).await
 }
 
+/// An installation has one team: releases every link but `owner`'s. `owner`
+/// is the one recorded and still carrying the installation, never a guess:
+/// a wrong one would cut off the team that is at work. Hosted only: a
+/// self-hosted install is one organization. A released team keeps which
+/// installation it was (`installation_released`).
+pub(super) async fn release_others(
+    state: &AppState,
+    installation_id: u64,
+    owner: &str,
+    team_ids: &[String],
+) {
+    if super::setup_checks::self_hosted() {
+        return;
+    }
+    for team in stale_teams(team_ids, Some(owner)) {
+        match unlink(state, &team, installation_id).await {
+            Ok(true) => {
+                info!(installation_id, team_id = %team, owner, "Released a stale installation link")
+            }
+            Ok(false) => {}
+            Err(e) => {
+                warn!(installation_id, team_id = %team, error = %e, "A stale installation link stayed; tried again at the next event")
+            }
+        }
+    }
+}
+
 /// Takes `installation_id` off `team_id` (both tables), only while the team
 /// still carries it. The caller decides that it may.
 pub(super) async fn unlink(
@@ -147,7 +174,27 @@ pub(super) async fn unlink(
     installation_id: u64,
 ) -> Result<bool, String> {
     let now = chrono::Utc::now().to_rfc3339();
-    let res = state
+    // The worker's copy first: while it stays, so does the team's own link,
+    // and the next try finds both.
+    let copy = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.table_name)
+        .key("pk", s(team_id))
+        .key("sk", s("META"))
+        .update_expression("REMOVE github_install_id, github_org SET updated_at = :t")
+        .condition_expression("github_install_id = :iid")
+        .expression_attribute_values(":iid", AttributeValue::N(installation_id.to_string()))
+        .expression_attribute_values(":t", s(&now))
+        .send()
+        .await;
+    match copy {
+        Err(e) if !common::run_fail::is_condition_failed(&e) => {
+            return Err(common::run_fail::error_text(&e));
+        }
+        _ => {}
+    }
+    let own = state
         .dynamo
         .update_item()
         .table_name(&state.config.teams_table_name)
@@ -162,30 +209,11 @@ pub(super) async fn unlink(
         .expression_attribute_values(":t", s(&now))
         .send()
         .await;
-    match res {
-        Ok(_) => {}
-        Err(e) if common::run_fail::is_condition_failed(&e) => return Ok(false),
-        Err(e) => return Err(common::run_fail::error_text(&e)),
+    match own {
+        Ok(_) => Ok(true),
+        Err(e) if common::run_fail::is_condition_failed(&e) => Ok(false),
+        Err(e) => Err(common::run_fail::error_text(&e)),
     }
-    // The worker's copy, only while it names the same installation.
-    if let Err(e) = state
-        .dynamo
-        .update_item()
-        .table_name(&state.config.table_name)
-        .key("pk", s(team_id))
-        .key("sk", s("META"))
-        .update_expression("REMOVE github_install_id, github_org SET updated_at = :t")
-        .condition_expression("github_install_id = :iid")
-        .expression_attribute_values(":iid", AttributeValue::N(installation_id.to_string()))
-        .expression_attribute_values(":t", s(&now))
-        .send()
-        .await
-    {
-        if !common::run_fail::is_condition_failed(&e) {
-            warn!(team_id, installation_id, error = %common::run_fail::error_text(&e), "Released the stale link; the worker's copy stayed");
-        }
-    }
-    Ok(true)
 }
 
 /// Installations several teams carry, from the teams' records: id to team
