@@ -42,6 +42,7 @@ async fn world() -> World {
         let st = Arc::get_mut(&mut state).expect("the only holder");
         st.secrets.github_client_id = "Iv1.test".into();
         st.secrets.github_client_secret = "never-shown".into();
+        st.secrets.github_webhook_secret = "ws".into();
     }
     let w = World { f, state };
     w.team(TEAM, None);
@@ -108,6 +109,27 @@ impl World {
         rows.iter()
             .map(|r| r["repo_name"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    /// An event from GitHub, signed, through the real handler.
+    async fn github(
+        &self,
+        event: &'static str,
+        body: &str,
+    ) -> Result<axum::http::StatusCode, axum::http::StatusCode> {
+        use hmac::{Hmac, Mac};
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(b"ws").unwrap();
+        mac.update(body.as_bytes());
+        let signed = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-github-event", HeaderValue::from_static(event));
+        headers.insert("x-hub-signature-256", signed.parse().unwrap());
+        super::github_webhook::handle(
+            axum::extract::State(self.state.clone()),
+            headers,
+            body.to_string().into(),
+        )
+        .await
     }
 
     fn session(&self, role: &str) -> String {
@@ -482,11 +504,9 @@ async fn only_the_owner_keeps_an_installation_several_teams_had() {
 /// the real handler forwards the event, and the others' links still go.
 #[tokio::test]
 async fn forwarded_events_also_leave_the_owner_alone_with_the_installation() {
-    use hmac::{Hmac, Mac};
     let mut w = world().await;
     {
         let st = Arc::get_mut(&mut w.state).expect("the only holder");
-        st.secrets.github_webhook_secret = "ws".into();
         st.secrets.hybrid_master_key = Some("k".repeat(32));
     }
     for t in ["TEAM#owner", "TEAM#old"] {
@@ -500,15 +520,7 @@ async fn forwarded_events_also_leave_the_owner_alone_with_the_installation() {
     put("HYBRIDGH#30", "LINK", "install_id", "ins-1");
 
     let body = r#"{"action":"queued","installation":{"id":30}}"#;
-    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(b"ws").unwrap();
-    mac.update(body.as_bytes());
-    let signed = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
-    let mut headers = HeaderMap::new();
-    headers.insert("x-github-event", HeaderValue::from_static("workflow_job"));
-    headers.insert("x-hub-signature-256", signed.parse().unwrap());
-    let said =
-        super::github_webhook::handle(axum::extract::State(w.state.clone()), headers, body.into())
-            .await;
+    let said = w.github("workflow_job", body).await;
     assert_eq!(said, Ok(axum::http::StatusCode::OK));
     // It went the forwarding way: that is what keeps a record of it.
     assert!(w.f.store.rows("settings").iter().any(|r| r["pk"]
@@ -516,4 +528,78 @@ async fn forwarded_events_also_leave_the_owner_alone_with_the_installation() {
         .is_some_and(|k| k.contains("ins-1") && k != "HYBRIDGH#30")));
     assert_eq!(w.installation("TEAM#owner"), Some(30));
     assert_eq!(w.installation("TEAM#old"), None);
+}
+
+/// Uninstalling the app takes off that installation and nothing else.
+#[tokio::test]
+async fn an_uninstall_takes_off_only_its_own_installation() {
+    let gone = r#"{"action":"deleted","installation":{"id":30,"account":{"login":"acme"}}}"#;
+    let w = world().await;
+    w.team(TEAM, Some((30, "acme")));
+    let _ = w.github("installation", gone).await;
+    assert_eq!(w.installation(TEAM), None);
+
+    // The worker's copy already names the account the team moved to.
+    let w = world().await;
+    w.team(TEAM, Some((30, "acme")));
+    let moved = [
+        ("pk", json!(TEAM)),
+        ("sk", json!("META")),
+        ("github_install_id", json!(40)),
+        ("github_org", json!("side")),
+    ];
+    w.f.store.put("main", &moved);
+    let _ = w.github("installation", gone).await;
+    let main = w.f.store.get("main", TEAM, "META").unwrap();
+    assert_eq!(main["github_install_id"], 40);
+    assert_eq!(main["github_org"], "side");
+}
+
+/// A repository GitHub names again stays as the team set it.
+#[tokio::test]
+async fn a_repository_added_again_keeps_its_settings() {
+    let w = world().await;
+    w.team(TEAM, Some((30, "acme")));
+    w.repo(TEAM, "acme/web", true);
+    let repos = r#"[{"full_name":"acme/web"},{"full_name":"acme/api"}]"#;
+    for (event, body) in [
+        (
+            "installation_repositories",
+            format!(
+                r#"{{"action":"added","installation":{{"id":30,"account":{{"login":"acme"}}}},"repositories_added":{repos}}}"#
+            ),
+        ),
+        (
+            "installation",
+            format!(
+                r#"{{"action":"created","installation":{{"id":30,"account":{{"login":"acme"}}}},"repositories":{repos}}}"#
+            ),
+        ),
+    ] {
+        let _ = w.github(event, &body).await;
+        let rows = w.f.store.items("repos", TEAM);
+        let on =
+            |name: &str| rows.iter().find(|r| r["repo_name"] == name).unwrap()["enabled"].clone();
+        assert_eq!(on("acme/web"), true, "{event}");
+        assert_eq!(on("acme/api"), false, "{event}");
+    }
+}
+
+/// Connecting the same account again keeps the name the team chose.
+#[tokio::test]
+async fn connecting_again_keeps_a_renamed_team() {
+    let w = world().await;
+    w.team(TEAM, Some((30, "acme")));
+    let renamed = [
+        ("pk", json!(TEAM)),
+        ("sk", json!("META")),
+        ("github_install_id", json!(30)),
+        ("github_org", json!("Platform crew")),
+    ];
+    w.f.store.put("main", &renamed);
+    let r = connect_team(&w.state, &w.session("owner"), None, WHO, &seen_acme()).await;
+    assert!(r.is_ok());
+    let main = w.f.store.get("main", TEAM, "META").unwrap();
+    assert_eq!(main["github_org"], "Platform crew");
+    assert_eq!(w.installation(TEAM), Some(30));
 }

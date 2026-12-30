@@ -283,8 +283,9 @@ pub async fn link(
         warn!(installation_id = id, team_id = %team, "GitHub account already on the Free plan in another team; not linking it here");
         return Linked::PlanTaken;
     }
-    let had = match current(state, team).await {
-        Ok(c) => c.filter(|(had, _)| *had != id),
+    let (had, again) = match current(state, team).await {
+        Ok(Some((now, _))) if now == id => (None, true),
+        Ok(other) => (other, false),
         Err(e) => {
             warn!(installation_id = id, team_id = %team, error = %e, "The team's GitHub installation not read; not linking");
             return Linked::Failed;
@@ -310,7 +311,7 @@ pub async fn link(
             .filter(|sk| !had_account.is_empty() && sk.to_lowercase().starts_with(&of))
             .collect();
     }
-    if let Err(e) = write_link(state, team, id, account, had.is_some()).await {
+    if let Err(e) = write_link(state, team, id, account, had.is_some(), again).await {
         warn!(installation_id = id, team_id = %team, error = %e, "GitHub installation not linked: the write failed");
         return Linked::Failed;
     }
@@ -342,18 +343,28 @@ async fn write_link(
     id: u64,
     account: &str,
     moved: bool,
+    again: bool,
 ) -> Result<(), String> {
     let now = chrono::Utc::now().to_rfc3339();
     let id = AttributeValue::N(id.to_string());
     // The worker's copy first: the team's own record, which every page and
     // event reads, never names an installation the worker doesn't know.
+    // `github_org` there is the team's name: connecting the same account
+    // again keeps the one the team chose.
+    let name = if again {
+        "github_org = if_not_exists(github_org, :org)"
+    } else {
+        "github_org = :org"
+    };
     state
         .dynamo
         .update_item()
         .table_name(&state.config.table_name)
         .key("pk", s(team))
         .key("sk", s("META"))
-        .update_expression("SET github_install_id = :iid, github_org = :org, updated_at = :now")
+        .update_expression(format!(
+            "SET github_install_id = :iid, {name}, updated_at = :now"
+        ))
         .expression_attribute_values(":iid", id.clone())
         .expression_attribute_values(":org", s(account))
         .expression_attribute_values(":now", s(&now))
@@ -415,7 +426,7 @@ async fn list_repos(state: &AppState, team: &str, id: u64) -> Option<usize> {
 }
 
 /// Lists one repository, off, unless it is there; whether it is listed now.
-fn list_repo(
+pub(super) fn list_repo(
     state: &AppState,
     team: &str,
     full: &str,
