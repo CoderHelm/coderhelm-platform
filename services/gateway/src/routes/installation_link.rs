@@ -499,7 +499,10 @@ mod tests {
             .collect()
         };
         let own = rec("TEAM#a", "owner", "active");
-        assert_eq!(team_run_by(&[own.clone()]).as_deref(), Some("TEAM#a"));
+        assert_eq!(
+            team_run_by(std::slice::from_ref(&own)).as_deref(),
+            Some("TEAM#a")
+        );
         // A member elsewhere doesn't make it unclear; a second team they run does.
         let there = rec("TEAM#b", "member", "active");
         assert_eq!(
