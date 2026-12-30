@@ -256,8 +256,9 @@ async fn write_link(
         .key("team_id", s(team))
         .key("sk", s("META"))
         .update_expression(format!(
-            "SET github_installation_id = :iid, github_org = :org, updated_at = :now, {linked_at}"
+            "SET #iid = :iid, github_org = :org, updated_at = :now, {linked_at}"
         ))
+        .expression_attribute_names("#iid", "github_installation_id")
         .expression_attribute_values(":iid", id)
         .expression_attribute_values(":org", s(account))
         .expression_attribute_values(":now", s(&now))
