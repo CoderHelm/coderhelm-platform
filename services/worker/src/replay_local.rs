@@ -146,6 +146,8 @@ pub(crate) fn streamed(text: &str) -> String {
 const UNREAD: &str = "(can't be read)";
 /// In a comment that the model's stand-in reads as asking for a change.
 const CHANGE: &str = "(a change)";
+/// In a change the model's stand-in judges as lacking planned work.
+const LACKS: &str = "(the note is left out)";
 /// In a message the model's stand-in reads as saying only how to build it.
 const HOW: &str = "(only how)";
 
@@ -183,6 +185,9 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>, Coder) 
             "words" => {
                 let how = req["messages"].to_string().contains(HOW);
                 json!({"changes": if how { "how" } else { "what" }}).to_string()
+            }
+            "proof" if req["messages"].to_string().contains(LACKS) => {
+                json!({"findings": [not_built()]}).to_string()
             }
             // A model that answers nothing anyone can read.
             _ if req["messages"].to_string().contains(UNREAD) => "nothing".to_string(),
@@ -9249,6 +9254,82 @@ fn a_change_never_judged_is_judged_on_its_pull_request() {
                 assert_eq!(r.kept("planned_unjudged"), tries(2));
             }
         }
+    });
+}
+
+/// Planned work that a late look finds missing is built, as at the opening:
+/// the list goes once it is there.
+#[test]
+fn planned_work_a_late_look_finds_missing_is_built() {
+    deep(|| async {
+        for theirs in [false, true] {
+            let r = Replay::on_its_pull_request().await;
+            let branch = r.branch_of_its_pull();
+            let path = "src/cart/summary.ts";
+            {
+                let mut g = r.git.lock().unwrap();
+                let lacks = format!("// {LACKS}\n{NOTED}");
+                g.coderhelm_writes(&branch, (path, &lacks), "SHOP-42: Half of it");
+                g.shows_no_files = u32::MAX;
+                g.pull.as_mut().unwrap().draft = true;
+            }
+            assert!(r.proves().await.is_empty());
+            r.looks_again().await;
+            assert!(!r.still_lists(), "{}", r.description());
+            r.git.lock().unwrap().shows_no_files = 0;
+            r.codes(NOTED, "Show the note");
+            let from = r.called();
+            if theirs {
+                // Ana takes the run over while the change is judged.
+                let t = r.tables();
+                let taken = async {
+                    while r.judged() == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    let sets = [
+                        ("status", text("needs_input")),
+                        ("local_state", text("taken_over")),
+                    ];
+                    t.set_run(TEAM, &r.run, &sets).await.unwrap();
+                };
+                tokio::join!(r.looks_again(), taken);
+                assert_eq!(r.row()["status"], json!("needs_input"));
+                assert!(r.row()["round"].is_null(), "{}", r.whole_story());
+                continue;
+            }
+            r.looks_again().await;
+            assert!(r.still_lists(), "{}", r.whole_story());
+            let row = r.row();
+            assert_eq!(row["round"]["kind"], json!("planned_work"), "{row:#}");
+            assert_eq!(row["round"]["state"], json!("pending"), "{row:#}");
+            assert_eq!(row["status"], json!("awaiting_ci"));
+            // Its next step builds it.
+            r.looks_again().await;
+            assert!(!r.coder_asked(from).is_empty(), "{}", r.whole_story());
+            assert_eq!(r.holds(&branch, path).as_deref(), Some(NOTED));
+            assert!(!r.still_lists(), "{}", r.description());
+        }
+    });
+}
+
+/// A pull request that can't be read at the first look is looked at again
+/// before it is offered.
+#[test]
+fn an_unread_pull_request_isnt_offered_unjudged() {
+    deep(|| async {
+        let r = Replay::on_its_pull_request().await;
+        {
+            let mut g = r.git.lock().unwrap();
+            g.shows_no_files = u32::MAX;
+            g.pull.as_mut().unwrap().draft = true;
+        }
+        assert!(r.proves().await.is_empty());
+        r.git.lock().unwrap().refuses = Some("/pulls/1");
+        r.looks_again().await;
+        r.git.lock().unwrap().refuses = None;
+        assert_eq!(r.kept("planned_unjudged")["tries"], json!(0));
+        let draft = r.git.lock().unwrap().pull.as_ref().unwrap().draft;
+        assert!(draft, "{}", r.whole_story());
     });
 }
 

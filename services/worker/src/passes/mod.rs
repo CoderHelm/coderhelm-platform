@@ -11772,8 +11772,8 @@ async fn run_repo_pipeline(
         };
         let (mut gaps, settled) = (s.open.clone(), settle::settled_section(&s, &rec));
         // Nothing looks at this repository's change again, so its pull
-        // request says that it wasn't judged.
-        if unfinished.is_empty() && ledger.update(|l| l.proof_unjudged) {
+        // request says that it wasn't judged, beside a list it kept too.
+        if ledger.update(|l| l.proof_unjudged) {
             gaps.push(proof::not_judged());
         }
         let items_head = work.head().await;
