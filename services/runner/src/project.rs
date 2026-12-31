@@ -2069,7 +2069,9 @@ pub fn sweep_copies(held: &[String]) -> u32 {
         n += u32::from(remove_if(&clone, &root, &|| still() && inside().is_empty()));
     }
     let more = [work.join(".scratch"), home::root().join("fresh")];
-    let more = more.iter().filter_map(|d| std::fs::read_dir(d).ok());
+    let folder = |d: &&PathBuf| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir());
+    let more = more.iter().filter(folder);
+    let more = more.filter_map(|d| std::fs::read_dir(d).ok());
     for e in more.flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if !held.contains(&name) {
@@ -2085,7 +2087,9 @@ pub fn remove_staying(folder: &str) -> Result<(), String> {
     let root = home::work_dir().join(folder);
     let run = crate::handover::run_in(folder);
     let staying = crate::kept::staying();
-    if folder.is_empty() || !staying.iter().any(|(p, _)| p.starts_with(&root)) {
+    // One folder right in the work folder, and never the work folder itself.
+    let named = root.parent() == Some(home::work_dir().as_path()) && root.ends_with(folder);
+    if !named || !staying.iter().any(|(p, _)| p.starts_with(&root)) {
         return Err(format!(
             "No copy named {folder} is kept here for its work. See: coderhelm project clean"
         ));
@@ -2175,6 +2179,15 @@ mod tests {
         std::os::unix::fs::symlink(&theirs, &link).unwrap();
         assert_eq!(sweep_copies(&[]), 0);
         assert!(link.join("a.txt").exists());
+        for at in [
+            home::work_dir().join(".scratch"),
+            home::root().join("fresh"),
+        ] {
+            home::remove(&at);
+            std::os::unix::fs::symlink(&theirs, &at).unwrap();
+            sweep_copies(&[]);
+            assert!(theirs.join("a.txt").exists(), "{at:?}");
+        }
     }
 
     /// The sweep keeps an old copy's work first, and waits for its clone. A

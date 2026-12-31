@@ -836,7 +836,9 @@ mod tests {
         assert!(kept::let_go(&one));
         // Its person says it can go: only then it does.
         assert!(crate::project::remove_staying("run_9").is_err());
-        assert!(crate::project::remove_staying("").is_err());
+        for other in ["", ".", "..", "./", "run_2/.."] {
+            assert!(crate::project::remove_staying(other).is_err(), "{other}");
+        }
         crate::project::remove_staying("run_2").unwrap();
         assert!(!root.exists());
     }
@@ -882,7 +884,7 @@ mod tests {
         std::fs::write(wt.join("mine.txt"), "mine\n").unwrap();
         let locked = wt.join("locked.txt");
         std::fs::write(&locked, "x").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0)).unwrap();
         let made = git::commit_all(&wt, "work");
         assert!(matches!(made, Ok(true)), "{made:?}");
         let now = files(&wt);

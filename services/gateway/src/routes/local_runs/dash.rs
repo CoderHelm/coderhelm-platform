@@ -3810,7 +3810,7 @@ mod round_tests {
         use common::local_runs::rounds::{began, moved, FIELD};
         use runner_api::run::RoundKind;
         let mut i = Item::new();
-        let mut take = |i: &mut Item, (_, v): (&str, AttributeValue)| {
+        let take = |i: &mut Item, (_, v): (&str, AttributeValue)| {
             i.insert(FIELD.into(), v);
             RunRecord::from_item(i)
         };
