@@ -7346,6 +7346,32 @@ false,
                 asked.push(AskedPr { pr: other, judged });
             }
 
+            // Ticks that aren't of the branch a repository is built on (an
+            // earlier attempt's) go before anything counts them: the run
+            // guard's first count is where its progress starts.
+            for (rt, branch) in plan_result.repo_tasks.iter_mut().zip(&repo_branches) {
+                let full = format!("{}/{}", rt.owner, rt.name);
+                let Some(part) = plan_repos.part_mut(&full) else {
+                    continue;
+                };
+                if part.done == 0 || part.pr > 0 || !part.held.is_empty() {
+                    continue;
+                }
+                let does = first_start_does(state, &msg.team_id, run_id, &github, rt, branch);
+                let Some(cov) = does.await else {
+                    continue;
+                };
+                let as_done =
+                    |l: &str| plan_coverage::checked_tasks_md(&plan_whole::unticked(l), &cov);
+                rt.tasks = as_done(&rt.tasks);
+                part.done = common::plan_repos::count_tasks(&rt.tasks).0;
+                plan_result.tasks = plan_whole::with_since(&plan_result.tasks, &full, &rt.tasks);
+                let mut of_repo = msg.clone();
+                of_repo.repo_owner = rt.owner.clone();
+                of_repo.repo_name = rt.name.clone();
+                plan_whole::rewrite_part(state, &of_repo, run_id, as_done).await;
+            }
+
             // Known before any repository is coded: a step that is cut short
             // leaves a run that still owes them.
             let known = plan_repos
@@ -10425,6 +10451,38 @@ async fn repo_tasks_done(
     }
     let changes = plan_coverage::plan_changes(github, owner, repo, base, branch).await?;
     Some(changes.coverage(&tasks))
+}
+
+/// What `branch` does of a repository's tasks when this run starts on it:
+/// nothing on a branch that starts over, and what its commits show on one
+/// kept for its open pull request. `None` for a branch the run works on
+/// already, whose ticks are its own, or when GitHub couldn't say.
+pub(crate) async fn first_start_does(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    github: &GitHubClient,
+    rt: &plan::RepoTasks,
+    branch: &str,
+) -> Option<plan_coverage::Coverage> {
+    let (owner, repo) = (rt.owner.as_str(), rt.name.as_str());
+    let own = load_repo_checkpoint(state, team_id, run_id, owner, repo).await;
+    if own.is_some_and(|(_, b, _)| b == branch)
+        && !recover::branch_missing(github, owner, repo, branch).await
+    {
+        return None;
+    }
+    match github.find_open_pr_for_branch(owner, repo, branch).await {
+        Ok(None) => Some(Default::default()),
+        Ok(Some(_)) => {
+            let base = github.get_default_branch(owner, repo).await.ok()?;
+            repo_tasks_done(github, owner, repo, &base, branch, &rt.tasks).await
+        }
+        Err(e) => {
+            warn!(run_id, owner, repo, branch, error = %e, "Couldn't tell whether the branch starts over");
+            None
+        }
+    }
 }
 
 /// A compare of `<run branch>...<WIP branch>` says the WIP branch has

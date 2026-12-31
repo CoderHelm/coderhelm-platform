@@ -149,7 +149,7 @@ fn names_another(text: &str, repo: &str) -> bool {
 
 /// The whole plan with what `repo`'s part says of its tasks since: their
 /// ticks and the reasons written behind them.
-fn with_since(whole: &str, repo: &str, part: &str) -> String {
+pub(crate) fn with_since(whole: &str, repo: &str, part: &str) -> String {
     let mut since: Vec<(&str, &str)> = part
         .lines()
         .filter_map(|l| task(l).map(|(_, t)| (t, l)))

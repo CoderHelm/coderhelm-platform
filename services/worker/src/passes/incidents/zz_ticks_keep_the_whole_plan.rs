@@ -446,6 +446,54 @@ fn a_branch_that_starts_over_has_its_tasks_open_again() {
         let asked = r.asked.lock().unwrap();
         let mut coder = asked.iter().filter(|q| codes(q)).map(Value::to_string);
         assert!(coder.all(|q| !q.contains("- [x]")), "told it was done");
+        // The count of done tasks starts at what the branches have.
+        let row = r.row();
+        let kept = |field: &str| -> Value {
+            serde_json::from_str(row[field].as_str().unwrap_or("null")).unwrap()
+        };
+        assert_eq!(kept("run_guard")["tasks_done"], json!(1), "{row:#}");
+        let part = &kept("plan_repos")["parts"][1];
+        assert_eq!(part["repo"], json!(BOTH[1]), "{row:#}");
+        assert_eq!(part["done"].as_u64().unwrap_or(0), 0, "{row:#}");
+    });
+}
+
+/// Ticks an earlier attempt left count only as far as the branch the run
+/// starts on does them.
+#[test]
+fn a_kept_branch_counts_what_it_does_itself() {
+    use crate::passes::{first_start_does, plan::RepoTasks};
+    deep(|| async {
+        let r = Run::new().await;
+        r.step(1).await;
+        assert_eq!(r.pulls(), BOTH, "{:#}", r.row());
+        let secrets = &r.state.secrets;
+        let github = crate::clients::github::GitHubClient::new(
+            &secrets.github_app_id,
+            &secrets.github_private_key,
+            7,
+            &r.state.http,
+        )
+        .unwrap();
+        let branch = r.git.lock().unwrap().pull.as_ref().unwrap().branch.clone();
+        let rt = RepoTasks {
+            owner: "fernway".into(),
+            name: "shop".into(),
+            tasks: format!(
+                "- [x] `{SPEC}`: [modify] Wait\n- [x] `src/gift/print.ts`: [modify] Print it\n"
+            ),
+        };
+        let does = |run: &'static str, branch: String| {
+            let (r, github, rt) = (&r, &github, &rt);
+            async move {
+                let id = if run.is_empty() { &r.id } else { run };
+                let cov = first_start_does(&r.state, TEAM, id, github, rt, &branch).await;
+                cov.map(|c| c.done.iter().map(|t| t.path.clone()).collect::<Vec<_>>())
+            }
+        };
+        assert_eq!(does("next", branch.clone()).await, Some(vec![SPEC.into()]));
+        assert_eq!(does("next", "gone".into()).await, Some(vec![]));
+        assert_eq!(does("", branch).await, None, "its own work");
     });
 }
 
