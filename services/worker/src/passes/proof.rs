@@ -1006,6 +1006,34 @@ pub async fn save_unjudged(state: &WorkerState, team_id: &str, run_id: &str, u: 
         .await;
 }
 
+/// A look at the open pull request owes a round for the planned work it finds
+/// missing: [`OWED_LOOK`] from before it judges, [`OWED_LISTED`] once the
+/// description lists that work. Parking the round takes it away
+/// (`round::record`).
+pub const OWED_FIELD: &str = "planned_owed";
+pub const OWED_LOOK: &str = "look";
+pub const OWED_LISTED: &str = "listed";
+
+/// `None` takes the mark away.
+pub async fn save_owed(state: &WorkerState, team_id: &str, run_id: &str, owed: Option<&str>) {
+    let write = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", super::attr_s(team_id))
+        .key("run_id", super::attr_s(run_id))
+        .expression_attribute_names("#o", OWED_FIELD);
+    let write = match owed {
+        Some(o) => write
+            .update_expression("SET #o = :o")
+            .expression_attribute_values(":o", super::attr_s(o)),
+        None => write.update_expression("REMOVE #o"),
+    };
+    if let Err(e) = write.send().await {
+        tracing::warn!(run_id, error = %e, "Could not note whether a planned-work round is owed");
+    }
+}
+
 /// The planned work left on `head`, when a check already judged it there.
 pub fn planned_on<'a>(v: Option<&'a PlannedVerdict>, head: &str) -> Option<&'a [Finding]> {
     v.filter(|v| !head.is_empty() && v.head == head)

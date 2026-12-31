@@ -9284,7 +9284,7 @@ fn planned_work_a_late_look_finds_missing_is_built() {
                 let t = r.tables();
                 let taken = async {
                     while r.judged() == 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        tokio::task::yield_now().await;
                     }
                     let sets = [
                         ("status", text("needs_input")),
@@ -9308,6 +9308,126 @@ fn planned_work_a_late_look_finds_missing_is_built() {
             assert!(!r.coder_asked(from).is_empty(), "{}", r.whole_story());
             assert_eq!(r.holds(&branch, path).as_deref(), Some(NOTED));
             assert!(!r.still_lists(), "{}", r.description());
+        }
+    });
+}
+
+/// A comment's round between two of its steps keeps its place on the run: a
+/// late look builds what it finds missing after it, whether the round was there
+/// first or came while the change was judged.
+#[test]
+fn a_late_look_leaves_a_comments_round_its_place() {
+    use common::messages::ReviewComment;
+    use common::run_round::{wip_branch, Kind, Round};
+    deep(|| async {
+        for (while_judged, changes) in [(false, true), (true, true), (true, false)] {
+            let r = Replay::on_its_pull_request().await;
+            let cloud = [("local_follow_choice", text("cloud"))];
+            r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+            let (branch, path) = (r.branch_of_its_pull(), "src/cart/summary.ts");
+            let shorter = format!("// {LACKS}\n{SHORTER}");
+            {
+                let mut g = r.git.lock().unwrap();
+                let lacks = format!("// {LACKS}\n{NOTED}");
+                g.coderhelm_writes(&branch, (path, &lacks), "SHOP-42: Half of it");
+                g.shows_no_files = u32::MAX;
+                g.pull.as_mut().unwrap().draft = true;
+            }
+            assert!(r.proves().await.is_empty());
+            r.looks_again().await;
+            let (head, wip) = (at(&r, &branch), wip_branch(&branch));
+            {
+                let mut g = r.git.lock().unwrap();
+                g.shows_no_files = 0;
+                g.refs.insert(format!("heads/{wip}"), head.clone());
+                g.coderhelm_writes(&wip, (path, &shorter), "SHOP-42: Shorter");
+            }
+            let now = chrono::Utc::now();
+            let mut half = Round::start(Kind::Feedback, 1, &head, "Say it shorter.", false, now);
+            half.wip_branch = wip;
+            half.comments = Some(vec!["31".into()]);
+            let begins = || crate::passes::round::record(&r.state, TEAM, &r.run, &half);
+            if while_judged {
+                let comes = async {
+                    while r.judged() == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    begins().await
+                };
+                tokio::join!(r.looks_again(), comes);
+                assert!(r.still_lists(), "{}", r.whole_story());
+                assert_eq!(r.row()["planned_owed"], json!("listed"));
+            } else {
+                assert!(begins().await);
+                r.looks_again().await;
+                assert_eq!(r.judged(), 0, "{}", r.whole_story());
+            }
+            let row = r.row();
+            assert_eq!(row["round"]["kind"], json!("feedback"), "{row:#}");
+            assert_eq!(row["status"], json!("awaiting_ci"), "{row:#}");
+            let judged = r.judged();
+            if changes {
+                // Its last step lands what it wrote.
+                let mut last = comment_on(&r, 2);
+                last.comments = vec![ReviewComment {
+                    path: path.into(),
+                    body: "Say it shorter".into(),
+                    comment_id: Some(31),
+                    at: "2030-01-01T00:00:00Z".into(),
+                    author_type: "User".into(),
+                    ..Default::default()
+                }];
+                last.round_attempt = 1;
+                last.checks_only = "Said it shorter.".into();
+                crate::passes::feedback::run(&r.state, last).await.unwrap();
+                let landed = r.holds(&branch, path);
+                assert_eq!(landed, Some(shorter), "{}", r.whole_story());
+            } else {
+                crate::passes::round::clear(&r.state, TEAM, &r.run).await;
+            }
+            // Then the round for the planned work, on the head there is now.
+            r.looks_again().await;
+            let row = r.row();
+            assert_eq!(row["round"]["kind"], json!("planned_work"), "{row:#}");
+            assert!(row["planned_owed"].is_null(), "{row:#}");
+            assert_eq!(r.judged(), judged + usize::from(changes));
+            r.codes(NOTED, "Show the note");
+            r.looks_again().await;
+            assert_eq!(r.holds(&branch, path).as_deref(), Some(NOTED));
+            assert!(!r.still_lists(), "{}", r.description());
+        }
+    });
+}
+
+/// A look that was cut off before it listed what it found, or before the
+/// round began, is taken up where it was. The judge isn't asked again.
+#[test]
+fn a_look_that_was_cut_off_still_builds_what_it_found() {
+    use crate::passes::{completeness, proof};
+    deep(|| async {
+        for owed in [proof::OWED_LOOK, proof::OWED_LISTED] {
+            let r = Replay::on_its_pull_request().await;
+            let verdict = proof::PlannedVerdict {
+                head: r.git.lock().unwrap().head(),
+                repo: "fernway/shop".into(),
+                left: vec![not_built()],
+            };
+            proof::save_planned(&r.state, TEAM, &r.run, &verdict).await;
+            proof::save_owed(&r.state, TEAM, &r.run, Some(owed)).await;
+            if owed == proof::OWED_LISTED {
+                let mut g = r.git.lock().unwrap();
+                let pull = g.pull.as_mut().unwrap();
+                let list = proof::unfinished_section(&[not_built()]);
+                let section = completeness::Section::Unfinished;
+                pull.body = completeness::with_section(&pull.body, section, list);
+            }
+            let from = r.judged();
+            r.looks_again().await;
+            assert_eq!(r.judged(), from);
+            assert!(r.still_lists(), "{}", r.description());
+            let row = r.row();
+            assert_eq!(row["round"]["kind"], json!("planned_work"), "{row:#}");
+            assert!(row["planned_owed"].is_null(), "{row:#}");
         }
     });
 }

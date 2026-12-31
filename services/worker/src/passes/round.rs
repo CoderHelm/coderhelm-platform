@@ -164,11 +164,41 @@ pub(crate) async fn record(
     run_id: &str,
     round: &Round,
 ) -> bool {
+    write_round(state, team_id, run_id, round, false).await
+}
+
+/// [`record`], but never over a round that is on the run: one between two of
+/// its steps has its work on a branch only the record names.
+pub(crate) async fn record_where_none(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    round: &Round,
+) -> bool {
+    write_round(state, team_id, run_id, round, true).await
+}
+
+async fn write_round(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    round: &Round,
+    where_none: bool,
+) -> bool {
     let first = round.attempt <= 1;
-    let expr = if first {
-        "SET #round = :r, updated_at = :t REMOVE #inc"
+    // A round for planned work is the one a look owed.
+    let pays = round.kind == Kind::PlannedWork;
+    let expr = match (first, pays) {
+        (true, true) => "SET #round = :r, updated_at = :t REMOVE #inc, #owed",
+        (true, false) => "SET #round = :r, updated_at = :t REMOVE #inc",
+        (false, true) => "SET #round = :r, updated_at = :t REMOVE #owed",
+        (false, false) => "SET #round = :r, updated_at = :t",
+    };
+    let not_ended = common::run_status::not_ended("#s");
+    let condition = if where_none {
+        format!("{not_ended} AND attribute_not_exists(#round)")
     } else {
-        "SET #round = :r, updated_at = :t"
+        not_ended.to_string()
     };
     let mut req = state
         .dynamo
@@ -177,7 +207,7 @@ pub(crate) async fn record(
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
         .update_expression(expr)
-        .condition_expression(common::run_status::not_ended("#s"))
+        .condition_expression(condition)
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#round", run_round::FIELD)
         .expression_attribute_values(":r", round.to_attr())
@@ -185,6 +215,9 @@ pub(crate) async fn record(
         .ended_values();
     if first {
         req = req.expression_attribute_names("#inc", run_round::INCOMPLETE_FIELD);
+    }
+    if pays {
+        req = req.expression_attribute_names("#owed", super::proof::OWED_FIELD);
     }
     match req.send().await {
         Ok(_) => true,
