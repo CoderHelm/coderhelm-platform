@@ -37,6 +37,19 @@ pub struct Task {
     pub done: bool,
 }
 
+/// When a plan task moved, as the run reported it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moved {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub done_at: String,
+    /// It reported that it can't go on with it, and nothing since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stuck: bool,
+}
+
 /// One run as this machine knows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -51,9 +64,14 @@ pub struct Entry {
     /// What the round is for ([`RoundKind`]).
     #[serde(default)]
     pub kind: RoundKind,
-    /// `awaiting_start`, `running`, `setting up`, `asking`, `uploading`,
-    /// `done`, `failed`, `stopped` or `not_ready`.
+    /// `awaiting_start`, `running`, `setting up`, `asking`, `interrupted`,
+    /// `finishing`, `reviewing`, `checking`, `uploading`, `done`, `failed`,
+    /// `stopped` or `not_ready`.
     pub state: String,
+    /// Since when it is in this part of the round: while Claude works, asks
+    /// or was interrupted it is in one ([`in_session`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state_at: String,
     #[serde(default)]
     pub tasks_done: u32,
     #[serde(default)]
@@ -92,6 +110,21 @@ pub struct Entry {
     /// which its round doesn't go on from.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kept: String,
+    /// Since when `action` is what it is.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub action_at: String,
+    /// The tasks it reported on, with when.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<Moved>,
+    /// The model of the round, as Claude Code names it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// What its session holds, in tokens, and the most it can: 0 while that
+    /// isn't known.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub context_used: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub context_limit: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -136,10 +169,39 @@ pub fn update(run_id: &str, f: impl FnOnce(&mut Entry)) {
     if let Some(e) = all.iter_mut().find(|e| e.run_id == run_id) {
         let was = e.clone();
         f(e);
+        let part = |s: &str| match in_session(s) {
+            true => String::new(),
+            false => s.to_string(),
+        };
+        if part(&e.state) != part(&was.state) {
+            e.state_at = now();
+        }
+        if e.action != was.action {
+            e.action_at = if e.action.is_empty() {
+                String::new()
+            } else {
+                now()
+            };
+        }
         if *e != was {
             save(&all);
         }
     }
+}
+
+/// The states in which the round's own Claude session is there.
+pub(crate) fn in_session(state: &str) -> bool {
+    matches!(state, "running" | "asking" | "interrupted")
+}
+
+/// Claude's session ended and the round goes on without it, in `state`. What
+/// the session did last is over.
+pub fn after_session(run_id: &str, state: &str) {
+    update(run_id, |e| {
+        e.state = state.into();
+        e.action.clear();
+        e.task.clear();
+    });
 }
 
 pub fn now() -> String {
@@ -158,6 +220,7 @@ pub fn seen(run_id: &str, s: &runner_api::progress::Summary) {
             task_id, status, ..
         } => update(run_id, |e| {
             let done = *status == StepStatus::Done;
+            moved(e, task_id, *status);
             match e.plan.iter_mut().find(|t| t.id == *task_id) {
                 Some(t) => {
                     t.done |= done;
@@ -183,6 +246,45 @@ pub fn seen(run_id: &str, s: &runner_api::progress::Summary) {
                 e.reread = e.reread_before + n;
             }
         }),
+        Summary::Started { model, .. } => {
+            // Claude Code says how much a model holds only as it ends: what
+            // an earlier run on the same model was told is this one's too.
+            let limit = list()
+                .iter()
+                .find(|e| e.model == *model && e.context_limit > 0)
+                .map_or(0, |e| e.context_limit);
+            update(run_id, |e| {
+                e.model.clone_from(model);
+                // Its copy is set up.
+                if e.state == "setting up" {
+                    e.state = "running".into();
+                }
+                e.context_limit = limit;
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Keeps when a plan task began, was done or got stuck.
+fn moved(e: &mut Entry, task: &str, status: runner_api::progress::StepStatus) {
+    use runner_api::progress::StepStatus as S;
+    if !e.plan.iter().any(|t| t.id == task) {
+        return;
+    }
+    let i = e.moved.iter().position(|m| m.id == task);
+    let i = i.unwrap_or_else(|| {
+        e.moved.push(Moved {
+            id: task.to_string(),
+            ..Default::default()
+        });
+        e.moved.len() - 1
+    });
+    let m = &mut e.moved[i];
+    m.stuck = status == S::Blocked;
+    match status {
+        S::Started if m.started_at.is_empty() => m.started_at = now(),
+        S::Done | S::Skipped => m.done_at = now(),
         _ => {}
     }
 }
@@ -198,16 +300,29 @@ pub struct Live {
     written: Option<Instant>,
     doing: String,
     tokens: u64,
+    limit: u64,
 }
 
 impl Live {
-    pub fn tell(&mut self, run_id: &str, doing: &str, tokens: u64, reread: u64) {
-        if self.doing == doing && self.tokens == tokens {
+    /// `context`: what the session holds and the most it can, in tokens.
+    pub fn tell(
+        &mut self,
+        run_id: &str,
+        doing: &str,
+        tokens: u64,
+        reread: u64,
+        context: (u64, u64),
+    ) {
+        let (used, limit) = context;
+        // The limit comes once, with the session's last line.
+        let told = limit != self.limit;
+        if self.doing == doing && self.tokens == tokens && !told {
             return;
         }
-        if self.written.is_some_and(|t| t.elapsed() < LIVE_EVERY) {
+        if !told && self.written.is_some_and(|t| t.elapsed() < LIVE_EVERY) {
             return;
         }
+        self.limit = limit;
         self.written = Some(Instant::now());
         self.doing = doing.to_string();
         self.tokens = tokens;
@@ -217,6 +332,12 @@ impl Live {
             }
             e.tokens = e.tokens.max(e.tokens_before + tokens);
             e.reread = e.reread.max(e.reread_before + reread);
+            if used > 0 {
+                e.context_used = used;
+            }
+            if limit > 0 {
+                e.context_limit = limit;
+            }
         });
     }
 }
@@ -240,7 +361,19 @@ pub fn started(run_id: &str, b: &runner_api::run::Brief) {
         .into_iter()
         .find(|e| e.run_id == run_id && e.state != "awaiting_start")
         .unwrap_or_default();
+    // What an earlier round reported of a task that is still the same one.
+    let moved = before
+        .moved
+        .into_iter()
+        .filter(|m| {
+            let of = |plan: &[Task]| plan.iter().find(|t| t.id == m.id).map(|t| t.title.clone());
+            of(&plan).is_some() && of(&plan) == of(&before.plan)
+        })
+        // This round begins it anew.
+        .map(|m| Moved { stuck: false, ..m })
+        .collect();
     upsert(Entry {
+        moved,
         run_id: run_id.to_string(),
         ticket: b.ticket_key.clone(),
         title: b.ticket_title.clone(),
@@ -354,6 +487,7 @@ pub fn awaiting(o: &runner_api::poll::Offer) {
         secs_before: known.secs_before + worked(&known.started_at, &known.ended_at),
         title: known.title,
         plan: known.plan,
+        moved: known.moved,
         tasks_done: known.tasks_done,
         tasks_total: known.tasks_total,
         tokens: known.tokens,
@@ -384,6 +518,23 @@ pub fn known() -> Known {
         .collect()
 }
 
+/// How old the time of an answer may get before the same answer is written
+/// again only for its time, in seconds.
+const ANSWER_AGE: i64 = 60;
+
+/// When CoderHelm last answered about each run, as the file of its answers
+/// says it (RFC 3339), at most [`ANSWER_AGE`] too early.
+pub(crate) fn answered_at() -> HashMap<String, String> {
+    let all: Vec<serde_json::Value> = std::fs::read(known_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let of = |v: &serde_json::Value, k: &str| v[k].as_str().map(str::to_string);
+    all.iter()
+        .filter_map(|v| Some((of(v, "run_id")?, of(v, "answered_at")?)))
+        .collect()
+}
+
 /// Keeps new answers beside the old ones: of the runs this machine lists,
 /// and of the person's own runs elsewhere. `whole` when `answers` holds all
 /// of those, so one that is missing goes.
@@ -394,12 +545,33 @@ pub fn learn(answers: &[RunRow], whole: bool) -> Known {
     all.retain(|id, r| here.contains(id) || (r.mine && !whole));
     for r in answers {
         if r.mine || here.contains(&r.run_id) {
-            all.insert(r.run_id.clone(), r.clone());
+            let mut r = r.clone();
+            // True for a moment only, and changing all the time.
+            r.live = None;
+            all.insert(r.run_id.clone(), r);
         }
     }
-    if all != before {
+    let (mut times, at) = (answered_at(), chrono::Utc::now().timestamp());
+    let old = |r: &&RunRow| {
+        let t = times.get(&r.run_id).and_then(|t| unix(t)).unwrap_or(0);
+        all.contains_key(&r.run_id) && at - t >= ANSWER_AGE
+    };
+    if all != before || answers.iter().any(|r| old(&r)) {
+        for r in answers {
+            times.insert(r.run_id.clone(), now());
+        }
         let mut v: Vec<&RunRow> = all.values().collect();
         v.sort_by(|a, b| b.run_id.cmp(&a.run_id));
+        let v: Vec<serde_json::Value> = v
+            .into_iter()
+            .map(|r| {
+                let mut v = serde_json::to_value(r).unwrap_or_default();
+                if let Some(t) = times.get(&r.run_id) {
+                    v["answered_at"] = t.as_str().into();
+                }
+                v
+            })
+            .collect();
         if let Ok(b) = serde_json::to_vec_pretty(&v) {
             let _ = home::write_private(&known_path(), &b);
         }
@@ -572,7 +744,7 @@ pub struct Row {
     pub works_at: String,
 }
 
-fn unix(at: &str) -> Option<i64> {
+pub(crate) fn unix(at: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(at)
         .ok()
         .map(|t| t.timestamp())
@@ -853,14 +1025,18 @@ pub fn rows(
             let says = known.get(&e.run_id);
             let cloud = says.map(|s| s.status.clone()).unwrap_or_default();
             let state = match (held, e.state.as_str()) {
-                (Some(_), s @ ("uploading" | "asking" | "setting up" | "interrupted")) => {
-                    s.to_string()
-                }
+                (
+                    Some(_),
+                    s @ ("uploading" | "asking" | "setting up" | "interrupted" | "finishing"
+                    | "reviewing" | "checking"),
+                ) => s.to_string(),
                 (Some(_), _) => "running".to_string(),
                 // The machine stopped without saying how the round ended.
-                (None, "running" | "uploading" | "asking" | "setting up" | "interrupted") => {
-                    "stopped".to_string()
-                }
+                (
+                    None,
+                    "running" | "uploading" | "asking" | "setting up" | "interrupted" | "finishing"
+                    | "reviewing" | "checking",
+                ) => "stopped".to_string(),
                 (None, s) => s.to_string(),
             };
             let e = &Entry {
@@ -899,6 +1075,15 @@ pub fn rows(
                         ),
                     ),
                     "uploading" => (Group::Working, say(Tone::Run, "Sending the changes", "")),
+                    "finishing" => (Group::Working, say(Tone::Run, "Finishing the round", "")),
+                    "reviewing" => {
+                        let what = match e.kind {
+                            RoundKind::Plan => "Reviewing the plan",
+                            _ => "Reviewing the change",
+                        };
+                        (Group::Working, say(Tone::Run, what, ""))
+                    }
+                    "checking" => (Group::Working, say(Tone::Run, "Running the checks", "")),
                     "setting up" => (Group::Working, say(Tone::Run, "Setting up its copy", "")),
                     _ => (Group::Working, say(Tone::Run, doing(e.kind), "")),
                 }
@@ -1763,7 +1948,15 @@ pub(crate) mod tests {
 
     #[test]
     fn a_run_the_machine_no_longer_holds_is_not_shown_running() {
-        for s in ["running", "uploading", "asking", "setting up"] {
+        for s in [
+            "running",
+            "uploading",
+            "asking",
+            "setting up",
+            "finishing",
+            "reviewing",
+            "checking",
+        ] {
             let r = one(entry("r1", "FERN-12", s), None);
             assert_eq!(r.state, "stopped", "{s}");
             assert_eq!(r.group, Group::Recent, "{s}");
@@ -1922,6 +2115,132 @@ pub(crate) mod tests {
         assert!(find(&h, "FERN-9").is_none());
     }
 
+    /// The tasks' times, the model and what its session holds are kept as the
+    /// round reports them, and what an earlier round on the same model was
+    /// told of its size is this one's too.
+    #[test]
+    fn a_round_keeps_when_its_tasks_moved_and_what_its_session_holds() {
+        use runner_api::progress::{StepStatus, Summary};
+        let _h = home::testenv::home("runs-moved");
+        let model = |m: &str| Summary::Started {
+            claude_version: String::new(),
+            model: m.into(),
+            only_coderhelm_mcp: true,
+            requested_model: String::new(),
+            model_note: String::new(),
+        };
+        let mut e = entry("r1", "FERN-12", "running");
+        e.plan = vec![Task {
+            id: "t1".into(),
+            ..Default::default()
+        }];
+        upsert(e);
+        let get = |id: &str| list().into_iter().find(|e| e.run_id == id).unwrap();
+        let task = |id: &str, status| {
+            let s = Summary::PlanTask {
+                task_id: id.into(),
+                status,
+                note: String::new(),
+            };
+            seen("r1", &s);
+            get("r1").moved
+        };
+        // One the plan doesn't have isn't a task of it.
+        assert!(task("t9", StepStatus::Started).is_empty());
+        let began = task("t1", StepStatus::Started);
+        assert!(!began[0].started_at.is_empty() && began[0].done_at.is_empty());
+        assert!(task("t1", StepStatus::Blocked)[0].stuck);
+        let done = task("t1", StepStatus::Done);
+        assert!(!done[0].stuck && !done[0].done_at.is_empty());
+        assert_eq!(done[0].started_at, began[0].started_at);
+
+        seen("r1", &model("claude-opus-5-6"));
+        let mut live = Live::default();
+        live.tell("r1", "Editing src/date.ts", 1_000, 0, (900, 0));
+        assert!(!get("r1").action_at.is_empty());
+        // Right after, the last line: the size isn't lost.
+        live.tell("r1", "Editing src/date.ts", 1_000, 0, (950, 1_000_000));
+        let e = get("r1");
+        assert_eq!((e.context_used, e.context_limit), (950, 1_000_000));
+        upsert(entry("r2", "FERN-13", "running"));
+        seen("r2", &model("claude-opus-5-6"));
+        assert_eq!(get("r2").context_limit, 1_000_000);
+        upsert(entry("r3", "FERN-14", "running"));
+        seen("r3", &model("claude-sonnet-5-6"));
+        assert_eq!(get("r3").context_limit, 0);
+    }
+
+    /// Each part of a round has its own start, and Claude's last step ends
+    /// with its session. The setup is over once Claude starts.
+    #[test]
+    fn a_part_of_a_round_says_since_when_it_is() {
+        use runner_api::progress::Summary;
+        let _h = home::testenv::home("runs-parts");
+        home::ensure().unwrap();
+        let old = "2026-12-18T14:00:00Z";
+        let mut e = entry("r1", "FERN-12", "setting up");
+        (e.action, e.task) = ("Running your setup: npm ci".into(), "t1".into());
+        e.state_at = old.into();
+        upsert(e);
+        let get = || find(&list(), "r1").unwrap();
+        let model = Summary::Started {
+            model: "claude-opus-5-6".into(),
+            claude_version: "2.4.0".into(),
+            only_coderhelm_mcp: true,
+            requested_model: String::new(),
+            model_note: String::new(),
+        };
+        seen("r1", &model);
+        assert_eq!(get().state, "running");
+        assert_ne!(get().state_at, old);
+        // An interrupt is still Claude's session.
+        update("r1", |e| e.state_at = old.into());
+        update("r1", |e| e.state = "interrupted".into());
+        assert_eq!(get().state_at, old);
+        update("r1", |e| e.action = "Editing src/date.ts".into());
+        after_session("r1", "checking");
+        let e = get();
+        assert_ne!(e.state_at, old);
+        assert!(e.action.is_empty() && e.action_at.is_empty() && e.task.is_empty());
+        assert!(
+            !e.model.is_empty(),
+            "how much it holds is told to later runs"
+        );
+    }
+
+    #[test]
+    fn a_task_that_was_stuck_begins_anew_in_the_next_round() {
+        let _h = home::testenv::home("runs-stuck");
+        home::ensure().unwrap();
+        let mut e = entry("r1", "FERN-12", "stopped");
+        e.plan = vec![Task {
+            id: "t1".into(),
+            title: "Show the date".into(),
+            done: false,
+        }];
+        e.moved = vec![Moved {
+            id: "t1".into(),
+            started_at: at(9),
+            stuck: true,
+            ..Default::default()
+        }];
+        upsert(e);
+        let b: runner_api::run::Brief = serde_json::from_value(serde_json::json!({
+            "run_id": "r1", "round": 2, "kind": "initial", "ticket_key": "FERN-12",
+            "ticket_title": "Show the date", "ticket_body": "", "repo": "fernway/shop",
+            "base_branch": "main", "base_sha": "a".repeat(40), "plan_summary": "",
+            "plan": [{"id": "t1", "title": "Show the date"}], "answers": [],
+            "team_rules": [], "scope": [],
+            "limits": {"max_turns": 5, "wall_minutes": 5, "stall_minutes": 5,
+                "model": "", "commands": []},
+            "brain": {}
+        }))
+        .unwrap();
+        started("r1", &b);
+        let m = list().remove(0).moved;
+        assert_eq!((m[0].stuck, m[0].started_at.clone()), (false, at(9)));
+    }
+
     #[test]
     fn the_history_keeps_the_newest_runs() {
         let _h = home::testenv::home("runs-history");
@@ -2001,11 +2320,11 @@ pub(crate) mod tests {
         seen("r1", &step("2", StepStatus::Done));
         assert_eq!((list()[0].tasks_done, list()[0].task.as_str()), (2, ""));
         let mut live = Live::default();
-        live.tell("r1", "Editing src/date.ts", 1_000, 0);
+        live.tell("r1", "Editing src/date.ts", 1_000, 0, (0, 0));
         assert_eq!(list()[0].tokens, 41_000);
         assert_eq!(list()[0].action, "Editing src/date.ts");
         // Within two seconds nothing more is written.
-        live.tell("r1", "Running the tests", 2_000, 0);
+        live.tell("r1", "Running the tests", 2_000, 0, (0, 0));
         assert_eq!(list()[0].action, "Editing src/date.ts");
         seen(
             "r1",
@@ -2032,6 +2351,8 @@ pub(crate) mod tests {
         );
         assert_eq!(known().len(), 1);
         assert_eq!(known()["r1"].status, "completed");
+        // With when CoderHelm said it.
+        assert!(unix(&answered_at()["r1"]).is_some());
         // The person's own runs elsewhere are kept too, until an answer with
         // all of them leaves one out.
         let mut cloud = answer("c1", "running");

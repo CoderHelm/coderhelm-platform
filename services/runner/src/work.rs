@@ -9,7 +9,7 @@
 //! - Nothing here is sent anywhere.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::rc::Rc;
 
 use serde_json::Value;
@@ -105,6 +105,13 @@ pub struct Work {
     /// The id of Claude's newest answer.
     answer: String,
 }
+
+/// Steps of a command that are no command themselves.
+pub const READS_OUTPUT: &str = "reads what a command wrote";
+pub const STOPS_COMMAND: &str = "stops a command";
+
+/// How many lines [`Work::read_end`] looks through for the copy's folder.
+const FIRST_LINES: usize = 20;
 
 fn scrub(s: &str) -> String {
     crate::secrets::scrub_text(&runner_api::scan::scrub(s))
@@ -479,8 +486,48 @@ impl Work {
     /// Reads what was added to the run's stream. True when there is more
     /// to show.
     pub fn read(&mut self, run_id: &str) -> bool {
-        let p = runlog::stream_path(run_id);
-        let Ok(size) = std::fs::metadata(&p).map(|m| m.len()) else {
+        self.read_file(&runlog::stream_path(run_id))
+    }
+
+    /// Reads only the end of the run's stream, for who shows the newest
+    /// steps: at most `most` bytes, from the start of a line.
+    pub fn read_end(&mut self, run_id: &str, most: u64) {
+        self.end_of(&runlog::stream_path(run_id), most);
+    }
+
+    fn end_of(&mut self, p: &std::path::Path, most: u64) {
+        let size = std::fs::metadata(p).map_or(0, |m| m.len());
+        if let Some(from) = size.checked_sub(most).filter(|n| *n > 0) {
+            let Ok(f) = std::fs::File::open(p) else {
+                return;
+            };
+            let mut f = std::io::BufReader::new(f);
+            // Its first lines say where the copy is, which paths go without.
+            let mut line = String::new();
+            for _ in 0..FIRST_LINES {
+                line.clear();
+                if !f.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    break;
+                }
+                let v: Value = serde_json::from_str(&line).unwrap_or_default();
+                if v["type"] == "system" && v["subtype"] == "init" {
+                    self.feed(&line);
+                    break;
+                }
+            }
+            // The byte before tells whether a line starts right there.
+            let mut part = Vec::new();
+            if f.seek(SeekFrom::Start(from - 1)).is_err() || f.read_until(b'\n', &mut part).is_err()
+            {
+                return;
+            }
+            self.from = from - 1 + part.len() as u64;
+        }
+        self.read_file(p);
+    }
+
+    fn read_file(&mut self, p: &std::path::Path) -> bool {
+        let Ok(size) = std::fs::metadata(p).map(|m| m.len()) else {
             return false;
         };
         if size < self.from {
@@ -492,7 +539,7 @@ impl Work {
         if size == self.from {
             return false;
         }
-        let Ok(mut f) = std::fs::File::open(&p) else {
+        let Ok(mut f) = std::fs::File::open(p) else {
             return false;
         };
         let mut b = Vec::new();
@@ -735,12 +782,12 @@ impl Work {
             }
             "BashOutput" | "TaskOutput" => (
                 "Run".into(),
-                "reads what a command wrote".into(),
+                READS_OUTPUT.into(),
                 "Waiting for a command".into(),
             ),
             "KillShell" | "KillBash" | "TaskStop" => (
                 "Run".into(),
-                "stops a command".into(),
+                STOPS_COMMAND.into(),
                 "Stopping a command".into(),
             ),
             "Grep" => {
@@ -1315,6 +1362,43 @@ mod tests {
             w.feed(end);
             assert_eq!(said(&w), ["Read a [] Stopped"]);
         }
+    }
+
+    /// Only the end of a long stream is read, never half a line, and paths
+    /// still go without the copy's folder.
+    #[test]
+    fn the_newest_steps_come_from_the_end_of_the_stream() {
+        let p = std::env::temp_dir().join(format!("chr-end-{:08x}", rand::random::<u32>()));
+        let read = |n: usize| {
+            json!({"type": "assistant", "message": {"id": format!("m{n}"), "content": [
+                {"type": "tool_use", "id": format!("t{n}"), "name": "Read",
+                    "input": {"file_path": format!("/w/run-1/src/{n}.ts")}}]}})
+            .to_string()
+        };
+        let mut all = r#"{"type":"system","subtype":"init","cwd":"/w/run-1"}"#.to_string();
+        for n in 0..200 {
+            all.push('\n');
+            all.push_str(&read(n));
+        }
+        all.push('\n');
+        std::fs::write(&p, &all).unwrap();
+        let names = |most: u64| -> Vec<String> {
+            let mut w = Work::default();
+            w.end_of(&p, most);
+            w.items
+                .iter()
+                .map(|i| match &i.what {
+                    What::Tool { on, .. } => on.clone(),
+                    w => panic!("{w:?}"),
+                })
+                .collect()
+        };
+        let line = read(199).len() as u64 + 1;
+        // From the start of a line, and from one byte into it.
+        assert_eq!(names(3 * line), ["src/197.ts", "src/198.ts", "src/199.ts"]);
+        assert_eq!(names(3 * line - 1), ["src/198.ts", "src/199.ts"]);
+        assert_eq!(names(1 << 20).len(), 200);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

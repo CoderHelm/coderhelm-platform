@@ -18,6 +18,7 @@
 //!   [`SCOPE`]), and refreshing its tokens.
 //! - [`poll`]: the long poll, which is also the heartbeat.
 //! - [`run`]: claiming an offer, the run's brief, finishing.
+//! - [`run_now`]: what a run does now, for programs that follow runs.
 //! - [`progress`]: progress summaries, their schema and redaction rules.
 //! - [`upload`]: the commits a run uploads, and the diff hash that binds
 //!   them to its progress posts.
@@ -74,6 +75,7 @@ pub mod recheck;
 pub mod repro;
 pub mod review;
 pub mod run;
+pub mod run_now;
 pub mod scan;
 pub mod services;
 pub mod setup;
