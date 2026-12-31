@@ -1,10 +1,12 @@
 //! The machine's sign-in with real `coderhelm` processes and a stand-in
 //! server, in a fresh HOME:
 //!
-//! - commands started at the same moment never send the same refresh token
+//! - commands one after another and at the same moment share one access
+//!   token, renewed once when it is refused, and never send a refresh token
 //!   twice, so a server that removes a machine for that never has to;
-//! - a command killed after the server gave a new token, before it was
-//!   saved, holds nobody up, and the machine goes on.
+//! - a command killed while the server gives a new token loses nothing: the
+//!   renewal is finished and saved without it;
+//! - an answer that is lost on the way holds nobody up.
 //!
 //! Invented data only.
 
@@ -25,13 +27,18 @@ struct Server {
     /// Times a token that was already replaced came.
     replaced_again: u32,
     refreshes: u32,
-    /// Take the next refresh, then never answer it.
+    /// Take the next refresh, then hang up without an answer.
     swallow_next: bool,
+    /// How long the next refresh takes to be answered.
+    slow: Duration,
+    /// Refuse this access token.
+    ended: Option<String>,
     /// The number of a replaced token taken again: its answer was lost.
     lost: Option<u32>,
     /// Refusals for now still to give for it.
     refuse: u32,
-    swallowed: bool,
+    /// A refresh came and its token was replaced.
+    took: bool,
 }
 
 struct World {
@@ -46,7 +53,8 @@ impl Drop for World {
     }
 }
 
-fn request(c: &mut TcpStream) -> Option<(String, String)> {
+/// The path, the access token and the body.
+fn request(c: &mut TcpStream) -> Option<(String, String, String)> {
     let (mut got, mut buf) = (Vec::new(), [0u8; 8192]);
     loop {
         let n = c.read(&mut buf).ok().filter(|n| *n > 0)?;
@@ -66,7 +74,9 @@ fn request(c: &mut TcpStream) -> Option<(String, String)> {
             .unwrap_or(0);
         if got.len() >= h + 4 + len {
             let path = text.split(' ').nth(1).unwrap_or("").to_string();
-            return Some((path, text[h + 4..].to_string()));
+            let access = head.get("authorization").cloned().unwrap_or_default();
+            let access = access.trim_start_matches("Bearer ").to_string();
+            return Some((path, access, text[h + 4..].to_string()));
         }
     }
 }
@@ -80,10 +90,14 @@ fn answer(mut c: TcpStream, status: u16, body: &str) {
 }
 
 fn serve(s: &Mutex<Server>, mut c: TcpStream) {
-    let Some((path, body)) = request(&mut c) else {
+    let Some((path, access, body)) = request(&mut c) else {
         return;
     };
     if path != "/api/runner/token/refresh" {
+        if s.lock().unwrap().ended.as_ref() == Some(&access) {
+            let why = r#"{"code":"unauthorized","message":"The token isn't valid any more."}"#;
+            return answer(c, 401, why);
+        }
         return answer(c, 200, r#"{"runs":[]}"#);
     }
     // Long enough for two commands to be inside at once, were they allowed.
@@ -119,16 +133,15 @@ fn serve(s: &Mutex<Server>, mut c: TcpStream) {
         g.lost = None;
     }
     g.current += 1;
+    g.took = true;
     if std::mem::take(&mut g.swallow_next) {
         g.lost = sent;
-        g.swallowed = true;
-        drop(g);
-        // The connection stays open and nothing comes.
-        std::thread::sleep(Duration::from_secs(40));
         return;
     }
     let n = g.current;
+    let slow = std::mem::take(&mut g.slow);
     drop(g);
+    std::thread::sleep(slow);
     answer(
         c,
         200,
@@ -179,7 +192,14 @@ impl World {
         keystore::try_get(keystore::REFRESH).unwrap()
     }
 
-    /// A command that asks the server something: one refresh each.
+    /// The access token every command shares, as it is saved.
+    fn shared(&self) -> String {
+        self.saved(None);
+        use coderhelm_runner::keystore;
+        keystore::get(keystore::ACCESS).unwrap_or_default()
+    }
+
+    /// A command that asks the server something.
     fn runs(&self) -> Child {
         Command::new(env!("CARGO_BIN_EXE_coderhelm"))
             .args(["runs", "--json"])
@@ -209,48 +229,111 @@ impl World {
 }
 
 #[test]
-fn commands_at_the_same_moment_never_send_a_token_twice() {
-    let w = World::new("once");
-    let (rounds, at_once) = (12, 4);
-    for i in 0..rounds {
-        let all: Vec<Child> = (0..at_once).map(|_| w.runs()).collect();
-        for c in all {
-            assert!(w.answered(c), "round {i}: a command got no answer");
-        }
+fn ten_commands_renew_the_sign_in_once() {
+    let w = World::new("ten");
+    for i in 0..10 {
+        assert!(w.answered(w.runs()), "command {i} got no answer");
     }
-    let g = w.s.lock().unwrap();
-    assert_eq!(g.replaced_again, 0, "a replaced token was sent");
-    assert_eq!(g.refreshes, rounds * at_once);
-    let last = format!("rt_{}", g.current);
-    drop(g);
-    assert_eq!(w.saved(None).as_deref(), Some(last.as_str()));
+    assert_eq!(w.s.lock().unwrap().refreshes, 1);
+    // It is kept as the refresh token is: sealed, for this person alone.
+    assert!(w.shared().ends_with(" at_1"));
+    let state = w.home.join(".coderhelm/state");
+    for f in std::fs::read_dir(&state).unwrap().flatten() {
+        let has = std::fs::read(f.path()).unwrap_or_default();
+        let has = String::from_utf8_lossy(&has).to_string();
+        assert!(!has.contains("at_1"), "{:?}", f.file_name());
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let file = std::fs::metadata(state.join("access_token.sealed")).unwrap();
+    assert_eq!(file.permissions().mode() & 0o777, 0o600);
 }
 
 #[test]
-fn a_command_killed_before_it_saved_holds_nobody_up() {
+fn a_refused_token_is_renewed_once_by_all_who_have_it() {
+    let w = World::new("refused");
+    assert!(w.answered(w.runs()));
+    w.s.lock().unwrap().ended = Some("at_1".into());
+    let all: Vec<Child> = (0..4).map(|_| w.runs()).collect();
+    for c in all {
+        assert!(w.answered(c));
+    }
+    assert_eq!(w.s.lock().unwrap().refreshes, 2);
+    assert!(w.shared().ends_with(" at_2"));
+    assert!(w.answered(w.runs()));
+    assert_eq!(w.s.lock().unwrap().refreshes, 2);
+}
+
+#[test]
+fn a_removed_machine_keeps_no_token_to_ask_with() {
+    let w = World::new("removed");
+    assert!(w.answered(w.runs()));
+    {
+        // The next refresh finds the machine gone.
+        let mut g = w.s.lock().unwrap();
+        g.ended = Some("at_1".into());
+        g.current = 9;
+    }
+    assert!(!w.answered(w.runs()));
+    assert_eq!(w.shared(), "");
+}
+
+#[test]
+fn commands_at_the_same_moment_never_send_a_token_twice() {
+    let w = World::new("once");
+    for i in 1..=8 {
+        let all: Vec<Child> = (0..4).map(|_| w.runs()).collect();
+        for c in all {
+            assert!(w.answered(c), "round {i}: a command got no answer");
+        }
+        let mut g = w.s.lock().unwrap();
+        assert_eq!(g.replaced_again, 0, "a replaced token was sent");
+        assert_eq!(g.refreshes, i);
+        g.ended = Some(format!("at_{i}"));
+    }
+    assert_eq!(w.saved(None).as_deref(), Some("rt_8"));
+}
+
+/// Waits until `done`, for twenty seconds at most.
+fn soon(what: &str, done: impl Fn() -> bool) {
+    let since = Instant::now();
+    while !done() {
+        assert!(since.elapsed() < Duration::from_secs(20), "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_command_killed_while_it_renews_leaves_nothing_half_done() {
     let w = World::new("killed");
+    w.s.lock().unwrap().slow = Duration::from_millis(700);
+    let mut first = w.runs();
+    soon("no refresh came", || w.s.lock().unwrap().took);
+    // The server gave its new token away; the command never hears of it.
+    first.kill().unwrap();
+    first.wait().unwrap();
+    assert_eq!(w.saved(None).as_deref(), Some("rt_0"));
+    soon("the new token wasn't saved", || {
+        w.saved(None).as_deref() == Some("rt_1")
+    });
+    assert!(w.answered(w.runs()));
+    let g = w.s.lock().unwrap();
+    assert_eq!((g.refreshes, g.replaced_again), (1, 0));
+}
+
+#[test]
+fn an_answer_lost_on_the_way_holds_nobody_up() {
+    let w = World::new("lost");
     {
         let mut g = w.s.lock().unwrap();
         g.swallow_next = true;
         g.refuse = 1;
     }
-    let mut first = w.runs();
-    let since = Instant::now();
-    while !w.s.lock().unwrap().swallowed {
-        assert!(since.elapsed() < Duration::from_secs(30), "no refresh came");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // It has the turn and the server gave its new token away: gone.
-    first.kill().unwrap();
-    first.wait().unwrap();
+    assert!(!w.answered(w.runs()));
     assert_eq!(w.saved(None).as_deref(), Some("rt_0"));
     // The next one is refused for now, soon, and keeps the token.
     let since = Instant::now();
     assert!(!w.answered(w.runs()));
-    assert!(
-        since.elapsed() < Duration::from_secs(20),
-        "a killed command still held the turn"
-    );
+    assert!(since.elapsed() < Duration::from_secs(20));
     assert_eq!(w.saved(None).as_deref(), Some("rt_0"));
     // And the one after gets a new one.
     assert!(w.answered(w.runs()));

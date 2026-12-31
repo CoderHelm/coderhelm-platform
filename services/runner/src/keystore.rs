@@ -1,5 +1,5 @@
-//! Secrets the runner keeps: the refresh token and the key of the offline
-//! progress buffer. Never in a plain file.
+//! Secrets the runner keeps: the refresh token, the access token and the key
+//! of the offline progress buffer. Never in a plain file.
 //!
 //! - macOS: the login keychain, through the `security` tool, with the
 //!   secret passed on its stdin (never on a command line other processes
@@ -19,6 +19,8 @@ pub const SERVICE: &str = "com.coderhelm.runner";
 
 /// The refresh token's name.
 pub const REFRESH: &str = "refresh_token";
+/// The short lived access token's name (`crate::renew`).
+pub const ACCESS: &str = "access_token";
 /// The offline buffer key's name.
 pub const BUFFER_KEY: &str = "buffer_key";
 

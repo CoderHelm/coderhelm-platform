@@ -1,10 +1,10 @@
 //! The runner's calls to its CoderHelm server, with the wire types of
 //! `runner_api` exactly. Every runner route takes the access token
 //! (`Authorization: Bearer`) and the runner's version header. The access
-//! token lives only in memory; the refresh token in the keystore.
+//! token and the refresh token are in the keystore (`crate::renew`).
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use reqwest::blocking::{Client, Response};
 use runner_api::enrol::{EnrolStart, EnrolStarted, EnrolToken, Refresh, Tokens};
@@ -17,6 +17,7 @@ use runner_api::{ErrorBody, ErrorCode, VERSION_HEADER};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+use crate::renew::{self, Access};
 use crate::{home, keystore, log, signin};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,11 +98,6 @@ pub fn classify(status: u16, body: ErrorBody) -> ApiError {
     }
 }
 
-struct Access {
-    token: String,
-    until: Instant,
-}
-
 pub struct Api {
     pub server: String,
     http: Client,
@@ -150,7 +146,7 @@ impl Api {
             http: Client::builder().no_proxy().build().unwrap(),
             access: Mutex::new(Some(Access {
                 token: "tok".into(),
-                until: Instant::now() + Duration::from_secs(3600),
+                until: i64::MAX,
             })),
         }
     }
@@ -213,20 +209,48 @@ impl Api {
         and()
     }
 
-    /// The access token in memory, the refresh token in the keystore.
-    fn keep_in_turn(&self, t: &Tokens) -> Result<(), String> {
+    /// Both tokens in the keystore, the refresh token first: it can't be
+    /// had again.
+    fn keep_in_turn(&self, t: &Tokens) -> Result<Access, String> {
         keystore::set(keystore::REFRESH, &t.refresh_token)?;
-        let until = Instant::now() + Duration::from_secs(t.expires_in.saturating_sub(30).max(30));
-        *self.access.lock().unwrap_or_else(|e| e.into_inner()) = Some(Access {
-            token: t.access_token.clone(),
-            until,
-        });
-        Ok(())
+        let access = Access::of(t);
+        access.keep(&t.device_id, &self.server);
+        self.hold(Some(access.clone()));
+        Ok(access)
+    }
+
+    fn hold(&self, a: Option<Access>) {
+        *self.access.lock().unwrap_or_else(|e| e.into_inner()) = a;
+    }
+
+    /// `r`, after forgetting the access token when the machine was removed.
+    fn heard<T>(&self, r: Result<T, ApiError>) -> Result<T, ApiError> {
+        if matches!(r, Err(ApiError::Wipe(_))) {
+            self.hold(None);
+            keystore::delete(keystore::ACCESS);
+        }
+        r
     }
 
     /// A new access token, in turn with every other CoderHelm program and
     /// thread on the machine. `stale` is the access token just refused.
     fn refresh(&self, device_id: &str, stale: Option<&str>) -> Result<String, ApiError> {
+        let new =
+            renew::ask(device_id, stale).unwrap_or_else(|| self.renew(device_id, stale, &|| true));
+        let access = self.heard(new)?;
+        let token = access.token.clone();
+        self.hold(Some(access));
+        Ok(token)
+    }
+
+    /// [`Api::refresh`] in this process. `wanted`: whether somebody still
+    /// waits for it, asked before anything is sent.
+    pub(crate) fn renew(
+        &self,
+        device_id: &str,
+        stale: Option<&str>,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Access, ApiError> {
         let _turn = match signin::take(signin::WAIT) {
             Ok(Some(t)) => t,
             Ok(None) => {
@@ -245,10 +269,15 @@ impl Api {
                 })
             }
         };
-        // Another thread refreshed while this one waited.
-        if let Some(t) = self.held(stale) {
-            return Ok(t);
+        // Another program or thread renewed it while this one waited.
+        if let Some(a) = self.held(device_id, stale) {
+            return Ok(a);
         }
+        if !wanted() {
+            return Err(ApiError::Net("nobody waits for it any more".into()));
+        }
+        // Refused or run out: no command takes it again.
+        keystore::delete(keystore::ACCESS);
         // Read only now: the program ahead saved a new one.
         let mut sent = self.refresh_token()?;
         let mut tries = 0;
@@ -277,20 +306,23 @@ impl Api {
                 r => break r?,
             }
         };
-        self.keep_in_turn(&t).map_err(ApiError::Net)?;
+        let access = self.keep_in_turn(&t).map_err(ApiError::Net)?;
         crate::home::Config::remember_person(device_id, &t.person_id);
         log::event("token_refreshed", &[]);
-        Ok(t.access_token)
+        Ok(access)
     }
 
-    /// The access token in memory, unless it ran out or is `stale`.
-    fn held(&self, stale: Option<&str>) -> Option<String> {
-        self.access
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|a| a.until > Instant::now() && Some(a.token.as_str()) != stale)
-            .map(|a| a.token.clone())
+    /// The access token in memory or, when that one ran out or is `stale`,
+    /// the one another command saved.
+    fn held(&self, device_id: &str, stale: Option<&str>) -> Option<Access> {
+        let mine = self.access.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = mine.as_ref().filter(|a| a.good(stale)) {
+            return Some(a.clone());
+        }
+        drop(mine);
+        let a = Access::kept(device_id, &self.server).filter(|a| a.good(stale))?;
+        self.hold(Some(a.clone()));
+        Some(a)
     }
 
     /// The refresh token as saved.
@@ -323,8 +355,8 @@ impl Api {
 
     /// An access token; a new one when there is none, or only `stale`.
     fn token(&self, device_id: &str, stale: Option<&str>) -> Result<String, ApiError> {
-        if let Some(t) = self.held(stale) {
-            return Ok(t);
+        if let Some(a) = self.held(device_id, stale) {
+            return Ok(a.token);
         }
         if device_id.is_empty() {
             return Err(ApiError::NotEnrolled);
@@ -366,7 +398,7 @@ impl Api {
                 .json(body)
                 .send()
                 .map_err(|e| ApiError::Net(e.without_url().to_string()))?;
-            match Self::read::<T>(r) {
+            match self.heard(Self::read::<T>(r)) {
                 Err(ApiError::Refused { status: 401, body })
                     if body.code == ErrorCode::Unauthorized && stale.is_none() =>
                 {
@@ -390,7 +422,7 @@ impl Api {
                 .header(VERSION_HEADER, home::VERSION)
                 .send()
                 .map_err(|e| ApiError::Net(e.without_url().to_string()))?;
-            match Self::read::<T>(r) {
+            match self.heard(Self::read::<T>(r)) {
                 Err(ApiError::Refused { status: 401, body })
                     if body.code == ErrorCode::Unauthorized && stale.is_none() =>
                 {
@@ -465,7 +497,7 @@ impl Api {
                 .body(body.clone())
                 .send()
                 .map_err(|e| ApiError::Net(e.without_url().to_string()))?;
-            match Self::read(r) {
+            match self.heard(Self::read(r)) {
                 Err(ApiError::Refused { status: 401, body })
                     if body.code == ErrorCode::Unauthorized && stale.is_none() =>
                 {

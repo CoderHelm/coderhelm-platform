@@ -50,6 +50,7 @@ pub fn wipe(reason: &str, everything: bool) {
         remove(&d);
     }
     keystore::delete(keystore::REFRESH);
+    keystore::delete(keystore::ACCESS);
     keystore::delete(keystore::BUFFER_KEY);
     // The person's own dev database: its connection and the query log.
     keystore::delete(crate::mydb::KEY);
@@ -105,6 +106,7 @@ mod tests {
         std::fs::write(home::claude_dir().join("x.jsonl"), "session").unwrap();
         std::fs::create_dir_all(home::work_dir().join("run_1")).unwrap();
         keystore::set(keystore::REFRESH, "rt").unwrap();
+        keystore::set(keystore::ACCESS, "at").unwrap();
         // Ticket titles and repository names are the team's too.
         let lists = ["tickets.json", "ticket_repos.json"].map(|f| home::state_dir().join(f));
         for f in &lists {
@@ -122,6 +124,7 @@ mod tests {
         assert!(!home::work_dir().exists());
         assert!(lists.iter().all(|f| !f.exists()));
         assert!(keystore::get(keystore::REFRESH).is_none());
+        assert!(keystore::get(keystore::ACCESS).is_none());
         let after = home::Config::load();
         assert!(!after.enrolled());
         assert_eq!(after.server, "https://coderhelm.larkspur.example");

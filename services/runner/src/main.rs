@@ -25,9 +25,13 @@ fn main() {
     if wide != path {
         std::env::set_var("PATH", &wide);
     }
-    if !matches!(cmd, "daemon" | "mcp" | "completion" | "__complete") {
+    if !matches!(
+        cmd,
+        "daemon" | "mcp" | "completion" | "__complete" | "__renew"
+    ) {
         coderhelm_runner::window::note_terminal();
     }
+    coderhelm_runner::renew::apart();
     let code = match cmd {
         "" => coderhelm_runner::repos_cli::bare(),
         "setup" => cli::setup(rest),
@@ -84,6 +88,7 @@ fn main() {
         "data" => cli::data(rest),
         "project" | "projects" => coderhelm_runner::project_cli::run(rest),
         "safe" => cli::safe(rest),
+        coderhelm_runner::renew::COMMAND => coderhelm_runner::renew::cmd(rest),
         "daemon" => daemon::daemon(rest.iter().any(|a| a == "--once")),
         "tickets" => coderhelm_runner::own_tickets::cmd(rest),
         "claude-tools" => coderhelm_runner::my_mcp::cmd(rest),
