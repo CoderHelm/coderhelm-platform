@@ -8982,6 +8982,140 @@ impl Replay {
     }
 }
 
+/// The planned task the check once found not done.
+fn not_built() -> crate::passes::proof::Finding {
+    crate::passes::proof::Finding {
+        point: "planned_work".into(),
+        detail: "The gift note under the item's name is not built.".into(),
+        ..Default::default()
+    }
+}
+
+impl Replay {
+    /// The machine's work is on its pull request, and its checks run.
+    async fn on_its_pull_request() -> Replay {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        r.go_on().await;
+        r.waits_for_ci().await;
+        r
+    }
+
+    /// The pull request lists [`not_built`], as judged on `head`.
+    async fn lists_planned_work(&self, head: &str) {
+        use crate::passes::{completeness, proof};
+        {
+            let mut g = self.git.lock().unwrap();
+            let pull = g.pull.as_mut().unwrap();
+            let list = proof::unfinished_section(&[not_built()]);
+            let section = completeness::Section::Unfinished;
+            pull.body = completeness::with_section(&pull.body, section, list);
+            pull.draft = true;
+        }
+        let verdict = proof::PlannedVerdict {
+            head: head.into(),
+            left: vec![not_built()],
+        };
+        proof::save_planned(&self.state, TEAM, &self.run, &verdict).await;
+        assert!(self.still_lists(), "{}", self.whole_story());
+    }
+
+    fn still_lists(&self) -> bool {
+        let g = self.git.lock().unwrap();
+        crate::passes::proof::holds_unfinished(&g.pull.as_ref().unwrap().body)
+    }
+
+    /// The run looks at its pull request once.
+    async fn looks_again(&self) {
+        self.waits_for_ci().await;
+        let WorkerMessage::Resume(m) = self.resume() else {
+            unreachable!()
+        };
+        Box::pin(crate::passes::resume::run(&self.state, m))
+            .await
+            .unwrap();
+    }
+}
+
+/// GitHub shows no file of a branch it can't show yet.
+#[test]
+fn a_comparison_without_files_is_not_judged() {
+    use crate::passes::proof;
+    deep(|| async {
+        let r = Replay::on_its_pull_request().await;
+        let (github, msg) = (r.github(), r.ticket(None));
+        let branch = r.git.lock().unwrap().pull.as_ref().unwrap().branch.clone();
+        let provider = crate::agent::provider::ModelProvider::load_for_team(
+            &r.state.dynamo,
+            &r.state.config.settings_table_name,
+            TEAM,
+        );
+        let provider = provider.await.unwrap();
+        let plan = crate::passes::run_plan_files(&r.state, &msg).await;
+        let plan = plan.expect("the run's plan");
+        let judge = |hidden: u32| {
+            r.git.lock().unwrap().shows_no_files = hidden;
+            let (r, github, msg, branch) = (&r, &github, &msg, &branch);
+            let (provider, plan) = (&provider, &plan);
+            async move {
+                let (mut evidence, mut usage) = Default::default();
+                proof::judge(
+                    &r.state,
+                    msg,
+                    github,
+                    branch,
+                    plan,
+                    &[],
+                    &mut evidence,
+                    provider,
+                    &mut usage,
+                    &r.run,
+                )
+                .await
+            }
+        };
+        let from = r.called();
+        assert_eq!(judge(u32::MAX).await, None);
+        assert_eq!(r.called(), from, "a model was asked about nothing");
+        // Shown at the next look, it is judged.
+        assert_eq!(judge(1).await, Some(vec![]));
+        assert_eq!(r.called(), from + 1);
+    });
+}
+
+/// A round of any kind moved the head: what the pull request lists as not
+/// done is judged on it, and only once GitHub shows it.
+#[test]
+fn listed_planned_work_is_checked_on_the_head_a_round_pushed() {
+    deep(|| async {
+        let r = Replay::on_its_pull_request().await;
+        let (head, branch) = {
+            let g = r.git.lock().unwrap();
+            (g.head(), g.pull.as_ref().unwrap().branch.clone())
+        };
+        r.lists_planned_work(&head).await;
+        // The head it was judged on: that verdict stands.
+        let from = r.called();
+        r.looks_again().await;
+        assert!(r.still_lists(), "{}", r.whole_story());
+        assert_eq!(r.called(), from, "judged twice on one head");
+        let more = format!("{NOTED}export const NO_NOTE = \"\";\n");
+        r.the_cloud_lands(&branch, &more).await;
+        r.lists_planned_work(&head).await;
+        r.git.lock().unwrap().shows_no_files = u32::MAX;
+        r.looks_again().await;
+        assert!(r.still_lists(), "an empty comparison took it off");
+        r.git.lock().unwrap().shows_no_files = 0;
+        r.looks_again().await;
+        assert!(!r.still_lists(), "{}", r.whole_story());
+        let kept: Value =
+            serde_json::from_str(r.row()["planned_verdict"].as_str().unwrap()).unwrap();
+        let now = r.git.lock().unwrap().head();
+        assert_eq!(kept, json!({"head": now, "left": []}));
+    });
+}
+
 const SHORTER: &str = "export function summary(cart: Cart): string[] {\n  return cart.lines.flatMap((l) => [l.name, l.note].filter(Boolean));\n}\n";
 
 /// Blue, and then red: every later round and review reads both in the order

@@ -113,6 +113,9 @@ pub(crate) struct Git {
     /// The person who opened the pull request and wrote its commits.
     pub opened_by: Option<&'static str>,
     pub fails_reading_the_pulls_commits: bool,
+    /// So many more comparisons show no file, as of a branch GitHub can't
+    /// show yet.
+    pub shows_no_files: u32,
     pub unknown: Vec<String>,
     /// GitHub answers every request for a path that ends so with an error.
     pub refuses: Option<&'static str>,
@@ -169,6 +172,7 @@ impl Git {
             objects: None,
             opened_by: None,
             fails_reading_the_pulls_commits: false,
+            shows_no_files: 0,
             unknown: vec![],
             refuses: None,
             refuses_once: None,
@@ -893,7 +897,12 @@ impl Git {
             ("GET", ["compare", span @ ..]) => {
                 let span = span.join("/");
                 let (a, b) = span.split_once("...")?;
-                Some(self.compare(a, b))
+                let (status, mut shown) = self.compare(a, b);
+                if self.shows_no_files > 0 {
+                    self.shows_no_files -= 1;
+                    shown["files"] = json!([]);
+                }
+                Some((status, shown))
             }
             ("GET", ["branches"]) => Some((200, json!([]))),
             // Merges need the `tests` check, as the repository's rule says.

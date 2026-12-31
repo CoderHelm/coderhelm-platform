@@ -1024,12 +1024,14 @@ pub async fn save_planned(state: &WorkerState, team_id: &str, run_id: &str, v: &
 
 /// The proof check's findings against the one planned verdict on `head`:
 /// a verdict already there replaces the check's own planned work; none, and
-/// the check's planned work becomes the verdict.
+/// the check's planned work becomes the verdict, when the judge gave one
+/// (`judged`).
 pub async fn settle_planned(
     state: &WorkerState,
     team_id: &str,
     run_id: &str,
     head: &str,
+    judged: bool,
     findings: Option<Vec<Finding>>,
 ) -> Option<Vec<Finding>> {
     let findings = findings?;
@@ -1037,7 +1039,7 @@ pub async fn settle_planned(
     if let Some(left) = planned_on(stored.as_ref(), head) {
         return Some(with_planned(findings, left));
     }
-    if !head.is_empty() {
+    if judged && !head.is_empty() {
         let left: Vec<Finding> = planned_work(&findings).into_iter().cloned().collect();
         save_planned(
             state,
@@ -1910,8 +1912,35 @@ pub fn drop_settled_generated(findings: Vec<Finding>, settled: &[String]) -> Vec
         .collect()
 }
 
+/// How long each further look at a comparison without files waits, in
+/// seconds.
+const UNSHOWN_WAITS: [u64; 2] = [2, 5];
+
+/// What `branch` changes; `None` when GitHub shows no file of it. A branch
+/// it can't show yet compares as empty, so that says nothing of the change.
+async fn shown_change(
+    github: &GitHubClient,
+    msg: &TicketMessage,
+    branch: &str,
+) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut waits = UNSHOWN_WAITS.iter();
+    loop {
+        let diff = github
+            .get_diff(&msg.repo_owner, &msg.repo_name, &msg.base_branch, branch)
+            .await?;
+        if diff["files"].as_array().is_some_and(|f| !f.is_empty()) {
+            return Ok(Some(diff));
+        }
+        let Some(secs) = waits.next() else {
+            return Ok(None);
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(*secs)).await;
+    }
+}
+
 /// The judge's reading of the change on `branch`. `None` when it couldn't
-/// judge (an API or model failure, an unreadable reply). `evidence` gains
+/// judge (GitHub shows no change there, an API or model failure, an
+/// unreadable reply): never a verdict. `evidence` gains
 /// the environments the diff changes, read from its paths.
 #[allow(clippy::too_many_arguments)]
 pub async fn judge(
@@ -1926,11 +1955,15 @@ pub async fn judge(
     usage: &mut TokenUsage,
     run_id: &str,
 ) -> Option<Vec<Finding>> {
-    let diff = match github
-        .get_diff(&msg.repo_owner, &msg.repo_name, &msg.base_branch, branch)
-        .await
-    {
-        Ok(d) => {
+    let diff = match shown_change(github, msg, branch).await {
+        Ok(None) => {
+            warn!(
+                run_id,
+                branch, "Proof check: GitHub shows no change on the branch, so it isn't judged"
+            );
+            return None;
+        }
+        Ok(Some(d)) => {
             let paths: Vec<String> = d["files"]
                 .as_array()
                 .map(|a| {
@@ -2130,6 +2163,7 @@ pub async fn prove(
             )
             .await
             .map(|f| drop_settled_generated(f, w.generated));
+            let answered = judged.is_some();
             let recorded = recorded_gaps(evidence).len();
             let findings = with_checklist(
                 with_recorded(judged, evidence),
@@ -2139,7 +2173,8 @@ pub async fn prove(
             // One verdict on planned work per head (`planned_verdict`): what
             // the planned-work round's check already said on this head
             // stands; otherwise this check's own is kept for it.
-            let findings = settle_planned(w.state, &w.msg.team_id, w.run_id, &head, findings).await;
+            let findings =
+                settle_planned(w.state, &w.msg.team_id, w.run_id, &head, answered, findings).await;
             super::write_pass_trace(
                 w.state,
                 &w.msg.team_id,
@@ -2153,7 +2188,7 @@ pub async fn prove(
             .await;
             info!(
                 run_id = w.run_id,
-                judged = findings.is_some(),
+                judged = answered,
                 gaps = findings.as_ref().map_or(0, Vec::len),
                 recorded,
                 rounds = w.ledger.update(|l| l.proof.rounds),
@@ -2162,11 +2197,25 @@ pub async fn prove(
             let open = findings.as_deref().map_or(0, proof_gaps);
             w.ledger.update(|l| {
                 l.proof.checked_for(&head, &desc, open);
+                if !answered {
+                    // Not checked: the next look at this head judges it.
+                    l.proof.answered();
+                }
                 l.proof_findings = findings.clone();
             });
             w.save_ledger().await;
+            if !answered {
+                super::add_progress_note(
+                    w.state,
+                    &w.msg.team_id,
+                    w.run_id,
+                    "Proof check: the change couldn't be judged now, so it isn't checked yet",
+                )
+                .await;
+            }
             findings
         };
+        let passed = findings.is_some() && w.ledger.update(|l| l.proof.unchanged(&head));
         w.report_findings("proof", findings.as_deref().map_or(0, proof_gaps))
             .await;
         let (rounds, may_fix) = w
@@ -2201,7 +2250,7 @@ pub async fn prove(
         let fix_ok = licence.is_some();
         match next(findings.as_deref(), rounds, fix_ok) {
             Next::Open => {
-                if findings.is_some() {
+                if passed {
                     super::add_progress_note(
                         w.state,
                         &w.msg.team_id,
