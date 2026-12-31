@@ -1422,9 +1422,7 @@ Rules:
             },
         )
         .await;
-        if !goes_on_to_planned_work(state, &msg).await {
-            super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, "completed").await;
-        }
+        super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, "completed").await;
         return Ok(());
     }
 
@@ -1686,10 +1684,7 @@ Rules:
                         &format!("its changes couldn't land on the pull request: {why}"),
                     )
                     .await;
-                    if !goes_on_to_planned_work(state, &msg).await {
-                        super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, "completed")
-                            .await;
-                    }
+                    super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, "completed").await;
                     return Ok(());
                 }
             }

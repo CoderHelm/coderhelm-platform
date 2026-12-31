@@ -8284,8 +8284,8 @@ async fn recheck_listed_work(
     if !judged_here && tries >= proof::MAX_LOOKS {
         return Ok(Look::Done);
     }
-    // A round between two of its steps goes first: it may move the head. Of a
-    // comment's round that nobody works on any more only its work is left.
+    // A round between two of its steps goes first: it may move the head. A
+    // comment's round that nobody works on any more didn't finish.
     let on_it = run_round::Round::from_item(run_record);
     let left_behind = on_it.filter(|r| {
         r.kind == run_round::Kind::Feedback
@@ -8326,11 +8326,21 @@ async fn recheck_listed_work(
         return Ok(Look::Done);
     };
     if let Some(round) = left_behind {
-        let of = round_pr(state, msg, &github, &pr);
-        if super::round::has_work(&of, &round.wip_branch).await {
-            return Ok(Look::Done);
+        let again = crate::models::WorkerMessage::Resume(msg.clone());
+        if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await? {
+            return Ok(Look::Over);
         }
-        super::round::clear(state, &msg.team_id, &msg.run_id).await;
+        // What it was asked stays on the run, for Resume. A round for planned
+        // work comes after it.
+        let (team_id, run_id) = (&msg.team_id, &msg.run_id);
+        if owed.is_empty() {
+            proof::save_owed(state, team_id, run_id, Some(proof::OWED_LOOK)).await;
+        }
+        let of = round_pr(state, msg, &github, &pr);
+        let why = "its next step never came";
+        super::round::finish_incomplete(state, team_id, run_id, &of, &round, why).await;
+        super::webhooks::emit_run(state, team_id, run_id, "completed").await;
+        return Ok(Look::Over);
     }
     // A look that was cut off may not have listed what it found yet.
     let listing = match judged_here {
@@ -8459,11 +8469,12 @@ fn round_pr<'a>(
     }
 }
 
-/// A comment's round ended without a push: when the run owes a round for
+/// A comment is answered and nothing was pushed: when the run owes a round for
 /// planned work (`proof::OWED_FIELD`), it waits for its checks again and the
-/// resume starts that round. Whether it goes on. Work the ended round left on
-/// its branch stays the person's to resume, and the mark is taken up after it:
-/// another round would begin that branch again.
+/// resume starts that round. Whether it goes on. A round that didn't finish
+/// (`round_incomplete`), or left work on its branch, stays the person's to
+/// resume, and the mark is taken up after it: another round would take what it
+/// was asked off the run and begin its branch again.
 pub(crate) async fn goes_on_to_planned_work(
     state: &WorkerState,
     team_id: &str,
@@ -8524,11 +8535,12 @@ pub(crate) async fn goes_on_to_planned_work(
         )
         .condition_expression(format!(
             "#s IN (:completed, :running) AND attribute_exists(#owed) \
-             AND attribute_not_exists(#round) AND {}",
+             AND attribute_not_exists(#round) AND attribute_not_exists(#inc) AND {}",
             common::local_runs::store::NOT_TAKEN
         ))
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#round", run_round::FIELD)
+        .expression_attribute_names("#inc", run_round::INCOMPLETE_FIELD)
         .expression_attribute_names("#owed", super::proof::OWED_FIELD)
         .expression_attribute_values(":ac", attr_s("awaiting_ci"))
         .expression_attribute_values(":completed", attr_s("completed"))

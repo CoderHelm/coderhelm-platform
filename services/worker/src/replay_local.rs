@@ -9417,18 +9417,21 @@ fn a_late_look_leaves_a_comments_round_its_place() {
     });
 }
 
-/// A comment's round that ended with work on its branch leaves the run with
-/// its person. Without any, the run goes on to the planned work it owes.
+/// An answered comment lets the run go on to the planned work it owes. One
+/// whose round didn't finish, or left work on its branch, leaves the run with
+/// its person.
 #[test]
-fn an_ended_comment_goes_on_to_planned_work_unless_it_left_some() {
+fn an_answered_comment_goes_on_to_the_planned_work_it_owes() {
     use crate::passes::{proof, resume::goes_on_to_planned_work};
     use common::run_round::wip_branch;
     deep(|| async {
-        for (owed, left, goes_on) in [
+        for (owed, left, unfinished) in [
+            (true, false, false),
             (true, true, false),
             (true, false, true),
             (false, false, false),
         ] {
+            let goes_on = owed && !left && !unfinished;
             let r = Replay::on_its_pull_request().await;
             let (branch, path) = (r.branch_of_its_pull(), "src/cart/summary.ts");
             let (head, wip) = (at(&r, &branch), wip_branch(&branch));
@@ -9441,6 +9444,12 @@ fn an_ended_comment_goes_on_to_planned_work_unless_it_left_some() {
             }
             let ended = [("status", text("completed"))];
             r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
+            if unfinished {
+                let round = comments_round("", chrono::Utc::now());
+                let inc = common::run_round::Incomplete::of(&round, "its time was over", "");
+                let sets = [("round_incomplete", inc.to_attr())];
+                r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            }
             let mark = owed.then_some(proof::OWED_LISTED);
             proof::save_owed(&r.state, TEAM, &r.run, mark).await;
             let went = goes_on_to_planned_work(&r.state, TEAM, &r.run, 7).await;
@@ -9449,6 +9458,92 @@ fn an_ended_comment_goes_on_to_planned_work_unless_it_left_some() {
             let status = if goes_on { "awaiting_ci" } else { "completed" };
             assert_eq!(row["status"], json!(status), "{row:#}");
             assert_eq!(row["planned_owed"].is_null(), !owed, "{row:#}");
+            assert_eq!(row["round_incomplete"].is_null(), !unfinished, "{row:#}");
+        }
+    });
+}
+
+/// The round of a comment that asks to say it shorter, on `base`.
+fn comments_round(base: &str, at: chrono::DateTime<chrono::Utc>) -> common::run_round::Round {
+    use common::run_round::{Kind, Round};
+    Round::start(Kind::Feedback, 1, base, "Say it shorter.", false, at)
+}
+
+/// A comment's round that ended before it wrote anything, or whose next step
+/// never came: what was asked stays on the run for Resume, and the owed round
+/// for planned work comes once that is answered.
+#[test]
+fn an_unfinished_comment_is_resumed_before_the_owed_round() {
+    use crate::passes::{completeness, proof, round};
+    use common::run_round::wip_branch;
+    deep(|| async {
+        for never_came in [false, true] {
+            let r = Replay::on_its_pull_request().await;
+            let (branch, head) = (r.branch_of_its_pull(), r.git.lock().unwrap().head());
+            let verdict = proof::PlannedVerdict {
+                head: head.clone(),
+                repo: "fernway/shop".into(),
+                left: vec![not_built()],
+            };
+            proof::save_planned(&r.state, TEAM, &r.run, &verdict).await;
+            proof::save_owed(&r.state, TEAM, &r.run, Some(proof::OWED_LISTED)).await;
+            let wip = wip_branch(&branch);
+            {
+                let mut g = r.git.lock().unwrap();
+                g.refs.insert(format!("heads/{wip}"), head.clone());
+                let pull = g.pull.as_mut().unwrap();
+                let list = proof::unfinished_section(&[not_built()]);
+                let section = completeness::Section::Unfinished;
+                pull.body = completeness::with_section(&pull.body, section, list);
+            }
+            let now = chrono::Utc::now();
+            let mut asked = comments_round(&head, now - chrono::Duration::days(1));
+            asked.wip_branch = wip.clone();
+            assert!(round::record(&r.state, TEAM, &r.run, &asked).await);
+            if never_came {
+                r.looks_again().await;
+            } else {
+                let github = r.github();
+                let pr = round::Pr {
+                    state: &r.state,
+                    run: (TEAM, &r.run),
+                    github: &github,
+                    owner: "fernway",
+                    repo: "shop",
+                    branch: &branch,
+                };
+                let why = "its time was over";
+                round::finish_incomplete(&r.state, TEAM, &r.run, &pr, &asked, why).await;
+            }
+            let on = crate::passes::resume::goes_on_to_planned_work(&r.state, TEAM, &r.run, 7);
+            assert!(!on.await, "{}", r.whole_story());
+            let row = r.row();
+            assert_eq!(row["status"], json!("completed"), "{row:#}");
+            assert!(row["round"].is_null(), "{row:#}");
+            assert_eq!(row["planned_owed"], json!("listed"), "{row:#}");
+            let left = &row["round_incomplete"];
+            assert_eq!(left["kind"], json!("feedback"), "{row:#}");
+            assert_eq!(left["feedback"], json!("Say it shorter."), "{row:#}");
+            // Resumed, the comment is answered, and then the owed round begins.
+            let resumed = [("status", text("running"))];
+            r.tables().set_run(TEAM, &r.run, &resumed).await.unwrap();
+            let mut round = comments_round(&head, now);
+            round.wip_branch = wip;
+            assert!(round::record(&r.state, TEAM, &r.run, &round).await);
+            let mut last = comment_on(&r, 2);
+            last.round_attempt = 1;
+            last.checks_only = "It is as short as it can be.".into();
+            crate::passes::feedback::run(&r.state, last).await.unwrap();
+            assert_eq!(
+                r.row()["status"],
+                json!("awaiting_ci"),
+                "{}",
+                r.whole_story()
+            );
+            r.looks_again().await;
+            let row = r.row();
+            assert_eq!(row["round"]["kind"], json!("planned_work"), "{row:#}");
+            assert!(row["planned_owed"].is_null(), "{row:#}");
         }
     });
 }
