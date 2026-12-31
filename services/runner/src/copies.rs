@@ -42,6 +42,10 @@ pub struct Copy {
     /// only by [`crate::kept::let_go`].
     #[serde(default)]
     pub work: Option<Work>,
+    /// What a repository made in it left out of the change; a folder ends in a
+    /// slash. It stays out when that repository's git folder is gone.
+    #[serde(default)]
+    pub left_out: Vec<String>,
 }
 
 /// Whose work a copy has.
@@ -128,6 +132,7 @@ fn read(worktree: &Path) -> Option<Copy> {
         links: Vec::new(),
         folders: Vec::new(),
         work: None,
+        left_out: Vec::new(),
     })
 }
 
@@ -172,6 +177,7 @@ pub fn set_work(worktree: &Path, work: Option<Work>) -> bool {
         links: Vec::new(),
         folders: Vec::new(),
         work: None,
+        left_out: Vec::new(),
     });
     c.work = work;
     let saved = save(&c).is_some();
@@ -179,6 +185,16 @@ pub fn set_work(worktree: &Path, work: Option<Work>) -> bool {
         crate::log::event("copy_not_written_down", &[]);
     }
     saved
+}
+
+/// Writes down what is left out of the copy's change; whether that is so.
+#[must_use]
+pub fn set_left_out(worktree: &Path, left_out: Vec<String>) -> bool {
+    match of(worktree) {
+        Some(c) if c.left_out == left_out => true,
+        Some(c) => save(&Copy { left_out, ..c }).is_some(),
+        None => left_out.is_empty(),
+    }
 }
 
 /// The copies in `root`, or that one itself, that have a round's work in them.

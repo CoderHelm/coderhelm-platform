@@ -518,8 +518,7 @@ pub fn run(
         // A read-only session must change nothing; if it did, undo it and
         // keep no findings from it.
         let head = before.lines().next().unwrap_or("").to_string();
-        let _ = crate::git::out(rc.worktree, &["reset", "--hard", &head]);
-        let _ = crate::git::out(rc.worktree, &["clean", "-fd"]);
+        let _ = crate::git::put_back(rc.worktree, &head);
         return ReviewEnd::Skipped("R-REVIEW-CHANGED-TREE");
     }
     let mut found = findings.lock().unwrap_or_else(|e| e.into_inner()).clone();

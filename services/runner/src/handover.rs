@@ -63,6 +63,9 @@ pub struct Handed {
     /// The person's local files the setup put in the copy: they never leave.
     #[serde(default)]
     pub brought: Vec<String>,
+    /// What a repository the run made in the copy left out of the change.
+    #[serde(default)]
+    pub left_out: Vec<String>,
     /// Claude was opened in the copy.
     #[serde(default)]
     pub opened: bool,
@@ -668,7 +671,10 @@ fn made(
     sessions_kept: bool,
 ) -> Handed {
     let _ = git::commit_all(worktree, &format!("{ticket}: work so far, handed over"));
-    // From here on the person's own git and editor look into the copy.
+    // From here on the person's own git and editor look into the copy. What a
+    // repository made in it leaves out is written down while it still says so.
+    let nested = crate::copies::nested(worktree);
+    let _ = nested.and_then(|n| crate::nested::taken_in(worktree, &n));
     crate::copies::drop_nested(worktree);
     crate::copies::put_back_link(worktree);
     let kept = sessions_kept && session_file(&home::claude_dir(), session_id).is_some();
@@ -693,6 +699,9 @@ fn made(
             .map(|s| s.trim().to_string())
             .unwrap_or_default(),
         brought: crate::project::brought_of(run_id),
+        left_out: crate::copies::of(worktree)
+            .map(|c| c.left_out)
+            .unwrap_or_default(),
         resume: resume_command(worktree, session_id, copied, kept),
         at: chrono::Utc::now().to_rfc3339(),
         from_branch,
@@ -1839,6 +1848,42 @@ pub(crate) mod tests {
             adopt("run_7", "SHOP-6", "larkspur/shop", &left, now);
             assert_eq!(said(), says, "{round} in {now}");
         }
+    }
+
+    /// The person gets the copy without the git folder of a repository the run
+    /// made in it. What that one left out is named, and goes nowhere.
+    #[test]
+    fn what_the_runs_repository_left_out_is_named_for_the_person() {
+        let _h = home::testenv::home("handleftout");
+        home::ensure().unwrap();
+        let (wt, base) = mine("run_7");
+        let app = wt.join("app");
+        crate::copies::tests::repo(&app);
+        std::fs::create_dir_all(app.join(".git/info")).unwrap();
+        std::fs::write(app.join(".git/info/exclude"), "*.private\n").unwrap();
+        for f in [".env", "a.private"] {
+            std::fs::write(app.join(f), "KEY=x\n").unwrap();
+        }
+        let h = keep_made(
+            None,
+            "run_7",
+            "SHOP-6",
+            "larkspur/shop",
+            1,
+            &base,
+            &wt,
+            "",
+            false,
+        );
+        assert!(!app.join(".git").exists());
+        assert_eq!(h.left_out, ["app/.env", "app/a.private"]);
+        std::fs::write(app.join("b.txt"), "b\n").unwrap();
+        let p = post_for(&h, HandedKind::GiveBack, "SHOP-6: my changes").unwrap();
+        let sent = p.commits.iter().flat_map(|c| &c.files);
+        let mut sent: Vec<&str> = sent.map(|f| f.path.as_str()).collect();
+        sent.retain(|f| f.starts_with("app/"));
+        assert_eq!(sent, ["app/a.txt", "app/b.txt"]);
+        assert!(app.join(".env").is_file() && app.join("a.private").is_file());
     }
 
     /// Records nobody can look at: no folder is free, and nothing waits.

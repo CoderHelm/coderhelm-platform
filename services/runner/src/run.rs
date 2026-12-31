@@ -603,7 +603,7 @@ pub(crate) const NOT_SAVED: &str =
 /// How a round ends that sent nothing, though it was finished.
 /// `unsaved`: the work of another of its repositories couldn't be committed.
 pub(crate) fn sent_nothing(worktree: &Path, unsaved: bool) -> &'static str {
-    match unsaved || git::uncommitted(worktree) {
+    match unsaved || git::unsaved(worktree) {
         true => "R-NOT-SAVED",
         false => "R-NO-CHANGES",
     }

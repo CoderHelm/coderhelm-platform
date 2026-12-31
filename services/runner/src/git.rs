@@ -527,6 +527,29 @@ pub fn uncommitted(worktree: &Path) -> bool {
     !out(worktree, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty())
 }
 
+/// The same without what a repository made in the copy leaves out: that is in
+/// no commit by intent.
+pub fn unsaved(worktree: &Path) -> bool {
+    let tracked = || out(worktree, &["status", "--porcelain", "--untracked-files=no"]);
+    !tracked().is_ok_and(|s| s.trim().is_empty())
+        || !crate::nested::only_left_out(worktree).is_ok_and(|only| only)
+}
+
+/// Puts the copy back as it is at `commit`. What is in no commit by intent, or
+/// because nobody can read it, stays.
+pub fn put_back(worktree: &Path, commit: &str) -> Result<(), GitError> {
+    out(worktree, &["reset", "--hard", commit])?;
+    let mut stay = copies::of(worktree).map(|c| c.left_out).unwrap_or_default();
+    stay.extend(unreadable(worktree)?);
+    let stay = stay
+        .iter()
+        .map(|f| format!("--exclude={}", crate::nested::pattern(f)));
+    let mut args = vec!["clean".to_string(), "-fd".to_string()];
+    args.extend(stay);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    out(worktree, &args).map(|_| ())
+}
+
 /// The files git would commit in the copy but can't read.
 pub fn unreadable(worktree: &Path) -> Result<Vec<String>, GitError> {
     let new = ["--modified", "--others", "--exclude-standard"];
@@ -550,20 +573,22 @@ pub(crate) fn locked(root: &Path, all: &str) -> Vec<String> {
 }
 
 /// `git add -A` through `git`. Of the repositories the run put in its copy
-/// ([`copies::nested`]) one it made there goes in as plain files; any other
-/// is left out, and so is a file nobody can read.
+/// one it made there goes in as plain files, each time without what is left out
+/// of it ([`crate::nested::taken_in`]); any other is left out, and so is a file
+/// nobody can read.
 fn add_all(
     worktree: &Path,
     git: &dyn Fn(&[&str]) -> Result<String, GitError>,
 ) -> Result<(), GitError> {
     let nested = copies::nested(worktree)?;
-    let (made, others) = crate::nested::made_and_others(worktree, &nested)?;
+    let (made, others) = crate::nested::taken_in(worktree, &nested)?;
     copies::say_left_out(worktree, &others);
     for n in &nested {
         git(&["update-index", "--force-remove", "--", n])?;
     }
-    let left: Vec<String> = nested
+    let left: Vec<String> = made
         .iter()
+        .chain(&others)
         .map(|n| format!(":(top,exclude,literal){n}"))
         .collect();
     let mut args = vec!["add", "-A", "--", ":(top)"];
@@ -593,6 +618,13 @@ fn add_all(
             git(&["read-tree", &format!("--prefix={n}/"), &tree])?;
         }
         copies::say_taken_in(worktree, n);
+    }
+    // Also what a commit of the run's own put there.
+    let all = git(&["ls-files", "-z"])?;
+    for some in crate::nested::left_out_among(worktree, &all)?.chunks(500) {
+        let mut gone = vec!["update-index", "--force-remove", "--"];
+        gone.extend(some.iter().map(String::as_str));
+        git(&gone)?;
     }
     Ok(())
 }
