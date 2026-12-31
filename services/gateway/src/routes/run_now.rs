@@ -619,7 +619,8 @@ pub(crate) fn cloud_tasks(i: &Item, plan: &str) -> Vec<RunTask> {
 }
 
 /// The tasks of a round on a machine, from its brief and what it reported.
-/// A task it never reported on has no state once the round is over.
+/// A task it never reported on has no state once the round is over. When its
+/// task numbers repeat, only what the plan itself has ticked is known.
 pub(crate) fn local_tasks(
     plan: &[runner_api::run::PlanTask],
     events: &[Event],
@@ -634,6 +635,9 @@ pub(crate) fn local_tasks(
             ..Default::default()
         })
         .collect();
+    if unclear(&all) {
+        return all;
+    }
     let mut on: Option<String> = None;
     for e in events {
         let Summary::PlanTask {
@@ -669,9 +673,16 @@ pub(crate) fn local_tasks(
     all
 }
 
+fn unclear(tasks: &[RunTask]) -> bool {
+    runner_api::run::numbers_repeat(tasks.iter().map(|t| t.id.as_str()))
+}
+
 /// How many tasks are done, once the round reported on any. A round that
 /// reports on none (it can end with the work done) says nothing of them.
 pub(crate) fn reported(tasks: &[RunTask], events: &[Event]) -> Option<u32> {
+    if unclear(tasks) {
+        return None;
+    }
     let any = |e: &Event| matches!(e.summary, Summary::PlanTask { .. });
     let done = tasks.iter().filter(|t| t.state == DONE).count();
     (done > 0 || events.iter().any(any)).then(|| u32::try_from(done).unwrap_or(u32::MAX))
@@ -1323,6 +1334,31 @@ mod tests {
         );
         assert_eq!(reported(&t, &events), Some(1));
         assert_eq!(reported(&local_tasks(&plan, &[], false), &[]), None);
+    }
+
+    /// Two repositories whose tasks both start at 1: a report on number 1
+    /// says nothing of which one it is.
+    #[test]
+    fn a_task_number_that_repeats_gives_no_task_a_state() {
+        let plan: Vec<runner_api::run::PlanTask> = serde_json::from_value(json!([
+            {"id": "t1", "title": "Shop one"}, {"id": "t2", "title": "Shop two", "done": true},
+            {"id": "t1", "title": "Mail one"},
+        ]))
+        .unwrap();
+        let said = |m: u32, id: &str, status: &str| -> Event {
+            serde_json::from_value(json!({"seq": m, "at": format!("2026-12-18T14:{m}:00.000Z"),
+                "kind": "plan_task", "task_id": id, "status": status}))
+            .unwrap()
+        };
+        let events = [
+            said(10, "t1", "started"),
+            said(11, "t1", "done"),
+            said(12, "t2", "started"),
+        ];
+        let t = local_tasks(&plan, &events, true);
+        let told: Vec<_> = t.iter().map(|t| (&*t.state, &*t.started_at)).collect();
+        assert_eq!(told, [("", ""), ("done", ""), ("", "")]);
+        assert_eq!(reported(&t, &events), None);
     }
 
     #[test]

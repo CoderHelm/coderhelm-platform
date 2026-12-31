@@ -48,12 +48,21 @@ pub(crate) fn is_here(row: &Row) -> bool {
 /// done, so nothing is said of it.
 fn counts(e: &Entry) -> (Option<u32>, Option<u32>) {
     let total = u32::try_from(e.plan.len()).unwrap_or(u32::MAX);
+    if unclear(e) {
+        return (None, Some(total));
+    }
     let done = e.plan.iter().filter(|t| over(e, t)).count() as u32;
     let told = done > 0 || !e.moved.is_empty();
     (
         (total > 0 && told).then_some(done),
         (total > 0).then_some(total),
     )
+}
+
+/// Its task numbers repeat: what it reported of one isn't sure to be of the
+/// task it stands beside.
+fn unclear(e: &Entry) -> bool {
+    runner_api::run::numbers_repeat(e.plan.iter().map(|t| t.id.as_str()))
 }
 
 /// The task is done, or the run skipped it.
@@ -302,6 +311,17 @@ fn unanswered(v: &mut Value, at: Option<&String>) {
 
 /// The tasks as this machine knows them, in the plan's order.
 fn tasks(e: &Entry, working: bool) -> Vec<RunTask> {
+    if unclear(e) {
+        // One the plan had ticked is done: the round reported nothing of it.
+        let ticked = |t: &runs::Task| t.done && !e.moved.iter().any(|m| m.id == t.id);
+        let of = |t: &runs::Task| RunTask {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            state: if ticked(t) { DONE } else { "" }.into(),
+            ..Default::default()
+        };
+        return e.plan.iter().map(of).collect();
+    }
     let of = |t: &runs::Task| {
         let m = e.moved.iter().find(|m| m.id == t.id);
         let m = m.cloned().unwrap_or_default();
@@ -595,6 +615,26 @@ mod tests {
         };
         assert_eq!(states(Some(&says("running")))[3], "next");
         assert_eq!(states(None), ["done", "stuck", "", ""]);
+    }
+
+    /// Two repositories whose tasks both start at 1: what the round said of
+    /// a number isn't put on either task.
+    #[test]
+    fn a_task_number_that_repeats_gives_no_task_a_state() {
+        let mut e = coding();
+        e.plan[3].id = "t1".into();
+        e.plan.push(Task {
+            id: "t9".into(),
+            done: true,
+            ..Default::default()
+        });
+        let t = tasks(&e, true);
+        let states: Vec<&str> = t.iter().map(|t| t.state.as_str()).collect();
+        assert_eq!(states, ["", "", "", "", "done"]);
+        assert!(t
+            .iter()
+            .all(|t| t.started_at.is_empty() && t.done_at.is_empty()));
+        assert_eq!(counts(&e), (None, Some(5)));
     }
 
     /// An interrupt that is under way isn't asked for again.
