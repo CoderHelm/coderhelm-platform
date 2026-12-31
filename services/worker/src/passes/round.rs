@@ -563,6 +563,10 @@ pub(crate) async fn carried(
             warn!(wip, error = %e, "Compare refused; reading the WIP branch's commits");
             let head = github.get_ref(owner, repo, pr_branch).await?;
             match github.recent_commits(owner, repo, &wip, 100).await {
+                // A branch that is there has commits.
+                Ok(commits) if commits.is_empty() => {
+                    return Err("the WIP branch's commits couldn't be read".into())
+                }
                 Ok(commits) => stands_on(&commits, &head),
                 Err(e) if crate::clients::github::is_not_found(&*e) => false,
                 Err(e) => return Err(e),
@@ -574,6 +578,24 @@ pub(crate) async fn carried(
     }
     info!(wip, "Going on from the unfinished round's WIP branch");
     Ok(wip)
+}
+
+/// [`carried`], asked again for half a minute: a look put off would pay for
+/// the review before it once more.
+pub(crate) async fn carried_or_asks_again(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    pr_branch: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    for wait in [3, 9, 18] {
+        match carried(github, owner, repo, pr_branch).await {
+            Err(e) => warn!(error = %e, "Whether an earlier fix is left is asked again"),
+            read => return read,
+        }
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+    carried(github, owner, repo, pr_branch).await
 }
 
 /// [`picks_up`] from a branch's commits, newest first: `head` is one of them
@@ -1204,14 +1226,27 @@ async fn round_changes(
         }
     }
     warn!(wip, error = %first, "Compare refused; reading the round's changes from the trees");
-    match (
-        blobs(github, owner, repo, base_sha).await,
-        blobs(github, owner, repo, wip).await,
-    ) {
-        (Ok(before), Ok(after)) => Ok(Some((changed_from_trees(&before, &after), Vec::new()))),
-        (Err(e), _) | (_, Err(e)) => Err(format!(
+    match between_trees(github, owner, repo, base_sha, wip).await {
+        Ok(changes) => Ok(Some((changes, Vec::new()))),
+        Err(e) => Err(format!(
             "its changes couldn't be read ({first}; reading the trees: {e})"
         )),
+    }
+}
+
+/// Every file that isn't the same in two commits.
+async fn between_trees(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    from: &str,
+    to: &str,
+) -> Result<Vec<Changed>, String> {
+    let before = blobs(github, owner, repo, from).await;
+    let after = blobs(github, owner, repo, to).await;
+    match (before, after) {
+        (Ok(before), Ok(after)) => Ok(changed_from_trees(&before, &after)),
+        (Err(e), _) | (_, Err(e)) => Err(e.to_string()),
     }
 }
 
@@ -1296,10 +1331,23 @@ async fn writable_head(pr: &Pr<'_>, ours: &[Changed], base_sha: &str) -> Result<
     // whole files, over whatever stands in them.
     let unread =
         |why: &str| format!("what the pull request changed meanwhile couldn't be read ({why})");
-    let (changes, _) = round_changes(pr, &head, base_sha)
+    // A compare lists what a head added since the two parted: one that went
+    // back, or came from elsewhere, is read from the trees.
+    let status = github
+        .compare_status(owner, repo, base_sha, &head)
         .await
-        .map_err(|why| unread(&why))?
-        .ok_or_else(|| unread("its head isn't there"))?;
+        .unwrap_or_default();
+    let changes = if status == "ahead" {
+        round_changes(pr, &head, base_sha)
+            .await
+            .map(|c| c.map(|(changes, _)| changes))
+    } else {
+        between_trees(github, owner, repo, base_sha, &head)
+            .await
+            .map(Some)
+    }
+    .map_err(|why| unread(&why))?
+    .ok_or_else(|| unread("its head isn't there"))?;
     let theirs: Vec<String> = changes
         .into_iter()
         .flat_map(|c| std::iter::once(c.path).chain(c.previous))

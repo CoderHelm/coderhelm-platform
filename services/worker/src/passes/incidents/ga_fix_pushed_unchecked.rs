@@ -181,7 +181,7 @@ fn a_revert_message_that_adds_tests_back_is_rewritten_and_its_tests_must_go() {
     // Every round lands through the message check.
     let round = include_str!("../round.rs");
     let land = fn_src(round, "pub(crate) async fn land(");
-    assert!(land.find("true_message(").unwrap() < land.find(".batch_write(").unwrap());
+    assert!(land.find("true_message(").unwrap() < land.find(".batch_write_since(").unwrap());
     // And no commit is titled as a revert by the supervisor any more.
     assert!(!include_str!("../resume.rs").contains("\"Revert the change that broke CI"));
 }

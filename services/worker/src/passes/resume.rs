@@ -5146,8 +5146,13 @@ pub async fn run(
             // is settled by it, and only a person-gate reason defers one.
             // First of all what an unfinished round left: a look GitHub
             // didn't answer counts for no finding.
-            let carried = match super::round::carried(&github, &repo_owner, &repo_name, &branch)
-                .await
+            let carried = match super::round::carried_or_asks_again(
+                &github,
+                &repo_owner,
+                &repo_name,
+                &branch,
+            )
+            .await
             {
                 Ok(wip) => wip,
                 Err(e) => {

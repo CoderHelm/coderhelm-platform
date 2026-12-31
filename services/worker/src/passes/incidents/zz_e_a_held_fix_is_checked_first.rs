@@ -784,6 +784,41 @@ fn a_push_while_the_fix_is_written_is_kept() {
     }
 }
 
+/// Somebody took the branch back to an older commit: the files that changed
+/// with it are theirs, and the round's version isn't written over them.
+#[test]
+fn a_branch_taken_back_stays_so() {
+    deep(|| async {
+        let red = Arc::new(AtomicBool::new(false));
+        let mut r = shop_with(false, red.clone()).await;
+        writes_it_once(&r, &red, false);
+        looks(&mut r).await;
+        let (_, round) = ended_held(&r);
+        let (began, wip) = (round.base_sha.clone(), round.wip_branch.clone());
+        let older = {
+            let mut git = r.git.lock().unwrap();
+            let older = commit(&mut git, &began, "Count the lines", &[(CART, THEIRS)]);
+            git.refs.insert(format!("heads/{BRANCH}"), older.clone());
+            older
+        };
+        // The round began on a commit after it.
+        let base = {
+            let mut git = r.git.lock().unwrap();
+            let base = commit(&mut git, &older, "Name the lines", &[(CART, OLD)]);
+            let fix = commit(&mut git, &base, "Fix the test", &[(CART, FIX)]);
+            git.refs.insert(format!("heads/{wip}"), fix);
+            base
+        };
+        let landed = lands(&r, &wip, &base).await;
+        let crate::passes::round::Landed::Refused(why) = &landed else {
+            panic!("{landed:?}");
+        };
+        assert!(why.contains("changed the same files meanwhile"), "{why}");
+        let on = r.git.lock().unwrap().read(BRANCH, CART);
+        assert_eq!(on.as_deref(), Some(THEIRS));
+    });
+}
+
 /// What the pull request changed since the round began, and GitHub refuses to
 /// compare it: that is never "nobody changed anything". Read from the files it
 /// is the clash it is, and while those can't be read either nothing lands.

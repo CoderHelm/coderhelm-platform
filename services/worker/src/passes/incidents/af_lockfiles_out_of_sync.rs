@@ -507,7 +507,7 @@ fn every_fault_inside_a_fix_round_has_a_way_around_and_none_ends_the_run() {
     let land = fn_src(round_src, "pub(crate) async fn land(");
     assert!(land.contains("Ok(None) => return Landed::Nothing"));
     assert_eq!(
-        land.matches(".batch_write(owner, repo, pr.branch, message, &ops)")
+        land.matches(".batch_write_since(owner, repo, pr.branch, message, &ops, &head)")
             .count(),
         2
     );
