@@ -844,7 +844,7 @@ fn code_list(names: &[String]) -> String {
     out
 }
 
-/// Pure: the status comment body: one bold line with the overall state, the
+/// Pure: the status comment body: one bold line with the overall state,
 /// any note, the checklist, then the commit and branch in small print. No
 /// timestamps, so an unchanged state renders byte-identically and the comment
 /// is not rewritten.
