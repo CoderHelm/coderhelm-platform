@@ -78,6 +78,8 @@ fn step_of(system: &str) -> &'static str {
         "repository"
     } else if first("A person approved an implementation plan") {
         "words"
+    } else if first("You check a code change before its pull request opens") {
+        "proof"
     } else {
         "other"
     }
@@ -9016,6 +9018,7 @@ impl Replay {
         let verdict = proof::PlannedVerdict {
             head: head.into(),
             left: vec![not_built()],
+            ..Default::default()
         };
         proof::save_planned(&self.state, TEAM, &self.run, &verdict).await;
         assert!(self.still_lists(), "{}", self.whole_story());
@@ -9107,10 +9110,181 @@ fn listed_planned_work_is_checked_on_the_head_a_round_pushed() {
         r.git.lock().unwrap().shows_no_files = 0;
         r.looks_again().await;
         assert!(!r.still_lists(), "{}", r.whole_story());
-        let kept: Value =
-            serde_json::from_str(r.row()["planned_verdict"].as_str().unwrap()).unwrap();
         let now = r.git.lock().unwrap().head();
-        assert_eq!(kept, json!({"head": now, "left": []}));
+        let verdict = json!({"head": now, "repo": "fernway/shop", "left": []});
+        assert_eq!(r.kept("planned_verdict"), verdict);
+        assert_eq!(r.kept("planned_unjudged"), Value::Null);
+    });
+}
+
+impl Replay {
+    fn kept(&self, field: &str) -> Value {
+        let row = self.row();
+        let kept = row[field].as_str();
+        kept.map_or(Value::Null, |k| serde_json::from_str(k).unwrap())
+    }
+
+    /// How often the judge of a change was asked.
+    fn judged(&self) -> usize {
+        let calls = self.calls.lock().unwrap();
+        calls.iter().filter(|c| c.step == "proof").count()
+    }
+
+    fn branch_of_its_pull(&self) -> String {
+        let g = self.git.lock().unwrap();
+        g.pull.as_ref().unwrap().branch.clone()
+    }
+
+    fn description(&self) -> String {
+        self.git.lock().unwrap().pull.as_ref().unwrap().body.clone()
+    }
+
+    /// The check of the change, with no fix round left; what it finds goes on
+    /// the pull request.
+    async fn proves(&self) -> Vec<crate::passes::proof::Finding> {
+        use crate::passes::{pr, proof, run_guard};
+        let (github, msg) = (self.github(), self.ticket(None));
+        let branch = self.branch_of_its_pull();
+        let provider = crate::agent::provider::ModelProvider::load_for_team(
+            &self.state.dynamo,
+            &self.state.config.settings_table_name,
+            TEAM,
+        );
+        let provider = provider.await.unwrap();
+        let plan = crate::passes::run_plan_files(&self.state, &msg).await;
+        let plan = plan.expect("the run's plan");
+        let ledger = run_guard::LedgerCell::new("fernway/shop", Default::default());
+        ledger.update(|l| l.proof.rounds = proof::MAX_FIX_ROUNDS);
+        let files = crate::passes::FileCache::default();
+        let work = proof::Work {
+            state: &self.state,
+            msg: &msg,
+            github: &github,
+            plan: &plan,
+            branch: &branch,
+            rules: &[],
+            repo_instructions: "",
+            provider: &provider,
+            file_cache: &files,
+            run_id: &self.run,
+            deadline: None,
+            generated: &[],
+            ledger: &ledger,
+        };
+        let (mut evidence, mut usage) = Default::default();
+        let found = proof::prove(&work, &mut evidence, &mut usage, || true).await;
+        let body = self.description();
+        pr::put_open_items(&github, "fernway", "shop", 1, &body, &found).await;
+        found
+    }
+}
+
+/// A gap was found, a round pushed for it, and GitHub doesn't show the new
+/// head yet: the gap stays listed until the new head is judged.
+#[test]
+fn a_known_gap_stays_listed_while_the_new_head_isnt_shown() {
+    use crate::passes::proof;
+    deep(|| async {
+        let r = Replay::on_its_pull_request().await;
+        let head = r.git.lock().unwrap().head();
+        let verdict = proof::PlannedVerdict {
+            head,
+            repo: "fernway/shop".into(),
+            left: vec![not_built()],
+        };
+        proof::save_planned(&r.state, TEAM, &r.run, &verdict).await;
+        let more = format!("{NOTED}export const NO_NOTE = \"\";\n");
+        r.the_cloud_lands(&r.branch_of_its_pull(), &more).await;
+        {
+            let mut g = r.git.lock().unwrap();
+            g.shows_no_files = u32::MAX;
+            g.pull.as_mut().unwrap().draft = true;
+        }
+        assert_eq!(r.proves().await, [not_built()]);
+        assert!(r.still_lists(), "{}", r.description());
+        let kept = serde_json::to_value(&verdict).unwrap();
+        assert_eq!(r.kept("planned_verdict"), kept);
+        r.looks_again().await;
+        assert!(r.still_lists(), "{}", r.description());
+        let draft = || r.git.lock().unwrap().pull.as_ref().unwrap().draft;
+        assert!(draft(), "{}", r.whole_story());
+        r.git.lock().unwrap().shows_no_files = 0;
+        r.looks_again().await;
+        assert!(!r.still_lists(), "{}", r.description());
+    });
+}
+
+/// No check could judge the change before its pull request opened: it is
+/// judged there, twice at most, and says so when neither could.
+#[test]
+fn a_change_never_judged_is_judged_on_its_pull_request() {
+    deep(|| async {
+        for shown in [true, false] {
+            let r = Replay::on_its_pull_request().await;
+            {
+                let mut g = r.git.lock().unwrap();
+                g.shows_no_files = u32::MAX;
+                g.pull.as_mut().unwrap().draft = true;
+            }
+            assert!(r.proves().await.is_empty());
+            let head = r.git.lock().unwrap().head();
+            let tries = |n: u32| json!({"head": head, "tries": n});
+            assert_eq!(r.kept("planned_unjudged"), tries(0));
+            r.looks_again().await;
+            assert_eq!(r.kept("planned_unjudged"), tries(1));
+            let g = |r: &Replay| r.git.lock().unwrap().pull.as_ref().unwrap().draft;
+            assert!(g(&r), "offered before the last look: {}", r.whole_story());
+            assert!(!r.description().contains("Not checked"));
+            if shown {
+                r.git.lock().unwrap().shows_no_files = 0;
+            }
+            let from = r.judged();
+            r.looks_again().await;
+            assert_eq!(r.judged(), from + usize::from(shown));
+            assert_eq!(r.description().contains("**Not checked:**"), !shown);
+            if shown {
+                assert_eq!(r.kept("planned_unjudged"), Value::Null);
+                assert_eq!(r.kept("planned_verdict")["head"], json!(head));
+            } else {
+                assert_eq!(r.kept("planned_unjudged"), tries(2));
+            }
+        }
+    });
+}
+
+/// A judge that gives no answer isn't asked about a head for ever.
+#[test]
+fn a_judge_without_an_answer_is_asked_twice_about_a_head() {
+    deep(|| async {
+        let r = Replay::on_its_pull_request().await;
+        let head = r.git.lock().unwrap().head();
+        let branch = r.branch_of_its_pull();
+        let more = format!("// {UNREAD}\nexport const NO_NOTE = \"\";\n");
+        r.the_cloud_lands(&branch, &more).await;
+        r.lists_planned_work(&head).await;
+        let from = r.judged();
+        for asked in [1, 2, 2] {
+            r.looks_again().await;
+            assert_eq!(r.judged(), from + asked, "{}", r.whole_story());
+            assert!(r.still_lists(), "{}", r.description());
+        }
+    });
+}
+
+/// A pull request that is over isn't looked at again.
+#[test]
+fn a_merged_pull_requests_list_is_left_alone() {
+    deep(|| async {
+        let r = Replay::on_its_pull_request().await;
+        let head = r.git.lock().unwrap().head();
+        let more = "export const NO_NOTE = \"\";\n";
+        r.the_cloud_lands(&r.branch_of_its_pull(), more).await;
+        r.lists_planned_work(&head).await;
+        r.git.lock().unwrap().pull.as_mut().unwrap().merged = true;
+        let from = r.judged();
+        r.looks_again().await;
+        assert_eq!(r.judged(), from, "{}", r.whole_story());
+        assert!(r.still_lists(), "{}", r.description());
     });
 }
 

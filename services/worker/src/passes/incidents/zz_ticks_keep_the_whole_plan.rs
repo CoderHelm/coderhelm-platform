@@ -492,6 +492,9 @@ fn a_kept_branch_counts_what_it_does_itself() {
             }
         };
         assert_eq!(does("next", branch.clone()).await, Some(vec![SPEC.into()]));
+        r.git.lock().unwrap().shows_no_files = u32::MAX;
+        assert_eq!(does("next", branch.clone()).await, None, "not shown yet");
+        r.git.lock().unwrap().shows_no_files = 0;
         assert_eq!(does("next", "gone".into()).await, Some(vec![]));
         assert_eq!(does("", branch).await, None, "its own work");
     });

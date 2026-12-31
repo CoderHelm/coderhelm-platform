@@ -519,7 +519,7 @@ impl Finding {
             "ci_pending" => Settler::Ci,
             "manual_check" => Settler::Person,
             "end_to_end" | "optional_task" | "check_blocked" | "rule_failing"
-            | JUDGE_ASSUMPTION => Settler::Owner,
+            | JUDGE_ASSUMPTION | NOT_JUDGED => Settler::Owner,
             _ => Settler::Proof,
         }
     }
@@ -553,6 +553,7 @@ impl Finding {
             "security" => "Security issue not fixed yet",
             "security_unchecked" => "Security check did not run",
             "optional_task" => "Optional task left out",
+            NOT_JUDGED => NOT_JUDGED_LABEL,
             other => other,
         }
     }
@@ -965,8 +966,44 @@ pub const PLANNED_FIELD: &str = "planned_verdict";
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, Deserialize)]
 pub struct PlannedVerdict {
     pub head: String,
+    /// The repository the head is in, `owner/name` (empty in older records).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
     /// The `planned_work` findings left (empty: none left).
     pub left: Vec<Finding>,
+}
+
+/// The run record attribute for a head no check could judge yet. A verdict
+/// takes it away.
+pub const UNJUDGED_FIELD: &str = "planned_unjudged";
+
+/// How often a head is judged again once its pull request is open.
+pub const MAX_LOOKS: u32 = 2;
+
+/// A head that isn't judged yet, and how often it was tried on its open pull
+/// request.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, Deserialize)]
+pub struct Unjudged {
+    pub head: String,
+    #[serde(default)]
+    pub tries: u32,
+}
+
+pub async fn save_unjudged(state: &WorkerState, team_id: &str, run_id: &str, u: &Unjudged) {
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", super::attr_s(team_id))
+        .key("run_id", super::attr_s(run_id))
+        .update_expression("SET #u = :u")
+        .expression_attribute_names("#u", UNJUDGED_FIELD)
+        .expression_attribute_values(
+            ":u",
+            super::attr_s(&serde_json::to_string(u).unwrap_or_default()),
+        )
+        .send()
+        .await;
 }
 
 /// The planned work left on `head`, when a check already judged it there.
@@ -1012,8 +1049,9 @@ pub async fn save_planned(state: &WorkerState, team_id: &str, run_id: &str, v: &
         .table_name(&state.config.runs_table_name)
         .key("team_id", super::attr_s(team_id))
         .key("run_id", super::attr_s(run_id))
-        .update_expression("SET #p = :v")
+        .update_expression("SET #p = :v REMOVE #u")
         .expression_attribute_names("#p", PLANNED_FIELD)
+        .expression_attribute_names("#u", UNJUDGED_FIELD)
         .expression_attribute_values(
             ":v",
             super::attr_s(&serde_json::to_string(v).unwrap_or_default()),
@@ -1025,21 +1063,44 @@ pub async fn save_planned(state: &WorkerState, team_id: &str, run_id: &str, v: &
 /// The proof check's findings against the one planned verdict on `head`:
 /// a verdict already there replaces the check's own planned work; none, and
 /// the check's planned work becomes the verdict, when the judge gave one
-/// (`judged`).
+/// (`judged`). When it gave none, the planned work last known in this
+/// repository (the verdict on an earlier head, else `known`) is still not
+/// done, and the verdict stays as it is.
+#[allow(clippy::too_many_arguments)]
 pub async fn settle_planned(
     state: &WorkerState,
     team_id: &str,
     run_id: &str,
+    repo: &str,
     head: &str,
     judged: bool,
+    known: Vec<Finding>,
     findings: Option<Vec<Finding>>,
 ) -> Option<Vec<Finding>> {
-    let findings = findings?;
     let stored = load_planned(state, team_id, run_id).await;
     if let Some(left) = planned_on(stored.as_ref(), head) {
-        return Some(with_planned(findings, left));
+        if findings.is_none() && left.is_empty() {
+            return None;
+        }
+        return Some(with_planned(findings.unwrap_or_default(), left));
     }
-    if judged && !head.is_empty() {
+    if !judged {
+        let unjudged = Unjudged {
+            head: head.to_string(),
+            tries: 0,
+        };
+        save_unjudged(state, team_id, run_id, &unjudged).await;
+        let left = match stored {
+            Some(v) if v.repo.is_empty() || v.repo == repo => v.left,
+            _ => known,
+        };
+        if left.is_empty() {
+            return findings;
+        }
+        return Some(with_planned(findings.unwrap_or_default(), &left));
+    }
+    let findings = findings?;
+    if !head.is_empty() {
         let left: Vec<Finding> = planned_work(&findings).into_iter().cloned().collect();
         save_planned(
             state,
@@ -1047,6 +1108,7 @@ pub async fn settle_planned(
             run_id,
             &PlannedVerdict {
                 head: head.to_string(),
+                repo: repo.to_string(),
                 left,
             },
         )
@@ -1536,6 +1598,49 @@ fn is_security(f: &Finding) -> bool {
 /// The point of an Open item the stop judge proceeded on
 /// (`passes::stop_judge::assumptions`): a person corrects it if it's wrong.
 pub const JUDGE_ASSUMPTION: &str = "judge_assumption";
+
+/// The point of the Open item for a change no check could judge.
+const NOT_JUDGED: &str = "not_judged";
+const NOT_JUDGED_LABEL: &str = "Not checked";
+
+/// The Open item for a change no check could judge. It doesn't hold the
+/// draft.
+pub fn not_judged() -> Finding {
+    Finding {
+        point: NOT_JUDGED.to_string(),
+        detail: "CoderHelm couldn't compare this change with its plan, so planned work may be \
+                 missing."
+            .to_string(),
+        settle: "A person reads the change against the plan.".to_string(),
+        ..Default::default()
+    }
+}
+
+/// The description with the [`not_judged`] item under Open items (`on`), or
+/// without it.
+pub fn with_not_judged(body: &str, on: bool) -> String {
+    let mark = format!("- **{NOT_JUDGED_LABEL}:**");
+    if !on && !body.contains(&mark) {
+        return body.to_string();
+    }
+    let (mut owned, rest) = super::completeness::take_owned(body);
+    let mut lines: Vec<String> = owned
+        .open_items
+        .lines()
+        .filter(|l| !l.contains(&mark))
+        .map(str::to_string)
+        .collect();
+    if on {
+        let end = lines
+            .iter()
+            .position(|l| l.contains(UNVERIFIED_END))
+            .unwrap_or(lines.len());
+        lines.insert(end, not_judged().line());
+    }
+    // `assemble` writes the section's heading and marks around its items.
+    owned.set(super::completeness::Section::OpenItems, lines.join("\n"));
+    super::completeness::assemble(&rest, &owned)
+}
 
 pub fn blocked_item(check: &str, why: &str) -> Finding {
     Finding {
@@ -2172,9 +2277,23 @@ pub async fn prove(
             );
             // One verdict on planned work per head (`planned_verdict`): what
             // the planned-work round's check already said on this head
-            // stands; otherwise this check's own is kept for it.
-            let findings =
-                settle_planned(w.state, &w.msg.team_id, w.run_id, &head, answered, findings).await;
+            // stands; otherwise this check's own is kept for it. Planned
+            // work known from an earlier head stays until a check says more.
+            let known = w.ledger.update(|l| {
+                let last = l.proof_findings.as_deref().unwrap_or_default();
+                planned_work(last).into_iter().cloned().collect()
+            });
+            let findings = settle_planned(
+                w.state,
+                &w.msg.team_id,
+                w.run_id,
+                &format!("{}/{}", w.msg.repo_owner, w.msg.repo_name),
+                &head,
+                answered,
+                known,
+                findings,
+            )
+            .await;
             super::write_pass_trace(
                 w.state,
                 &w.msg.team_id,
@@ -2202,6 +2321,7 @@ pub async fn prove(
                     l.proof.answered();
                 }
                 l.proof_findings = findings.clone();
+                l.proof_unjudged = !answered;
             });
             w.save_ledger().await;
             if !answered {
@@ -2402,6 +2522,22 @@ mod tests {
             "GET /v1/orders/7/lines",
             "0 items",
         )
+    }
+
+    #[test]
+    fn a_change_nobody_could_judge_says_so_once_and_holds_nothing() {
+        let body = "## Summary\n\nShows the note.\n";
+        let open = "- The export was not run.";
+        let with = format!("{body}\n{UNVERIFIED_START}\n## Open items\n{open}\n{UNVERIFIED_END}\n");
+        for body in [body, &with] {
+            let said = with_not_judged(&with_not_judged(body, true), true);
+            assert_eq!(said.matches("**Not checked:**").count(), 1, "{said}");
+            assert_eq!(said.contains(open), body.contains(open), "{said}");
+            assert!(!holds_blocked(&said) && !holds_unfinished(&said));
+            let gone = with_not_judged(&said, false);
+            assert!(!gone.contains("Not checked"), "{gone}");
+            assert_eq!(gone.contains("## Open items"), body.contains(open));
+        }
     }
 
     #[test]

@@ -2156,11 +2156,18 @@ pub async fn run(
         mark_events_processed(state, &msg.run_id, &stale_events).await;
     }
     // Whatever moved the head (a fix round here or on a machine, a person):
-    // planned work the pull request still lists is judged on it. A failed
-    // check's fix comes first, and moves it again.
+    // planned work the pull request still lists is judged on it, and so is a
+    // change no check could judge yet. A failed check's fix comes first, and
+    // moves it again.
     if let Some(head) = branch_head.as_deref() {
         if !events.iter().any(|e| e.event_type == "ci_failed") {
-            Box::pin(recheck_listed_work(state, &msg, &run_record, head)).await;
+            let look = Box::pin(recheck_listed_work(state, &msg, &run_record, head)).await;
+            // The pull request isn't offered before the last look. What a
+            // person asked meanwhile doesn't wait for it.
+            if look == Look::Again && events.iter().all(|e| e.event_type == "ci_passed") {
+                send_delayed_resume(state, &msg, 120).await;
+                return Ok(());
+            }
         }
     }
     // The ticket's outside steps CoderHelm runs (a deploy, the end-to-end
@@ -8111,24 +8118,37 @@ async fn recheck_planned_work(
             state,
             &msg.team_id,
             &msg.run_id,
-            &super::proof::PlannedVerdict { head, left },
+            &super::proof::PlannedVerdict {
+                head,
+                repo: format!("{}/{}", pr.owner, pr.repo),
+                left,
+            },
         )
         .await;
     }
     Some(found)
 }
 
-/// The pull request lists planned work that was judged on an earlier head:
-/// the branch is judged as it is now, and the list says what is still not
-/// done, or goes. A branch that can't be judged now keeps its list, and the
-/// next resume looks again.
+/// What follows a look at a pull request's planned work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Done,
+    /// The change was never judged, and one more look is left.
+    Again,
+}
+
+/// The pull request lists planned work that was judged on an earlier head, or
+/// no check could judge the change yet: the branch is judged as it is now,
+/// and the list says what is still not done, or goes. A head is looked at
+/// [`super::proof::MAX_LOOKS`] times. When none could judge it, a list stays,
+/// and a change without one says under Open items that it wasn't checked.
 async fn recheck_listed_work(
     state: &WorkerState,
     msg: &ResumeMessage,
     run_record: &std::collections::HashMap<String, AttributeValue>,
     head: &str,
-) {
-    use super::proof::{self, PlannedVerdict};
+) -> Look {
+    use super::proof::{self, PlannedVerdict, Unjudged};
     let text = |k: &str| {
         run_record
             .get(k)
@@ -8143,14 +8163,29 @@ async fn recheck_listed_work(
             .and_then(|n| n.parse::<u64>().ok())
             .unwrap_or(0)
     };
-    let before = serde_json::from_str::<PlannedVerdict>(&text(proof::PLANNED_FIELD)).ok();
-    let Some(before) = before.filter(|v| !v.left.is_empty() && !head.is_empty() && v.head != head)
-    else {
-        return;
+    let before = serde_json::from_str::<PlannedVerdict>(&text(proof::PLANNED_FIELD));
+    let before = before.unwrap_or_default();
+    let unjudged = serde_json::from_str::<Unjudged>(&text(proof::UNJUDGED_FIELD)).ok();
+    let listed = !before.left.is_empty();
+    if head.is_empty() || before.head == head || (!listed && unjudged.is_none()) {
+        return Look::Done;
+    }
+    let tries = unjudged.filter(|u| u.head == head).map_or(0, |u| u.tries);
+    if tries >= proof::MAX_LOOKS {
+        return Look::Done;
+    }
+    let tried = Unjudged {
+        head: head.to_string(),
+        tries: tries + 1,
+    };
+    let again = if !listed && tried.tries < proof::MAX_LOOKS {
+        Look::Again
+    } else {
+        Look::Done
     };
     let (repo_full, branch, url) = (text("repo"), text("branch"), text("pr_url"));
     let Some((owner, repo)) = repo_full.split_once('/') else {
-        return;
+        return Look::Done;
     };
     let pr = PrRef {
         owner,
@@ -8160,7 +8195,18 @@ async fn recheck_listed_work(
         url: &url,
     };
     if branch.is_empty() || pr.number == 0 {
-        return;
+        return Look::Done;
+    }
+    let Ok(github) = GitHubClient::new(
+        &state.secrets.github_app_id,
+        &state.secrets.github_private_key,
+        msg.installation_id,
+        &state.http,
+    ) else {
+        return Look::Done;
+    };
+    if open_body(&github, &pr, listed).await.is_none() {
+        return Look::Done;
     }
     let base_branch = Some(text("base_branch")).filter(|b| !b.is_empty());
     let target = FixTarget {
@@ -8171,61 +8217,94 @@ async fn recheck_listed_work(
         title: &text("title"),
         issue_number: num("issue_number"),
     };
-    let mut ctx = match fix_context(state, msg, run_record, &target).await {
-        Ok(c) => c,
+    // Counted before the look: one that is cut off counts too. A verdict
+    // takes the count away.
+    proof::save_unjudged(state, &msg.team_id, &msg.run_id, &tried).await;
+    let found = match fix_context(state, msg, run_record, &target).await {
+        Ok(mut ctx) => {
+            let found = recheck_planned_work(state, msg, &mut ctx, &pr).await;
+            record_usage(state, &msg.team_id, &msg.run_id, &ctx.usage).await;
+            found
+        }
         Err(e) => {
             warn!(run_id = msg.run_id, error = %e, "Planned work isn't checked on the new head yet");
-            return;
+            None
         }
-    };
-    if listing_body(&ctx.github, &pr).await.is_none() {
-        return;
-    }
-    let found = recheck_planned_work(state, msg, &mut ctx, &pr).await;
-    record_usage(state, &msg.team_id, &msg.run_id, &ctx.usage).await;
-    let Some(found) = found else {
-        return;
     };
     // Read again: somebody may have edited it while the branch was judged.
-    let Some(body) = listing_body(&ctx.github, &pr).await else {
-        proof::save_planned(state, &msg.team_id, &msg.run_id, &before).await;
-        return;
-    };
-    let updated = super::completeness::with_section(
-        &body,
-        super::completeness::Section::Unfinished,
-        proof::unfinished_section(&found),
-    );
-    if updated != body {
-        let gh = &ctx.github;
-        let saved = crate::passes::description::save(gh, owner, repo, pr.number, &updated).await;
-        if let Err(e) = saved {
-            warn!(run_id = msg.run_id, error = %e, "Could not update the PR's Not finished section");
-            // The list is still the earlier head's: the next resume mends it.
-            proof::save_planned(state, &msg.team_id, &msg.run_id, &before).await;
-            return;
+    let body = open_body(&github, &pr, listed).await;
+    let Some(found) = found else {
+        if listed || again == Look::Again {
+            return again;
         }
+        let note = "The change couldn't be compared with its plan: the pull request says so under \
+                    Open items";
+        super::add_progress_note(state, &msg.team_id, &msg.run_id, note).await;
+        if let Some(body) = body {
+            let updated = proof::with_not_judged(&body, true);
+            if let Err(e) =
+                crate::passes::description::save(&github, owner, repo, pr.number, &updated).await
+            {
+                warn!(run_id = msg.run_id, error = %e, "Could not say on the PR that it wasn't checked");
+            }
+        }
+        return Look::Done;
+    };
+    let saved = match body {
+        None => false,
+        Some(body) => {
+            let updated = super::completeness::with_section(
+                &body,
+                super::completeness::Section::Unfinished,
+                proof::unfinished_section(&found),
+            );
+            let updated = proof::with_not_judged(&updated, false);
+            let kept = if updated == body {
+                Ok(())
+            } else {
+                crate::passes::description::save(&github, owner, repo, pr.number, &updated).await
+            };
+            if let Err(e) = &kept {
+                warn!(run_id = msg.run_id, error = %e, "Could not update the PR's Not finished section");
+            }
+            kept.is_ok()
+        }
+    };
+    if !saved {
+        // The description is still the earlier head's: the next look mends it.
+        proof::save_planned(state, &msg.team_id, &msg.run_id, &before).await;
+        proof::save_unjudged(state, &msg.team_id, &msg.run_id, &tried).await;
+        return again;
     }
-    let left = proof::planned_work(&found).len();
-    let note = match left {
-        0 => "The planned work the pull request listed is done on its new commits".to_string(),
-        n => format!("{n} planned task(s) are still not done on the pull request's new commits"),
+    let note = match (proof::planned_work(&found).len(), listed) {
+        (0, true) => {
+            "The planned work the pull request listed is done on its new commits".to_string()
+        }
+        (0, false) => "The change is checked now: no planned work is left".to_string(),
+        (n, _) => {
+            format!("{n} planned task(s) are still not done on the pull request's new commits")
+        }
     };
     super::add_progress_note(state, &msg.team_id, &msg.run_id, &note).await;
+    Look::Done
 }
 
-/// The pull request's description, when it can be read and lists planned
-/// work not done.
-async fn listing_body(github: &GitHubClient, pr: &PrRef<'_>) -> Option<String> {
+/// The description of a pull request that is open and can be read; with
+/// `listing`, only one that lists planned work not done.
+async fn open_body(github: &GitHubClient, pr: &PrRef<'_>, listing: bool) -> Option<String> {
     let read = github.get_pull_request(pr.owner, pr.repo, pr.number).await;
-    let body = match read {
-        Ok(p) => p["body"].as_str().unwrap_or("").to_string(),
+    let read = match read {
+        Ok(p) => p,
         Err(e) => {
             warn!(pr = pr.number, error = %e, "Could not read the PR's planned work not done");
             return None;
         }
     };
-    (!super::finish_planned::listed(&body).is_empty()).then_some(body)
+    if read["state"].as_str() != Some("open") {
+        return None;
+    }
+    let body = read["body"].as_str().unwrap_or("").to_string();
+    (!listing || !super::finish_planned::listed(&body).is_empty()).then_some(body)
 }
 
 /// The files CoderHelm's own review settled as a whole (it asked for less

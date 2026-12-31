@@ -1693,7 +1693,7 @@ pub mod plan_sync;
 mod plan_whole;
 /// Plugin runs, publishing, source sync and results.
 pub mod plugins;
-mod pr;
+pub(crate) mod pr;
 pub mod pr_care;
 pub(crate) mod pr_holder;
 pub mod pr_notify;
@@ -10457,7 +10457,8 @@ async fn repo_tasks_done(
 /// What `branch` does of a repository's tasks when this run starts on it:
 /// nothing on a branch that starts over, and what its commits show on one
 /// kept for its open pull request. `None` for a branch the run works on
-/// already, whose ticks are its own, or when GitHub couldn't say.
+/// already, whose ticks are its own, or when GitHub couldn't say or shows
+/// nothing done on a kept one.
 pub(crate) async fn first_start_does(
     state: &WorkerState,
     team_id: &str,
@@ -10477,7 +10478,11 @@ pub(crate) async fn first_start_does(
         Ok(None) => Some(Default::default()),
         Ok(Some(_)) => {
             let base = github.get_default_branch(owner, repo).await.ok()?;
-            repo_tasks_done(github, owner, repo, &base, branch, &rt.tasks).await
+            // A branch that shows nothing done may not be shown yet: it
+            // unticks nothing.
+            repo_tasks_done(github, owner, repo, &base, branch, &rt.tasks)
+                .await
+                .filter(|c| !c.done.is_empty())
         }
         Err(e) => {
             warn!(run_id, owner, repo, branch, error = %e, "Couldn't tell whether the branch starts over");
@@ -11765,7 +11770,12 @@ async fn run_repo_pipeline(
                 (*s, rec)
             }
         };
-        let (gaps, settled) = (s.open.clone(), settle::settled_section(&s, &rec));
+        let (mut gaps, settled) = (s.open.clone(), settle::settled_section(&s, &rec));
+        // Nothing looks at this repository's change again, so its pull
+        // request says that it wasn't judged.
+        if unfinished.is_empty() && ledger.update(|l| l.proof_unjudged) {
+            gaps.push(proof::not_judged());
+        }
         let items_head = work.head().await;
         pr::apply_checks(
             state,
