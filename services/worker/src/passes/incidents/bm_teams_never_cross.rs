@@ -243,7 +243,7 @@ fn a_message_pairing_one_team_with_another_teams_installation_is_refused() {
     });
     let (ids, teams) = claims(&forged);
     let team = single_team(&teams).unwrap();
-    assert!(matches!(decide(&ids, team, Some(7)), Verdict::Refuse(_)));
+    assert!(matches!(decide(&ids, team, &[7]), Verdict::Refuse(_)));
     // A message that names both teams never runs.
     let mixed = serde_json::json!({"team_id": TEAM_A, "action": {"team_id": TEAM_B}});
     assert!(single_team(&claims(&mixed).1).is_err());

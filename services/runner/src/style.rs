@@ -291,6 +291,17 @@ impl Line {
         self
     }
 
+    /// A text being typed on `w` columns, with its cursor; an end that is
+    /// cut says so.
+    pub fn typed(self, f: &crate::field::Field, w: usize, p: &Paint) -> Line {
+        let (left, (before, on, after), right) = f.row(w.max(2));
+        self.dim(if left { p.sym("…", "<") } else { "" })
+            .text(before)
+            .cursor(&on)
+            .text(after)
+            .dim(if right { p.sym("…", ">") } else { "" })
+    }
+
     /// A cursor on `t`.
     pub fn cursor(mut self, t: &str) -> Line {
         self.segs.push(Seg {

@@ -570,20 +570,21 @@ pub fn first_run_line(t: &Tool, mac: bool) -> &'static str {
 
 /// Opens a page in the person's browser (signed-in pages only: the
 /// server's links).
-pub fn open(link: &str) {
+pub fn open(link: &str) -> bool {
     if !(link.starts_with("https://") || link.starts_with("http://")) {
-        return;
+        return false;
     }
     let bin = if cfg!(target_os = "macos") {
         "/usr/bin/open"
     } else {
         "xdg-open"
     };
-    let _ = Command::new(bin)
+    Command::new(bin)
         .arg(link)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Puts `text` on the clipboard; false when nothing here can. Over SSH the

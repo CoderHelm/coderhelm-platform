@@ -27,6 +27,26 @@ pub(crate) const FILES: &[(&str, &str)] = &[
 
 type Files = BTreeMap<String, (String, String)>;
 
+/// What a folder holds, as GitHub lists it.
+fn in_folder(files: &Files, folder: &str) -> Vec<Value> {
+    let folder = folder.trim_matches('/');
+    let start = if folder.is_empty() {
+        String::new()
+    } else {
+        format!("{folder}/")
+    };
+    let mut out: BTreeMap<&str, &str> = BTreeMap::new();
+    for rest in files.keys().filter_map(|p| p.strip_prefix(&start)) {
+        match rest.split_once('/') {
+            Some((dir, _)) => out.insert(dir, "dir"),
+            None => out.insert(rest, "file"),
+        };
+    }
+    out.iter()
+        .map(|(name, kind)| json!({"name": name, "path": format!("{start}{name}"), "type": kind}))
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 struct Commit {
     tree: String,
@@ -817,7 +837,11 @@ impl Git {
                     .unwrap_or("main");
                 let file = urlencoding::decode(&file.join("/")).ok()?.to_string();
                 let Some((_, sha)) = self.files(at).and_then(|f| f.get(&file)) else {
-                    return Some(missing());
+                    let listed = self.files(at).map(|f| in_folder(f, &file));
+                    return Some(match listed.filter(|l| !l.is_empty()) {
+                        Some(l) => (200, Value::Array(l)),
+                        None => missing(),
+                    });
                 };
                 let b = &self.blobs[sha];
                 Some((

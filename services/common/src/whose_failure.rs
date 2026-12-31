@@ -33,6 +33,12 @@ const MAX_SEEN: usize = 16;
 /// many lines name one, whether or not they all fit.
 pub const COUNT_MARK: &str = "failing tests named:";
 
+/// How CoderHelm reads a repository's checks: which command it makes of
+/// CI's, and what it does around it. A result kept from an earlier reading
+/// says nothing about the code now, so the check runs again. Raise it when a
+/// kept result may be wrong for the same command on the same code.
+pub const READING: u32 = 2;
+
 /// What one check step came to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRun {
@@ -170,6 +176,9 @@ pub struct At {
     /// Run on the code as it was before a fix, to compare.
     #[serde(default)]
     pub before: bool,
+    /// The [`READING`] it ran under.
+    #[serde(default)]
+    pub reading: u32,
     #[serde(flatten)]
     pub run: StepRun,
 }
@@ -180,8 +189,11 @@ pub struct At {
 pub struct Seen(pub Vec<At>);
 
 impl Seen {
+    /// The results kept, without those of an earlier [`READING`].
     pub fn from_json(s: &str) -> Self {
-        serde_json::from_str(s).unwrap_or_default()
+        let mut seen: Seen = serde_json::from_str(s).unwrap_or_default();
+        seen.0.retain(|a| a.reading == READING);
+        seen
     }
 
     pub fn to_json(&self) -> String {
@@ -203,6 +215,7 @@ impl Seen {
             self.0.push(At {
                 tree: tree.to_string(),
                 before,
+                reading: READING,
                 run: run.clone(),
             });
         }
@@ -412,6 +425,24 @@ mod tests {
         }
         assert_eq!(seen.0.len(), MAX_SEEN);
         assert_eq!(Seen::from_json(&seen.to_json()), seen);
+    }
+
+    /// A result kept before CoderHelm read checks as it does now compares
+    /// with nothing.
+    #[test]
+    fn a_result_from_an_earlier_reading_is_not_kept() {
+        let mut seen = Seen::default();
+        seen.record("t1", true, &[red(&["a first failure"])]);
+        let text = seen.to_json();
+        assert!(Seen::from_json(&text).on("t1", CMD).is_some());
+        let now = format!("\"reading\":{READING}");
+        assert!(text.contains(&now), "{text}");
+        for old in [
+            text.replace(&format!("{now},"), ""),
+            text.replace(&now, "\"reading\":1"),
+        ] {
+            assert!(Seen::from_json(&old).0.is_empty(), "{old}");
+        }
     }
 
     #[test]
