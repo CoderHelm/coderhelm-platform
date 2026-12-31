@@ -1998,7 +1998,7 @@ async fn evaluate(
     // Its checks run again or failed after it was queued. That alone is the
     // queue's to judge; a missing approval is not.
     if !people && decision.action != Action::Merge && queued_here(record, &msg.head_sha) {
-        // `true`: no check that passed yet is no reason to leave the queue.
+        // `true`: it stays queued also while none of its checks has passed.
         let (said, why) = a_machines_work(state, github, msg, true).await?;
         if let Some(line) = said.waits {
             people = true;
@@ -4228,7 +4228,6 @@ async fn sweep_one(
     send(state, &msg, 0, 0).await
 }
 
-/// Enqueue an AwaitMerge tick with `attempts` and an SQS delay.
 /// After a stop: the look that takes the pull request out of the merge queue,
 /// when the gate put it there (`common::merge_gate::look_after_stop`).
 pub(crate) async fn look_after_stop(
@@ -4253,6 +4252,7 @@ pub(crate) async fn look_after_stop(
     }
 }
 
+/// Enqueue an AwaitMerge tick with `attempts` and an SQS delay.
 async fn send(state: &WorkerState, msg: &AwaitMergeMessage, attempts: u32, delay: i32) -> bool {
     if state.config.ticket_queue_url.is_empty() {
         return false;
