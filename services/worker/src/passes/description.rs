@@ -61,6 +61,8 @@ pub async fn save(
     number: u64,
     body: &str,
 ) -> Result<(), Error> {
+    // Before anything is noted about it: the log lines below quote the text.
+    let body = &common::left_out::without_secrets(body);
     // An item a person answered on the ticket is a decision, never pending
     // (`ticket_decisions`).
     let settled = common::ticket_decisions::settle_known(
@@ -131,10 +133,11 @@ pub async fn save_checked(
 
 fn note_corrections(number: u64, corrections: &[common::pr_claims::Correction]) {
     for c in corrections {
+        let said = common::left_out::for_log(std::slice::from_ref(&c.said)).concat();
         warn!(
             pr_number = number,
             kind = ?c.kind,
-            said = %common::truncate_str(&c.said, 200),
+            said = %common::truncate_str(&said, 200),
             why = %c.why,
             rewritten = c.wrote.is_some(),
             // `removed`: the statement is taken out of the text saved;

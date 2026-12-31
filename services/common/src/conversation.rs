@@ -226,6 +226,19 @@ impl Say {
         matches!(self.kind, Kind::Status | Kind::Note)
     }
 
+    /// The same with what looks like a secret taken out of every text, before
+    /// one is cut, laid out or compared with what the thread says.
+    fn without_secrets(&self) -> Say {
+        use crate::left_out::without_secrets as clean;
+        Say {
+            body: clean(&self.body),
+            gist: clean(&self.gist),
+            meaning: clean(&self.meaning),
+            asks: self.asks.iter().map(|a| clean(a)).collect(),
+            ..self.clone()
+        }
+    }
+
     fn gist_or_first(&self) -> String {
         let g = if self.gist.trim().is_empty() {
             first_sentence(&visible(&self.body))
@@ -280,6 +293,24 @@ pub struct Meta {
     pub outdated: bool,
 }
 
+impl Meta {
+    /// The texts in it without what looks like a secret. The marker holds
+    /// them as JSON, where the check on the finished comment can't read a
+    /// value in quotes or a key's lines.
+    fn without_secrets(&self) -> Meta {
+        use crate::left_out::without_secrets as clean;
+        let all = |v: &[String]| v.iter().map(|t| clean(t)).collect::<Vec<_>>();
+        Meta {
+            gist: clean(&self.gist),
+            asks: all(&self.asks),
+            answered: all(&self.answered),
+            history: all(&self.history),
+            parts: self.parts.iter().map(Part::without_secrets).collect(),
+            ..self.clone()
+        }
+    }
+}
+
 /// One part of the thread's status comment: what one slot says now.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Part {
@@ -287,6 +318,17 @@ pub struct Part {
     pub body: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asks: Vec<String>,
+}
+
+impl Part {
+    fn without_secrets(&self) -> Part {
+        use crate::left_out::without_secrets as clean;
+        Part {
+            slot: self.slot.clone(),
+            body: clean(&self.body),
+            asks: self.asks.iter().map(|a| clean(a)).collect(),
+        }
+    }
 }
 
 /// One of CoderHelm's own comments on the thread.
@@ -702,6 +744,7 @@ pub fn ask_text(qs: &[String], building: bool) -> String {
 /// Decides what to do with `say` on the thread `view` (`now_ms`), without
 /// a model: the deterministic guards.
 pub fn decide(view: &View, say: &Say, place: &Place, now_ms: i64) -> Decision {
+    let say = &say.without_secrets();
     let markdown = place.markdown();
     let body = shape(&say.body, place.budget(), markdown);
     let fp = say.fp();
@@ -817,14 +860,17 @@ fn status_decision(view: &View, say: &Say, place: &Place, mut meta: Meta) -> Dec
                 thread = %place.key(),
                 slot = %say.slot,
                 taken_out = sunk.sent_back.len(),
-                items = ?sunk.sent_back,
+                items = ?crate::left_out::for_log(&sunk.sent_back),
                 "person gate defect: a status handed people work CoderHelm can do; taken out before posting"
             );
         }
         crate::comment_style::render(&sunk.text, markdown)
     };
     let live = view.live_status();
-    let mut parts: Vec<Part> = live.map(|l| l.meta.parts.clone()).unwrap_or_default();
+    // Cleaned as the marker is, so what is compared below is what it holds.
+    let mut parts: Vec<Part> = live
+        .map(|l| l.meta.parts.iter().map(Part::without_secrets).collect())
+        .unwrap_or_default();
     // A comment written before parts existed: what it asked a person is kept
     // (cleaned); the rest was status, replaced by this one.
     if let Some(l) = live.filter(|l| l.meta.parts.is_empty() && !l.meta.asks.is_empty()) {
@@ -957,7 +1003,7 @@ pub fn sink_decision(decision: Decision, thread: &str) -> Decision {
             tracing::error!(
                 thread,
                 taken_out = sunk.sent_back.len(),
-                items = ?sunk.sent_back,
+                items = ?crate::left_out::for_log(&sunk.sent_back),
                 "person gate defect: a comment handed people work CoderHelm can do; taken out before posting"
             );
         }
@@ -1368,7 +1414,8 @@ pub fn marker(meta: &Meta) -> String {
 
 /// A GitHub comment's body with its marker (any older marker replaced).
 pub fn with_marker(body: &str, meta: &Meta) -> String {
-    format!("{}\n\n{}", strip_marker(body).trim_end(), marker(meta))
+    let meta = meta.without_secrets();
+    format!("{}\n\n{}", strip_marker(body).trim_end(), marker(&meta))
 }
 
 /// The marker a comment carries.
@@ -2408,6 +2455,69 @@ mod tests {
         assert_eq!(read_marker(&body), Some(m.clone()));
         assert_eq!(visible(&body), "Hello.");
         assert_eq!(read_marker(&with_marker(&body, &m)).unwrap(), m);
+    }
+
+    /// The marker holds a status's text once more, as JSON: a value in quotes
+    /// and a key's lines are left out of it too, and what is read back is the
+    /// status that was said, so saying it again writes nothing.
+    #[test]
+    fn a_marker_holds_no_secret() {
+        use crate::left_out::LEFT_OUT;
+        use crate::push_gate::outgoing::samples;
+        let any = samples::random40();
+        let key = samples::private_key();
+        for (body, secret) in [
+            (
+                format!("The setup file has apiKey = \"{any}\" in it."),
+                any.clone(),
+            ),
+            (
+                format!("The setup file has this:\n{key}\nin it."),
+                key.lines().nth(1).unwrap().to_string(),
+            ),
+        ] {
+            let say = Say::status("run", &body).asks(vec![format!("Is this right: {body}")]);
+            let Decision::Post { body, meta } = decide(&View::default(), &say, &gh(), T0) else {
+                panic!("a first status is posted");
+            };
+            let sent = crate::outbound_text::scrub(&with_marker(&body, &meta));
+            assert!(!sent.contains(&secret), "{sent}");
+            assert!(strip_marker(&sent).contains(LEFT_OUT), "{sent}");
+            let read = read_marker(&sent).expect("the marker is whole");
+            assert_eq!(read, meta);
+            assert!(read.parts[0].body.contains(LEFT_OUT), "{read:?}");
+            let on_thread = Said {
+                id: "100".into(),
+                at_ms: T0,
+                body: strip_marker(&sent),
+                meta: read,
+                ..Default::default()
+            };
+            let view = View {
+                said: vec![on_thread],
+                heard: vec![],
+            };
+            let again = decide(&view, &Say::status("run", &say.body), &gh(), T0 + 60_000);
+            assert!(matches!(again, Decision::Quiet { .. }), "{again:?}");
+        }
+        // One written before is cleaned with the next edit, whatever it holds.
+        let old = Meta {
+            slot: "run".into(),
+            gist: format!("apiKey = \"{any}\""),
+            asks: vec![format!("DB_PASSWORD={any}?")],
+            answered: vec![key.clone()],
+            history: vec![format!("`API_KEY={any}`")],
+            parts: vec![Part {
+                slot: "run".into(),
+                body: key.clone(),
+                asks: vec![format!("Bearer {any}")],
+            }],
+            ..Default::default()
+        };
+        let sent = with_marker("Hello.", &old);
+        assert!(!sent.contains(&any), "{sent}");
+        assert!(!sent.contains("PRIVATE KEY"), "{sent}");
+        assert_eq!(sent.matches(LEFT_OUT).count(), 6, "{sent}");
     }
 
     #[test]

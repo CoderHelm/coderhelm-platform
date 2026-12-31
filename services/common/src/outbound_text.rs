@@ -377,7 +377,12 @@ fn drop_ids(text: &str) -> String {
 /// and no id the public text guard would flag (see the module notes). Text
 /// without either comes back as it was.
 pub fn scrub(text: &str) -> String {
-    let text = crate::left_out::without_secrets(text);
+    scrub_on(text, None)
+}
+
+/// [`scrub`] for a review comment on the file `path`.
+fn scrub_on(text: &str, path: Option<&str>) -> String {
+    let text = crate::left_out::without_secrets_on(text, path);
     without_ids(&text)
 }
 
@@ -405,7 +410,7 @@ pub fn scrub_payload(v: &Value) -> Value {
                 .map(|(k, val)| {
                     let val = match val {
                         Value::String(s) if TEXT_KEYS.contains(&k.as_str()) => {
-                            Value::String(scrub(s))
+                            Value::String(scrub_on(s, o.get("path").and_then(Value::as_str)))
                         }
                         other => scrub_payload(other),
                     };

@@ -9827,6 +9827,57 @@ fn a_secret_in_a_runs_texts_is_left_out() {
     });
 }
 
+/// A status on GitHub holds its text once more in a hidden marker, as JSON.
+/// A value in quotes and a private key are left out of the whole comment, and
+/// the same status said again, by a step that reads the thread, writes nothing.
+#[test]
+fn a_secret_is_left_out_of_a_statuss_marker_too() {
+    use common::conversation::{read_marker, Say};
+    use common::left_out::LEFT_OUT;
+    deep(|| async {
+        // Built here, so no file holds one.
+        let value = format!("{}{}", "q7Rk2ZxV9mWb4Lt8Nc3Y", "f6Hd1Ps5Jg0Ae7Uo2Kz4");
+        let line = format!("MIIEowIBAAKCAQEA{value}{value}");
+        let key = format!(
+            "-----BEGIN {k}-----\n{line}\n-----END {k}-----",
+            k = "PRIVATE KEY"
+        );
+        for (n, text, secret) in [
+            (
+                0,
+                format!("The setup has apiKey = \"{value}\" in it."),
+                value,
+            ),
+            (2, format!("The setup has this:\n{key}\nin it."), line),
+        ] {
+            let r = Replay::first_round_landed().await;
+            let before = r.git.lock().unwrap().said.len();
+            // Each step reads the thread anew.
+            for step in [n, n + 1] {
+                let gh = crate::clients::github::GitHubClient::new(
+                    &r.state.secrets.github_app_id,
+                    &r.state.secrets.github_private_key,
+                    4300 + step,
+                    &r.state.http,
+                )
+                .unwrap();
+                let say = Say::status("setup", text.clone());
+                crate::passes::conversation::github(&gh, "fernway", "shop", 7, say)
+                    .await
+                    .unwrap();
+            }
+            let said = r.git.lock().unwrap().said.clone();
+            assert_eq!(said.len(), before + 1, "{said:?}");
+            let raw = said.last().unwrap();
+            assert!(!raw.contains(&secret), "{raw}");
+            let kept = read_marker(raw).expect("the marker is whole");
+            assert!(kept.parts[0].body.contains(LEFT_OUT), "{raw}");
+            // Once in sight, and once more in the marker at least.
+            assert!(raw.matches(LEFT_OUT).count() >= 2, "{raw}");
+        }
+    });
+}
+
 /// On a Jira ticket a yes is answered in a comment of its own that links the
 /// run's page, once for the comments of the same hour, and starts no run.
 #[test]

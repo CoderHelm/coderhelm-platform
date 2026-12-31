@@ -6,16 +6,18 @@
 //! out and [`LEFT_OUT`] stands in its place, and the run says that something
 //! was left out (`run_stop::Stop::text_left_out`), never what.
 //!
-//! What counts as a secret is the files' own check ([`secret_hits`]) and
-//! nothing else: this module only finds which part of a line it is.
+//! What counts as a secret are the kinds of the files' own check, read the
+//! way people write them ([`text_scan`]).
 //!
 //! Every text for GitHub passes [`without_secrets`] in
 //! `outbound_text::scrub`; everything sent to a tracker's app passes
-//! [`clean`] where it is sent.
+//! [`clean`] where it is sent. A comment's hidden marker holds the comment's
+//! text once more, written as JSON: `conversation::with_marker` cleans it
+//! before it is written so.
 
 use serde_json::Value;
 
-use crate::push_gate::outgoing::secret_hits;
+mod text_scan;
 
 /// What stands where a secret was.
 pub const LEFT_OUT: &str = "[removed: looks like a secret]";
@@ -24,17 +26,19 @@ pub const LEFT_OUT: &str = "[removed: looks like a secret]";
 pub const PAGE_LINE: &str = "Something was left out of a text for GitHub or the ticket, because \
                              it looked like a secret.";
 
-/// The name a text is read under: no test's file, whose made up keys are let
-/// through, and `NAME=value` counts without quotes, as in an env file.
-const READ_AS: &str = "text.env";
-
 /// The key a tracker's app knows CoderHelm by: no text, sent as it is.
 const APP_KEY: &str = "forge_secret";
 
 /// `text` with every secret in it replaced by [`LEFT_OUT`]. A text without
 /// one comes back as it was.
 pub fn without_secrets(text: &str) -> String {
-    let Some(out) = taken_out(text) else {
+    without_secrets_on(text, None)
+}
+
+/// [`without_secrets`] for a review comment on the file `path`: a suggestion
+/// in it is that file's code, so a test's made up keys stay in one.
+pub fn without_secrets_on(text: &str, path: Option<&str>) -> String {
+    let Some(out) = taken_out(text, path) else {
         return text.to_string();
     };
     if let Some(run) = crate::run_stop::current() {
@@ -42,6 +46,13 @@ pub fn without_secrets(text: &str) -> String {
     }
     tracing::warn!("A text for GitHub or a ticket held what looks like a secret: it was left out");
     out
+}
+
+/// `items` as a log line may hold them. No text was sent, so the run's page
+/// says nothing.
+pub fn for_log(items: &[String]) -> Vec<String> {
+    let clean = |t: &String| taken_out(t, None).unwrap_or_else(|| t.clone());
+    items.iter().map(clean).collect()
 }
 
 /// [`without_secrets`] on every string of what a tracker's app is sent.
@@ -95,121 +106,28 @@ pub async fn first_time(
     }
 }
 
-fn is_hit(text: &str) -> bool {
-    !secret_hits(READ_AS, text).is_empty()
-}
-
-fn taken_out(text: &str) -> Option<String> {
-    if !is_hit(text) {
+/// `text` without its secrets, or `None` when it has none.
+fn taken_out(text: &str, path: Option<&str>) -> Option<String> {
+    let found = text_scan::spans(text, path);
+    if found.is_empty() {
         return None;
     }
-    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    // Each turn takes one secret out. A line that still holds one after many
-    // turns goes as a whole.
-    let mut turns = 0;
-    while let Some(hit) = secret_hits(READ_AS, &lines.join("\n")).into_iter().next() {
-        let at = hit.line - 1;
-        turns += 1;
-        if turns > 200 {
-            lines[at] = LEFT_OUT.to_string();
-        } else if hit.kind == "a private key" {
-            take_key(&mut lines, at);
-        } else {
-            lines[at] = take_from(&lines[at]);
-        }
+    let (mut out, mut at) = (String::with_capacity(text.len()), 0);
+    for r in found {
+        out.push_str(&text[at..r.start]);
+        out.push_str(LEFT_OUT);
+        at = r.end;
     }
-    Some(lines.join("\n"))
-}
-
-/// A private key, from its first line to its last.
-fn take_key(lines: &mut Vec<String>, at: usize) {
-    const END: &str = "-----END ";
-    let start = lines[at].find("-----BEGIN ").unwrap_or(0);
-    let of_key = |l: &String| {
-        let l = l.trim();
-        !l.is_empty()
-            && l.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
-    };
-    let body = lines[at + 1..].iter().take_while(|l| of_key(l)).count();
-    let end = lines[at + 1..]
-        .iter()
-        // No further than the next key's first line.
-        .take_while(|l| !l.contains("-----BEGIN "))
-        .position(|l| l.contains(END));
-    let mut line = lines[at][..start].to_string();
-    line.push_str(LEFT_OUT);
-    let last = match end {
-        Some(i) => {
-            let l = &lines[at + 1 + i];
-            let after = l.find(END).map_or(0, |s| s + END.len());
-            if let Some(j) = l[after..].find("-----") {
-                line.push_str(&l[after + j + "-----".len()..]);
-            }
-            at + 1 + i
-        }
-        None => at + body,
-    };
-    lines.splice(at..=last, [line]);
-}
-
-/// `line` without its first secret: the word with which the check first says
-/// there is one.
-fn take_from(line: &str) -> String {
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    let mut from = 0;
-    while let Some(start) = line[from..].find(word).map(|i| from + i) {
-        let end = line[start..]
-            .find(|c| !word(c))
-            .map_or(line.len(), |i| start + i);
-        let next = line[end..].find(word).map_or(line.len(), |i| end + i);
-        // Up to the next word: a value counts once its closing quote is there.
-        if let Some(hit) = secret_hits(READ_AS, &line[..next]).into_iter().next() {
-            let (s, e) = if hit.kind.starts_with("a secret value") {
-                whole_value(line, start, end)
-            } else {
-                (start, end)
-            };
-            return format!("{}{LEFT_OUT}{}", &line[..s], &line[e..]);
-        }
-        from = end;
-    }
-    LEFT_OUT.to_string()
-}
-
-/// The value the word at `start..end` is a part of: up to a quote or a space
-/// on both sides, and without its name where the line is `NAME=value`.
-fn whole_value(line: &str, start: usize, end: usize) -> (usize, usize) {
-    let edge = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`');
-    let s = line[..start].rfind(edge).map_or(0, |i| {
-        i + line[i..].chars().next().map_or(1, char::len_utf8)
-    });
-    let e = line[end..].find(edge).map_or(line.len(), |i| end + i);
-    let before = line[..s].trim();
-    if before.is_empty() || before == "export" {
-        if let Some(i) = line[s..start].find(['=', ':']) {
-            return (s + i + 1, e);
-        }
-    }
-    (s, e)
+    out.push_str(&text[at..]);
+    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::outbound_text::{scrub_payload, texts};
-    use crate::push_gate::outgoing::samples;
+    use crate::push_gate::outgoing::{samples, secret_hits};
     use serde_json::json;
-
-    fn key_block() -> String {
-        format!(
-            "-----BEGIN {k} KEY-----\n{}{}\n{}\n-----END {k} KEY-----",
-            "MIIEowIBAAKCAQEAq7Rk2ZxV9mWb4Lt8Nc3Yf6Hd1Ps5Jg0Ae7Uo",
-            "2Kz4Q9wErTyUiOpAsDfGhJkL",
-            "q7Rk2ZxV9mWb==",
-            k = "RSA PRIVATE",
-        )
-    }
 
     #[test]
     fn a_secret_is_taken_out_and_the_rest_stands() {
@@ -240,7 +158,7 @@ mod tests {
             ),
             (
                 format!("Posts to {hook} at noon"),
-                format!("Posts to https://hooks.slack.com/services/T0AB12CD/B0AB12CD/{x} at noon"),
+                format!("Posts to {x} at noon"),
             ),
             (
                 format!("Reads it.\n```suggestion\n  const apiKey = \"{any}\"; // é\n```\nThanks"),
@@ -260,26 +178,27 @@ mod tests {
                 format!("a_token = '{x}' and b_token = '{x}'"),
             ),
             (
-                format!("Before\n{}\nAfter", key_block()),
+                format!("Before\n{}\nAfter", samples::private_key()),
                 format!("Before\n{x}\nAfter"),
             ),
             (
-                format!("k = \"{}\";\nAfter", key_block()),
+                format!("k = \"{}\";\nAfter", samples::private_key()),
                 format!("k = \"{x}\";\nAfter"),
             ),
             (
-                format!("{}\n\n{}", key_block(), key_block()),
+                format!("{}\n\n{}", samples::private_key(), samples::private_key()),
                 format!("{x}\n\n{x}"),
             ),
         ] {
             let got = without_secrets(&text);
             assert_eq!(got, want);
-            assert!(!is_hit(&got), "{got}");
+            // The files' check finds nothing in it either.
+            assert!(secret_hits("text.env", &got).is_empty(), "{got}");
             // Once more changes nothing.
             assert_eq!(without_secrets(&got), got);
         }
         // Cut off before its end, a key's lines still go.
-        let cut = key_block();
+        let cut = samples::private_key();
         let cut = cut.split("\n-----END").next().unwrap();
         assert_eq!(
             without_secrets(&format!("{cut}\n\nAfter")),
@@ -316,6 +235,36 @@ mod tests {
         for text in stays {
             assert_eq!(without_secrets(&text), text);
         }
+    }
+
+    /// A test's made up key in a suggestion is that test's code; a provider's
+    /// token counts there too, and so does the comment around it.
+    #[test]
+    fn a_suggestion_is_read_as_the_file_it_is_for() {
+        let (any, gh) = (samples::random40(), samples::github_token());
+        let code = format!("  const apiKey = \"{any}\";");
+        let body = format!("Uses `API_KEY={any}`.\n```suggestion\n{code}\n```\n");
+        let sent = |path: &str, body: &str| {
+            let sent = scrub_payload(&json!({"comments": [{"path": path, "body": body}]}));
+            sent["comments"][0]["body"].as_str().unwrap().to_string()
+        };
+        let around = body.replacen(&any, LEFT_OUT, 1);
+        assert_eq!(sent("src/cart.test.ts", &body), around);
+        assert_eq!(sent("src/cart.ts", &body), body.replace(&any, LEFT_OUT));
+        let token = body.replace(&any, &gh);
+        let without = token.replace(&gh, LEFT_OUT);
+        assert_eq!(sent("src/cart.test.ts", &token), without);
+    }
+
+    #[test]
+    fn a_log_line_holds_no_secret() {
+        let (any, gh) = (samples::random40(), samples::github_token());
+        let items = [format!("Set API_KEY={any}"), gh, "Nothing".to_string()];
+        let x = LEFT_OUT;
+        assert_eq!(
+            for_log(&items),
+            [format!("Set API_KEY={x}"), x.to_string(), "Nothing".into()]
+        );
     }
 
     /// Every text GitHub shows, wherever it stands in what is sent; a file's

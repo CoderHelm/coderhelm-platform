@@ -186,6 +186,16 @@ pub(crate) mod samples {
         format!("{}{}", "q7Rk2ZxV9mWb4Lt8Nc3Y", "f6Hd1Ps5Jg0Ae7Uo2Kz4")
     }
 
+    pub(crate) fn private_key() -> String {
+        format!(
+            "-----BEGIN {k} KEY-----\n{}{}\n{}\n-----END {k} KEY-----",
+            "MIIEowIBAAKCAQEAq7Rk2ZxV9mWb4Lt8Nc3Yf6Hd1Ps5Jg0Ae7Uo",
+            "2Kz4Q9wErTyUiOpAsDfGhJkL",
+            "q7Rk2ZxV9mWb==",
+            k = "RSA PRIVATE",
+        )
+    }
+
     /// Lines (and their file) that hold no secret.
     pub(crate) fn no_secrets() -> Vec<(&'static str, String)> {
         let r = random40();
