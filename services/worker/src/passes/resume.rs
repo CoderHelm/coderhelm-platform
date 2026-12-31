@@ -3368,6 +3368,31 @@ pub async fn run(
                 .await;
             }
         }
+        // A round that didn't finish on this same head left its work on
+        // the WIP branch: this round goes on from it instead of resetting
+        // that branch to the head and doing the work again. Asked before
+        // anything is counted: a look GitHub didn't answer is no attempt.
+        let carried = match super::round::carried(&github, &repo_owner, &repo_name, &branch).await {
+            Ok(wip) => wip,
+            Err(e) => {
+                warn!(run_id = msg.run_id, error = %e, "Could not read whether an earlier fix is left; looking again shortly");
+                if set_run_awaiting_ci(
+                    state,
+                    &ticket_msg,
+                    &msg.run_id,
+                    &pr_url,
+                    pr_number,
+                    &branch,
+                    &usage,
+                    wall_clock_secs(created_at, &start),
+                )
+                .await?
+                {
+                    send_delayed_resume(state, &msg, 120).await;
+                }
+                return Ok(());
+            }
+        };
         // Halt-on-no-progress: if the SAME failure keeps recurring, the fixes
         // aren't working (noop commits, placeholder stubs, wrong fixes). Stop
         // churning the PR and end on CoderHelm's own typed stop with what
@@ -3593,10 +3618,6 @@ pub async fn run(
             Some(h) if !h.is_empty() => h.to_string(),
             _ => super::round::branch_head(&github, &repo_owner, &repo_name, &branch).await,
         };
-        // A round that didn't finish on this same head left its work on
-        // the WIP branch: this round goes on from it instead of resetting
-        // that branch to the head and doing the work again.
-        let carried = super::round::carried(&github, &repo_owner, &repo_name, &branch).await;
         // What CI reported and what held an earlier fix (`held_fix`): the
         // push gate and the round's next steps read it.
         let held = super::held_fix::load(state, &msg.team_id, &msg.run_id)
@@ -5123,6 +5144,31 @@ pub async fn run(
             // round a tool or a guard blocked is not a stall, a stalled
             // finding climbs its own ladder, a finding the ticket rules out
             // is settled by it, and only a person-gate reason defers one.
+            // First of all what an unfinished round left: a look GitHub
+            // didn't answer counts for no finding.
+            let carried = match super::round::carried(&github, &repo_owner, &repo_name, &branch)
+                .await
+            {
+                Ok(wip) => wip,
+                Err(e) => {
+                    warn!(run_id = msg.run_id, error = %e, "Could not read whether an earlier fix is left; looking again shortly");
+                    if set_run_awaiting_ci(
+                        state,
+                        &ticket_msg,
+                        &msg.run_id,
+                        &pr_url,
+                        pr_number,
+                        &branch,
+                        &usage,
+                        wall_clock_secs(created_at, &start),
+                    )
+                    .await?
+                    {
+                        send_delayed_resume(state, &msg, 120).await;
+                    }
+                    return Ok(());
+                }
+            };
             let mut own_scope = OwnScope::default();
             if !own_open.is_empty() {
                 let decided = Box::pin(own_review_decide(
@@ -5318,8 +5364,7 @@ pub async fn run(
             // A round that didn't finish on this same head left its work on
             // the WIP branch: this one goes on from it (`run_fix_round` reads
             // it as a continuing round), never from a reset one.
-            fix_round.wip_branch =
-                super::round::carried(&github, &repo_owner, &repo_name, &branch).await;
+            fix_round.wip_branch = carried;
             let mut ctx = FixContext {
                 ticket_msg,
                 provider,
@@ -13286,6 +13331,18 @@ async fn resume_multi_repo(
                     else {
                         return Ok(());
                     };
+                    // So is whether a round that didn't finish on this head
+                    // left its work on its WIP branch: this one goes on from
+                    // it.
+                    let carried = match super::round::carried(&github, owner, repo, &p.branch).await
+                    {
+                        Ok(wip) => wip,
+                        Err(e) => {
+                            warn!(run_id = %msg.run_id, pr = %url, error = %e, "Multi-repo run: could not read whether an earlier fix is left; trying the step again shortly");
+                            send_delayed_resume(state, msg, 120).await;
+                            return Ok(());
+                        }
+                    };
                     let red = repo_red(&github, &p, &head).await;
                     match ledger.begin(&url, &red.sig, MAX_CI_FIX_CYCLES as u32) {
                         Begin::Stop(why) => {
@@ -13340,10 +13397,6 @@ async fn resume_multi_repo(
                             }
                             feedback.push_str(common::content_gap::CAUSE_ASK);
                             feedback.push_str(common::red_reach::ASK);
-                            // A round that didn't finish on this head left its
-                            // work on its WIP branch: this one goes on from it.
-                            let carried =
-                                super::round::carried(&github, owner, repo, &p.branch).await;
                             let checks =
                                 super::push_checks::failing_keys(&[], &red.logs, &red.checks);
                             let held = super::held_fix::load(state, &msg.team_id, &msg.run_id)

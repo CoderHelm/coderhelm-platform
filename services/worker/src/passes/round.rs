@@ -545,24 +545,42 @@ pub(crate) fn picks_up(compare: &serde_json::Value) -> bool {
 /// left there with unlanded work on the head ([`picks_up`]); "" for a
 /// fresh one. A head that moved since (a person's push, a landed round)
 /// starts fresh: that work was written on an older head.
+///
+/// A compare GitHub refuses is read another way, from the WIP branch's own
+/// commits. `Err`: GitHub said neither. That is never "nothing is left there":
+/// a fresh round resets the branch, so the caller counts and claims nothing
+/// and looks again later.
 pub(crate) async fn carried(
     github: &GitHubClient,
     owner: &str,
     repo: &str,
     pr_branch: &str,
-) -> String {
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let wip = run_round::wip_branch(pr_branch);
-    match github.get_diff(owner, repo, pr_branch, &wip).await {
-        Ok(c) if picks_up(&c) => {
-            info!(
-                wip,
-                ahead = c["ahead_by"].as_u64().unwrap_or(0),
-                "Going on from the unfinished round's WIP branch"
-            );
-            wip
+    let goes_on = match github.get_diff(owner, repo, pr_branch, &wip).await {
+        Ok(c) => picks_up(&c),
+        Err(e) => {
+            warn!(wip, error = %e, "Compare refused; reading the WIP branch's commits");
+            let head = github.get_ref(owner, repo, pr_branch).await?;
+            match github.recent_commits(owner, repo, &wip, 100).await {
+                Ok(commits) => stands_on(&commits, &head),
+                Err(e) if crate::clients::github::is_not_found(&*e) => false,
+                Err(e) => return Err(e),
+            }
         }
-        _ => String::new(),
+    };
+    if !goes_on {
+        return Ok(String::new());
     }
+    info!(wip, "Going on from the unfinished round's WIP branch");
+    Ok(wip)
+}
+
+/// [`picks_up`] from a branch's commits, newest first: `head` is one of them
+/// and not the newest.
+pub(crate) fn stands_on(commits: &[serde_json::Value], head: &str) -> bool {
+    let at = commits.iter().position(|c| c["sha"].as_str() == Some(head));
+    !head.is_empty() && at.is_some_and(|at| at > 0)
 }
 
 /// What a round that picks up an earlier one's work is told first.
@@ -1155,7 +1173,8 @@ async fn blobs(
 /// file's counts and patch when the compare gave them (the commit message
 /// is checked against them, `common::push_gate::true_message`). `Ok(None)`
 /// when the WIP branch isn't there (the round saved nothing). A compare
-/// GitHub refuses is read another way: the two trees, file by file.
+/// GitHub refuses, or cuts short, is read another way: the two trees, file by
+/// file.
 async fn round_changes(
     pr: &Pr<'_>,
     wip: &str,
@@ -1163,6 +1182,13 @@ async fn round_changes(
 ) -> Result<Option<(Vec<Changed>, Vec<common::push_gate::FileChange>)>, String> {
     let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
     let first = match github.get_diff(owner, repo, base_sha, wip).await {
+        // As many files as GitHub lists at most: there may be more.
+        Ok(c)
+            if c["files"].as_array().map_or(0, Vec::len)
+                >= crate::clients::github::COMPARE_FILES_PAGE =>
+        {
+            "the compare lists only some of the files".into()
+        }
         Ok(c) => {
             return Ok(Some((
                 changed_from_compare(&c),
@@ -1244,6 +1270,50 @@ pub(crate) async fn land_agreeing(
     land(pr, wip, base_sha, message).await
 }
 
+/// The pull request's head, when a round that began at `base_sha` and changed
+/// `ours` can be written on it; else why not.
+async fn writable_head(pr: &Pr<'_>, ours: &[Changed], base_sha: &str) -> Result<String, String> {
+    let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
+    let head = github
+        .get_ref(owner, repo, pr.branch)
+        .await
+        .map_err(|e| format!("the pull request's head couldn't be read ({e})"))?;
+    if head == base_sha {
+        return Ok(head);
+    }
+    // A person's own branch: their push is read before anything lands.
+    if github.keeps(owner, repo, pr.branch) {
+        return Err(
+            "Not pushed: someone pushed to the branch, so CoderHelm reads it again first.".into(),
+        );
+    }
+    // A run that ended made its commits one: another head, the same files.
+    // Nobody changed anything the round could clash with.
+    if same_files(github, owner, repo, &head, base_sha).await {
+        return Ok(head);
+    }
+    // Not known is never "nobody changed anything": the fix is written as
+    // whole files, over whatever stands in them.
+    let unread =
+        |why: &str| format!("what the pull request changed meanwhile couldn't be read ({why})");
+    let (changes, _) = round_changes(pr, &head, base_sha)
+        .await
+        .map_err(|why| unread(&why))?
+        .ok_or_else(|| unread("its head isn't there"))?;
+    let theirs: Vec<String> = changes
+        .into_iter()
+        .flat_map(|c| std::iter::once(c.path).chain(c.previous))
+        .collect();
+    let clash = overlap(ours, &theirs);
+    if !clash.is_empty() {
+        return Err(format!(
+            "the pull request changed the same files meanwhile ({})",
+            clash.join(", ")
+        ));
+    }
+    Ok(head)
+}
+
 /// Lands a finished round on the pull request: everything it changed on its
 /// WIP branch since `base_sha`, as ONE commit with `message`, in one push.
 /// Refuses (keeping the WIP branch) when the pull request changed the same
@@ -1268,41 +1338,10 @@ pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) 
         drop_wip(pr, wip).await;
         return Landed::Nothing;
     }
-    match github.get_ref(owner, repo, pr.branch).await {
-        // A person's own branch: their push is read before anything lands.
-        Ok(head) if head != base_sha && github.keeps(owner, repo, pr.branch) => {
-            return Landed::Refused(
-                "Not pushed: someone pushed to the branch, so CoderHelm reads it again first."
-                    .into(),
-            );
-        }
-        // A run that ended made its commits one: another head, the same
-        // files. Nobody changed anything the round could clash with.
-        Ok(head) if head != base_sha && same_files(github, owner, repo, &head, base_sha).await => {}
-        Ok(head) if head != base_sha => {
-            let theirs: Vec<String> = github
-                .get_diff(owner, repo, base_sha, &head)
-                .await
-                .map(|c| {
-                    changed_from_compare(&c)
-                        .into_iter()
-                        .flat_map(|c| std::iter::once(c.path).chain(c.previous))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let clash = overlap(&ours, &theirs);
-            if !clash.is_empty() {
-                return Landed::Refused(format!(
-                    "the pull request changed the same files meanwhile ({})",
-                    clash.join(", ")
-                ));
-            }
-        }
-        Ok(_) => {}
-        Err(e) => {
-            return Landed::Refused(format!("the pull request's head couldn't be read ({e})"))
-        }
-    }
+    let mut head = match writable_head(pr, &ours, base_sha).await {
+        Ok(head) => head,
+        Err(why) => return Landed::Refused(why),
+    };
     let mut ops = Vec::new();
     for c in &ours {
         if let Some(prev) = &c.previous {
@@ -1343,17 +1382,20 @@ pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) 
         }
         checked.as_str()
     };
-    // A refused commit is pushed once more: the write reads the pull
-    // request's head again, so a head that moved under the first try (the
-    // files don't clash, checked above) takes the second.
+    // A refused commit is pushed once more, on the pull request's head as it
+    // is then, looked at like the first.
     let mut pushed = github
-        .batch_write(owner, repo, pr.branch, message, &ops)
+        .batch_write_since(owner, repo, pr.branch, message, &ops, &head)
         .await;
     if let Err(e) = &pushed {
         warn!(wip, error = %e, "The round's commit was refused; pushing once more on the current head");
         tokio::time::sleep(Duration::from_secs(2)).await;
+        head = match writable_head(pr, &ours, base_sha).await {
+            Ok(head) => head,
+            Err(why) => return Landed::Refused(why),
+        };
         pushed = github
-            .batch_write(owner, repo, pr.branch, message, &ops)
+            .batch_write_since(owner, repo, pr.branch, message, &ops, &head)
             .await;
     }
     match pushed {

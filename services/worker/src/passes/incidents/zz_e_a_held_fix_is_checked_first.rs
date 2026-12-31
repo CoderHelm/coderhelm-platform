@@ -29,6 +29,7 @@ use super::zz_b_retry_puts_the_fix_back::{commit, writes_code, Shop, Step, BRANC
 use crate::passes::checks::{CheckKind, SUMMARY};
 use crate::passes::held_fix::{to_record, HeldFix, Waiting};
 use crate::passes::proof::{SandboxRecord, StepSeen};
+use crate::passes::round::{fault_of, keeps_work};
 use crate::replay_git::{Git, Pull};
 use crate::replay_local::{asks_for_tools, deep, streamed};
 
@@ -684,7 +685,6 @@ fn a_second_run_that_gave_nothing_hides_no_red() {
 /// what they wrote stays.
 #[test]
 fn retry_writes_over_nobody() {
-    const THEIRS: &str = "export const summary = (c: Cart) => c.lines.length;\n";
     deep(|| async {
         let red = Arc::new(AtomicBool::new(false));
         let mut r = shop_with(false, red.clone()).await;
@@ -704,6 +704,188 @@ fn retry_writes_over_nobody() {
         let on = r.git.lock().unwrap().read(BRANCH, CART);
         assert_eq!(on.as_deref(), Some(THEIRS), "{}", r.story());
     });
+}
+
+const THEIRS: &str = "export const summary = (c: Cart) => c.lines.length;\n";
+
+/// Lands what the round left on `wip` on the pull request.
+async fn lands(r: &Shop, wip: &str, base: &str) -> crate::passes::round::Landed {
+    let secrets = &r.state.secrets;
+    let github = crate::clients::github::GitHubClient::new(
+        &secrets.github_app_id,
+        &secrets.github_private_key,
+        7,
+        &r.state.http,
+    )
+    .unwrap();
+    let pr = crate::passes::round::Pr {
+        state: &r.state,
+        run: ("", ""),
+        github: &github,
+        owner: "fernway",
+        repo: "shop",
+        branch: BRANCH,
+    };
+    crate::passes::round::land(&pr, wip, base, "Fix the test").await
+}
+
+/// A round's fix is written on the head it was compared with. A push that
+/// comes while it is written is looked at like one before it: the same file is
+/// a clash, another file stays and the fix lands beside it. So is a push of
+/// more files than GitHub lists.
+#[test]
+fn a_push_while_the_fix_is_written_is_kept() {
+    use crate::passes::round::Landed;
+    const NOTES: &str = "docs/notes.md";
+    for (when, theirs, lands_beside) in [
+        ("/git/blobs", CART, false),
+        ("/git/trees", CART, false),
+        ("/git/blobs", NOTES, true),
+        ("/git/trees", NOTES, true),
+        ("many files", CART, false),
+    ] {
+        deep(move || async move {
+            let red = Arc::new(AtomicBool::new(false));
+            let mut r = shop_with(false, red.clone()).await;
+            writes_it_once(&r, &red, false);
+            looks(&mut r).await;
+            let (_, round) = ended_held(&r);
+            let (base, wip) = (round.base_sha.clone(), round.wip_branch.clone());
+            {
+                let mut git = r.git.lock().unwrap();
+                let many: Vec<String> = (0..300).map(|n| format!("a/{n:03}.txt")).collect();
+                let mut files = vec![(theirs, THEIRS)];
+                if when == "many files" {
+                    files.extend(many.iter().map(|p| (p.as_str(), "a\n")));
+                }
+                let push = commit(&mut git, &base, "Count the lines", &files);
+                if when == "many files" {
+                    git.refs.insert(format!("heads/{BRANCH}"), push);
+                } else {
+                    git.pushed_before = Some((when, BRANCH.to_string(), push));
+                }
+            }
+            let landed = lands(&r, &wip, &base).await;
+            let git = r.git.lock().unwrap();
+            assert!(git.pushed_before.is_none(), "{when}: nothing was pushed");
+            let on = |branch: &str, path: &str| git.read(branch, path);
+            assert_eq!(on(BRANCH, theirs).as_deref(), Some(THEIRS), "{when}");
+            if lands_beside {
+                assert_eq!(landed, Landed::Pushed { files: 1 }, "{when}");
+                assert_eq!(on(BRANCH, CART).as_deref(), Some(FIX), "{when}");
+            } else {
+                let Landed::Refused(why) = &landed else {
+                    panic!("{when}: {landed:?}");
+                };
+                assert!(why.contains("changed the same files meanwhile"), "{why}");
+                assert_eq!(on(&wip, CART).as_deref(), Some(FIX), "{when}");
+            }
+        });
+    }
+}
+
+/// What the pull request changed since the round began, and GitHub refuses to
+/// compare it: that is never "nobody changed anything". Read from the files it
+/// is the clash it is, and while those can't be read either nothing lands.
+#[test]
+fn an_unread_change_of_a_person_is_never_written_over() {
+    const THEIRS: &str = "export const summary = (c: Cart) => c.lines.length;\n";
+    deep(|| async {
+        let red = Arc::new(AtomicBool::new(false));
+        let mut r = shop_with(false, red.clone()).await;
+        writes_it_once(&r, &red, false);
+        looks(&mut r).await;
+        not_on_the_pull_request(&r);
+        let (_, round) = ended_held(&r);
+        let (base, wip) = (round.base_sha.clone(), round.wip_branch.clone());
+        let compared = {
+            let mut git = r.git.lock().unwrap();
+            let theirs = commit(&mut git, &base, "Count the lines", &[(CART, THEIRS)]);
+            let to = json!({ "sha": theirs }).to_string();
+            let at = format!("{REPO}/git/refs/heads/{BRANCH}");
+            git.answer("PATCH", &at, to.as_bytes());
+            refused(format!("/compare/{base}...{theirs}"))
+        };
+        let on = |r: &Shop, branch: &str| r.git.lock().unwrap().read(branch, CART);
+
+        {
+            let mut git = r.git.lock().unwrap();
+            git.refuses = Some("?recursive=1");
+            git.refuses_once = compared;
+        }
+        let landed = lands(&r, &wip, &base).await;
+        let crate::passes::round::Landed::Refused(why) = landed else {
+            panic!("{landed:?}");
+        };
+        assert!(why.contains("couldn't be read"), "{why}");
+        assert!(keeps_work(fault_of(&why)), "{why}");
+        assert_eq!(on(&r, &wip).as_deref(), Some(FIX));
+        assert_eq!(on(&r, BRANCH).as_deref(), Some(THEIRS));
+
+        r.git.lock().unwrap().refuses = compared;
+        red.store(false, Ordering::SeqCst);
+        retry(&mut r).await;
+        assert_eq!(on(&r, BRANCH).as_deref(), Some(THEIRS), "{}", r.story());
+    });
+}
+
+/// A round that begins on red CI asks first whether an earlier one left its
+/// fix. While GitHub doesn't say, nothing is counted, forgotten or reset, and
+/// the look after its answer lands the fix as the first would have.
+#[test]
+fn looks_github_did_not_answer_count_for_nothing() {
+    deep(|| async {
+        let mut r = shop(true, false).await;
+        let wip = run_round::wip_branch(BRANCH);
+        let counts = |r: &Shop| {
+            let row = r.aws.store.rows("runs").remove(0);
+            [
+                "stall_count",
+                "last_error_sig",
+                "auto_fix_pushes",
+                "ci_cycle",
+            ]
+            .map(|k| row[k].clone())
+        };
+        let (was, before) = (held_of(&r), counts(&r));
+        r.git.lock().unwrap().refuses = refused(format!("/compare/{BRANCH}...{wip}"));
+        for _ in 0..3 {
+            let commits = refused(format!("/commits?sha={wip}&per_page=100"));
+            r.git.lock().unwrap().refuses_once = commits;
+            r.time_passes();
+            r.resume(r.look()).await;
+            let left = r.git.lock().unwrap().refuses_once;
+            assert!(left.is_none(), "nothing read it\n{}", r.story());
+            assert_eq!(counts(&r), before, "{}", r.story());
+            let held = held_of(&r);
+            assert_eq!(held["why"], was["why"]);
+            assert_eq!(held["failures"], was["failures"]);
+            let on = r.git.lock().unwrap().read(&wip, CART);
+            assert_eq!(on.as_deref(), Some(FIX), "{}", r.story());
+        }
+        r.git.lock().unwrap().refuses = None;
+        looks(&mut r).await;
+        is_pushed_unasked(&r);
+    });
+}
+
+/// GitHub refuses that compare every time: the branch's own commits say that
+/// it stands on the pull request's head, and its fix lands.
+#[test]
+fn a_kept_fix_lands_without_the_compare() {
+    deep(|| async {
+        let mut r = shop(true, false).await;
+        let wip = run_round::wip_branch(BRANCH);
+        r.git.lock().unwrap().refuses = refused(format!("/compare/{BRANCH}...{wip}"));
+        looks(&mut r).await;
+        is_pushed_unasked(&r);
+    });
+    use crate::passes::round::stands_on;
+    let on = [json!({"sha": "fix"}), json!({"sha": "head"})];
+    assert!(stands_on(&on, "head"));
+    for head in ["fix", "newer", ""] {
+        assert!(!stands_on(&on, head), "{head}");
+    }
 }
 
 /// The same with a run an earlier version ended: its record says why the fix

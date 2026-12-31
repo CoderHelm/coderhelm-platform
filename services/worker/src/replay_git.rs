@@ -100,6 +100,9 @@ pub(crate) struct Git {
     /// Done once, before the next change to a path that ends so, or the next
     /// read of one given as `GET <end>`.
     pub meanwhile: Option<(String, Box<dyn FnOnce() + Send>)>,
+    /// Somebody's push right before the next change to a path that ends so:
+    /// the path's end, the branch and its new commit.
+    pub pushed_before: Option<(&'static str, String, String)>,
     /// Runs once, when the next commit is written.
     pub at_commit: Option<Box<dyn FnOnce() + Send>>,
     /// What the public npm registry publishes: `zod/3.0.0` and its hash.
@@ -137,6 +140,7 @@ impl Git {
             refuses: None,
             refuses_once: None,
             meanwhile: None,
+            pushed_before: None,
             at_commit: None,
             published: BTreeMap::new(),
         };
@@ -462,13 +466,15 @@ impl Git {
             "ahead"
         };
         let commits: Vec<Value> = ahead.iter().map(|s| self.commit_json(s)).collect();
+        let mut files = self.changed(&met, &h);
+        files.truncate(crate::clients::github::COMPARE_FILES_PAGE);
         (
             200,
             json!({
                 "status": status, "ahead_by": ahead.len(), "behind_by": behind,
                 "total_commits": ahead.len(), "commits": commits,
                 "base_commit": self.commit_json(&b), "merge_base_commit": self.commit_json(&met),
-                "files": self.changed(&met, &h)
+                "files": files
             }),
         )
     }
@@ -515,6 +521,10 @@ impl Git {
         };
         if let Some((_, happens)) = self.meanwhile.take_if(now) {
             happens();
+        }
+        let push = |(p, ..): &mut (&str, String, String)| method != "GET" && path.ends_with(*p);
+        if let Some((_, branch, sha)) = self.pushed_before.take_if(push) {
+            self.refs.insert(format!("heads/{branch}"), sha);
         }
         let once = self.refuses_once.take_if(|r| path.ends_with(*r));
         if once.is_some() || self.refuses.is_some_and(|r| path.ends_with(r)) {
@@ -589,6 +599,22 @@ impl Git {
                        "language": "TypeScript", "description": "The shop", "private": true,
                        "allow_squash_merge": true, "allow_merge_commit": true, "allow_rebase_merge": true}),
             )),
+            // A branch's commits, newest first.
+            ("GET", ["commits"]) if query.starts_with("sha=") => {
+                let of = query["sha=".len()..].split('&').next()?;
+                let Some(mut at) = self.commit_of(of) else {
+                    return Some(missing());
+                };
+                let mut out = vec![self.commit_json(&at)];
+                while let Some(up) = self.parents(&at).first().cloned() {
+                    if !self.commits.contains_key(&up) || out.len() == 100 {
+                        break;
+                    }
+                    out.push(self.commit_json(&up));
+                    at = up;
+                }
+                Some((200, json!(out)))
+            }
             ("POST", ["git", "blobs"]) => {
                 let c = s("content");
                 let bytes = if s("encoding") == "base64" {
