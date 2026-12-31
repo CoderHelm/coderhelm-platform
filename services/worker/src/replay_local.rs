@@ -10703,22 +10703,79 @@ mod who_approves {
                 if objects {
                     r.git.lock().unwrap().objects = Some("mia-ros");
                 } else {
-                    // Ana's machine works on a follow-up.
-                    let work = common::local_runs::store::Work {
-                        team_id: TEAM.into(),
-                        person_id: ANA.into(),
-                        run_id: r.run.clone(),
-                        round: 2,
-                        state: "claimed".into(),
-                        follow_up: true,
-                        ..Default::default()
-                    };
-                    r.tables().put_work(&work).await.unwrap();
+                    a_follow_up_works(&r).await;
                 }
                 r.merge_gate_with(approval).await;
                 assert_eq!(queued(), Some(false), "{}", what());
             });
         }
+    }
+
+    /// Ana's machine works on a follow-up of the pull request.
+    async fn a_follow_up_works(r: &Replay) {
+        let work = common::local_runs::store::Work {
+            team_id: TEAM.into(),
+            person_id: ANA.into(),
+            run_id: r.run.clone(),
+            round: 2,
+            state: "claimed".into(),
+            follow_up: true,
+            ..Default::default()
+        };
+        r.tables().put_work(&work).await.unwrap();
+    }
+
+    /// A look that waits for a round on a machine doesn't read the team's runs
+    /// for whose work it is. One that may merge reads all of them, and the
+    /// machine's work still needs somebody else.
+    #[test]
+    fn a_look_that_waits_for_a_machine_reads_no_runs() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            for n in 0..300 {
+                let on = [("status", json!("merged")), ("pr_number", json!(9_000 + n))];
+                has_another_run(&r, &format!("00CLOUD{n:03}"), &on);
+            }
+            let approved = |who| r.git.lock().unwrap().approved_by = vec![who];
+            let reads_all = || async {
+                let before = r.aws.store.rows_read();
+                r.merge_gate().await;
+                r.aws.store.rows_read() - before >= 300
+            };
+            a_follow_up_works(&r).await;
+            approved("devon-li");
+            assert!(!reads_all().await, "{}", r.gate_says());
+            let says = r.gate_says();
+            assert!(!r.merged() && says.contains("machine"), "{says}");
+            let t = r.tables();
+            t.delete_work(TEAM, ANA, &r.run).await.unwrap();
+            approved(ANAS);
+            assert!(reads_all().await, "{}", r.gate_says());
+            assert!(!r.merged(), "{}", r.gate_says());
+            assert!(r.gate_says().contains("someone other than Ana Moreau"));
+            approved("devon-li");
+            assert!(reads_all().await, "{}", r.gate_says());
+            assert!(r.merged(), "{}", r.gate_says());
+        });
+    }
+
+    /// A round that begins while the look reads whose work it is holds it too.
+    #[test]
+    fn a_round_that_begins_during_the_look_holds_the_merge() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            r.git.lock().unwrap().approved_by = vec!["devon-li"];
+            let key = Tables::blob_key(TEAM, &r.run, 0, "recheck");
+            let held = r.aws.store.stop_object_read(&key);
+            let begins = async {
+                held.came.notified().await;
+                a_follow_up_works(&r).await;
+                held.go.notify_one();
+            };
+            tokio::join!(r.merge_gate(), begins);
+            let says = r.gate_says();
+            assert!(!r.merged() && says.contains("machine"), "{says}");
+        });
     }
 
     /// The queue took it, and writing that down failed.
