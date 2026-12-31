@@ -11,8 +11,12 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
+use crate::agent::provider::ModelProvider;
 use crate::clients::github::{FileOp, GitHubClient, NotToDefault};
+use crate::clients::sandbox::SandboxClient;
 use crate::models::AwaitMergeMessage;
+use crate::passes::generators::{self, Ran};
+use crate::passes::incidents::fixture::fn_src;
 use crate::passes::restack::{self, Repo as _};
 use crate::passes::resume::start_conflict_round;
 use crate::passes::shared_branch;
@@ -41,12 +45,16 @@ struct Pr {
     rule: &'static str,
     /// What another open pull request merges into.
     other_into: &'static str,
+    /// That one is opened only once the base was tried and conflicted.
+    meanwhile: bool,
     /// The branch the team's settings release from.
     releases: &'static str,
     /// A read GitHub doesn't answer: how its path ends, or its query.
     unread: &'static str,
     /// GitHub fails there, where it else says no.
     down: bool,
+    /// It answers when asked again.
+    recovers: bool,
 }
 
 fn pr(head: &'static str, base: &'static str, is: &'static str) -> Pr {
@@ -59,9 +67,11 @@ fn pr(head: &'static str, base: &'static str, is: &'static str) -> Pr {
         ruleset: "",
         rule: "non_fast_forward",
         other_into: "",
+        meanwhile: false,
         releases: "",
         unread: "",
         down: false,
+        recovers: false,
     }
 }
 
@@ -124,10 +134,16 @@ async fn world(pr: Pr) -> World {
     let http = replay_local::github({
         let (git, said, asked, pr) = (git.clone(), said.clone(), asked.clone(), pr.clone());
         Arc::new(move |method, path, body| {
-            asked.lock().unwrap().push(format!("{method} {path}"));
+            let line = format!("{method} {path}");
+            let before = asked.lock().unwrap().contains(&line);
+            asked.lock().unwrap().push(line);
             let (bare, query) = path.split_once('?').unwrap_or((path, ""));
             let unread = |u: &str| bare.ends_with(u) || query.split('&').any(|q| q == u);
-            if method == "GET" && !pr.unread.is_empty() && unread(pr.unread) {
+            if method == "GET"
+                && !pr.unread.is_empty()
+                && unread(pr.unread)
+                && !(pr.recovers && before)
+            {
                 return (if pr.down { 502 } else { 400 }, json!({"message": "No"}));
             }
             if bare.contains("/issues/") && bare.contains("comments") {
@@ -173,7 +189,9 @@ async fn world(pr: Pr) -> World {
                 for p in &mut open {
                     as_github_has_it(&pr, &git, p);
                 }
-                if query.contains("base=") && !pr.other_into.is_empty() {
+                let tried = format!("POST {REPO}/merges");
+                let there = !pr.meanwhile || asked.lock().unwrap().contains(&tried);
+                if query.contains("base=") && !pr.other_into.is_empty() && there {
                     open.push(json!({"number": 9, "base": {"ref": pr.other_into}}));
                 }
                 v = json!(open);
@@ -547,6 +565,159 @@ fn the_base_of_another_pull_request() {
         let mut pr = pr("notes", "main", "dirty");
         pr.other_into = "notes";
         a_person_does_it(pr, "the base of pull request #9").await;
+    });
+}
+
+/// Settling a conflict can take minutes: a branch that others came to work
+/// from meanwhile is not written to.
+#[test]
+fn the_base_of_another_pull_request_opened_meanwhile() {
+    deep(|| async {
+        let mut pr = pr("notes", "main", "dirty");
+        (pr.other_into, pr.meanwhile) = ("notes", true);
+        let w = nothing_moves(pr).await;
+        let asked = w.asked.lock().unwrap().clone();
+        let place = |what: &str| asked.iter().position(|a| a.contains(what));
+        let (looked, tried) = (place("base=notes"), place(&format!("POST {REPO}/merges")));
+        // It was nobody's base at the first look, and the merge was tried.
+        assert!(looked.is_some() && looked < tried, "{}", w.story());
+        // The gate's next look says who does it.
+        let before = w.git.lock().unwrap().refs.clone();
+        w.gate().await;
+        assert!(
+            w.told().contains("the base of pull request #9"),
+            "{}",
+            w.told()
+        );
+        assert_eq!(w.git.lock().unwrap().refs, before, "{}", w.story());
+    });
+}
+
+/// After the merge a tool writes the lockfiles and generated files again, for
+/// minutes. A branch others came to work from meanwhile gets nothing more.
+/// Says what the run's page then tells, and whether it was committed.
+async fn a_tool_wrote(file: &str, pr: Pr) -> (bool, String) {
+    let w = world(pr).await;
+    let (github, msg, state) = (w.github(), ticket("SHOP-7"), &w.state);
+    let table = &state.config.settings_table_name;
+    let provider = ModelProvider::load_for_team(&state.dynamo, table, TEAM);
+    let provider = provider.await.unwrap();
+    let work = generators::LockWork {
+        state,
+        msg: &msg,
+        github: &github,
+        branch: "notes",
+        run_id: "R1",
+        deadline: None,
+        provider: &provider,
+    };
+    let before = w.git.lock().unwrap().refs.clone();
+    let files = vec![(file.to_string(), "written again\n".to_string())];
+    let (none, its) = (Default::default(), [file.to_string()]);
+    let mut done = generators::Rewritten::default();
+    if common::lockfile_sync::lock_manager(file).is_some() {
+        let (builds, s3, logs) = (&state.codebuild, &state.s3, &state.logs);
+        let job = generators::LockJob {
+            github: &github,
+            owner: "fernway",
+            repo: "shop",
+            branch: "notes",
+            run_id: "R1",
+            sandbox: &SandboxClient::new(builds, s3, logs, "", ""),
+            node: None,
+            deadline: None,
+            build_no: 0,
+            message: "Write the lockfile again",
+        };
+        let built = generators::LockRepair {
+            written: its.to_vec(),
+            ..Default::default()
+        };
+        let rep = generators::commit_locks(&job, files, &none, built, Some(&work)).await;
+        done.locks(&its, &rep);
+    } else {
+        let by = ("typegen", "npm run typegen");
+        match generators::commit_generated(&work, by, files, &none, None, true).await {
+            Ran::Regenerated(changed) => done.ran(&its, &changed),
+            Ran::Held(held) => done.hold(&its, held),
+            other => panic!("{other:?}"),
+        }
+    }
+    let moved = w.git.lock().unwrap().refs != before;
+    assert_eq!(done.written.contains(&its[0]), moved, "{done:?}");
+    (moved, done.note("main"))
+}
+
+#[test]
+fn a_file_a_tool_wrote_after_the_merge() {
+    deep(|| async {
+        for (file, tool) in [
+            ("pnpm-lock.yaml", "its package manager"),
+            ("src/types.ts", "its own tool"),
+        ] {
+            let plain = pr("notes", "main", "dirty");
+            let (moved, note) = a_tool_wrote(file, plain.clone()).await;
+            assert!(moved && note.contains("and committed"), "{note}");
+
+            let mut shared = plain.clone();
+            shared.other_into = "notes";
+            let (moved, note) = a_tool_wrote(file, shared).await;
+            assert!(!moved, "{note}");
+            assert_eq!(
+                note,
+                format!(
+                    "The merge of `main` took `main`'s version of the files a tool writes, \
+                     never a model's merge of them. CoderHelm didn't write `{file}` again, \
+                     because the branch is now the base of pull request #9. If the checks fail \
+                     on it, write it with {tool}."
+                )
+            );
+
+            // GitHub fails: asked once more, then nothing is written.
+            let mut down = plain;
+            (down.unread, down.down) = ("base=notes", true);
+            let (moved, note) = a_tool_wrote(file, down.clone()).await;
+            assert!(!moved, "{note}");
+            let why = "because it couldn't read whether others work from this branch. If";
+            assert!(note.contains(why) && !note.contains("502"), "{note}");
+            down.recovers = true;
+            let (moved, note) = a_tool_wrote(file, down).await;
+            assert!(moved, "{note}");
+        }
+    });
+    // Asked only after a merge, for both kinds of file. A shared branch ends
+    // it: no generator is started, and the files left are named with it.
+    let src = include_str!("../generators.rs");
+    let after = fn_src(src, "async fn rewrite_after_merge(");
+    for part in [
+        "MERGE_BUILD, true)",
+        "after_merge: true",
+        "if out.stopped().is_none() && gens",
+        "Some(held) if !unsaid.is_empty() => out.hold(&unsaid, held)",
+    ] {
+        assert!(after.contains(part), "{part}");
+    }
+}
+
+/// CoderHelm's own prefixes say whose branch it is before there is a pull
+/// request, a run's record or a ticket.
+#[test]
+fn coderhelms_own_prefixes() {
+    deep(|| async {
+        for (head, own) in [
+            ("coderhelm/notes", true),
+            ("coderhelm-notes", true),
+            ("coderhelmet", false),
+            ("notes", false),
+        ] {
+            let mut pr = pr(head, "main", "dirty");
+            (pr.classic, pr.other_into) = (head, head);
+            let w = world(pr).await;
+            w.git.lock().unwrap().pull = None;
+            let g = w.github();
+            let said = shared_branch::check(&w.state, &g, TEAM, "fernway", "shop", head).await;
+            assert_eq!(said.is_ok(), own, "{head}: {said:?}\n{}", w.story());
+        }
     });
 }
 

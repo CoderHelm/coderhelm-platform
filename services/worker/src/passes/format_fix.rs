@@ -349,7 +349,7 @@ pub(crate) async fn run(job: &LockJob<'_>, plan: &Plan) -> Formatted {
         .sandbox
         .run_codegen(
             job.run_id,
-            job.nonce,
+            job.build_no,
             &source,
             &plan.cmd,
             job.node,
@@ -433,7 +433,7 @@ pub(crate) async fn repair(w: &LockWork<'_>, nonce: usize) -> Formatted {
             sandbox: &sandbox,
             node: node.as_deref(),
             deadline: w.deadline,
-            nonce: 900 + nonce,
+            build_no: 900 + nonce,
             message: &message,
         },
         &plan,
