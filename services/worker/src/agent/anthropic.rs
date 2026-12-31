@@ -1062,7 +1062,14 @@ pub async fn converse_tool_loop(
         );
 
         let asked_at = common::agent_log::now();
-        let response = send_request(client, &request, usage).await?;
+        let sent = send_request(client, &request, usage);
+        let response = if tools.is_empty() {
+            sent.await?
+        } else {
+            let effort = request.output_config.as_ref();
+            let effort = effort.and_then(|c| c["effort"].as_str()).unwrap_or("");
+            common::usage::as_agent(effort.to_string(), sent).await?
+        };
         let answered_at = common::agent_log::now();
 
         if let Some(refusal) = response.refusal() {
@@ -3215,6 +3222,7 @@ mod accounting_tests {
                 tag: String::new(),
                 run_id: String::new(),
                 subject: String::new(),
+                agent: None,
             };
             let (expr, names, values) = record_expression(&rec, false);
             for part in expr.trim_start_matches("ADD ").split(", ") {

@@ -1,3 +1,4 @@
+use common::run_state::TaskMarks;
 use serde_json::json;
 use std::collections::HashSet;
 use tracing::warn;
@@ -1307,7 +1308,12 @@ pub async fn run(
     let model_id = provider.implement_model_for(chosen_model.as_deref(), complexity);
     // The run page says which model coded.
     if let Some(rid) = run_id {
-        record_coded_with(state, &msg.team_id, rid, model_id, "").await;
+        // A round for a pull request has work of its own, not the plan's.
+        let marks = match common::run_round::pr_branch_of(branch) {
+            None => task_tracker.follow(state, &msg.team_id, rid).await,
+            Some(_) => None,
+        };
+        record_coded_with(state, &msg.team_id, rid, model_id, "", marks).await;
     }
     let opts = llm::ConverseOptions {
         max_turns: match complexity {
@@ -2464,6 +2470,41 @@ struct TaskTracker {
     /// The round's repository and the tasks it was given.
     repo: String,
     round: String,
+    /// The run whose record says which task the coder is at
+    /// ([`TaskTracker::follow`]).
+    following: tokio::sync::Mutex<Option<Following>>,
+}
+
+/// The run a [`TaskTracker`] tells which task the coder is at.
+struct Following {
+    dynamo: aws_sdk_dynamodb::Client,
+    table: String,
+    team: String,
+    run_id: String,
+    marks: TaskMarks,
+}
+
+impl Following {
+    /// The tasks ticked in `after` were begun now.
+    async fn began(&mut self, before: &str, after: &str) {
+        self.marks
+            .began(before, after, chrono::Utc::now().timestamp());
+        let wrote = self
+            .dynamo
+            .update_item()
+            .table_name(&self.table)
+            .key("team_id", super::attr_s(&self.team))
+            .key("run_id", super::attr_s(&self.run_id))
+            .condition_expression("attribute_exists(run_id)")
+            .update_expression("SET #m = :m")
+            .expression_attribute_names("#m", common::run_state::TASKS_FIELD)
+            .expression_attribute_values(":m", super::attr_s(&self.marks.to_json()))
+            .send()
+            .await;
+        if let Err(e) = wrote {
+            warn!(run_id = %self.run_id, error = %e, "Which task the coder is at wasn't kept");
+        }
+    }
 }
 
 impl TaskTracker {
@@ -2482,20 +2523,49 @@ impl TaskTracker {
             tasks_md: std::sync::Mutex::new(tasks_md.to_string()),
             repo: repo.to_string(),
             round: round.to_string(),
+            following: Default::default(),
         }
+    }
+
+    /// From here on the run's record says which task the coder is at. The
+    /// marks it begins with, for the write that is made now anyway; `None`
+    /// when there is no list or what is there can't be read.
+    async fn follow(&self, state: &WorkerState, team: &str, run_id: &str) -> Option<String> {
+        let list = self.tasks_md.lock().unwrap().clone();
+        let table = &state.config.runs_table_name;
+        let before = common::run_state::read_marks(&state.dynamo, table, team, run_id)
+            .await
+            .map_err(|e| warn!(run_id, error = %e, "The run's tasks weren't read"))
+            .ok()?;
+        let marks = TaskMarks::coding(before, &list);
+        if marks.total == 0 {
+            return None;
+        }
+        let json = marks.to_json();
+        *self.following.lock().await = Some(Following {
+            dynamo: state.dynamo.clone(),
+            table: table.clone(),
+            team: team.to_string(),
+            run_id: run_id.to_string(),
+            marks,
+        });
+        Some(json)
     }
 
     /// Check off tasks whose descriptions mention any of the given file paths, then write to S3.
     async fn mark_files_done(&self, paths: &[&str]) {
-        let updated = {
+        let mut following = self.following.lock().await;
+        let (before, updated) = {
             let mut md = self.tasks_md.lock().unwrap();
             let ticked = super::plan_whole::tick_round(&md, &self.repo, &self.round, paths);
             let Some(new_md) = ticked else {
                 return;
             };
-            *md = new_md.clone();
-            new_md
+            (std::mem::replace(&mut *md, new_md.clone()), new_md)
         };
+        if let Some(f) = following.as_mut() {
+            f.began(&before, &updated).await;
+        }
         if let Err(e) = self
             .s3
             .put_object()
@@ -6416,19 +6486,33 @@ mod log_outcome_tests {
 }
 
 /// Records which model wrote a run's code in the cloud, for the run page.
-async fn record_coded_with(state: &WorkerState, team: &str, run_id: &str, model: &str, note: &str) {
-    let _ = state
+/// `marks`: where the plan's tasks stand, when the step codes the plan.
+async fn record_coded_with(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    model: &str,
+    note: &str,
+    marks: Option<String>,
+) {
+    let write = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
         .key("team_id", super::attr_s(team))
         .key("run_id", super::attr_s(run_id))
         .condition_expression("attribute_exists(run_id)")
-        .update_expression("SET coded_with = :m, code_model_note = :n")
         .expression_attribute_values(":m", super::attr_s(model))
-        .expression_attribute_values(":n", super::attr_s(note))
-        .send()
-        .await;
+        .expression_attribute_values(":n", super::attr_s(note));
+    let set = "SET coded_with = :m, code_model_note = :n";
+    let write = match marks {
+        Some(marks) => write
+            .update_expression(format!("{set}, #t = :t"))
+            .expression_attribute_names("#t", common::run_state::TASKS_FIELD)
+            .expression_attribute_values(":t", super::attr_s(&marks)),
+        None => write.update_expression(set),
+    };
+    let _ = write.send().await;
 }
 
 #[cfg(test)]

@@ -626,8 +626,13 @@ async fn progress_of(
         .unwrap_or(None);
     let Some(b) = brief else { return (0, 0, None) };
     let events = t.events(team, run, round).await.unwrap_or_default();
-    let mut done: BTreeSet<String> = b
-        .plan
+    // Numbers that repeat are told for the first repository's tasks only.
+    let repeat = runner_api::run::numbers_repeat(b.tasks().map(|t| t.id.as_str()));
+    let plan: Vec<_> = b
+        .tasks()
+        .take(if repeat { b.plan.len() } else { usize::MAX })
+        .collect();
+    let mut done: BTreeSet<String> = plan
         .iter()
         .filter(|p| p.done)
         .map(|p| p.id.clone())
@@ -648,8 +653,8 @@ async fn progress_of(
             }
         }
     }
-    let title = current.and_then(|c| b.plan.iter().find(|p| p.id == c).map(|p| p.title.clone()));
-    (done.len() as u32, b.plan.len() as u32, title)
+    let title = current.and_then(|c| plan.iter().find(|p| p.id == c).map(|p| p.title.clone()));
+    (done.len() as u32, plan.len() as u32, title)
 }
 
 /// `GET /api/local-runs/me`: the person's card.

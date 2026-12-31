@@ -75,6 +75,15 @@ pub(crate) fn plan_tasks(tasks: &str) -> Vec<PlanTask> {
     out
 }
 
+/// `tasks` numbered on after the `before` tasks of the plan's repositories
+/// that come first: a number stands for one task of the whole plan.
+pub(crate) fn numbered_after(mut tasks: Vec<PlanTask>, before: usize) -> Vec<PlanTask> {
+    for (n, t) in tasks.iter_mut().enumerate() {
+        t.id = format!("t{}", before + n + 1);
+    }
+    tasks
+}
+
 /// The files the brief lets the round change: every file the plan names.
 pub(crate) fn plan_scope(tasks: &[PlanTask]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -783,6 +792,17 @@ mod tests {
         - [ ] [modify] src/cart/total.ts: round the total once\n\
         - [x] [create] src/cart/total.test.ts: cover the rounding\n\
         Some prose that is not a task.\n";
+
+    /// The second repository's tasks go on where the first one's end, as they
+    /// do in the plan's one list.
+    #[test]
+    fn a_number_stands_for_one_task_of_the_whole_plan() {
+        let first = plan_tasks(PLAN);
+        let second = numbered_after(plan_tasks(PLAN), first.len());
+        let ids: Vec<&str> = first.iter().chain(&second).map(|t| &*t.id).collect();
+        assert_eq!(ids, ["t1", "t2", "t3", "t4"]);
+        assert!(!common::local_runs::api::run::numbers_repeat(ids));
+    }
 
     #[test]
     fn the_brief_carries_one_task_per_checklist_line_and_its_files() {

@@ -10,21 +10,24 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use chrono::{DateTime, SecondsFormat, Utc};
 use common::local_runs::store::{person_of, RunRecord};
 use common::plan_repos::PlanRepos;
+use common::run_state::{AgentNow, TaskMarks, AGENT_FIELD, TASKS_FIELD};
 use common::run_status as rs;
 use common::steer::Route;
 use runner_api::machines::{Executor, LocalState};
 use runner_api::progress::{Event, StepStatus, Summary};
 use runner_api::run::RoundKind;
 use runner_api::run_now::{
-    model_name, note_words, PullChecks, RunNow, RunPull, RunSpec, RunStep, RunTask, ANSWER, CANCEL,
-    DONE, NEXT, NOW, RETRY, SAY, STUCK,
+    model_name, note_words, ContextUse, PullChecks, RunNow, RunPull, RunSpec, RunStep, RunTask,
+    ANSWER, CANCEL, DONE, NEXT, NOW, RETRY, SAY, STUCK,
 };
 use runner_api::steer::RunRow;
 
 use super::run_search::Item;
 
 /// What [`live`] reads beside a [`RunRow`]'s own fields.
-pub(crate) const FIELDS: [&str; 25] = [
+pub(crate) const FIELDS: [&str; 27] = [
+    AGENT_FIELD,
+    TASKS_FIELD,
     "pass_history",
     "last_note",
     "last_note_at",
@@ -216,6 +219,30 @@ fn coded(i: &Item) -> bool {
             && (!before(&text(i, "current_pass")) || !waits.contains(&text(i, "status").as_str())))
 }
 
+/// The cloud's coder works on the plan now.
+fn coding(i: &Item) -> bool {
+    text(i, "status") == rs::RUNNING
+        && text(i, "current_pass") == "implement"
+        && text(i, "executor") != "local"
+        && text(i, "github_wait").trim().is_empty()
+        && person_of(i).is_none()
+}
+
+/// What the record says of the plan's tasks, when it is of `total` of them.
+fn marks(i: &Item, total: Option<u32>) -> Option<TaskMarks> {
+    TaskMarks::of_item(i).filter(|m| m.total > 0 && total.is_none_or(|t| t == m.total))
+}
+
+/// The marks are of the work that goes on now: the cloud's coder's, or the
+/// machine's round's.
+fn is_now(i: &Item, m: &TaskMarks) -> bool {
+    let rec = RunRecord::from_item(i);
+    match m.round {
+        0 => coding(i),
+        n => rec.executor == Executor::Local && rec.round == n && goes_on(&rec.status),
+    }
+}
+
 /// How many of the plan's tasks are done, and how many there are, from its
 /// saved `list` (empty when it wasn't read). A list without every
 /// repository's part, because one was linked in later, isn't the whole plan:
@@ -242,6 +269,12 @@ pub(crate) fn counts(i: &Item, list: &str) -> (Option<u32>, Option<u32>) {
         0 if total == 0 => looked,
         n => Some(n),
     };
+    // While it codes, the one it is at is ticked and not done.
+    let told = marks(i, (total > 0).then_some(total));
+    if let Some(m) = told.as_ref().filter(|m| is_now(i, m)) {
+        return (Some(m.done), Some(m.total));
+    }
+    let total = told.map_or(total, |m| m.total);
     let fits = |n: &u32| total == 0 || *n <= total;
     (done.filter(fits), (total > 0).then_some(total))
 }
@@ -471,9 +504,16 @@ pub(crate) fn live(i: &Item, row: &RunRow, who: &Who) -> RunNow {
     ];
     let on_machine = machine_step(&rec).is_some();
     let step = step_of(&rec, row);
+    // What the step's agent worked with last. One from before the step says
+    // nothing of it.
+    let agent = AgentNow::of_item(i).filter(|a| {
+        let since = step_since(i, &step).map(|t| t.timestamp_millis());
+        working && !on_machine && since.is_some_and(|t| a.at >= t)
+    });
     // Which model a machine's round runs on, only the round says.
     let model = match step.as_str() {
         _ if on_machine => String::new(),
+        _ if agent.is_some() => agent.as_ref().map(|a| a.model.clone()).unwrap_or_default(),
         "plan" if working => text(i, "planned_with"),
         "implement" if working => text(i, "coded_with"),
         _ => String::new(),
@@ -502,8 +542,13 @@ pub(crate) fn live(i: &Item, row: &RunRow, who: &Who) -> RunNow {
         started_at: at(&row.started_at),
         phase_since: phase.map(said).unwrap_or_default(),
         model: model_name(&model),
-        effort: String::new(),
-        context: None,
+        effort: agent.as_ref().map(|a| a.effort.clone()).unwrap_or_default(),
+        context: agent.filter(|a| a.used > 0).map(|a| ContextUse {
+            used: a.used,
+            limit: common::model_caps::caps(&a.model)
+                .context
+                .filter(|l| *l >= a.used),
+        }),
         tasks_done,
         tasks_total,
         can: can(i, &rec, row, who),
@@ -600,9 +645,17 @@ fn checklist(tasks: &str) -> Vec<RunTask> {
         .collect()
 }
 
-/// The tasks of the plan's saved list. One is done once the coder ticked it.
-/// What the others are is only known before the coding starts and once the
-/// count says all of them: which one it is at isn't kept.
+/// When the coding that is over ended: the start of the step after it.
+fn coded_until(i: &Item) -> Option<DateTime<Utc>> {
+    let all = passes(i);
+    let last = all.iter().rposition(|(p, _)| p == "implement")?;
+    all.get(last + 1).and_then(|(_, t)| time(t))
+}
+
+/// The tasks of the plan's saved list. One is done once the coder ticked it,
+/// except the one it is at. What the others are is only known before the
+/// coding starts, while the record says which one it is at, and once the
+/// count says all of them.
 pub(crate) fn cloud_tasks(i: &Item, plan: &str) -> Vec<RunTask> {
     let mut all = checklist(plan);
     let state = if !coded(i) {
@@ -614,6 +667,27 @@ pub(crate) fn cloud_tasks(i: &Item, plan: &str) -> Vec<RunTask> {
     };
     for t in all.iter_mut().filter(|t| t.state.is_empty()) {
         t.state = state.into();
+    }
+    let Some(m) = marks(i, u32::try_from(all.len()).ok()) else {
+        return all;
+    };
+    let now = coding(i) && m.round == 0;
+    for (n, t) in (1u32..).zip(all.iter_mut()) {
+        let (began, ended) = m.at.get(&n).copied().unwrap_or_default();
+        let here = m.now == Some(n);
+        if now && here {
+            t.state = NOW.into();
+        } else if t.state.is_empty() && m.stuck.contains(&n) {
+            t.state = STUCK.into();
+        } else if now && t.state.is_empty() && began == 0 {
+            t.state = NEXT.into();
+        }
+        t.started_at = at_secs(began).map(said).unwrap_or_default();
+        if t.state == DONE {
+            let last = || coded_until(i).filter(|_| here && m.round == 0);
+            let ended = at_secs(ended).or_else(last);
+            t.done_at = ended.map(said).unwrap_or_default();
+        }
     }
     all
 }
@@ -1274,6 +1348,82 @@ mod tests {
         assert_eq!(counts(&i, &ticked), (Some(1), Some(2)));
         // Nothing ticked while it codes: how many are done isn't known.
         assert_eq!(counts(&i, plan), (None, Some(2)));
+    }
+
+    /// The task the coder is at is ticked and not done; the ones before it
+    /// have their times, and the last one ends with the coding.
+    #[test]
+    fn a_coder_in_the_cloud_says_which_task_it_is_at() {
+        let secs = |t: &str| time(&format!("2026-12-18T{t}:00Z")).unwrap().timestamp();
+        let plan = "- [ ] src/a.ts: add\n- [ ] src/b.ts: use\n- [ ] src/c.ts: test\n";
+        let one = plan.replacen("[ ]", "[x]", 1);
+        let two = one.replacen("[ ]", "[x]", 1);
+        let mut m = TaskMarks::coding(None, plan);
+        m.began(plan, &one, secs("14:11"));
+        m.began(&one, &two, secs("14:15"));
+        let mut i = item("running", &[(TASKS_FIELD, &m.to_json())]);
+        went(&mut i, &[("plan", "14:01"), ("implement", "14:10")]);
+        let told = |i: &Item| -> Vec<(String, String, String)> {
+            let all = cloud_tasks(i, &two).into_iter();
+            all.map(|t| (t.state, t.started_at, t.done_at)).collect()
+        };
+        let t = |s: &str, from: &str, to: &str| {
+            let at = |m: &str| match m {
+                "" => String::new(),
+                m => format!("2026-12-18T14:{m}:00Z"),
+            };
+            (s.to_string(), at(from), at(to))
+        };
+        let next = t("next", "", "");
+        assert_eq!(told(&i), [t("done", "11", "15"), t("now", "15", ""), next]);
+        assert_eq!(counts(&i, &two), (Some(1), Some(3)));
+        // The list, which reads no plan, says the same.
+        let n = said_of(&i, &PRIYA);
+        assert_eq!((n.tasks_done, n.tasks_total), (Some(1), Some(3)));
+        // The coding is over.
+        went(&mut i, &[("implement", "14:10"), ("pr", "14:30")]);
+        i.insert("current_pass".into(), A::S("pr".into()));
+        let after = [t("done", "11", "15"), t("done", "15", "30"), t("", "", "")];
+        assert_eq!(told(&i), after);
+        assert_eq!(counts(&i, &two), (Some(2), Some(3)));
+        // The marks of another plan say nothing of this one.
+        let other = cloud_tasks(&i, "- [x] src/z.ts: other\n");
+        assert_eq!(other[0].started_at, "");
+    }
+
+    /// The model, the effort and the context are those of the step's agent.
+    #[test]
+    fn a_run_in_the_cloud_says_what_its_agent_works_with() {
+        let agent = |t: &str, used: u64| {
+            let at = time(&format!("2026-12-18T{t}:00Z")).unwrap();
+            AgentNow {
+                model: "claude-opus-5-6".into(),
+                effort: "high".into(),
+                used,
+                at: at.timestamp_millis(),
+            }
+            .to_json()
+        };
+        let of = |agent: &str| {
+            let mut i = item(
+                "running",
+                &[(AGENT_FIELD, agent), ("coded_with", "claude-sonnet-5-6")],
+            );
+            went(&mut i, &[("plan", "14:01"), ("implement", "14:10")]);
+            said_of(&i, &PRIYA)
+        };
+        let n = of(&agent("14:12", 84_200));
+        assert_eq!((n.model.as_str(), n.effort.as_str()), ("Opus 5.6", "high"));
+        let context = ContextUse {
+            used: 84_200,
+            limit: Some(1_000_000),
+        };
+        assert_eq!(n.context, Some(context));
+        // The planner's last call isn't the coder's.
+        let n = of(&agent("14:05", 84_200));
+        assert_eq!((n.model.as_str(), n.effort.as_str()), ("Sonnet 5.6", ""));
+        assert!(n.context.is_none());
+        assert!(FIELDS.contains(&AGENT_FIELD) && FIELDS.contains(&TASKS_FIELD));
     }
 
     /// A plan across repositories has one list with a part for each. One

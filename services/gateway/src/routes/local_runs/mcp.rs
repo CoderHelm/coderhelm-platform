@@ -801,6 +801,46 @@ pub async fn attach_voyage(state: &AppState, team: &str, run: &str, v: &mut Valu
     }
 }
 
+/// Where the plan's tasks stand once `task_id` is reported, for the run's
+/// record. `None` for a round with tasks of its own (a fix, a plan), when a
+/// number stands for two tasks, when the record has the marks of a plan with
+/// other tasks, and when it can't be read.
+async fn marks_with(
+    t: &common::local_runs::store::Tables,
+    c: &RunClaims,
+    brief: Option<&runner_api::run::Brief>,
+    task_id: &str,
+    status: StepStatus,
+) -> Option<common::run_state::TaskMarks> {
+    use common::run_state::{read_marks, Said, TaskMarks};
+    use runner_api::run::RoundKind as K;
+    let b = brief.filter(|b| matches!(b.kind, K::Initial | K::Answer | K::Continue))?;
+    let ids: Vec<&str> = b.tasks().map(|t| t.id.as_str()).collect();
+    if runner_api::run::numbers_repeat(ids.iter().copied()) {
+        return None;
+    }
+    let n = ids.iter().position(|id| *id == task_id)? + 1;
+    let ticked: Vec<bool> = b.tasks().map(|t| t.done).collect();
+    let before = read_marks(&t.dynamo, &t.runs, &c.team_id, &c.run)
+        .await
+        .map_err(|e| warn!(error = %e, "The run's tasks weren't read"))
+        .ok()?;
+    if before
+        .as_ref()
+        .is_some_and(|m| m.total as usize != ticked.len())
+    {
+        return None;
+    }
+    let said = match status {
+        StepStatus::Started => Said::Started,
+        StepStatus::Done | StepStatus::Skipped => Said::Done,
+        StepStatus::Blocked => Said::Stuck,
+    };
+    let n = u32::try_from(n).ok()?;
+    let at = super::now();
+    Some(TaskMarks::told(before, c.round, &ticked, n, said, at))
+}
+
 /// A plan task's progress, as a summary under the lease.
 async fn report_step(state: &AppState, call: &RunCall, id: &Value, args: &Value) -> Response {
     let c = &call.claims;
@@ -824,8 +864,8 @@ async fn report_step(state: &AppState, call: &RunCall, id: &Value, args: &Value)
         .await
         .unwrap_or(None);
     // A plan round's one step is the plan itself (task `plan`).
-    if !brief.is_some_and(|b| {
-        b.plan.iter().any(|p| p.id == task_id)
+    if !brief.as_ref().is_some_and(|b| {
+        b.tasks().any(|p| p.id == task_id)
             || (b.kind == runner_api::run::RoundKind::Plan && task_id == "plan")
     }) {
         return text_error(id, "That task isn't in this round's plan.");
@@ -841,13 +881,20 @@ async fn report_step(state: &AppState, call: &RunCall, id: &Value, args: &Value)
             note,
         },
     };
+    let mut sets = vec![("local_step_at", AttributeValue::N(super::now().to_string()))];
+    if let Some(marks) = marks_with(&t, c, brief.as_ref(), &task_id, status).await {
+        sets.push((
+            common::run_state::TASKS_FIELD,
+            AttributeValue::S(marks.to_json()),
+        ));
+    }
     match t
         .fenced(
             &c.team_id,
             &c.run,
             &local_holder(&c.device),
             c.epoch,
-            &[("local_step_at", AttributeValue::N(super::now().to_string()))],
+            &sets,
             None,
         )
         .await

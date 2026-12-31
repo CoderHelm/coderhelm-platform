@@ -1658,6 +1658,7 @@ mod tests {
             tag: String::new(),
             run_id: String::new(),
             subject: "pr_acme/web#7".into(),
+            agent: None,
         };
         let (_, names, values) = crate::usage::hour_expression(&rec, false);
         let item: Item = names

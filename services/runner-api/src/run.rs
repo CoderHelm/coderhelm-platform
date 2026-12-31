@@ -334,6 +334,12 @@ pub struct RepoPart {
 }
 
 impl Brief {
+    /// Every task of the round: `repo`'s first, then each part's.
+    pub fn tasks(&self) -> impl Iterator<Item = &PlanTask> {
+        let parts = self.parts.iter().flat_map(|p| &p.plan);
+        self.plan.iter().chain(parts)
+    }
+
     /// Every repository the round works in: `repo` first, then the parts.
     pub fn repos(&self) -> Vec<String> {
         std::iter::once(self.repo.clone())

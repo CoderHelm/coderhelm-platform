@@ -610,10 +610,7 @@ async fn round_of(
     let brief: Option<runner_api::run::Brief> = t.blob(&key).await.unwrap_or(None);
     let events = t.events(team, &rec.run_id, rec.round).await;
     let plan = brief
-        .map(|b| {
-            let parts = b.parts.into_iter().flat_map(|p| p.plan);
-            b.plan.into_iter().chain(parts).collect()
-        })
+        .map(|b| b.tasks().cloned().collect())
         .unwrap_or_default();
     (plan, events.unwrap_or_default())
 }

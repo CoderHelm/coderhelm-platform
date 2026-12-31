@@ -622,6 +622,17 @@ pub fn step_leased() -> bool {
 }
 
 tokio::task_local! {
+    static AGENT: String;
+}
+
+/// Run `fut`, a turn of an agent with tools, at `effort` ("" for a model
+/// that takes none). The run's record keeps what the last such call worked
+/// with ([`crate::run_state::AgentNow`]), in the write that counts it.
+pub async fn as_agent<F: std::future::Future>(effort: String, fut: F) -> F::Output {
+    AGENT.scope(effort, fut).await
+}
+
+tokio::task_local! {
     static SUBJECT: String;
 }
 
@@ -1094,6 +1105,11 @@ pub struct CallRecord {
     /// "": the hourly rows count spend per subject (the run when empty).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subject: String,
+    /// The effort of an agent's turn ([`as_agent`]); `None` for any other
+    /// call. Said as it happens only: a call counted later isn't what the
+    /// run works with then.
+    #[serde(skip)]
+    pub agent: Option<String>,
 }
 
 impl CallRecord {
@@ -1111,6 +1127,7 @@ impl CallRecord {
             tag: current_tag(),
             run_id: current_run(),
             subject: current_subject(),
+            agent: AGENT.try_with(|e| e.clone()).ok(),
         }
     }
 
@@ -1400,6 +1417,32 @@ pub fn run_add_expression(
     ])
 }
 
+/// What a call writes on its run's record: [`run_add_expression`], and what
+/// the agent works with when the call is an agent's turn with a count of its
+/// own.
+fn run_expression(
+    rec: &CallRecord,
+    recovered: bool,
+) -> (
+    String,
+    HashMap<String, String>,
+    HashMap<String, AttributeValue>,
+) {
+    let (mut expr, mut names, mut values) = run_add_expression(&rec.model, &rec.usage);
+    if let Some(effort) = rec.agent.as_ref().filter(|_| !recovered && !rec.estimated) {
+        let now = crate::run_state::AgentNow {
+            model: rec.model.clone(),
+            effort: effort.clone(),
+            used: rec.usage.prompt_tokens(),
+            at: rec.at_ms,
+        };
+        expr.push_str(" SET #agent = :agent");
+        names.insert("#agent".into(), crate::run_state::AGENT_FIELD.into());
+        values.insert(":agent".into(), AttributeValue::S(now.to_json()));
+    }
+    (expr, names, values)
+}
+
 static RUNS_TABLE: OnceLock<String> = OnceLock::new();
 
 /// The table of run records (set once at startup by the worker). Without it
@@ -1482,7 +1525,7 @@ impl DynamoStore {
         // The run's record goes last (index 4). Added to, never created: a
         // run with no record leaves the call counted for the team alone.
         if let Some(table) = run_table {
-            let (r_expr, r_names, r_values) = run_add_expression(&rec.model, &rec.usage);
+            let (r_expr, r_names, r_values) = run_expression(rec, recovered);
             let update = Update::builder()
                 .table_name(table)
                 .key("team_id", AttributeValue::S(rec.team_id.clone()))
@@ -2971,6 +3014,37 @@ mod tests {
             .collect()
     }
 
+    /// An agent's turn leaves what it worked with on the run's record, in the
+    /// write that counts it. Any other call, one whose count is an estimate
+    /// and one counted later leave what is there.
+    #[tokio::test]
+    async fn an_agents_turn_says_what_it_works_with_on_the_runs_record() {
+        let usage = CallUsage {
+            uncached_input: 200,
+            cache_read: 84_000,
+            output: 500,
+            ..Default::default()
+        };
+        let made = || CallRecord::now("t1", "run", "claude-opus-5-6", usage);
+        let mut turn = as_agent("high".into(), async { made() }).await;
+        let (expr, names, values) = run_expression(&turn, false);
+        assert!(expr.starts_with("ADD ") && expr.ends_with(" SET #agent = :agent"));
+        assert_eq!(names["#agent"], crate::run_state::AGENT_FIELD);
+        let item = HashMap::from([(names["#agent"].clone(), values[":agent"].clone())]);
+        let now = crate::run_state::AgentNow::of_item(&item).unwrap();
+        assert_eq!(
+            (now.model.as_str(), now.effort.as_str()),
+            ("claude-opus-5-6", "high")
+        );
+        assert_eq!((now.used, now.at), (84_200, turn.at_ms));
+        let keeps = |r: &CallRecord, late: bool| !run_expression(r, late).0.contains("SET");
+        assert!(keeps(&turn, true) && keeps(&made(), false));
+        turn.estimated = true;
+        assert!(keeps(&turn, false));
+        // The message of a call that couldn't be written is as it was.
+        assert!(usage_record_message(&turn).get("agent").is_none());
+    }
+
     #[test]
     fn estimated_and_recovered_calls_are_counted_per_period() {
         let mut rec = CallRecord::now(
@@ -3148,6 +3222,7 @@ mod run_attribution_tests {
             tag: String::new(),
             run_id: "R1".into(),
             subject: String::new(),
+            agent: None,
         };
         assert_eq!(replay(&*store, &again).await, Ok(Added::AlreadyCounted));
         assert_eq!(store.run("R1").unwrap().calls, 2);
