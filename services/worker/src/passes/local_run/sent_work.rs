@@ -260,6 +260,7 @@ async fn put(
             (sha, left)
         }
     };
+    let theirs = super::theirs::mark(t, (team, run_id), &acc.person_id).await?;
     let mut said: Vec<String> = Some(left).filter(|l| !l.is_empty()).into_iter().collect();
     let wip = run_round::wip_branch(&branch);
     let free = match beside {
@@ -272,7 +273,9 @@ async fn put(
         true => {
             let paths = land::touched(&acc.commits);
             let on = (owner, name, wip.as_str());
-            match land::put_on_branch(&github, on, &sha, land::Earlier::Nothing, &paths).await {
+            match land::put_on_branch(&github, &theirs, on, &sha, land::Earlier::Nothing, &paths)
+                .await
+            {
                 Ok(_) => {
                     said.push(
                         "CoderHelm's cloud goes on from the work the machine sent of this round."
@@ -291,7 +294,14 @@ async fn put(
             }
         }
     };
-    let aside = aside(&github, (owner, name, &branch), its_round(rec, key), &sha).await?;
+    let aside = aside(
+        &github,
+        &theirs,
+        (owner, name, &branch),
+        its_round(rec, key),
+        &sha,
+    )
+    .await?;
     said.push(format!(
         "The machine's work of this round is on `{aside}`, because {why}. The cloud's round doesn't start from it."
     ));
@@ -340,6 +350,7 @@ async fn free(
 /// Puts `sha` on a new branch beside `branch`: never over one that is there.
 async fn aside(
     github: &GitHubClient,
+    _theirs: &super::theirs::Marked,
     (owner, name, branch): (&str, &str, &str),
     round: u32,
     sha: &str,
@@ -563,7 +574,15 @@ async fn put_aside(
     let head = pr.github.get_ref(pr.owner, pr.repo, wip).await;
     let head = head.map_err(|e| e.to_string())?;
     let on = (pr.owner, pr.repo, pr.branch);
-    let kept = aside(pr.github, on, its_round(rec, key), &head).await?;
+    // Its own person, or the run's when it can't be read any more.
+    let sent = t.blob::<land::Accepted>(key).await?;
+    let person = sent.map(|a| a.person_id).filter(|p| !p.trim().is_empty());
+    let person = person.unwrap_or_else(|| rec.person.clone());
+    let theirs = match person.trim() {
+        "" => super::theirs::mark_unnamed(t, pr.run).await?,
+        person => super::theirs::mark(t, pr.run, person).await?,
+    };
+    let kept = aside(pr.github, &theirs, on, its_round(rec, key), &head).await?;
     t.work_ends(team, run_id, &with_its_round(rec, key), &kept)
         .await?;
     let line = format!(

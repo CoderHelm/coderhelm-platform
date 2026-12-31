@@ -627,14 +627,22 @@ impl Store {
         error("UnsupportedByStandIn", &what)
     }
 
-    /// Puts an item (plain strings, numbers and booleans) into `table`.
+    /// Puts an item (plain strings, numbers and booleans) into `table`. A set
+    /// that is read from here is null, and stays as it is when that is put back.
     pub fn put(&self, table: &str, item: &[(&str, Value)]) {
-        let obj: Obj = item.iter().map(|(k, v)| (k.to_string(), wire(v))).collect();
+        let mut obj: Obj = item.iter().map(|(k, v)| (k.to_string(), wire(v))).collect();
         let mut t = self
             .tables
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rows = t.entry(table.to_string()).or_default();
+        if let Some(was) = rows.iter().find(|r| same_key(r, &obj)) {
+            for (k, v) in was.iter().filter(|(_, v)| v.get("SS").is_some()) {
+                if obj.get(k).is_some_and(|now| now.get("NULL").is_some()) {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
         rows.retain(|r| !same_key(r, &obj));
         rows.push(obj);
     }

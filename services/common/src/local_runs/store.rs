@@ -2069,7 +2069,7 @@ type Parts<'a> = (String, Vec<(String, String)>, Vec<(String, AttributeValue)>);
 
 /// `SET #a0 = :a0, ...` for the given fields (names always aliased, so a
 /// reserved word is safe). A set of strings is added to what is there.
-fn set_parts<'a>(sets: &[(&'a str, AttributeValue)]) -> Parts<'a> {
+pub(super) fn set_parts<'a>(sets: &[(&'a str, AttributeValue)]) -> Parts<'a> {
     let mut names = Vec::new();
     let mut values = Vec::new();
     let (mut parts, mut adds) = (Vec::new(), Vec::new());
@@ -2407,6 +2407,8 @@ pub struct RunRecord {
     /// The commits CoderHelm wrote from its machines' work
     /// ([`super::landing::OWN`]).
     pub own_commits: Vec<super::landing::Own>,
+    /// Whose machines wrote some of its work ([`super::wrote`]).
+    pub wrote: super::wrote::Wrote,
     /// Other repositories the round may read (`local_repos`, from its
     /// brief), for the run token's `repos` claim at each renewal.
     pub repos: Vec<String>,
@@ -2626,6 +2628,7 @@ impl RunRecord {
             began_without: gs(i, BEGAN_WITHOUT),
             left_out: gs(i, super::given::KEPT_LEFT_OUT),
             kept: super::sent::Kept::from_item(i),
+            wrote: super::wrote::Wrote::from_item(i),
             own_commits: serde_json::from_str(&gs(i, super::landing::OWN)).unwrap_or_default(),
             evidence: serde_json::from_str(&gs(i, "local_evidence")).unwrap_or_default(),
             ev_n: gn(i, "local_ev_n").max(0) as u64,
