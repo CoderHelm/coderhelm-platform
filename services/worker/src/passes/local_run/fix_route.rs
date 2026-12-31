@@ -302,6 +302,14 @@ async fn later(state: &WorkerState, run_id: &str, again: &WorkerMessage) {
     }
 }
 
+/// Something the round's place depends on couldn't be read: that decides
+/// nothing, and the message comes again.
+async fn unread(state: &WorkerState, run_id: &str, again: &WorkerMessage, why: &str) -> Routed {
+    warn!(run_id, error = %why, "Local runs: where the round goes couldn't be read; this comes again");
+    later(state, run_id, again).await;
+    Routed::Busy
+}
+
 /// A round its run ended with before a machine took it, or finished it: what
 /// it was for is still to do.
 struct Ended {
@@ -436,8 +444,10 @@ async fn place_round(
             .set_run(team, run_id, &[("local_fix_pending", s(""))])
             .await;
     }
-    let Ok(Some(rec)) = t.run_local(team, run_id).await else {
-        return Routed::Cloud;
+    let rec = match t.run_local(team, run_id).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => return Routed::Cloud,
+        Err(e) => return unread(state, run_id, again, &e).await,
     };
     // "Where work runs": a run that started in the cloud goes by the
     // team's row for CI fixes and review rounds when it names a machine.
@@ -502,7 +512,7 @@ async fn place_round(
     }
     let (owner, repo) = (&ticket.repo_owner, &ticket.repo_name);
     // The head now: the round is offered at it (the brief's `base_sha`).
-    let head = match github.get_ref(owner, repo, pr_branch).await {
+    let head = match super::read_again!(github.get_ref(owner, repo, pr_branch)) {
         Ok(h) => h,
         Err(_) => return Routed::Cloud,
     };
@@ -618,8 +628,15 @@ async fn place_round(
     let Some(policy) = super::team_policy(state, team).await else {
         return Routed::Cloud;
     };
-    let settings = t.settings_of(team, &person_id).await.unwrap_or_default();
-    let mut devices = t.devices(team).await.unwrap_or_default();
+    // Not read is never "no machine": the message comes again.
+    let settings = match t.settings_of(team, &person_id).await {
+        Ok(v) => v,
+        Err(e) => return unread(state, run_id, again, &e).await,
+    };
+    let mut devices = match t.devices(team).await {
+        Ok(v) => v,
+        Err(e) => return unread(state, run_id, again, &e).await,
+    };
     if kind == conflict {
         // A runner from before these rounds is never offered one.
         devices.retain(|d| {
@@ -631,7 +648,10 @@ async fn place_round(
             })
         });
     }
-    let works = t.team_works(team).await.unwrap_or_default();
+    let works = match t.team_works(team).await {
+        Ok(v) => v,
+        Err(e) => return unread(state, run_id, again, &e).await,
+    };
     // The pull request's rounds today, on machines and in the cloud: the cap
     // follows the run, so moving between executors never resets it.
     let local_today = today_count(
@@ -645,17 +665,11 @@ async fn place_round(
         run_number(state, team, run_id, "cloud_fix_today").await,
     );
     let pr_today = follow::rounds_today(local_today, cloud_today);
-    let write = !asker.is_empty() && github.has_write_access(owner, repo, asker).await;
+    let write = super::can_write(&super::github_permission(github, owner, repo, asker).await);
     let origin_machine = devices
         .iter()
         .find(|d| d.device_id == rec.origin_device)
-        .map(|d| {
-            let busy = super::machines_of(std::slice::from_ref(d), &works, &d.person_id)
-                .first()
-                .map(|m| m.busy)
-                .unwrap_or(0);
-            d.for_route(busy)
-        });
+        .map(|d| d.for_route(d.to_come(&works, super::now())));
     let (fixes, follow_ups) = match &team_work {
         Some(_) => (
             common::local_runs::api::machines::FixChoice::Always,
@@ -727,10 +741,12 @@ async fn place_round(
             return Routed::Cloud;
         }
         Step::AssigneeRule(reason) => {
-            let a = super::assign(
-                state, github, team, owner, repo, &assignee, "", None, None, false,
-            )
-            .await;
+            // Their own word for this one round goes before what they
+            // switched off or didn't pick.
+            let own = *reason == RouteReason::OverrideLocal;
+            let to = if own { &person_id } else { &assignee };
+            let over = own.then_some(common::local_runs::route::Override::Local);
+            let a = super::assign(state, github, team, owner, repo, to, "", None, over, own).await;
             let (mut d, Some(m)) = (a.decision.clone(), a.member.clone()) else {
                 return Routed::Cloud;
             };
@@ -757,8 +773,10 @@ async fn place_round(
             (d, m, String::new(), RouteReason::AssigneeOfflineWaited)
         }
         Step::Offer { device } | Step::Queue { device, .. } | Step::Wait { device, .. } => {
-            let Some(m) = super::member(state, team, &person_id).await else {
-                return Routed::Cloud;
+            let m = match super::find_member(state, team, &person_id).await {
+                Ok(Some(m)) => m,
+                Ok(None) => return Routed::Cloud,
+                Err(e) => return unread(state, run_id, again, &e).await,
             };
             let wait = match &step {
                 Step::Queue { minutes, .. } => Some(Some(*minutes)),

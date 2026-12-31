@@ -45,8 +45,10 @@ pub struct Machine {
     pub claude_version: String,
     pub runner_version: String,
     pub auth: AuthKind,
-    /// Runs it holds or has been offered now.
+    /// Rounds coming to it that `free_slots` doesn't count yet.
     pub busy: u32,
+    /// Rounds it works on now, which `free_slots` is without.
+    pub working: u32,
 }
 
 /// The assignee, as a member.

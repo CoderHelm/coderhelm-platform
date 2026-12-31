@@ -2015,3 +2015,55 @@ async fn a_round_that_waits_for_the_machine_is_offered_as_soon_as_it_is_ready() 
     let (_, v) = poll(&state, &tok, beat()).await;
     assert_eq!(v["offers"][0]["run_id"], "RUNH1", "{v}");
 }
+
+/// A machine with two places that works on one round is offered a second, and
+/// no third.
+#[tokio::test]
+async fn a_machine_is_offered_rounds_up_to_its_places() {
+    let (f, state) = setup().await;
+    let t = tables(&state);
+    let two = runner_api::machines::PersonSettings {
+        on: true,
+        slots: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        t.save_settings(TEAM, PRIYA, &two, 1).await.unwrap(),
+        Write::Done
+    );
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN1", "SHOP-1").await;
+    let mut free = beat();
+    free.free_slots = 2;
+    let (_, v) = poll(&state, &tok, free).await;
+    let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let (s, v) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN1".into()),
+            Json(ClaimRequest { offer_id: offer }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for (run, ticket) in [("RUN2", "SHOP-2"), ("RUN3", "SHOP-3")] {
+        seed_run(&f, &state, run, ticket).await;
+    }
+    let mut works = beat();
+    works.free_slots = 1;
+    works.held = vec![runner_api::poll::HeldRun {
+        run_id: "RUN1".into(),
+        round: 1,
+        epoch: 1,
+        acked_seq: 0,
+        alive: true,
+        interrupted: false,
+    }];
+    // The offer stays the only one until it is taken.
+    for _ in 0..2 {
+        let (_, v) = poll(&state, &tok, works.clone()).await;
+        assert_eq!(v["offers"].as_array().unwrap().len(), 1, "{v}");
+    }
+}
