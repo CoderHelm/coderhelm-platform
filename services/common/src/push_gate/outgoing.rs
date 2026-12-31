@@ -197,7 +197,7 @@ pub(crate) mod samples {
     }
 
     /// Lines (and their file) that hold no secret.
-    pub(crate) fn no_secrets() -> Vec<(&'static str, String)> {
+    pub(crate) fn harmless_lines() -> Vec<(&'static str, String)> {
         let r = random40();
         vec![
             // Read from somewhere else.
@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn plain_code_and_references_are_not_secrets() {
-        for (path, line) in no_secrets() {
+        for (path, line) in harmless_lines() {
             assert!(secret_hits(path, &line).is_empty(), "{path}: {line}");
         }
     }

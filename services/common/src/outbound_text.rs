@@ -382,7 +382,7 @@ pub fn scrub(text: &str) -> String {
 
 /// [`scrub`] for a review comment on the file `path`.
 fn scrub_on(text: &str, path: Option<&str>) -> String {
-    let text = crate::left_out::without_secrets_on(text, path);
+    let text = crate::left_out::tidied_on(text, path);
     without_ids(&text)
 }
 

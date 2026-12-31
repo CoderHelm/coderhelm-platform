@@ -228,8 +228,8 @@ impl Say {
 
     /// The same with what looks like a secret taken out of every text, before
     /// one is cut, laid out or compared with what the thread says.
-    fn without_secrets(&self) -> Say {
-        use crate::left_out::without_secrets as clean;
+    fn tidied(&self) -> Say {
+        use crate::left_out::tidied as clean;
         Say {
             body: clean(&self.body),
             gist: clean(&self.gist),
@@ -297,15 +297,15 @@ impl Meta {
     /// The texts in it without what looks like a secret. The marker holds
     /// them as JSON, where the check on the finished comment can't read a
     /// value in quotes or a key's lines.
-    fn without_secrets(&self) -> Meta {
-        use crate::left_out::without_secrets as clean;
+    fn tidied(&self) -> Meta {
+        use crate::left_out::tidied as clean;
         let all = |v: &[String]| v.iter().map(|t| clean(t)).collect::<Vec<_>>();
         Meta {
             gist: clean(&self.gist),
             asks: all(&self.asks),
             answered: all(&self.answered),
             history: all(&self.history),
-            parts: self.parts.iter().map(Part::without_secrets).collect(),
+            parts: self.parts.iter().map(Part::tidied).collect(),
             ..self.clone()
         }
     }
@@ -337,8 +337,8 @@ pub struct Part {
 }
 
 impl Part {
-    fn without_secrets(&self) -> Part {
-        use crate::left_out::without_secrets as clean;
+    fn tidied(&self) -> Part {
+        use crate::left_out::tidied as clean;
         Part {
             slot: self.slot.clone(),
             body: clean(&self.body),
@@ -760,7 +760,7 @@ pub fn ask_text(qs: &[String], building: bool) -> String {
 /// Decides what to do with `say` on the thread `view` (`now_ms`), without
 /// a model: the deterministic guards.
 pub fn decide(view: &View, say: &Say, place: &Place, now_ms: i64) -> Decision {
-    let say = &say.without_secrets();
+    let say = &say.tidied();
     let markdown = place.markdown();
     let body = shape(&say.body, place.budget(), markdown);
     let fp = say.fp();
@@ -885,7 +885,7 @@ fn status_decision(view: &View, say: &Say, place: &Place, mut meta: Meta) -> Dec
     let live = view.live_status();
     // Cleaned as the marker is, so what is compared below is what it holds.
     let mut parts: Vec<Part> = live
-        .map(|l| l.meta.parts.iter().map(Part::without_secrets).collect())
+        .map(|l| l.meta.parts.iter().map(Part::tidied).collect())
         .unwrap_or_default();
     // A comment written before parts existed: what it asked a person is kept
     // (cleaned); the rest was status, replaced by this one.
@@ -1430,7 +1430,7 @@ pub fn marker(meta: &Meta) -> String {
 
 /// A GitHub comment's body with its marker (any older marker replaced).
 pub fn with_marker(body: &str, meta: &Meta) -> String {
-    let meta = meta.without_secrets();
+    let meta = meta.tidied();
     format!("{}\n\n{}", strip_marker(body).trim_end(), marker(&meta))
 }
 

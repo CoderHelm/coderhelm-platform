@@ -9,7 +9,7 @@
 //! What counts as a secret are the kinds of the files' own check, read the
 //! way people write them ([`text_scan`]).
 //!
-//! Every text for GitHub passes [`without_secrets`] in
+//! Every text for GitHub passes [`tidied`] in
 //! `outbound_text::scrub`; everything sent to a tracker's app passes
 //! [`clean`] where it is sent. A comment's hidden marker holds the comment's
 //! text once more, written as JSON: `conversation::with_marker` cleans it
@@ -31,16 +31,16 @@ const APP_KEY: &str = "forge_secret";
 
 /// `text` with every secret in it replaced by [`LEFT_OUT`]. A text without
 /// one comes back as it was.
-pub fn without_secrets(text: &str) -> String {
-    without_secrets_on(text, None)
+pub fn tidied(text: &str) -> String {
+    tidied_on(text, None)
 }
 
-/// [`without_secrets`] for a review comment on the file `path`: a suggestion
+/// [`tidied`] for a review comment on the file `path`: a suggestion
 /// in it is that file's code, so a test's made up keys stay in one.
 ///
 /// CoderHelm's own marker at its end stays as it is: its texts are clean, and
 /// it is JSON, which a line of text cleaned in it would break.
-pub fn without_secrets_on(text: &str, path: Option<&str>) -> String {
+pub fn tidied_on(text: &str, path: Option<&str>) -> String {
     let (text, marker) = crate::conversation::split_own_marker(text);
     cleaned(text, path) + marker
 }
@@ -68,10 +68,10 @@ pub fn for_log(items: &[String]) -> Vec<String> {
     items.iter().map(clean).collect()
 }
 
-/// [`without_secrets`] on every string of what a tracker's app is sent.
+/// [`tidied`] on every string of what a tracker's app is sent.
 pub fn clean(v: &Value) -> Value {
     match v {
-        Value::String(s) => Value::String(without_secrets(s)),
+        Value::String(s) => Value::String(tidied(s)),
         Value::Array(a) => Value::Array(a.iter().map(clean).collect()),
         Value::Object(o) => Value::Object(
             o.iter()
@@ -203,20 +203,17 @@ mod tests {
                 format!("{x}\n\n{x}"),
             ),
         ] {
-            let got = without_secrets(&text);
+            let got = tidied(&text);
             assert_eq!(got, want);
             // The files' check finds nothing in it either.
             assert!(secret_hits("text.env", &got).is_empty(), "{got}");
             // Once more changes nothing.
-            assert_eq!(without_secrets(&got), got);
+            assert_eq!(tidied(&got), got);
         }
         // Cut off before its end, a key's lines still go.
         let cut = samples::private_key();
         let cut = cut.split("\n-----END").next().unwrap();
-        assert_eq!(
-            without_secrets(&format!("{cut}\n\nAfter")),
-            format!("{x}\n\nAfter")
-        );
+        assert_eq!(tidied(&format!("{cut}\n\nAfter")), format!("{x}\n\nAfter"));
     }
 
     #[test]
@@ -244,9 +241,9 @@ mod tests {
             slack_example,
         ];
         // What the files' own check lets through.
-        stays.extend(samples::no_secrets().into_iter().map(|(_, line)| line));
+        stays.extend(samples::harmless_lines().into_iter().map(|(_, line)| line));
         for text in stays {
-            assert_eq!(without_secrets(&text), text);
+            assert_eq!(tidied(&text), text);
         }
     }
 
@@ -323,9 +320,9 @@ mod tests {
     async fn the_run_knows_that_something_was_left_out() {
         let stop = crate::run_stop::Stop::new("run-1", 0);
         crate::run_stop::scope(stop.clone(), async {
-            without_secrets("Nothing here.");
+            tidied("Nothing here.");
             assert!(!crate::run_stop::current().unwrap().left_out());
-            without_secrets(&samples::aws_key());
+            tidied(&samples::aws_key());
         })
         .await;
         assert!(stop.left_out());

@@ -62,7 +62,7 @@ pub async fn save(
     body: &str,
 ) -> Result<(), Error> {
     // Before anything is noted about it: the log lines below quote the text.
-    let body = &common::left_out::without_secrets(body);
+    let body = &common::left_out::tidied(body);
     // An item a person answered on the ticket is a decision, never pending
     // (`ticket_decisions`).
     let settled = common::ticket_decisions::settle_known(

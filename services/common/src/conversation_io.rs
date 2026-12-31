@@ -143,7 +143,7 @@ impl JiraChannel<'_> {
             at_ms: now_ms(),
             meta: meta.clone(),
             // Kept short: enough to rewrite a question as answered.
-            body: crate::truncate_str(&crate::left_out::without_secrets(body), 4_000).to_string(),
+            body: crate::truncate_str(&crate::left_out::tidied(body), 4_000).to_string(),
             node_id: String::new(),
         });
         let drop = said.len().saturating_sub(conversation::MAX_SAID);
