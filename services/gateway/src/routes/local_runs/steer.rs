@@ -379,6 +379,8 @@ pub async fn team_runs(
     let unread = |e: String| unavailable("Runs not read for a terminal", e);
     let mut runs: Vec<RunRow> = Vec::new();
     let mut read: Vec<Item> = Vec::new();
+    // Read on the way to those, and not answered.
+    let mut more: Vec<Item> = Vec::new();
     if mine {
         match newest(&state, team, with_now).await {
             Ok(items) => {
@@ -387,6 +389,8 @@ pub async fn team_runs(
                     if r.mine && runs.len() < MINE {
                         runs.push(r);
                         read.push(i);
+                    } else if with_now {
+                        more.push(i);
                     }
                 }
             }
@@ -441,7 +445,8 @@ pub async fn team_runs(
         for (r, i) in runs.iter_mut().zip(&read) {
             r.live = Some(Box::new(run_now::live(i, r, &who)));
         }
-        run_now::no_retry_beside(&mut runs);
+        read.extend(more);
+        run_now::no_retry_beside(&mut runs, &read);
     }
     ok(RunRows { runs })
 }
@@ -471,7 +476,28 @@ pub(crate) async fn now_of(
 ) -> runner_api::run_now::RunNow {
     let row = row_of(item, &claims.sub);
     let room = room(state, &claims.team_id, row.status != "running").await;
-    run_now::live(item, &row, &who(claims, &claims.sub, room))
+    let mut live = run_now::live(item, &row, &who(claims, &claims.sub, room));
+    no_refused_retry(state, claims, item, &mut live).await;
+    live
+}
+
+/// Takes Retry away when another run of the ticket would refuse it, or when
+/// that can't be read.
+async fn no_refused_retry(
+    state: &crate::AppState,
+    claims: &crate::models::Claims,
+    item: &Item,
+    live: &mut runner_api::run_now::RunNow,
+) {
+    use runner_api::run_now::RETRY;
+    if live.can.iter().any(|x| x == RETRY)
+        && !matches!(
+            crate::routes::api::beside(state, claims, &text(item, "run_id"), item).await,
+            Ok(None)
+        )
+    {
+        live.can.retain(|x| x != RETRY);
+    }
 }
 
 /// `GET /api/runner/runs/{run_id}/now`: one run in full, for a program that
@@ -511,15 +537,7 @@ pub async fn now(
     }
     let room = room(&state, team, row.status != "running").await;
     let mut live = run_now::live(&item, &row, &who(&c.member, person, room));
-    use runner_api::run_now::RETRY;
-    if live.can.iter().any(|x| x == RETRY)
-        && !matches!(
-            crate::routes::api::beside(&state, &c.member, &run_id, &item).await,
-            Ok(None)
-        )
-    {
-        live.can.retain(|x| x != RETRY);
-    }
+    no_refused_retry(&state, &c.member, &item, &mut live).await;
     let rec = common::local_runs::store::RunRecord::from_item(&item);
     let plan = files.get("tasks").and_then(|v| v.as_str()).unwrap_or("");
     let mut tasks = run_now::cloud_tasks(&item, plan);
@@ -530,6 +548,9 @@ pub async fn now(
         let (brief, events) = round_of(&state, team, &rec).await;
         if live.working && live.model.is_empty() {
             live.model = run_now::model_said(&events);
+        }
+        if live.working && live.phase_since.is_empty() {
+            live.phase_since = run_now::began(&events);
         }
         // A round that fixes something has a part of the plan only: the
         // plan's own list says more then.
@@ -565,9 +586,9 @@ pub async fn now(
         skipped: c.counts.skipped,
     });
     ok(RunView {
-        steps: run_now::steps(&item, &row, live.working),
+        steps: run_now::steps(&item, &row, &live),
         spec: run_now::spec(&files, &row.title, page),
-        pull_requests: run_now::pulls(&item, &row.repo, counts),
+        pull_requests: run_now::pulls(&item, &row.repo, counts, live.working),
         tasks,
         live,
         ..Default::default()

@@ -14,6 +14,7 @@ use common::run_status as rs;
 use common::steer::Route;
 use runner_api::machines::{Executor, LocalState};
 use runner_api::progress::{Event, StepStatus, Summary};
+use runner_api::run::RoundKind;
 use runner_api::run_now::{
     model_name, note_words, PullChecks, RunNow, RunPull, RunSpec, RunStep, RunTask, ANSWER, CANCEL,
     DONE, NEXT, NOW, RETRY, SAY, STUCK,
@@ -23,7 +24,7 @@ use runner_api::steer::RunRow;
 use super::run_search::Item;
 
 /// What [`live`] reads beside a [`RunRow`]'s own fields.
-pub(crate) const FIELDS: [&str; 20] = [
+pub(crate) const FIELDS: [&str; 25] = [
     "pass_history",
     "last_note",
     "last_note_at",
@@ -44,6 +45,12 @@ pub(crate) const FIELDS: [&str; 20] = [
     common::merge_standing::FIELD,
     common::draft_hold::FIELD,
     common::preview::FIELD,
+    common::steer::FIELD,
+    "origin_executor",
+    // What the ticket's other runs are judged by.
+    "ticket_source",
+    "retried_as",
+    "local_fallback_at",
 ];
 
 /// Who asks, for what they may do.
@@ -95,6 +102,9 @@ fn step_title(pass: &str) -> String {
         "pr" => "Opening the pull request".into(),
         "feedback" => "Answering the review".into(),
         "ci_fix" => "Fixing the failing check".into(),
+        "conflict" => "Settling a merge conflict".into(),
+        "awaiting_ci" => "Waiting for the checks".into(),
+        SENT => "Checking the changes the machine sent".into(),
         other => {
             let words = other.replace('_', " ");
             let mut c = words.trim().chars();
@@ -103,6 +113,46 @@ fn step_title(pass: &str) -> String {
                 .unwrap_or_default()
         }
     }
+}
+
+/// The step of a round whose work left the machine and is looked at here.
+const SENT: &str = "sent";
+
+/// The step of the run's round on a machine: from what the round is for, as
+/// `common::local_runs::place::facts` takes it. The record's own step stays
+/// what it was before the round (the plan, or the wait for the checks).
+/// `None` when no machine works on the run.
+fn machine_step(rec: &RunRecord) -> Option<&'static str> {
+    use LocalState as L;
+    if rec.executor != Executor::Local || rs::OVER.contains(&rec.status.as_str()) {
+        return None;
+    }
+    if rec.status == rs::CLOSED {
+        return None;
+    }
+    let goes_on = [rs::RUNNING, rs::AWAITING_CI].contains(&rec.status.as_str());
+    match (rec.state, rec.kind) {
+        (Some(L::Uploading | L::Checking), RoundKind::Plan) if goes_on => Some("plan"),
+        (Some(L::Uploading | L::Checking), _) if goes_on => Some(SENT),
+        (Some(L::Running), kind) if leased(rec) || rec.status == rs::RUNNING => Some(match kind {
+            RoundKind::Plan => "plan",
+            RoundKind::Initial | RoundKind::Answer | RoundKind::Continue => "implement",
+            RoundKind::ReviewFix | RoundKind::HumanReview => "feedback",
+            RoundKind::CiFix => "ci_fix",
+            RoundKind::Conflict => "conflict",
+        }),
+        _ => None,
+    }
+}
+
+/// A machine holds the run now.
+fn leased(rec: &RunRecord) -> bool {
+    !rec.lease.holder.is_empty() && rec.lease.until > Utc::now().timestamp()
+}
+
+/// The step the run is in.
+fn step_of(rec: &RunRecord, row: &RunRow) -> String {
+    machine_step(rec).map_or_else(|| row.step.clone(), str::to_string)
 }
 
 /// The steps the record lists, each with when it started. The same one twice
@@ -145,12 +195,25 @@ pub(crate) fn across(i: &Item) -> Option<PlanRepos> {
     PlanRepos::from_json(&text(i, common::plan_repos::FIELD)).filter(|p| p.parts.len() > 1)
 }
 
-/// Whether the coding began.
+/// Whether the coding began, or may have: a run from before the steps were
+/// kept doesn't say it.
 fn coded(i: &Item) -> bool {
+    let before = |p: &str| matches!(p, "" | "triage" | "plan");
+    let steps = passes(i);
+    let pull = i.get("pr_number").and_then(|v| v.as_n().ok());
+    let waits = [
+        rs::PENDING,
+        rs::QUEUED,
+        rs::RUNNING,
+        rs::NEEDS_INPUT,
+        rs::AWAITING_SETUP,
+    ];
     !text(i, "coded_with").is_empty()
-        || passes(i)
-            .iter()
-            .any(|(p, _)| !matches!(p.as_str(), "triage" | "plan"))
+        || text(i, "origin_executor") == "local"
+        || pull.is_some_and(|n| n != "0")
+        || steps.iter().any(|(p, _)| !before(p))
+        || (steps.is_empty()
+            && (!before(&text(i, "current_pass")) || !waits.contains(&text(i, "status").as_str())))
 }
 
 /// How many of the plan's tasks are done, and how many there are, from its
@@ -198,12 +261,21 @@ fn works(i: &Item, rec: &RunRecord, row: &RunRow) -> bool {
                     | L::Refused
             )
         );
-    rec.status == rs::RUNNING
+    // A round that fixes something works while the run waits for its checks.
+    let machine = machine_step(rec).is_some() && person_of(i).is_none();
+    let status = rec.status == rs::RUNNING || machine;
+    status
         && person_of(i).is_none()
         && !row.queued
         && !row.interrupted
         && !holds
         && text(i, "github_wait").trim().is_empty()
+}
+
+/// Its person interrupted it on the machine and it isn't over: a run that
+/// ended leaves the word on its record.
+fn waits_there(rec: &RunRecord, row: &RunRow) -> bool {
+    row.interrupted && [rs::RUNNING, rs::AWAITING_CI].contains(&rec.status.as_str())
 }
 
 /// The first sentence of the pull request's line, which says what it waits on.
@@ -240,7 +312,7 @@ fn sentence(
         "" => "a machine",
         m => m,
     };
-    if row.interrupted {
+    if waits_there(rec, row) {
         let since = at_secs(rec.interrupted_at);
         return (
             format!("Interrupted on {machine}. Its work is kept and it waits there."),
@@ -260,15 +332,17 @@ fn sentence(
     };
     let since = common::run_wait::WaitingOn::of_item(i).and_then(|w| time(&w.since));
     if working {
-        let began = step_since(i, &row.step);
+        let step = step_of(rec, row);
+        let began = step_since(i, &step).filter(|_| machine_step(rec).is_none());
         let noted = time(&text(i, "last_note_at"));
-        // A note from before this step is about the one before it.
-        if noted > began {
+        // A note from before this step is about the one before it, and one
+        // may be when the step doesn't say since when.
+        if began.is_some() && noted > began {
             if let Some(words) = note_words(&text(i, "last_note")) {
                 return (common::truncate_str(&words, 200).to_string(), noted);
             }
         }
-        return (step_title(&row.step), began);
+        return (step_title(&step), began);
     }
     match rec.status.as_str() {
         rs::RUNNING => match (rec.executor == Executor::Local, rec.state) {
@@ -372,13 +446,17 @@ pub(crate) fn live(i: &Item, row: &RunRow, who: &Who) -> RunNow {
         time(&text(i, "last_note_at")),
         beat.filter(|t| *t <= Utc::now()),
     ];
-    let model = match row.step.as_str() {
+    let on_machine = machine_step(&rec).is_some();
+    let step = step_of(&rec, row);
+    // Which model a machine's round runs on, only the round says.
+    let model = match step.as_str() {
+        _ if on_machine => String::new(),
         "plan" if working => text(i, "planned_with"),
         "implement" if working => text(i, "coded_with"),
         _ => String::new(),
     };
     let phase = if working {
-        step_since(i, &row.step)
+        step_since(i, &step).filter(|_| !on_machine)
     } else {
         since
     };
@@ -388,7 +466,8 @@ pub(crate) fn live(i: &Item, row: &RunRow, who: &Who) -> RunNow {
         needs_you: row.mine
             && person_of(i).is_none()
             && (row.status == rs::NEEDS_INPUT
-                || (rec.status == rs::RUNNING && (row.interrupted || held))),
+                || waits_there(&rec, row)
+                || (rec.status == rs::RUNNING && held)),
         now,
         now_since: since.map(said).unwrap_or_default(),
         last_sign_of_life: heard
@@ -408,19 +487,15 @@ pub(crate) fn live(i: &Item, row: &RunRow, who: &Who) -> RunNow {
     }
 }
 
-/// Another run of the same ticket in the list works or waits for its turn:
-/// a retry beside it is refused, so it isn't offered.
-pub(crate) fn no_retry_beside(rows: &mut [RunRow]) {
-    let at_work: Vec<(String, String, String)> = rows
-        .iter()
-        .filter(|r| rs::IN_FLIGHT.contains(&r.status.as_str()))
-        .map(|r| (r.run_id.clone(), r.ticket.clone(), r.repo.clone()))
-        .collect();
-    for r in rows.iter_mut().filter(|r| !r.ticket.is_empty()) {
-        let other = at_work
-            .iter()
-            .any(|(id, t, repo)| *id != r.run_id && *t == r.ticket && *repo == r.repo);
-        if let Some(l) = r.live.as_mut().filter(|_| other) {
+/// Takes Retry from the `rows` that would be refused because of another run
+/// of their ticket among `read`, every run this look read. `rows` are the
+/// first of them, in the same order.
+pub(crate) fn no_retry_beside(rows: &mut [RunRow], read: &[Item]) {
+    for (r, i) in rows.iter_mut().zip(read) {
+        let Some(l) = r.live.as_mut() else { continue };
+        if l.can.iter().any(|c| c == RETRY)
+            && super::trigger_gate::other_run_among(read, i).is_some()
+        {
             l.can.retain(|c| c != RETRY);
         }
     }
@@ -429,27 +504,44 @@ pub(crate) fn no_retry_beside(rows: &mut [RunRow]) {
 /// The most steps that are said: the newest.
 const STEPS: usize = 40;
 
-/// What the run did, does and does next.
-pub(crate) fn steps(i: &Item, row: &RunRow, working: bool) -> Vec<RunStep> {
+/// What the run did, does and does next. `live`: what it does now.
+pub(crate) fn steps(i: &Item, row: &RunRow, live: &RunNow) -> Vec<RunStep> {
+    let working = live.working;
+    let step = step_of(&RunRecord::from_item(i), row);
     let did = passes(i);
     let n = did.len();
+    let listed = did.last().is_some_and(|(p, _)| *p == step);
     let mut out: Vec<RunStep> = did
         .iter()
         .enumerate()
         .skip(n.saturating_sub(STEPS))
         .map(|(k, (pass, started))| RunStep {
             title: step_title(pass),
-            state: if working && k + 1 == n { NOW } else { DONE }.into(),
+            state: if working && listed && k + 1 == n {
+                NOW
+            } else {
+                DONE
+            }
+            .into(),
             at: at(started),
             ..Default::default()
         })
         .collect();
+    // The list doesn't have every round.
+    if working && !listed && !step.is_empty() {
+        out.push(RunStep {
+            title: step_title(&step),
+            state: NOW.into(),
+            at: live.phase_since.clone(),
+            ..Default::default()
+        });
+    }
     // Only what is certain to come: the way to the first pull request.
     if working && row.pr_number == 0 {
-        let coming: &[&str] = match row.step.as_str() {
+        let coming: &[&str] = match step.as_str() {
             "" | "triage" => &["plan", "implement", "pr"],
             "plan" => &["implement", "pr"],
-            "implement" | "test" | "security" | "review" => &["pr"],
+            "implement" | "test" | "security" | "review" | SENT => &["pr"],
             _ => &[],
         };
         out.extend(coming.iter().map(|p| RunStep {
@@ -571,6 +663,12 @@ pub(crate) fn model_said(events: &[Event]) -> String {
     events.iter().rev().find_map(model).unwrap_or_default()
 }
 
+/// When the round on a machine began to work, as it said.
+pub(crate) fn began(events: &[Event]) -> String {
+    let times = events.iter().filter_map(|e| time(&e.at));
+    times.min().map(said).unwrap_or_default()
+}
+
 /// The plan's parts as one text, and what it is called.
 pub(crate) fn spec(
     files: &serde_json::Map<String, serde_json::Value>,
@@ -600,8 +698,9 @@ pub(crate) fn spec(
 }
 
 /// The run's pull requests, its own repository's first. `read` is what
-/// GitHub said of the open one's checks just now.
-pub(crate) fn pulls(i: &Item, repo: &str, read: Option<PullChecks>) -> Vec<RunPull> {
+/// GitHub said of the open one's checks just now. While the run is `working`
+/// the record's word on the checks may be about an earlier commit.
+pub(crate) fn pulls(i: &Item, repo: &str, read: Option<PullChecks>, working: bool) -> Vec<RunPull> {
     let facts = common::plan_sync::run_facts(i);
     let prs = common::run_prs::from_item(i);
     let first = common::run_prs::primary(&prs, repo).map(|p| (p.repo.clone(), p.pr_number));
@@ -624,7 +723,11 @@ pub(crate) fn pulls(i: &Item, repo: &str, read: Option<PullChecks>) -> Vec<RunPu
                 number: chip.number,
                 repo: chip.repo,
                 state: chip.state,
-                checks: counts.map_or_else(|| only(chip.checks), |c| together(&c).into()),
+                checks: match counts {
+                    Some(c) => together(&c).into(),
+                    None if working => String::new(),
+                    None => only(chip.checks),
+                },
                 check_counts: counts,
                 review: only(chip.review),
             }
@@ -874,25 +977,161 @@ mod tests {
 
     /// A retry beside another run of the ticket is refused.
     #[test]
-    fn a_retry_is_not_offered_beside_a_run_that_works() {
-        let row = |id: &str, status: &str, ticket: &str| RunRow {
-            run_id: id.into(),
-            status: status.into(),
-            ticket: ticket.into(),
-            live: Some(Box::new(RunNow {
-                can: vec!["say".into(), "retry".into()],
-                ..Default::default()
-            })),
-            ..Default::default()
+    fn a_retry_is_not_offered_beside_a_run_that_works_or_a_newer_one_that_asks() {
+        let now = said(Utc::now());
+        let run = |id: &str, status: &str, ticket: &str| {
+            let more = [
+                ("run_id", id),
+                ("ticket_id", ticket),
+                ("updated_at", now.as_str()),
+            ];
+            item(status, &more)
         };
-        let mut rows = vec![
-            row("RUN2", "running", "FERN-12"),
-            row("RUN1", "failed", "FERN-12"),
-            row("RUN0", "failed", "FERN-9"),
+        let read = [
+            run("RUN1", "failed", "FERN-12"),
+            run("RUN0", "failed", "FERN-9"),
+            run("RUN3", "failed", "FERN-15"),
+            run("RUN5", "failed", "FERN-16"),
+            // Read, and not one of the rows.
+            run("RUN2", "running", "FERN-12"),
+            run("RUN4", "needs_input", "FERN-15"),
+            run("RUN3B", "needs_input", "FERN-16"),
         ];
-        no_retry_beside(&mut rows);
+        let mut rows: Vec<RunRow> = read[..4]
+            .iter()
+            .map(|i| {
+                let mut r = super::super::local_runs::steer::row_of(i, PRIYA.person);
+                r.live = Some(Box::new(live(i, &r, &PRIYA)));
+                r
+            })
+            .collect();
+        no_retry_beside(&mut rows, &read);
         let can = |n: usize| rows[n].live.as_ref().unwrap().can.join(" ");
-        assert_eq!((can(1), can(2)), ("say".into(), "say retry".into()));
+        assert_eq!((can(0), can(1)), ("say".into(), "say retry".into()));
+        // The question of a newer run comes first, an older one's doesn't.
+        assert_eq!((can(2), can(3)), ("say".into(), "say retry".into()));
+    }
+
+    /// A machine's round is what the run does, whatever its record's step
+    /// and status were before it.
+    #[test]
+    fn a_round_on_a_machine_is_its_own_step() {
+        let until = (Utc::now().timestamp() + 60).to_string();
+        let on = |status: &str, kind: &str, state: &str, more: &[(&str, &str)]| {
+            let mut all = vec![
+                ("executor", "local"),
+                ("local_state", state),
+                ("local_round_kind", kind),
+                ("origin_executor", "local"),
+                ("lease_holder", "m1"),
+                ("planned_with", "claude-sonnet-5-6"),
+                ("last_note", "Tool: edit_file — path: src/old.ts"),
+                ("last_note_at", "2026-12-18T14:12:00Z"),
+            ];
+            all.extend(more);
+            let mut i = item(status, &all);
+            i.insert("lease_until".into(), A::N(until.clone()));
+            i
+        };
+        let told = |i: &Item| {
+            let row = super::super::local_runs::steer::row_of(i, "");
+            let n = said_of(i, &PRIYA);
+            let s = steps(i, &row, &n);
+            let now: Vec<String> = s
+                .iter()
+                .filter(|s| s.state == NOW)
+                .map(|s| s.title.clone())
+                .collect();
+            (n, now)
+        };
+        let mut i = on("running", "initial", "running", &[]);
+        went(&mut i, &[("plan", "14:01")]);
+        let (n, now) = told(&i);
+        assert!(n.working && n.model.is_empty() && n.phase_since.is_empty());
+        assert_eq!(n.now, "Writing the code");
+        assert_eq!(now, ["Writing the code"]);
+        assert_eq!(n.tasks_done, None, "it codes: nothing done isn't sure");
+        for (kind, words) in [
+            ("ci_fix", "Fixing the failing check"),
+            ("human_review", "Answering the review"),
+            ("conflict", "Settling a merge conflict"),
+        ] {
+            let mut i = on("awaiting_ci", kind, "running", &[("pr_number", "31")]);
+            went(&mut i, &[("implement", "14:01"), ("awaiting_ci", "14:20")]);
+            let (n, now) = told(&i);
+            assert_eq!((n.working, n.now.as_str()), (true, words));
+            assert_eq!(now, [words]);
+            // The machine went quiet: the run waits for its checks.
+            i.insert("lease_until".into(), A::N("1000".into()));
+            let (n, now) = told(&i);
+            assert!(!n.working && now.is_empty(), "{n:?}");
+        }
+        let (n, _) = told(&on("running", "initial", "checking", &[]));
+        assert_eq!(n.now, "Checking the changes the machine sent");
+        let (n, _) = told(&on("cancelled", "initial", "running", &[]));
+        assert_eq!((n.working, n.now.as_str()), (false, "Cancelled."));
+    }
+
+    #[test]
+    fn a_run_that_ended_while_it_was_interrupted_says_how_it_ended() {
+        let there = [("executor", "local"), ("local_state", "interrupted")];
+        let n = said_of(&item("failed", &there), &PRIYA);
+        assert_eq!((n.now.as_str(), n.needs_you), ("Failed.", false));
+    }
+
+    #[test]
+    fn a_run_that_holds_all_it_can_be_told_takes_no_more() {
+        let m = common::steer::Message::new(
+            "u-priya",
+            "Priya",
+            common::steer::Source::Page,
+            "Use the Total component",
+            Route::Live,
+        );
+        let all = vec![m; common::steer::MAX_MESSAGES];
+        let told = serde_json::to_string(&all).unwrap();
+        let i = item("running", &[(common::steer::FIELD, &told)]);
+        assert_eq!(said_of(&i, &PRIYA).can, ["cancel"]);
+        // The list reads what that takes.
+        assert!(FIELDS.contains(&common::steer::FIELD));
+    }
+
+    /// A step the list doesn't have is said by itself, not by the last one
+    /// in the list, and an old note isn't what it does.
+    #[test]
+    fn a_step_that_is_not_listed_is_still_the_one_it_is_in() {
+        let mut i = item(
+            "running",
+            &[
+                ("last_note", "Tool: edit_file — path: src/old.ts"),
+                ("last_note_at", "2026-12-18T14:12:00Z"),
+            ],
+        );
+        went(&mut i, &[("implement", "14:01"), ("pr", "14:20")]);
+        i.insert("current_pass".into(), A::S("feedback".into()));
+        let row = super::super::local_runs::steer::row_of(&i, "");
+        let n = said_of(&i, &PRIYA);
+        assert_eq!(
+            (n.now.as_str(), n.now_since.as_str()),
+            ("Answering the review", "")
+        );
+        let s = steps(&i, &row, &n);
+        let states: Vec<&str> = s.iter().map(|s| s.state.as_str()).collect();
+        assert_eq!(states[..3], ["done", "done", "now"]);
+        assert_eq!(
+            (s[2].title.as_str(), s[2].at.as_str()),
+            ("Answering the review", "")
+        );
+    }
+
+    /// A run from before the steps were kept: what its tasks came to isn't
+    /// known.
+    #[test]
+    fn an_old_run_says_nothing_of_its_tasks() {
+        let i = item("merged", &[]);
+        let plan = "- [ ] a\n- [ ] b\n";
+        assert!(cloud_tasks(&i, plan).iter().all(|t| t.state.is_empty()));
+        assert_eq!(counts(&i, plan), (None, Some(2)));
     }
 
     #[test]
@@ -908,7 +1147,11 @@ mod tests {
         );
         let row = super::super::local_runs::steer::row_of(&i, "");
         let told = |working: bool| -> Vec<(String, String, String)> {
-            steps(&i, &row, working)
+            let live = RunNow {
+                working,
+                ..Default::default()
+            };
+            steps(&i, &row, &live)
                 .into_iter()
                 .map(|s| (s.title, s.state, s.at))
                 .collect()
@@ -1046,7 +1289,7 @@ mod tests {
                 ("pr_review", "approved"),
             ],
         );
-        let p = pulls(&i, "fernway/shop", None);
+        let p = pulls(&i, "fernway/shop", None, false);
         assert_eq!((p.len(), p[0].number), (1, 31), "{p:?}");
         assert_eq!(
             (
@@ -1056,13 +1299,15 @@ mod tests {
             ),
             ("open", "passed", "approved")
         );
+        // Its next commit isn't checked yet.
+        assert_eq!(pulls(&i, "fernway/shop", None, true)[0].checks, "");
         // What GitHub says now is newer than what the record says.
         let read = PullChecks {
             passed: 4,
             running: 1,
             ..Default::default()
         };
-        let p = pulls(&i, "fernway/shop", Some(read));
+        let p = pulls(&i, "fernway/shop", Some(read), true);
         assert_eq!(
             (p[0].checks.as_str(), p[0].check_counts),
             ("running", Some(read))

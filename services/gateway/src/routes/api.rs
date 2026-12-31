@@ -2894,31 +2894,31 @@ pub(crate) async fn read_run_openspec(
     );
     let prefixes: Vec<String> = repo_scoped.into_iter().chain([legacy]).collect();
 
-    let mut files = serde_json::Map::new();
-    for name in &["proposal.md", "design.md", "tasks.md", "spec.md"] {
-        let mut found = false;
-        for prefix in &prefixes {
-            if found {
-                break;
-            }
-            let key = format!("{prefix}/{name}");
-            if let Ok(output) = state
-                .s3
-                .get_object()
-                .bucket(&state.config.bucket_name)
-                .key(&key)
-                .send()
-                .await
-            {
-                if let Ok(bytes) = output.body.collect().await {
-                    if let Ok(text) = String::from_utf8(bytes.to_vec()) {
-                        files.insert(name.replace(".md", ""), Value::String(text));
-                        found = true;
-                    }
+    let read = |name: &'static str| {
+        let prefixes = &prefixes;
+        async move {
+            for prefix in prefixes {
+                let object = state
+                    .s3
+                    .get_object()
+                    .bucket(&state.config.bucket_name)
+                    .key(format!("{prefix}/{name}"))
+                    .send()
+                    .await;
+                let Ok(object) = object else { continue };
+                let Ok(bytes) = object.body.collect().await else {
+                    continue;
+                };
+                if let Ok(text) = String::from_utf8(bytes.to_vec()) {
+                    return Some((name.replace(".md", ""), Value::String(text)));
                 }
             }
+            None
         }
-    }
+    };
+    let all = ["proposal.md", "design.md", "tasks.md", "spec.md"].map(read);
+    let found = futures::future::join_all(all).await;
+    let files: serde_json::Map<String, Value> = found.into_iter().flatten().collect();
 
     Ok((files, item))
 }

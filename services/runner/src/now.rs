@@ -37,7 +37,7 @@ fn sentence(words: &str) -> String {
 
 /// Whether this machine's own word on the run is the newest: it holds it,
 /// waits for the person's yes to start it, or the person has it here.
-fn is_here(row: &Row) -> bool {
+pub(crate) fn is_here(row: &Row) -> bool {
     row.since > 0
         || row.group == Group::WithYou
         || (row.state == "awaiting_start" && row.group != Group::Recent)
@@ -48,7 +48,7 @@ fn is_here(row: &Row) -> bool {
 /// done, so nothing is said of it.
 fn counts(e: &Entry) -> (Option<u32>, Option<u32>) {
     let total = u32::try_from(e.plan.len()).unwrap_or(u32::MAX);
-    let done = e.plan.iter().filter(|t| t.done).count() as u32;
+    let done = e.plan.iter().filter(|t| over(e, t)).count() as u32;
     let told = done > 0 || !e.moved.is_empty();
     (
         (total > 0 && told).then_some(done),
@@ -56,13 +56,27 @@ fn counts(e: &Entry) -> (Option<u32>, Option<u32>) {
     )
 }
 
+/// The task is done, or the run skipped it.
+fn over(e: &Entry, t: &runs::Task) -> bool {
+    let at = |m: &runs::Moved| m.id == t.id && !m.done_at.is_empty() && !m.stuck;
+    t.done || e.moved.iter().any(at)
+}
+
+/// Claude's own session of the round is there: what it did last, on which
+/// model and with how much in its context is so now.
+fn in_session(row: &Row) -> bool {
+    row.since > 0 && runs::in_session(&row.state)
+}
+
 /// What this machine says of a run that is here.
 fn here(row: &Row, e: Option<&Entry>) -> RunNow {
     let nothing = Entry::default();
     let e = e.unwrap_or(&nothing);
-    let held = row.since > 0;
+    let (held, session) = (row.since > 0, in_session(row));
+    let ending = row.said.words == "Cancelling";
     let works = held && !matches!(row.state.as_str(), "asking" | "interrupted");
-    let doing = row.state == "running" && !e.action.is_empty() && row.said.words != "Cancelling";
+    let doing =
+        matches!(row.state.as_str(), "running" | "setting up") && !e.action.is_empty() && !ending;
     let (now, since) = if row.group == Group::WithYou {
         (
             format!("You took it over: {}", row.said.words),
@@ -71,6 +85,8 @@ fn here(row: &Row, e: Option<&Entry>) -> RunNow {
     } else if doing || row.state == "asking" {
         let words = if doing { &e.action } else { &row.said.words };
         (sentence(words), e.action_at.clone())
+    } else if held && !session && !ending {
+        (sentence(&row.said.words), e.state_at.clone())
     } else {
         (sentence(&row.said.words), String::new())
     };
@@ -84,12 +100,13 @@ fn here(row: &Row, e: Option<&Entry>) -> RunNow {
         last_sign_of_life: time(row.heard),
         // When the run began is CoderHelm's to say: the round is a part.
         started_at: String::new(),
-        phase_since: if held {
-            e.started_at.clone()
-        } else {
-            String::new()
+        phase_since: match (held, e.state_at.is_empty()) {
+            (true, false) => e.state_at.clone(),
+            // It has been in this part since the round began.
+            (true, true) if session => e.started_at.clone(),
+            _ => String::new(),
         },
-        model: if held {
+        model: if session {
             model_name(&e.model)
         } else {
             String::new()
@@ -97,10 +114,11 @@ fn here(row: &Row, e: Option<&Entry>) -> RunNow {
         // Claude Code doesn't say it.
         effort: String::new(),
         context: known(e.context_used)
-            .filter(|_| held)
+            .filter(|_| session)
             .map(|used| ContextUse {
                 used,
-                limit: known(e.context_limit),
+                // One it is past isn't this session's.
+                limit: known(e.context_limit).filter(|l| *l >= used),
             }),
         tasks_done,
         tasks_total,
@@ -134,8 +152,10 @@ fn told(row: &Row) -> RunNow {
     }
 }
 
-/// What the run does now, from both.
-fn both(row: &Row, e: Option<&Entry>, server: Option<&RunNow>) -> RunNow {
+/// What the run does now, from both. `x`: CoderHelm's answer about it just
+/// now; `server`: what it says in it that the run does.
+fn both(row: &Row, e: Option<&Entry>, x: Option<&RunRow>, server: Option<&RunNow>) -> RunNow {
+    let server = server.or(x.and_then(|x| x.live.as_deref()));
     let theirs = || server.cloned().unwrap_or_else(|| told(row));
     if !is_here(row) {
         let mut n = theirs();
@@ -154,9 +174,14 @@ fn both(row: &Row, e: Option<&Entry>, server: Option<&RunNow>) -> RunNow {
     };
     or(&mut n.last_sign_of_life, theirs.last_sign_of_life);
     or(&mut n.started_at, theirs.started_at);
-    n.can = theirs.can;
+    // What only CoderHelm can do needs its answer.
+    n.can = match x.is_some() || server.is_some() {
+        true => theirs.can,
+        false => Vec::new(),
+    };
+    let session = e.is_some_and(|e| !e.model.is_empty());
     let more = match row.state.as_str() {
-        "running" if row.since > 0 => Some(INTERRUPT),
+        "running" if row.since > 0 && session && row.said.words != "Cancelling" => Some(INTERRUPT),
         "interrupted" | "awaiting_start" if row.group == Group::NeedsYou => Some(CONTINUE),
         _ => None,
     };
@@ -200,25 +225,27 @@ pub(crate) fn all(own: Vec<RunRow>, newest: Vec<RunRow>) -> Vec<Value> {
         }
     }
     let history = runs::list();
-    listed(&rows, &history, &answers)
+    listed(&rows, &history, &answers, &runs::answered_at())
 }
 
-fn listed(rows: &[Row], history: &[Entry], answers: &[RunRow]) -> Vec<Value> {
+/// `times`: when CoderHelm last answered about a run.
+fn listed(
+    rows: &[Row],
+    history: &[Entry],
+    answers: &[RunRow],
+    times: &HashMap<String, String>,
+) -> Vec<Value> {
     let said: HashMap<&str, &RunRow> = answers.iter().map(|r| (r.run_id.as_str(), r)).collect();
     rows.iter()
         .map(|row| {
             let e = history.iter().find(|e| e.run_id == row.run_id);
             let x = said.get(row.run_id.as_str());
-            let n = both(row, e, x.and_then(|x| x.live.as_deref()));
-            let mut v = json!({
-                "run_id": row.run_id,
-                "ticket": row.ticket,
-                "title": row.title,
-                "repo": row.repo,
-                "place": place(row),
-                "link": row.link,
-            });
+            let n = both(row, e, x.copied(), None);
+            let mut v = json!({ "run_id": row.run_id, "place": place(row) });
             put(&mut v, &n);
+            if x.is_none() && !is_here(row) {
+                unanswered(&mut v, times.get(&row.run_id));
+            }
             let updated = x.map(|x| x.updated_at.clone()).unwrap_or_default();
             // This machine hears of its own run before CoderHelm does.
             let updated = match runs::unix(&updated) {
@@ -226,6 +253,10 @@ fn listed(rows: &[Row], history: &[Entry], answers: &[RunRow]) -> Vec<Value> {
                 _ => time(row.heard),
             };
             for (k, s) in [
+                ("ticket", &row.ticket),
+                ("title", &row.title),
+                ("repo", &row.repo),
+                ("link", &row.link),
                 ("status", &row.status),
                 ("updated_at", &updated),
                 ("pr_url", &row.pr_url),
@@ -250,12 +281,24 @@ fn put(v: &mut Value, n: &RunNow) {
     }
 }
 
+/// CoderHelm didn't answer about a run that isn't here: what it does now
+/// isn't known, and the rest is from its last answer, `at`.
+fn unanswered(v: &mut Value, at: Option<&String>) {
+    let Some(o) = v.as_object_mut() else { return };
+    for k in ["working", "now", "now_since", "can"] {
+        o.remove(k);
+    }
+    if let Some(at) = at {
+        o.insert("as_of".into(), at.as_str().into());
+    }
+}
+
 /// The tasks as this machine knows them, in the plan's order.
 fn tasks(e: &Entry, working: bool) -> Vec<RunTask> {
     let of = |t: &runs::Task| {
         let m = e.moved.iter().find(|m| m.id == t.id);
         let m = m.cloned().unwrap_or_default();
-        let state = if t.done {
+        let state = if over(e, t) {
             DONE
         } else if m.stuck {
             STUCK
@@ -280,8 +323,13 @@ fn tasks(e: &Entry, working: bool) -> Vec<RunTask> {
 /// The most steps that are said: the newest.
 const STEPS: usize = 40;
 
+/// How much of the end of the run's stream those are looked for in.
+const STREAM_END: u64 = 1024 * 1024;
+
 /// What Claude did and does on this machine, from the run's own record.
-fn steps(w: &Work) -> Vec<RunStep> {
+/// `session`: Claude is there; without it nothing it began goes on.
+fn steps(w: &Work, session: bool) -> Vec<RunStep> {
+    use crate::work::{State, READS_OUTPUT, STOPS_COMMAND};
     let mut out: Vec<RunStep> = w
         .items
         .iter()
@@ -297,24 +345,29 @@ fn steps(w: &Work) -> Vec<RunStep> {
                 return None;
             };
             let ran = verb == "Run";
+            let title = if ran {
+                sentence(on)
+            } else {
+                format!("{verb} {on}").trim().to_string()
+            };
+            let on_going = *state == State::Running && session;
+            let went = match state {
+                State::Failed => " (failed)",
+                State::Running | State::Stopped if !on_going => " (stopped)",
+                _ => "",
+            };
+            let command = ran && ![READS_OUTPUT, STOPS_COMMAND].contains(&on.as_str());
+            let page = on.starts_with("https://") || on.starts_with("http://");
             Some(RunStep {
-                title: if ran {
-                    sentence(on)
-                } else {
-                    format!("{verb} {on}").trim().to_string()
-                },
-                state: match state {
-                    crate::work::State::Running => NOW,
-                    _ => DONE,
-                }
-                .into(),
+                title: format!("{title}{went}"),
+                state: if on_going { NOW } else { DONE }.into(),
                 at: i.at.clone(),
-                command: match (ran, full.is_empty()) {
+                command: match (command, full.is_empty()) {
                     (true, true) => on.clone(),
                     _ => full.clone(),
                 },
                 files: match verb.as_str() {
-                    "Read" | "Edit" | "Write" if !on.is_empty() => vec![on.clone()],
+                    "Read" | "Edit" | "Write" if !on.is_empty() && !page => vec![on.clone()],
                     _ => Vec::new(),
                 },
             })
@@ -324,20 +377,33 @@ fn steps(w: &Work) -> Vec<RunStep> {
 }
 
 /// Puts what the run does now, its steps, tasks, plan and pull request into
-/// `v`, what `coderhelm show --json` says of it.
-pub(crate) fn add_to(v: &mut Value, row: &Row, view: Option<RunView>) {
+/// `v`, what `coderhelm show --json` says of it. `x` and `view`: what
+/// CoderHelm answered about it just now.
+pub(crate) fn add_to(v: &mut Value, row: &Row, x: Option<&RunRow>, view: Option<RunView>) {
     let e = runs::list().into_iter().find(|e| e.run_id == row.run_id);
     let mut w = Work::default();
-    if e.is_some() {
-        w.read(&row.run_id);
+    let theirs = view.as_ref().is_some_and(|v| !v.steps.is_empty());
+    if e.is_some() && (is_here(row) || !theirs) {
+        w.read_end(&row.run_id, STREAM_END);
     }
-    full(v, row, e.as_ref(), view, &w);
+    full(v, row, e.as_ref(), x, view, &w);
+    if x.is_none() && !is_here(row) {
+        unanswered(v, runs::answered_at().get(&row.run_id));
+    }
 }
 
-fn full(v: &mut Value, row: &Row, e: Option<&Entry>, view: Option<RunView>, w: &Work) {
-    let n = both(row, e, view.as_ref().map(|x| &x.live));
+fn full(
+    v: &mut Value,
+    row: &Row,
+    e: Option<&Entry>,
+    x: Option<&RunRow>,
+    view: Option<RunView>,
+    w: &Work,
+) {
+    let n = both(row, e, x, view.as_ref().map(|x| &x.live));
     put(v, &n);
     v["place"] = place(row).into();
+    let asked = view.is_some();
     let view = view.unwrap_or_default();
     let here = is_here(row);
     let own = |theirs: usize| e.filter(|_| here || theirs == 0);
@@ -346,11 +412,16 @@ fn full(v: &mut Value, row: &Row, e: Option<&Entry>, view: Option<RunView>, w: &
         _ => view.tasks,
     };
     let steps = match own(view.steps.len()) {
-        Some(_) if !w.items.is_empty() => steps(w),
+        Some(_) if !w.items.is_empty() => steps(w, in_session(row)),
         _ => view.steps,
     };
-    v["tasks"] = json!(tasks);
-    v["steps"] = json!(steps);
+    // None at all is only known from an answer.
+    if asked || !tasks.is_empty() {
+        v["tasks"] = json!(tasks);
+    }
+    if asked || !steps.is_empty() {
+        v["steps"] = json!(steps);
+    }
     if let Some(s) = view.spec {
         v["spec"] = json!(s);
     }
@@ -441,7 +512,7 @@ mod tests {
             can: vec!["say".into(), "cancel".into()],
             ..Default::default()
         };
-        let n = both(&r, Some(&e), Some(&theirs));
+        let n = both(&r, Some(&e), None, Some(&theirs));
         assert!(n.working && !n.needs_you);
         assert_eq!(
             (n.now.as_str(), n.now_since),
@@ -469,7 +540,8 @@ mod tests {
                 state: state.into(),
                 ..coding()
             };
-            let n = both(&row(&e, true, None), Some(&e), Some(&RunNow::default()));
+            let r = row(&e, true, None);
+            let n = both(&r, Some(&e), None, Some(&RunNow::default()));
             assert_eq!((n.working, n.needs_you), (false, true), "{state}");
             assert_eq!(n.can.first().map(String::as_str), can);
         }
@@ -489,7 +561,7 @@ mod tests {
             ..Default::default()
         };
         let r = row(&e, false, Some(says("running")));
-        let n = both(&r, Some(&e), Some(&theirs));
+        let n = both(&r, Some(&e), None, Some(&theirs));
         assert_eq!((n.working, n.now.as_str()), (true, "Reviewing the change"));
         assert_eq!(place(&r), "cloud");
         // It reported on no task: how many are done isn't known.
@@ -505,7 +577,7 @@ mod tests {
         let mut r = runs::elsewhere(&x, SERVER, T);
         runs::stand(&mut r, Some(&x), None, T);
         let mut v = json!({"tasks_done": 0, "tasks_total": 0});
-        full(&mut v, &r, None, None, &Work::default());
+        full(&mut v, &r, None, Some(&x), None, &Work::default());
         assert_eq!(v["now"], "Answer CoderHelm's question");
         assert_eq!(
             (&v["working"], &v["place"]),
@@ -519,10 +591,12 @@ mod tests {
             "context",
             "spec",
             "pull_request",
+            "tasks",
+            "steps",
         ] {
             assert!(v.get(k).is_none(), "{k}");
         }
-        assert_eq!((&v["expected_end"], &v["steps"]), (&json!(""), &json!([])));
+        assert_eq!(v["expected_end"], "");
     }
 
     #[test]
@@ -543,7 +617,7 @@ mod tests {
                 .to_string(),
             );
         }
-        let s = steps(&w);
+        let s = steps(&w, true);
         assert_eq!(
             json!(s),
             json!([
@@ -553,6 +627,104 @@ mod tests {
                     "command": "npm test"},
             ])
         );
+        // Claude is gone: the command it began doesn't go on.
+        let s = steps(&w, false);
+        assert_eq!(
+            (s[1].title.as_str(), s[1].state.as_str()),
+            ("Run the tests (stopped)", "done")
+        );
+    }
+
+    #[test]
+    fn a_step_says_that_it_failed_and_only_real_commands_and_files() {
+        let mut w = Work::default();
+        for (id, name, input) in [
+            ("a", "Bash", json!({"command": "npm test"})),
+            ("b", "BashOutput", json!({"bash_id": "1"})),
+            ("c", "WebFetch", json!({"url": "https://fernway.test/docs"})),
+        ] {
+            w.feed(
+                &json!({"type": "assistant", "message": {"id": id, "content": [
+                    {"type": "tool_use", "id": id, "name": name, "input": input}]}})
+                .to_string(),
+            );
+            w.feed(
+                &json!({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": id, "is_error": id == "a",
+                        "content": "x"}]}})
+                .to_string(),
+            );
+        }
+        let s = steps(&w, true);
+        assert!(s[0].title.ends_with(" (failed)"), "{s:?}");
+        assert_eq!(s[0].command, "npm test");
+        assert!(s[1].command.is_empty() && s[2].files.is_empty(), "{s:?}");
+    }
+
+    /// Once Claude is done the round is reviewed and checked: what the
+    /// session did last, its model and its context aren't so any more.
+    #[test]
+    fn a_round_that_is_reviewed_or_checked_says_that_and_nothing_older() {
+        for (state, words) in [
+            ("reviewing", "Reviewing the change"),
+            ("checking", "Running the checks"),
+        ] {
+            let e = Entry {
+                state: state.into(),
+                state_at: at(2),
+                ..coding()
+            };
+            let r = row(&e, true, None);
+            let n = both(&r, Some(&e), None, Some(&RunNow::default()));
+            assert!(n.working, "{state}");
+            assert_eq!((n.now.as_str(), n.now_since), (words, at(2)));
+            assert_eq!(n.phase_since, at(2));
+            assert!(n.model.is_empty() && n.context.is_none(), "{state}");
+            assert!(n.can.is_empty(), "only the session takes an interrupt");
+        }
+        // Claude hasn't started yet: nothing to interrupt either.
+        let e = Entry {
+            model: String::new(),
+            ..coding()
+        };
+        assert!(both(&row(&e, true, None), Some(&e), None, None)
+            .can
+            .is_empty());
+    }
+
+    #[test]
+    fn a_context_past_its_limit_has_none_and_a_skipped_task_is_done() {
+        let mut e = coding();
+        e.context_limit = 80_000;
+        e.moved[1].stuck = false;
+        e.moved[1].done_at = at(6);
+        let n = both(&row(&e, true, None), Some(&e), None, None);
+        assert_eq!(n.context.map(|c| c.limit), Some(None));
+        assert_eq!(n.tasks_done, Some(2));
+        assert_eq!(tasks(&e, true)[1].state, "done");
+    }
+
+    /// CoderHelm didn't answer: a run elsewhere doesn't "still work".
+    #[test]
+    fn without_an_answer_a_run_elsewhere_says_from_when_it_is() {
+        let x = RunRow {
+            mine: true,
+            ..says("running")
+        };
+        let mut there = runs::elsewhere(&x, SERVER, T);
+        runs::stand(&mut there, Some(&x), None, T);
+        let times = HashMap::from([("r1".to_string(), at(30))]);
+        let v = listed(std::slice::from_ref(&there), &[], &[], &times);
+        for k in ["working", "now", "can"] {
+            assert!(v[0].get(k).is_none(), "{k}: {}", v[0]);
+        }
+        assert_eq!(
+            (&v[0]["as_of"], &v[0]["status"]),
+            (&json!(at(30)), &json!("running"))
+        );
+        let v = listed(&[there], &[], &[x], &times);
+        assert_eq!(v[0]["working"], true);
+        assert!(v[0].get("as_of").is_none());
     }
 
     #[test]
@@ -571,7 +743,7 @@ mod tests {
         };
         let mut there = runs::elsewhere(&x, SERVER, T);
         runs::stand(&mut there, Some(&x), None, T);
-        let v = listed(&[here, there], &[e], &[x]);
+        let v = listed(&[here, there], &[e], &[x], &HashMap::new());
         assert_eq!(
             (&v[0]["place"], &v[1]["place"]),
             (&json!("here"), &json!("cloud"))

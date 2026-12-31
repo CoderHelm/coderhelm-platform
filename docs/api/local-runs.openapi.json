@@ -11834,7 +11834,7 @@
           },
           "needs_you": {
             "type": "boolean",
-            "description": "Whether it waits for a person of the team.",
+            "description": "Whether it waits for the person who asks.",
             "example": false
           },
           "now": {
@@ -12326,7 +12326,7 @@
           },
           "at": {
             "type": "string",
-            "description": "When it started (RFC 3339). Left out for one that comes next."
+            "description": "When it started (RFC 3339). Left out for one that comes next, and\nwhen it isn't known."
           },
           "command": {
             "type": "string",

@@ -315,7 +315,14 @@ fn kept(h: &Handed) -> Outcome {
 pub(crate) fn works(e: &runs::Entry) -> bool {
     matches!(
         e.state.as_str(),
-        "running" | "setting up" | "asking" | "checking" | "uploading" | "interrupted"
+        "running"
+            | "setting up"
+            | "asking"
+            | "finishing"
+            | "reviewing"
+            | "checking"
+            | "uploading"
+            | "interrupted"
     )
 }
 

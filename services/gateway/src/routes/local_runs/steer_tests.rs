@@ -1719,31 +1719,73 @@ async fn a_program_reads_what_runs_do_now() {
     );
 }
 
-/// What a machine reported of its round is in the run it works on.
+/// The round a machine took says what the run does. The run's record still
+/// has the step it was in before, as the claim leaves it.
 #[tokio::test]
-async fn a_run_on_a_machine_says_its_tasks() {
+async fn a_run_on_a_machine_says_its_step_and_tasks() {
     let (f, state) = setup().await;
     let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    f.store.put(
+        "main",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("META")),
+            ("github_install_id", json!(7)),
+        ],
+    );
     seed_run(&f, &state, "RUN1", "SHOP-1").await;
     let sets = [
-        ("executor", text("local")),
-        ("local_state", text("running")),
-        ("runner_machine", text("Priya's MacBook")),
-        ("current_pass", text("implement")),
-        (
-            "local_round",
-            aws_sdk_dynamodb::types::AttributeValue::N("1".into()),
-        ),
+        ("current_pass", text("plan")),
+        ("planned_with", text("claude-sonnet-5-6")),
     ];
     tables(&state).set_run(TEAM, "RUN1", &sets).await.unwrap();
-    let r = steer::now(State(state.clone()), bearer(&tok), Path("RUN1".into())).await;
-    let (s, v) = read(r).await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer_id = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let claim = super::runner::claim(
+        State(state.clone()),
+        bearer(&tok),
+        Path("RUN1".into()),
+        Json(ClaimRequest { offer_id }),
+    );
+    let (s, v) = read(claim.await).await;
     assert_eq!(s, StatusCode::OK, "{v}");
+    let look = || async {
+        let r = steer::now(State(state.clone()), bearer(&tok), Path("RUN1".into())).await;
+        let (s, v) = read(r).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v
+    };
+    let v = look().await;
+    let live = &v["live"];
+    assert_eq!(
+        (&live["working"], &live["now"]),
+        (&json!(true), &json!("Writing the code")),
+        "{v}"
+    );
+    assert!(
+        live.get("model").is_none(),
+        "the plan's model isn't its own"
+    );
+    assert_eq!(v["steps"][0]["title"], "Writing the code");
+    assert_eq!(v["steps"][0]["state"], "now");
     assert_eq!(
         v["tasks"],
         json!([{"id": "t1", "title": "Total in the cart", "state": "next"}])
     );
     assert_eq!(v["live"]["tasks_total"], 1);
+    // A round for a failing check: its run waits for the checks meanwhile.
+    let sets = [
+        ("status", text("awaiting_ci")),
+        ("current_pass", text("awaiting_ci")),
+        ("local_round_kind", text("ci_fix")),
+    ];
+    tables(&state).set_run(TEAM, "RUN1", &sets).await.unwrap();
+    let v = look().await;
+    assert_eq!(
+        (&v["live"]["working"], &v["live"]["now"]),
+        (&json!(true), &json!("Fixing the failing check")),
+        "{v}"
+    );
 }
 
 async fn found(state: &AppState, tok: &str, q: &str) -> Vec<Value> {

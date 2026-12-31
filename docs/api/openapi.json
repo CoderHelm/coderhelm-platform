@@ -10895,7 +10895,7 @@
             "type": "string"
           },
           "needs_you": {
-            "description": "Whether it waits for a person of the team.",
+            "description": "Whether it waits for the person who asks.",
             "examples": [
               false
             ],

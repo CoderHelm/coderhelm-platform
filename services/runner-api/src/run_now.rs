@@ -44,7 +44,7 @@ pub struct RunNow {
     /// for a person, its checks, a machine or its turn.
     #[cfg_attr(feature = "openapi", schema(example = true))]
     pub working: bool,
-    /// Whether it waits for a person of the team.
+    /// Whether it waits for the person who asks.
     #[cfg_attr(feature = "openapi", schema(example = false))]
     pub needs_you: bool,
     /// What it does, waits for or came to, in one sentence.
@@ -103,7 +103,8 @@ pub struct RunStep {
     pub title: String,
     /// `done`, `now` or `next`.
     pub state: String,
-    /// When it started (RFC 3339). Left out for one that comes next.
+    /// When it started (RFC 3339). Left out for one that comes next, and
+    /// when it isn't known.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub at: String,
     /// The command it ran. Only for a run on the machine that asks.

@@ -363,6 +363,37 @@ fn a_program_reads_what_each_run_does_now() {
     assert!(!asked.iter().filter(now).any(|p| p.contains("active=1")));
 }
 
+/// CoderHelm doesn't answer: a run in the cloud isn't said to work on the
+/// word of an earlier answer, and the exit code says it.
+#[test]
+fn without_an_answer_a_program_hears_from_when_what_it_reads_is() {
+    let w = World::new("offline", true);
+    assert_eq!(w.coderhelm(&["show", WORKS, "--json"], "").code, Some(0));
+    let config = w.home.join(".coderhelm/config.json");
+    let gone = {
+        // A port nothing listens on any more.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let gone = json!({"server": gone, "device_id": "dev_maple", "team_id": "TEAM#l"});
+    std::fs::write(&config, gone.to_string()).unwrap();
+    let r = w.coderhelm(&["show", WORKS, "--json"], "");
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(!r.err.trim().is_empty(), "nothing says why");
+    let one: Value = serde_json::from_str(&r.out).unwrap();
+    let r = w.coderhelm(&["runs", "--json"], "");
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    let v: Value = serde_json::from_str(&r.out).unwrap();
+    let all = v["all"].as_array().unwrap();
+    let listed = all.iter().find(|r| r["run_id"] == WORKS).unwrap();
+    for v in [&one, listed] {
+        for k in ["working", "now", "can"] {
+            assert!(v.get(k).is_none(), "{k}: {v}");
+        }
+        assert!(v["as_of"].as_str().is_some_and(|t| t.ends_with('Z')), "{v}");
+    }
+}
+
 #[test]
 fn answers_go_out_from_a_script_and_in_words() {
     let w = World::new("sent", true);
