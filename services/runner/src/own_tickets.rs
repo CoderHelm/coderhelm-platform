@@ -306,12 +306,11 @@ pub fn begin(
 /// Lets the person's run of `ticket` go: it ends, and anyone can start the
 /// ticket, or go on in its pull request when it has one. Nothing here is
 /// removed, and nothing in it is sent. Says where its copy is.
-pub fn let_go(r: &Remote, ticket: &str, run_id: &str) -> Result<String, String> {
+pub fn let_go(r: &Remote, ticket: &str, run_id: &str) -> Result<String, (String, i32)> {
     // Never under somebody who works in it.
     let Some(_seat) = take_session::guard_soon(run_id) else {
-        return Err(format!(
-            "{ticket} is open in another window on this machine. Leave Claude there first."
-        ));
+        let why = "is open in another window on this machine. Leave Claude there first.";
+        return Err((format!("{ticket} {why}"), 5));
     };
     r.cancel(run_id)?;
     log::event("own_ticket_let_go", &[("run", run_id)]);

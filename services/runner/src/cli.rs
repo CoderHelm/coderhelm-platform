@@ -45,8 +45,8 @@ Runs
   coderhelm say <run> --json    the same for a program, with the text on standard input
   coderhelm talk <run> [--json] [--after <cursor>]   what was said and done on it, or only what is new since
   coderhelm attach [run]        look inside a run: its plan, its live log, and a word to it (q leaves; the run goes on)
-  coderhelm interrupt <run>     stop it where it is; its work is kept and it waits for you
-  coderhelm continue <run>      let an interrupted run go on
+  coderhelm interrupt <run> [--json]   stop it where it is; its work is kept and it waits for you
+  coderhelm continue <run> [--json]   let an interrupted run go on
   coderhelm diff <run>          what it changed so far
   coderhelm show <run> [--json]   one run: its state, plan, questions and changed files
   coderhelm answer <run> [\"...\"] [--json]   answer what it asked and it goes on; with no words, it asks you each question
@@ -54,8 +54,8 @@ Runs
   coderhelm retry <run> [--here|--cloud] [--json]   try a run again that failed or was cancelled
   coderhelm cancel <run> [--yes] [--json]   end a run; it says first what that does
   coderhelm start <ticket>      start a ticket on this machine, or say yes to one that waits here
-  coderhelm asks                what runs are asking you to allow
-  coderhelm allow <ask> once|always|deny   answer one
+  coderhelm asks [--json]       what runs are asking you to allow
+  coderhelm allow <ask> once|always|deny [--json]   answer one
   coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
   coderhelm tickets [word] [--json]   your own tickets: Enter works on one here with your own Claude Code
   coderhelm takeover <ticket>   take your run over: it opens in your own Claude Code, in this terminal
@@ -890,16 +890,21 @@ fn yes_file(ticket: &str) -> std::path::PathBuf {
 /// The person's yes to a ticket that waits to start here; answers what
 /// happens next.
 pub fn say_yes(ticket: &str) -> String {
+    keep_yes(ticket).unwrap_or_else(|why| why)
+}
+
+/// [`say_yes`], with an error when the yes couldn't be kept.
+pub fn keep_yes(ticket: &str) -> Result<String, String> {
     let f = yes_file(ticket);
     if let Some(dir) = f.parent() {
         let _ = home::private_dir(dir);
     }
     match home::write_private(&f, b"yes") {
-        Ok(()) => format!(
+        Ok(()) => Ok(format!(
             "Starting {} here when CoderHelm offers it again.",
             crate::notify::key(ticket)
-        ),
-        Err(e) => format!("The yes couldn't be kept on this machine: {e}"),
+        )),
+        Err(e) => Err(format!("The yes couldn't be kept on this machine: {e}")),
     }
 }
 

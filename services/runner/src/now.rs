@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 
 use runner_api::run_now::{
-    model_name, ContextUse, RunNow, RunStep, RunTask, RunView, ANSWER, CANCEL, CONTINUE, DONE,
-    INTERRUPT, NEXT, NOW, RETRY, STUCK,
+    model_name, ContextUse, RunNow, RunStep, RunTask, RunView, ALLOW, ANSWER, CANCEL, CONTINUE,
+    DONE, INTERRUPT, NEXT, NOW, RETRY, STUCK,
 };
 use runner_api::steer::RunRow;
 use serde_json::{json, Value};
@@ -199,6 +199,10 @@ fn both(row: &Row, e: Option<&Entry>, x: Option<&RunRow>, server: Option<&RunNow
             Some(INTERRUPT)
         }
         "interrupted" | "awaiting_start" if row.group == Group::NeedsYou => Some(CONTINUE),
+        // CoderHelm takes the answer.
+        "asking" if row.group == Group::NeedsYou && (x.is_some() || server.is_some()) => {
+            Some(ALLOW)
+        }
         _ => None,
     };
     n.can.extend(more.map(str::to_string));
@@ -563,7 +567,7 @@ mod tests {
 
     #[test]
     fn a_run_that_asks_or_was_interrupted_does_not_work() {
-        for (state, can) in [("asking", None), ("interrupted", Some("continue"))] {
+        for (state, can) in [("asking", "allow"), ("interrupted", "continue")] {
             let e = Entry {
                 state: state.into(),
                 ..coding()
@@ -571,7 +575,10 @@ mod tests {
             let r = row(&e, true, None);
             let n = both(&r, Some(&e), None, Some(&RunNow::default()));
             assert_eq!((n.working, n.needs_you), (false, true), "{state}");
-            assert_eq!(n.can.first().map(String::as_str), can);
+            assert_eq!(n.can, [can]);
+            // Without CoderHelm nothing takes the answer.
+            let alone = both(&r, Some(&e), None, None);
+            assert!(!alone.can.contains(&"allow".to_string()), "{state}");
         }
     }
 

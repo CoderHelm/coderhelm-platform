@@ -6,6 +6,7 @@
 pub mod again;
 pub mod api;
 pub mod asks;
+pub mod asks_json;
 pub mod awake;
 pub mod brain_prompt;
 pub mod checkpoint;

@@ -40,7 +40,7 @@ const GOING_ON: usize = 20;
 const STREAM_END: u64 = 1024 * 1024;
 
 /// Why a command failed, in words, and its exit code.
-type Failed = (String, i32);
+pub(crate) type Failed = (String, i32);
 
 fn short(of: &[&str]) -> String {
     let mut h = Sha256::new();
@@ -53,7 +53,7 @@ fn short(of: &[&str]) -> String {
 
 /// Text of somebody as it can go to a terminal or a program: its lines
 /// stay, secrets and escape codes don't.
-fn text(s: &str) -> String {
+pub(crate) fn text(s: &str) -> String {
     let s = crate::secrets::scrub_text(&runner_api::scan::scrub(s));
     let lines: Vec<String> = s
         .lines()
@@ -213,7 +213,7 @@ impl Mark {
     }
 }
 
-fn put(v: &mut Value, k: &str, s: &str) {
+pub(crate) fn put(v: &mut Value, k: &str, s: &str) {
     if !s.is_empty() {
         v[k] = s.into();
     }
@@ -677,13 +677,13 @@ fn conversation(r: &Remote, run: &str, after: &str) -> Result<Conversation, Fail
     })
 }
 
-fn remote() -> Result<Remote, Failed> {
+pub(crate) fn remote() -> Result<Remote, Failed> {
     let cfg = home::Config::load();
     let set_up = "This machine isn't set up for CoderHelm. Run: coderhelm setup";
     steer_cli::remote_of(&cfg).ok_or_else(|| (cfg.not_connected(set_up).to_string(), 1))
 }
 
-fn failed((why, code): Failed) -> i32 {
+pub(crate) fn failed((why, code): Failed) -> i32 {
     for l in why.lines() {
         eprintln!("{}", style::clean(l));
     }

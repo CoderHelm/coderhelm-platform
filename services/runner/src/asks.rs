@@ -402,8 +402,15 @@ pub fn tool_def() -> Value {
 
 // ── The CLI ───────────────────────────────────────────────────────────
 
-/// `coderhelm asks`: what waits on the person, across their runs.
-pub fn list_cmd() -> i32 {
+/// `coderhelm asks [--json]`: what waits on the person, across their runs.
+pub fn list_cmd(args: &[String]) -> i32 {
+    if let Some(a) = args.iter().find(|a| *a != "--json") {
+        eprintln!("There is no {a} here. Use: coderhelm asks [--json]");
+        return 2;
+    }
+    if !args.is_empty() {
+        return crate::asks_json::cmd_asks();
+    }
     let cfg = crate::home::Config::load();
     if !cfg.enrolled() {
         eprintln!(
@@ -448,8 +455,11 @@ pub fn answered(a: AskAnswer) -> &'static str {
     }
 }
 
-/// `coderhelm allow <ask> once|always|deny`.
+/// `coderhelm allow <ask> once|always|deny [--json]`.
 pub fn allow_cmd(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--json") {
+        return crate::asks_json::cmd_allow(args);
+    }
     let (Some(id), Some(choice)) = (args.first(), args.get(1)) else {
         eprintln!("Usage: coderhelm allow <ask> once|always|deny");
         return 2;

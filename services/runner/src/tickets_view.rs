@@ -722,7 +722,7 @@ pub fn on(s: &mut Screen, r: &Remote, word: &str) -> Left {
                 std::thread::spawn(move || {
                     let _ = tx.send(match own_tickets::let_go(&r, &t.key, &t.run_id) {
                         Ok(said) => News::Did(Tone::Text, said),
-                        Err(e) => News::Did(Tone::Bad, e),
+                        Err((e, _)) => News::Did(Tone::Bad, e),
                     });
                     w.wake();
                 });

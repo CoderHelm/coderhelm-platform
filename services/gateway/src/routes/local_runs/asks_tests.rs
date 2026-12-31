@@ -3,7 +3,7 @@
 //! team for commands), a learned host can't be allowed once, and the next
 //! poll carries the host. Invented data only.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use runner_api::asks::{AskAnswer, AskAnswerBody, AskKind, AskPost};
@@ -111,6 +111,26 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
         assert_eq!(s, code, "{a}");
         if code == StatusCode::OK {
             assert_eq!(a["answer"], "once", "{a}");
+        }
+    }
+
+    // The list has what waits, and the one that is named when it is over.
+    for (id, want) in [
+        (None, vec![&cmd_id]),
+        (Some(&setup_id), vec![&setup_id, &cmd_id]),
+        (Some(&cmd_id), vec![&cmd_id]),
+    ] {
+        let named = asks::Named { id: id.cloned() };
+        let list = asks::machine_asks(State(state.clone()), bearer(&tok), Query(named));
+        let (s, v) = read(list.await).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let all = v["asks"].as_array().unwrap();
+        assert_eq!(all.len(), want.len(), "{v}");
+        for a in all {
+            let id = a["ask_id"].as_str().unwrap();
+            assert!(want.iter().any(|w| *w == id), "{v}");
+            let over = id == setup_id;
+            assert_eq!(a["answer"], if over { "once" } else { "pending" });
         }
     }
 

@@ -70,6 +70,19 @@ pub(crate) fn clean(id: &str) -> String {
         .collect()
 }
 
+/// Why CoderHelm didn't do `what`, and the exit code: 5 when it refused, 6
+/// when it isn't known whether it did it. `look` shows that.
+pub(crate) fn refusal(e: ApiError, what: &str, look: &str) -> (String, i32) {
+    match e {
+        // It may have arrived before the connection or the server went.
+        ApiError::Net(_) | ApiError::Bad(500..) | ApiError::Refused { status: 500.., .. } => (
+            format!("CoderHelm was asked to {what} and didn't say whether it did. Look before you ask again: {look}"),
+            6,
+        ),
+        e => (words(e), 5),
+    }
+}
+
 pub(crate) fn q(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -176,8 +189,9 @@ impl Remote {
             .map_err(words)
     }
 
-    /// Tries a run again, as the button on its page does.
-    pub fn retry(&self, run: &str, place: &str) -> Result<(), String> {
+    /// Tries a run again, as the button on its page does: what CoderHelm says
+    /// it does now, or why not, with the exit code ([`refusal`]).
+    pub fn retry(&self, run: &str, place: &str) -> Result<String, (String, i32)> {
         let post = runner_api::steer::RetryPost {
             place: place.to_string(),
         };
@@ -186,13 +200,14 @@ impl Remote {
             &format!("/api/runner/runs/{}/retry", clean(run)),
             &post,
         ) {
-            Ok(_) => Ok(()),
+            Ok(a) => Ok(a.status),
             // A server from before this command has no such route.
-            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err(
+            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err((
                 "This CoderHelm can't try a run again from here yet. Open the run's page and retry it there."
                     .into(),
-            ),
-            Err(e) => Err(words(e)),
+                5,
+            )),
+            Err(e) => Err(refusal(e, "try the run again", &format!("coderhelm show {run}"))),
         }
     }
 
@@ -236,19 +251,21 @@ impl Remote {
         }
     }
 
-    pub fn cancel(&self, run: &str) -> Result<(), String> {
+    /// Ends a run; answers as [`Remote::retry`] does.
+    pub fn cancel(&self, run: &str) -> Result<String, (String, i32)> {
         match self.api.call::<_, runner_api::steer::CancelAnswer>(
             &self.dev,
             &format!("/api/runner/runs/{}/cancel", clean(run)),
             &serde_json::json!({}),
         ) {
-            Ok(_) => Ok(()),
+            Ok(a) => Ok(a.status),
             // A server from before this key has no such route.
-            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err(
+            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err((
                 "This CoderHelm can't cancel a run from here yet. Open the run's page and cancel it there."
                     .into(),
-            ),
-            Err(e) => Err(words(e)),
+                5,
+            )),
+            Err(e) => Err(refusal(e, "cancel the run", &format!("coderhelm show {run}"))),
         }
     }
 
@@ -557,8 +574,24 @@ pub fn cmd_cancel(args: &[String]) -> i32 {
         Ok(r) => r,
         Err(c) => return c,
     };
-    let team = r.runs().unwrap_or_default();
+    let asked = r.runs();
+    let trouble = asked.as_ref().err().cloned();
+    let team = asked.unwrap_or_default();
     let run = resolve(&team, key);
+    // A whole id goes as it is: the run may be older than those.
+    let found = run.len() == 26
+        || team.iter().any(|x| x.run_id == run)
+        || crate::runs::list().iter().any(|e| e.run_id == run)
+        || crate::handover::mine(&run).is_some();
+    if !found {
+        return crate::talk::failed(match trouble {
+            Some(why) => (why, 3),
+            None => (
+                format!("No run {key}. coderhelm runs lists them. An older one goes by the id at the end of its page's address."),
+                4,
+            ),
+        });
+    }
     if !has("--yes") && !has("-y") {
         let now = chrono::Utc::now().timestamp();
         let row = crate::runs::rows_with(&crate::runs::learn(&team, false))
@@ -594,24 +627,11 @@ pub fn cmd_cancel(args: &[String]) -> i32 {
     let done = if theirs {
         crate::own_tickets::let_go(&r, key, &run)
     } else {
-        r.cancel(&run).map(|()| format!("Cancelling {key}."))
+        r.cancel(&run).map(|_| format!("Cancelling {key}."))
     };
-    if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "run_id": run,
-                "cancelled": done.is_ok(),
-                "error": done.as_ref().err(),
-            })
-        );
-    } else {
-        match &done {
-            Ok(said) => println!("{said}"),
-            Err(e) => eprintln!("{e}"),
-        }
-    }
-    i32::from(done.is_err())
+    let more = serde_json::json!({"cancelled": done.is_ok()});
+    let done = done.map(|said| ("cancelled".to_string(), said));
+    went(&run, "", json, more, done)
 }
 
 /// The newest run `key` names: a run id, its start, or a ticket.
@@ -670,30 +690,54 @@ pub fn cmd_retry(args: &[String]) -> i32 {
         }
     };
     let done = r.retry(&run, place);
-    if has("--json") {
-        println!(
-            "{}",
-            serde_json::json!({
-                "version": 1,
-                "run_id": run,
-                "ticket": ticket,
-                "retried": done.is_ok(),
-                "error": done.as_ref().err(),
-            })
-        );
-    } else {
-        match &done {
-            Ok(()) => {
-                println!("Trying {ticket} again. The new run shows in a moment: coderhelm runs")
-            }
-            Err(e) => eprintln!("{ticket}: {e}"),
+    let more = serde_json::json!({"retried": done.is_ok()});
+    let said = format!("Trying {ticket} again. The new run shows in a moment: coderhelm runs");
+    let done = done.map(|status| (status, said));
+    went(&run, &ticket, has("--json"), more, done)
+}
+
+/// Prints how what was asked of one run went: its state now and the words
+/// for a person; or why it didn't, on standard error too, and the exit code.
+/// The JSON has `more` beside those.
+fn went(
+    run: &str,
+    ticket: &str,
+    json: bool,
+    more: serde_json::Value,
+    done: Result<(String, String), (String, i32)>,
+) -> i32 {
+    if json {
+        let mut v = more;
+        v["version"] = 1.into();
+        v["run_id"] = run.into();
+        crate::talk::put(&mut v, "ticket", ticket);
+        v["error"] = done.as_ref().err().map(|(why, _)| why.as_str()).into();
+        if let Ok((status, _)) = &done {
+            v["status"] = status.as_str().into();
         }
+        println!("{v}");
     }
-    if done.is_ok() {
-        0
-    } else {
-        5
+    match done {
+        Ok((_, said)) => {
+            if !json {
+                println!("{said}");
+            }
+            0
+        }
+        Err(why) => crate::talk::failed(why),
     }
+}
+
+/// [`went`] for a command on a run of this machine.
+fn went_here(
+    row: &crate::runs::Row,
+    json: bool,
+    done: Result<(&str, String), (String, i32)>,
+) -> i32 {
+    let said = done.as_ref().ok().map(|(_, said)| said.clone());
+    let more = serde_json::json!({"done": done.is_ok(), "said": said});
+    let done = done.map(|(status, said)| (status.to_string(), said));
+    went(&row.run_id, &row.ticket, json, more, done)
 }
 
 const NO_START: &str =
@@ -982,22 +1026,32 @@ pub fn cmd_interrupt(args: &[String]) -> i32 {
                 row.ticket
             )
         };
-        return answer(&row, json, &Err(why), 5);
+        return went_here(&row, json, Err((why, 5)));
     }
     let done = match crate::orders::give(&row.run_id, &crate::orders::Order::Interrupt) {
-        Err(e) => Err(format!("It couldn't be interrupted: {e}")),
-        Ok(()) if reaches(&row.run_id, "interrupted", std::time::Duration::from_secs(25)) => {
-            Ok(format!(
+        Err(e) => Err((format!("It couldn't be interrupted: {e}"), 1)),
+        Ok(())
+            if reaches(
+                &row.run_id,
+                "interrupted",
+                std::time::Duration::from_secs(25),
+            ) =>
+        {
+            let said = format!(
                 "{0} is interrupted. Its work is kept.\nTell it something: coderhelm say {0} \"...\"\nLet it go on:      coderhelm continue {0}",
                 row.ticket
-            ))
+            );
+            Ok(("interrupted", said))
         }
-        Ok(()) => Err(format!(
-            "{0} hasn't stopped yet. See it: coderhelm watch {0}",
-            row.ticket
+        Ok(()) => Err((
+            format!(
+                "{0} hasn't stopped yet. It was told to. See it: coderhelm watch {0}",
+                row.ticket
+            ),
+            6,
         )),
     };
-    answer(&row, json, &done, 1)
+    went_here(&row, json, done)
 }
 
 /// `coderhelm continue <run>`: an interrupted run goes on.
@@ -1008,20 +1062,18 @@ pub fn cmd_continue(args: &[String]) -> i32 {
         Err(c) => return c,
     };
     if row.state == "awaiting_start" {
-        return answer(&row, json, &Ok(crate::cli::say_yes(&row.ticket)), 1);
+        let done = crate::cli::keep_yes(&row.ticket);
+        let done = done.map(|said| ("starting", said));
+        return went_here(&row, json, done.map_err(|why| (why, 1)));
     }
     if row.state != "interrupted" {
-        return answer(
-            &row,
-            json,
-            &Err(format!("{} isn't interrupted.", row.ticket)),
-            5,
-        );
+        let why = format!("{} isn't interrupted.", row.ticket);
+        return went_here(&row, json, Err((why, 5)));
     }
     let done = crate::orders::give(&row.run_id, &crate::orders::Order::GoOn)
-        .map(|_| format!("{} goes on.", row.ticket))
-        .map_err(|e| format!("It couldn't go on: {e}"));
-    answer(&row, json, &done, 1)
+        .map(|_| ("continuing", format!("{} goes on.", row.ticket)))
+        .map_err(|e| (format!("It couldn't go on: {e}"), 1));
+    went_here(&row, json, done)
 }
 
 /// `coderhelm diff <run>`.

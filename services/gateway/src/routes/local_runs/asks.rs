@@ -12,7 +12,7 @@
 //! `AllowedTool`. A production-looking host or a command that can't be a
 //! rule is allowed once instead, and the ask says so.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::{Extension, Json};
@@ -253,10 +253,23 @@ pub async fn ask_status(
     }
 }
 
+/// `?id=`: one ask that is there when it is over too, so that who names it
+/// hears what became of it.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct Named {
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
 /// The asks waiting on the person, for `coderhelm asks`.
 #[utoipa::path(post, path = "/api/runner/asks", tag = "Runner",
+    params(("id" = Option<String>, Query, description = "An ask of the person's: it is in the list when it is over too, with its answer.")),
     responses((status = 200, body = AskList)))]
-pub async fn machine_asks(State(state): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn machine_asks(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(named): Query<Named>,
+) -> Response {
     let c = match caller(&state, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
@@ -265,7 +278,7 @@ pub async fn machine_asks(State(state): State<Shared>, headers: HeaderMap) -> Re
         Ok(asks) => ok(AskList {
             asks: asks
                 .into_iter()
-                .filter(|a| a.answer == AskAnswer::Pending)
+                .filter(|a| a.answer == AskAnswer::Pending || named.id.as_ref() == Some(&a.ask_id))
                 .collect(),
         }),
         Err(r) => r,

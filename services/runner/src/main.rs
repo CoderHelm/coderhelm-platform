@@ -75,7 +75,7 @@ fn main() {
         "diff" => coderhelm_runner::steer_cli::cmd_diff(rest),
         "stop" => coderhelm_runner::steer_cli::cmd_stop(rest),
         "attach" => coderhelm_runner::steer_cli::cmd_attach(rest),
-        "asks" => asks::list_cmd(),
+        "asks" => asks::list_cmd(rest),
         "allow" => asks::allow_cmd(rest),
         "watch" => runs::cmd_watch(rest),
         "diagnose" | "doctor" | "report" => cli::diagnose(rest),

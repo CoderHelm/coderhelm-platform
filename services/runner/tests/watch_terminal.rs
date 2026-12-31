@@ -1658,6 +1658,9 @@ fn shots() {
     keep("empty", &t);
 }
 
+#[path = "watch_terminal/actions.rs"]
+mod actions;
+
 #[path = "watch_terminal/states.rs"]
 mod states;
 

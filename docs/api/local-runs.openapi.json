@@ -1728,6 +1728,17 @@
         ],
         "summary": "The asks waiting on the person, for `coderhelm asks`.",
         "operationId": "machine_asks",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "description": "An ask of the person's: it is in the list when it is over too, with its answer.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "",
@@ -11915,7 +11926,7 @@
             "items": {
               "type": "string"
             },
-            "description": "What the person who asks may do with it now: `say`, `answer`,\n`retry`, `cancel`. What isn't here would be refused.",
+            "description": "What the person who asks may do with it now: `say`, `answer`,\n`retry`, `cancel`. What isn't here would be refused. A machine's own\nruns also have `interrupt`, `continue` and `allow` in its commands.",
             "example": [
               "say",
               "cancel"
