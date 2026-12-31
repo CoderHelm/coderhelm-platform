@@ -34,6 +34,9 @@ struct Heard {
     own_refused: Mutex<Option<u16>>,
     /// Requests for it the registry refused.
     refused: AtomicU64,
+    /// More the person allowed on this machine, and the round's commands.
+    own_rules: Mutex<Vec<String>>,
+    commands: Mutex<Vec<String>>,
 }
 
 fn serve(heard: Arc<Heard>) -> String {
@@ -288,6 +291,7 @@ impl World {
             grant.url = PART_URL.into();
             claimed.part_clones = vec![grant];
         }
+        claimed.brief.limits.commands = self.heard.commands.lock().unwrap().clone();
         let mut ctx = Ctx {
             api: Arc::new(Api::signed_in(&self.server)),
             device_id: "dev_maple".into(),
@@ -303,6 +307,14 @@ impl World {
             cfg: home::Config::default(),
             person: Default::default(),
         };
+        for shape in self.heard.own_rules.lock().unwrap().iter() {
+            ctx.allowed.push(AllowedCommand {
+                shape: shape.clone(),
+                repo: REPO.into(),
+                note: String::new(),
+                on: true,
+            });
+        }
         ctx.team.own_mcp.on = false;
         ctx.person.projects.insert(
             REPO.into(),
@@ -409,6 +421,38 @@ fn another_repositorys_work_is_kept_until_the_round_landed_it() {
             assert!(kept.contains("+changed"), "{kept}");
         }
     }
+}
+
+/// What the person allowed here and can't be a rule stays on this machine:
+/// CoderHelm hears how many and why, and a problem report holds none of it.
+#[test]
+fn a_persons_own_rule_that_is_left_out_is_never_sent() {
+    let w = World::new("round-own-rules");
+    *w.heard.own_rules.lock().unwrap() = vec![
+        "DB_PASSWORD=hunter22 npm test *".into(),
+        "make -C /Users/priya/code/shop test *".into(),
+    ];
+    *w.heard.commands.lock().unwrap() = vec![
+        "npm test && npm run lint".into(),
+        "MODE=quiet npm test".into(),
+    ];
+    let r = w.round("run_1", &w.main, "", json!({}), "");
+    r.done();
+    let notes = r.notes();
+    assert!(notes.contains("npm test && npm run lint"), "{notes}");
+    assert!(notes.contains("and 1 more, and 2 of your own"), "{notes}");
+    let sent = format!("{:?}", w.heard.posts.lock().unwrap());
+    let report = crate::log::recent(24).join("\n");
+    assert!(report.contains("allowed_command_dropped"), "{report}");
+    for private in ["DB_PASSWORD", "hunter22", "priya", "MODE=quiet"] {
+        assert!(!notes.contains(private), "{private}: {notes}");
+        assert!(!sent.contains(private), "{private} was sent: {sent}");
+        assert!(!report.contains(private), "{private}: {report}");
+    }
+    let (log, _) = crate::runlog::read_from("run_1", 0);
+    let log: Vec<_> = log.into_iter().map(|l| l.text).collect();
+    let log = log.join("\n");
+    assert!(log.contains("make -C /Users/priya/code/shop test"), "{log}");
 }
 
 fn kept_of(run: &str, repo: &str) -> Option<String> {

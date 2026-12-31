@@ -202,6 +202,10 @@ impl Parts {
                 ('$', Some('\'')) => i = quoted(t, i + 2, true, &mut part)?,
                 ('"', _) => i = self.double(t, i + 1, deep, &mut part)?,
                 ('$', Some('"')) => i = self.double(t, i + 2, deep, &mut part)?,
+                ('$', Some('$')) => {
+                    part.push('_');
+                    i += 2;
+                }
                 ('$', Some('(')) => {
                     i = self.commands(t, i + 2, true, deep + 1)?;
                     part.push('_');
@@ -244,7 +248,7 @@ impl Parts {
                     }
                 }
                 _ => {
-                    fresh = c.is_whitespace();
+                    fresh = matches!(c, ' ' | '\t');
                     part.push(c);
                     i += 1;
                 }
@@ -263,6 +267,10 @@ impl Parts {
                 ('\\', Some('\n')) => i += 2,
                 ('\\', Some(&n)) => {
                     part.push(plain(n));
+                    i += 2;
+                }
+                ('$', Some('$')) => {
+                    part.push('_');
                     i += 2;
                 }
                 ('$', Some('(')) => {
@@ -313,10 +321,9 @@ impl Parts {
             let rest = &t[at..];
             let len = rest.iter().position(|c| *c == '\n').unwrap_or(rest.len());
             let line: String = rest[..len].iter().collect();
-            let line = line.trim_end_matches('\r');
             let line = match h.tabs {
                 true => line.trim_start_matches('\t'),
-                false => line,
+                false => line.as_str(),
             };
             if line == h.end {
                 break at;
@@ -330,6 +337,7 @@ impl Parts {
         while !h.quoted && k < text.len() {
             k = match (text[k], text.get(k + 1)) {
                 ('\\', _) => k + 2,
+                ('$', Some('$')) => k + 2,
                 ('$', Some('(')) => self.commands(text, k + 2, true, deep + 1)?,
                 ('`', _) => self.backticks(text, k + 1, deep)?,
                 _ => k + 1,
@@ -390,7 +398,7 @@ fn here(t: &[char], i: usize) -> Option<(Here, usize)> {
                 i += 2;
             }
             ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`' => break,
-            c if c.is_whitespace() => break,
+            ' ' | '\t' | '\r' | '\n' => break,
             _ => {
                 end.push(c);
                 i += 1;
@@ -464,16 +472,35 @@ fn letters(program: &str) -> Option<Letters> {
     })
 }
 
+/// Whether the word behind a long flag is its value (`--require x`) and not
+/// the program's file. One that isn't known counts as taking one.
+fn long_takes_a_value(name: &str, shell: bool) -> bool {
+    if shell {
+        return matches!(name, "rcfile" | "init-file");
+    }
+    let alone = [
+        "bun",
+        "enable-source-maps",
+        "expose-gc",
+        "hot",
+        "inspect",
+        "inspect-brk",
+        "test",
+        "watch",
+    ];
+    let loader = name.ends_with("loader");
+    let switch = ["no-", "trace-", "experimental-"];
+    let switch = switch.iter().any(|s| name.starts_with(s));
+    !(name.contains('=') || alone.contains(&name) || (switch && !loader))
+}
+
 /// Whether an interpreter gets its code in the command: `bash -c`, and the
 /// same with other letters beside it (`bash -lc`, `node -pe`). A flag is
 /// read from the left, up to the letter that takes the rest as its value.
 fn inline_code(program: &str, args: &[&str]) -> bool {
-    let alone = |w: &str| matches!(w, "-c" | "-e" | "--eval" | "-p" | "--print" | "-r");
-    if args.first().is_some_and(|w| alone(w)) {
-        return true;
-    }
     let Some(l) = letters(program) else {
-        return false;
+        let code = ["-c", "-e", "--eval", "-p", "--print", "-r"];
+        return args.first().is_some_and(|w| code.contains(w));
     };
     let shell = matches!(program, "bash" | "sh" | "zsh");
     let mut args = args.iter().peekable();
@@ -481,7 +508,10 @@ fn inline_code(program: &str, args: &[&str]) -> bool {
         if flag.starts_with("--eval") || flag.starts_with("--print") {
             return true;
         }
-        if flag.starts_with("--") {
+        if let Some(name) = flag.strip_prefix("--") {
+            if long_takes_a_value(name, shell) {
+                args.next_if(|w| !w.starts_with('-'));
+            }
             continue;
         }
         let mut next_is_value = false;
@@ -696,6 +726,14 @@ mod tests {
             ("cat <<'EOF' && docker ps\ntext\nEOF", "docker"),
             ("cat <<-'EOF'\n\ttext\n\tEOF\ndocker ps", "docker"),
             ("up() { docker ps; }", "docker"),
+            // Only a blank or a tab starts a comment, and `$$` is a number.
+            ("echo a\u{a0}# b; docker ps", "docker"),
+            ("echo $$'a'; docker ps", "docker"),
+            ("echo $$'a\\'; docker ps; echo ''", "docker"),
+            ("echo \"$$(docker ps)\"; docker ps", "docker"),
+            // An end word with a carriage return is no end.
+            ("cat <<'EOF'\na\nEOF\r\ndocker ps\nEOF\r", "docker"),
+            ("cat <<'EOF'\r\ntext\r\nEOF\r\ndocker ps\r\n", "docker"),
             // Quotes without an end hide nothing.
             ("echo 'a\ndocker ps", "docker"),
             ("echo \"a; docker ps", "docker"),
@@ -767,6 +805,12 @@ mod tests {
             "ruby -I lib -e x",
             "python3 -W ignore -c x",
             "bash -eo pipefail -c ls",
+            "bash --rcfile x.rc -c ls",
+            "bash -e -c ls",
+            "node -r ts-node/register -e x",
+            "node --require x -e y",
+            "node --experimental-loader x.mjs -e y",
+            "deno -e x",
             "php -r x",
         ] {
             assert_eq!(hard_denied(c), code, "{c}");
@@ -781,6 +825,12 @@ mod tests {
             "ruby -I test test/unit_test.rb",
             "perl -Itest x.t",
             "bash -eo pipefail scripts/check.sh",
+            "bash -e scripts/x.sh",
+            "bash --norc scripts/x.sh -c fast",
+            "node -r ts-node/register x",
+            "node --require ts-node/register x",
+            "node --test tests/a.js -e staging",
+            "ruby -r json x.rb",
             "node --test",
             "node --version",
             "java -version",
