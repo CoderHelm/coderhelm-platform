@@ -161,62 +161,48 @@ pub async fn hold(
     super::change_wait::begin(state, msg, run_id, dep, usage).await
 }
 
-/// The ticket of one of CoderHelm's own pull requests, from its run. The
-/// repository's runs are read newest first, a page at a time, until the one
-/// for this pull request is found (a filter applies after a page's limit, so
-/// one page can miss it). An error when there are more runs than are read.
-async fn run_ticket_of_pr(
+/// Whether a run of `ticket` opened pull request `number` of `repo`: every
+/// run of the ticket is read (a filter applies after a page's limit).
+async fn ticket_opened(
     state: &WorkerState,
     team_id: &str,
+    ticket: &str,
     repo: &str,
     number: u64,
-) -> Result<Option<String>, String> {
+) -> Result<bool, String> {
     use aws_sdk_dynamodb::types::AttributeValue as A;
     let mut start = None;
-    for _ in 0..RUN_PAGES {
-        let out = match state
+    loop {
+        let out = state
             .dynamo
             .query()
             .table_name(&state.config.runs_table_name)
-            .index_name("repo-index")
-            .key_condition_expression("team_repo = :tr")
-            .filter_expression(format!("pr_number = :pn AND {}", common::pr_care::NOT_KEPT))
+            .index_name("ticket-index")
+            .key_condition_expression("team_id = :t AND ticket_id = :k")
+            .filter_expression(format!(
+                "team_repo = :tr AND pr_number = :pn AND {}",
+                common::pr_care::NOT_KEPT
+            ))
+            .expression_attribute_values(":t", A::S(team_id.to_string()))
+            .expression_attribute_values(":k", A::S(ticket.to_string()))
             .expression_attribute_values(":tr", A::S(format!("{team_id}#{repo}")))
             .expression_attribute_values(":pn", A::N(number.to_string()))
-            .scan_index_forward(false)
-            .limit(50)
             .set_exclusive_start_key(start.take())
             .send()
             .await
-        {
-            Ok(o) => o,
-            Err(e) => {
-                warn!(team_id, repo, number, error = %e, "The run of a pull request couldn't be read");
-                return Err(e.to_string());
-            }
-        };
-        if let Some(t) = out
-            .items()
-            .iter()
-            .find_map(|i| i.get("ticket_id").and_then(|v| v.as_s().ok()).cloned())
-            .filter(|t| !t.is_empty())
-        {
-            return Ok(Some(t));
+            .map_err(|e| {
+                warn!(team_id, repo, number, error = %e, "The runs of a ticket couldn't be read");
+                e.to_string()
+            })?;
+        if !out.items().is_empty() {
+            return Ok(true);
         }
         start = out.last_evaluated_key().cloned();
         if start.is_none() {
-            return Ok(None);
+            return Ok(false);
         }
     }
-    warn!(
-        team_id,
-        repo, number, "The run of a pull request wasn't among the runs read"
-    );
-    Err("the repository has more runs than are read for one pull request".to_string())
 }
-
-/// Pages of a repository's runs read to find one pull request's run.
-const RUN_PAGES: usize = 20;
 
 /// A pull request about to merge (or enter the merge queue): when a binding
 /// deploy rule on one of its tickets is not met, or not known, the words that
@@ -248,12 +234,15 @@ pub async fn merge_hold(
         pr["title"].as_str().unwrap_or(""),
         pr["head"]["ref"].as_str().unwrap_or(""),
     );
-    let ticket = run_ticket_of_pr(state, team_id, &repo, msg.pr_number).await;
-    if let Some(t) = ticket.map_err(unread)? {
-        if let Some(k) = order_rules::valid_key(&t) {
-            if !keys.contains(&k) {
-                keys.push(k);
-            }
+    // Its title and branch may not name the ticket: its run does.
+    for rule in all.iter().filter(|r| deploys(r)) {
+        let ticket = &rule.subject_key;
+        if !keys.contains(ticket)
+            && ticket_opened(state, team_id, ticket, &repo, msg.pr_number)
+                .await
+                .map_err(unread)?
+        {
+            keys.push(ticket.clone());
         }
     }
     let f = facts(state);

@@ -10838,10 +10838,10 @@ mod who_approves {
         }
     }
 
-    /// The run of a pull request is looked for among so many runs; one that
-    /// isn't among them may still have a ticket that waits.
+    /// A pull request whose title and branch don't name its ticket is held to
+    /// that ticket's order through its run, however many runs there are.
     #[test]
-    fn a_run_that_isnt_found_among_many_holds_the_merge() {
+    fn a_run_among_many_says_which_order_holds_the_merge() {
         use crate::passes::order_gate::merge_hold;
         use common::course_model::RuleKind;
         use common::order_rules::{draft_to_rule, Draft, Source, SK_PREFIX};
@@ -10870,15 +10870,26 @@ mod who_approves {
             };
             let hold = merge_hold(&r.state, &msg, &r.github()).await;
             assert_eq!(hold, Ok(None), "the rule is of another ticket");
-            for n in 0..1_000 {
+            let runs_on = |run: &str, repo: &str, pr: u64| {
                 let on = [
-                    ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
-                    ("pr_number", json!(1_000 + n)),
+                    ("ticket_id", json!("SHOP-90")),
+                    ("team_repo", json!(format!("{TEAM}#fernway/{repo}"))),
+                    ("pr_number", json!(pr)),
                 ];
-                has_another_run(&r, &format!("02LATER{n:04}"), &on);
+                has_another_run(&r, run, &on);
+            };
+            for n in 0..300 {
+                runs_on(&format!("02LATER{n:03}"), "shop", 1_000 + n);
             }
+            runs_on("02MAIL", "mail", 1);
             let hold = merge_hold(&r.state, &msg, &r.github()).await;
-            assert!(hold.is_err(), "{hold:?}");
+            assert_eq!(hold, Ok(None), "its runs have other pull requests");
+            runs_on("01FIRST", "shop", 1);
+            let hold = merge_hold(&r.state, &msg, &r.github()).await;
+            assert!(
+                matches!(&hold, Ok(Some(why)) if why.contains("SHOP-90")),
+                "{hold:?}"
+            );
         });
     }
 
