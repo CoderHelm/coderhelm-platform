@@ -2061,6 +2061,15 @@ async fn the_next_round_on_my_machine_is_offered_and_taken() {
         assert!(v["message"].as_str().unwrap().contains(says), "{v}");
         assert_eq!(chosen().await, "");
     }
+    // Team work goes by her consent for the machine.
+    let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+    let team_work = [("team_kind", text("ci_and_review"))];
+    t.set_run(TEAM, "RUN1", &team_work).await.unwrap();
+    let (s, v) = choose().await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(chosen().await, "local_once");
+    let her_own = [("team_kind", text("")), ("local_follow_choice", text(""))];
+    t.set_run(TEAM, "RUN1", &her_own).await.unwrap();
     let saved = t.save_settings(TEAM, PRIYA, &settings(true, REPO), 3).await;
     assert_eq!(saved.unwrap(), Write::Done);
     let (s, v) = choose().await;

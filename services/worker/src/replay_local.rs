@@ -11820,6 +11820,62 @@ fn the_next_round_on_my_machine_goes_there() {
     });
 }
 
+/// A round that no machine of its person would be offered doesn't wait for one:
+/// the cloud takes it at once, and the run says why.
+#[test]
+fn a_round_nobody_is_offered_goes_to_the_cloud_at_once() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        for (paused, picked, says) in [
+            (true, true, "switched off or paused runs"),
+            (false, false, "didn't pick this repository"),
+            (false, true, ""),
+        ] {
+            let r = Replay::first_round_landed().await;
+            r.ana_chose(|s| {
+                s.paused = paused;
+                if !picked {
+                    s.repos = vec!["fernway/other".into()];
+                }
+            })
+            .await;
+            let routed = r.a_comment_is_routed(9).await;
+            let story = r.whole_story();
+            assert_eq!(matches!(routed, Routed::Local), says.is_empty(), "{story}");
+            assert!(r.row().to_string().contains(says), "{story}");
+        }
+    });
+}
+
+/// While it can't be read whether a machine has a round of the run, the next
+/// one waits, and never goes to the cloud. After ten minutes the run says so,
+/// once.
+#[test]
+fn a_round_that_waits_for_long_says_what_for() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        let now = chrono::Utc::now().timestamp();
+        let long = format!("{} {}", now - 601, now - 60);
+        for (since, says) in [("", 0), (long.as_str(), 1), ("", 1)] {
+            if !since.is_empty() {
+                let since = [("local_place_waits", text(since))];
+                r.tables().set_run(TEAM, &r.run, &since).await.unwrap();
+            }
+            r.aws.store.fail_reads("settings", TEAM);
+            let routed = r.a_comment_is_routed(9).await;
+            r.aws.store.works_again();
+            assert!(matches!(routed, Routed::Busy), "{}", r.whole_story());
+            let said = r.row().to_string();
+            let said = said.matches("can't read yet whether a machine").count();
+            assert_eq!(said, says, "{}", r.whole_story());
+        }
+        let routed = r.a_comment_is_routed(9).await;
+        assert!(matches!(routed, Routed::Local), "{}", r.whole_story());
+        assert_eq!(r.row()["local_place_waits"], json!(""));
+    });
+}
+
 /// A round's place that can't be read for ten minutes: the cloud takes the
 /// round, and the run says so. The machine chosen for it stays chosen until
 /// the round is placed.

@@ -243,8 +243,7 @@ pub(crate) async fn route_round(
         Ok(mine) => mine,
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: another trigger of the run is being placed; this comes again");
-            later(state, run_id, again).await;
-            return Routed::Busy;
+            return waits_on(state, (team, run_id), again, PLACED_FIRST).await;
         }
     };
     let now = (kind, src.text.clone());
@@ -279,7 +278,7 @@ pub(crate) async fn route_round(
 
 /// The round is placed: the one machine chosen for it (`local_fix_pending`)
 /// is no later round's, and neither is "Run the next round on my machine"
-/// when the cloud took this one (`cloud`).
+/// when the cloud took this one (`cloud`). What it waited for is over.
 async fn chosen_is_over(
     state: &WorkerState,
     t: &Tables,
@@ -290,6 +289,14 @@ async fn chosen_is_over(
     let pending = super::land::rec_text(state, team, run_id, "local_fix_pending").await;
     if chosen_machine(&pending).is_some() {
         sets.push(("local_fix_pending", s("")));
+    }
+    for field in [UNREAD_FIELD, WAITS_FIELD] {
+        if !super::land::rec_text(state, team, run_id, field)
+            .await
+            .is_empty()
+        {
+            sets.push((field, s("")));
+        }
     }
     let choice = super::land::rec_text(state, team, run_id, "local_follow_choice").await;
     if cloud && choice == RunChoice::LocalOnce.as_str() {
@@ -339,11 +346,51 @@ const UNREAD_FIELD: &str = "local_place_unread";
 const UNREAD_SECS: i64 = 600;
 const UNREAD_APART_SECS: i64 = 300;
 
+/// Since when a round waits because it isn't known whether a machine has one of
+/// the run, and when that was last tried (`<since> <last>`, and [`SAID`] once
+/// the run says so).
+const WAITS_FIELD: &str = "local_place_waits";
+const SAID: &str = "said";
+/// What such a round waits for, in the run's words.
+const ROUNDS_READ: &str =
+    "can't read yet whether a machine already has a round of this run, so this one waits until it can";
+const PLACED_FIRST: &str =
+    "is still placing another round of this run, so this one waits until that is done";
+
+/// It isn't known whether a machine has a round of the run: nothing begins
+/// beside it, however long that takes, and the message comes again. After
+/// about ten minutes the run says once `what` it waits for.
+async fn waits_on(
+    state: &WorkerState,
+    (team, run_id): (&str, &str),
+    again: &WorkerMessage,
+    what: &str,
+) -> Routed {
+    let now = super::now();
+    let kept = super::land::rec_text(state, team, run_id, WAITS_FIELD).await;
+    let since = unread_since(&kept, now);
+    let mut note = format!("{since} {now}");
+    if now - since >= UNREAD_SECS {
+        if !kept.ends_with(SAID) {
+            let line = format!("CoderHelm {what}.");
+            crate::passes::add_progress_note(state, team, run_id, &line).await;
+        }
+        note = format!("{note} {SAID}");
+    }
+    let kept = tables(state)
+        .set_run(team, run_id, &[(WAITS_FIELD, s(&note))])
+        .await;
+    if let Err(e) = kept {
+        warn!(run_id, error = %e, "Local runs: since when the round waits wasn't kept");
+    }
+    later(state, run_id, again).await;
+    Routed::Busy
+}
+
 /// Since when the place can't be read, from what the run says.
 fn unread_since(kept: &str, now: i64) -> i64 {
-    let times = kept.split_once(' ');
-    let times = times.and_then(|(a, b)| Some((a.parse().ok()?, b.parse::<i64>().ok()?)));
-    match times {
+    let mut times = kept.split(' ').map(|t| t.parse::<i64>().ok());
+    match times.next().flatten().zip(times.next().flatten()) {
         Some((since, last)) if now - last <= UNREAD_APART_SECS => since,
         _ => now,
     }
@@ -609,8 +656,7 @@ async fn place_round(
         Ok(there) => there,
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the run's waiting round couldn't be read; this comes again");
-            later(state, run_id, again).await;
-            return Routed::Busy;
+            return waits_on(state, (team, run_id), again, ROUNDS_READ).await;
         }
     };
     // Read after the row: a poll meanwhile moves an ended round from there to
@@ -619,8 +665,7 @@ async fn place_round(
         Ok(Some(rec)) => rec,
         read => {
             warn!(run_id, error = ?read.err(), "Local runs: the run couldn't be read again; this comes again");
-            later(state, run_id, again).await;
-            return Routed::Busy;
+            return waits_on(state, (team, run_id), again, ROUNDS_READ).await;
         }
     };
     let follows = there.clone().filter(|w| w.follow_up);
@@ -633,8 +678,7 @@ async fn place_round(
             Ok(old) => *ended = Some(old),
             Err(e) => {
                 warn!(run_id, error = %e, "Local runs: the round the run ended with couldn't be read; this comes again");
-                later(state, run_id, again).await;
-                return Routed::Busy;
+                return waits_on(state, (team, run_id), again, ROUNDS_READ).await;
             }
         }
     }
@@ -771,15 +815,15 @@ async fn place_round(
         now: super::now(),
     };
     let step = follow::decide(&input);
-    // Their word for this one round doesn't turn on what they switched off:
-    // no machine of theirs would be offered it.
-    if input.run_choice == RunChoice::LocalOnce
-        && team_work.is_none()
-        && !matches!(
-            step,
-            Step::Cloud(_) | Step::AssigneeRule(RouteReason::Reassigned)
-        )
-    {
+    // No machine of theirs would be offered what they switched off, not on
+    // their word for this one round either. An assignee's machine goes by the
+    // assignee's settings.
+    let theirs = match step {
+        Step::Cloud(_) | Step::AssigneeRule(RouteReason::Reassigned) => false,
+        Step::AssigneeRule(RouteReason::AssigneeRunner) => assignee == person_id,
+        _ => true,
+    };
+    if theirs && team_work.is_none() {
         if let Some(why) = common::local_runs::route::closed_by(&settings, input.repo) {
             use common::local_runs::api::machines::WhereWhy;
             let person = first_name(&rec.person_name);
@@ -996,8 +1040,7 @@ async fn place_round(
             Ok(there) => there,
             Err(e) => {
                 warn!(run_id, error = %e, "Local runs: the person's waiting round couldn't be read; this comes again");
-                later(state, run_id, again).await;
-                return Routed::Busy;
+                return waits_on(state, (team, run_id), again, ROUNDS_READ).await;
             }
         }
     };
