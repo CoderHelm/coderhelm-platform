@@ -1,0 +1,281 @@
+//! zz. A round fixing CI lost its fix, its next step found nothing to change,
+//! and the run ended as done with CI still red. On the way there, a step that
+//! broke had taken the branch with the work along, and the steps after it were
+//! never told what held the fix: that stood after CI's logs, and was cut off
+//! with them.
+//!
+//! Guarantee, replayed from the queue message on (an invented storefront;
+//! nothing from a real run): a round that changed nothing while CI is red goes
+//! back to the checks, and the next one is told to take another way. When that
+//! changes nothing either, the run says what fails and is never called done. A
+//! step that breaks leaves the work it saved to the next one. Every step is
+//! told what was said after the logs. A fix whose checks turn red in the
+//! round's last step gets one more step that starts from that red.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use common::round_step::Checkpoint;
+use common::run_round;
+use common::whose_failure::StepRun;
+use serde_json::{json, Value};
+
+use super::zz_b_retry_puts_the_fix_back::{Shop, BRANCH, REPO};
+use super::zz_e_a_held_fix_is_checked_first::{
+    before_the_push, ended_held, looks, not_on_the_pull_request, shop_with, uses_its_attempts,
+    CART, FIX, RED,
+};
+use crate::passes::checks::CheckKind;
+use crate::passes::held_fix::{held_first, to_record, HeldFix, Waiting, FIELD};
+use crate::passes::proof::{SandboxRecord, StepSeen};
+use crate::replay_local::{asks_for_tools, deep, streamed};
+
+/// A round waits for its next step, `attempt`, with `feedback` and what holds
+/// its fix.
+fn parks(r: &Shop, attempt: u32, feedback: &str, held: &HeldFix) {
+    let now = chrono::Utc::now();
+    let base = r.git.lock().unwrap().head();
+    let stands = Checkpoint {
+        tried: vec!["Step 1: read the cart".into()],
+        ..Default::default()
+    };
+    r.waits(json!({
+        (FIELD): to_record(held),
+        (run_round::FIELD): {
+            "kind": "ci_fix", "number": 1, "attempt": attempt, "state": "pending",
+            "started_at": now.to_rfc3339(),
+            "deadline_at": (now + chrono::Duration::hours(1)).to_rfc3339(),
+            "base_sha": base, "wip_branch": run_round::wip_branch(BRANCH), "scoped": true,
+            "checkpoint": stands.to_json(), "feedback": feedback}}));
+}
+
+/// The branch of the round's fix, as GitHub has it.
+fn wip_head(r: &Shop) -> String {
+    let at = format!("{REPO}/git/refs/heads/{}", run_round::wip_branch(BRANCH));
+    let at = r.git.lock().unwrap().answer("GET", &at, b"").1;
+    at["object"]["sha"].as_str().unwrap().to_string()
+}
+
+/// How many steps put a coding model to work before the first push.
+fn starts(r: &Shop) -> usize {
+    let (asked, _) = before_the_push(r);
+    let new = |a: &&String| {
+        let req: Value = serde_json::from_str(a).unwrap();
+        let said = req["messages"].as_array().unwrap();
+        said.iter().all(|m| m["role"] != "assistant")
+    };
+    asked.iter().filter(new).count()
+}
+
+fn row(r: &Shop) -> Value {
+    r.aws.store.rows("runs").remove(0)
+}
+
+fn writes_the_fix() -> String {
+    asks_for_tools(&[
+        (
+            "write_file",
+            json!({"path": CART, "content": FIX, "message": "List the names",
+                   "reason": "The test asks for the names."}),
+        ),
+        ("run_checks", json!({})),
+    ])
+}
+
+#[test]
+fn a_round_that_changed_nothing_is_no_end() {
+    deep(|| async {
+        let mut r = shop_with(false, Arc::new(AtomicBool::new(false))).await;
+        parks(&r, 2, "Fix the failing test.", &HeldFix::default());
+        // It finds the fix only when it is told to work another way.
+        *r.coder.lock().unwrap() = Some(Box::new(|req| {
+            let said = req["messages"].to_string();
+            if said.contains("tool_result") {
+                return streamed("The cart lists its lines by name.");
+            }
+            if !said.contains("Do not repeat their approach") {
+                return streamed("I found nothing to change.");
+            }
+            writes_the_fix()
+        }));
+        r.time_passes();
+        r.resume(r.look()).await;
+        assert_eq!(row(&r)["status"], "awaiting_ci", "{}", r.story());
+        r.go_on(6).await;
+        assert!(
+            before_the_push(&r).1,
+            "no other way was taken\n{}",
+            r.story()
+        );
+        let on = r.git.lock().unwrap().read(BRANCH, CART);
+        assert_eq!(on.as_deref(), Some(FIX));
+    });
+}
+
+#[test]
+fn rounds_that_keep_changing_nothing_end_with_what_fails() {
+    deep(|| async {
+        let mut r = shop_with(false, Arc::new(AtomicBool::new(false))).await;
+        parks(&r, 2, "Fix the failing test.", &HeldFix::default());
+        *r.coder.lock().unwrap() = Some(Box::new(|_| streamed("I found nothing to change.")));
+        looks(&mut r).await;
+        r.go_on(12).await;
+        assert!(starts(&r) > 1, "nothing else was tried\n{}", r.story());
+        let row = row(&r);
+        for open in ["completed", "awaiting_ci", "running"] {
+            assert_ne!(row["status"], open, "{}", r.story());
+        }
+        assert!(r.git.lock().unwrap().pull.as_ref().unwrap().draft);
+    });
+}
+
+/// Every attempt writes its fix and then breaks: the next one goes on from
+/// what is on the branch, and so does the round after them.
+#[test]
+fn a_step_that_breaks_leaves_its_work() {
+    deep(|| async {
+        let mut r = shop_with(false, Arc::new(AtomicBool::new(false))).await;
+        let breaks = Arc::new(AtomicBool::new(true));
+        let broken = breaks.clone();
+        *r.coder.lock().unwrap() = Some(Box::new(move |req| {
+            if !req["messages"].to_string().contains("tool_result") {
+                return writes_the_fix();
+            }
+            let said = streamed("The cart lists its lines by name.");
+            if broken.load(Ordering::SeqCst) {
+                return said.replace("end_turn", "refusal");
+            }
+            said
+        }));
+        uses_its_attempts(&mut r).await;
+        not_on_the_pull_request(&r);
+        let wip = run_round::wip_branch(BRANCH);
+        let on = r.git.lock().unwrap().read(&wip, CART);
+        assert_eq!(on.as_deref(), Some(FIX), "{}", r.story());
+        let (asked, _) = before_the_push(&r);
+        let next = asked
+            .iter()
+            .find(|a| a.contains("This is CI fix attempt 2"))
+            .unwrap_or_else(|| panic!("no second attempt\n{}", r.story()));
+        assert!(next.contains("is on this branch and was not pushed"));
+        assert!(!next.contains("No earlier attempt put a change"));
+        breaks.store(false, Ordering::SeqCst);
+        looks(&mut r).await;
+        let on = r.git.lock().unwrap().read(BRANCH, CART);
+        assert_eq!(on.as_deref(), Some(FIX), "it never landed\n{}", r.story());
+    });
+}
+
+/// The fix on the round's branch, red on `RED`.
+fn red_on(head: String) -> HeldFix {
+    let tests = StepSeen {
+        kinds: vec![CheckKind::Tests],
+        run: StepRun {
+            cmd: "npm test".into(),
+            code: 1,
+            failures: vec![RED.into()],
+            ..Default::default()
+        },
+    };
+    HeldFix {
+        repo: "fernway/shop".into(),
+        why: "`npm test` failed on it".into(),
+        failures: vec![RED.into()],
+        same: 1,
+        again_head: head.clone(),
+        red_on: Some(Waiting {
+            head,
+            sandbox: SandboxRecord {
+                ran: vec![CheckKind::Tests],
+                steps: vec![tests],
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_later_step_is_told_the_red_that_stands_after_the_logs() {
+    deep(|| async {
+        let mut r = shop_with(true, Arc::new(AtomicBool::new(true))).await;
+        *r.coder.lock().unwrap() = Some(Box::new(|_| streamed("I found nothing to change.")));
+        let held = red_on(wip_head(&r));
+        let logs = run_round::logs_part(&"a line of the log\n".repeat(500));
+        let said = "\n\nPR review comments:\nKeep the name of the total.";
+        let feedback = held_first(&format!("Fix the failing test.{logs}{said}"), &held);
+        parks(&r, 2, &feedback, &held);
+        looks(&mut r).await;
+        let (asked, _) = before_the_push(&r);
+        let first = asked.first().expect("nobody worked on it");
+        for told in [
+            RED,
+            "Call run_checks before you change anything",
+            "Keep the name of the total.",
+        ] {
+            assert!(first.contains(told), "{told}: {first}");
+        }
+        assert!(!first.contains("a line of the log"));
+    });
+}
+
+#[test]
+fn a_red_in_the_last_step_gets_a_step_that_sees_it() {
+    deep(|| async {
+        let mut r = shop_with(true, Arc::new(AtomicBool::new(true))).await;
+        *r.coder.lock().unwrap() = Some(Box::new(|_| streamed("I found nothing to change.")));
+        // Its checks run first, with no model asked, in the last step it has.
+        let held = HeldFix {
+            repo: "fernway/shop".into(),
+            why: "its checks hadn't run on its last edit".into(),
+            recheck: Some(String::new()),
+            ..Default::default()
+        };
+        parks(
+            &r,
+            2 * run_round::CI_FIX_MAX_STEPS,
+            "Fix the failing test.",
+            &held,
+        );
+        looks(&mut r).await;
+        r.go_on(8).await;
+        let (asked, _) = before_the_push(&r);
+        let first = asked
+            .first()
+            .unwrap_or_else(|| panic!("given up unseen\n{}", r.story()));
+        assert!(first.contains(RED), "{first}");
+        // Once: nothing came of it, and the round ends with its fix kept.
+        assert_eq!(starts(&r), 1, "{}", r.story());
+        not_on_the_pull_request(&r);
+        ended_held(&r);
+    });
+}
+
+/// One look past the round's steps, and none for what held it twice.
+#[test]
+fn the_last_look_is_one() {
+    let mut fix = red_on("abc".into());
+    assert!(fix.last_look() && !fix.last_look());
+    let mut next = fix.clone().begin("fernway/shop", &[], "", &[], true);
+    assert!(next.last_look(), "a new round has its own");
+    assert!(fix.clone().retried().last_look());
+    fix = red_on("abc".into()).held("`npm test` failed on it", &[RED.into()], None);
+    assert!(!fix.last_look());
+}
+
+/// The first step of a round that is cut off by its time leaves what it owes
+/// and what it settled to the next one, as the later steps do.
+#[test]
+fn a_first_step_cut_off_by_time_leaves_what_it_owes() {
+    let src = include_str!("../resume.rs");
+    let cut = src.find("Out of its budget with work left").unwrap();
+    let cut = &src[cut..];
+    let parked = cut.find("park_round(").unwrap();
+    for left in [
+        "owed_first(&ci_round.feedback, &result.owed)",
+        "run_round::settled_first(",
+    ] {
+        assert!(cut.find(left).unwrap() < parked, "{left}");
+    }
+}

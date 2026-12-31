@@ -848,9 +848,23 @@ pub(crate) enum Fault {
     GitHubBusy,
     /// The sandbox or one of its tools failed.
     Sandbox,
+    /// The landing refused the work itself: it takes back a fix, or its
+    /// person pushed to their own branch meanwhile.
+    Refused,
     /// Anything else.
     Other,
 }
+
+/// How a landing starts that a push of the branch's own person stopped.
+const THEY_PUSHED: &str = "Not pushed: someone pushed to the branch";
+
+/// What a landing says when it refuses the work itself ([`Fault::Refused`]).
+const REFUSALS: [&str; 4] = [
+    THEY_PUSHED,
+    super::round_agree::UNDO_MARK,
+    super::green_fix::GREEN_MARK,
+    super::green_fix::LOOSEN_MARK,
+];
 
 /// The class of an error met inside a fix round, from its text.
 pub(crate) fn fault_of(error: &str) -> Fault {
@@ -858,6 +872,8 @@ pub(crate) fn fault_of(error: &str) -> Fault {
     let has = |needles: &[&str]| needles.iter().any(|n| e.contains(n));
     if has(&["changed the same files meanwhile"]) {
         Fault::Clash
+    } else if REFUSALS.iter().any(|r| error.contains(r)) {
+        Fault::Refused
     } else if has(&["/contents/", "couldn't be read from the wip branch"]) {
         // One file of the round's that GitHub wouldn't give back: the
         // branch is there and holds the work, so it is kept and read again,
@@ -919,8 +935,8 @@ pub(crate) enum WayAround {
     WaitForGitHub,
     /// Go on without the sandbox: CI on the pull request is the check.
     WithoutSandbox,
-    /// Run the round again from a clean WIP branch.
-    RetryClean,
+    /// Run the round again on what it saved.
+    RunAgain,
 }
 
 pub(crate) fn way_around(f: Fault) -> WayAround {
@@ -928,10 +944,10 @@ pub(crate) fn way_around(f: Fault) -> WayAround {
         Fault::WipMissing => WayAround::ReopenWip,
         Fault::Unreadable => WayAround::ReadFromTrees,
         Fault::PushRejected => WayAround::PushAgain,
-        Fault::Clash => WayAround::RestartFromHead,
+        Fault::Clash | Fault::Refused => WayAround::RestartFromHead,
         Fault::GitHubBusy => WayAround::WaitForGitHub,
         Fault::Sandbox => WayAround::WithoutSandbox,
-        Fault::Other => WayAround::RetryClean,
+        Fault::Other => WayAround::RunAgain,
     }
 }
 
@@ -943,7 +959,7 @@ pub(crate) const MAX_REDRIVES: u32 = 1;
 /// inside the attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AfterFault {
-    /// Another attempt in this invocation, from a clean WIP branch.
+    /// Another attempt in this invocation.
     RetryClean,
     /// A fresh invocation runs the round again from the start.
     Redrive,
@@ -952,7 +968,7 @@ pub(crate) enum AfterFault {
     Supervisor,
 }
 
-/// The catch-all: an attempt that met a fault is followed by a clean one
+/// The catch-all: an attempt that met a fault is followed by another one
 /// while the round has attempts and time, then by one fresh invocation,
 /// and only then by the supervisor's ending. Never by a dead round.
 pub(crate) fn after_fault(
@@ -1058,15 +1074,13 @@ pub(crate) fn runs_again(reason: &str) -> bool {
     ended_by_limit(reason) || run_round::ended_on_step_count(reason)
 }
 
-/// Whether the round's work branch is kept for the next try. Its work is
-/// there and only the landing failed when GitHub refused the push, the
-/// compare or didn't answer; any other fault starts again from the pull
-/// request's head (a clash must: the work was written on an older head).
+/// Whether the round's work branch is kept for the next try. What broke
+/// around the work (GitHub, the sandbox, a step that ended in an error) says
+/// nothing against it, so it is kept. Only work that can't land starts again
+/// from the pull request's head: a clash was written on an older head, a
+/// refusal is of the work itself; and a branch that isn't there has none.
 pub(crate) fn keeps_work(f: Fault) -> bool {
-    matches!(
-        f,
-        Fault::PushRejected | Fault::Unreadable | Fault::GitHubBusy
-    )
+    !matches!(f, Fault::Clash | Fault::Refused | Fault::WipMissing)
 }
 
 /// What a round does about a fault it met: its class, what comes next and
@@ -1086,7 +1100,7 @@ pub(crate) fn plan_for_fault(kind: Kind, error: &str, next: AfterFault) -> Fault
     FaultPlan {
         class,
         note: fault_note(kind, class, error, &next),
-        clean: !keeps_work(class) || next == AfterFault::Supervisor,
+        clean: !keeps_work(class),
         next,
     }
 }
@@ -1108,9 +1122,11 @@ pub(crate) fn fault_note(kind: Kind, f: Fault, error: &str, next: &AfterFault) -
         Fault::Clash => "the pull request changed the same files while it worked",
         Fault::GitHubBusy => "GitHub didn't answer",
         Fault::Sandbox => "the sandbox gave no result",
+        Fault::Refused => "it can't go on the pull request as it is",
         Fault::Other => "it met an error",
     };
     let then = match next {
+        AfterFault::RetryClean if keeps_work(f) => "CoderHelm runs it again now, on what it saved",
         AfterFault::RetryClean => "CoderHelm runs it again now from the pull request's head",
         AfterFault::Redrive => "CoderHelm runs it again in a fresh step",
         AfterFault::Supervisor => "its attempts are used",
@@ -1318,9 +1334,7 @@ async fn writable_head(pr: &Pr<'_>, ours: &[Changed], base_sha: &str) -> Result<
     }
     // A person's own branch: their push is read before anything lands.
     if github.keeps(owner, repo, pr.branch) {
-        return Err(
-            "Not pushed: someone pushed to the branch, so CoderHelm reads it again first.".into(),
-        );
+        return Err(format!("{THEY_PUSHED}, so CoderHelm reads it again first."));
     }
     // A run that ended made its commits one: another head, the same files.
     // Nobody changed anything the round could clash with.
@@ -1703,7 +1717,7 @@ mod tests {
                 Fault::Sandbox,
                 WayAround::WithoutSandbox,
             ),
-            ("model reply had no content", Fault::Other, WayAround::RetryClean),
+            ("model reply had no content", Fault::Other, WayAround::RunAgain),
         ] {
             assert_eq!(fault_of(error), fault, "{error}");
             assert_eq!(way_around(fault), way, "{error}");

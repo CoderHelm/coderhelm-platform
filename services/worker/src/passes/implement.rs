@@ -241,25 +241,23 @@ pub const OWED_CHECKS: &str = "run_checks (the repository's checks)";
 /// Told to a step whose round had a fix that is no longer on its branch.
 const FIX_GONE: &str = "\n\n## The fix is gone\nThe fix an earlier step made is not on this \
      branch any more, whatever is said above: make it again.";
-const OWED_START: &str = "\n\n## Owed from the step before\n";
+const OWED_START: &str = common::run_round::OWED_HEADING;
 
 /// A continuing round's instructions with the checks its last step was too
 /// short to start, to run first. Replaces an earlier such section, so a
 /// round continued twice carries the newest list once.
 pub fn owed_first(feedback: &str, owed: &[String]) -> String {
-    let base = feedback
-        .find(OWED_START)
-        .map_or(feedback, |i| &feedback[..i]);
+    let put = |section: &str| common::run_round::with_section(feedback, OWED_START, section);
     if owed.is_empty() {
-        return base.to_string();
+        return put("");
     }
     let list: Vec<String> = owed.iter().map(|c| format!("- `{c}`")).collect();
-    format!(
-        "{base}{OWED_START}The step before this one was too short to start these. Run each \
+    put(&format!(
+        "{OWED_START}The step before this one was too short to start these. Run each \
          first, as its own call, with this step's full time, then go on. Write a result only \
          from output you have here:\n{}",
         list.join("\n")
-    )
+    ))
 }
 
 /// What a step left owed, in a person's words ("" when nothing): what a
@@ -2059,8 +2057,10 @@ pub(crate) fn command_script(command: &str, dir: Option<&str>) -> String {
 pub(crate) fn command_script_with(setup: Option<&str>, command: &str, dir: Option<&str>) -> String {
     let mut inner = String::new();
     if let Some(s) = setup {
+        // The environment it runs in may just have installed the same.
+        let install = common::test_env::unless_installed(s);
         inner.push_str(&format!(
-            "{{ {s} ; }} > /tmp/coderhelm-setup.log 2>&1 || {{ echo \"CoderHelm could not \
+            "{{ {install} ; }} > /tmp/coderhelm-setup.log 2>&1 || {{ echo \"CoderHelm could not \
              install the repository before this command ({s}):\"; tail -n 40 \
              /tmp/coderhelm-setup.log; exit 1; }}; "
         ));

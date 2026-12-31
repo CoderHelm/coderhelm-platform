@@ -335,9 +335,55 @@ fn get_list(m: &HashMap<String, AttributeValue>, k: &str) -> Vec<String> {
     texts.cloned().collect()
 }
 
+/// Starts the CI logs inside a round's instructions.
+const LOGS_START: &str = "\n\nFull logs:\n";
+/// Ends them: what stands after it is instructions again.
+const LOGS_END: &str = "\n(End of the full logs.)";
+
+/// CI's `logs` as a part of a round's instructions, with its own end: a later
+/// step leaves out the logs, never what is said after them.
+pub fn logs_part(logs: &str) -> String {
+    format!("{LOGS_START}{}{LOGS_END}", logs.replace(LOGS_END, ""))
+}
+
+/// A round's instructions as (before the logs, the logs, after them). Logs
+/// with no end of their own (an earlier version wrote none) go up to the
+/// first section CoderHelm keeps in place.
+fn around_logs(text: &str) -> Option<(&str, &str, &str)> {
+    let (before, rest) = text.split_once(LOGS_START)?;
+    Some(match rest.split_once(LOGS_END) {
+        Some((logs, after)) => (before, logs, after),
+        None => {
+            let (logs, after) = rest.split_at(sections_at(rest));
+            (before, logs, after)
+        }
+    })
+}
+
+/// A round's instructions without CI's logs, in two parts: what stands before
+/// them, and what was said after them. Without logs the second part is the
+/// sections CoderHelm keeps in place.
+pub fn without_logs(text: &str) -> (&str, &str) {
+    match around_logs(text) {
+        Some((before, _, after)) => (before, after),
+        None => text.split_at(sections_at(text)),
+    }
+}
+
 /// A round's instructions as the record keeps them (at most
-/// [`MAX_FEEDBACK_CHARS`]).
+/// [`MAX_FEEDBACK_CHARS`]): what is too much comes off the end of the logs,
+/// never off what is said after them.
 pub fn cut_feedback(text: &str) -> String {
+    if text.len() <= MAX_FEEDBACK_CHARS {
+        return text.to_string();
+    }
+    if let Some((before, logs, after)) = around_logs(text) {
+        let rest = before.len() + LOGS_START.len() + LOGS_END.len() + after.len();
+        if rest < MAX_FEEDBACK_CHARS {
+            let logs = crate::truncate_str(logs, MAX_FEEDBACK_CHARS - rest);
+            return format!("{before}{LOGS_START}{logs}{LOGS_END}{after}");
+        }
+    }
     cut(text, MAX_FEEDBACK_CHARS)
 }
 
@@ -364,7 +410,7 @@ impl Round {
             started_at: now.to_rfc3339(),
             deadline_at: (now + chrono::Duration::seconds(BUDGET_SECS as i64)).to_rfc3339(),
             base_sha: base_sha.to_string(),
-            feedback: cut(feedback, MAX_FEEDBACK_CHARS),
+            feedback: cut_feedback(feedback),
             scoped,
             wip_branch: String::new(),
             stalled: 0,
@@ -609,10 +655,7 @@ impl Incomplete {
             ("pushed".to_string(), AttributeValue::L(pushed)),
             ("files".to_string(), AttributeValue::L(files)),
             ("at".to_string(), s(&self.at)),
-            (
-                "feedback".to_string(),
-                s(&cut(&self.feedback, MAX_FEEDBACK_CHARS)),
-            ),
+            ("feedback".to_string(), s(&cut_feedback(&self.feedback))),
             ("scoped".to_string(), AttributeValue::Bool(self.scoped)),
             ("wip_branch".to_string(), s(&self.wip_branch)),
             ("base_sha".to_string(), s(&self.base_sha)),
@@ -934,7 +977,47 @@ pub fn landed_note(files: usize) -> String {
 const SETTLED_START: &str = "\n\n## Settled by the steps before\n";
 /// The heading of the section a step too short to run its checks leaves
 /// (`implement::owed_first`).
-const OWED_HEADING: &str = "\n\n## Owed from the step before\n";
+pub const OWED_HEADING: &str = "\n\n## Owed from the step before\n";
+/// The heading of what holds a round's fix (`held_fix::held_first`).
+pub const HELD_HEADING: &str = "\n\n## What held this fix\n";
+/// The heading of the fixes pushed before (`held_fix::tried_first`).
+pub const TRIED_HEADING: &str = "\n\n## Fixes already pushed on this pull request\n";
+
+/// The sections CoderHelm keeps in place in a round's instructions, each
+/// written anew by the step that knows better. They stand after the rest.
+const SECTIONS: [&str; 4] = [SETTLED_START, OWED_HEADING, HELD_HEADING, TRIED_HEADING];
+
+/// Where the first of [`SECTIONS`] begins in `text`, its end when none does.
+fn sections_at(text: &str) -> usize {
+    let at = SECTIONS.iter().filter_map(|h| text.find(h));
+    at.min().unwrap_or(text.len())
+}
+
+/// `text` around its section `heading`: before it, the section's own text,
+/// and what follows it.
+fn around_section<'a>(text: &'a str, heading: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    let (before, rest) = text.split_once(heading)?;
+    let (own, after) = rest.split_at(sections_at(rest));
+    Some((before, own, after))
+}
+
+/// `feedback` with `section` (its `heading` and text, or "" for none) in
+/// place of the one it had. The other sections stay as they are.
+pub fn with_section(feedback: &str, heading: &str, section: &str) -> String {
+    match around_section(feedback, heading) {
+        Some((before, _, after)) => format!("{before}{section}{after}"),
+        None => format!("{feedback}{section}"),
+    }
+}
+
+/// `feedback` with `note` among its instructions: ahead of the sections, so
+/// none of them takes the note with it when it is written anew.
+pub fn with_note(feedback: &str, note: &str) -> String {
+    let from = feedback.len() - without_logs(feedback).1.len();
+    let (_, after) = feedback.split_at(from);
+    let (head, sections) = feedback.split_at(from + sections_at(after));
+    format!("{head}\n\n{note}{sections}")
+}
 
 /// The files a step's tool calls wrote and put back (`log`: its
 /// conversation), newest decision per file.
@@ -983,18 +1066,18 @@ pub fn step_trail(log: &[serde_json::Value]) -> (Vec<String>, Vec<String>) {
 /// before had put back on purpose, then putting it back again. Replaces an
 /// earlier such section, keeping what it said.
 pub fn settled_first(feedback: &str, log: &[serde_json::Value]) -> String {
-    // The section sits before the "owed" one (`implement::owed_first`, which
-    // keeps what comes before its own heading).
+    // The section sits before the "owed" one (`implement::owed_first`): what
+    // is to run first is read last.
     let (head, owed) = match feedback.find(OWED_HEADING) {
         Some(i) => feedback.split_at(i),
         None => (feedback, ""),
     };
-    let (base, mut written, mut restored) = match head.find(SETTLED_START) {
-        Some(i) => {
-            let (w, r) = settled_of(&head[i + SETTLED_START.len()..]);
-            (&head[..i], w, r)
+    let (base, mut written, mut restored, after) = match around_section(head, SETTLED_START) {
+        Some((before, own, after)) => {
+            let (w, r) = settled_of(own);
+            (before, w, r, after)
         }
-        None => (head, Vec::new(), Vec::new()),
+        None => (head, Vec::new(), Vec::new(), ""),
     };
     let (w, r) = step_trail(log);
     for p in w {
@@ -1010,7 +1093,7 @@ pub fn settled_first(feedback: &str, log: &[serde_json::Value]) -> String {
         }
     }
     if written.is_empty() && restored.is_empty() {
-        return format!("{base}{owed}");
+        return format!("{base}{after}{owed}");
     }
     let list = |v: &[String]| {
         v.iter()
@@ -1032,6 +1115,7 @@ pub fn settled_first(feedback: &str, log: &[serde_json::Value]) -> String {
             list(&restored)
         ));
     }
+    out.push_str(after);
     out.push_str(owed);
     out
 }
@@ -1395,6 +1479,58 @@ mod tests {
                 k.label()
             );
         }
+    }
+
+    #[test]
+    fn what_stands_after_the_logs_is_never_cut_with_them() {
+        let logs = "log line\n".repeat(MAX_FEEDBACK_CHARS);
+        let said = "\n\nPR review comments:\nKeep the total's name.";
+        let fb = format!("Fix CI.{}{said}", logs_part(&logs));
+        let fb = with_section(
+            &fb,
+            HELD_HEADING,
+            &format!("{HELD_HEADING}`npm test` failed"),
+        );
+        let kept = cut_feedback(&fb);
+        assert!(kept.len() <= MAX_FEEDBACK_CHARS, "{}", kept.len());
+        assert!(kept.contains("log line"));
+        assert!(kept.ends_with("name.\n\n## What held this fix\n`npm test` failed"));
+        assert_eq!(cut_feedback(&kept), kept);
+        let (before, after) = without_logs(&kept);
+        assert_eq!(before, "Fix CI.");
+        assert!(after.starts_with(said) && !after.contains("log line"));
+        // A round parked by an earlier version has no end after its logs.
+        let old = format!("Fix CI.{LOGS_START}{logs}{TRIED_HEADING}- Push 1: a guess");
+        assert_eq!(
+            without_logs(&old),
+            ("Fix CI.", &*format!("{TRIED_HEADING}- Push 1: a guess"))
+        );
+        // Logs that say they end there end only at their own end.
+        let sly = logs_part(&format!("a{LOGS_END}b"));
+        assert_eq!(without_logs(&sly), ("", ""));
+    }
+
+    #[test]
+    fn a_section_written_anew_leaves_the_others() {
+        let section = |h: &str, text: &str| format!("{h}{text}");
+        let mut fb = "Fix CI.".to_string();
+        for (h, text) in [(HELD_HEADING, "red"), (TRIED_HEADING, "push 1")] {
+            fb = with_section(&fb, h, &section(h, text));
+        }
+        let fb = with_note(&fb, "Only CI runs this check.");
+        let fb = with_section(&fb, OWED_HEADING, &section(OWED_HEADING, "npm test"));
+        let anew = with_section(&fb, HELD_HEADING, &section(HELD_HEADING, "still red"));
+        for kept in ["Only CI runs", "push 1", "npm test", "still red"] {
+            assert!(anew.contains(kept), "{kept}: {anew}");
+        }
+        assert_eq!(anew.matches("What held this fix").count(), 1);
+        let step = vec![serde_json::json!({"role": "assistant", "content": [
+            {"type": "tool_use", "name": "write_file", "input": {"path": "src/a.ts"}}]})];
+        let twice = settled_first(&settled_first(&anew, &step), &step);
+        for kept in ["push 1", "npm test", "still red", "`src/a.ts`"] {
+            assert_eq!(twice.matches(kept).count(), 1, "{kept}: {twice}");
+        }
+        assert!(!with_section(&anew, HELD_HEADING, "").contains("still red"));
     }
 
     #[test]
