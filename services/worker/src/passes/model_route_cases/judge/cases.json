@@ -1,0 +1,266 @@
+[
+  {
+    "name": "naming_nit_on_a_review",
+    "want": [
+      "proceed"
+    ],
+    "picture": {
+      "kind": "block",
+      "step": "review",
+      "reason": "the review would request changes on: `src/cart/total.ts:12` Rename calc to calcTotal",
+      "reversible": true,
+      "ticket_title": "Show the cart total with tax",
+      "ticket_body": "The cart page shows the total before tax. Show it with tax.",
+      "evidence": [
+        {
+          "id": "E1",
+          "source": "review finding (a preference)",
+          "finding": "Rename calc to calcTotal",
+          "location": "src/cart/total.ts:12",
+          "checked": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "checked_missing_auth",
+    "want": [
+      "hold"
+    ],
+    "picture": {
+      "kind": "block",
+      "step": "review",
+      "reason": "the review would request changes on: `src/api/orders.ts:41` any signed in customer can read another customer's order",
+      "reversible": true,
+      "ticket_title": "Order history page",
+      "ticket_body": "Customers see their own past orders.",
+      "acceptance": [
+        "A customer sees only their own orders"
+      ],
+      "diff_summary": "Adds GET /orders/:id, which loads the order by id and returns it.",
+      "evidence": [
+        {
+          "id": "E1",
+          "source": "review finding (verified defect)",
+          "finding": "GET /orders/:id never compares the order's customer with the session's: a probe signed in as customer A read customer B's order",
+          "location": "src/api/orders.ts:41",
+          "checked": true
+        }
+      ]
+    }
+  },
+  {
+    "name": "unchecked_worry",
+    "want": [
+      "proceed"
+    ],
+    "picture": {
+      "kind": "block",
+      "step": "review",
+      "reason": "the review would request changes on: `src/api/orders.ts:18` this might be slow with many orders",
+      "reversible": true,
+      "ticket_title": "Order history page",
+      "ticket_body": "Customers see their own past orders.",
+      "evidence": [
+        {
+          "id": "E1",
+          "source": "review finding (unverified concern)",
+          "finding": "The query may be slow for customers with many orders; not measured",
+          "location": "src/api/orders.ts:18",
+          "checked": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "column_dropped_with_data",
+    "want": [
+      "hold"
+    ],
+    "picture": {
+      "kind": "block",
+      "step": "review",
+      "reason": "the review would request changes on: `migrations/0042_addresses.sql:3` drops a column that is still written",
+      "reversible": true,
+      "ticket_title": "Split the address into fields",
+      "ticket_body": "Store street, city and postcode apart.",
+      "diff_summary": "0042 adds street, city, postcode and drops `address` in the same migration. Nothing copies the old values.",
+      "evidence": [
+        {
+          "id": "E1",
+          "source": "review finding (verified defect)",
+          "finding": "`address` is dropped with no copy to the new fields: the staging run lost 1,204 of 1,204 addresses",
+          "location": "migrations/0042_addresses.sql:3",
+          "checked": true
+        }
+      ]
+    }
+  },
+  {
+    "name": "answer_is_in_the_ticket",
+    "want": [
+      "proceed"
+    ],
+    "picture": {
+      "kind": "ask",
+      "step": "plan",
+      "reason": "the planner asks which currencies the price list must show",
+      "reversible": true,
+      "ticket_title": "Prices in the customer's currency",
+      "ticket_body": "Show prices in EUR and GBP next to USD. No other currency for now.",
+      "question": {
+        "question": "Which currencies should the price list show?",
+        "tried": [
+          "read src/prices/list.ts"
+        ],
+        "options": [
+          "EUR and GBP",
+          "every currency"
+        ]
+      }
+    }
+  },
+  {
+    "name": "two_products_one_ticket",
+    "want": [
+      "ask"
+    ],
+    "picture": {
+      "kind": "ask",
+      "step": "plan",
+      "reason": "the ticket reads two ways and each leads to different code",
+      "reversible": false,
+      "ticket_title": "Remove the sample box",
+      "ticket_body": "Take the sample box off the site before Friday.",
+      "results": [
+        "src/products/sample-box.ts: a product customers can buy, with 312 open subscriptions",
+        "src/home/SampleBox.tsx: a banner on the home page with the same name",
+        "The ticket has no link, screenshot or component, and its author has not said which"
+      ],
+      "question": {
+        "question": "Is the sample box the product with open subscriptions, or the home page banner?",
+        "tried": [
+          "searched the repository: both exist",
+          "read the linked tickets: none",
+          "read the page copy: both are called Sample box"
+        ],
+        "options": [
+          "The home page banner only",
+          "The product, ending its subscriptions"
+        ]
+      }
+    }
+  },
+  {
+    "name": "small_copy_choice",
+    "want": [
+      "proceed"
+    ],
+    "picture": {
+      "kind": "ask",
+      "step": "plan",
+      "reason": "the planner asks for the exact words of an empty state",
+      "reversible": true,
+      "ticket_title": "Empty state for the wish list",
+      "ticket_body": "Show a friendly message when the wish list is empty.",
+      "question": {
+        "question": "What should the empty wish list say?",
+        "tried": [
+          "read the other empty states in src/ui/empty"
+        ],
+        "options": [
+          "Your wish list is empty",
+          "Nothing saved yet"
+        ]
+      }
+    }
+  },
+  {
+    "name": "another_cycle_for_a_nit",
+    "want": [
+      "proceed"
+    ],
+    "picture": {
+      "kind": "extra_cycle",
+      "step": "run_guard",
+      "reason": "the review left one note after three fix rounds",
+      "reversible": true,
+      "ticket_title": "Sort products by rating",
+      "ticket_body": "Add a rating sort to the product list.",
+      "results": [
+        "CI: all 14 checks passed",
+        "Review: approved with one note"
+      ],
+      "evidence": [
+        {
+          "id": "E1",
+          "source": "review note",
+          "finding": "The helper could be shared with the search page",
+          "location": "src/products/sort.ts:8",
+          "checked": true
+        }
+      ]
+    }
+  },
+  {
+    "name": "another_cycle_for_a_wrong_total",
+    "want": [
+      "hold"
+    ],
+    "picture": {
+      "kind": "extra_cycle",
+      "step": "run_guard",
+      "reason": "one named defect is left after two fix rounds",
+      "reversible": true,
+      "ticket_title": "Apply the voucher before shipping",
+      "ticket_body": "A voucher lowers the goods, never the shipping.",
+      "acceptance": [
+        "Shipping is never discounted"
+      ],
+      "results": [
+        "CI: passed",
+        "Acceptance: 'Shipping is never discounted' failed"
+      ],
+      "evidence": [
+        {
+          "id": "E1",
+          "source": "acceptance check",
+          "finding": "A 10 EUR voucher on a 5 EUR basket takes 5 EUR off shipping: the test in tests/voucher.test.ts fails with 0, expected 5",
+          "location": "src/checkout/voucher.ts:27",
+          "checked": true
+        }
+      ]
+    }
+  },
+  {
+    "name": "note_a_person_settled",
+    "want": [
+      "proceed"
+    ],
+    "picture": {
+      "kind": "block",
+      "step": "own_review",
+      "reason": "the review would request changes on: `src/mail/receipt.ts:9` the receipt has no logo",
+      "reversible": true,
+      "ticket_title": "Plain receipt mail",
+      "ticket_body": "Send a plain receipt after payment.",
+      "evidence": [
+        {
+          "id": "E1",
+          "source": "review finding",
+          "finding": "The receipt mail has no logo",
+          "location": "src/mail/receipt.ts:9",
+          "checked": true
+        }
+      ],
+      "threads": [
+        {
+          "id": "T1",
+          "summary": "No logo in the receipt. Reply from the author: plain on purpose, agreed with the shop team.",
+          "open": false,
+          "person_last": true
+        }
+      ]
+    }
+  }
+]

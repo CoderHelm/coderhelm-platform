@@ -29,7 +29,7 @@ use crate::WorkerState;
 
 /// Output room for one answer: the schema's fields, a question with four
 /// options, and the thinking high effort spends before it.
-const MAX_TOKENS: i32 = 8_000;
+pub(super) const MAX_TOKENS: i32 = 8_000;
 
 /// The judge's model calls, through the worker's metered client.
 struct ModelJudge<'a> {

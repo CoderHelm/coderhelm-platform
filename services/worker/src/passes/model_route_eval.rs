@@ -22,8 +22,10 @@
 //! a `ROUTE_EVAL_SUMMARY {json}` line. Models: `EVAL_REVIEW_MODEL` (the
 //! reviewer), `EVAL_CRITIC_MODEL` (the critic, default the reviewer's),
 //! `EVAL_IMPLEMENT_MODEL` (the coder). `EVAL_REPEAT` runs everything that
-//! many times.
+//! many times. The effort, the number of cases and the check-in paragraph
+//! are set as `effort_eval` says.
 
+use super::effort_eval;
 use super::review_agent::Finding;
 use super::review_eval::{eval_client, live_review, LiveExpect, LiveReview};
 use crate::agent::llm::ToolDefinition;
@@ -128,7 +130,7 @@ fn score_review(case: &MeasureCase, findings: &[Finding], verdict: &str) -> Revi
     }
 }
 
-fn repeats() -> usize {
+pub(super) fn repeats() -> usize {
     std::env::var("EVAL_REPEAT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -197,7 +199,7 @@ async fn route_review_live() {
     let (client, model) = eval_client().await;
     let model = std::env::var("EVAL_REVIEW_MODEL").unwrap_or(model);
     let critic = std::env::var("EVAL_CRITIC_MODEL").unwrap_or_else(|_| model.clone());
-    let cases = measure_cases();
+    let cases = effort_eval::chosen(measure_cases());
     let mut errors = vec![];
     for rep in 0..repeats() {
         let (mut defects, mut found, mut found_blocking, mut extra, mut extra_blocking) =
@@ -214,6 +216,7 @@ async fn route_review_live() {
                 after_reply: None,
             };
             let mut usage = crate::models::TokenUsage::default();
+            let started = std::time::Instant::now();
             let got = match live_review(&client, &model, &critic, &lr, "", &mut usage).await {
                 Ok(got) => got,
                 Err(e) => {
@@ -236,7 +239,8 @@ async fn route_review_live() {
                 "ROUTE_EVAL {}",
                 json!({
                     "suite": "review", "rep": rep, "case": c.name, "about": c.about,
-                    "model": model, "critic": critic, "score": s,
+                    "model": model, "critic": critic, "effort": effort_eval::effort_name(),
+                    "seconds": started.elapsed().as_secs(), "score": s,
                     "findings": got.findings.iter().map(|f| format!(
                         "{}:{} [{} {} {}] {}", f.file, f.line, f.category, f.severity,
                         f.evidence().as_str(), f.title)).collect::<Vec<_>>(),
@@ -251,6 +255,7 @@ async fn route_review_live() {
             "ROUTE_EVAL_SUMMARY {}",
             json!({
                 "suite": "review", "rep": rep, "model": model, "critic": critic,
+                "effort": effort_eval::effort_name(),
                 "cases": reviewed, "defects": defects, "found": found,
                 "found_blocking": found_blocking, "extra": extra, "extra_blocking": extra_blocking,
                 "recall": ratio(found, defects),
@@ -584,13 +589,13 @@ async fn route_review_real_live() {
 // ── Implement ────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
-struct Repo {
-    files: BTreeMap<String, String>,
+pub(super) struct Repo {
+    pub(super) files: BTreeMap<String, String>,
     test_command: Vec<String>,
 }
 
 #[derive(Deserialize)]
-struct Ticket {
+pub(super) struct Ticket {
     name: String,
     title: String,
     body: String,
@@ -599,9 +604,32 @@ struct Ticket {
     tasks: String,
     spec: String,
     hidden: String,
+    /// Files the repository also has for this ticket.
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+    /// The repository's own rules, as its instruction file states them.
+    #[serde(default)]
+    rules: String,
 }
 
-fn implement_fixture() -> (Repo, Vec<Ticket>) {
+/// The tickets that test when to stop and when not to: a note that is out
+/// of date, and written rules a finished ticket still keeps.
+fn stop_tickets() -> Vec<Ticket> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/passes/model_route_cases/implement/stops.json");
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+impl Ticket {
+    /// The repository as this ticket finds it.
+    fn repo_files(&self, base: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut files = base.clone();
+        files.extend(self.files.clone());
+        files
+    }
+}
+
+pub(super) fn implement_fixture() -> (Repo, Vec<Ticket>) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/passes/model_route_cases/implement");
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
@@ -657,14 +685,23 @@ fn run_tests(
 
 /// The coder's tools, answered from an in-memory copy of the repository.
 /// Writes change the copy; `run_checks` runs the visible tests on it.
-struct MemRepo<'a> {
+pub(super) struct MemRepo<'a> {
     base: &'a BTreeMap<String, String>,
     files: Mutex<BTreeMap<String, String>>,
     test_command: &'a [String],
     checks: Mutex<u32>,
 }
 
-impl MemRepo<'_> {
+impl<'a> MemRepo<'a> {
+    pub(super) fn new(base: &'a BTreeMap<String, String>, test_command: &'a [String]) -> Self {
+        MemRepo {
+            base,
+            files: Mutex::new(base.clone()),
+            test_command,
+            checks: Mutex::new(0),
+        }
+    }
+
     fn answer(&self, name: &str, input: &Value) -> String {
         let path = input["path"]
             .as_str()
@@ -823,7 +860,8 @@ fn coder_prompts(t: &Ticket) -> (String, String) {
         repo_tasks: vec![],
         fix: None,
     };
-    let mut system = super::implement::coder_system("acme", "inventory", "", "", "");
+    let rules = super::format_instructions_block(&t.rules);
+    let mut system = super::implement::coder_system("acme", "inventory", &rules, "", "");
     system.push_str(super::implement::VERIFY_NOTE);
     let issue = format!(
         "\n\n## Original issue — source of truth for any data/values\n\
@@ -845,6 +883,18 @@ fn coder_prompts(t: &Ticket) -> (String, String) {
         commit: "Write each commit subject as a short imperative sentence.",
     });
     (system, prompt)
+}
+
+/// The starting policy a new team has, for `agent` offered `tools`.
+pub(super) fn coder_gate(
+    agent: common::agent_policy::Agent,
+    tools: &[ToolDefinition],
+) -> common::agent_policy::Gate {
+    common::agent_policy::Gate::new(
+        std::sync::Arc::new(common::agent_policy::store::MemStore::new()),
+        common::agent_policy::GateCtx::new("route-eval", agent),
+    )
+    .offering(tools.iter().map(|t| t.name.clone()))
 }
 
 fn coder_tools() -> Vec<ToolDefinition> {
@@ -875,13 +925,19 @@ fn route_implement_fixture_is_sound() {
     }
     let (ok, out) = run_tests(&repo.test_command, &repo.files, &[]);
     assert!(ok, "the visible tests pass on the fixture:\n{out}");
-    for t in &tickets {
+    for t in tickets.iter().chain(&stop_tickets()) {
         let (path, text) = hidden_test(t);
-        let (ok, _) = run_tests(&repo.test_command, &repo.files, &[(&path, text)]);
+        let files = t.repo_files(&repo.files);
+        let (ok, _) = run_tests(&repo.test_command, &files, &[(&path, text)]);
         assert!(!ok, "{}: the hidden test fails before the work", t.name);
         let (system, prompt) = coder_prompts(t);
         assert!(prompt.contains(&t.tasks) && prompt.contains(&t.body));
         assert!(system.contains("run_checks"));
+        assert!(
+            t.rules.is_empty() || system.contains(&t.rules),
+            "{}",
+            t.name
+        );
     }
 }
 
@@ -937,34 +993,32 @@ async fn the_mem_repo_answers_and_writes() {
 }
 
 /// Live: every ticket implemented with `EVAL_IMPLEMENT_MODEL`, the way a
-/// medium ticket runs (60 turns, 16384 output tokens), `EVAL_REPEAT` times.
+/// medium ticket runs (60 turns, its output limit), `EVAL_REPEAT` times.
 #[tokio::test]
 #[ignore]
 async fn route_implement_live() {
     let (client, model) = eval_client().await;
     let model = std::env::var("EVAL_IMPLEMENT_MODEL").unwrap_or(model);
-    let (repo, tickets) = implement_fixture();
+    let (repo, mut tickets) = implement_fixture();
+    let check_ins = effort_eval::check_ins();
+    if check_ins.is_some() {
+        // First, so a small run measures the paragraph on them.
+        tickets.splice(0..0, stop_tickets());
+    }
+    let tickets = effort_eval::chosen(tickets);
     let tools = coder_tools();
     let mut errors = vec![];
     for rep in 0..repeats() {
         let runs = tickets.iter().map(|t| {
             let (client, model, repo, tools) = (&client, &model, &repo, &tools);
             async move {
-                let (system, prompt) = coder_prompts(t);
-                let mem = MemRepo {
-                    base: &repo.files,
-                    files: Mutex::new(repo.files.clone()),
-                    test_command: &repo.test_command,
-                    checks: Mutex::new(0),
-                };
-                let gate = common::agent_policy::Gate::new(
-                    std::sync::Arc::new(common::agent_policy::store::MemStore::new()),
-                    common::agent_policy::GateCtx::new(
-                        "route-eval",
-                        common::agent_policy::Agent::Coder,
-                    ),
-                )
-                .offering(tools.iter().map(|t| t.name.clone()));
+                let (mut system, prompt) = coder_prompts(t);
+                if check_ins == Some(true) {
+                    system.push_str(&format!("\n\n{}", effort_eval::CHECK_INS));
+                }
+                let base = t.repo_files(&repo.files);
+                let mem = MemRepo::new(&base, &repo.test_command);
+                let gate = coder_gate(common::agent_policy::Agent::Coder, tools);
                 let mut messages = vec![(
                     "user".to_string(),
                     vec![json!({"type": "text", "text": prompt})],
@@ -981,9 +1035,9 @@ async fn route_implement_live() {
                     &gate,
                     &mut usage,
                     60,
-                    16384,
+                    common::model_caps::long_reply_tokens(model),
                     None,
-                    None,
+                    effort_eval::effort(),
                     None,
                     None,
                     crate::agent::llm::AnswerForm::Auto,
@@ -1022,8 +1076,10 @@ async fn route_implement_live() {
                 "ROUTE_EVAL {}",
                 json!({
                     "suite": "implement", "rep": rep, "case": t.name, "model": model,
+                    "effort": effort_eval::effort_name(), "check_ins": check_ins,
                     "passed": passed, "loop_error": res.as_ref().err(),
                     "run_checks": checks, "seconds": took.as_secs(),
+                    "said": res.as_ref().map(|a| common::head_tail_str(a, 1200)).unwrap_or_default(),
                     "tool_calls": usage.tool_calls,
                     "tokens_in": usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens,
                     "tokens_out": usage.output_tokens, "cost_usd": usage.cost_usd,
@@ -1035,6 +1091,7 @@ async fn route_implement_live() {
             "ROUTE_EVAL_SUMMARY {}",
             json!({
                 "suite": "implement", "rep": rep, "model": model, "tickets": tickets.len(),
+                "effort": effort_eval::effort_name(), "check_ins": check_ins,
                 "passed": passed_n, "pass_rate": passed_n as f64 / tickets.len() as f64,
                 "cost_usd": cost, "cost_per_run": cost / tickets.len() as f64,
             })

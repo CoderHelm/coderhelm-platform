@@ -630,11 +630,21 @@ async fn converse_as(
         )
         .with_index(index, &provider.scope.repo)
         .for_run(&provider.scope.run_id);
-    let system = if reaches {
+    let mut system = if reaches {
         super::reach::prompt(system_prompt)
     } else {
         system_prompt.to_string()
     };
+    // A loop that can wait on the repository's checks caches its
+    // conversation for an hour where they are known to outlast the
+    // five-minute cache (`loop_gaps`).
+    let waits = super::loop_gaps::can_wait(&tools)
+        && common::is_always_thinking_model(model_id)
+        && !provider.scope.team.is_empty()
+        && !provider.scope.repo.is_empty();
+    if waits && super::loop_gaps::an_hour(state, &provider.scope, messages.len() <= 1).await {
+        system.push_str(anthropic::CONVERSATION_FOR_AN_HOUR);
+    }
     // A loop on a run whose caller keeps no log of its own is logged here,
     // under the pass the run is in, one file per call (`run_log`).
     let scope = &provider.scope;
@@ -645,6 +655,7 @@ async fn converse_as(
         None if own_log => Some(&mut own),
         None => None,
     };
+    let logged_before = log.as_deref().map_or(0, |l| l.len());
     let mut out = anthropic::converse_tool_loop(
         &client,
         model_id,
@@ -663,6 +674,10 @@ async fn converse_as(
         form,
     )
     .await;
+    if let Some(l) = log.as_deref().filter(|_| waits) {
+        let gaps = super::loop_gaps::of_log(&l[logged_before..]);
+        super::loop_gaps::save(state, &provider.scope.team, &provider.scope.repo, gaps).await;
+    }
     // An answer saying CoderHelm can't see or confirm something, with no
     // refusal from this loop's tools to show for it, is sent back once to
     // look first; what still says so is taken out of its prose before
