@@ -67,6 +67,12 @@ impl World {
         (v, cursor)
     }
 
+    fn hears(&self, id: &str, bad: bool) {
+        let v = json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": id, "content": "x", "is_error": bad}]}});
+        self.lines.borrow_mut().push(format!("{v}\n"));
+    }
+
     fn does(&self, s: i64, id: &str, block: Value) {
         let v = json!({"type": "assistant", "timestamp": at(s),
             "message": {"id": id, "content": [block]}});
@@ -197,7 +203,14 @@ fn a_mark_that_is_gone_gives_the_newest_and_says_so() {
     let w = World::default();
     w.c.borrow_mut().notes = vec![wrote(1, "Planning"), wrote(20, "Writing the code")];
     let (_, cursor) = w.page(None);
-    w.c.borrow_mut().notes = vec![wrote(30, "Testing it")];
+    // CoderHelm let the oldest go, and what is left is all later.
+    let left = |from: i64| {
+        let all = (from..from + 200).map(|n| wrote(n, &format!("Step {n}")));
+        all.collect::<Vec<_>>()
+    };
+    w.c.borrow_mut().notes = left(20);
+    assert_eq!(texts(&w.page(Some(&cursor)).0)[0], "Step 20");
+    w.c.borrow_mut().notes = left(30);
     for odd in [
         cursor.as_str(),
         "01JNOSUCHITEM",
@@ -205,9 +218,84 @@ fn a_mark_that_is_gone_gives_the_newest_and_says_so() {
         "\u{1b}",
     ] {
         let (v, _) = w.page(Some(odd));
-        assert_eq!(texts(&v), ["Testing it"], "{odd}");
+        assert_eq!(texts(&v).len(), 200, "{odd}");
         assert!(v["missed"].as_str().unwrap().contains("newest"), "{odd}");
     }
+}
+
+/// The note of a round is written anew in its place at each step.
+#[test]
+fn a_note_that_is_written_anew_is_one_new_item() {
+    let w = World::default();
+    let mut notes = vec![wrote(1, "Planning"), wrote(20, "Fixing CI, step 1 of 3")];
+    w.c.borrow_mut().notes = notes.clone();
+    let (_, mut cursor) = w.page(None);
+    for step in 2..=3 {
+        let text = format!("Fixing CI, step {step} of 3");
+        notes[1] = wrote(20 * step, &text);
+        w.c.borrow_mut().notes = notes.clone();
+        let (v, next) = w.page(Some(&cursor));
+        assert_eq!(texts(&v), [text]);
+        assert!(v.get("missed").is_none(), "{v}");
+        assert!(texts(&w.page(Some(&next)).0).is_empty());
+        cursor = next;
+    }
+    // One of the same moment as the last one told.
+    notes.push(wrote(60, "Waiting for CI"));
+    w.c.borrow_mut().notes = notes;
+    let (v, next) = w.page(Some(&cursor));
+    assert_eq!(texts(&v), ["Waiting for CI"]);
+    assert!(texts(&w.page(Some(&next)).0).is_empty());
+}
+
+#[test]
+fn a_question_asked_again_is_told_again() {
+    let w = World::default();
+    let asks = |s: i64| {
+        vec![Told {
+            id: "asked-q1".into(),
+            at: at(s),
+            kind: "question".into(),
+            text: "Which stores?".into(),
+            ..Default::default()
+        }]
+    };
+    w.c.borrow_mut().told = asks(5);
+    let (_, cursor) = w.page(None);
+    assert!(texts(&w.page(Some(&cursor)).0).is_empty());
+    w.c.borrow_mut().told = asks(90_000);
+    assert_eq!(texts(&w.page(Some(&cursor)).0), ["Which stores?"]);
+}
+
+/// How a step went that was told while it went on.
+#[test]
+fn a_step_that_fails_later_is_said_once() {
+    let mut w = World::default();
+    w.h.session = true;
+    let run = |id: &str, what: &str| {
+        json!({"type": "tool_use", "id": id, "name": "Bash",
+            "input": {"command": format!("npm {what}"), "description": what}})
+    };
+    w.does(1, "a", run("t1", "lint"));
+    w.does(2, "a", run("t2", "test"));
+    w.does(3, "a", run("t3", "build"));
+    let (v, first) = w.page(None);
+    assert!(v.get("changed").is_none(), "{v}");
+    w.hears("t1", false);
+    w.hears("t2", true);
+    let (v, next) = w.page(Some(&first));
+    assert!(texts(&v).is_empty(), "{v}");
+    let failed = &v["changed"];
+    assert_eq!(failed.as_array().unwrap().len(), 1, "{v}");
+    assert!(failed[0]["text"].as_str().unwrap().ends_with("(failed)"));
+    let all = w.page(None).0;
+    assert_eq!(failed[0]["id"], all["items"][1]["id"]);
+    assert!(w.page(Some(&next)).0.get("changed").is_none());
+    // The session is over, and nothing said how the last one went.
+    w.h.session = false;
+    let v = w.page(Some(&next)).0;
+    let stopped = v["changed"][0]["text"].as_str().unwrap();
+    assert!(stopped.ends_with("(stopped)"), "{v}");
 }
 
 #[test]
@@ -233,10 +321,8 @@ fn a_long_talk_comes_in_pages_without_a_gap() {
 #[test]
 fn a_run_here_has_its_commands_and_files_once() {
     let mut w = World::default();
-    let ms = |s: i64| millis(&at(s)).unwrap();
     w.h = Here {
         session: true,
-        log: Some((ms(0), ms(30))),
         own: ["I keep it.".to_string()].into(),
     };
     w.does(
@@ -250,8 +336,8 @@ fn a_run_here_has_its_commands_and_files_once() {
     let run = json!({"type": "tool_use", "id": "t2", "name": "Bash",
         "input": {"command": "npm test", "description": "run the tests"}});
     w.does(4, "c", run);
-    // CoderHelm's shorter word of the same, and one from before.
-    w.c.borrow_mut().notes = vec![wrote(-60, "Planning"), wrote(3, "Editing src/cart.ts")];
+    // What CoderHelm noted before and meanwhile: nothing here says it.
+    w.c.borrow_mut().notes = vec![wrote(-60, "Planning"), wrote(3, "It goes on there")];
     let mut m = said("01JMA", 5, "Keep the postcode");
     m.reply = "I keep it.".into();
     w.c.borrow_mut().messages = vec![m];
@@ -261,14 +347,15 @@ fn a_run_here_has_its_commands_and_files_once() {
         [
             "Planning",
             "I start with the cart.",
+            "It goes on there",
             "Read src/cart.ts",
             "Run the tests",
             "Keep the postcode"
         ]
     );
-    assert_eq!(v["items"][2]["files"], json!(["src/cart.ts"]));
-    assert_eq!(v["items"][3]["command"], "npm test");
-    assert!(v["items"][3].get("files").is_none());
+    assert_eq!(v["items"][3]["files"], json!(["src/cart.ts"]));
+    assert_eq!(v["items"][4]["command"], "npm test");
+    assert!(v["items"][4].get("files").is_none());
     // Its own words are the reply: told once.
     w.does(8, "d", json!({"type": "text", "text": "I keep it."}));
     let (v, next) = w.page(Some(&cursor));
@@ -276,7 +363,7 @@ fn a_run_here_has_its_commands_and_files_once() {
     assert!(texts(&w.page(Some(&next)).0).is_empty());
     // The ids stay the same however much of the record is read.
     let all = w.page(None).0;
-    assert_eq!(all["items"][5]["id"], v["items"][0]["id"]);
+    assert_eq!(all["items"][6]["id"], v["items"][0]["id"]);
     // The record began anew.
     w.lines.borrow_mut().clear();
     w.does(40, "e", json!({"type": "text", "text": "Again."}));
@@ -289,9 +376,13 @@ fn a_mark_says_the_same_when_it_is_read_again() {
     let m = Mark {
         message: "01JMB".into(),
         open: vec!["01JMA".into(), "01JMB".into()],
-        note: "n1797604200000-0a1b2c3d".into(),
+        note: Some((
+            1_797_604_200_000,
+            vec!["0a1b2c3d".into(), "4e5f6a7b".into()],
+        )),
         told: vec!["0a1b2c3d".into()],
         here: (4096, 2),
+        steps: vec![(1024, 0), (4096, 1)],
     };
     assert_eq!(Mark::read(&m.write()), Some(m));
     let none = Mark::default();
@@ -306,4 +397,31 @@ fn secrets_and_escape_codes_are_left_out() {
     ));
     assert!(!t.contains(&key) && !t.contains('\u{1b}'), "{t}");
     assert!(t.contains('\n') && t.contains("red"), "{t}");
+}
+
+#[test]
+fn a_text_that_is_too_long_is_not_read_to_its_end() {
+    let long = std::io::repeat(b'a');
+    let t = typed(long).unwrap();
+    assert!(runner_api::steer::check(&t).is_err());
+    assert_eq!(typed(&b"Keep it"[..]).unwrap(), "Keep it");
+    assert!(typed(&[0xff_u8, 0xfe][..]).is_err());
+}
+
+#[test]
+fn the_same_words_on_their_way_have_one_key() {
+    let _h = home::testenv::home("saying");
+    home::ensure().unwrap();
+    let keys: HashSet<String> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| Going::new(RUN, "Keep it").key))
+            .collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(keys.len(), 1);
+    let again = Going::new(RUN, "Keep it");
+    assert!(keys.contains(&again.key));
+    assert_ne!(Going::new(RUN, "Keep that").key, again.key);
+    again.over();
+    assert!(!keys.contains(&Going::new(RUN, "Keep it").key));
 }

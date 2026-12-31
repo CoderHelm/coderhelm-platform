@@ -958,7 +958,10 @@ fn told(i: &Item) -> Vec<Told> {
         by_name: a.author,
         text: a.answer,
     }));
-    let why = text(i, "error_message");
+    let why = match text(i, "error_message") {
+        m if m.trim().is_empty() => text(i, "error"),
+        m => m,
+    };
     if text(i, "status") == common::run_status::FAILED && !why.trim().is_empty() {
         // When it stopped isn't on the record: its last change may be later.
         out.push(Told {

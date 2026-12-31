@@ -270,7 +270,6 @@ impl Message {
             picked_by: String::new(),
             reply: String::new(),
             read_at: String::new(),
-            key: String::new(),
             followup_run: String::new(),
             done_at: String::new(),
             coded: false,
@@ -1435,6 +1434,31 @@ pub async fn append_once(
     .await
 }
 
+/// `had`, a message of the run whose work never began, asks for `route` from
+/// now on. As it is kept then, and whether that work is still to begin: not
+/// when somebody took it since it was read, or it is to begin already.
+pub async fn ask_again(
+    db: (&aws_sdk_dynamodb::Client, &str),
+    run: (&str, &str),
+    had: &Message,
+    route: Route,
+) -> Result<(Message, bool), AppendError> {
+    modify(db.0, db.1, run.0, run.1, |list| {
+        let Some(m) = list.iter_mut().find(|m| m.id == had.id) else {
+            return Ok(Changed::Keep((had.clone(), false)));
+        };
+        if m.route != had.route || !(m.unstarted() || m.waiting()) {
+            return Ok(Changed::Keep((m.clone(), false)));
+        }
+        if m.route == route.as_str() {
+            return Ok(Changed::Keep((m.clone(), true)));
+        }
+        m.route = route.as_str().to_string();
+        Ok(Changed::Write((m.clone(), true)))
+    })
+    .await
+}
+
 /// Keeps `asked`, the quiet requests ([`Message::is_quiet`]) a round does,
 /// those the run doesn't have yet. The oldest go when there are more than
 /// [`MAX_REVIEW`].
@@ -1801,14 +1825,14 @@ impl Inbox for RunInbox {
 }
 
 /// The inbox of the message the worker handles, with when it was last
-/// read and the messages whose reply is still to come.
+/// read.
 pub struct Watch {
     inbox: Arc<dyn Inbox>,
     last: Mutex<Option<Instant>>,
     every: Duration,
-    awaiting: Mutex<Vec<String>>,
-    /// Those of them known as read: the agent worked on without a word.
-    read: Mutex<Vec<String>>,
+    /// Those a loop was given and ended without an answer to: the next loop
+    /// of the same run gets them.
+    back: Mutex<Vec<(String, Message)>>,
     /// Who wrote what of the messages taken so far.
     heard: Mutex<Vec<(String, String)>>,
 }
@@ -1822,8 +1846,7 @@ impl Watch {
             inbox,
             last: Mutex::new(None),
             every,
-            awaiting: Mutex::new(Vec::new()),
-            read: Mutex::new(Vec::new()),
+            back: Mutex::new(Vec::new()),
             heard: Mutex::new(Vec::new()),
         }
     }
@@ -1838,64 +1861,96 @@ pub async fn with_watch<F: std::future::Future>(watch: Arc<Watch>, fut: F) -> F:
     WATCH.scope(watch, fut).await
 }
 
-/// Before a model turn: the note for the messages sent to the current run
-/// since the last look, taken now. None outside a watched message, before
-/// the run has an id, within [`CHECK_EVERY`] of the last look, or when
-/// nothing waits.
-pub async fn check() -> Option<String> {
-    let watch = WATCH.try_with(Arc::clone).ok()?;
-    let run = crate::usage::current_run();
-    if run.is_empty() {
-        return None;
-    }
-    {
-        let mut last = watch.last.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| t.elapsed() < watch.every) {
-            return None;
-        }
-        *last = Some(Instant::now());
-    }
-    let taken = watch.inbox.take(&run).await;
-    if taken.is_empty() {
-        return None;
-    }
-    watch
-        .awaiting
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .extend(taken.iter().map(|m| m.id.clone()));
-    watch
-        .heard
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .extend(told_by(&taken));
-    Some(note(&taken))
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// After a model turn: the messages it was given are read, and the agent's
-/// first text is kept as its reply to them (once).
-pub async fn replied(text: &str) {
-    let Ok(watch) = WATCH.try_with(Arc::clone) else {
-        return;
-    };
-    let ids: Vec<String> = {
-        let mut awaiting = watch.awaiting.lock().unwrap_or_else(|e| e.into_inner());
-        let mut read = watch.read.lock().unwrap_or_else(|e| e.into_inner());
-        if reply_line(text).is_empty() {
-            let mut new = awaiting.clone();
-            new.retain(|id| !read.contains(id));
-            read.extend(new.iter().cloned());
+/// The messages one tool loop was given. They are its own: another loop of
+/// the same work never answers for it.
+#[derive(Default)]
+pub struct Given {
+    watch: Option<Arc<Watch>>,
+    run: String,
+    /// No turn came after these yet.
+    new: Vec<Message>,
+    /// Read, and still without a word from the agent.
+    read: Vec<String>,
+}
+
+impl Given {
+    /// Before a model turn: the note for the messages sent to the current
+    /// run since the last look, taken now. None outside a watched message,
+    /// before the run has an id, within [`CHECK_EVERY`] of the last look, or
+    /// when nothing waits.
+    pub async fn check(&mut self) -> Option<String> {
+        let watch = WATCH.try_with(Arc::clone).ok()?;
+        let run = crate::usage::current_run();
+        if run.is_empty() {
+            return None;
+        }
+        let look = {
+            let mut last = locked(&watch.last);
+            let look = last.is_none_or(|t| t.elapsed() >= watch.every);
+            if look {
+                *last = Some(Instant::now());
+            }
+            look
+        };
+        self.watch = Some(watch.clone());
+        self.run.clone_from(&run);
+        // Those of before stand in the talk already.
+        let before = self.new.len();
+        // Kept here before the inbox is asked: a loop that ends meanwhile
+        // gives them back.
+        locked(&watch.back).retain(|(of, m)| {
+            let mine = *of == run;
+            if mine {
+                self.new.push(m.clone());
+            }
+            !mine
+        });
+        if look {
+            let new = watch.inbox.take(&run).await;
+            locked(&watch.heard).extend(told_by(&new));
+            self.new.extend(new);
+        }
+        let new = &self.new[before..];
+        (!new.is_empty()).then(|| note(new))
+    }
+
+    /// After a model turn: the messages it was given are read once the agent
+    /// wrote something or `worked` on with a tool, and its first text is
+    /// kept as its reply to them (once).
+    pub async fn replied(&mut self, text: &str, worked: bool) {
+        let silent = reply_line(text).is_empty();
+        if silent && !worked {
+            return;
+        }
+        let new: Vec<String> = self.new.drain(..).map(|m| m.id).collect();
+        let ids = if silent {
+            self.read.extend(new.iter().cloned());
             new
         } else {
-            read.clear();
-            std::mem::take(&mut *awaiting)
-        }
-    };
-    if ids.is_empty() {
-        return;
+            let mut all = std::mem::take(&mut self.read);
+            all.extend(new);
+            all
+        };
+        let Some(watch) = self.watch.as_ref().filter(|_| !ids.is_empty()) else {
+            return;
+        };
+        let run = crate::usage::current_run();
+        watch.inbox.reply(&run, &ids, text).await;
     }
-    let run = crate::usage::current_run();
-    watch.inbox.reply(&run, &ids, text).await;
+}
+
+impl Drop for Given {
+    fn drop(&mut self) {
+        if let Some(watch) = self.watch.as_ref().filter(|_| !self.new.is_empty()) {
+            let run = &self.run;
+            let new = self.new.drain(..).map(|m| (run.clone(), m));
+            locked(&watch.back).extend(new);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2277,23 +2332,29 @@ mod tests {
             waiting: Mutex::new(vec![m.clone()]),
             replies: Mutex::new(Vec::new()),
         });
+        let mut given = Given::default();
         // Outside a watch nothing is read.
-        assert!(check().await.is_none());
+        assert!(given.check().await.is_none());
         let watch = Arc::new(Watch::every(fake.clone(), Duration::ZERO));
         let allowance = Arc::new(crate::usage::RunAllowance::new(10.0).for_run("run-1"));
         crate::usage::with_run_allowance(allowance, async {
             with_watch(watch, async {
-                let n = check().await.expect("the message is read");
+                let n = given.check().await.expect("the message is read");
                 assert!(n.contains("Use the helper"));
-                assert!(check().await.is_none(), "taken once");
+                // A turn that was cut while it thought is no proof.
+                given.replied("", false).await;
+                assert!(fake.replies.lock().unwrap().is_empty());
+                given.replied("", true).await;
+                assert!(given.check().await.is_none(), "taken once");
                 // Nothing it writes for GitHub from here on repeats it.
                 let told = Told::known(Vec::new(), "");
                 assert_eq!(told.clean(text, ""), "what was asked for.");
                 // It works on first, and says something later.
-                replied("").await;
-                replied("").await;
-                replied("I'll use the helper. Then the tests.").await;
-                replied("Another turn.").await;
+                given.replied("", true).await;
+                given
+                    .replied("I'll use the helper. Then the tests.", false)
+                    .await;
+                given.replied("Another turn.", true).await;
             })
             .await;
         })
@@ -2303,5 +2364,43 @@ mod tests {
         assert_eq!(r[0], ("run-1".into(), vec![m.id.clone()], "".into()));
         assert_eq!(r[1].1, vec![m.id.clone()]);
         assert!(r[1].2.starts_with("I'll use"));
+    }
+
+    /// A loop whose call failed right after it was given a message never
+    /// had it: the next loop gets it, and only that one's words are a reply.
+    #[tokio::test]
+    async fn a_message_stays_with_the_loop_that_was_given_it() {
+        let m = Message::new("u1", "Priya", Source::Mcp, "Use the helper.", Route::Live);
+        let fake = Arc::new(Fake {
+            waiting: Mutex::new(vec![m.clone()]),
+            replies: Mutex::new(Vec::new()),
+        });
+        let watch = Arc::new(Watch::every(fake.clone(), Duration::from_secs(3600)));
+        let allowance = Arc::new(crate::usage::RunAllowance::new(10.0).for_run("run-1"));
+        crate::usage::with_run_allowance(allowance, async {
+            with_watch(watch, async {
+                let mut other = Given::default();
+                let mut failed = Given::default();
+                assert!(failed.check().await.is_some());
+                // One beside it answers something else.
+                assert!(other.check().await.is_none());
+                other.replied("The tests pass.", true).await;
+                assert!(fake.replies.lock().unwrap().is_empty());
+                drop(failed);
+                let mut next = Given::default();
+                assert!(next.check().await.is_some_and(|n| n.contains("helper")));
+                next.replied("I'll use it.", true).await;
+                drop(next);
+                assert!(Given::default().check().await.is_none(), "given once");
+            })
+            .await;
+        })
+        .await;
+        let r = fake.replies.lock().unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            (&r[0].1, r[0].2.as_str()),
+            (&vec![m.id.clone()], "I'll use it.")
+        );
     }
 }

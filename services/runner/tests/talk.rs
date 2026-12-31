@@ -250,6 +250,13 @@ fn each_refusal_has_its_words_and_its_code() {
         );
     }
     assert!(w.said().is_empty());
+    // A program reads why from its answer too.
+    let v = w.coderhelm(&["say", RUN, "--json"], " ").json();
+    assert_eq!(v["done"], false);
+    assert!(!v["error"].as_str().unwrap().is_empty(), "{v}");
+    // After -- every word is the message's.
+    w.coderhelm(&["say", RUN, "--json", "--", "Use", "--now", "here"], "");
+    assert_eq!(w.said()[0]["text"], "Use --now here");
 }
 
 #[test]

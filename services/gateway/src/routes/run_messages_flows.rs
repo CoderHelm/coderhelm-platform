@@ -146,14 +146,13 @@ async fn a_working_runs_cloud_worker_reads_the_message_at_its_next_turn_and_its_
     };
     let note = common::usage::with_run_allowance(allowance, async {
         steer::with_watch(watch, async {
-            let note = steer::check().await;
+            let mut given = steer::Given::default();
+            let note = given.check().await;
             // In front of its agent, which hasn't answered yet.
             assert!(!said_of().await.was_read());
-            assert!(steer::check().await.is_none(), "read once");
-            steer::replied(
-                "I'll leave the migration alone and use parse_postcode. Next, the form.",
-            )
-            .await;
+            assert!(given.check().await.is_none(), "read once");
+            let words = "I'll leave the migration alone and use parse_postcode. Next, the form.";
+            given.replied(words, true).await;
             note
         })
         .await
@@ -254,6 +253,61 @@ async fn a_message_kept_without_its_round_starts_it_when_sent_again() {
     let said = super::run_messages::say_once(&w.state, &c, RUN, SAID, Source::Cli, "k1").await;
     let said = said.unwrap_or_else(|(s, v)| panic!("{s} {}", v.0));
     assert_eq!(said.message.id, m.id);
+    assert!(said.said.contains("starts a round"), "{}", said.said);
+    assert_eq!((w.messages(RUN).await.len(), w.sent().len()), (1, 1));
+}
+
+/// The run ended before its agent took the message: sent again, it starts
+/// one round, and once more nothing.
+#[tokio::test]
+async fn a_message_nobody_took_before_the_run_ended_starts_one_round_when_sent_again() {
+    for (pr, route) in [(318, "fix_round"), (0, "retry")] {
+        let w = World::with_run(&[
+            ("status", json!("failed")),
+            ("pr_number", json!(pr)),
+            ("installation_id", json!(7)),
+        ])
+        .await;
+        let c = w.claims_as("member");
+        let mut m = steer::Message::new(&c.sub, "", Source::Cli, SAID, steer::Route::Live);
+        m.key = "k1".into();
+        let table = &w.state.config.runs_table_name;
+        let kept = steer::append(&w.state.dynamo, table, TEAM, RUN, &m).await;
+        kept.unwrap_or_else(|_| panic!("not kept"));
+        for n in 0..3 {
+            let said =
+                super::run_messages::say_once(&w.state, &c, RUN, SAID, Source::Cli, "k1").await;
+            let said = said.unwrap_or_else(|(s, v)| panic!("{s} {}", v.0));
+            assert_eq!((&said.message.id, said.route.as_str()), (&m.id, route));
+            assert_eq!(said.said.contains("already"), n > 0, "{}", said.said);
+            assert_eq!((w.messages(RUN).await.len(), w.sent().len()), (1, 1));
+        }
+        assert_eq!(w.messages(RUN).await[0].route, route);
+    }
+}
+
+/// A round the queue refused leaves the run as it was, so that the next try
+/// starts it.
+#[tokio::test]
+async fn a_round_that_was_not_queued_leaves_the_run_as_it_was() {
+    let w = World::with_run(&[
+        ("status", json!("failed")),
+        ("pr_number", json!(318)),
+        ("installation_id", json!(7)),
+        ("error_message", json!("The build broke.")),
+    ])
+    .await;
+    let c = w.claims_as("member");
+    let say = || super::run_messages::say_once(&w.state, &c, RUN, SAID, Source::Cli, "k1");
+    w.f.store.fail_sends();
+    let refused = say().await.err().map(|(s, _)| s);
+    assert_eq!(refused, Some(StatusCode::INTERNAL_SERVER_ERROR));
+    assert_eq!(w.field(RUN, "status").await, "failed");
+    assert_eq!(w.field(RUN, "current_pass").await, "implement");
+    assert_eq!(w.field(RUN, "error_message").await, "The build broke.");
+    assert_eq!(w.field(RUN, "status_run_id").await, format!("failed#{RUN}"));
+    w.f.store.works_again();
+    let said = say().await.unwrap_or_else(|(s, v)| panic!("{s} {}", v.0));
     assert!(said.said.contains("starts a round"), "{}", said.said);
     assert_eq!((w.messages(RUN).await.len(), w.sent().len()), (1, 1));
 }

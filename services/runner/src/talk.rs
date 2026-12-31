@@ -6,7 +6,8 @@
 //! its cloud; what Claude says and does on this machine is in the run's own
 //! record here (`crate::work`), which is never sent anywhere. Each of these
 //! keeps its own order, and a mark ([`Mark`]) says how far each was told, so
-//! that a reply that comes late is told too.
+//! that a reply that comes late is told too. CoderHelm rewrites the note of a
+//! round in place as it goes on: that is a new note, not a gap.
 //!
 //! A message is `read` only when its agent is known to have read it, never
 //! because the run took it.
@@ -27,6 +28,13 @@ use crate::work::{State, What, Work};
 
 /// The most items of one answer.
 const PAGE: usize = 200;
+
+/// CoderHelm keeps at least this many notes of a run when it lets the oldest
+/// go: a run with fewer has them all.
+const NOTES_KEPT: usize = 200;
+
+/// The most steps that go on at once which a mark holds.
+const GOING_ON: usize = 20;
 
 /// How much of the end of the run's stream is read for the newest ones.
 const STREAM_END: u64 = 1024 * 1024;
@@ -67,8 +75,17 @@ enum From {
     Reply(String),
     Note,
     Told,
-    /// A line of the run's stream here, and which of its items.
-    Here(u64, usize),
+    /// A line of the run's stream here, which of its items, and how it went.
+    Here(u64, usize, Went),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Went {
+    /// A step that goes on.
+    On,
+    Well,
+    /// It failed, or was stopped.
+    Badly,
 }
 
 #[derive(Debug, Clone)]
@@ -87,12 +104,15 @@ struct Mark {
     message: String,
     /// The messages told without a reply yet.
     open: Vec<String>,
-    /// The last note.
-    note: String,
+    /// When the last note was, in milliseconds, and the notes told of that
+    /// moment.
+    note: Option<(i64, Vec<String>)>,
     /// The questions, answers and errors.
     told: Vec<String>,
     /// The last line of the stream here, and how many of its items.
     here: (u64, usize),
+    /// The steps here that went on when they were told.
+    steps: Vec<(u64, usize)>,
 }
 
 const VERSION: &str = "c1";
@@ -105,33 +125,49 @@ fn plain(id: &str) -> String {
 
 impl Mark {
     fn write(&self) -> String {
+        let note = self.note.as_ref().map(|(at, ids)| {
+            let ids = ids.iter().map(|i| format!(".{i}"));
+            format!("{at}{}", ids.collect::<String>())
+        });
+        let steps = self.steps.iter().map(|(line, n)| format!("{line}-{n}"));
         format!(
-            "{VERSION}_{}_{}_{}_{}_{}.{}",
+            "{VERSION}_{}_{}_{}_{}_{}.{}_{}",
             self.message,
             self.open.join("."),
-            self.note,
+            note.unwrap_or_default(),
             self.told.join("."),
             self.here.0,
-            self.here.1
+            self.here.1,
+            steps.collect::<Vec<_>>().join(".")
         )
     }
 
     fn read(s: &str) -> Option<Mark> {
         let p: Vec<&str> = s.split('_').collect();
-        let [VERSION, message, open, note, told, here] = p[..] else {
+        let [VERSION, message, open, note, told, here, steps] = p[..] else {
             return None;
         };
-        let list = |s: &str| {
+        let list = |s: &str| -> Vec<String> {
             let all = s.split('.').filter(|x| !x.is_empty());
             all.map(str::to_string).collect()
         };
-        let (line, n) = here.split_once('.')?;
+        let place = |s: &str, by: char| -> Option<(u64, usize)> {
+            let (line, n) = s.split_once(by)?;
+            Some((line.parse().ok()?, n.parse().ok()?))
+        };
+        let mut note = list(note).into_iter();
+        let note = match note.next() {
+            Some(at) => Some((at.parse().ok()?, note.collect())),
+            None => None,
+        };
+        let steps = list(steps);
         Some(Mark {
             message: message.into(),
             open: list(open),
-            note: note.into(),
+            note,
             told: list(told),
-            here: (line.parse().ok()?, n.parse().ok()?),
+            here: place(here, '.')?,
+            steps: steps.iter().map(|s| place(s, '-')).collect::<Option<_>>()?,
         })
     }
 
@@ -143,10 +179,37 @@ impl Mark {
                 self.open.push(plain(&i.id));
             }
             From::Reply(to) => self.open.retain(|o| *o != plain(to)),
-            From::Note => self.note = plain(&i.id),
+            From::Note => {
+                let id = short(&[&i.id]);
+                match &mut self.note {
+                    Some((at, ids)) if *at == i.when => ids.push(id),
+                    note => *note = Some((i.when, vec![id])),
+                }
+            }
             From::Told => self.told.push(short(&[&i.id])),
-            From::Here(line, n) => self.here = (*line, n + 1),
+            From::Here(line, n, went) => {
+                self.here = (*line, n + 1);
+                if *went == Went::On {
+                    self.steps.push((*line, *n));
+                    let over = self.steps.len().saturating_sub(GOING_ON);
+                    self.steps.drain(..over);
+                }
+            }
         }
+    }
+
+    /// Whether the note `i` was told.
+    fn has_note(&self, i: &Item) -> bool {
+        let told = |(at, ids): &(i64, Vec<String>)| {
+            i.when < *at || (i.when == *at && ids.contains(&short(&[&i.id])))
+        };
+        self.note.as_ref().is_some_and(told)
+    }
+
+    /// The first line of the run's stream here that says something new.
+    fn from_line(&self) -> u64 {
+        let steps = self.steps.iter().map(|s| s.0);
+        steps.min().unwrap_or(self.here.0).min(self.here.0)
     }
 }
 
@@ -224,8 +287,8 @@ fn note(n: &Note) -> (String, From, Value, Option<i64>) {
 
 fn told(t: &runner_api::steer::Told) -> (String, From, Value, Option<i64>) {
     let by = if t.kind == "answer" { "person" } else { "run" };
-    // A run can ask, or stop, more than once.
-    let id = format!("{}-{}", plain(&t.id), short(&[&t.text]));
+    // A run can ask the same, or stop, more than once.
+    let id = format!("{}-{}", plain(&t.id), short(&[&t.at, &t.text]));
     let mut v = item(&id, &t.at, by, &t.kind, &t.text);
     put(&mut v, "name", &style::clean(&t.by_name));
     // Why it stopped comes last: when isn't known.
@@ -254,7 +317,16 @@ fn done_here(w: &Work, session: bool) -> Vec<(String, From, Value, Option<i64>)>
                 v
             }
         };
-        (id, From::Here(i.place.0, i.place.1), v, millis(&i.at))
+        let went = match &i.what {
+            What::Tool { state, .. } => match state {
+                State::Running if session => Went::On,
+                State::Running | State::Stopped | State::Failed => Went::Badly,
+                _ => Went::Well,
+            },
+            _ => Went::Well,
+        };
+        let from = From::Here(i.place.0, i.place.1, went);
+        (id, from, v, millis(&i.at))
     });
     each.collect()
 }
@@ -266,34 +338,21 @@ struct Here {
     session: bool,
     /// The replies that are among Claude's own words here.
     own: HashSet<String>,
-    /// When its log starts and ends, in milliseconds.
-    log: Option<(i64, i64)>,
 }
 
 impl Here {
     fn of(run: &str) -> Here {
         let log = crate::runlog::read_from(run, 0).0;
-        let at = |l: Option<&crate::runlog::Line>| l.and_then(|l| millis(&l.at));
         let mut rows = runs::rows_with(&runs::known()).into_iter();
         let row = rows.find(|r| r.run_id == run);
         Here {
             session: row.is_some_and(|r| r.since > 0),
-            log: at(log.first()).zip(at(log.last())),
             own: log
                 .into_iter()
                 .filter(|l| l.kind == "reply")
                 .map(|l| l.text)
                 .collect(),
         }
-    }
-
-    /// CoderHelm's note of something this machine did: its own record says
-    /// more of it.
-    fn did(&self, i: &Item) -> bool {
-        let Some((from, to)) = self.log else {
-            return false;
-        };
-        i.from == From::Note && i.when >= from && (self.session || i.when <= to)
     }
 }
 
@@ -320,7 +379,7 @@ impl All {
     }
 
     /// Those in the order they were said.
-    fn merged(self, h: &Here) -> Vec<Item> {
+    fn merged(self) -> Vec<Item> {
         let sources = [
             self.messages,
             self.replies,
@@ -328,21 +387,20 @@ impl All {
             self.here,
             self.told,
         ];
-        let all = sources.into_iter().flatten();
-        let mut all: Vec<Item> = all.filter(|i| !h.did(i)).collect();
+        let mut all: Vec<Item> = sources.into_iter().flatten().collect();
         all.sort_by_key(|i| i.when);
         all
     }
 
     /// What isn't told yet after `m`. `None` when something `m` names isn't
     /// there: what came after it can't be told.
-    fn after(mut self, m: &Mark, h: &Here) -> Option<Vec<Item>> {
+    fn after(mut self, m: &Mark) -> Option<Vec<Item>> {
         let from = |all: &[Item], id: &str| match id {
             "" => Some(0),
             id => all.iter().rposition(|i| plain(&i.id) == id).map(|n| n + 1),
         };
         self.messages.drain(..from(&self.messages, &m.message)?);
-        self.notes.drain(..from(&self.notes, &m.note)?);
+        self.notes.retain(|i| !m.has_note(i));
         let new: HashSet<String> = self.messages.iter().map(|i| plain(&i.id)).collect();
         self.replies.retain(|i| match &i.from {
             From::Reply(to) => new.contains(&plain(to)) || m.open.contains(&plain(to)),
@@ -350,11 +408,28 @@ impl All {
         });
         self.told.retain(|i| !m.told.contains(&short(&[&i.id])));
         self.here.retain(|i| match i.from {
-            From::Here(line, n) => (line, n) >= m.here,
+            From::Here(line, n, _) => (line, n) >= m.here,
             _ => false,
         });
-        Some(self.merged(h))
+        Some(self.merged())
     }
+}
+
+/// The steps here that `m` told while they went on and that failed or were
+/// stopped since, as they read now. Those that are over leave the mark.
+fn ended_since(m: &mut Mark, all: &[Item]) -> Vec<Value> {
+    let mut out = Vec::new();
+    m.steps.retain(|at| {
+        let is = |i: &&Item| matches!(i.from, From::Here(line, n, _) if (line, n) == *at);
+        let Some(i) = all.iter().find(is) else {
+            return false;
+        };
+        if matches!(i.from, From::Here(_, _, Went::Badly)) {
+            out.push(json!({ "id": i.id, "text": i.said["text"] }));
+        }
+        matches!(i.from, From::Here(_, _, Went::On))
+    });
+    out
 }
 
 /// One answer: some items, and how far they go.
@@ -366,6 +441,8 @@ struct Page {
     earlier: bool,
     /// There are newer ones than these.
     more: bool,
+    /// Steps told before that failed or were stopped since.
+    changed: Vec<Value>,
 }
 
 /// The newest ones.
@@ -374,13 +451,17 @@ fn newest(mut all: Vec<Item>, read_to: u64) -> Page {
         here: (read_to, 0),
         ..Default::default()
     };
-    all.iter().for_each(|i| mark.past(i));
     let cut = all.len().saturating_sub(PAGE);
+    let items = all.split_off(cut);
+    all.iter().for_each(|i| mark.past(i));
+    // Only of what is told here is it said later how it went.
+    mark.steps.clear();
+    items.iter().for_each(|i| mark.past(i));
     Page {
-        items: all.split_off(cut),
+        items,
         mark,
         earlier: cut > 0,
-        more: false,
+        ..Default::default()
     }
 }
 
@@ -392,8 +473,8 @@ fn next(mut new: Vec<Item>, mut mark: Mark) -> Page {
     Page {
         items: new,
         mark,
-        earlier: false,
         more,
+        ..Default::default()
     }
 }
 
@@ -419,6 +500,27 @@ fn after_of(s: Option<&str>) -> After {
     }
 }
 
+/// Whether CoderHelm let notes go that came after `at`, the last one told.
+/// `c` is the talk since then. A note that is gone alone says nothing: the
+/// one of a round is written anew as it goes on.
+fn notes_lost(
+    at: Option<i64>,
+    c: &Conversation,
+    ask: &mut dyn FnMut(&str) -> Result<Conversation, Failed>,
+) -> Result<bool, Failed> {
+    let Some(at) = at else {
+        return Ok(false);
+    };
+    let from_then = |c: &Conversation| {
+        let mut all = c.notes.iter().filter_map(|n| millis(&n.at));
+        all.any(|n| n <= at)
+    };
+    if c.notes.len() < NOTES_KEPT || from_then(c) {
+        return Ok(false);
+    }
+    Ok(!from_then(&ask("")?))
+}
+
 /// The page for `after` and, when it can't be the one asked for, why.
 /// `ask` asks CoderHelm for the talk since a time; `stream` reads the run's
 /// record here: its end, all of it, or from a line on.
@@ -429,38 +531,42 @@ fn page(
     stream: &dyn Fn(Part) -> Option<Work>,
 ) -> Result<(Page, Conversation, Option<&'static str>), Failed> {
     if let After::Mark(m) = &after {
-        // From just before the last note on: that one has to be there still.
-        let ms = m.note.strip_prefix('n').and_then(|n| n.split('-').next());
-        let ms = ms.and_then(|n| n.parse::<i64>().ok());
-        let since = ms.and_then(|n| chrono::DateTime::from_timestamp_millis(n - 1));
-        let millis = chrono::SecondsFormat::Millis;
-        let since = since.map(|t| t.to_rfc3339_opts(millis, true));
+        // From just before the last note told on.
+        let at = m.note.as_ref().map(|n| n.0);
+        let since = at.and_then(|at| chrono::DateTime::from_timestamp_millis(at - 1));
+        let since = since.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
         let c = ask(&since.unwrap_or_default())?;
-        if let Some(w) = stream(Part::From(m.here.0)) {
-            if let Some(new) = All::of(&c, &w, h).after(m, h) {
-                return Ok((next(new, m.clone()), c, None));
+        if !notes_lost(at, &c, ask)? {
+            if let Some(w) = stream(Part::From(m.from_line())) {
+                let all = All::of(&c, &w, h);
+                let mut m = m.clone();
+                let changed = ended_since(&mut m, &all.here);
+                if let Some(new) = all.after(&m) {
+                    let p = Page {
+                        changed,
+                        ..next(new, m)
+                    };
+                    return Ok((p, c, None));
+                }
             }
         }
     }
     let c = ask("")?;
     if let After::Item(id) = &after {
-        let part = if id.starts_with('w') {
-            Part::All
-        } else {
-            Part::End
-        };
-        let w = stream(part).unwrap_or_default();
-        let mut all = All::of(&c, &w, h).merged(h);
+        // All of the record here: what came after the item may be long.
+        let w = stream(Part::All).unwrap_or_default();
+        let mut all = All::of(&c, &w, h).merged();
         if let Some(n) = all.iter().position(|i| i.id == *id) {
             let new = all.split_off(n + 1);
             let mut mark = Mark::default();
             all.iter().for_each(|i| mark.past(i));
+            mark.steps.clear();
             return Ok((next(new, mark), c, None));
         }
     }
     let w = stream(Part::End).unwrap_or_default();
     let cut = w.starts_late();
-    let mut p = newest(All::of(&c, &w, h).merged(h), w.read_to());
+    let mut p = newest(All::of(&c, &w, h).merged(), w.read_to());
     p.earlier |= cut;
     let lost = !matches!(after, After::Newest);
     Ok((p, c, lost.then_some(LOST)))
@@ -504,6 +610,9 @@ fn answer(run: &str, p: &Page, c: &Conversation, lost: Option<&str>) -> Value {
         v
     });
     v["read"] = read.collect();
+    if !p.changed.is_empty() {
+        v["changed"] = p.changed.clone().into();
+    }
     put(&mut v, "status", &c.status);
     put(&mut v, "goes_on_in", &c.continued_run_id);
     for (k, on) in [("earlier", p.earlier), ("more", p.more)] {
@@ -636,15 +745,26 @@ impl Going {
         let mut h = Sha256::new();
         h.update(format!("{run}\n{text}"));
         let name = hex::encode(&h.finalize()[..16]);
-        let file = home::state_dir().join("saying").join(name);
-        let age = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
-        let fresh = age.is_some_and(|t| t.elapsed().is_ok_and(|e| e < AGAIN));
-        let there = std::fs::read_to_string(&file).ok().filter(|_| fresh);
-        let key = there.filter(|k| k.len() == 32).unwrap_or_else(|| {
-            let key = hex::encode(rand::random::<[u8; 16]>());
-            let _ = home::write_private(&file, key.as_bytes());
-            key
-        });
+        let dir = home::state_dir().join("saying");
+        let old = |p: &std::path::Path| {
+            let at = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            at.is_some_and(|t| t.elapsed().is_ok_and(|e| e >= AGAIN))
+        };
+        for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if old(&f.path()) {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+        let file = dir.join(name);
+        // Two at the same moment with the same words get the key of the
+        // first: the link is made once, with the key already in the file.
+        let key = hex::encode(rand::random::<[u8; 16]>());
+        let mine = dir.join(format!("{key}.new"));
+        let _ = home::write_private(&mine, key.as_bytes());
+        let first = std::fs::hard_link(&mine, &file).is_ok();
+        let _ = std::fs::remove_file(&mine);
+        let there = std::fs::read_to_string(&file).ok().filter(|_| !first);
+        let key = there.filter(|k| k.len() == 32).unwrap_or(key);
         Going { file, key }
     }
 
@@ -669,48 +789,77 @@ fn send(r: &Remote, run: &str, post: &SayPost) -> Result<SayAnswer, Failed> {
     })
 }
 
+/// The text on standard input. One that is too long is read no further than
+/// it takes to know that.
+fn typed(from: impl std::io::Read) -> Result<String, String> {
+    let most = runner_api::steer::MAX_CHARS * 8;
+    let mut bytes = Vec::new();
+    let read = from.take(most as u64).read_to_end(&mut bytes);
+    read.map_err(|e| format!("The text couldn't be read ({e})."))?;
+    if bytes.len() == most {
+        return Ok(String::from_utf8_lossy(&bytes).into());
+    }
+    String::from_utf8(bytes).map_err(|_| "The text isn't in UTF-8.".into())
+}
+
+/// Nothing was sent: why, for a program and for a person.
+fn unsent((why, code): Failed) -> i32 {
+    println!(
+        "{}",
+        json!({ "version": 1, "done": false, "error": text(&why) })
+    );
+    failed((why, code))
+}
+
 /// `coderhelm say <run> --json`, the text on standard input or after the
 /// run.
 pub fn cmd_say_json(args: &[String]) -> i32 {
-    let known = |a: &str| ["--json", "--now", "--"].contains(&a);
-    let odd = |a: &&String| a.starts_with("--") && !known(a);
-    if let Some(a) = args.iter().take_while(|a| *a != "--").find(odd) {
-        return failed((format!("There is no option {a} here."), 2));
+    let (options, words) = match args.iter().position(|a| a == "--") {
+        Some(n) => (&args[..n], &args[n + 1..]),
+        None => (args, &[][..]),
+    };
+    let known = |a: &str| ["--json", "--now"].contains(&a);
+    if let Some(a) = options.iter().find(|a| a.starts_with("--") && !known(a)) {
+        return unsent((format!("There is no option {a} here."), 2));
     }
-    let now = args.iter().any(|a| a == "--now");
-    let given = args.iter().filter(|a| !known(a));
+    let now = options.iter().any(|a| a == "--now");
+    let given = options.iter().filter(|a| !known(a)).chain(words);
     let given: Vec<&str> = given.map(String::as_str).collect();
     let Some((key, rest)) = given.split_first() else {
         let why = "Which run? coderhelm say FERN-12 --json, with the text on standard input";
-        return failed((why.into(), 2));
+        return unsent((why.into(), 2));
     };
     let mut text = rest.join(" ");
     if rest.is_empty() {
-        let mut from = std::io::stdin();
+        let from = std::io::stdin();
         if from.is_terminal() {
-            return failed(("Say what? The text goes on standard input.".into(), 2));
+            return unsent(("Say what? The text goes on standard input.".into(), 2));
         }
-        if let Err(e) = from.read_to_string(&mut text) {
-            return failed((format!("The text couldn't be read ({e})."), 2));
-        }
+        text = match typed(from) {
+            Ok(t) => t,
+            Err(why) => return unsent((why, 2)),
+        };
     }
     let text = match runner_api::steer::check(&text) {
         Ok(t) => t,
-        Err(why) => return failed((why, 2)),
+        Err(why) => return unsent((why, 2)),
     };
     let r = match remote() {
         Ok(r) => r,
-        Err(e) => return failed(e),
+        Err(e) => return unsent(e),
     };
     let run = match run_of(key.trim()) {
         Ok(r) => r,
-        Err(code) => return code,
+        Err(code) => {
+            println!("{}", json!({ "version": 1, "done": false }));
+            return code;
+        }
     };
     let row = row_here(&run);
     let works = row.as_ref().is_some_and(|r| r.since > 0);
     if now && !works {
         let why = "It doesn't work on this machine, so it reads a message at its next step. Send it without --now.";
-        return failed((why.into(), 5));
+        return unsent((why.into(), 5));
     }
     let going = Going::new(&run, &text);
     let post = SayPost {

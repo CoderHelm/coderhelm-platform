@@ -391,22 +391,26 @@ pub async fn say_once(
     let text = steer::check_text(text).map_err(|e| refuse(StatusCode::BAD_REQUEST, &e))?;
     let mut run_id = run_id.to_string();
     if key.len() > KEY_CHARS || !key.is_ascii() {
-        return Err(refuse(StatusCode::BAD_REQUEST, "The key is too long."));
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "A message's key is at most 64 plain letters, digits and signs.",
+        ));
     }
     let mut item = read_run(state, &claims.team_id, &run_id).await?;
     let mut message = Message::new(&claims.sub, "", source, &text, Route::Live);
     message.key = key.to_string();
     let mine = message.clone();
     let before = |i: &Item| steer::sent_before(&steer::of_item(i), &mine).cloned();
+    let continued = |i: &Item| s(i, "status") == common::run_status::RETRIED;
     // A run another run continued: the message goes on to that run (a
     // chain is followed a few links at most).
     for _ in 0..3 {
+        let next = s(&item, "continued_run_id");
+        if !continued(&item) || next.is_empty() {
+            break;
+        }
         if let Some(m) = before(&item).filter(|m| !m.unstarted()) {
             return Ok(had(run_id, m));
-        }
-        let next = s(&item, "continued_run_id");
-        if s(&item, "status") != common::run_status::RETRIED || next.is_empty() {
-            break;
         }
         item = read_run(state, &claims.team_id, &next).await?;
         run_id = next;
@@ -414,11 +418,12 @@ pub async fn say_once(
     let status = s(&item, "status");
     let pr_number = n(&item, "pr_number");
     let to = steer::route_for(&status, pr_number);
-    // Kept, but what it asked for never started: that is what sending it
-    // again is for.
+    // Kept, but what it asked for never started, or the run ended before
+    // its agent took it: that is what sending it again is for.
     let kept = before(&item);
     if let Some(m) = &kept {
-        if !m.unstarted() || matches!(to, Ok(Route::Live)) {
+        let begun = !m.unstarted() && (continued(&item) || !m.waiting());
+        if begun || matches!(to, Ok(Route::Live)) {
             return Ok(had(run_id, m.clone()));
         }
     }
@@ -439,16 +444,22 @@ pub async fn say_once(
     message.by_name.clone_from(&person.name);
     message.route = route.as_str().to_string();
     let again = kept.is_some();
-    message = kept.unwrap_or(message);
-    let there = steer::append_once(
-        &state.dynamo,
-        &state.config.runs_table_name,
-        &claims.team_id,
-        &run_id,
-        &message,
-    )
-    .await
-    .map_err(|e| match e {
+    let table = &state.config.runs_table_name;
+    let there = match kept {
+        Some(m) => {
+            let (db, run) = (
+                (&state.dynamo, table.as_str()),
+                (&*claims.team_id, &*run_id),
+            );
+            let asked = steer::ask_again(db, run, &m, route).await;
+            asked.map(|(m, begins)| {
+                message = m.clone();
+                (!begins).then_some(m)
+            })
+        }
+        None => steer::append_once(&state.dynamo, table, &claims.team_id, &run_id, &message).await,
+    };
+    let there = there.map_err(|e| match e {
         steer::AppendError::NoRun => {
             refuse(StatusCode::NOT_FOUND, "No run with this id in the team.")
         }
@@ -464,7 +475,7 @@ pub async fn say_once(
             )
         }
     })?;
-    if let Some(m) = there.filter(|_| !again) {
+    if let Some(m) = there {
         return Ok(had(run_id, m));
     }
     if !again {
@@ -645,20 +656,21 @@ async fn fix_round(
             "The round couldn't be started. Try again.",
         ));
     }
-    state
+    let queued = state
         .sqs
         .send_message()
         .queue_url(&state.config.feedback_queue_url)
         .message_body(&body)
         .send()
-        .await
-        .map_err(|e| {
-            error!(run_id, error = %e, "messages: could not queue the round");
-            refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "The round couldn't be started. Try again.",
-            )
-        })?;
+        .await;
+    if let Err(e) = queued {
+        error!(run_id, error = %e, "messages: could not queue the round");
+        put_back(state, &claims.team_id, run_id, item, &now).await;
+        return Err(refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The round couldn't be started. Try again.",
+        ));
+    }
     steer::mark_taken(
         &state.dynamo,
         &state.config.runs_table_name,
@@ -670,6 +682,44 @@ async fn fix_round(
     )
     .await;
     Ok(())
+}
+
+/// The run is `item` again, as it was before a round marked it running at
+/// `at`: nothing works on it. Only while that mark is the last change to it.
+async fn put_back(state: &AppState, team: &str, run_id: &str, item: &Item, at: &str) {
+    let was = s(item, "status");
+    let (mut set, mut gone) = ("SET #s = :s, status_run_id = :sri".to_string(), Vec::new());
+    let mut q = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr(team))
+        .key("run_id", attr(run_id))
+        .condition_expression("#s = :running AND updated_at = :at")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_values(":s", attr(&was))
+        .expression_attribute_values(":sri", common::run_ending::restored_sri(&was, run_id))
+        .expression_attribute_values(":running", attr(common::run_status::RUNNING))
+        .expression_attribute_values(":at", attr(at));
+    for (n, field) in ["current_pass", "error_message", "error"]
+        .iter()
+        .enumerate()
+    {
+        q = q.expression_attribute_names(format!("#f{n}"), *field);
+        match item.get(*field) {
+            Some(v) => {
+                set.push_str(&format!(", #f{n} = :f{n}"));
+                q = q.expression_attribute_values(format!(":f{n}"), v.clone());
+            }
+            None => gone.push(format!("#f{n}")),
+        }
+    }
+    if !gone.is_empty() {
+        set.push_str(&format!(" REMOVE {}", gone.join(", ")));
+    }
+    if let Err(e) = q.update_expression(set).send().await {
+        error!(run_id, error = %common::run_fail::error_text(&e), "messages: the run wasn't put back");
+    }
 }
 
 /// Whether a message to the run `item` starts one that goes on with its plan.
