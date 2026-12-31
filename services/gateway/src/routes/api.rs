@@ -435,6 +435,26 @@ pub async fn list_teams(
         (vec![], vec![])
     };
 
+    // A team they made with another GitHub login is found by their email.
+    let mut team_ids = team_ids;
+    let email = super::auth::normalize_email(&claims.email);
+    if email.contains('@') {
+        let theirs = format!("EMAIL#{email}");
+        for i in super::auth::query_all(&state, "gsi2", "gsi2pk", &theirs).await {
+            let field = |k: &str| i.get(k).and_then(|v| v.as_s().ok()).map_or("", |v| v);
+            let team = field("pk").to_string();
+            let active = matches!(field("status"), "" | "active");
+            if active && field("sk") == claims.sub && !team_ids.contains(&team) {
+                team_ids.push(team);
+            }
+        }
+    }
+    // The team this session is on is always listed: the index above can lag a
+    // team made a moment ago.
+    if !team_ids.contains(&claims.team_id) {
+        team_ids.push(claims.team_id.clone());
+    }
+
     // Load org name + status for each team
     let mut teams: Vec<Value> = Vec::new();
     for tid in &team_ids {
@@ -495,6 +515,8 @@ pub async fn switch_team(
         .table_name(&state.config.users_table_name)
         .key("pk", attr_s(target_team))
         .key("sk", attr_s(&claims.sub))
+        // A team made a moment ago is there to switch to.
+        .consistent_read(true)
         .send()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

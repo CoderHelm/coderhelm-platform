@@ -14,12 +14,15 @@
 //! repository it holds, so no team ever gets a repository its person doesn't
 //! already run.
 //!
-//! A team uses one installation. A team with no repository turned on moves
-//! to the one just connected; a team already at work keeps what it has.
+//! A team uses one installation and keeps it. Another account of the
+//! person's gets a team of its own, which they are asked about
+//! (`routes::second_team`). The same account installed again takes the old
+//! installation's place while no repository is on; so does any other on a
+//! self-hosted install, which is one organization.
 
 use std::collections::{BTreeSet, HashMap};
 
-use aws_sdk_dynamodb::types::AttributeValue;
+use aws_sdk_dynamodb::types::{AttributeValue, TransactWriteItem, Update};
 use serde_json::Value;
 use tracing::{info, warn};
 
@@ -138,7 +141,7 @@ pub async fn link_one_of(
         let r = if now == Some(id) || account.eq_ignore_ascii_case(who.login) {
             link(state, team, id, &account, who.id, true).await
         } else {
-            match who.proof.runs(state, id).await {
+            match who.runs(state, id).await {
                 Ok(true) => link(state, team, id, &account, who.id, true).await,
                 Ok(false) => not_theirs(state, team, id).await,
                 Err(e) => {
@@ -173,12 +176,13 @@ pub enum Proof<'a> {
     Runs(&'a [u64]),
 }
 
-impl Proof<'_> {
-    async fn runs(&self, state: &AppState, id: u64) -> Result<bool, String> {
-        match self {
+impl GithubWho<'_> {
+    /// Whether they run everything installation `id` holds.
+    pub(super) async fn runs(&self, state: &AppState, id: u64) -> Result<bool, String> {
+        match self.proof {
             // A self-hosted install is one organization with an app of its own.
             Proof::Token(_) if super::setup_checks::self_hosted() => Ok(true),
-            Proof::Token(token) => runs_all_of_it(state, id, token).await,
+            Proof::Token(token) => runs_all_of_it(state, id, self.id, token).await,
             #[cfg(test)]
             Proof::Runs(ids) => Ok(ids.contains(&id)),
         }
@@ -197,10 +201,29 @@ fn admin_page(body: &Value) -> Option<(u64, usize, bool)> {
     ))
 }
 
+/// How many repositories the installation holds, when GitHub says.
+pub(super) async fn holds(state: &AppState, id: u64) -> Option<u64> {
+    let app = crate::auth::github_app::get_installation_token(state, id)
+        .await
+        .ok()?;
+    let url = "https://api.github.com/installation/repositories?per_page=1";
+    match super::merge_control::gh_get(state, &app, url).await {
+        Ok((200, body)) => body["total_count"].as_u64(),
+        _ => None,
+    }
+}
+
 /// Whether the person behind `user_token` is an admin of every repository
 /// installation `id` holds: GitHub lists them as many as it lists the app,
-/// each with admin. An empty installation is nobody's to claim here.
-async fn runs_all_of_it(state: &AppState, id: u64, user_token: &str) -> Result<bool, String> {
+/// each with admin. Someone from outside the organization is an admin of what
+/// they were given and never speaks for it, even when the app is on nothing
+/// else. An empty installation is nobody's to claim here.
+async fn runs_all_of_it(
+    state: &AppState,
+    id: u64,
+    github_id: u64,
+    user_token: &str,
+) -> Result<bool, String> {
     let read = |token: String, url: String| async move {
         match super::merge_control::gh_get(state, &token, &url).await? {
             (200, body) => Ok(body),
@@ -211,13 +234,14 @@ async fn runs_all_of_it(state: &AppState, id: u64, user_token: &str) -> Result<b
         .await
         .map_err(|e| format!("no installation token: {e}"))?;
     let all = read(
-        app,
+        app.clone(),
         "https://api.github.com/installation/repositories?per_page=1".into(),
     )
     .await?["total_count"]
         .as_u64()
         .ok_or("an answer without a count")?;
     let (mut seen, mut page) = (0u64, 1u32);
+    let mut one = None;
     while seen < all {
         let body = read(
             user_token.to_string(),
@@ -228,10 +252,35 @@ async fn runs_all_of_it(state: &AppState, id: u64, user_token: &str) -> Result<b
         if total < all || listed == 0 || !admin {
             return Ok(false);
         }
+        one = one.or_else(|| {
+            body["repositories"][0]["full_name"]
+                .as_str()
+                .map(String::from)
+        });
         seen += listed as u64;
         page += 1;
     }
-    Ok(all > 0)
+    let Some(repo) = one else { return Ok(false) };
+    // An admin of every repository who is from outside is on each one's list.
+    for page in 1..=OUTSIDE_PAGES {
+        let url = format!("https://api.github.com/repos/{repo}/collaborators?affiliation=outside&per_page=100&page={page}");
+        let (listed, theirs) = outsiders(&read(app.clone(), url).await?, github_id)
+            .ok_or("an answer without people")?;
+        if theirs || listed < 100 {
+            return Ok(!theirs);
+        }
+    }
+    Err("too many people from outside to look through".into())
+}
+
+/// The most pages of people from outside an organization looked through.
+const OUTSIDE_PAGES: u32 = 20;
+
+/// How many people `body` lists, and whether `github_id` is one of them.
+fn outsiders(body: &Value, github_id: u64) -> Option<(usize, bool)> {
+    let people = body.as_array()?;
+    let them = |p: &Value| p["id"].as_u64() == Some(github_id);
+    Some((people.len(), people.iter().any(them)))
 }
 
 /// Not the person's to link: whether another team has it, for the page.
@@ -244,10 +293,19 @@ async fn not_theirs(state: &AppState, team: &str, id: u64) -> Linked {
     }
 }
 
+/// Whether a self-hosted install has the installation: its events go there.
+pub(super) async fn on_an_install(state: &AppState, id: u64) -> bool {
+    !super::setup_checks::self_hosted()
+        && super::hybrid::install_for_installation(state, id)
+            .await
+            .is_some()
+}
+
 /// Links installation `id` of `account` to `team`, and lists its
 /// repositories. The caller has GitHub's word that the person (`github_id`)
 /// runs it, and has checked that they may link for the team.
-/// `may_move`: a team with no repository on may leave the one it has.
+/// `may_move`: a team with no repository on may leave the one it has, for the
+/// same account's new one (on a self-hosted install, for any).
 pub async fn link(
     state: &AppState,
     team: &str,
@@ -256,13 +314,53 @@ pub async fn link(
     github_id: u64,
     may_move: bool,
 ) -> Linked {
-    let owner = match super::github_webhook::installation_owner_of(state, id).await {
+    let owner = match super::installation_owner::holder(state, id).await {
         Ok(o) => o,
         Err(e) => {
             warn!(installation_id = id, team_id = %team, error = %e, "The installation's team not read; not linking");
             return Linked::Failed;
         }
     };
+    let elsewhere = owner.as_deref().is_some_and(|o| o != team);
+    if owner.is_none() && on_an_install(state, id).await {
+        warn!(installation_id = id, team_id = %team, "The installation belongs to a self-hosted install; not linking it here");
+        return Linked::OtherTeam;
+    }
+    // What the team has is looked at before anything is changed for it.
+    let (had, again) = match current(state, team).await {
+        Ok(Some((now, _))) if now == id => (None, true),
+        Ok(other) => (other, false),
+        Err(e) => {
+            warn!(installation_id = id, team_id = %team, error = %e, "The team's GitHub installation not read; not linking");
+            return Linked::Failed;
+        }
+    };
+    let mut left = Vec::new();
+    if let Some((had_id, had_account)) = &had {
+        let rows = match repo_rows(state, team).await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(installation_id = id, team_id = %team, error = %e, "The team's repositories not read; not linking");
+                return Linked::Failed;
+            }
+        };
+        let same = had_account.eq_ignore_ascii_case(account);
+        let allowed = may_move && (same || super::setup_checks::self_hosted());
+        if !allowed || rows.iter().any(is_on) {
+            info!(installation_id = id, team_id = %team, has = had_id, "The team already uses another GitHub installation; keeping it");
+            return if elsewhere {
+                Linked::OtherTeam
+            } else {
+                Linked::OtherAccount
+            };
+        }
+        let of = format!("REPO#{had_account}/").to_lowercase();
+        left = rows
+            .iter()
+            .map(|r| text(r, "sk").to_string())
+            .filter(|sk| !same && !had_account.is_empty() && sk.to_lowercase().starts_with(&of))
+            .collect();
+    }
     if let Some(other) = owner.as_deref().filter(|o| *o != team) {
         match give_up_empty_team(state, other, id, github_id).await {
             Ok(true) => {
@@ -283,37 +381,18 @@ pub async fn link(
         warn!(installation_id = id, team_id = %team, "GitHub account already on the Free plan in another team; not linking it here");
         return Linked::PlanTaken;
     }
-    let (had, again) = match current(state, team).await {
-        Ok(Some((now, _))) if now == id => (None, true),
-        Ok(other) => (other, false),
-        Err(e) => {
-            warn!(installation_id = id, team_id = %team, error = %e, "The team's GitHub installation not read; not linking");
+    let was = if again {
+        Some(id)
+    } else {
+        had.as_ref().map(|(i, _)| *i)
+    };
+    if let Err(e) = write_link(state, team, id, account, was).await {
+        // The same press twice: the other one linked it.
+        let there = matches!(current(state, team).await, Ok(Some((now, _))) if now == id);
+        if !there {
+            warn!(installation_id = id, team_id = %team, error = %e, "GitHub installation not linked: the write failed");
             return Linked::Failed;
         }
-    };
-    let mut left = Vec::new();
-    if let Some((had_id, had_account)) = &had {
-        let rows = match repo_rows(state, team).await {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(installation_id = id, team_id = %team, error = %e, "The team's repositories not read; not linking");
-                return Linked::Failed;
-            }
-        };
-        if !may_move || rows.iter().any(is_on) {
-            info!(installation_id = id, team_id = %team, has = had_id, "The team already uses another GitHub installation; keeping it");
-            return Linked::OtherAccount;
-        }
-        let of = format!("REPO#{had_account}/").to_lowercase();
-        left = rows
-            .iter()
-            .map(|r| text(r, "sk").to_string())
-            .filter(|sk| !had_account.is_empty() && sk.to_lowercase().starts_with(&of))
-            .collect();
-    }
-    if let Err(e) = write_link(state, team, id, account, had.is_some(), again).await {
-        warn!(installation_id = id, team_id = %team, error = %e, "GitHub installation not linked: the write failed");
-        return Linked::Failed;
     }
     info!(installation_id = id, org = %account, team_id = %team, "Linked GitHub installation to team");
     // Repositories of the account it left can't be reached any more.
@@ -337,48 +416,44 @@ pub async fn link(
     }
 }
 
+/// Puts the installation on both of the team's records and records the team
+/// as its owner, in one write: it happens whole or not at all, and only while
+/// the team has what it had (`was`) and nobody else claimed the installation.
 async fn write_link(
     state: &AppState,
     team: &str,
     id: u64,
     account: &str,
-    moved: bool,
-    again: bool,
+    was: Option<u64>,
 ) -> Result<(), String> {
     let now = chrono::Utc::now().to_rfc3339();
-    let id = AttributeValue::N(id.to_string());
-    // The worker's copy first: the team's own record, which every page and
-    // event reads, never names an installation the worker doesn't know.
-    // `github_org` there is the team's name: connecting the same account
-    // again keeps the one the team chose.
-    let name = if again {
+    let iid = AttributeValue::N(id.to_string());
+    let owner = super::installation_owner::claim(state, id, team, "linked").await?;
+    // `github_org` on the worker's copy is the team's name: connecting the
+    // same account again keeps the one the team chose.
+    let name = if was == Some(id) {
         "github_org = if_not_exists(github_org, :org)"
     } else {
         "github_org = :org"
     };
-    state
-        .dynamo
-        .update_item()
+    let copy = Update::builder()
         .table_name(&state.config.table_name)
         .key("pk", s(team))
         .key("sk", s("META"))
         .update_expression(format!(
             "SET github_install_id = :iid, {name}, updated_at = :now"
         ))
-        .expression_attribute_values(":iid", id.clone())
+        .expression_attribute_values(":iid", iid.clone())
         .expression_attribute_values(":org", s(account))
         .expression_attribute_values(":now", s(&now))
-        .send()
-        .await
-        .map_err(|e| common::run_fail::error_text(&e))?;
-    let linked_at = if moved {
+        .build()
+        .map_err(|e| e.to_string())?;
+    let linked_at = if was.is_some_and(|w| w != id) {
         "installation_linked_at = :now"
     } else {
         "installation_linked_at = if_not_exists(installation_linked_at, :now)"
     };
-    state
-        .dynamo
-        .update_item()
+    let own = Update::builder()
         .table_name(&state.config.teams_table_name)
         .key("team_id", s(team))
         .key("sk", s("META"))
@@ -386,9 +461,23 @@ async fn write_link(
             "SET #iid = :iid, github_org = :org, updated_at = :now, {linked_at}"
         ))
         .expression_attribute_names("#iid", "github_installation_id")
-        .expression_attribute_values(":iid", id)
+        .expression_attribute_values(":iid", iid)
         .expression_attribute_values(":org", s(account))
-        .expression_attribute_values(":now", s(&now))
+        .expression_attribute_values(":now", s(&now));
+    let own = match was {
+        Some(w) => own
+            .condition_expression("#iid = :was")
+            .expression_attribute_values(":was", AttributeValue::N(w.to_string())),
+        None => own.condition_expression("attribute_not_exists(#iid)"),
+    }
+    .build()
+    .map_err(|e| e.to_string())?;
+    state
+        .dynamo
+        .transact_write_items()
+        .transact_items(TransactWriteItem::builder().put(owner).build())
+        .transact_items(TransactWriteItem::builder().update(copy).build())
+        .transact_items(TransactWriteItem::builder().update(own).build())
         .send()
         .await
         .map(|_| ())
@@ -397,7 +486,7 @@ async fn write_link(
 
 /// Lists the installation's repositories on the team, off until someone turns
 /// them on; one already there stays as it is.
-async fn list_repos(state: &AppState, team: &str, id: u64) -> Option<usize> {
+pub(super) async fn list_repos(state: &AppState, team: &str, id: u64) -> Option<usize> {
     let repos = match super::github_webhook::read_installation_repos(state, id).await {
         Ok(r) => r,
         Err(e) => {
@@ -497,7 +586,8 @@ async fn members(state: &AppState, team: &str) -> Result<Vec<Item>, String> {
 /// Takes the installation off `team` when that team is only this person's own
 /// and was never used: they are its one member, no repository is on and
 /// nothing ever ran. A GitHub sign-in used to start such a team beside the
-/// one the person was connecting. Anything else stays with the team that has
+/// one the person was connecting. A team they made on purpose
+/// (`routes::second_team`) and anything else stays with the team that has
 /// it, and so does a team that can't be read.
 async fn give_up_empty_team(
     state: &AppState,
@@ -505,6 +595,19 @@ async fn give_up_empty_team(
     id: u64,
     github_id: u64,
 ) -> Result<bool, String> {
+    let own = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.teams_table_name)
+        .key("team_id", s(team))
+        .key("sk", s("META"))
+        .consistent_read(true)
+        .send()
+        .await
+        .map_err(|e| common::run_fail::error_text(&e))?;
+    if own.item().is_some_and(super::second_team::made_on_purpose) {
+        return Ok(false);
+    }
     let people = members(state, team).await?;
     let only_them =
         matches!(people.as_slice(), [one] if number(one, "github_id") == Some(github_id));
@@ -524,7 +627,7 @@ async fn give_up_empty_team(
     if !ran.items().is_empty() {
         return Ok(false);
     }
-    let gave_up = super::installation_owner::unlink(state, team, id).await?;
+    let gave_up = super::installation_owner::unlink(state, team, id, false).await?;
     if gave_up && common::billing::gate::enforced_here().await {
         let account = super::plan_gate::installation_account(state, id).await;
         common::billing::gate::forget_account(team, account).await;
@@ -532,21 +635,70 @@ async fn give_up_empty_team(
     Ok(gave_up)
 }
 
-/// The one team a GitHub account runs: owner or admin of exactly one, by the
-/// GitHub id verified on their record.
-pub fn team_run_by(records: &[Item]) -> Option<String> {
-    let teams: BTreeSet<&str> = records
+/// The teams a person is an owner or admin of, from their records.
+fn teams_run(records: &[Item]) -> BTreeSet<&str> {
+    records
         .iter()
         .filter(|i| text(i, "sk").starts_with("USER#"))
         .filter(|i| matches!(text(i, "status"), "" | "active"))
         .filter(|i| super::auth::may_link_for_role(text(i, "role")))
         .map(|i| text(i, "pk"))
         .filter(|t| !t.is_empty())
-        .collect();
+        .collect()
+}
+
+/// The one team a GitHub account runs: owner or admin of exactly one, by the
+/// GitHub id verified on their record.
+pub fn team_run_by(records: &[Item]) -> Option<String> {
+    let teams = teams_run(records);
     match teams.len() {
         1 => teams.first().map(|t| t.to_string()),
         _ => None,
     }
+}
+
+/// The team that had `account` until the app was taken off it, among those
+/// the person runs: installing the app again is that team's. The latest, when
+/// there are several; `None` when none has room for it. With it, the team's
+/// sign-in rule: a team that moved to its own install gets nothing here, and
+/// one with its own identity provider nothing from another team's session.
+pub(super) async fn team_that_had(
+    state: &AppState,
+    records: &[Item],
+    account: &str,
+) -> Result<Option<(String, super::sign_in::Rule)>, String> {
+    let mut last: Option<(String, String)> = None;
+    for team in teams_run(records) {
+        let r = state
+            .dynamo
+            .get_item()
+            .table_name(&state.config.teams_table_name)
+            .key("team_id", s(team))
+            .key("sk", s("META"))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| common::run_fail::error_text(&e))?;
+        let Some(own) = r.item() else { continue };
+        let had = text(own, "installation_released_org");
+        if own.contains_key("github_installation_id")
+            || had.is_empty()
+            || !had.eq_ignore_ascii_case(account)
+        {
+            continue;
+        }
+        let at = text(own, "installation_released_at").to_string();
+        if last.as_ref().is_none_or(|(then, _)| *then < at) {
+            last = Some((at, team.to_string()));
+        }
+    }
+    let Some((_, team)) = last else {
+        return Ok(None);
+    };
+    let rule = super::sign_in::team_rule(state, &team)
+        .await
+        .map_err(|_| "the team's sign-in rule not read".to_string())?;
+    Ok(Some((team, rule)))
 }
 
 /// Whether the event was made by a person giving the app access.
@@ -594,11 +746,17 @@ pub async fn link_for_sender(
     let github_id = payload["sender"]["id"].as_u64()?;
     let records =
         super::auth::query_all(state, "gsi1", "gsi1pk", &format!("GHUSER#{github_id}")).await;
-    let team = team_run_by(&records)?;
+    let account = payload["installation"]["account"]["login"].as_str()?;
+    let team = match team_run_by(&records) {
+        Some(t) => t,
+        None => match team_that_had(state, &records, account).await {
+            Ok(Some((t, rule))) if rule.moved_to.is_none() => t,
+            _ => return None,
+        },
+    };
     // Someone else on the team: which account it uses is theirs to choose in
     // the dashboard, never a side effect of one person's install.
     let alone = matches!(members(state, &team).await, Ok(m) if m.len() == 1);
-    let account = payload["installation"]["account"]["login"].as_str()?;
     match link(state, &team, id, account, github_id, alone).await {
         Linked::Yes { .. } => Some(team),
         _ => None,
@@ -629,6 +787,15 @@ mod tests {
         );
         assert_eq!(admin_page(&page(vec![json!({})])), Some((2, 1, false)));
         assert_eq!(admin_page(&json!({"message": "Not Found"})), None);
+    }
+
+    #[test]
+    fn someone_from_outside_is_found_on_the_list() {
+        let list = json!([{"login": "a", "id": 1}, {"login": "b", "id": 2}]);
+        assert_eq!(outsiders(&list, 2), Some((2, true)));
+        assert_eq!(outsiders(&list, 3), Some((2, false)));
+        assert_eq!(outsiders(&json!([]), 3), Some((0, false)));
+        assert_eq!(outsiders(&json!({"message": "Forbidden"}), 3), None);
     }
 
     #[test]

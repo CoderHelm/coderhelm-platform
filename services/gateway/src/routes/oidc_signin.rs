@@ -3660,6 +3660,8 @@ pub fn team_only(claims: &Claims) -> bool {
 /// factor, linking another sign-in, ending the person's other sessions).
 pub const HELD_REFUSED: &[&str] = &[
     "api::switch_team",
+    "second_team::show",
+    "second_team::create",
     "users::change_password",
     "users::mfa_setup",
     "users::mfa_verify_setup",

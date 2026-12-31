@@ -3853,7 +3853,8 @@ async fn handle_installation(
             for team_id in &team_ids {
                 // Only while the team still has this one: it may have moved to
                 // another account since.
-                match super::installation_owner::unlink(state, team_id, installation_id).await {
+                match super::installation_owner::unlink(state, team_id, installation_id, true).await
+                {
                     Ok(true) => info!(team_id, "GitHub installation unlinked from team"),
                     Ok(false) => info!(team_id, "The team has another GitHub installation; kept"),
                     Err(e) => {

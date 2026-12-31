@@ -241,7 +241,7 @@ pub async fn release_stale_link(
 
 /// Verify an installation exists and belongs to our GitHub App.
 /// Returns (org_login, account_id).
-async fn verify_installation(
+pub(super) async fn verify_installation(
     state: &AppState,
     installation_id: u64,
 ) -> Result<(String, u64), StatusCode> {

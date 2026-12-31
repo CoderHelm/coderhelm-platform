@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 
-use aws_sdk_dynamodb::types::AttributeValue;
+use aws_sdk_dynamodb::types::{AttributeValue, Put};
 use tracing::{info, warn};
 
 use crate::AppState;
@@ -60,9 +60,80 @@ pub fn stale_teams(team_ids: &[String], owner: Option<&str>) -> Vec<String> {
     out
 }
 
+/// The team that has the installation, for anyone about to link it: the one
+/// its records name, or the recorded owner while that team still carries it
+/// (the index can lag a link just made; the record doesn't).
+pub async fn holder(state: &AppState, installation_id: u64) -> Result<Option<String>, String> {
+    if let Some(t) = super::github_webhook::installation_owner_of(state, installation_id).await? {
+        return Ok(Some(t));
+    }
+    let Some(t) = read_recorded(state, installation_id).await? else {
+        return Ok(None);
+    };
+    Ok(carries(state, &t, installation_id).await?.then_some(t))
+}
+
+/// Whether `team` has the installation, from its own record as it is now.
+async fn carries(state: &AppState, team: &str, installation_id: u64) -> Result<bool, String> {
+    Ok(super::installation_link::current(state, team)
+        .await?
+        .is_some_and(|(id, _)| id == installation_id))
+}
+
+/// The write that makes `team_id` the owner of an installation no team has
+/// ([`holder`]). It holds only while the record is as it was read here, so of
+/// two teams linking it at once one is refused. A team that got it since
+/// [`holder`] was asked keeps it.
+pub async fn claim(
+    state: &AppState,
+    installation_id: u64,
+    team_id: &str,
+    rule: &str,
+) -> Result<Put, String> {
+    let put = Put::builder()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", s(&pk(installation_id)))
+        .item("sk", s(SK))
+        .item("team_id", s(team_id))
+        .item("rule", s(rule))
+        .item("decided_at", s(&chrono::Utc::now().to_rfc3339()));
+    let recorded = read_record(state, installation_id).await?;
+    if let Some((old, _)) = recorded.as_ref().filter(|(o, _)| o != team_id) {
+        if carries(state, old, installation_id).await? {
+            return Err("another team has the installation".into());
+        }
+    }
+    // When it was decided counts too: the same team may claim it again
+    // between this read and the write.
+    match recorded {
+        Some((old, Some(at))) => put
+            .condition_expression("team_id = :old AND decided_at = :at")
+            .expression_attribute_values(":old", s(&old))
+            .expression_attribute_values(":at", s(&at)),
+        Some((old, None)) => put
+            .condition_expression("team_id = :old AND attribute_not_exists(decided_at)")
+            .expression_attribute_values(":old", s(&old)),
+        None => put.condition_expression("attribute_not_exists(pk)"),
+    }
+    .build()
+    .map_err(|e| e.to_string())
+}
+
 /// The recorded owner, if any. A failed read is none (the rule decides).
 pub async fn recorded(state: &AppState, installation_id: u64) -> Option<String> {
-    state
+    read_recorded(state, installation_id).await.ok().flatten()
+}
+
+async fn read_recorded(state: &AppState, installation_id: u64) -> Result<Option<String>, String> {
+    Ok(read_record(state, installation_id).await?.map(|(t, _)| t))
+}
+
+/// The recorded owner and when it was decided.
+async fn read_record(
+    state: &AppState,
+    installation_id: u64,
+) -> Result<Option<(String, Option<String>)>, String> {
+    let r = state
         .dynamo
         .get_item()
         .table_name(&state.config.settings_table_name)
@@ -71,11 +142,9 @@ pub async fn recorded(state: &AppState, installation_id: u64) -> Option<String> 
         .consistent_read(true)
         .send()
         .await
-        .ok()?
-        .item()
-        .and_then(|i| i.get("team_id"))
-        .and_then(|v| v.as_s().ok())
-        .cloned()
+        .map_err(|e| common::run_fail::error_text(&e))?;
+    let field = |k: &str| r.item()?.get(k)?.as_s().ok().cloned();
+    Ok(field("team_id").map(|t| (t, field("decided_at"))))
 }
 
 /// Records `team_id` as the owner unless one is recorded that still carries
@@ -136,7 +205,7 @@ pub async fn release_stale(
     if owner.as_deref() == Some(team_id) || owner.is_none() {
         return Ok(false);
     }
-    unlink(state, team_id, installation_id).await
+    unlink(state, team_id, installation_id, false).await
 }
 
 /// An installation has one team: releases every link but `owner`'s. `owner`
@@ -154,7 +223,7 @@ pub(super) async fn release_others(
         return;
     }
     for team in stale_teams(team_ids, Some(owner)) {
-        match unlink(state, &team, installation_id).await {
+        match unlink(state, &team, installation_id, false).await {
             Ok(true) => {
                 info!(installation_id, team_id = %team, owner, "Released a stale installation link")
             }
@@ -167,11 +236,13 @@ pub(super) async fn release_others(
 }
 
 /// Takes `installation_id` off `team_id` (both tables), only while the team
-/// still carries it. The caller decides that it may.
+/// still carries it. The caller decides that it may. `uninstalled`: GitHub said
+/// the app is off the account, which stays the team's to come back to.
 pub(super) async fn unlink(
     state: &AppState,
     team_id: &str,
     installation_id: u64,
+    uninstalled: bool,
 ) -> Result<bool, String> {
     let now = chrono::Utc::now().to_rfc3339();
     // The worker's copy first: while it stays, so does the team's own link,
@@ -194,22 +265,33 @@ pub(super) async fn unlink(
         }
         _ => {}
     }
+    // An uninstall only: a team that let another team have the account isn't
+    // where the account goes back to.
+    let left = if uninstalled {
+        "SET updated_at = :t, installation_released_at = :t, installation_released = :iid, \
+         installation_released_org = if_not_exists(github_org, :none) \
+         REMOVE github_installation_id, github_org, installation_linked_at"
+    } else {
+        "SET updated_at = :t, installation_released_at = :t, installation_released = :iid \
+         REMOVE github_installation_id, github_org, installation_linked_at, \
+         installation_released_org"
+    };
     let own = state
         .dynamo
         .update_item()
         .table_name(&state.config.teams_table_name)
         .key("team_id", s(team_id))
         .key("sk", s("META"))
-        .update_expression(
-            "REMOVE github_installation_id, github_org, installation_linked_at \
-             SET updated_at = :t, installation_released_at = :t, installation_released = :iid",
-        )
+        .update_expression(left)
         .condition_expression("github_installation_id = :iid")
         .expression_attribute_values(":iid", AttributeValue::N(installation_id.to_string()))
-        .expression_attribute_values(":t", s(&now))
-        .send()
-        .await;
-    match own {
+        .expression_attribute_values(":t", s(&now));
+    let own = if uninstalled {
+        own.expression_attribute_values(":none", s(""))
+    } else {
+        own
+    };
+    match own.send().await {
         Ok(_) => Ok(true),
         Err(e) if common::run_fail::is_condition_failed(&e) => Ok(false),
         Err(e) => Err(common::run_fail::error_text(&e)),

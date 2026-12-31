@@ -106,6 +106,10 @@ pub struct Intent {
     /// Only ever a choice among those GitHub lists for the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installation: Option<u64>,
+    /// A `team_link` trip for an account other than the team's own
+    /// (`routes::second_team`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub another: bool,
     pub exp: i64,
 }
 
@@ -153,6 +157,7 @@ pub fn start(
         return_to,
         session: None,
         installation: None,
+        another: false,
         exp: now + TTL_SECS,
     })
 }
