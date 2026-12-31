@@ -7361,15 +7361,16 @@ false,
                 let Some(cov) = does.await else {
                     continue;
                 };
-                let as_done =
-                    |l: &str| plan_coverage::checked_tasks_md(&plan_whole::unticked(l), &cov);
-                rt.tasks = as_done(&rt.tasks);
+                rt.tasks = plan_whole::ticked_as(&rt.tasks, &cov);
                 part.done = common::plan_repos::count_tasks(&rt.tasks).0;
                 plan_result.tasks = plan_whole::with_since(&plan_result.tasks, &full, &rt.tasks);
                 let mut of_repo = msg.clone();
                 of_repo.repo_owner = rt.owner.clone();
                 of_repo.repo_name = rt.name.clone();
-                plan_whole::rewrite_part(state, &of_repo, run_id, as_done).await;
+                plan_whole::rewrite_part(state, &of_repo, run_id, |l| {
+                    plan_whole::ticked_as(l, &cov)
+                })
+                .await;
             }
 
             // Known before any repository is coded: a step that is cut short

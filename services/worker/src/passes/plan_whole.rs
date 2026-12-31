@@ -17,6 +17,7 @@ use common::plan_repos::PlanRepos;
 use tracing::{info, warn};
 
 use super::implement::tick_files;
+use super::plan_coverage::Coverage;
 use crate::models::TicketMessage;
 use crate::WorkerState;
 
@@ -121,6 +122,12 @@ pub(crate) async fn rewrite_part(
 /// `text` with every task open.
 pub(crate) fn unticked(text: &str) -> String {
     text.replace("- [x]", "- [ ]").replace("- [X]", "- [ ]")
+}
+
+/// `text` with exactly the tasks done that `cov` found done, whatever was
+/// ticked before.
+pub(crate) fn ticked_as(text: &str, cov: &Coverage) -> String {
+    super::plan_coverage::checked_tasks_md(&unticked(text), cov)
 }
 
 /// Whether the list has a part per repository.
