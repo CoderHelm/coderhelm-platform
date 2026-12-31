@@ -887,8 +887,15 @@ fn looks_github_did_not_answer_count_for_nothing() {
         for _ in 0..3 {
             let commits = refused(format!("/commits?sha={wip}&per_page=100"));
             r.git.lock().unwrap().refuses_once = commits;
-            r.time_passes();
-            r.resume(r.look()).await;
+            // The first look only writes down that the checks failed; the
+            // next one asks what is left.
+            for _ in 0..3 {
+                r.time_passes();
+                r.resume(r.look()).await;
+                if r.git.lock().unwrap().refuses_once.is_none() {
+                    break;
+                }
+            }
             let left = r.git.lock().unwrap().refuses_once;
             assert!(left.is_none(), "nothing read it\n{}", r.story());
             assert_eq!(counts(&r), before, "{}", r.story());
