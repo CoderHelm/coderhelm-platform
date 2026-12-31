@@ -235,14 +235,23 @@ pub async fn merge_hold(
         pr["head"]["ref"].as_str().unwrap_or(""),
     );
     // Its title and branch may not name the ticket: its run does.
-    for rule in all.iter().filter(|r| deploys(r)) {
-        let ticket = &rule.subject_key;
-        if !keys.contains(ticket)
-            && ticket_opened(state, team_id, ticket, &repo, msg.pr_number)
-                .await
-                .map_err(unread)?
+    let ruled: std::collections::BTreeSet<&String> = all
+        .iter()
+        .filter(|r| deploys(r))
+        .map(|r| &r.subject_key)
+        .filter(|k| !keys.contains(k))
+        .collect();
+    for key in ruled {
+        // A run keeps a GitHub issue by its number alone.
+        let ticket = match common::voyage::parse_github_key(key) {
+            Some((of, n)) if of.eq_ignore_ascii_case(&repo) => format!("GH-{n}"),
+            _ => key.clone(),
+        };
+        if ticket_opened(state, team_id, &ticket, &repo, msg.pr_number)
+            .await
+            .map_err(unread)?
         {
-            keys.push(ticket.clone());
+            keys.push(key.clone());
         }
     }
     let f = facts(state);
