@@ -1517,6 +1517,39 @@ pub async fn take_live(
     .unwrap_or_default()
 }
 
+/// Messages `ids`, which the cloud took and no agent read, wait again: the
+/// work that took them ended before a turn came after them.
+pub async fn give_back(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    run: &str,
+    ids: &[String],
+) {
+    let kept = modify(dynamo, table, team, run, |list| {
+        let mut any = false;
+        for m in list.iter_mut().filter(|m| {
+            ids.contains(&m.id)
+                && m.route == Route::Live.as_str()
+                && m.picked_by == CLOUD
+                && m.done_at.is_empty()
+                && !m.was_read()
+        }) {
+            m.picked_at.clear();
+            m.picked_by.clear();
+            any = true;
+        }
+        Ok(if any {
+            Changed::Write(())
+        } else {
+            Changed::Keep(())
+        })
+    });
+    if kept.await.is_err() {
+        tracing::warn!(run, "messages nobody read weren't given back to the run");
+    }
+}
+
 /// Keeps `words` on the run, those it doesn't have yet, and answers with all
 /// of its messages that still count: open ([`Message::open`]), or not in the
 /// plan ([`Message::beside_the_plan`]).
@@ -1805,7 +1838,12 @@ pub trait Inbox: Send + Sync {
     /// The agent answered or worked on with `ids`, first with these words
     /// (none when it only worked).
     async fn reply(&self, run: &str, ids: &[String], text: &str);
+    /// No agent read `ids`, and no loop is left to: they wait again.
+    async fn give_back(&self, run: &str, ids: &[String]);
 }
+
+/// Who took a message, when a cloud run's tool loop did.
+const CLOUD: &str = "cloud";
 
 /// The run record as the inbox (the worker's).
 pub struct RunInbox {
@@ -1817,10 +1855,13 @@ pub struct RunInbox {
 #[async_trait::async_trait]
 impl Inbox for RunInbox {
     async fn take(&self, run: &str) -> Vec<Message> {
-        take_live(&self.dynamo, &self.table, &self.team, run, "cloud").await
+        take_live(&self.dynamo, &self.table, &self.team, run, CLOUD).await
     }
     async fn reply(&self, run: &str, ids: &[String], text: &str) {
         mark_read(&self.dynamo, &self.table, &self.team, run, ids, text).await;
+    }
+    async fn give_back(&self, run: &str, ids: &[String]) {
+        give_back(&self.dynamo, &self.table, &self.team, run, ids).await;
     }
 }
 
@@ -1856,9 +1897,21 @@ tokio::task_local! {
     static WATCH: Arc<Watch>;
 }
 
-/// Runs `fut` with its tool loops reading messages from `watch`.
+/// Runs `fut` with its tool loops reading messages from `watch`. Those its
+/// last loop was given and never read wait on their run again.
 pub async fn with_watch<F: std::future::Future>(watch: Arc<Watch>, fut: F) -> F::Output {
-    WATCH.scope(watch, fut).await
+    let out = WATCH.scope(watch.clone(), fut).await;
+    let mut left: Vec<(String, Vec<String>)> = Vec::new();
+    for (run, m) in std::mem::take(&mut *locked(&watch.back)) {
+        match left.iter_mut().find(|(of, _)| *of == run) {
+            Some((_, ids)) => ids.push(m.id),
+            None => left.push((run, vec![m.id])),
+        }
+    }
+    for (run, ids) in left {
+        watch.inbox.give_back(&run, &ids).await;
+    }
+    out
 }
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2321,6 +2374,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((run.into(), ids.to_vec(), text.into()));
+        }
+        async fn give_back(&self, _run: &str, ids: &[String]) {
+            panic!("given back though a loop read it: {ids:?}");
         }
     }
 

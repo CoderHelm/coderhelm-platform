@@ -422,8 +422,16 @@ pub async fn say_once(
     // its agent took it: that is what sending it again is for.
     let kept = before(&item);
     if let Some(m) = &kept {
+        let works = matches!(to, Ok(Route::Live));
+        // Its own round may be starting, or the run works on something else.
+        if m.unstarted() && works {
+            return Err(refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The run has your message. Whether it works on it isn't known yet: send it again in a moment.",
+            ));
+        }
         let begun = !m.unstarted() && (continued(&item) || !m.waiting());
-        if begun || matches!(to, Ok(Route::Live)) {
+        if begun || works {
             return Ok(had(run_id, m.clone()));
         }
     }
@@ -685,8 +693,9 @@ async fn fix_round(
 }
 
 /// The run is `item` again, as it was before a round marked it running at
-/// `at`: nothing works on it. Only while that mark is the last change to it.
-async fn put_back(state: &AppState, team: &str, run_id: &str, item: &Item, at: &str) {
+/// `at`: nothing works on it. Only while that mark is the last change to it,
+/// and nobody took the run over.
+pub(super) async fn put_back(state: &AppState, team: &str, run_id: &str, item: &Item, at: &str) {
     let was = s(item, "status");
     let (mut set, mut gone) = ("SET #s = :s, status_run_id = :sri".to_string(), Vec::new());
     let mut q = state
@@ -695,7 +704,11 @@ async fn put_back(state: &AppState, team: &str, run_id: &str, item: &Item, at: &
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr(team))
         .key("run_id", attr(run_id))
-        .condition_expression("#s = :running AND updated_at = :at")
+        .condition_expression(format!(
+            "#s = :running AND updated_at = :at AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", attr(common::local_runs::store::TAKEN))
         .expression_attribute_names("#s", "status")
         .expression_attribute_values(":s", attr(&was))
         .expression_attribute_values(":sri", common::run_ending::restored_sri(&was, run_id))
