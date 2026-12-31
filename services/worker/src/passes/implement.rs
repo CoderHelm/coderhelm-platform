@@ -1083,6 +1083,8 @@ pub async fn run(
             check_budget: std::sync::atomic::AtomicUsize::new(0),
             command_budget: std::sync::atomic::AtomicUsize::new(0),
             unchecked: std::sync::atomic::AtomicBool::new(false),
+            inherited: std::sync::atomic::AtomicBool::new(false),
+            nothing_to_run: std::sync::atomic::AtomicBool::new(false),
             narrowed: std::sync::atomic::AtomicBool::new(false),
             time_told: std::sync::atomic::AtomicBool::new(false),
             locks_written_at: std::sync::Mutex::new(None),
@@ -1132,12 +1134,16 @@ pub async fn run(
     // to make its fix again. A read that failed says nothing: the step goes
     // on, and what the round changes is read again after it.
     let mut lost = "";
-    if let Some(held) = ci_fix.as_mut().filter(|h| h.has_fix()) {
-        let from = common::run_round::pr_branch_of(branch).unwrap_or(branch);
-        let changes = github
+    let from = common::run_round::pr_branch_of(branch).filter(|_| round_for.is_ci_fix());
+    let nothing_on_it = match from {
+        Some(from) => github
             .get_diff(&msg.repo_owner, &msg.repo_name, from, branch)
-            .await;
-        if changes.is_ok_and(|c| c["files"].as_array().is_some_and(Vec::is_empty)) {
+            .await
+            .is_ok_and(|c| c["files"].as_array().is_some_and(Vec::is_empty)),
+        None => true,
+    };
+    if let Some(held) = ci_fix.as_mut().filter(|h| h.has_fix()) {
+        if nothing_on_it {
             warn!(
                 run_id,
                 "The held fix's branch has nothing on it; it is made again"
@@ -1154,6 +1160,17 @@ pub async fn run(
             if held.is_on(&head, &crate::clients::sandbox::source_key(rid, &head)) {
                 super::held_fix::save(state, &msg.team_id, rid, held).await;
             }
+        }
+    }
+    // Work an earlier step left without a result for this code: that step
+    // broke, or its result went with it. Nothing may be pushed on that.
+    if !nothing_on_it {
+        let head = github
+            .get_ref(&msg.repo_owner, &msg.repo_name, branch)
+            .await
+            .unwrap_or_default();
+        if !ci_fix.as_ref().is_some_and(|h| h.is_red_at(&head)) {
+            executor.write_executor.begins_on_work();
         }
     }
     if let Some(held) = &ci_fix {
@@ -2602,6 +2619,12 @@ struct WriteToolExecutor<'a> {
     /// The branch changed since the last checks that ran: the checks are
     /// owed (run by the settle stage when this pass ends without them).
     unchecked: std::sync::atomic::AtomicBool,
+    /// The step began on work that no check result is known for
+    /// ([`WriteToolExecutor::begins_on_work`]).
+    inherited: std::sync::atomic::AtomicBool,
+    /// The last plan of the checks was read whole and has nothing that may
+    /// run: no check is owed for the branch as it is.
+    nothing_to_run: std::sync::atomic::AtomicBool,
     /// The last checks that ran covered fewer files than the branch changes
     /// (quick checks): the full set runs before the step ends.
     narrowed: std::sync::atomic::AtomicBool,
@@ -3635,10 +3658,43 @@ impl<'a> WriteToolExecutor<'a> {
     /// same way (`checks_owed`). No check the pull request needs is skipped.
     pub(crate) async fn full_checks_at_end(&self) {
         use std::sync::atomic::Ordering;
-        if !self.narrowed.load(Ordering::SeqCst) || self.unchecked.load(Ordering::SeqCst) {
+        if self.unchecked.load(Ordering::SeqCst) {
+            let wrote = !self.files_modified.lock().unwrap().is_empty();
+            if self.inherited.load(Ordering::SeqCst) && !wrote {
+                self.check_what_was_left().await;
+            }
+            return;
+        }
+        if !self.narrowed.load(Ordering::SeqCst) {
             return;
         }
         let _ = self.run_checks_impl(CheckScope::Branch).await;
+    }
+
+    /// The step begins on a branch with work that no check result is known
+    /// for: its checks are owed, as after an edit of its own.
+    fn begins_on_work(&self) {
+        use std::sync::atomic::Ordering;
+        self.unchecked.store(true, Ordering::SeqCst);
+        self.inherited.store(true, Ordering::SeqCst);
+    }
+
+    /// The step changed nothing on the work it began on, and ran no check on
+    /// it: they run now. Without a result they stay owed, except when the
+    /// sandbox gives none or nothing may run, which the push gate says.
+    async fn check_what_was_left(&self) {
+        use std::sync::atomic::Ordering;
+        let asked = {
+            let r = self.sandbox_record.lock().unwrap();
+            !r.ran.is_empty() || r.failure.is_some() || r.refused_for_time
+        };
+        if !asked {
+            let _ = self.run_checks_impl(CheckScope::Branch).await;
+        }
+        let no_result = self.sandbox_record.lock().unwrap().failure.is_some();
+        if no_result || self.nothing_to_run.load(Ordering::SeqCst) {
+            self.unchecked.store(false, Ordering::SeqCst);
+        }
     }
 
     fn owe(&self, command: &str) {
@@ -4128,13 +4184,15 @@ impl<'a> WriteToolExecutor<'a> {
             .iter()
             .cloned()
             .collect();
-        let branch = self
+        let listed = self
             .github
             .compare_changed_files(&self.owner, &self.repo, &self.base_branch, &self.branch)
-            .await
-            .unwrap_or_default();
+            .await;
+        // Whether what GitHub said is enough to say there is nothing to run.
+        let mut read = listed.is_ok();
+        let branch = listed.unwrap_or_default();
         let (changed, narrowed) = checks_scope(scope, &this_step, &branch);
-        let mut plan = super::check_plan::read(
+        let plan = super::check_plan::read(
             self.github,
             &self.owner,
             &self.repo,
@@ -4142,8 +4200,9 @@ impl<'a> WriteToolExecutor<'a> {
             &changed,
             false,
         )
-        .await
-        .unwrap_or_default();
+        .await;
+        read &= plan.is_some();
+        let mut plan = plan.unwrap_or_default();
         // The owning packages' own scripts run the touched tests and, when
         // code changed, their unit suite (`push_checks::merge_steps`).
         let package = super::push_checks::package_steps(
@@ -4166,6 +4225,11 @@ impl<'a> WriteToolExecutor<'a> {
         // What a browser suite covers is CI's, whatever else runs here.
         let browser = package.browser.clone();
         let steps = super::push_checks::merge_steps(check_steps(&plan, &ci_steps), package.steps);
+        let set = |none: bool| {
+            self.nothing_to_run
+                .store(none, std::sync::atomic::Ordering::SeqCst);
+        };
+        set(steps.is_empty() && read);
         if steps.is_empty() {
             note(LogOutcome::soft_fail(
                 "not run: nothing the branch changes is in a package to check",
@@ -4181,6 +4245,7 @@ impl<'a> WriteToolExecutor<'a> {
             Err(stop) => return Err(stop),
         };
         if steps.is_empty() {
+            set(true);
             note(LogOutcome::refused(
                 "not run: the agent permissions allow no check command",
             ));

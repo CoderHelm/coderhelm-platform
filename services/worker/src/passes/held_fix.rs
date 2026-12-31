@@ -372,6 +372,12 @@ impl HeldFix {
             .filter(|w| none && !head.is_empty() && w.head == head)
     }
 
+    /// The code at `head` is held on a red that is on record: a step that
+    /// begins there needs no other result before it ([`HeldFix::stands`]).
+    pub fn is_red_at(&self, head: &str) -> bool {
+        !head.is_empty() && self.red_on.as_ref().is_some_and(|w| w.head == head)
+    }
+
     /// The red checks of the code at `head` haven't run once more.
     pub fn again_left(&self, head: &str) -> bool {
         self.again_head != head

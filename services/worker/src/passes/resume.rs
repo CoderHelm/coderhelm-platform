@@ -4606,9 +4606,8 @@ pub async fn run(
                 if clean {
                     super::round::drop_wip(&round_pr, &ci_round.wip_branch).await;
                 }
-                let saved = !clean
-                    && !unopened
-                    && super::round::has_work(&round_pr, &ci_round.wip_branch).await;
+                // A branch that only couldn't be opened may hold work too.
+                let saved = !clean && super::round::has_work(&round_pr, &ci_round.wip_branch).await;
                 match next {
                     super::round::AfterFault::RetryClean => {
                         attempt += 1;
@@ -6899,6 +6898,24 @@ async fn round_fault(
         "Fix round met a fault"
     );
     if plan.next == super::round::AfterFault::Supervisor {
+        // A step that broke on a held fix takes nothing from it: the round
+        // ends as held, with what held it, and Retry goes on from the fix.
+        if round.kind == run_round::Kind::CiFix && !plan.clean {
+            let held = super::held_fix::load(state, &msg.team_id, &msg.run_id).await;
+            let here = held.repo == format!("{}/{}", pr.owner, pr.repo);
+            if here
+                && held.has_fix()
+                && !held.why.is_empty()
+                && super::round::has_work(gh, &round.wip_branch).await
+            {
+                super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                super::round::hold(state, &msg.team_id, &msg.run_id, &round, &held.why).await;
+                return Ok(RoundEnd::Held {
+                    why: held.why,
+                    wip: round.wip_branch.clone(),
+                });
+            }
+        }
         super::round::finish_incomplete(
             state,
             &msg.team_id,

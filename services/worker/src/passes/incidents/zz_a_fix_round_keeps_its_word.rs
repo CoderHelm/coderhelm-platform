@@ -252,6 +252,95 @@ fn a_red_in_the_last_step_gets_a_step_that_sees_it() {
     });
 }
 
+/// A step wrote its fix, saw its checks fail and broke before anything was
+/// kept of that. The next one says it is done and runs nothing: the fix is
+/// checked by code, never pushed as one no sandbox could check. So on every
+/// way the next step comes: the next attempt, the run's next look, and the
+/// next step of a parked round.
+#[test]
+fn work_without_a_result_is_never_pushed_unchecked() {
+    for way in ["attempt", "look", "parked"] {
+        deep(move || async move {
+            let red = Arc::new(AtomicBool::new(true));
+            let mut r = shop_with(way == "parked", red).await;
+            let breaks = Arc::new(AtomicBool::new(true));
+            let broken = breaks.clone();
+            *r.coder.lock().unwrap() = Some(Box::new(move |req| {
+                if !broken.load(Ordering::SeqCst) {
+                    return streamed("The cart lists its lines by name.");
+                }
+                if !req["messages"].to_string().contains("tool_result") {
+                    return writes_the_fix();
+                }
+                if way == "attempt" {
+                    broken.store(false, Ordering::SeqCst);
+                }
+                streamed("Done.").replace("end_turn", "refusal")
+            }));
+            if way == "look" {
+                uses_its_attempts(&mut r).await;
+            }
+            if way == "parked" {
+                parks(&r, 2, "Fix the failing test.", &HeldFix::default());
+            }
+            if way != "attempt" {
+                breaks.store(false, Ordering::SeqCst);
+            }
+            looks(&mut r).await;
+            r.go_on(4).await;
+            assert!(!before_the_push(&r).1, "{way}: pushed\n{}", r.story());
+            not_on_the_pull_request(&r);
+            assert!(!r.aws.store.builds().is_empty(), "{way}: nothing ran");
+            let wip = run_round::wip_branch(BRANCH);
+            let on = r.git.lock().unwrap().read(&wip, CART);
+            assert_eq!(on.as_deref(), Some(FIX), "{way}: {}", r.story());
+        });
+    }
+}
+
+/// The same with checks that pass: they are all it waited for.
+#[test]
+fn work_without_a_result_lands_once_its_checks_pass() {
+    deep(|| async {
+        let mut r = shop_with(true, Arc::new(AtomicBool::new(false))).await;
+        *r.coder.lock().unwrap() = Some(Box::new(|_| streamed("It is done.")));
+        parks(&r, 2, "Fix the failing test.", &HeldFix::default());
+        looks(&mut r).await;
+        assert!(!r.aws.store.builds().is_empty(), "its checks never ran");
+        let on = r.git.lock().unwrap().read(BRANCH, CART);
+        assert_eq!(on.as_deref(), Some(FIX), "{}", r.story());
+    });
+}
+
+/// The round's last look breaks: the fix is held as before it, for what held
+/// it, and no landing is blamed.
+#[test]
+fn a_last_look_that_breaks_ends_as_held() {
+    deep(|| async {
+        let r = shop_with(true, Arc::new(AtomicBool::new(true))).await;
+        *r.coder.lock().unwrap() = Some(Box::new(|_| {
+            streamed("Done.").replace("end_turn", "refusal")
+        }));
+        let mut held = red_on(wip_head(&r));
+        assert!(held.last_look());
+        parks(
+            &r,
+            2 * run_round::CI_FIX_MAX_STEPS + 1,
+            "Fix the failing test.",
+            &held,
+        );
+        r.time_passes();
+        r.resume(r.look()).await;
+        assert_eq!(starts(&r), 1, "{}", r.story());
+        not_on_the_pull_request(&r);
+        let (row, _) = ended_held(&r);
+        assert_ne!(row["status"], "completed", "{}", r.story());
+        let said = row[run_round::INCOMPLETE_FIELD].to_string();
+        assert!(said.contains("`npm test` failed on it"), "{said}");
+        assert!(!said.contains("couldn't land"), "{said}");
+    });
+}
+
 /// One look past the round's steps, and none for what held it twice.
 #[test]
 fn the_last_look_is_one() {
