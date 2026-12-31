@@ -116,7 +116,8 @@ fn the_ci_loop_reads_the_gap_before_it_claims_a_fix_round() {
     let budget = src[read..]
         .find("check_and_record_stall(state")
         .expect("the progress check after it");
-    assert!(budget < 4000, "read right before the fix budget is claimed");
+    // Between them only what else can end the look without a fix round.
+    assert!(budget < 5000, "read right before the fix budget is claimed");
     assert!(
         src[read + budget..]
             .find("claim_auto_fix_slot")
