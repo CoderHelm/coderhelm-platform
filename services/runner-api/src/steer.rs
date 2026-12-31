@@ -296,6 +296,9 @@ pub struct RunRow {
     /// next one. 0 when it has none there, or an older server doesn't say.
     #[serde(default, skip_serializing_if = "is_none_there")]
     pub place: u32,
+    /// What it does now, when `?now=1` asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<Box<crate::run_now::RunNow>>,
 }
 
 fn is_zero(n: &u64) -> bool {

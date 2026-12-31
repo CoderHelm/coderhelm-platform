@@ -927,6 +927,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "now",
+            "in": "query",
+            "description": "`1`: with what each run does now. A program asks this, so it never counts as the person being there.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -936,6 +945,47 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RunRows"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/now": {
+      "get": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`GET /api/runner/runs/{run_id}/now`: one run in full, for a program that\nfollows it. It only reads, and never counts as the person being there.",
+        "operationId": "now",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -5300,6 +5350,32 @@
           },
           "expires_at": {
             "type": "string"
+          }
+        }
+      },
+      "ContextUse": {
+        "type": "object",
+        "description": "Tokens the agent that works now holds in its context.",
+        "required": [
+          "used"
+        ],
+        "properties": {
+          "used": {
+            "type": "integer",
+            "format": "int64",
+            "description": "In use now.",
+            "example": 84200,
+            "minimum": 0
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most it can hold. Left out when it isn't known.",
+            "example": 1000000,
+            "minimum": 0
           }
         }
       },
@@ -10484,6 +10560,51 @@
           }
         }
       },
+      "PullChecks": {
+        "type": "object",
+        "description": "How many of a pull request's checks are in each state.",
+        "required": [
+          "passed",
+          "failed",
+          "running",
+          "queued",
+          "waiting",
+          "skipped"
+        ],
+        "properties": {
+          "passed": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "running": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "queued": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Held for an approval in GitHub.",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "PullChoice": {
         "type": "string",
         "description": "Where images may come from for a person's runs.",
@@ -11697,6 +11818,104 @@
           }
         }
       },
+      "RunNow": {
+        "type": "object",
+        "description": "What a run does now. A field that isn't known is left out.",
+        "required": [
+          "working",
+          "needs_you",
+          "can"
+        ],
+        "properties": {
+          "working": {
+            "type": "boolean",
+            "description": "Whether something works on it at this moment. False while it waits\nfor a person, its checks, a machine or its turn.",
+            "example": true
+          },
+          "needs_you": {
+            "type": "boolean",
+            "description": "Whether it waits for a person of the team.",
+            "example": false
+          },
+          "now": {
+            "type": "string",
+            "description": "What it does, waits for or came to, in one sentence.",
+            "example": "Editing src/address/postcode.ts"
+          },
+          "now_since": {
+            "type": "string",
+            "description": "Since when `now` is so (RFC 3339).",
+            "example": "2026-12-18T15:04:09Z"
+          },
+          "last_sign_of_life": {
+            "type": "string",
+            "description": "When it was last heard of (RFC 3339).",
+            "example": "2026-12-18T15:04:21Z"
+          },
+          "started_at": {
+            "type": "string",
+            "description": "When the run started (RFC 3339).",
+            "example": "2026-12-18T14:41:02Z"
+          },
+          "phase_since": {
+            "type": "string",
+            "description": "When the step it is in started (RFC 3339).",
+            "example": "2026-12-18T14:52:40Z"
+          },
+          "model": {
+            "type": "string",
+            "description": "The model that works on it now, by its name.",
+            "example": "Opus 5.6"
+          },
+          "effort": {
+            "type": "string",
+            "description": "How hard that model thinks: `low`, `medium`, `high`...",
+            "example": "high"
+          },
+          "context": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContextUse",
+                "description": "The context of the agent that works on it now."
+              }
+            ]
+          },
+          "tasks_done": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many tasks of its plan are done.",
+            "example": 3,
+            "minimum": 0
+          },
+          "tasks_total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many tasks its plan has.",
+            "example": 7,
+            "minimum": 0
+          },
+          "can": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the person who asks may do with it now: `say`, `answer`,\n`retry`, `cancel`. What isn't here would be refused.",
+            "example": [
+              "say",
+              "cancel"
+            ]
+          }
+        }
+      },
       "RunOn": {
         "type": "object",
         "description": "`GET /api/local-runs/run-on`: the \"Run on\" choice on an action that\nstarts work of one kind (a security Fix, a log finding's fix, a test's\nfix): where the team's row sends it, and the places this person may\npick instead.",
@@ -11782,6 +12001,51 @@
           "can_allow": {
             "type": "boolean",
             "description": "The caller's own machine, held back only because they haven't\nallowed this kind there: they can allow it from the menu (the same\nsettings Your machine saves) and then pick it."
+          }
+        }
+      },
+      "RunPull": {
+        "type": "object",
+        "description": "A pull request of a run.",
+        "required": [
+          "url",
+          "number",
+          "repo",
+          "state"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`open`, `draft`, `merged` or `closed`."
+          },
+          "checks": {
+            "type": "string",
+            "description": "`passed`, `failed` or `running`. Left out when it isn't known."
+          },
+          "check_counts": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PullChecks"
+              }
+            ]
+          },
+          "review": {
+            "type": "string",
+            "description": "`approved`, `changes_requested` or `waiting` (for a person). Left out\nwhen there is no review and none is asked for."
           }
         }
       },
@@ -11994,6 +12258,17 @@
             "format": "int32",
             "description": "Its place among the rounds the machine that asks takes next: 1 is the\nnext one. 0 when it has none there, or an older server doesn't say.",
             "minimum": 0
+          },
+          "live": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunNow",
+                "description": "What it does now, when `?now=1` asked for it."
+              }
+            ]
           }
         }
       },
@@ -12012,6 +12287,88 @@
           }
         }
       },
+      "RunSpec": {
+        "type": "object",
+        "description": "The plan a run works from.",
+        "required": [
+          "title",
+          "link"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "link": {
+            "type": "string",
+            "description": "Where a person reads it."
+          },
+          "text": {
+            "type": "string",
+            "description": "The plan as it was written, in Markdown."
+          }
+        }
+      },
+      "RunStep": {
+        "type": "object",
+        "description": "A step of a run.",
+        "required": [
+          "title",
+          "state"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "What the step is, in a sentence."
+          },
+          "state": {
+            "type": "string",
+            "description": "`done`, `now` or `next`."
+          },
+          "at": {
+            "type": "string",
+            "description": "When it started (RFC 3339). Left out for one that comes next."
+          },
+          "command": {
+            "type": "string",
+            "description": "The command it ran. Only for a run on the machine that asks."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The files it read or changed. Only for a run on the machine that asks."
+          }
+        }
+      },
+      "RunTask": {
+        "type": "object",
+        "description": "A task of a run's plan, in the plan's order.",
+        "required": [
+          "id",
+          "title"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`done`, `now`, `next` or `stuck`. Left out when it isn't known."
+          },
+          "started_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "done_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          }
+        }
+      },
       "RunUsage": {
         "type": "object",
         "description": "`GET /api/runs/{run_id}/local`'s `usage`: the run's tokens in the two\nplaces, never added together.",
@@ -12027,6 +12384,55 @@
           "cloud": {
             "$ref": "#/components/schemas/CloudTokens",
             "description": "In CoderHelm's cloud, on the team's model key."
+          }
+        }
+      },
+      "RunView": {
+        "type": "object",
+        "description": "`GET /api/runner/runs/{run_id}/now`: one run in full.",
+        "required": [
+          "live"
+        ],
+        "properties": {
+          "live": {
+            "$ref": "#/components/schemas/RunNow"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunStep"
+            },
+            "description": "What it did, does and does next, oldest first."
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunTask"
+            }
+          },
+          "spec": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunSpec"
+              }
+            ]
+          },
+          "pull_requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunPull"
+            },
+            "description": "Its own repository's pull request first."
+          },
+          "expected_end": {
+            "type": "string",
+            "description": "When it is expected to end (RFC 3339), and what that is based on.\nBoth are left out when nothing says it."
+          },
+          "expected_from": {
+            "type": "string"
           }
         }
       },

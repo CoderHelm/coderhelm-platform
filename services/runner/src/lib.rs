@@ -41,6 +41,7 @@ pub mod moves;
 pub mod my_mcp;
 pub mod mydb;
 pub mod notify;
+pub mod now;
 pub mod one;
 pub mod onpath;
 pub mod orders;

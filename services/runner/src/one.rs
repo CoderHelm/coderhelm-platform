@@ -152,17 +152,23 @@ fn file_lines(numstat: &str) -> String {
 /// `coderhelm show <run> [--json]`.
 pub fn cmd_show(args: &[String]) -> i32 {
     let (key, as_json) = split(args);
+    if as_json {
+        crate::steer_cli::for_a_program();
+    }
     let row = match anywhere(key, "coderhelm show FERN-12") {
         Ok(r) => r,
         Err(c) => return c,
     };
     let cfg = home::Config::load();
-    let row = again(&row.run_id, remote_of(&cfg).as_ref(), &cfg.server()).unwrap_or(row);
+    let remote = remote_of(&cfg);
+    let row = again(&row.run_id, remote.as_ref(), &cfg.server()).unwrap_or(row);
     let files = crate::steer_cli::changed_files(&row.run_id)
         .ok()
         .map(|f| file_lines(&f));
     if as_json {
         let mut v = json(&row);
+        let view = remote.and_then(|r| r.view(&row.run_id));
+        crate::now::add_to(&mut v, &row, view);
         v["changes"] = files
             .as_deref()
             .map(|f| f.lines().map(str::to_string).collect::<Vec<_>>())

@@ -37,6 +37,19 @@ pub struct Task {
     pub done: bool,
 }
 
+/// When a plan task moved, as the run reported it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moved {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub done_at: String,
+    /// It reported that it can't go on with it, and nothing since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stuck: bool,
+}
+
 /// One run as this machine knows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -92,6 +105,21 @@ pub struct Entry {
     /// which its round doesn't go on from.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kept: String,
+    /// Since when `action` is what it is.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub action_at: String,
+    /// The tasks it reported on, with when.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<Moved>,
+    /// The model of the round, as Claude Code names it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// What its session holds, in tokens, and the most it can: 0 while that
+    /// isn't known.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub context_used: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub context_limit: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -136,6 +164,13 @@ pub fn update(run_id: &str, f: impl FnOnce(&mut Entry)) {
     if let Some(e) = all.iter_mut().find(|e| e.run_id == run_id) {
         let was = e.clone();
         f(e);
+        if e.action != was.action {
+            e.action_at = if e.action.is_empty() {
+                String::new()
+            } else {
+                now()
+            };
+        }
         if *e != was {
             save(&all);
         }
@@ -158,6 +193,7 @@ pub fn seen(run_id: &str, s: &runner_api::progress::Summary) {
             task_id, status, ..
         } => update(run_id, |e| {
             let done = *status == StepStatus::Done;
+            moved(e, task_id, *status);
             match e.plan.iter_mut().find(|t| t.id == *task_id) {
                 Some(t) => {
                     t.done |= done;
@@ -183,6 +219,41 @@ pub fn seen(run_id: &str, s: &runner_api::progress::Summary) {
                 e.reread = e.reread_before + n;
             }
         }),
+        Summary::Started { model, .. } => {
+            // Claude Code says how much a model holds only as it ends: what
+            // an earlier run on the same model was told is this one's too.
+            let limit = list()
+                .iter()
+                .find(|e| e.model == *model && e.context_limit > 0)
+                .map_or(0, |e| e.context_limit);
+            update(run_id, |e| {
+                e.model.clone_from(model);
+                e.context_limit = limit;
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Keeps when a plan task began, was done or got stuck.
+fn moved(e: &mut Entry, task: &str, status: runner_api::progress::StepStatus) {
+    use runner_api::progress::StepStatus as S;
+    if !e.plan.iter().any(|t| t.id == task) {
+        return;
+    }
+    let i = e.moved.iter().position(|m| m.id == task);
+    let i = i.unwrap_or_else(|| {
+        e.moved.push(Moved {
+            id: task.to_string(),
+            ..Default::default()
+        });
+        e.moved.len() - 1
+    });
+    let m = &mut e.moved[i];
+    m.stuck = status == S::Blocked;
+    match status {
+        S::Started if m.started_at.is_empty() => m.started_at = now(),
+        S::Done | S::Skipped => m.done_at = now(),
         _ => {}
     }
 }
@@ -198,16 +269,29 @@ pub struct Live {
     written: Option<Instant>,
     doing: String,
     tokens: u64,
+    limit: u64,
 }
 
 impl Live {
-    pub fn tell(&mut self, run_id: &str, doing: &str, tokens: u64, reread: u64) {
-        if self.doing == doing && self.tokens == tokens {
+    /// `context`: what the session holds and the most it can, in tokens.
+    pub fn tell(
+        &mut self,
+        run_id: &str,
+        doing: &str,
+        tokens: u64,
+        reread: u64,
+        context: (u64, u64),
+    ) {
+        let (used, limit) = context;
+        // The limit comes once, with the session's last line.
+        let told = limit != self.limit;
+        if self.doing == doing && self.tokens == tokens && !told {
             return;
         }
-        if self.written.is_some_and(|t| t.elapsed() < LIVE_EVERY) {
+        if !told && self.written.is_some_and(|t| t.elapsed() < LIVE_EVERY) {
             return;
         }
+        self.limit = limit;
         self.written = Some(Instant::now());
         self.doing = doing.to_string();
         self.tokens = tokens;
@@ -217,6 +301,12 @@ impl Live {
             }
             e.tokens = e.tokens.max(e.tokens_before + tokens);
             e.reread = e.reread.max(e.reread_before + reread);
+            if used > 0 {
+                e.context_used = used;
+            }
+            if limit > 0 {
+                e.context_limit = limit;
+            }
         });
     }
 }
@@ -240,7 +330,17 @@ pub fn started(run_id: &str, b: &runner_api::run::Brief) {
         .into_iter()
         .find(|e| e.run_id == run_id && e.state != "awaiting_start")
         .unwrap_or_default();
+    // What an earlier round reported of a task that is still the same one.
+    let moved = before
+        .moved
+        .into_iter()
+        .filter(|m| {
+            let of = |plan: &[Task]| plan.iter().find(|t| t.id == m.id).map(|t| t.title.clone());
+            of(&plan).is_some() && of(&plan) == of(&before.plan)
+        })
+        .collect();
     upsert(Entry {
+        moved,
         run_id: run_id.to_string(),
         ticket: b.ticket_key.clone(),
         title: b.ticket_title.clone(),
@@ -354,6 +454,7 @@ pub fn awaiting(o: &runner_api::poll::Offer) {
         secs_before: known.secs_before + worked(&known.started_at, &known.ended_at),
         title: known.title,
         plan: known.plan,
+        moved: known.moved,
         tasks_done: known.tasks_done,
         tasks_total: known.tasks_total,
         tokens: known.tokens,
@@ -394,7 +495,10 @@ pub fn learn(answers: &[RunRow], whole: bool) -> Known {
     all.retain(|id, r| here.contains(id) || (r.mine && !whole));
     for r in answers {
         if r.mine || here.contains(&r.run_id) {
-            all.insert(r.run_id.clone(), r.clone());
+            let mut r = r.clone();
+            // True for a moment only, and changing all the time.
+            r.live = None;
+            all.insert(r.run_id.clone(), r);
         }
     }
     if all != before {
@@ -572,7 +676,7 @@ pub struct Row {
     pub works_at: String,
 }
 
-fn unix(at: &str) -> Option<i64> {
+pub(crate) fn unix(at: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(at)
         .ok()
         .map(|t| t.timestamp())
@@ -1922,6 +2026,61 @@ pub(crate) mod tests {
         assert!(find(&h, "FERN-9").is_none());
     }
 
+    /// The tasks' times, the model and what its session holds are kept as the
+    /// round reports them, and what an earlier round on the same model was
+    /// told of its size is this one's too.
+    #[test]
+    fn a_round_keeps_when_its_tasks_moved_and_what_its_session_holds() {
+        use runner_api::progress::{StepStatus, Summary};
+        let _h = home::testenv::home("runs-moved");
+        let model = |m: &str| Summary::Started {
+            claude_version: String::new(),
+            model: m.into(),
+            only_coderhelm_mcp: true,
+            requested_model: String::new(),
+            model_note: String::new(),
+        };
+        let mut e = entry("r1", "FERN-12", "running");
+        e.plan = vec![Task {
+            id: "t1".into(),
+            ..Default::default()
+        }];
+        upsert(e);
+        let get = |id: &str| list().into_iter().find(|e| e.run_id == id).unwrap();
+        let task = |id: &str, status| {
+            let s = Summary::PlanTask {
+                task_id: id.into(),
+                status,
+                note: String::new(),
+            };
+            seen("r1", &s);
+            get("r1").moved
+        };
+        // One the plan doesn't have isn't a task of it.
+        assert!(task("t9", StepStatus::Started).is_empty());
+        let began = task("t1", StepStatus::Started);
+        assert!(!began[0].started_at.is_empty() && began[0].done_at.is_empty());
+        assert!(task("t1", StepStatus::Blocked)[0].stuck);
+        let done = task("t1", StepStatus::Done);
+        assert!(!done[0].stuck && !done[0].done_at.is_empty());
+        assert_eq!(done[0].started_at, began[0].started_at);
+
+        seen("r1", &model("claude-opus-5-6"));
+        let mut live = Live::default();
+        live.tell("r1", "Editing src/date.ts", 1_000, 0, (900, 0));
+        assert!(!get("r1").action_at.is_empty());
+        // Right after, the last line: the size isn't lost.
+        live.tell("r1", "Editing src/date.ts", 1_000, 0, (950, 1_000_000));
+        let e = get("r1");
+        assert_eq!((e.context_used, e.context_limit), (950, 1_000_000));
+        upsert(entry("r2", "FERN-13", "running"));
+        seen("r2", &model("claude-opus-5-6"));
+        assert_eq!(get("r2").context_limit, 1_000_000);
+        upsert(entry("r3", "FERN-14", "running"));
+        seen("r3", &model("claude-sonnet-5-6"));
+        assert_eq!(get("r3").context_limit, 0);
+    }
+
     #[test]
     fn the_history_keeps_the_newest_runs() {
         let _h = home::testenv::home("runs-history");
@@ -2001,11 +2160,11 @@ pub(crate) mod tests {
         seen("r1", &step("2", StepStatus::Done));
         assert_eq!((list()[0].tasks_done, list()[0].task.as_str()), (2, ""));
         let mut live = Live::default();
-        live.tell("r1", "Editing src/date.ts", 1_000, 0);
+        live.tell("r1", "Editing src/date.ts", 1_000, 0, (0, 0));
         assert_eq!(list()[0].tokens, 41_000);
         assert_eq!(list()[0].action, "Editing src/date.ts");
         // Within two seconds nothing more is written.
-        live.tell("r1", "Running the tests", 2_000, 0);
+        live.tell("r1", "Running the tests", 2_000, 0, (0, 0));
         assert_eq!(list()[0].action, "Editing src/date.ts");
         seen(
             "r1",

@@ -29,6 +29,9 @@ const ASKS: &str = "01JRUNOLDERTHATASKSAAAAAAA";
 const WORKS: &str = "01JRUNZNEWERTHATWORKSAAAAA";
 const NONE: &str = "01JRUNTHATASKSNOTHINGAAAAA";
 
+/// The path of each question the program asked, beside what it sent.
+static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 type Posts = Arc<Mutex<Vec<(String, Value)>>>;
 
 struct World {
@@ -73,6 +76,7 @@ fn serve(posts: &Posts, takes_answers: bool, mut c: TcpStream) {
     let Some((path, body)) = request(&mut c) else {
         return;
     };
+    ASKED.lock().unwrap().push(path.clone());
     let q1 = json!({"id": "q1", "question": "Which stores\nget it?\u{1b}[2J", "why": "Each has its own page.",
         "suggestions": ["Online only", "Every store"], "changes": "One page or three.",
         "checked": ["pages/total.tsx"]});
@@ -93,8 +97,22 @@ fn serve(posts: &Posts, takes_answers: bool, mut c: TcpStream) {
             "device_id": "dev_maple", "team_id": "TEAM#l", "team_name": "Larkspur",
             "person_name": "Priya", "scope": "runner"}),
         )
+    } else if path.ends_with(&format!("{WORKS}/now")) {
+        let v = json!({"live": {"working": true, "needs_you": false, "now": "Writing the code",
+                "tasks_done": 1, "tasks_total": 2, "can": ["say", "cancel"]},
+            "tasks": [{"id": "t1", "title": "Add it", "state": "done"},
+                {"id": "t2", "title": "Test it"}],
+            "pull_requests": [{"url": "https://github.com/fernway/shop/pull/31", "number": 31,
+                "repo": "fernway/shop", "state": "draft", "checks": "running"}]});
+        (200, v)
     } else if path.contains("/team-runs") {
         let mut runs = newest;
+        if path.contains("now=1") {
+            for r in &mut runs {
+                r["live"] = json!({"working": false, "needs_you": true, "now": "Asks you",
+                    "can": ["say", "answer"]});
+            }
+        }
         if path.contains(OLD) {
             runs.push(run(OLD, "FERN-4", json!([q2])));
         }
@@ -298,6 +316,51 @@ fn what_a_run_asks_is_shown_to_a_script_and_to_a_person() {
         t.contains(&format!("coderhelm answer {ONE} \"...\"")),
         "{t}"
     );
+}
+
+/// What a program that follows runs reads: the lists it knew stay as they
+/// were, and beside them each run is there once with what it does now.
+#[test]
+fn a_program_reads_what_each_run_does_now() {
+    let w = World::new("now", true);
+    let v: Value = serde_json::from_str(&w.coderhelm(&["runs", "--json"], "").out).unwrap();
+    let all = v["all"].as_array().unwrap();
+    let mut ids: Vec<&str> = all.iter().map(|r| r["run_id"].as_str().unwrap()).collect();
+    ids.sort_unstable();
+    let n = ids.len();
+    ids.dedup();
+    assert_eq!((ids.len(), n), (7, 7));
+    let one = all.iter().find(|r| r["run_id"] == ONE).unwrap();
+    assert_eq!(
+        (&one["now"], &one["working"], &one["place"]),
+        (&json!("Asks you"), &json!(false), &json!("cloud"))
+    );
+    assert_eq!(one["can"], json!(["say", "answer"]));
+    assert!(one.get("tasks_done").is_none(), "not known, so not said");
+    let team = v["team"].as_array().unwrap();
+    assert!(team.len() == 7 && team.iter().all(|r| r.get("live").is_none()));
+
+    let v: Value = serde_json::from_str(&w.coderhelm(&["show", WORKS, "--json"], "").out).unwrap();
+    assert_eq!(
+        (&v["working"], &v["now"]),
+        (&json!(true), &json!("Writing the code"))
+    );
+    assert_eq!(
+        (&v["tasks_done"], &v["tasks_total"]),
+        (&json!(1), &json!(2))
+    );
+    assert_eq!(v["tasks"][1], json!({"id": "t2", "title": "Test it"}));
+    assert_eq!(v["pull_request"]["checks"], "running");
+    assert_eq!(
+        (&v["expected_end"], &v["expected_from"]),
+        (&json!(""), &json!(""))
+    );
+    // The other tests of this file ask too; a program's questions say so,
+    // and none of them says that a person typed.
+    let asked = ASKED.lock().unwrap();
+    let now = |p: &&String| p.contains("now=1");
+    assert!(asked.iter().filter(now).count() >= 3, "{asked:?}");
+    assert!(!asked.iter().filter(now).any(|p| p.contains("active=1")));
 }
 
 #[test]

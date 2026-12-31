@@ -20,8 +20,7 @@ async fn rows(state: &AppState, tok: &str, ids: &str, mine: bool) -> Vec<Value> 
     let which = Which {
         ids: (!ids.is_empty()).then(|| ids.to_string()),
         mine: mine.then(|| "1".to_string()),
-        q: None,
-        active: None,
+        ..Default::default()
     };
     let (s, v) =
         read(steer::team_runs(State(state.clone()), bearer(tok), Query(which)).await).await;
@@ -1599,8 +1598,8 @@ async fn only_someone_typing_counts_as_there() {
     let list = |mine: bool, active: &str| Which {
         ids: mine.then(|| "RUN1".to_string()),
         mine: mine.then(|| "1".to_string()),
-        q: None,
         active: Some(active.to_string()),
+        ..Default::default()
     };
     for (which, counts) in [
         (list(true, ""), false),
@@ -1625,6 +1624,126 @@ async fn only_someone_typing_counts_as_there() {
         .await;
         assert_eq!((r.status(), there().await), (StatusCode::OK, counts));
     }
+}
+
+/// A program that follows runs reads what each does now. That never counts as
+/// the person being there, and the rows are otherwise the same.
+#[tokio::test]
+async fn a_program_reads_what_runs_do_now() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let passes = json!([{"pass": "plan", "started_at": "2026-12-18T14:01:00Z"}]);
+    let mine = ("assignee_id", json!(PRIYA));
+    let works = [
+        mine.clone(),
+        ("current_pass", json!("plan")),
+        ("pass_history", passes),
+        ("installation_id", json!(7)),
+    ];
+    put_run(&f, "RUN1", "running", &works);
+    put_run(&f, "RUN0", "failed", &[mine]);
+    let list = |now: Option<&str>| Which {
+        now: now.map(str::to_string),
+        ..Default::default()
+    };
+    let ask = |which: Which| {
+        let r = steer::team_runs(State(state.clone()), bearer(&tok), Query(which));
+        async move { read(r.await).await.1["runs"].as_array().unwrap().clone() }
+    };
+    let row = |all: &[Value], id: &str| all.iter().find(|r| r["run_id"] == id).unwrap().clone();
+    let with = ask(list(Some("1"))).await;
+    let table = &state.config.settings_table_name;
+    let seen = common::local_runs::seen::active_at(&state.dynamo, table, TEAM, PRIYA).await;
+    assert_eq!(seen, 0, "a program asked, not the person");
+    let live = &row(&with, "RUN1")["live"];
+    assert_eq!(live["working"], true);
+    assert_eq!(live["now"], "Writing the plan");
+    assert_eq!(live["can"], json!(["say", "cancel"]));
+    // Another run of its ticket works: a retry would be refused.
+    assert_eq!(row(&with, "RUN0")["live"]["can"], json!(["say"]));
+    let without = ask(list(None)).await;
+    assert!(without.iter().all(|r| r.get("live").is_none()));
+    let mut same = row(&with, "RUN1");
+    same.as_object_mut().unwrap().remove("live");
+    assert_eq!(same, row(&without, "RUN1"));
+
+    // One in full, with its plan.
+    let bucket = &state.config.bucket_name;
+    let at = |name: &str| format!("teams/{TEAM}/runs/shop-1/openspec/{name}.md");
+    let plan = b"- [ ] src/total.ts: add it\n- [ ] src/total.test.ts: test it\n";
+    f.store.put_object(bucket, &at("tasks"), plan.to_vec());
+    let title = b"# Proposal: Show the total\n".to_vec();
+    f.store.put_object(bucket, &at("proposal"), title);
+    let one = |id: &str| steer::now(State(state.clone()), bearer(&tok), Path(id.to_string()));
+    let (s, v) = read(one("RUN1").await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["title"], "Show the total");
+    assert_eq!(
+        (&v["live"]["tasks_done"], &v["live"]["tasks_total"]),
+        (&json!(0), &json!(2))
+    );
+    assert_eq!(v["tasks"][1]["state"], "next");
+    assert_eq!(v["steps"][0]["state"], "now");
+    assert_eq!(v["pull_requests"], json!([]));
+    assert!(v.get("expected_end").is_none(), "nothing says when it ends");
+    let (_, v) = read(one("RUN0").await).await;
+    assert_eq!(v["live"]["can"], json!(["say"]), "{v}");
+    assert_eq!(read(one("NOPE").await).await.0, StatusCode::NOT_FOUND);
+    // A plan across repositories is the one it was made in has, whichever
+    // repository the run is at.
+    let other = |repo: &str, plan: &[u8]| {
+        let key = format!("teams/{TEAM}/runs/shop-1/openspec/larkspur__{repo}/tasks.md");
+        f.store.put_object(bucket, &key, plan.to_vec());
+    };
+    other(
+        "checkout",
+        b"## larkspur/checkout\n- [x] a\n## larkspur/mail\n- [ ] b\n- [ ] c\n",
+    );
+    other("mail", b"- [x] not the plan\n");
+    let part = |repo: &str, tasks: u32| json!({"repo": repo, "tasks": tasks});
+    let plan = json!({"plan_repo": "larkspur/checkout",
+        "parts": [part("larkspur/checkout", 1), part("larkspur/mail", 2)]});
+    let at = [
+        ("assignee_id", json!(PRIYA)),
+        ("repo", json!("larkspur/mail")),
+        ("coded_with", json!("claude-opus-5-6")),
+        ("plan_repos", json!(plan.to_string())),
+    ];
+    put_run(&f, "RUN2", "running", &at);
+    let (_, v) = read(one("RUN2").await).await;
+    let live = &v["live"];
+    assert_eq!(
+        (&live["tasks_done"], &live["tasks_total"]),
+        (&json!(1), &json!(3)),
+        "{v}"
+    );
+}
+
+/// What a machine reported of its round is in the run it works on.
+#[tokio::test]
+async fn a_run_on_a_machine_says_its_tasks() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN1", "SHOP-1").await;
+    let sets = [
+        ("executor", text("local")),
+        ("local_state", text("running")),
+        ("runner_machine", text("Priya's MacBook")),
+        ("current_pass", text("implement")),
+        (
+            "local_round",
+            aws_sdk_dynamodb::types::AttributeValue::N("1".into()),
+        ),
+    ];
+    tables(&state).set_run(TEAM, "RUN1", &sets).await.unwrap();
+    let r = steer::now(State(state.clone()), bearer(&tok), Path("RUN1".into())).await;
+    let (s, v) = read(r).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["tasks"],
+        json!([{"id": "t1", "title": "Total in the cart", "state": "next"}])
+    );
+    assert_eq!(v["live"]["tasks_total"], 1);
 }
 
 async fn found(state: &AppState, tok: &str, q: &str) -> Vec<Value> {

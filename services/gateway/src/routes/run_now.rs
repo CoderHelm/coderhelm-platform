@@ -1,0 +1,1071 @@
+//! What a run does now ([`runner_api::run_now`]), from what its record says.
+//!
+//! One place makes it, for the terminal's list (`local_runs::steer`), one run
+//! in full (`GET /api/runner/runs/{run_id}/now`) and the API's run
+//! (`GET /api/runs/{run_id}`), so they never say different things. Nothing
+//! here writes, starts or asks a model, and what the record doesn't say is
+//! left out.
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use chrono::{DateTime, SecondsFormat, Utc};
+use common::local_runs::store::{person_of, RunRecord};
+use common::plan_repos::PlanRepos;
+use common::run_status as rs;
+use common::steer::Route;
+use runner_api::machines::{Executor, LocalState};
+use runner_api::progress::{Event, StepStatus, Summary};
+use runner_api::run_now::{
+    model_name, note_words, PullChecks, RunNow, RunPull, RunSpec, RunStep, RunTask, ANSWER, CANCEL,
+    DONE, NEXT, NOW, RETRY, SAY, STUCK,
+};
+use runner_api::steer::RunRow;
+
+use super::run_search::Item;
+
+/// What [`live`] reads beside a [`RunRow`]'s own fields.
+pub(crate) const FIELDS: [&str; 20] = [
+    "pass_history",
+    "last_note",
+    "last_note_at",
+    "github_wait",
+    "planned_with",
+    "coded_with",
+    "run_guard",
+    common::plan_repos::FIELD,
+    "runner_person_name",
+    "local_taken_over_by",
+    common::local_runs::store::INTERRUPTED_AT,
+    common::local_runs::store::WAIT_ENDED,
+    common::local_runs::landing::FIELD,
+    common::run_round::INCOMPLETE_FIELD,
+    common::run_ending::FIELD_ENDING,
+    "pr_outcome",
+    "ci_last",
+    common::merge_standing::FIELD,
+    common::draft_hold::FIELD,
+    common::preview::FIELD,
+];
+
+/// Who asks, for what they may do.
+pub(crate) struct Who<'a> {
+    pub person: &'a str,
+    /// Their role may start and stop work.
+    pub member: bool,
+    /// The team's token limits leave room for more work.
+    pub room: bool,
+}
+
+fn text(i: &Item, k: &str) -> String {
+    i.get(k)
+        .and_then(|v| v.as_s().ok())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn time(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+fn said(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// A time as it is said here; empty for one that can't be read.
+fn at(s: &str) -> String {
+    time(s).map(said).unwrap_or_default()
+}
+
+fn at_secs(n: i64) -> Option<DateTime<Utc>> {
+    (n > 0).then(|| DateTime::from_timestamp(n, 0)).flatten()
+}
+
+/// The step a run's record names, as a sentence.
+fn step_title(pass: &str) -> String {
+    // `ci_fix:2` is the second one of its kind.
+    let base = pass.split(':').next().unwrap_or(pass);
+    match base {
+        "triage" => "Reading the ticket".into(),
+        "plan" => "Writing the plan".into(),
+        "implement" => "Writing the code".into(),
+        "test" => "Running the tests".into(),
+        "security" => "Checking the change for security problems".into(),
+        "review" => "Reviewing the change".into(),
+        "pr" => "Opening the pull request".into(),
+        "feedback" => "Answering the review".into(),
+        "ci_fix" => "Fixing the failing check".into(),
+        other => {
+            let words = other.replace('_', " ");
+            let mut c = words.trim().chars();
+            c.next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// The steps the record lists, each with when it started. The same one twice
+/// in a row is one step that went on.
+fn passes(i: &Item) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let list = i.get("pass_history").and_then(|v| v.as_l().ok());
+    for m in list.into_iter().flatten().filter_map(|v| v.as_m().ok()) {
+        let get = |k: &str| {
+            m.get(k)
+                .and_then(|v: &AttributeValue| v.as_s().ok())
+                .cloned()
+                .unwrap_or_default()
+        };
+        let (pass, started) = (get("pass"), get("started_at"));
+        if !pass.is_empty() && out.last().is_none_or(|(p, _)| *p != pass) {
+            out.push((pass, started));
+        }
+    }
+    out
+}
+
+/// When the step the run is in started, when the record says it.
+fn step_since(i: &Item, step: &str) -> Option<DateTime<Utc>> {
+    passes(i)
+        .last()
+        .filter(|(p, _)| p == step)
+        .and_then(|(_, t)| time(t))
+}
+
+/// The count of the plan's tasks that the last look at the branch found done.
+/// `None` before the first look.
+fn counted(i: &Item) -> Option<u32> {
+    let v: serde_json::Value = serde_json::from_str(&text(i, "run_guard")).ok()?;
+    v["tasks_last"].as_u64().and_then(|n| u32::try_from(n).ok())
+}
+
+/// The plan's repositories, when it has several.
+pub(crate) fn across(i: &Item) -> Option<PlanRepos> {
+    PlanRepos::from_json(&text(i, common::plan_repos::FIELD)).filter(|p| p.parts.len() > 1)
+}
+
+/// Whether the coding began.
+fn coded(i: &Item) -> bool {
+    !text(i, "coded_with").is_empty()
+        || passes(i)
+            .iter()
+            .any(|(p, _)| !matches!(p.as_str(), "triage" | "plan"))
+}
+
+/// How many of the plan's tasks are done, and how many there are, from its
+/// saved `list` (empty when it wasn't read). A list without every
+/// repository's part, because one was linked in later, isn't the whole plan:
+/// the plan's repositories have the counts then.
+pub(crate) fn counts(i: &Item, list: &str) -> (Option<u32>, Option<u32>) {
+    let plan = across(i);
+    let has = |repo: &str| {
+        list.lines()
+            .filter_map(|l| l.strip_prefix("## "))
+            .any(|h| h.trim().eq_ignore_ascii_case(repo))
+    };
+    let whole = plan
+        .as_ref()
+        .is_none_or(|p| p.parts.iter().all(|a| has(&a.repo)));
+    let (done, total) = match &plan {
+        Some(p) if !whole => p.counts(),
+        _ => common::plan_repos::count_tasks(list),
+    };
+    // The last look's count is one repository's.
+    let looked = counted(i).filter(|_| plan.is_none());
+    let done = match done {
+        // Nothing ticked is only sure to be nothing done before the coding.
+        0 if coded(i) => looked,
+        0 if total == 0 => looked,
+        n => Some(n),
+    };
+    let fits = |n: &u32| total == 0 || *n <= total;
+    (done.filter(fits), (total > 0).then_some(total))
+}
+
+/// Something works on it: not a person, and nothing it waits for.
+fn works(i: &Item, rec: &RunRecord, row: &RunRow) -> bool {
+    use LocalState as L;
+    let holds = rec.executor == Executor::Local
+        && matches!(
+            rec.state,
+            Some(
+                L::AwaitingStart
+                    | L::NeedsAnswer
+                    | L::Limit
+                    | L::StoppedReporting
+                    | L::HeldFiles
+                    | L::Refused
+            )
+        );
+    rec.status == rs::RUNNING
+        && person_of(i).is_none()
+        && !row.queued
+        && !row.interrupted
+        && !holds
+        && text(i, "github_wait").trim().is_empty()
+}
+
+/// The first sentence of the pull request's line, which says what it waits on.
+fn waits_on(i: &Item) -> Option<String> {
+    let line = super::api::waiting_line_of(i)?;
+    let cut = [" Ready for review", " Not ready for review"]
+        .iter()
+        .filter_map(|w| line.find(w))
+        .min()
+        .unwrap_or(line.len());
+    let first = line[..cut].trim();
+    (!first.is_empty()).then(|| first.to_string())
+}
+
+fn with_reason(what: &str, why: &str) -> String {
+    match why.trim().trim_end_matches('.') {
+        "" => format!("{what}."),
+        why => format!("{what}: {why}."),
+    }
+}
+
+/// What it does, waits for or came to, and since when.
+fn sentence(
+    i: &Item,
+    rec: &RunRecord,
+    row: &RunRow,
+    working: bool,
+) -> (String, Option<DateTime<Utc>>) {
+    use LocalState as L;
+    if let Some(who) = person_of(i) {
+        return (format!("{who} took it over and works on it."), None);
+    }
+    let machine = match row.machine.as_str() {
+        "" => "a machine",
+        m => m,
+    };
+    if row.interrupted {
+        let since = at_secs(rec.interrupted_at);
+        return (
+            format!("Interrupted on {machine}. Its work is kept and it waits there."),
+            since,
+        );
+    }
+    if row.queued {
+        let words = match row.machine.is_empty() {
+            true => "Waits for its turn.".to_string(),
+            false => format!("Waits for {machine} to take it."),
+        };
+        return (words, time(&row.waits_since));
+    }
+    let pull = match row.pr_number {
+        0 => "its pull request".to_string(),
+        n => format!("pull request #{n}"),
+    };
+    let since = common::run_wait::WaitingOn::of_item(i).and_then(|w| time(&w.since));
+    if working {
+        let began = step_since(i, &row.step);
+        let noted = time(&text(i, "last_note_at"));
+        // A note from before this step is about the one before it.
+        if noted > began {
+            if let Some(words) = note_words(&text(i, "last_note")) {
+                return (common::truncate_str(&words, 200).to_string(), noted);
+            }
+        }
+        return (step_title(&row.step), began);
+    }
+    match rec.status.as_str() {
+        rs::RUNNING => match (rec.executor == Executor::Local, rec.state) {
+            _ if !text(i, "github_wait").trim().is_empty() => (text(i, "github_wait"), None),
+            (true, Some(L::AwaitingStart)) => ("Waits for its person to start it.".into(), None),
+            (true, Some(L::Limit)) => ("Waits for its person's Claude plan to reset.".into(), None),
+            (true, Some(L::HeldFiles)) => {
+                ("Waits for its person to keep or drop files.".into(), None)
+            }
+            (true, Some(L::NeedsAnswer)) => ("Waits for an answer.".into(), since),
+            (true, Some(L::StoppedReporting)) => (format!("{machine} stopped reporting."), None),
+            (true, Some(L::Refused)) => ("Its last changes weren't taken.".into(), None),
+            _ => (String::new(), None),
+        },
+        rs::AWAITING_CI => (
+            waits_on(i).unwrap_or_else(|| format!("Waits for the checks of {pull}.")),
+            None,
+        ),
+        rs::AWAITING_SETUP => ("Waits for access to be set up.".into(), None),
+        rs::AWAITING_CHANGE => ("Waits for another change to merge.".into(), None),
+        rs::NEEDS_INPUT | rs::NEEDS_OUTSIDE_CHANGE => match row.reason.trim() {
+            "" => ("Waits for a person.".into(), since),
+            why => (why.to_string(), since),
+        },
+        rs::FAILED => (with_reason("Failed", &row.reason), None),
+        rs::NO_CHANGE => (with_reason("No change was needed", &row.reason), None),
+        rs::COVERED_BY_PR => ("Another pull request already does it.".into(), None),
+        rs::CANCELLED => ("Cancelled.".into(), None),
+        rs::CLOSED => ("Closed.".into(), None),
+        rs::ARCHIVED => ("Archived.".into(), None),
+        rs::RETRIED => ("Another run went on with it.".into(), None),
+        rs::MERGED => (first_up(&format!("{pull} is merged.")), None),
+        rs::COMPLETED | rs::SUCCESS => {
+            let words = match (text(i, "pr_outcome").as_str(), row.pr_number) {
+                ("merged", _) => first_up(&format!("{pull} is merged.")),
+                ("closed", _) => first_up(&format!("{pull} was closed.")),
+                (_, 0) => "Done.".into(),
+                _ => waits_on(i).unwrap_or_else(|| first_up(&format!("{pull} is open."))),
+            };
+            (words, None)
+        }
+        _ => (String::new(), None),
+    }
+}
+
+fn first_up(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+        .unwrap_or_default()
+}
+
+/// What the run would take from this person now. The checks are the
+/// commands' own.
+fn can(i: &Item, rec: &RunRecord, row: &RunRow, who: &Who) -> Vec<String> {
+    if !who.member {
+        return Vec::new();
+    }
+    let has = person_of(i).is_some();
+    let told = common::steer::of_item(i);
+    let full = told.iter().filter(|m| !m.is_quiet()).count() >= common::steer::MAX_MESSAGES;
+    let say = match common::steer::route_for(&rec.status, row.pr_number) {
+        Ok(Route::Live) => true,
+        Ok(_) => who.room && !has,
+        Err(_) => false,
+    };
+    let theirs = has && text(i, "local_taken_over_by") == who.person;
+    let paused = row.status == "paused";
+    let each = [
+        (SAY, say && !full),
+        (ANSWER, who.room && !row.questions.is_empty()),
+        (
+            RETRY,
+            who.room && !has && !paused && super::api::may_retry(i),
+        ),
+        (CANCEL, theirs || (!has && rec.status == rs::RUNNING)),
+    ];
+    each.iter()
+        .filter(|(_, ok)| *ok)
+        .map(|(what, _)| what.to_string())
+        .collect()
+}
+
+/// What the run `i` does now, beside its `row` in the terminal's list.
+pub(crate) fn live(i: &Item, row: &RunRow, who: &Who) -> RunNow {
+    let rec = RunRecord::from_item(i);
+    let working = works(i, &rec, row);
+    let (now, since) = sentence(i, &rec, row, working);
+    let local = rec.executor == Executor::Local;
+    let held = local
+        && matches!(
+            rec.state,
+            Some(LocalState::AwaitingStart | LocalState::HeldFiles | LocalState::NeedsAnswer)
+        );
+    // While a machine holds the run, each of its beats moves the lease on.
+    let beat = (local && !rec.lease.holder.is_empty())
+        .then(|| at_secs(rec.lease.until - runner_api::LEASE_SECS))
+        .flatten();
+    let heard = [
+        time(&row.updated_at),
+        time(&text(i, "last_note_at")),
+        beat.filter(|t| *t <= Utc::now()),
+    ];
+    let model = match row.step.as_str() {
+        "plan" if working => text(i, "planned_with"),
+        "implement" if working => text(i, "coded_with"),
+        _ => String::new(),
+    };
+    let phase = if working {
+        step_since(i, &row.step)
+    } else {
+        since
+    };
+    let (tasks_done, tasks_total) = counts(i, "");
+    RunNow {
+        working,
+        needs_you: row.mine
+            && person_of(i).is_none()
+            && (row.status == rs::NEEDS_INPUT
+                || (rec.status == rs::RUNNING && (row.interrupted || held))),
+        now,
+        now_since: since.map(said).unwrap_or_default(),
+        last_sign_of_life: heard
+            .into_iter()
+            .flatten()
+            .max()
+            .map(said)
+            .unwrap_or_default(),
+        started_at: at(&row.started_at),
+        phase_since: phase.map(said).unwrap_or_default(),
+        model: model_name(&model),
+        effort: String::new(),
+        context: None,
+        tasks_done,
+        tasks_total,
+        can: can(i, &rec, row, who),
+    }
+}
+
+/// Another run of the same ticket in the list works or waits for its turn:
+/// a retry beside it is refused, so it isn't offered.
+pub(crate) fn no_retry_beside(rows: &mut [RunRow]) {
+    let at_work: Vec<(String, String, String)> = rows
+        .iter()
+        .filter(|r| rs::IN_FLIGHT.contains(&r.status.as_str()))
+        .map(|r| (r.run_id.clone(), r.ticket.clone(), r.repo.clone()))
+        .collect();
+    for r in rows.iter_mut().filter(|r| !r.ticket.is_empty()) {
+        let other = at_work
+            .iter()
+            .any(|(id, t, repo)| *id != r.run_id && *t == r.ticket && *repo == r.repo);
+        if let Some(l) = r.live.as_mut().filter(|_| other) {
+            l.can.retain(|c| c != RETRY);
+        }
+    }
+}
+
+/// The most steps that are said: the newest.
+const STEPS: usize = 40;
+
+/// What the run did, does and does next.
+pub(crate) fn steps(i: &Item, row: &RunRow, working: bool) -> Vec<RunStep> {
+    let did = passes(i);
+    let n = did.len();
+    let mut out: Vec<RunStep> = did
+        .iter()
+        .enumerate()
+        .skip(n.saturating_sub(STEPS))
+        .map(|(k, (pass, started))| RunStep {
+            title: step_title(pass),
+            state: if working && k + 1 == n { NOW } else { DONE }.into(),
+            at: at(started),
+            ..Default::default()
+        })
+        .collect();
+    // Only what is certain to come: the way to the first pull request.
+    if working && row.pr_number == 0 {
+        let coming: &[&str] = match row.step.as_str() {
+            "" | "triage" => &["plan", "implement", "pr"],
+            "plan" => &["implement", "pr"],
+            "implement" | "test" | "security" | "review" => &["pr"],
+            _ => &[],
+        };
+        out.extend(coming.iter().map(|p| RunStep {
+            title: step_title(p),
+            state: NEXT.into(),
+            ..Default::default()
+        }));
+    }
+    out
+}
+
+/// The tasks of a plan's checklist, numbered as a machine's brief numbers
+/// them (`local_run::hand_off::plan_tasks` in the worker).
+fn checklist(tasks: &str) -> Vec<RunTask> {
+    let line = |l: &str| {
+        let l = l.trim();
+        ["- [ ]", "- [x]", "- [X]"]
+            .iter()
+            .find_map(|m| l.strip_prefix(m))
+            .map(|t| (t.trim().to_string(), !l.starts_with("- [ ]")))
+            .filter(|(t, _)| !t.is_empty())
+    };
+    tasks
+        .lines()
+        .filter_map(line)
+        .enumerate()
+        .map(|(n, (title, ticked))| RunTask {
+            id: format!("t{}", n + 1),
+            title: common::truncate_str(&title, 400).to_string(),
+            state: if ticked { DONE } else { "" }.into(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// The tasks of the plan's saved list. One is done once the coder ticked it.
+/// What the others are is only known before the coding starts and once the
+/// count says all of them: which one it is at isn't kept.
+pub(crate) fn cloud_tasks(i: &Item, plan: &str) -> Vec<RunTask> {
+    let mut all = checklist(plan);
+    let state = if !coded(i) {
+        NEXT
+    } else if matches!(counts(i, plan), (Some(d), Some(t)) if d >= t) {
+        DONE
+    } else {
+        ""
+    };
+    for t in all.iter_mut().filter(|t| t.state.is_empty()) {
+        t.state = state.into();
+    }
+    all
+}
+
+/// The tasks of a round on a machine, from its brief and what it reported.
+/// A task it never reported on has no state once the round is over.
+pub(crate) fn local_tasks(
+    plan: &[runner_api::run::PlanTask],
+    events: &[Event],
+    working: bool,
+) -> Vec<RunTask> {
+    let mut all: Vec<RunTask> = plan
+        .iter()
+        .map(|t| RunTask {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            state: if t.done { DONE } else { "" }.into(),
+            ..Default::default()
+        })
+        .collect();
+    let mut on: Option<String> = None;
+    for e in events {
+        let Summary::PlanTask {
+            task_id, status, ..
+        } = &e.summary
+        else {
+            continue;
+        };
+        let Some(t) = all.iter_mut().find(|t| t.id == *task_id) else {
+            continue;
+        };
+        match status {
+            StepStatus::Started => {
+                (t.state, t.started_at) = (String::new(), at(&e.at));
+                on = Some(task_id.clone());
+            }
+            StepStatus::Done | StepStatus::Skipped => {
+                (t.state, t.done_at) = (DONE.into(), at(&e.at));
+            }
+            StepStatus::Blocked => t.state = STUCK.into(),
+        }
+    }
+    if working {
+        for t in all.iter_mut().filter(|t| t.state.is_empty()) {
+            t.state = match (on.as_ref() == Some(&t.id), t.started_at.is_empty()) {
+                (true, _) => NOW.into(),
+                (_, true) => NEXT.into(),
+                // Begun, and left for another one without a word.
+                _ => String::new(),
+            };
+        }
+    }
+    all
+}
+
+/// How many tasks are done, once the round reported on any. A round that
+/// reports on none (it can end with the work done) says nothing of them.
+pub(crate) fn reported(tasks: &[RunTask], events: &[Event]) -> Option<u32> {
+    let any = |e: &Event| matches!(e.summary, Summary::PlanTask { .. });
+    let done = tasks.iter().filter(|t| t.state == DONE).count();
+    (done > 0 || events.iter().any(any)).then(|| u32::try_from(done).unwrap_or(u32::MAX))
+}
+
+/// The model the round on a machine runs on, as Claude Code said it.
+pub(crate) fn model_said(events: &[Event]) -> String {
+    let model = |e: &Event| match &e.summary {
+        Summary::Started { model, .. } => Some(model_name(model)),
+        _ => None,
+    };
+    events.iter().rev().find_map(model).unwrap_or_default()
+}
+
+/// The plan's parts as one text, and what it is called.
+pub(crate) fn spec(
+    files: &serde_json::Map<String, serde_json::Value>,
+    title: &str,
+    link: String,
+) -> Option<RunSpec> {
+    let part = |k: &str| files.get(k).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let text = ["proposal", "design", "tasks", "spec"]
+        .iter()
+        .map(|k| part(k))
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if text.is_empty() {
+        return None;
+    }
+    let named = part("proposal")
+        .lines()
+        .find_map(|l| l.strip_prefix("# "))
+        .map(|t| t.trim().trim_start_matches("Proposal:").trim())
+        .filter(|t| !t.is_empty());
+    Some(RunSpec {
+        title: named.unwrap_or(title).to_string(),
+        link,
+        text,
+    })
+}
+
+/// The run's pull requests, its own repository's first. `read` is what
+/// GitHub said of the open one's checks just now.
+pub(crate) fn pulls(i: &Item, repo: &str, read: Option<PullChecks>) -> Vec<RunPull> {
+    let facts = common::plan_sync::run_facts(i);
+    let prs = common::run_prs::from_item(i);
+    let first = common::run_prs::primary(&prs, repo).map(|p| (p.repo.clone(), p.pr_number));
+    let known = |s: String| match s.as_str() {
+        "unknown" | "none" => String::new(),
+        _ => s,
+    };
+    let mut out: Vec<RunPull> = facts
+        .prs
+        .iter()
+        .filter(|p| p.number > 0)
+        .map(|p| {
+            let chip = common::plan_state::chip(&facts, p);
+            let main = first.as_ref() == Some(&(p.repo.clone(), p.number));
+            let counts = read.filter(|_| main && matches!(chip.state.as_str(), "open" | "draft"));
+            // The record's check and review are its own pull request's.
+            let only = |s: String| if main { known(s) } else { String::new() };
+            RunPull {
+                url: chip.url,
+                number: chip.number,
+                repo: chip.repo,
+                state: chip.state,
+                checks: counts.map_or_else(|| only(chip.checks), |c| together(&c).into()),
+                check_counts: counts,
+                review: only(chip.review),
+            }
+        })
+        .collect();
+    out.sort_by_key(|p| first.as_ref() != Some(&(p.repo.clone(), p.number)));
+    out
+}
+
+/// The checks as one word; empty when none has said anything.
+fn together(c: &PullChecks) -> &'static str {
+    match c {
+        c if c.failed > 0 => "failed",
+        c if c.running + c.queued + c.waiting > 0 => "running",
+        c if c.passed > 0 => "passed",
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_dynamodb::types::AttributeValue as A;
+    use serde_json::json;
+
+    fn item(status: &str, more: &[(&str, &str)]) -> Item {
+        let mut i: Item = [
+            ("run_id", "RUN1"),
+            ("ticket_id", "FERN-12"),
+            ("repo_owner", "fernway"),
+            ("repo_name", "shop"),
+            ("status", status),
+            ("assignee_id", "u-priya"),
+            ("created_at", "2026-12-18T14:00:00.123Z"),
+            ("updated_at", "2026-12-18T14:20:00Z"),
+        ]
+        .iter()
+        .chain(more)
+        .map(|(k, v)| (k.to_string(), A::S(v.to_string())))
+        .collect();
+        if let Some(n) = i.remove("pr_number").and_then(|v| v.as_s().ok().cloned()) {
+            i.insert("pr_number".into(), A::N(n));
+        }
+        i
+    }
+
+    fn went(i: &mut Item, passes: &[(&str, &str)]) {
+        let one = |(p, t): &(&str, &str)| {
+            let at = format!("2026-12-18T{t}:00Z");
+            A::M(
+                [("pass", p.to_string()), ("started_at", at)]
+                    .map(|(k, v)| (k.into(), A::S(v)))
+                    .into(),
+            )
+        };
+        i.insert(
+            "pass_history".into(),
+            A::L(passes.iter().map(one).collect()),
+        );
+        let last = passes.last().unwrap().0;
+        i.insert("current_pass".into(), A::S(last.into()));
+    }
+
+    const PRIYA: Who = Who {
+        person: "u-priya",
+        member: true,
+        room: true,
+    };
+
+    fn said_of(i: &Item, who: &Who) -> RunNow {
+        live(
+            i,
+            &super::super::local_runs::steer::row_of(i, who.person),
+            who,
+        )
+    }
+
+    #[test]
+    fn a_working_run_says_what_it_does_since_when_and_with_what() {
+        let mut i = item(
+            "running",
+            &[
+                ("planned_with", "claude-sonnet-5-6"),
+                ("coded_with", "claude-opus-5-6"),
+                ("last_note", "Tool: edit_file — path: src/cart.ts"),
+                ("last_note_at", "2026-12-18T14:21:30.500Z"),
+                ("run_guard", r#"{"tasks_last":2}"#),
+            ],
+        );
+        went(&mut i, &[("plan", "14:01"), ("implement", "14:10")]);
+        let n = said_of(&i, &PRIYA);
+        assert_eq!(
+            serde_json::to_value(&n).unwrap(),
+            json!({
+                "working": true,
+                "needs_you": false,
+                "now": "Editing src/cart.ts",
+                "now_since": "2026-12-18T14:21:30Z",
+                "last_sign_of_life": "2026-12-18T14:21:30Z",
+                "started_at": "2026-12-18T14:00:00Z",
+                "phase_since": "2026-12-18T14:10:00Z",
+                "model": "Opus 5.6",
+                "tasks_done": 2,
+                "can": ["say", "cancel"],
+            })
+        );
+        // A note of the step before says nothing of this one, and the model
+        // of a step that isn't recorded is left out.
+        went(&mut i, &[("implement", "14:10"), ("review", "14:30")]);
+        let n = said_of(&i, &PRIYA);
+        assert_eq!(n.now, "Reviewing the change");
+        assert_eq!(n.now_since, "2026-12-18T14:30:00Z");
+        assert_eq!(n.model, "");
+    }
+
+    /// What waits isn't working, whatever it waits for, and says so.
+    #[test]
+    fn a_run_that_waits_does_not_work() {
+        let there = |state: &'static str| {
+            vec![
+                ("executor", "local"),
+                ("runner_machine", "Priya's MacBook"),
+                ("local_state", state),
+            ]
+        };
+        let asks =
+            json!({"action": "Answer CoderHelm's question", "since": "2026-12-18T14:15:00Z"})
+                .to_string();
+        let cases = [
+            (item("pending", &[]), "Waits for its turn.", false),
+            (
+                item("running", &there("queued")),
+                "Waits for Priya's MacBook to take it.",
+                false,
+            ),
+            (
+                item("running", &there("interrupted")),
+                "Interrupted on Priya's MacBook. Its work is kept and it waits there.",
+                true,
+            ),
+            (
+                item("running", &there("held_files")),
+                "Waits for its person to keep or drop files.",
+                true,
+            ),
+            (
+                item(
+                    "running",
+                    &[("github_wait", "GitHub asks to wait until 14:40.")],
+                ),
+                "GitHub asks to wait until 14:40.",
+                false,
+            ),
+            (
+                item("awaiting_ci", &[("pr_number", "31")]),
+                "Waits for the checks of pull request #31.",
+                false,
+            ),
+            (
+                item("needs_input", &[("waiting_on", &asks)]),
+                "Answer CoderHelm's question",
+                true,
+            ),
+            (
+                item("completed", &[("pr_number", "31")]),
+                "Pull request #31 is open.",
+                false,
+            ),
+            (
+                item("merged", &[("pr_number", "31")]),
+                "Pull request #31 is merged.",
+                false,
+            ),
+        ];
+        for (i, now, needs) in cases {
+            let n = said_of(&i, &PRIYA);
+            assert_eq!(
+                (n.working, n.now.as_str(), n.needs_you),
+                (false, now, needs)
+            );
+        }
+        let mut taken = there("taken_over");
+        taken.push(("runner_person_name", "Priya"));
+        taken.push(("local_taken_over_by", "u-priya"));
+        let i = item("running", &taken);
+        let n = said_of(&i, &PRIYA);
+        assert_eq!(
+            (n.working, n.now.as_str()),
+            (false, "Priya took it over and works on it.")
+        );
+        assert_eq!(n.can, ["say", "cancel"]);
+        // Somebody else's: nobody lets it go for them.
+        let sam = Who {
+            person: "u-sam",
+            ..PRIYA
+        };
+        assert_eq!(said_of(&i, &sam).can, ["say"]);
+    }
+
+    #[test]
+    fn only_what_would_be_taken_is_offered() {
+        let of = |i: &Item, who: &Who| said_of(i, who).can;
+        let failed = item("failed", &[]);
+        assert_eq!(of(&failed, &PRIYA), ["say", "retry"]);
+        // Without room for more tokens no new work starts.
+        assert!(of(
+            &failed,
+            &Who {
+                room: false,
+                ..PRIYA
+            }
+        )
+        .is_empty());
+        let runs = item("running", &[]);
+        assert_eq!(
+            of(
+                &runs,
+                &Who {
+                    room: false,
+                    ..PRIYA
+                }
+            ),
+            ["say", "cancel"]
+        );
+        // A role that only looks.
+        assert!(of(
+            &runs,
+            &Who {
+                member: false,
+                ..PRIYA
+            }
+        )
+        .is_empty());
+        assert!(of(&item("retried", &[]), &PRIYA).is_empty());
+        let asked = json!({"questions": [{"id": "q1", "question": "Which stores?"}]}).to_string();
+        let asks = item(
+            "needs_input",
+            &[(common::run_questions::FIELD_QUESTIONS, &asked)],
+        );
+        assert_eq!(of(&asks, &PRIYA), ["say", "answer", "retry"]);
+        // Done with an open pull request: a message starts a round on it.
+        assert_eq!(
+            of(&item("completed", &[("pr_number", "31")]), &PRIYA),
+            ["say"]
+        );
+    }
+
+    /// A retry beside another run of the ticket is refused.
+    #[test]
+    fn a_retry_is_not_offered_beside_a_run_that_works() {
+        let row = |id: &str, status: &str, ticket: &str| RunRow {
+            run_id: id.into(),
+            status: status.into(),
+            ticket: ticket.into(),
+            live: Some(Box::new(RunNow {
+                can: vec!["say".into(), "retry".into()],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut rows = vec![
+            row("RUN2", "running", "FERN-12"),
+            row("RUN1", "failed", "FERN-12"),
+            row("RUN0", "failed", "FERN-9"),
+        ];
+        no_retry_beside(&mut rows);
+        let can = |n: usize| rows[n].live.as_ref().unwrap().can.join(" ");
+        assert_eq!((can(1), can(2)), ("say".into(), "say retry".into()));
+    }
+
+    #[test]
+    fn steps_join_what_went_on_and_say_only_what_surely_comes() {
+        let mut i = item("running", &[]);
+        went(
+            &mut i,
+            &[
+                ("plan", "14:01"),
+                ("implement", "14:10"),
+                ("implement", "14:20"),
+            ],
+        );
+        let row = super::super::local_runs::steer::row_of(&i, "");
+        let told = |working: bool| -> Vec<(String, String, String)> {
+            steps(&i, &row, working)
+                .into_iter()
+                .map(|s| (s.title, s.state, s.at))
+                .collect()
+        };
+        let s = |t: &str, st: &str, at: &str| (t.to_string(), st.to_string(), at.to_string());
+        assert_eq!(
+            told(true),
+            [
+                s("Writing the plan", "done", "2026-12-18T14:01:00Z"),
+                s("Writing the code", "now", "2026-12-18T14:10:00Z"),
+                s("Opening the pull request", "next", ""),
+            ]
+        );
+        assert_eq!(told(false).len(), 2);
+        assert_eq!(told(false)[1].1, "done");
+    }
+
+    #[test]
+    fn a_cloud_task_has_a_state_only_when_it_is_certain() {
+        let plan = "# Tasks\n- [ ] src/a.ts: add it\nNotes\n- [ ] src/b.ts: test it\n";
+        let states = |i: &Item| -> Vec<String> {
+            cloud_tasks(i, plan).into_iter().map(|t| t.state).collect()
+        };
+        let mut i = item("running", &[]);
+        went(&mut i, &[("plan", "14:01")]);
+        let t = cloud_tasks(&i, plan);
+        assert_eq!(
+            (t[1].id.as_str(), t[1].title.as_str()),
+            ("t2", "src/b.ts: test it")
+        );
+        assert_eq!(states(&i), ["next", "next"]);
+        went(&mut i, &[("plan", "14:01"), ("implement", "14:10")]);
+        assert_eq!(states(&i), ["", ""]);
+        i.insert("run_guard".into(), A::S(r#"{"tasks_last":1}"#.into()));
+        assert_eq!(states(&i), ["", ""]);
+        i.insert("run_guard".into(), A::S(r#"{"tasks_last":2}"#.into()));
+        assert_eq!(states(&i), ["done", "done"]);
+        // One the coder ticked is done, whatever the others are.
+        let ticked = plan.replacen("[ ]", "[x]", 1);
+        i.remove("run_guard");
+        let t = cloud_tasks(&i, &ticked);
+        assert_eq!((t[0].state.as_str(), t[1].state.as_str()), ("done", ""));
+        assert_eq!(counts(&i, &ticked), (Some(1), Some(2)));
+        // Nothing ticked while it codes: how many are done isn't known.
+        assert_eq!(counts(&i, plan), (None, Some(2)));
+    }
+
+    /// A plan across repositories has one list with a part for each. One
+    /// linked in later isn't in it: the plan's repositories count then.
+    #[test]
+    fn a_plan_across_repositories_counts_all_of_them() {
+        let part =
+            |repo: &str, tasks: u32, done: u32| json!({"repo": repo, "tasks": tasks, "done": done});
+        let repos = json!({"plan_repo": "fernway/shop",
+            "parts": [part("fernway/shop", 2, 2), part("fernway/mail", 3, 1)]})
+        .to_string();
+        let mut i = item(
+            "running",
+            &[
+                (common::plan_repos::FIELD, &repos),
+                ("run_guard", r#"{"tasks_last":1}"#),
+            ],
+        );
+        went(&mut i, &[("plan", "14:01"), ("implement", "14:10")]);
+        let all = "## fernway/shop\n- [x] a\n- [x] b\n## fernway/mail\n- [ ] c\n- [ ] d\n- [ ] e\n";
+        assert_eq!(counts(&i, all), (Some(2), Some(5)));
+        let own = "- [x] a\n- [x] b\n";
+        assert_eq!(counts(&i, own), (Some(3), Some(5)));
+        let n = said_of(&i, &PRIYA);
+        assert_eq!((n.tasks_done, n.tasks_total), (Some(3), Some(5)));
+    }
+
+    #[test]
+    fn a_machines_tasks_come_from_what_it_reported() {
+        let plan: Vec<runner_api::run::PlanTask> = serde_json::from_value(json!([
+            {"id": "t1", "title": "One"}, {"id": "t2", "title": "Two"},
+            {"id": "t3", "title": "Three"}, {"id": "t4", "title": "Four"},
+        ]))
+        .unwrap();
+        let moved = |m: u32, id: &str, status: &str| -> Event {
+            serde_json::from_value(json!({"seq": m, "at": format!("2026-12-18T14:{m}:00.000Z"),
+                "kind": "plan_task", "task_id": id, "status": status}))
+            .unwrap()
+        };
+        let events = [
+            moved(10, "t1", "started"),
+            moved(12, "t1", "done"),
+            moved(13, "t2", "started"),
+            moved(14, "t2", "blocked"),
+            moved(15, "t3", "started"),
+        ];
+        let states = |working: bool| -> Vec<String> {
+            let t = local_tasks(&plan, &events, working);
+            t.into_iter().map(|t| t.state).collect()
+        };
+        assert_eq!(states(true), ["done", "stuck", "now", "next"]);
+        // Over: what it never finished telling isn't made up.
+        assert_eq!(states(false), ["done", "stuck", "", ""]);
+        let t = local_tasks(&plan, &events, true);
+        assert_eq!(
+            (t[0].started_at.as_str(), t[0].done_at.as_str()),
+            ("2026-12-18T14:10:00Z", "2026-12-18T14:12:00Z")
+        );
+        assert_eq!(reported(&t, &events), Some(1));
+        assert_eq!(reported(&local_tasks(&plan, &[], false), &[]), None);
+    }
+
+    #[test]
+    fn a_plan_has_its_own_title_and_all_its_parts() {
+        let files = json!({"proposal": "# Proposal: Save a cart\n\nKeep it.\n",
+            "tasks": "- [ ] src/a.ts: add it\n"});
+        let s = spec(
+            files.as_object().unwrap(),
+            "The ticket",
+            "https://x.test/r".into(),
+        )
+        .unwrap();
+        assert_eq!(s.title, "Save a cart");
+        assert_eq!(
+            s.text,
+            "# Proposal: Save a cart\n\nKeep it.\n\n- [ ] src/a.ts: add it"
+        );
+        assert!(spec(&serde_json::Map::new(), "The ticket", String::new()).is_none());
+    }
+
+    #[test]
+    fn a_pull_request_comes_with_its_checks_and_review() {
+        let i = item(
+            "completed",
+            &[
+                ("pr_number", "31"),
+                ("pr_url", "https://github.com/fernway/shop/pull/31"),
+                ("repo", "fernway/shop"),
+                ("ci_last", "passed"),
+                ("pr_review", "approved"),
+            ],
+        );
+        let p = pulls(&i, "fernway/shop", None);
+        assert_eq!((p.len(), p[0].number), (1, 31), "{p:?}");
+        assert_eq!(
+            (
+                p[0].state.as_str(),
+                p[0].checks.as_str(),
+                p[0].review.as_str()
+            ),
+            ("open", "passed", "approved")
+        );
+        // What GitHub says now is newer than what the record says.
+        let read = PullChecks {
+            passed: 4,
+            running: 1,
+            ..Default::default()
+        };
+        let p = pulls(&i, "fernway/shop", Some(read));
+        assert_eq!(
+            (p[0].checks.as_str(), p[0].check_counts),
+            ("running", Some(read))
+        );
+    }
+}

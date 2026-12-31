@@ -179,20 +179,7 @@ pub const WORK_KINDS: &[&str] = &["small", "medium", "complex"];
 /// `claude-haiku-4-5-20251001` is "Haiku 4.5". An id of another shape is
 /// shown as it is.
 pub fn model_name(id: &str) -> String {
-    let rest = id.strip_prefix("claude-").unwrap_or(id);
-    let mut parts = rest.split('-');
-    let Some(family) = parts.next().filter(|f| !f.is_empty()) else {
-        return id.to_string();
-    };
-    let nums: Vec<&str> = parts
-        .take_while(|p| p.len() <= 2 && p.chars().all(|c| c.is_ascii_digit()))
-        .collect();
-    if nums.is_empty() || !id.starts_with("claude-") {
-        return id.to_string();
-    }
-    let mut f = family.to_string();
-    f[..1].make_ascii_uppercase();
-    format!("{f} {}", nums.join("."))
+    runner_api::run_now::model_name(id)
 }
 
 /// The model a strategy runs on: none, ever (see [`model_variants`]); a

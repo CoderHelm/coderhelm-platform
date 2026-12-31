@@ -1984,6 +1984,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     &parser.doing,
                     parser.tokens_so_far(),
                     parser.reread_so_far(),
+                    (parser.context_used, parser.context_limit),
                 );
                 if journal.session_id.is_empty() && !parser.session_id.is_empty() {
                     journal.session_id = parser.session_id.clone();

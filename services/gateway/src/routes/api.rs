@@ -1723,6 +1723,10 @@ pub struct Run {
     /// Where the run's plan is written (CoderHelm's cloud or the
     /// assignee's own machine), and why.
     pub plan_where: super::local_runs::plan_on::PlanWhere,
+    /// What the run does now: whether it works, since when, with which model,
+    /// and what you may do with it. What isn't known is left out. Null where
+    /// a run is read without asking for it.
+    pub now: Option<runner_api::run_now::RunNow>,
 }
 
 /// The public values a run's code generator was missing, as the API shows them.
@@ -2359,6 +2363,7 @@ pub async fn get_run(
         run.pr_review = review;
         run.pr_review_comments = asks;
     }
+    run.now = Some(super::local_runs::steer::now_of(&state, &claims, item).await);
     Ok(Json(run))
 }
 
@@ -2578,6 +2583,7 @@ pub(crate) fn run_of(
         pr_review_comments: None,
         models,
         plan_where,
+        now: None,
     }
 }
 
@@ -2868,9 +2874,11 @@ pub(crate) async fn read_run_openspec(
 
     // Worker writes openspec under a repo-scoped prefix; fall back to the
     // legacy ticket-only prefix for runs that predate the scoping.
-    let repo_scoped = item
-        .get("repo")
-        .and_then(|v| v.as_s().ok())
+    // A plan across repositories is one, under the repository it was made in.
+    let home = super::run_now::across(&item).map(|p| p.plan_repo);
+    let repo_scoped = home
+        .as_ref()
+        .or_else(|| item.get("repo").and_then(|v| v.as_s().ok()))
         .and_then(|r| r.split_once('/'))
         .map(|(owner, name)| {
             format!(
@@ -3265,7 +3273,7 @@ pub async fn retry_run(
 
 /// The ticket's other run that Retry of `item` names instead of starting
 /// anything ([`super::trigger_gate::other_run_of`]).
-async fn beside(
+pub(crate) async fn beside(
     state: &AppState,
     claims: &Claims,
     run_id: &str,
@@ -3383,6 +3391,43 @@ fn landing_to_retry(
     let landing = rec.landing.clone()?;
     let ours = moving || common::local_runs::landing::of_this_round(&rec, &landing);
     (ended && ours && !theirs).then_some(landing)
+}
+
+/// Whether Retry would take the run `item`, as far as the run itself says
+/// ([`beside`] looks at the ticket's other runs): the cases of [`retry_run`],
+/// in its order.
+pub(crate) fn may_retry(item: &run_search::Item) -> bool {
+    let text = |k: &str| {
+        let v = item.get(k).and_then(|v| v.as_s().ok());
+        v.map(String::as_str).unwrap_or_default()
+    };
+    let status = text("status");
+    let pr = item.get("pr_number").and_then(|v| v.as_n().ok());
+    let pr = pr.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+    if super::run_answer::person_has(item).is_some() {
+        return false;
+    }
+    if landing_to_retry(item, status).is_some() {
+        return true;
+    }
+    match waited_too_long(item, status) {
+        Ok(false) => {}
+        // Its pull request is over: refused.
+        Err(_) => return false,
+        Ok(true) => return true,
+    }
+    let resumes = common::run_round::Incomplete::from_item(item)
+        .is_some_and(|inc| common::run_round::may_resume_kept(status, pr, &inc));
+    let ending = item
+        .get(common::run_ending::FIELD_ENDING)
+        .and_then(|v| v.as_m().ok())
+        .and_then(|m| m.get("reason"))
+        .and_then(|v| v.as_s().ok())
+        .map(String::as_str)
+        .unwrap_or("");
+    resumes
+        || common::run_round::may_retry_red_ci(status, pr, ending)
+        || RETRIED_FROM.contains(&status)
 }
 
 /// Puts the run back to work and sends its landing again. The write finds the
