@@ -1192,7 +1192,7 @@ pub(crate) async fn hold(
 /// of it works, is queued, or is kept here. Its deadline moves on with each
 /// step that is queued (`feedback::still_comes`); past it nothing of the round
 /// is left but its work.
-fn a_comment_goes_first(
+pub(crate) fn a_comment_goes_first(
     item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
 ) -> bool {
     use common::run_round::{Kind, Round, SWEEP_GRACE_SECS};

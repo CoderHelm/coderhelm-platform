@@ -707,6 +707,14 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 )
                 .await
                 {
+                    let installation = retry_msg.installation_id;
+                    passes::resume::goes_on_to_planned_work(
+                        &state,
+                        &team_id,
+                        &run_id,
+                        installation,
+                    )
+                    .await;
                     return;
                 }
                 // The one failed-status write. It never overwrites a run that

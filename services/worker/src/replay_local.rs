@@ -9383,7 +9383,25 @@ fn a_late_look_leaves_a_comments_round_its_place() {
                 let landed = r.holds(&branch, path);
                 assert_eq!(landed, Some(shorter), "{}", r.whole_story());
             } else {
-                crate::passes::round::clear(&r.state, TEAM, &r.run).await;
+                // Its last step has nothing to change: it only answers.
+                {
+                    let mut g = r.git.lock().unwrap();
+                    let now = g.refs[&format!("heads/{branch}")].clone();
+                    g.refs.insert(format!("heads/{}", half.wip_branch), now);
+                }
+                let sent = r.aws.store.sent().len();
+                let mut last = comment_on(&r, 2);
+                last.round_attempt = 1;
+                last.checks_only = "It is as short as it can be.".into();
+                crate::passes::feedback::run(&r.state, last).await.unwrap();
+                let row = r.row();
+                assert!(row["round"].is_null(), "{row:#}");
+                assert_eq!(row["planned_owed"], json!("listed"), "{row:#}");
+                assert_eq!(row["status"], json!("awaiting_ci"), "{row:#}");
+                let resumes = r.aws.store.sent()[sent..].iter().any(|b| {
+                    matches!(serde_json::from_str(b), Ok(WorkerMessage::Resume(m)) if m.run_id == r.run)
+                });
+                assert!(resumes, "{}", r.whole_story());
             }
             // Then the round for the planned work, on the head there is now.
             r.looks_again().await;
@@ -9395,6 +9413,42 @@ fn a_late_look_leaves_a_comments_round_its_place() {
             r.looks_again().await;
             assert_eq!(r.holds(&branch, path).as_deref(), Some(NOTED));
             assert!(!r.still_lists(), "{}", r.description());
+        }
+    });
+}
+
+/// A comment's round that ended with work on its branch leaves the run with
+/// its person. Without any, the run goes on to the planned work it owes.
+#[test]
+fn an_ended_comment_goes_on_to_planned_work_unless_it_left_some() {
+    use crate::passes::{proof, resume::goes_on_to_planned_work};
+    use common::run_round::wip_branch;
+    deep(|| async {
+        for (owed, left, goes_on) in [
+            (true, true, false),
+            (true, false, true),
+            (false, false, false),
+        ] {
+            let r = Replay::on_its_pull_request().await;
+            let (branch, path) = (r.branch_of_its_pull(), "src/cart/summary.ts");
+            let (head, wip) = (at(&r, &branch), wip_branch(&branch));
+            {
+                let mut g = r.git.lock().unwrap();
+                g.refs.insert(format!("heads/{wip}"), head);
+                if left {
+                    g.coderhelm_writes(&wip, (path, SHORTER), "SHOP-42: Shorter");
+                }
+            }
+            let ended = [("status", text("completed"))];
+            r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
+            let mark = owed.then_some(proof::OWED_LISTED);
+            proof::save_owed(&r.state, TEAM, &r.run, mark).await;
+            let went = goes_on_to_planned_work(&r.state, TEAM, &r.run, 7).await;
+            assert_eq!(went, goes_on, "{}", r.whole_story());
+            let row = r.row();
+            let status = if goes_on { "awaiting_ci" } else { "completed" };
+            assert_eq!(row["status"], json!(status), "{row:#}");
+            assert_eq!(row["planned_owed"].is_null(), !owed, "{row:#}");
         }
     });
 }

@@ -1014,6 +1014,29 @@ pub const OWED_FIELD: &str = "planned_owed";
 pub const OWED_LOOK: &str = "look";
 pub const OWED_LISTED: &str = "listed";
 
+/// Whether the run owes a round for planned work ([`OWED_FIELD`]). Not known
+/// is no: the mark stays for whoever looks next.
+pub async fn is_owed(state: &WorkerState, team_id: &str, run_id: &str) -> bool {
+    let read = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .consistent_read(true)
+        .key("team_id", super::attr_s(team_id))
+        .key("run_id", super::attr_s(run_id))
+        .projection_expression("#o")
+        .expression_attribute_names("#o", OWED_FIELD)
+        .send()
+        .await;
+    match read {
+        Ok(r) => r.item.is_some_and(|i| i.contains_key(OWED_FIELD)),
+        Err(e) => {
+            tracing::warn!(run_id, error = %e, "Could not read whether a planned-work round is owed");
+            false
+        }
+    }
+}
+
 /// `None` takes the mark away.
 pub async fn save_owed(state: &WorkerState, team_id: &str, run_id: &str, owed: Option<&str>) {
     let write = state

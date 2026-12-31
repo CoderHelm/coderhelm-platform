@@ -540,6 +540,9 @@ pub async fn run(
 
     if comments.is_empty() && msg.review_body.is_empty() && !has_ci_failures {
         info!(run_id = %msg.run_id, "All comments already answered and CI green — skipping feedback");
+        if goes_on_to_planned_work(state, &msg).await {
+            return Ok(());
+        }
 
         // Nothing left to do and CI is green — a salvaged DRAFT PR would
         // otherwise never be marked ready (only resume paths did that).
@@ -1419,7 +1422,9 @@ Rules:
             },
         )
         .await;
-        super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, "completed").await;
+        if !goes_on_to_planned_work(state, &msg).await {
+            super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, "completed").await;
+        }
         return Ok(());
     }
 
@@ -1681,7 +1686,10 @@ Rules:
                         &format!("its changes couldn't land on the pull request: {why}"),
                     )
                     .await;
-                    super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, "completed").await;
+                    if !goes_on_to_planned_work(state, &msg).await {
+                        super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, "completed")
+                            .await;
+                    }
                     return Ok(());
                 }
             }
@@ -2156,11 +2164,11 @@ Rules:
         )
         .await;
     }
-    let final_status = if code_pushed {
-        "awaiting_ci"
-    } else {
-        "completed"
-    };
+    // So does a run that still owes a round for planned work: the resume starts
+    // it. Changes that are held wait for the person, and it for them.
+    let goes_on = code_pushed
+        || (held.is_empty() && super::proof::is_owed(state, &msg.team_id, &msg.run_id).await);
+    let final_status = if goes_on { "awaiting_ci" } else { "completed" };
 
     // A terminal completion must leave the PR ready for review. Every other
     // completion path marks it ready (resume review-pass, the CI-green early
@@ -2261,7 +2269,7 @@ Rules:
         // request, through the one gate (`common::run_ending`).
         .run_status(
             ":s",
-            &if code_pushed {
+            &if goes_on {
                 common::run_ending::working(common::run_ending::Working::AwaitingCi, &msg.run_id)
             } else {
                 common::run_ending::gate(
@@ -2314,9 +2322,9 @@ Rules:
     // The team's counters already have these tokens: each model call is
     // counted as it happens (common::usage).
 
-    // If code was pushed, schedule a delayed resume to watch for CI
-    if code_pushed {
-        info!(run_id = %msg.run_id, "Feedback pushed code — scheduling CI check");
+    // If code was pushed or planned work is owed, schedule a delayed resume
+    if goes_on {
+        info!(run_id = %msg.run_id, code_pushed, "The run goes on after its feedback — scheduling a resume");
         if !state.config.ci_fix_queue_url.is_empty() {
             let resume_body = serde_json::json!({
                 "type": "resume",
@@ -4378,7 +4386,22 @@ pub(crate) async fn close_own_pr_outside(
     true
 }
 
+/// [`super::resume::goes_on_to_planned_work`] for the run of `msg`.
+async fn goes_on_to_planned_work(state: &WorkerState, msg: &FeedbackMessage) -> bool {
+    let (team_id, run_id) = (&msg.team_id, &msg.run_id);
+    Box::pin(super::resume::goes_on_to_planned_work(
+        state,
+        team_id,
+        run_id,
+        msg.installation_id,
+    ))
+    .await
+}
+
 async fn finish_without_change(state: &WorkerState, msg: &FeedbackMessage) {
+    if goes_on_to_planned_work(state, msg).await {
+        return;
+    }
     let now = chrono::Utc::now().to_rfc3339();
     let wrote = state
         .dynamo
