@@ -5426,6 +5426,13 @@
               "$ref": "#/components/schemas/Note"
             }
           },
+          "told": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Told"
+            },
+            "description": "What it asked, what it was answered and why it stopped."
+          },
           "cursor": {
             "type": "string",
             "description": "The next `after`."
@@ -12565,6 +12572,18 @@
           },
           "followup_run": {
             "type": "string"
+          },
+          "read": {
+            "type": "boolean",
+            "description": "The run's agent is known to have read it. An older server doesn't\nsay."
+          },
+          "read_at": {
+            "type": "string",
+            "description": "When (RFC 3339), if that is known."
+          },
+          "mine": {
+            "type": "boolean",
+            "description": "The person who asks wrote it."
           }
         }
       },
@@ -12602,6 +12621,18 @@
                 "description": "The message as the run keeps it, while the run works: the machine\nit works on may read it before the server hands it over."
               }
             ]
+          },
+          "id": {
+            "type": "string",
+            "description": "The message's id. Empty from an older server."
+          },
+          "read": {
+            "type": "boolean",
+            "description": "The run's agent is known to have read it."
+          },
+          "read_at": {
+            "type": "string",
+            "description": "When (RFC 3339), if that is known."
           }
         }
       },
@@ -12614,6 +12645,10 @@
         "properties": {
           "text": {
             "type": "string"
+          },
+          "key": {
+            "type": "string",
+            "description": "The sender's own name for the message, at most 64 characters: sent\nagain with the same one, it is kept once."
           }
         }
       },
@@ -14079,6 +14114,13 @@
             },
             "description": "Ids now in the session's input."
           },
+          "read": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ids Claude read: it had them in its session, and then answered or\nused a tool."
+          },
           "replied": {
             "type": "array",
             "items": {
@@ -14580,6 +14622,36 @@
             "format": "int64",
             "description": "All of them.",
             "minimum": 0
+          }
+        }
+      },
+      "Told": {
+        "type": "object",
+        "description": "A question the run asked, an answer it got in CoderHelm, or why it\nstopped.",
+        "required": [
+          "id",
+          "kind",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable within the run."
+          },
+          "at": {
+            "type": "string",
+            "description": "RFC 3339, empty when it isn't known."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`question`, `answer` or `error`."
+          },
+          "by_name": {
+            "type": "string",
+            "description": "Who answered."
+          },
+          "text": {
+            "type": "string"
           }
         }
       },

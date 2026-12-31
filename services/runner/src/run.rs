@@ -1916,7 +1916,19 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                         // session ends as a one-shot run does.
                         input.lock().unwrap_or_else(|e| e.into_inner()).take();
                     }
-                    crate::steer_io::Heard::Reply(ids, reply) => {
+                    crate::steer_io::Heard::Read(read) => {
+                        steer_post(
+                            ctx,
+                            c,
+                            &runner_api::steer::Taken {
+                                round: c.round,
+                                epoch: c.epoch,
+                                read,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    crate::steer_io::Heard::Reply(ids, reply, read) => {
                         crate::runlog::write(&c.run_id, "reply", &reply);
                         steer_post(
                             ctx,
@@ -1926,6 +1938,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                                 epoch: c.epoch,
                                 replied: ids,
                                 reply,
+                                read,
                                 ..Default::default()
                             },
                         );

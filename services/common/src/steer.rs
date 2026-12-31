@@ -197,6 +197,17 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = "I'll leave the migration alone and use parse_postcode.")]
     pub reply: String,
+    /// When its agent, having been given it, first answered or went on
+    /// working (RFC 3339). Empty while that isn't known: the run taking the
+    /// message (`picked_at`) isn't its agent reading it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = "2026-12-18T15:04:19Z")]
+    pub read_at: String,
+    /// The sender's own name for this message, so that one sent again
+    /// because no answer came is kept once. Never shown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(ignore)]
+    pub key: String,
     /// The run that goes on with it, when it started one (Retry).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = "")]
@@ -258,6 +269,8 @@ impl Message {
             picked_at: String::new(),
             picked_by: String::new(),
             reply: String::new(),
+            read_at: String::new(),
+            key: String::new(),
             followup_run: String::new(),
             done_at: String::new(),
             coded: false,
@@ -353,6 +366,18 @@ impl Message {
         chrono::DateTime::parse_from_rfc3339(self.at.trim()).ok()
     }
 
+    /// Whether its agent is known to have read it: it answered or worked on
+    /// after it, or a plan or finished work was made with it.
+    pub fn was_read(&self) -> bool {
+        let live = self.route == Route::Live.as_str();
+        !self.read_at.is_empty()
+            || !self.reply.is_empty()
+            || self.planned
+            || self.coded
+            || !self.had_in.is_empty()
+            || (!self.done_at.is_empty() && !live)
+    }
+
     /// Waiting for the running agent.
     pub fn waiting(&self) -> bool {
         self.route == Route::Live.as_str() && self.picked_at.is_empty()
@@ -371,6 +396,8 @@ impl Message {
             ("picked_at", &self.picked_at),
             ("picked_by", &self.picked_by),
             ("reply", &self.reply),
+            ("read_at", &self.read_at),
+            ("key", &self.key),
             ("followup_run", &self.followup_run),
             ("done_at", &self.done_at),
         ] {
@@ -420,6 +447,8 @@ impl Message {
             picked_at: g("picked_at"),
             picked_by: g("picked_by"),
             reply: g("reply"),
+            read_at: g("read_at"),
+            key: g("key"),
             followup_run: g("followup_run"),
             planned: yes("planned"),
             given_before: yes("given_before"),
@@ -1375,12 +1404,33 @@ pub async fn append(
     run: &str,
     m: &Message,
 ) -> Result<(), AppendError> {
+    append_once(dynamo, table, team, run, m).await.map(|_| ())
+}
+
+/// The message `m` is, when it was sent already: the same person's with the
+/// same key and words.
+pub fn sent_before<'a>(list: &'a [Message], m: &Message) -> Option<&'a Message> {
+    let same = |l: &&Message| l.key == m.key && l.by == m.by && l.text == m.text;
+    list.iter().find(same).filter(|_| !m.key.is_empty())
+}
+
+/// [`append`], unless the run has it ([`sent_before`]): then that one.
+pub async fn append_once(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    run: &str,
+    m: &Message,
+) -> Result<Option<Message>, AppendError> {
     modify(dynamo, table, team, run, |list| {
+        if let Some(there) = sent_before(list, m) {
+            return Ok(Changed::Keep(Some(there.clone())));
+        }
         if list.iter().filter(|m| !m.is_quiet()).count() >= MAX_MESSAGES {
             return Err(AppendError::Full);
         }
         list.push(m.clone());
-        Ok(Changed::Write(()))
+        Ok(Changed::Write(None))
     })
     .await
 }
@@ -1661,7 +1711,22 @@ pub async fn mark_taken(
     .unwrap_or(false)
 }
 
-/// Keeps the agent's first words after it read messages `ids`.
+/// Its agent answered or went on working with messages `ids` just now, and
+/// `reply` are its first words then (none when it only worked).
+pub async fn mark_read(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    run: &str,
+    ids: &[String],
+    reply: &str,
+) {
+    let now = chrono::Utc::now().to_rfc3339();
+    keep_reply(dynamo, table, team, run, ids, reply, &now).await;
+}
+
+/// Keeps the agent's first words after it read messages `ids`. When it read
+/// them isn't known.
 pub async fn set_reply(
     dynamo: &aws_sdk_dynamodb::Client,
     table: &str,
@@ -1670,18 +1735,34 @@ pub async fn set_reply(
     ids: &[String],
     reply: &str,
 ) {
+    keep_reply(dynamo, table, team, run, ids, reply, "").await;
+}
+
+async fn keep_reply(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    run: &str,
+    ids: &[String],
+    reply: &str,
+    read_at: &str,
+) {
     let line = reply_line(reply);
-    if line.is_empty() {
+    if line.is_empty() && read_at.is_empty() {
         return;
     }
     let _ = modify(dynamo, table, team, run, |list| {
         let mut any = false;
-        for m in list
-            .iter_mut()
-            .filter(|m| ids.contains(&m.id) && m.reply.is_empty())
-        {
-            m.reply.clone_from(&line);
-            any = true;
+        for m in list.iter_mut().filter(|m| ids.contains(&m.id)) {
+            // One it answered without a time was read before now.
+            if !read_at.is_empty() && m.read_at.is_empty() && m.reply.is_empty() {
+                m.read_at = read_at.to_string();
+                any = true;
+            }
+            if !line.is_empty() && m.reply.is_empty() {
+                m.reply.clone_from(&line);
+                any = true;
+            }
         }
         Ok(if any {
             Changed::Write(())
@@ -1697,7 +1778,8 @@ pub async fn set_reply(
 pub trait Inbox: Send + Sync {
     /// The messages waiting for `run`, now marked taken.
     async fn take(&self, run: &str) -> Vec<Message>;
-    /// The agent's first words after it read `ids`.
+    /// The agent answered or worked on with `ids`, first with these words
+    /// (none when it only worked).
     async fn reply(&self, run: &str, ids: &[String], text: &str);
 }
 
@@ -1714,7 +1796,7 @@ impl Inbox for RunInbox {
         take_live(&self.dynamo, &self.table, &self.team, run, "cloud").await
     }
     async fn reply(&self, run: &str, ids: &[String], text: &str) {
-        set_reply(&self.dynamo, &self.table, &self.team, run, ids, text).await;
+        mark_read(&self.dynamo, &self.table, &self.team, run, ids, text).await;
     }
 }
 
@@ -1725,6 +1807,8 @@ pub struct Watch {
     last: Mutex<Option<Instant>>,
     every: Duration,
     awaiting: Mutex<Vec<String>>,
+    /// Those of them known as read: the agent worked on without a word.
+    read: Mutex<Vec<String>>,
     /// Who wrote what of the messages taken so far.
     heard: Mutex<Vec<(String, String)>>,
 }
@@ -1739,6 +1823,7 @@ impl Watch {
             last: Mutex::new(None),
             every,
             awaiting: Mutex::new(Vec::new()),
+            read: Mutex::new(Vec::new()),
             heard: Mutex::new(Vec::new()),
         }
     }
@@ -1787,17 +1872,25 @@ pub async fn check() -> Option<String> {
     Some(note(&taken))
 }
 
-/// After a model turn: the agent's text, kept as the reply to the messages
-/// it just read (once).
+/// After a model turn: the messages it was given are read, and the agent's
+/// first text is kept as its reply to them (once).
 pub async fn replied(text: &str) {
     let Ok(watch) = WATCH.try_with(Arc::clone) else {
         return;
     };
-    if reply_line(text).is_empty() {
-        return;
-    }
-    let ids: Vec<String> =
-        std::mem::take(&mut *watch.awaiting.lock().unwrap_or_else(|e| e.into_inner()));
+    let ids: Vec<String> = {
+        let mut awaiting = watch.awaiting.lock().unwrap_or_else(|e| e.into_inner());
+        let mut read = watch.read.lock().unwrap_or_else(|e| e.into_inner());
+        if reply_line(text).is_empty() {
+            let mut new = awaiting.clone();
+            new.retain(|id| !read.contains(id));
+            read.extend(new.iter().cloned());
+            new
+        } else {
+            read.clear();
+            std::mem::take(&mut *awaiting)
+        }
+    };
     if ids.is_empty() {
         return;
     }
@@ -2140,6 +2233,24 @@ mod tests {
         assert!(quiet.last().unwrap().text.starts_with('o'));
     }
 
+    /// Taken by the run isn't read by its agent.
+    #[test]
+    fn only_an_answer_or_work_done_with_it_shows_that_a_message_was_read() {
+        let of = |route: Route, f: &dyn Fn(&mut Message)| {
+            let mut m = Message::new("u1", "Priya", Source::Cli, "Use the helper", route);
+            f(&mut m);
+            m.was_read()
+        };
+        let taken = |m: &mut Message| m.picked_at = "2026-12-18T15:04:12Z".into();
+        let done = |m: &mut Message| m.done_at = "2026-12-18T15:40:00Z".into();
+        assert!(!of(Route::Live, &|_| {}) && !of(Route::Live, &taken));
+        // Its pull request came, and the agent may have stopped before it.
+        assert!(!of(Route::Live, &done) && of(Route::FixRound, &done));
+        assert!(of(Route::Live, &|m| m.read_at = "2026-12-18T15:04:19Z".into()));
+        assert!(of(Route::FixRound, &|m| m.reply = "I use it.".into()));
+        assert!(of(Route::Carried, &|m| m.planned = true));
+    }
+
     struct Fake {
         waiting: Mutex<Vec<Message>>,
         replies: Mutex<Vec<(String, Vec<String>, String)>>,
@@ -2178,6 +2289,9 @@ mod tests {
                 // Nothing it writes for GitHub from here on repeats it.
                 let told = Told::known(Vec::new(), "");
                 assert_eq!(told.clean(text, ""), "what was asked for.");
+                // It works on first, and says something later.
+                replied("").await;
+                replied("").await;
                 replied("I'll use the helper. Then the tests.").await;
                 replied("Another turn.").await;
             })
@@ -2185,8 +2299,9 @@ mod tests {
         })
         .await;
         let r = fake.replies.lock().unwrap();
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].0, "run-1");
-        assert_eq!(r[0].1, vec![m.id.clone()]);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0], ("run-1".into(), vec![m.id.clone()], "".into()));
+        assert_eq!(r[1].1, vec![m.id.clone()]);
+        assert!(r[1].2.starts_with("I'll use"));
     }
 }

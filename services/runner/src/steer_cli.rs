@@ -106,6 +106,7 @@ impl Talk for Remote {
                 &format!("/api/runner/runs/{}/say", clean(run)),
                 &SayPost {
                     text: text.to_string(),
+                    ..Default::default()
                 },
             )
             .map_err(words)
@@ -1046,6 +1047,9 @@ pub fn cmd_stop(args: &[String]) -> i32 {
 
 /// `coderhelm say <run> "message"`.
 pub fn cmd_say(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--json") {
+        return crate::talk::cmd_say_json(args);
+    }
     let Some(key) = args.first().filter(|a| !a.starts_with('-')) else {
         eprintln!("Which run? coderhelm say <run> \"Use the existing helper\"");
         return 2;
@@ -1063,7 +1067,7 @@ pub fn cmd_say(args: &[String]) -> i32 {
     let rows = r.runs().unwrap_or_default();
     let run = resolve(&rows, key);
     let has = |f: &str| args.iter().any(|a| a == f);
-    if !text.is_empty() && (has("--now") || has("--json")) {
+    if !text.is_empty() && has("--now") {
         let text = text.join(" ");
         if let Err(e) = runner_api::steer::check(&text) {
             eprintln!("{e}");
@@ -1073,15 +1077,15 @@ pub fn cmd_say(args: &[String]) -> i32 {
             Ok(r) => r,
             Err(c) => return c,
         };
-        if has("--now") && row.since == 0 {
+        if row.since == 0 {
             let why = format!(
                 "{} doesn't work on this machine, so it reads a message at its next step. Send it without --now.",
                 row.ticket
             );
-            return answer(&row, has("--json"), &Err(why), 5);
+            return answer(&row, false, &Err(why), 5);
         }
-        let done = tell(&r, &row.run_id, &text, has("--now"), row.since > 0);
-        return answer(&row, has("--json"), &done, 1);
+        let done = tell(&r, &row.run_id, &text, true, true);
+        return answer(&row, false, &done, 1);
     }
     if text.is_empty() {
         let Some(mut tty) = crate::form::Tty::open() else {

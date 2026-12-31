@@ -1,0 +1,309 @@
+//! Invented runs only.
+
+use super::*;
+use runner_api::steer::Told;
+use std::cell::RefCell;
+
+const RUN: &str = "01JRUNFORTALKAAAAAAAAAAAAA";
+
+fn at(s: i64) -> String {
+    let t = chrono::DateTime::from_timestamp(1_797_604_200 + s, 0).unwrap();
+    t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn said(id: &str, s: i64, text: &str) -> Said {
+    Said {
+        id: id.into(),
+        at: at(s),
+        by_name: "Priya".into(),
+        text: text.into(),
+        ..Default::default()
+    }
+}
+
+fn wrote(s: i64, text: &str) -> Note {
+    Note {
+        at: at(s),
+        text: text.into(),
+    }
+}
+
+/// A stand-in for CoderHelm and the run's record here.
+#[derive(Default)]
+struct World {
+    c: RefCell<Conversation>,
+    /// The record: what each line has, and where it starts.
+    lines: RefCell<Vec<String>>,
+    h: Here,
+    asked: RefCell<Vec<String>>,
+}
+
+impl World {
+    fn page(&self, after: Option<&str>) -> (Value, String) {
+        let mut ask = |after: &str| {
+            self.asked.borrow_mut().push(after.to_string());
+            let mut c = self.c.borrow().clone();
+            c.notes.retain(|n| n.at.as_str() > after);
+            Ok(c)
+        };
+        let dir = std::env::temp_dir().join(format!("chr-talk-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("stream");
+        std::fs::write(&file, self.lines.borrow().concat()).unwrap();
+        let stream = |part: Part| {
+            let mut w = Work::default();
+            match part {
+                Part::From(n) => w.file_from(&file, n).then_some(w),
+                _ => {
+                    w.file_from(&file, 0);
+                    Some(w)
+                }
+            }
+        };
+        let (p, c, lost) = page(after_of(after), &self.h, &mut ask, &stream).unwrap();
+        let v = answer(RUN, &p, &c, lost);
+        let _ = std::fs::remove_dir_all(&dir);
+        let cursor = v["cursor"].as_str().unwrap().to_string();
+        (v, cursor)
+    }
+
+    fn does(&self, s: i64, id: &str, block: Value) {
+        let v = json!({"type": "assistant", "timestamp": at(s),
+            "message": {"id": id, "content": [block]}});
+        self.lines.borrow_mut().push(format!("{v}\n"));
+    }
+}
+
+fn texts(v: &Value) -> Vec<&str> {
+    let all = v["items"].as_array().unwrap().iter();
+    all.map(|i| i["text"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn a_cloud_run_is_told_in_order_with_only_what_is_known() {
+    let w = World::default();
+    *w.c.borrow_mut() = Conversation {
+        status: "failed".into(),
+        messages: vec![
+            Said {
+                mine: true,
+                picked_at: at(12),
+                read_at: at(14),
+                read: true,
+                reply: "I keep it.".into(),
+                ..said("01JMA", 10, "Keep the postcode.\nAnd its label.\u{1b}[2J")
+            },
+            said("01JMB", 20, "Add a test"),
+        ],
+        notes: vec![
+            wrote(1, "Planning"),
+            wrote(11, "Tool: read_file \u{2014} path: src/cart.ts"),
+        ],
+        told: vec![
+            Told {
+                id: "asked-q1".into(),
+                at: at(5),
+                kind: "question".into(),
+                text: "Which stores?".into(),
+                ..Default::default()
+            },
+            Told {
+                id: "answered-q1".into(),
+                at: at(6),
+                kind: "answer".into(),
+                by_name: "Sam".into(),
+                text: "Every store".into(),
+            },
+            Told {
+                id: "stopped".into(),
+                kind: "error".into(),
+                text: "The build broke.".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let (v, _) = w.page(None);
+    assert_eq!(
+        texts(&v),
+        [
+            "Planning",
+            "Which stores?",
+            "Every store",
+            "Keep the postcode.\nAnd its label.",
+            "Reading src/cart.ts",
+            "I keep it.",
+            "Add a test",
+            "The build broke."
+        ]
+    );
+    let i = &v["items"];
+    assert_eq!(
+        i[3],
+        json!({"id": "01JMA", "at": at(10), "from": "you", "name": "Priya", "kind": "message",
+            "text": "Keep the postcode.\nAnd its label.", "state": "read", "read_when": at(14)})
+    );
+    assert_eq!(i[1]["kind"], "question");
+    assert_eq!(
+        (&i[2]["kind"], &i[2]["from"]),
+        (&json!("answer"), &json!("person"))
+    );
+    // Cloud steps are sentences alone.
+    assert_eq!(i[4]["kind"], "step");
+    assert!(i[4].get("command").is_none() && i[4].get("files").is_none());
+    // When it replied and stopped isn't known, nor that the other was read.
+    assert!(i[5].get("at").is_none() && i[7].get("at").is_none());
+    assert_eq!(i[6]["state"], "sent");
+    assert!(i[6].get("read_when").is_none());
+    assert_eq!(v["read"], json!([{"id": "01JMA", "read_when": at(14)}]));
+    assert!(v.get("missed").is_none() && v.get("more").is_none());
+}
+
+#[test]
+fn after_a_cursor_only_what_is_new_is_told_and_late_replies_too() {
+    let w = World::default();
+    w.c.borrow_mut().messages = vec![said("01JMA", 10, "Keep the postcode")];
+    w.c.borrow_mut().notes = vec![wrote(1, "Planning"), wrote(20, "Writing the code")];
+    let (v, first) = w.page(None);
+    assert_eq!(v["items"].as_array().unwrap().len(), 3);
+    let (v, same) = w.page(Some(&first));
+    assert_eq!((texts(&v).len(), &same), (0, &first));
+    // It asked for what came since the last note alone.
+    assert!(w.asked.borrow().last().unwrap().as_str() > at(19).as_str());
+    // The reply belongs to a message told long ago.
+    w.c.borrow_mut().messages[0].reply = "I keep it.".into();
+    w.c.borrow_mut().messages[0].read = true;
+    let (v, next) = w.page(Some(&first));
+    assert_eq!(texts(&v), ["I keep it."]);
+    assert_eq!(v["read"], json!([{"id": "01JMA"}]));
+    assert!(texts(&w.page(Some(&next)).0).is_empty());
+    // One that was sent before the last note, and arrived after it.
+    w.c.borrow_mut()
+        .messages
+        .push(said("01JMB", 15, "Add a test"));
+    assert_eq!(texts(&w.page(Some(&next)).0), ["Add a test"]);
+    // An item's own id does too.
+    let id = w.page(None).0["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let v = w.page(Some(&id)).0;
+    assert_eq!(texts(&v)[0], "Keep the postcode");
+    assert!(v.get("missed").is_none());
+}
+
+#[test]
+fn a_mark_that_is_gone_gives_the_newest_and_says_so() {
+    let w = World::default();
+    w.c.borrow_mut().notes = vec![wrote(1, "Planning"), wrote(20, "Writing the code")];
+    let (_, cursor) = w.page(None);
+    w.c.borrow_mut().notes = vec![wrote(30, "Testing it")];
+    for odd in [
+        cursor.as_str(),
+        "01JNOSUCHITEM",
+        "c9_what_is_this",
+        "\u{1b}",
+    ] {
+        let (v, _) = w.page(Some(odd));
+        assert_eq!(texts(&v), ["Testing it"], "{odd}");
+        assert!(v["missed"].as_str().unwrap().contains("newest"), "{odd}");
+    }
+}
+
+#[test]
+fn a_long_talk_comes_in_pages_without_a_gap() {
+    let w = World::default();
+    w.c.borrow_mut().notes = vec![wrote(0, "Start")];
+    let (_, mut cursor) = w.page(None);
+    let more = (1..=450).map(|n| wrote(n, &format!("Step {n}")));
+    w.c.borrow_mut().notes.extend(more);
+    let mut got = Vec::new();
+    for more in [true, true, false] {
+        let (v, next) = w.page(Some(&cursor));
+        assert_eq!(v.get("more").is_some(), more);
+        got.extend(texts(&v).iter().map(|t| t.to_string()));
+        cursor = next;
+    }
+    let want: Vec<String> = (1..=450).map(|n| format!("Step {n}")).collect();
+    assert_eq!(got, want);
+    let (v, _) = w.page(None);
+    assert_eq!((texts(&v).len(), &v["earlier"]), (PAGE, &json!(true)));
+}
+
+#[test]
+fn a_run_here_has_its_commands_and_files_once() {
+    let mut w = World::default();
+    let ms = |s: i64| millis(&at(s)).unwrap();
+    w.h = Here {
+        session: true,
+        log: Some((ms(0), ms(30))),
+        own: ["I keep it.".to_string()].into(),
+    };
+    w.does(
+        2,
+        "a",
+        json!({"type": "text", "text": "I start with the cart."}),
+    );
+    let read = json!({"type": "tool_use", "id": "t1", "name": "Read",
+        "input": {"file_path": "src/cart.ts"}});
+    w.does(3, "b", read);
+    let run = json!({"type": "tool_use", "id": "t2", "name": "Bash",
+        "input": {"command": "npm test", "description": "run the tests"}});
+    w.does(4, "c", run);
+    // CoderHelm's shorter word of the same, and one from before.
+    w.c.borrow_mut().notes = vec![wrote(-60, "Planning"), wrote(3, "Editing src/cart.ts")];
+    let mut m = said("01JMA", 5, "Keep the postcode");
+    m.reply = "I keep it.".into();
+    w.c.borrow_mut().messages = vec![m];
+    let (v, cursor) = w.page(None);
+    assert_eq!(
+        texts(&v),
+        [
+            "Planning",
+            "I start with the cart.",
+            "Read src/cart.ts",
+            "Run the tests",
+            "Keep the postcode"
+        ]
+    );
+    assert_eq!(v["items"][2]["files"], json!(["src/cart.ts"]));
+    assert_eq!(v["items"][3]["command"], "npm test");
+    assert!(v["items"][3].get("files").is_none());
+    // Its own words are the reply: told once.
+    w.does(8, "d", json!({"type": "text", "text": "I keep it."}));
+    let (v, next) = w.page(Some(&cursor));
+    assert_eq!(texts(&v), ["I keep it."]);
+    assert!(texts(&w.page(Some(&next)).0).is_empty());
+    // The ids stay the same however much of the record is read.
+    let all = w.page(None).0;
+    assert_eq!(all["items"][5]["id"], v["items"][0]["id"]);
+    // The record began anew.
+    w.lines.borrow_mut().clear();
+    w.does(40, "e", json!({"type": "text", "text": "Again."}));
+    let v = w.page(Some(&next)).0;
+    assert!(v.get("missed").is_some(), "{v}");
+}
+
+#[test]
+fn a_mark_says_the_same_when_it_is_read_again() {
+    let m = Mark {
+        message: "01JMB".into(),
+        open: vec!["01JMA".into(), "01JMB".into()],
+        note: "n1797604200000-0a1b2c3d".into(),
+        told: vec!["0a1b2c3d".into()],
+        here: (4096, 2),
+    };
+    assert_eq!(Mark::read(&m.write()), Some(m));
+    let none = Mark::default();
+    assert_eq!(Mark::read(&none.write()), Some(none));
+}
+
+#[test]
+fn secrets_and_escape_codes_are_left_out() {
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    let t = text(&format!(
+        "Use {key}\n\u{1b}]0;x\u{7}\u{1b}[31mred\u{1b}[0m  \n"
+    ));
+    assert!(!t.contains(&key) && !t.contains('\u{1b}'), "{t}");
+    assert!(t.contains('\n') && t.contains("red"), "{t}");
+}

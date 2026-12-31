@@ -60,6 +60,7 @@ fn main() {
         },
         "runs" => coderhelm_runner::steer_cli::cmd_runs(rest),
         "say" => coderhelm_runner::steer_cli::cmd_say(rest),
+        "talk" => coderhelm_runner::talk::cmd_talk(rest),
         "cancel" => coderhelm_runner::steer_cli::cmd_cancel(rest),
         "interrupt" => coderhelm_runner::steer_cli::cmd_interrupt(rest),
         "continue" => coderhelm_runner::steer_cli::cmd_continue(rest),

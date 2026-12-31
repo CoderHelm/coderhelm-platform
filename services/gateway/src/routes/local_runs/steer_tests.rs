@@ -1626,6 +1626,65 @@ async fn only_someone_typing_counts_as_there() {
     }
 }
 
+/// What a program reads of a run's talk: who wrote each message, whether it
+/// was read, what was asked and answered, and why the run stopped.
+#[tokio::test]
+async fn a_conversation_says_what_was_read_asked_and_answered() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let asked = json!({"asked_at": "2026-12-18T14:01:00Z",
+        "questions": [{"id": "q1", "question": "Which stores?"}]});
+    let answers = json!([{"question_id": "q1", "question": "Which stores?",
+        "answer": "Every store", "author": "Sam", "answered_at": "2026-12-18T14:05:00Z"}]);
+    let more = [
+        ("questions", json!(asked.to_string())),
+        ("answers", json!(answers.to_string())),
+        ("error_message", json!("The build broke.")),
+    ];
+    put_run(&f, "RUN1", "failed", &more);
+    let table = &state.config.runs_table_name;
+    let mut ids = Vec::new();
+    for by in [PRIYA, SAM] {
+        use common::steer::{Message, Route, Source};
+        let mut m = Message::new(by, "", Source::Cli, "Keep it", Route::Live);
+        m.key = "k1".into();
+        let kept = common::steer::append(&state.dynamo, table, TEAM, "RUN1", &m).await;
+        kept.unwrap();
+        ids.push(m.id);
+    }
+    let by = "local:dev_1";
+    common::steer::mark_taken(&state.dynamo, table, TEAM, "RUN1", &ids[1], by, "").await;
+    let one = &ids[..1];
+    common::steer::mark_read(&state.dynamo, table, TEAM, "RUN1", one, "").await;
+    let r = steer::conversation(
+        State(state.clone()),
+        bearer(&tok),
+        Path("RUN1".into()),
+        Default::default(),
+    );
+    let (s, v) = read(r.await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let m = &v["messages"];
+    assert_eq!((&m[0]["mine"], &m[0]["read"]), (&json!(true), &json!(true)));
+    assert!(!m[0]["read_at"].as_str().unwrap().is_empty());
+    // Taken by the machine isn't read by Claude.
+    assert!(
+        m[1].get("mine").is_none() && m[1].get("read").is_none(),
+        "{m}"
+    );
+    assert!(!v.to_string().contains("k1"), "{v}");
+    assert_eq!(
+        v["told"],
+        json!([
+            {"id": "asked-q1", "at": "2026-12-18T14:01:00Z", "kind": "question",
+                "text": "Which stores?"},
+            {"id": "answered-q1", "at": "2026-12-18T14:05:00Z", "kind": "answer",
+                "by_name": "Sam", "text": "Every store"},
+            {"id": "stopped", "kind": "error", "text": "The build broke."},
+        ])
+    );
+}
+
 /// A program that follows runs reads what each does now. That never counts as
 /// the person being there, and the rows are otherwise the same.
 #[tokio::test]

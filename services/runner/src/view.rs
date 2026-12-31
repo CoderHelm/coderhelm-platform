@@ -3598,6 +3598,7 @@ mod tests {
                 id: id.into(),
                 at: "2027-01-15T08:00:05Z".into(),
                 start: 1,
+                place: (0, 0),
                 what,
             })),
             ..Default::default()

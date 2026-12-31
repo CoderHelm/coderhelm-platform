@@ -42,6 +42,8 @@ Settings
 Runs
   coderhelm runs [--json] [--here]   what runs here, what waits for your yes, and your team's runs
   coderhelm say <run> \"...\"   tell a run what to do differently; it reads it at its next step (--now: at once)
+  coderhelm say <run> --json    the same for a program, with the text on standard input
+  coderhelm talk <run> [--json] [--after <cursor>]   what was said and done on it, or only what is new since
   coderhelm attach [run]        look inside a run: its plan, its live log, and a word to it (q leaves; the run goes on)
   coderhelm interrupt <run>     stop it where it is; its work is kept and it waits for you
   coderhelm continue <run>      let an interrupted run go on

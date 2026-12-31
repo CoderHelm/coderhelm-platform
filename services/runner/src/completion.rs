@@ -32,6 +32,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("asks", "what runs are asking you to allow"),
     ("allow", "answer a run's ask: once, always or deny"),
     ("say", "tell a run what to do differently"),
+    ("talk", "what was said and done on a run"),
     ("attach", "look inside a run and talk to it"),
     ("interrupt", "stop a run where it is; it waits for you"),
     ("continue", "let an interrupted run go on"),

@@ -1851,6 +1851,7 @@ pub fn give(
             if post.pushed.is_none() && !post.note.is_empty() {
                 let words = runner_api::steer::SayPost {
                     text: post.note.clone(),
+                    ..Default::default()
                 };
                 let r: Result<serde_json::Value, ApiError> =
                     api.call(dev, &handover::path_of(&h.run_id, "say"), &words);

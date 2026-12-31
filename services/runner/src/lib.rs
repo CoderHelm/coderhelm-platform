@@ -85,6 +85,7 @@ pub mod stream;
 pub mod style;
 pub mod suggest;
 pub mod take_session;
+pub mod talk;
 pub mod term;
 pub mod tickets_view;
 pub mod unit;

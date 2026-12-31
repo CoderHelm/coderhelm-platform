@@ -356,51 +356,51 @@ const STREAM_END: u64 = 1024 * 1024;
 /// What Claude did and does on this machine, from the run's own record.
 /// `session`: Claude is there; without it nothing it began goes on.
 fn steps(w: &Work, session: bool) -> Vec<RunStep> {
-    use crate::work::{State, READS_OUTPUT, STOPS_COMMAND};
-    let mut out: Vec<RunStep> = w
-        .items
-        .iter()
-        .filter_map(|i| {
-            let What::Tool {
-                verb,
-                on,
-                state,
-                full,
-                ..
-            } = &i.what
-            else {
-                return None;
-            };
-            let ran = verb == "Run";
-            let title = if ran {
-                sentence(on)
-            } else {
-                format!("{verb} {on}").trim().to_string()
-            };
-            let on_going = *state == State::Running && session;
-            let went = match state {
-                State::Failed => " (failed)",
-                State::Running | State::Stopped if !on_going => " (stopped)",
-                _ => "",
-            };
-            let command = ran && ![READS_OUTPUT, STOPS_COMMAND].contains(&on.as_str());
-            let page = on.starts_with("https://") || on.starts_with("http://");
-            Some(RunStep {
-                title: format!("{title}{went}"),
-                state: if on_going { NOW } else { DONE }.into(),
-                at: i.at.clone(),
-                command: match (command, full.is_empty()) {
-                    (true, true) => on.clone(),
-                    _ => full.clone(),
-                },
-                files: match verb.as_str() {
-                    "Read" | "Edit" | "Write" if !on.is_empty() && !page => vec![on.clone()],
-                    _ => Vec::new(),
-                },
-            })
-        })
-        .collect();
+    let all = w.items.iter().filter_map(|i| step_of(i, session));
+    let mut out: Vec<RunStep> = all.collect();
     out.split_off(out.len().saturating_sub(STEPS))
+}
+
+/// The step `i` is, if it is one.
+pub(crate) fn step_of(i: &crate::work::Item, session: bool) -> Option<RunStep> {
+    use crate::work::{State, READS_OUTPUT, STOPS_COMMAND};
+    let What::Tool {
+        verb,
+        on,
+        state,
+        full,
+        ..
+    } = &i.what
+    else {
+        return None;
+    };
+    let ran = verb == "Run";
+    let title = if ran {
+        sentence(on)
+    } else {
+        format!("{verb} {on}").trim().to_string()
+    };
+    let on_going = *state == State::Running && session;
+    let went = match state {
+        State::Failed => " (failed)",
+        State::Running | State::Stopped if !on_going => " (stopped)",
+        _ => "",
+    };
+    let command = ran && ![READS_OUTPUT, STOPS_COMMAND].contains(&on.as_str());
+    let page = on.starts_with("https://") || on.starts_with("http://");
+    Some(RunStep {
+        title: format!("{title}{went}"),
+        state: if on_going { NOW } else { DONE }.into(),
+        at: i.at.clone(),
+        command: match (command, full.is_empty()) {
+            (true, true) => on.clone(),
+            _ => full.clone(),
+        },
+        files: match verb.as_str() {
+            "Read" | "Edit" | "Write" if !on.is_empty() && !page => vec![on.clone()],
+            _ => Vec::new(),
+        },
+    })
 }
 
 /// Puts what the run does now, its steps, tasks, plan and pull request into

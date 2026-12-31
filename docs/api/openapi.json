@@ -5394,6 +5394,13 @@
             ],
             "type": "boolean"
           },
+          "read_at": {
+            "description": "When its agent, having been given it, first answered or went on\nworking (RFC 3339). Empty while that isn't known: the run taking the\nmessage (`picked_at`) isn't its agent reading it.",
+            "examples": [
+              "2026-12-18T15:04:19Z"
+            ],
+            "type": "string"
+          },
           "reply": {
             "description": "The agent's first words after it read the message.",
             "examples": [
