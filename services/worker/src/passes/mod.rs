@@ -1691,6 +1691,7 @@ mod plan_shape;
 pub mod plan_sync;
 /// A plan across repositories stays whole while its tasks are ticked.
 mod plan_whole;
+pub mod planned_cases;
 /// Plugin runs, publishing, source sync and results.
 pub mod plugins;
 mod pr;

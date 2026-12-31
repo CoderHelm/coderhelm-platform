@@ -926,6 +926,19 @@ pub fn fix_feedback(lines: &[String]) -> String {
     )
 }
 
+/// [`fix_feedback`] with the plan's tasks: making the change smaller never
+/// takes out what they name.
+pub fn fix_feedback_with_plan(lines: &[String], tasks: &str) -> String {
+    let feedback = fix_feedback(lines);
+    if tasks.trim().is_empty() {
+        return feedback;
+    }
+    format!(
+        "{feedback}\n\nThe plan's tasks are below. Keep everything they name while you settle the items: every test case the plan lists stays (cases that differ only in their values may be one table), and so does every file and helper it asks for.\n{}",
+        common::truncate_str(tasks.trim(), 12_000)
+    )
+}
+
 /// What is still open after the fix rounds, for Open items.
 pub fn open_findings(f: &PrFacts, plan: &PlanResult) -> Vec<Finding> {
     let mut lines = blocking(f, plan);
@@ -1628,12 +1641,17 @@ async fn e2e_missing(w: &super::proof::Work<'_>, paths: &[String]) -> String {
 
 /// Where the change is wider than its ticket (`minimal_change`), read
 /// against the base text of the changed code files and the ticket's own
-/// words, less what the coder's notes keep with a reason.
+/// words, less what the coder's notes keep with a reason and the helpers the
+/// plan names. A test out of proportion loses only the cases nobody asked
+/// for (`planned_cases`).
 async fn wider(
     w: &super::proof::Work<'_>,
     diff: &Diff,
     notes: &str,
+    people: &[(String, String)],
+    usage: &mut crate::models::TokenUsage,
 ) -> Vec<super::minimal_change::Widening> {
+    use super::minimal_change::Kind;
     let (owner, repo) = (&w.msg.repo_owner, &w.msg.repo_name);
     let mut base = Vec::new();
     for (path, _, _) in diff
@@ -1660,10 +1678,35 @@ async fn wider(
         common::run_questions::answers_note(&w.msg.answers)
     );
     let found = super::minimal_change::check(diff, &base, &ticket, has_probe);
-    super::minimal_change::standing(&found, notes)
+    let (sizes, mut out): (Vec<_>, Vec<_>) = super::minimal_change::standing(&found, notes)
         .into_iter()
+        .filter(|f| !super::planned_cases::names_helper(&w.plan.tasks, f))
         .cloned()
-        .collect()
+        .partition(|f| f.kind == Kind::TestSize);
+    if let Some(size) = sizes.first() {
+        let known = w.ledger.update(|l| l.asked_cases.clone());
+        let cases = super::planned_cases::listed(diff, &known);
+        let unasked =
+            super::planned_cases::judge(w.provider, usage, &cases, w.plan, &ticket, people).await;
+        if let Some(unasked) = unasked {
+            w.ledger.update(|l| {
+                l.asked_cases.extend(
+                    cases
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !unasked.contains(i))
+                        .map(|(_, c)| (c.path.clone(), c.title.clone())),
+                )
+            });
+            let named = super::planned_cases::finding(&cases, &unasked, &size.what);
+            out.extend(
+                super::minimal_change::standing(&named, notes)
+                    .into_iter()
+                    .cloned(),
+            );
+        }
+    }
+    out
 }
 
 /// A bench for a run whose steps never had the time for the sandbox, past
@@ -1923,7 +1966,9 @@ async fn check_and_fix(
                 .await;
         }
         facts.e2e_missing = e2e_missing(w, &paths).await;
-        facts.wider = wider(w, &diff, &evidence.notes).await;
+        let comments = super::scope_ledger::comments(w.github, w.msg, w.branch).await;
+        let people = super::scope_ledger::people(w.msg, &comments);
+        facts.wider = wider(w, &diff, &evidence.notes, &people, usage).await;
         // Fixture ids invented while the run looked up the real ones.
         let looked: Vec<String> = evidence.lookups.iter().map(|l| l.line.clone()).collect();
         facts
@@ -1938,8 +1983,6 @@ async fn check_and_fix(
             secs_left() >= SANDBOX_STEP_SECS,
         )
         .await;
-        let comments = super::scope_ledger::comments(w.github, w.msg, w.branch).await;
-        let people = super::scope_ledger::people(w.msg, &comments);
         let mut ledger = super::scope_ledger::load_or_seed(
             w.state,
             &w.msg.team_id,
@@ -2012,7 +2055,7 @@ async fn check_and_fix(
             w.branch,
             w.rules,
             w.repo_instructions,
-            Some(&fix_feedback(&blocking)),
+            Some(&fix_feedback_with_plan(&blocking, &w.plan.tasks)),
             "medium",
             w.provider,
             usage,

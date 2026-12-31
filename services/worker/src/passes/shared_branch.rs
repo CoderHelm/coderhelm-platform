@@ -40,20 +40,28 @@ pub(crate) struct SharedBranch {
 
 impl std::fmt::Display for SharedBranch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "`{}` is ", self.branch)?;
-        match &self.why {
-            Why::Default => f.write_str("the repository's default branch")?,
-            Why::Releases => f.write_str("the branch the team releases from")?,
-            Why::Kept => f.write_str("a branch teams release or work from")?,
-            Why::Protected => f.write_str("protected on GitHub")?,
-            Why::Unread => f.write_str("a branch whose rules CoderHelm can't read")?,
-            Why::BaseOf(n) => write!(f, "the base of pull request #{n}")?,
-        }
-        f.write_str(", and CoderHelm doesn't update a shared branch")
+        write!(
+            f,
+            "`{}` is {}, and CoderHelm doesn't update a shared branch",
+            self.branch, self.why
+        )
     }
 }
 
 impl std::error::Error for SharedBranch {}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Why::Default => "the repository's default branch",
+            Why::Releases => "the branch the team releases from",
+            Why::Kept => "a branch teams release or work from",
+            Why::Protected => "protected on GitHub",
+            Why::Unread => "a branch whose rules CoderHelm can't read",
+            Why::BaseOf(n) => return write!(f, "the base of pull request #{n}"),
+        })
+    }
+}
 
 impl SharedBranch {
     /// With who brings `base` in instead.

@@ -9911,6 +9911,124 @@ async fn jira_app(r: &Replay) -> Arc<Mutex<Vec<Value>>> {
     wrote
 }
 
+/// What looks like a secret in a text of a run reaches neither GitHub nor the
+/// ticket, a commit's message included; the run's page says once that
+/// something was left out, never what. A text without one says nothing.
+#[test]
+fn a_secret_in_a_runs_texts_is_left_out() {
+    use common::left_out::{LEFT_OUT, PAGE_LINE};
+    deep(|| async {
+        // Built here, so no file holds one.
+        let token = format!("{}_{}", "ghp", "R8kq2ZxV7mWb4Lt9Nc3Yf6Hd1Ps5Jg0Ae8Uo");
+        for held in [false, true] {
+            let r = Replay::first_round_landed().await;
+            let wrote = jira_app(&r).await;
+            let gh = crate::clients::github::GitHubClient::new(
+                &r.state.secrets.github_app_id,
+                &r.state.secrets.github_private_key,
+                4242,
+                &r.state.http,
+            )
+            .unwrap();
+            let words = match held {
+                true => format!("Signs in with {token} now"),
+                false => "Signs in with 5140682c224b0d3a22bfd597aa11bb22cc33dd44 now".to_string(),
+            };
+            let base = r.git.lock().unwrap().base.clone();
+            let mut commits = vec![];
+            for _ in 0..2 {
+                let run = Some((TEAM.to_string(), r.run.clone()));
+                let writes = async {
+                    let parents = [base.clone()];
+                    let made = gh
+                        .put_commit("fernway", "shop", &words, &base, &parents)
+                        .await;
+                    commits.push(made.unwrap());
+                    let said = gh.create_issue_comment("fernway", "shop", 7, &words).await;
+                    said.unwrap();
+                    let say = common::conversation::Say::note("note", words.clone());
+                    let on = crate::passes::conversation::jira(
+                        &r.state, TEAM, "SHOP-42", say, "note", "Note",
+                    );
+                    Box::pin(on).await.unwrap();
+                };
+                crate::passes::run_stop::watched(&r.state, run, writes).await;
+            }
+            let want = words.replace(&token, LEFT_OUT);
+            assert_eq!(commits.len(), 2);
+            for sha in &commits {
+                let at = format!("/repos/fernway/shop/git/commits/{sha}");
+                let made = r.git.lock().unwrap().answer("GET", &at, b"").1;
+                assert_eq!(made["message"], json!(want));
+            }
+            let said = r.git.lock().unwrap().said.clone();
+            assert!(said.ends_with(&[want.clone(), want.clone()]), "{said:?}");
+            let on_ticket = wrote.lock().unwrap().clone();
+            assert!(!on_ticket.is_empty());
+            for c in &on_ticket {
+                // A ticket is told no commit hashes, so that text is shorter there.
+                let there = c["comment"].as_str().unwrap();
+                assert!(there.starts_with("Signs in with"), "{c}");
+                assert_eq!(there.contains(LEFT_OUT), held, "{c}");
+            }
+            let page = r.row()["progress_notes"].to_string();
+            assert_eq!(page.matches(PAGE_LINE).count(), usize::from(held), "{page}");
+            assert!(!page.contains(&token), "{page}");
+        }
+    });
+}
+
+/// A status on GitHub holds its text once more in a hidden marker, as JSON.
+/// A value in quotes and a private key are left out of the whole comment, and
+/// the same status said again, by a step that reads the thread, writes nothing.
+#[test]
+fn a_secret_is_left_out_of_a_statuss_marker_too() {
+    use common::conversation::{read_marker, Say};
+    use common::left_out::LEFT_OUT;
+    deep(|| async {
+        // Built here, so no file holds one.
+        let value = format!("{}{}", "q7Rk2ZxV9mWb4Lt8Nc3Y", "f6Hd1Ps5Jg0Ae7Uo2Kz4");
+        let line = format!("MIIEowIBAAKCAQEA{value}{value}");
+        let key = format!(
+            "-----BEGIN {k}-----\n{line}\n-----END {k}-----",
+            k = "PRIVATE KEY"
+        );
+        for (n, text, secret) in [
+            (
+                0,
+                format!("The setup has apiKey = \"{value}\" in it."),
+                value,
+            ),
+            (2, format!("The setup has this:\n{key}\nin it."), line),
+        ] {
+            let r = Replay::first_round_landed().await;
+            let before = r.git.lock().unwrap().said.len();
+            // Each step reads the thread anew.
+            for step in [n, n + 1] {
+                let gh = crate::clients::github::GitHubClient::new(
+                    &r.state.secrets.github_app_id,
+                    &r.state.secrets.github_private_key,
+                    4300 + step,
+                    &r.state.http,
+                )
+                .unwrap();
+                let say = Say::status("setup", text.clone());
+                crate::passes::conversation::github(&gh, "fernway", "shop", 7, say)
+                    .await
+                    .unwrap();
+            }
+            let said = r.git.lock().unwrap().said.clone();
+            assert_eq!(said.len(), before + 1, "{said:?}");
+            let raw = said.last().unwrap();
+            assert!(!raw.contains(&secret), "{raw}");
+            let kept = read_marker(raw).expect("the marker is whole");
+            assert!(kept.parts[0].body.contains(LEFT_OUT), "{raw}");
+            // Once in sight, and once more in the marker at least.
+            assert!(raw.matches(LEFT_OUT).count() >= 2, "{raw}");
+        }
+    });
+}
+
 /// On a Jira ticket a yes is answered in a comment of its own that links the
 /// run's page, once for the comments of the same hour, and starts no run.
 #[test]

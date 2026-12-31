@@ -118,12 +118,12 @@ pub async fn run(
             if !jira_repo.is_empty() {
                 jira_labels.push(format!("coderhelm:{jira_repo}"));
             }
-            let payload = serde_json::json!({
+            let payload = common::left_out::clean(&serde_json::json!({
                 "projectKey": project_key,
                 "summary": task.title,
                 "description": description,
                 "labels": jira_labels,
-            });
+            }));
 
             match state
                 .http
@@ -918,12 +918,12 @@ pub async fn continue_tasks(
             if !jira_repo.is_empty() {
                 jira_labels.push(format!("coderhelm:{jira_repo}"));
             }
-            let payload = serde_json::json!({
+            let payload = common::left_out::clean(&serde_json::json!({
                 "projectKey": project_key,
                 "summary": task.title,
                 "description": description,
                 "labels": jira_labels,
-            });
+            }));
 
             match state
                 .http

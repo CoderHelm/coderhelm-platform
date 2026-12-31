@@ -90,6 +90,7 @@ pub struct Stop {
     fired: AtomicBool,
     notify: Notify,
     held: Mutex<Vec<String>>,
+    left_out: AtomicBool,
 }
 
 impl Stop {
@@ -107,6 +108,7 @@ impl Stop {
             fired: AtomicBool::new(false),
             notify: Notify::new(),
             held: Mutex::new(Vec::new()),
+            left_out: AtomicBool::new(false),
         })
     }
 
@@ -159,6 +161,16 @@ impl Stop {
     /// The writes refused after the stop, in order.
     pub fn held(&self) -> Vec<String> {
         self.held.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+
+    /// A text of this run was sent without something that looked like a
+    /// secret (`left_out`): the run says so, never what it was.
+    pub fn text_left_out(&self) {
+        self.left_out.store(true, Ordering::SeqCst);
+    }
+
+    pub fn left_out(&self) -> bool {
+        self.left_out.load(Ordering::SeqCst)
     }
 }
 
