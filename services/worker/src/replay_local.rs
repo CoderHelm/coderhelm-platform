@@ -2162,6 +2162,37 @@ fn a_ticket_across_two_repositories_is_checked_on_the_machine_in_each() {
     });
 }
 
+/// The machine had the message and built one of the two repositories: the
+/// other's coder still gets it, and it is followed after that.
+#[test]
+fn a_message_is_followed_only_where_the_machine_built() {
+    deep(|| async {
+        let (mut r, landing) = two_repositories_done().await;
+        let runs = r.state.config.runs_table_name.clone();
+        let db = (&r.state.dynamo, runs.as_str());
+        let word = [wrote("Show it in italics")];
+        let kept = common::steer::keep_carried(db.0, db.1, TEAM, &r.run, &word).await;
+        assert_eq!(kept.unwrap().len(), 1);
+        r.machine_reads_the_brief().await;
+        let key = Tables::part_key(TEAM, &r.run, 1, "fernway/mail");
+        let t = r.tables();
+        let mut part: common::local_runs::store::PartUpload = t.blob(&key).await.unwrap().unwrap();
+        part.accepted.commits.clear();
+        t.put_blob(&key, &part).await.unwrap();
+        crate::passes::local_run::land::run(&r.state, landing)
+            .await
+            .unwrap();
+        let word = r.messages().remove(0);
+        assert!(word.unread(), "{word:?}");
+        assert_eq!(word.had_in, ["fernway/shop"]);
+        r.codes_the_plan(NOTED, "Show the gift note");
+        r.go_on().await;
+        let word = r.messages().remove(0);
+        assert_eq!(word.had_in, ["fernway/shop", "fernway/mail"]);
+        assert!(!word.done_at.is_empty(), "{word:?}\n{}", r.whole_story());
+    });
+}
+
 /// The worker stopped once the first repository's branch had moved: picked up
 /// again, that branch stays as it is, the second lands, and both pull requests
 /// open.
@@ -8529,6 +8560,103 @@ fn a_message_stays_open_while_a_repository_is_owed() {
         }
         let word = r.messages().remove(0);
         assert!(!word.unread() && !word.done_at.is_empty(), "{word:?}");
+    });
+}
+
+/// A Retry may still build a repository without a pull request, and its coder
+/// has yet to follow the message: it stays open, and the page names that
+/// repository with its reason, once.
+#[test]
+fn a_message_stays_open_for_a_repository_without_a_pull_request() {
+    use crate::passes::words;
+    use common::plan_repos::{Part, PlanRepos, LEFT_OUT};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        r.retries_in("failed", |m| m.words = vec![wrote("Show it in italics")])
+            .await;
+        let left_out = Part {
+            held: LEFT_OUT.into(),
+            ..Default::default()
+        };
+        let not_allowed = Part {
+            no_access: "Allow CoderHelm's coder to open a pull request in fernway/mail in the \
+                        team's agent permissions"
+                .into(),
+            grantor: "team_admin".into(),
+            ..Default::default()
+        };
+        for (other, why) in [
+            (left_out, "nothing of the plan could be built there"),
+            (
+                not_allowed,
+                "CoderHelm can't open a pull request there yet. Allow CoderHelm's coder to open",
+            ),
+        ] {
+            let plan = PlanRepos {
+                plan_repo: "fernway/shop".into(),
+                parts: vec![
+                    Part {
+                        repo: "fernway/shop".into(),
+                        pr: 1,
+                        ..Default::default()
+                    },
+                    Part {
+                        repo: "fernway/mail".into(),
+                        ..other
+                    },
+                ],
+            };
+            nobody_coded_it(&r).await;
+            words::had_in(&r.state, TEAM, &r.run, "fernway/shop").await;
+            // The step runs again, with another note in between.
+            for note in ["The step starts again", "And again"] {
+                words::followed_in_all(&r.state, (TEAM, &r.run), &plan, 1, &[]).await;
+                crate::passes::add_progress_note(&r.state, TEAM, &r.run, note).await;
+            }
+            let word = r.messages().remove(0);
+            assert!(word.unread() && word.done_at.is_empty(), "{word:?}");
+            let page = r.row()["progress_notes"].to_string();
+            let line = format!("didn't reach a coder in fernway/mail: {why}");
+            assert_eq!(page.matches(&line).count(), 1, "{page}");
+        }
+    });
+}
+
+/// A run from before CoderHelm noted which repository's coder had a message:
+/// the page doesn't say for sure that it reached nobody there.
+#[test]
+fn an_earlier_coder_nobody_noted_may_have_had_it() {
+    use crate::passes::words;
+    use common::plan_repos::{Part, PlanRepos};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        r.retries_in("failed", |m| {
+            m.words = vec![common::steer::Message {
+                given_before: true,
+                ..wrote("Show it in italics")
+            }]
+        })
+        .await;
+        nobody_coded_it(&r).await;
+        words::had_in(&r.state, TEAM, &r.run, "fernway/mail").await;
+        let part = |repo: &str| Part {
+            repo: repo.into(),
+            pr: 1,
+            ..Default::default()
+        };
+        let plan = PlanRepos {
+            plan_repo: "fernway/shop".into(),
+            parts: vec![part("fernway/shop"), part("fernway/mail")],
+        };
+        let merged = [("fernway/shop".to_string(), 1)];
+        words::followed_in_all(&r.state, (TEAM, &r.run), &plan, 1, &merged).await;
+        assert!(r.messages()[0].unread(), "{:?}", r.messages());
+        let page = r.row().to_string();
+        let says = "may not have reached a coder in fernway/shop: its pull request #1 is merged";
+        assert!(page.contains(says), "{page}");
+        assert!(!page.contains("didn't reach a coder"), "{page}");
     });
 }
 

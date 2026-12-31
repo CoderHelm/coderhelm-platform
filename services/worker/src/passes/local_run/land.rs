@@ -1445,7 +1445,14 @@ async fn land(
             .await?;
             sets.extend(super::sent_work::after_landing(t, m).await?);
             t.set_run(team, run_id, &sets).await?;
-            crate::passes::words::coded(state, team, run_id).await;
+            let plan = crate::passes::plan_continue::repos_of(state, team, run_id).await;
+            match plan.is_some_and(|p| p.parts.len() > 1) {
+                true => {
+                    let here = format!("{owner}/{repo}");
+                    crate::passes::words::had_in(state, team, run_id, &here).await;
+                }
+                false => crate::passes::words::coded(state, team, run_id).await,
+            }
             super::notice(
                 state,
                 team,
@@ -1803,6 +1810,9 @@ async fn land_parts(
             &usage,
         )
         .await;
+        // The plan's other repositories may still have to follow what was
+        // written: `followed_in_all` says when each of them did.
+        crate::passes::words::had_in(state, team, run_id, &l.repo).await;
         if !lock_note.is_empty() {
             crate::passes::add_progress_note(
                 state,
@@ -1853,7 +1863,6 @@ async fn land_parts(
         .collect::<Vec<_>>(),
     )
     .await?;
-    crate::passes::words::coded(state, team, run_id).await;
     super::notice(
         state,
         team,
