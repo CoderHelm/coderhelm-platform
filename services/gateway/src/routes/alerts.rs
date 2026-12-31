@@ -1236,7 +1236,10 @@ pub fn notify_line(
             "No fix started: today's alert token budget was reached.".to_string()
         }
         Outcome::DailyCap => "No fix started: this rule reached its daily limit.".to_string(),
-        Outcome::Misconfigured => "No fix started: the rule's repo is invalid.".to_string(),
+        Outcome::Misconfigured => {
+            "No fix started: this team isn't connected to the rule's repository on GitHub."
+                .to_string()
+        }
         // The reminder's line is built from its episode.
         Outcome::Reminded => String::new(),
         Outcome::RoutePaused | Outcome::Error | Outcome::Suppressed | Outcome::Clearing => {
@@ -1607,7 +1610,14 @@ async fn start_run(
         error!(topic, repo = %rule.repo, "Alert rule has a malformed repo");
         return Ok(Outcome::Misconfigured);
     };
-    let installation_id = super::api::get_team_installation_id(state, &route.team_id).await?;
+    let installation_id = match super::api::get_team_installation_id(state, &route.team_id).await {
+        Ok(id) => id,
+        Err(StatusCode::BAD_REQUEST) => {
+            warn!(topic, ticket = %tid, repo = %rule.repo, "Alert not taken: the team has no GitHub connection");
+            return Ok(Outcome::Misconfigured);
+        }
+        Err(e) => return Err(e),
+    };
     // Lets the worker find this alert (and its Teams channel) when it opens
     // the pull request, to post the follow-up card with the link.
     let ttl = chrono::Utc::now().timestamp().max(0) as u64 + 30 * DAY_SECS;

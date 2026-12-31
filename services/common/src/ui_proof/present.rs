@@ -37,6 +37,20 @@ fn img(src: &str, alt: &str, width: u32) -> String {
     }
 }
 
+/// Frames a comment shows, at most: the check has the rest.
+const COMMENT_FRAMES: usize = 3;
+
+/// The pull request's own decisive frames on one line, for a comment.
+pub fn comment_frames(st: &State) -> String {
+    st.criteria
+        .iter()
+        .map(|c| img(c.head.decisive("desktop"), "This pull request", 260))
+        .filter(|i| !i.is_empty())
+        .take(COMMENT_FRAMES)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The verdict in a few words, from the change's side.
 pub fn verdict_words(v: &Verdict, base_ref: &str) -> String {
     let base = base_words(base_ref);
@@ -45,6 +59,7 @@ pub fn verdict_words(v: &Verdict, base_ref: &str) -> String {
         Verdict::AlreadyTrue => {
             format!("Works on this pull request, and already worked on {base}.")
         }
+        Verdict::Works => "Works on this pull request.".to_string(),
         Verdict::HeadOnly(_) => format!("Works on this pull request; {base} couldn't be checked."),
         Verdict::Fails(w) => {
             format!("Still broken on this pull request: {w}. CoderHelm is fixing it.")
@@ -85,6 +100,7 @@ pub fn tally(st: &State) -> String {
     let count = |f: &dyn Fn(&Verdict) -> bool| v.iter().filter(|(_, x)| f(x)).count();
     let shown = count(&|x| *x == Verdict::Shown);
     let before = count(&|x| *x == Verdict::AlreadyTrue);
+    let works = count(&|x| *x == Verdict::Works);
     let only = count(&|x| matches!(x, Verdict::HeadOnly(_)));
     let fails = count(&|x| matches!(x, Verdict::Fails(_)));
     let open = count(&|x| matches!(x, Verdict::Unverified(_)));
@@ -118,6 +134,12 @@ pub fn tally(st: &State) -> String {
             if p { "work" } else { "works" }
         )
     });
+    part(works, &|s, p| {
+        format!(
+            "{s} {} on this pull request",
+            if p { "work" } else { "works" }
+        )
+    });
     part(only, &|s, p| {
         format!(
             "{s} {} on this pull request, with {base} not checked",
@@ -139,6 +161,12 @@ pub fn tally(st: &State) -> String {
 
 fn sides_line(st: &State) -> String {
     let head = st.head_side.label();
+    if st.after_only() {
+        return format!(
+            "Checked on `{}`: this pull request on {head}.",
+            short(&st.head)
+        );
+    }
     let base = if st.base_side.how.browsed() {
         format!(
             "`{}` on {}",
@@ -216,8 +244,10 @@ fn criterion_block(i: usize, c: &CriterionProof, st: &State) -> String {
             st.base_side.label()
         );
         let head = format!("After \u{b7} this pull request on {}", st.head_side.label());
-        out.push_str("\n\n");
-        out.push_str(&side_frame(&base, &c.base, &c.criterion));
+        if !c.base.skipped {
+            out.push_str("\n\n");
+            out.push_str(&side_frame(&base, &c.base, &c.criterion));
+        }
         out.push_str("\n\n");
         out.push_str(&side_frame(&head, &c.head, &c.criterion));
     }
@@ -334,7 +364,9 @@ pub fn summary(st: &State, run_url: &str) -> String {
     let open = st.unverified();
     out.push_str("\n**Couldn't check:**");
     if open.is_empty() {
-        if st.screen {
+        if st.after_only() {
+            out.push_str(" nothing; every criterion ran with every frame kept.");
+        } else if st.screen {
             out.push_str(" nothing; every criterion ran on both sides with every frame kept.");
         } else {
             out.push_str(" nothing needed it.");

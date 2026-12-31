@@ -14,8 +14,10 @@ use runner_api::verdict::VerdictState;
 use runner_api::AuthKind;
 
 use crate::daemon::Status;
+use crate::field::Field;
+use crate::plain;
 use crate::runlog;
-use crate::runs::{ago_words, repo_names, time_words, tokens_words, Group, Row, Said, Task};
+use crate::runs::{ago_words, place_words, repo_names, time_words, Group, Row, Said, Stage, Task};
 use crate::style::{cut, width, wrap, Line, Paint, Tone};
 use crate::work::{Item, State, Under, What};
 
@@ -24,6 +26,12 @@ use crate::work::{Item, State, Under, What};
 const WIDEST: usize = 140;
 /// From here a run's plan stands beside its log.
 const SIDE_BY_SIDE: usize = 104;
+/// From here, and on this many lines, the picked run stands beside the list.
+const TWO_PANES: (usize, usize) = (116, 16);
+/// How long a run here may write nothing before the screen says so, and how
+/// old CoderHelm's news of one elsewhere may get.
+const QUIET: i64 = 3 * 60;
+const OLD_NEWS: i64 = 10 * 60;
 
 const SPIN: [&str; 8] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇", "⠏", "⠹"];
 const SPIN_ASCII: [&str; 8] = ["|", "/", "-", "\\", "|", "/", "-", "\\"];
@@ -38,11 +46,10 @@ pub enum Foot {
     Keys,
     /// The last key's answer.
     Note(Tone, String),
-    /// A line being typed: the question, the text, the cursor (characters).
+    /// A line being typed: the question and the text with its cursor.
     Input {
         ask: String,
-        text: String,
-        at: usize,
+        text: Field,
         hints: Vec<Hint>,
     },
     /// A question answered by one key.
@@ -66,8 +73,10 @@ pub struct Page<'a> {
     /// Columns the list wants, when its titles need more than [`WIDEST`].
     pub wide: usize,
     pub p: Paint,
-    /// The newest steps of the picked run, under it on the list.
-    pub peek: &'a [Line],
+    /// The picked run's steps, as far as they are known.
+    pub steps: &'a [Entry],
+    /// What the picked run does now, and for how many seconds.
+    pub doing: Option<&'a (String, u64)>,
 }
 
 impl Page<'_> {
@@ -143,21 +152,45 @@ pub fn machine_state(status: Option<&Status>, now: i64) -> (Tone, &'static str, 
     (tone, word, v.state)
 }
 
-fn slots(status: Option<&Status>, busy: usize) -> (String, String) {
-    let n = (status.map_or(0, |s| s.slots) as usize).max(busy);
-    match (busy, n) {
+/// How many runs this computer has and has room for, and how many of the
+/// person's work elsewhere: in full, those here alone, and short.
+fn slots(g: &Page) -> [String; 3] {
+    let busy = g.rows.iter().filter(|r| r.since > 0).count();
+    let n = (g.status.map_or(0, |s| s.slots) as usize).max(busy);
+    let away = g
+        .rows
+        .iter()
+        .filter(|r| r.since == 0 && r.stage == Stage::Working);
+    let (away, cloud) = away.fold((0, true), |(n, c), r| (n + 1, c && r.works_at == "cloud"));
+    let (long, short) = match (busy, n - busy) {
         (0, 0) => (String::new(), String::new()),
         (0, 1) => ("room for 1 run".into(), "1 free".into()),
-        (0, n) => (format!("room for {n} runs"), format!("{n} free")),
-        (b, n) => (format!("{b} of {n} running"), format!("{b} of {n}")),
-    }
+        (0, f) => (format!("room for {f} runs"), format!("{f} free")),
+        (b, f) => {
+            let runs = some(b, "run here", "runs here");
+            let room = match f {
+                0 => "no room for more".into(),
+                f => format!("room for {f} more"),
+            };
+            (format!("{runs}, {room}"), format!("{b} here, {f} free"))
+        }
+    };
+    let there = match (away, cloud) {
+        (0, _) => String::new(),
+        (n, true) => format!("{n} in the cloud"),
+        (n, false) => format!("{n} elsewhere"),
+    };
+    let full: Vec<&str> = [long.as_str(), there.as_str()]
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect();
+    [full.join(g.p.dot()), long, short]
 }
 
 fn header(g: &Page) -> Vec<Line> {
     let (w, p) = (g.inner(), &g.p);
     let (tone, word, state) = machine_state(g.status, g.now);
-    let busy = g.rows.iter().filter(|r| r.since > 0).count();
-    let (long, short) = slots(g.status, busy);
+    let [full, here, short] = slots(g);
     let left = Line::new()
         .bold(" CoderHelm")
         .text("  ")
@@ -168,10 +201,11 @@ fn header(g: &Page) -> Vec<Line> {
     // The most that fits, from everything to the state alone.
     let mut top = left.clone();
     for (names, right) in [
-        (vec![machine, team], &long),
-        (vec![machine], &long),
+        (vec![machine, team], &full),
+        (vec![machine], &full),
+        (vec![machine], &here),
         (vec![machine], &short),
-        (vec![], &long),
+        (vec![], &here),
         (vec![], &short),
     ] {
         let names: Vec<&str> = names.into_iter().filter(|n| !n.is_empty()).collect();
@@ -263,6 +297,16 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
                 v.push(("e", "earlier runs"));
             }
         }
+        // It is being cancelled: nothing else can be asked of it.
+        (Group::Working, _)
+            if r.since > 0 && matches!(r.status.as_str(), "cancelled" | "closed") =>
+        {
+            v.extend([
+                ("enter", "look inside"),
+                ("d", "changes"),
+                ("o", "web page"),
+            ]);
+        }
         (Group::Working, _) => {
             v.extend([("enter", "look inside"), ("s", "say")]);
             if r.since > 0 {
@@ -280,21 +324,28 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
                 v.push(("m", "move"));
             }
             v.push(("o", "web page"));
+            if !r.pr_url.is_empty() {
+                v.push(("p", "pull request"));
+            }
         }
         (Group::Recent, _) => {
             v.push(("enter", "look inside"));
+            if r.can_retry {
+                v.push(("r", "try again"));
+            }
+            if !r.pr_url.is_empty() {
+                v.push(("p", "pull request"));
+            }
             if r.earlier {
                 v.push(("e", "hide earlier runs"));
             } else if r.runs > 1 {
                 v.push(("e", "earlier runs"));
             }
-            v.extend([("s", "say"), ("o", "web page")]);
-            if !r.pr_url.is_empty() {
-                v.push(("p", "pull request"));
+            // CoderHelm takes no message to these.
+            if !matches!(r.status.as_str(), "" | "archived" | "retried" | "paused") {
+                v.push(("s", "say"));
             }
-            if r.can_retry {
-                v.push(("r", "try again"));
-            }
+            v.push(("o", "web page"));
             if r.status == "running" {
                 if mine {
                     v.push(("t", "take over"));
@@ -302,6 +353,9 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
                 v.push(("x", "cancel"));
             }
         }
+    }
+    if !r.plan.is_empty() {
+        v.push(("v", "plan"));
     }
     if r.logged && r.state != "awaiting_start" {
         v.push(("l", "log"));
@@ -373,7 +427,6 @@ pub(crate) fn footer(g: &Page, keys: &[Hint], last: &[Hint]) -> Vec<Line> {
         Foot::Input {
             ask,
             text,
-            at,
             hints: h,
         } => {
             let lead = Line::new()
@@ -381,40 +434,16 @@ pub(crate) fn footer(g: &Page, keys: &[Hint], last: &[Hint]) -> Vec<Line> {
                 .bold(cut(ask, w / 2, p))
                 .tone(Tone::Run, p.sym(" › ", " > "));
             let room = w.saturating_sub(lead.width() + 1).max(4);
-            // The part of the text around the cursor.
-            let chars: Vec<char> = text.chars().collect();
-            let at = (*at).min(chars.len());
-            let mut from = at;
-            let mut used = 1;
-            while from > 0 {
-                let c = width(&chars[from - 1].to_string());
-                if used + c > room {
-                    break;
-                }
-                used += c;
-                from -= 1;
-            }
-            let mut to = at;
-            while to < chars.len() {
-                let c = width(&chars[to].to_string());
-                if used + c > room + 1 {
-                    break;
-                }
-                used += c;
-                to += 1;
-            }
-            let s = |a: usize, b: usize| chars[a..b].iter().collect::<String>();
-            let on = if at < to { s(at, at + 1) } else { " ".into() };
-            out.push(lead.text(s(from, at)).cursor(&on).text(if at < to {
-                s(at + 1, to)
-            } else {
-                String::new()
-            }));
+            out.push(lead.typed(text, room, p));
             out.push(hints(h, &[], w));
         }
     }
     out
 }
+
+/// The keys at the bottom name at most this many of the picked run; `?` has
+/// them all.
+const FEW: usize = 4;
 
 /// Header, as much of `body` as fits with `see` (a range of its lines) on
 /// the screen, and the footer at the bottom.
@@ -426,6 +455,18 @@ pub(crate) fn assemble(
     foot: Vec<Line>,
 ) -> Vec<Line> {
     let room = g.h.saturating_sub(head.len() + foot.len());
+    let mut out = head;
+    out.extend(scrolled(body, see, room, &g.p));
+    out.extend(foot);
+    let over = out.len().saturating_sub(g.h);
+    out.drain(..over);
+    out.into_iter()
+        .map(|l| l.fit(g.w.saturating_sub(1).max(1), &g.p))
+        .collect()
+}
+
+/// `body` on exactly `room` lines, with `see` on them.
+fn scrolled(body: Vec<Line>, see: (usize, usize), room: usize, p: &Paint) -> Vec<Line> {
     let mut from = 0;
     if body.len() > room {
         let (a, b) = see;
@@ -437,7 +478,7 @@ pub(crate) fn assemble(
     let more_above = from > 0;
     let more_below = body.len() > from + room;
     let mut shown: Vec<Line> = body.into_iter().skip(from).take(room).collect();
-    let mark = |t: &str| Line::new().dim(format!(" {} {t}", g.p.sym("…", "...")));
+    let mark = |t: &str| Line::new().dim(format!(" {} {t}", p.sym("…", "...")));
     if room > 4 {
         if more_above && a_free(see, from) {
             shown[0] = mark("more above");
@@ -448,14 +489,7 @@ pub(crate) fn assemble(
         }
     }
     shown.resize(room, Line::new());
-    let mut out = head;
-    out.extend(shown);
-    out.extend(foot);
-    let over = out.len().saturating_sub(g.h);
-    out.drain(..over);
-    out.into_iter()
-        .map(|l| l.fit(g.w.saturating_sub(1).max(1), &g.p))
-        .collect()
+    shown
 }
 
 fn a_free(see: (usize, usize), from: usize) -> bool {
@@ -499,175 +533,910 @@ fn name(r: &Row, tw: usize, room: usize, on: bool, p: &Paint) -> Line {
     }
 }
 
-/// A bar of `w` columns with `done` of `total` filled.
-fn bar(done: u32, total: u32, w: usize, p: &Paint) -> Line {
-    let full = (done as usize * w)
-        .checked_div(total as usize)
-        .unwrap_or(0)
-        .min(w);
-    Line::new()
-        .tone(Tone::Run, p.sym("━", "#").repeat(full))
-        .dim(p.sym("─", "-").repeat(w - full))
+// ── How a run stands ───────────────────────────────────────────────────
+
+/// The marks: each is another shape, so they differ without colour too.
+fn good(p: &Paint) -> &'static str {
+    p.sym("✓", "+")
+}
+fn bad(p: &Paint) -> &'static str {
+    p.sym("✗", "x")
+}
+fn at_work(p: &Paint) -> &'static str {
+    p.sym("▸", "*")
+}
+fn to_do(p: &Paint) -> &'static str {
+    p.sym("○", "o")
+}
+fn stopped(p: &Paint) -> &'static str {
+    p.sym("–", "-")
+}
+fn holds(p: &Paint) -> &'static str {
+    p.sym("◇", "~")
+}
+
+/// For how many seconds a run that should work gave no sign of life, once
+/// that is long enough to say.
+fn quiet(r: &Row, now: i64) -> Option<u64> {
+    let most = if r.since > 0 { QUIET } else { OLD_NEWS };
+    let secs = now - r.heard;
+    (r.stage == Stage::Working && r.heard > 0 && secs >= most).then_some(secs as u64)
+}
+
+/// How a run stands: a mark, one sentence, and what is late about it.
+struct Stands {
+    mark: Line,
+    tone: Tone,
+    words: String,
+    late: Option<(Tone, String)>,
+}
+
+fn stands(r: &Row, g: &Page) -> Stands {
+    let p = &g.p;
+    let still = quiet(r, g.now);
+    let one = |tone, m: &str| Line::new().tone(tone, m);
+    let (mark, tone, words) = match r.stage {
+        Stage::Working if r.since > 0 => {
+            let mark = if still.is_some() {
+                one(Tone::Need, holds(p))
+            } else {
+                one(Tone::Run, spin(g.tick, p))
+            };
+            let phase = (g.now - r.since).max(0) as u64;
+            let words = if r.state == "running" && r.said.tone == Tone::Run {
+                format!("{} for {}", r.said.words, clock(phase))
+            } else {
+                r.said.words.clone()
+            };
+            (mark, r.said.tone, words)
+        }
+        Stage::Working => {
+            // What this machine did of it is in its words already.
+            let words = if r.logged {
+                upper_first(&r.said.words)
+            } else {
+                format!("{} {}", r.said.words, place_words(&r.works_at))
+            };
+            (one(Tone::Run, p.sym("●", "*")), Tone::Run, words)
+        }
+        Stage::Waiting => {
+            let secs = g.now - r.stood;
+            let words = if r.stood > 0 && secs >= 60 {
+                format!("{}{}for {}", r.waits, p.dot(), time_words(secs as u64))
+            } else {
+                r.waits.clone()
+            };
+            (one(Tone::Dim, holds(p)), Tone::Text, words)
+        }
+        Stage::NeedsYou => {
+            let words = match ask_of(r, g.asks) {
+                Some(a) => ask_words(a, g.now, p),
+                None => upper_first(&r.said.words),
+            };
+            (one(Tone::Need, "?"), Tone::Need, words)
+        }
+        Stage::WithYou => {
+            let format = if g.now - r.at < 12 * 3600 {
+                "%H:%M"
+            } else {
+                "%b %-d, %H:%M"
+            };
+            let at = chrono::DateTime::from_timestamp(r.at, 0)
+                .map(|t| t.with_timezone(&chrono::Local).format(format).to_string())
+                .unwrap_or_default();
+            let words = format!("In your copy since {at}{}{}", p.dot(), r.said.words);
+            (one(Tone::Run, p.sym("◆", "@")), Tone::Text, words)
+        }
+        Stage::Ended => (sign(&r.said, p), r.said.tone, upper_first(&r.said.words)),
+    };
+    let late = still.map(|s| {
+        let t = time_words(s);
+        if r.since > 0 {
+            (Tone::Need, format!("quiet for {t}"))
+        } else {
+            (Tone::Dim, format!("last news {t} ago"))
+        }
+    });
+    Stands {
+        mark,
+        tone,
+        words,
+        late,
+    }
+}
+
+impl Stands {
+    /// The sentence in full from column `at` on, its mark before it.
+    fn lines(&self, at: usize, w: usize, p: &Paint) -> Vec<Line> {
+        let room = w.saturating_sub(at).max(8);
+        let late = self.late.as_ref().map_or(0, |(_, t)| width(t) + 3);
+        let mut out: Vec<Line> = wrap(&self.words, room)
+            .into_iter()
+            .take(4)
+            .enumerate()
+            .map(|(i, l)| {
+                let lead = Line::new().to(at.saturating_sub(2));
+                let lead = if i == 0 {
+                    lead.join(self.mark.clone())
+                } else {
+                    lead
+                };
+                lead.to(at).tone(self.tone, l)
+            })
+            .collect();
+        if let Some((tone, t)) = &self.late {
+            match out.pop() {
+                Some(last) if last.width() + late <= w => {
+                    out.push(last.dim(p.dot()).tone(*tone, t));
+                }
+                last => {
+                    out.extend(last);
+                    out.push(Line::new().to(at).tone(*tone, t));
+                }
+            }
+        }
+        out
+    }
+}
+
+// ── A run's plan ───────────────────────────────────────────────────────
+
+/// The most cells a bar has: a longer plan shares them.
+const CELLS: usize = 20;
+
+/// Whether the tasks' marks say anything. A run can end well without any
+/// of them ticked, such as when its last round only fixed a check.
+fn ticked(r: &Row) -> bool {
+    r.stage != Stage::Ended || r.tasks_done > 0 || r.said.tone == Tone::Bad
+}
+
+/// How far a plan is, a cell for each task.
+fn bar(r: &Row, p: &Paint) -> Line {
+    let total = r.tasks_total as usize;
+    if !ticked(r) {
+        return Line::new().dim(some(total, "task", "tasks"));
+    }
+    let done = (r.tasks_done as usize).min(total);
+    let cells = total.min(CELLS);
+    let full = (done * cells).checked_div(total).unwrap_or(0);
+    let works = r.stage == Stage::Working && full < cells;
+    let l = Line::new().dim(p.sym("", "["));
+    let l = l.tone(Tone::Good, p.sym("■", "#").repeat(full));
+    let l = l.tone(Tone::Run, if works { p.sym("▣", "*") } else { "" });
+    l.dim(p.sym("□", "-").repeat(cells - full - usize::from(works)))
+        .dim(p.sym("", "]"))
+        .text(format!("  {done} of {total}"))
+        .dim(if total == 1 { " task" } else { " tasks" })
+}
+
+/// Whether there is a plan to say how far it is: not while it is written.
+fn has_bar(r: &Row) -> bool {
+    r.tasks_total > 0 && (r.tasks_done > 0 || !r.said.words.starts_with("Planning"))
 }
 
 /// The task it works on, else the first one still to do.
-fn task_now(r: &Row) -> Option<&Task> {
+fn task_now(r: &Row) -> Option<usize> {
     r.plan
         .iter()
-        .find(|t| !t.done && t.id == r.task)
-        .or_else(|| r.plan.iter().find(|t| !t.done))
+        .position(|t| !t.done && t.id == r.task)
+        .or_else(|| r.plan.iter().position(|t| !t.done))
+}
+
+/// The task it works on, while it works.
+fn task_works(r: &Row) -> Option<usize> {
+    (r.stage == Stage::Working).then(|| task_now(r)).flatten()
+}
+
+fn titles(plan: &[Task]) -> Vec<plain::Title> {
+    let mut all = plain::titles(plan.iter().map(|t| t.title.as_str()));
+    for t in &mut all {
+        (t.what, t.file) = (crate::style::clean(&t.what), crate::style::clean(&t.file));
+    }
+    all
+}
+
+/// A task in at most `most` lines of `w` columns: its mark, what it does,
+/// and its file when there is room for both. `done` is None where nobody
+/// ticked it off: it has no mark then, which would read as still to do.
+fn task_lines(
+    t: &plain::Title,
+    done: Option<bool>,
+    now: bool,
+    w: usize,
+    most: usize,
+    p: &Paint,
+) -> Vec<Line> {
+    let lead = if done.is_none() {
+        Line::new()
+    } else if done == Some(true) {
+        Line::new().tone(Tone::Good, good(p))
+    } else if now {
+        Line::new().strong(Tone::Run, at_work(p))
+    } else {
+        Line::new().dim(to_do(p))
+    };
+    let room = w.saturating_sub(2).max(4);
+    let mut parts = wrap(&t.what, room);
+    if parts.len() > most {
+        // What there is room for, not one line of it.
+        let rest = parts.split_off(most.saturating_sub(1)).join(" ");
+        parts.push(cut(&rest, room, p));
+    }
+    let mut out: Vec<Line> = parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let line = match i {
+                0 if done.is_none() => lead.clone(),
+                0 => lead.clone().to(2),
+                _ => Line::new().to(2),
+            };
+            if done == Some(true) {
+                line.dim(l)
+            } else if now {
+                line.bold(l)
+            } else {
+                line.text(l)
+            }
+        })
+        .collect();
+    if let Some(l) = out.pop() {
+        out.push(
+            if !t.file.is_empty() && l.width() + 2 + width(&t.file) <= w {
+                l.dim(format!("  {}", t.file))
+            } else {
+                l
+            },
+        );
+    }
+    out
+}
+
+/// The plan on at most `most` lines: how far it is, and the tasks around
+/// the one it works on. What isn't shown is counted.
+fn plan_lines(r: &Row, w: usize, most: usize, p: &Paint) -> Vec<Line> {
+    if r.plan.is_empty() || most < 2 {
+        return Vec::new();
+    }
+    let mut out = vec![Line::new().bold(" Plan").text("  ").join(bar(r, p))];
+    let (room, w) = (most - 1, w.saturating_sub(2));
+    let all = titles(&r.plan);
+    let now = task_works(r);
+    let lay = |most: usize| -> Vec<Vec<Line>> {
+        all.iter()
+            .zip(&r.plan)
+            .enumerate()
+            .map(|(i, (t, task))| {
+                task_lines(
+                    t,
+                    ticked(r).then_some(task.done),
+                    now == Some(i),
+                    w,
+                    most,
+                    p,
+                )
+            })
+            .collect()
+    };
+    let mut lines = lay(3);
+    if lines.iter().map(Vec::len).sum::<usize>() > room {
+        lines = lay(1);
+    }
+    let n = lines.len();
+    let (mut from, mut to) = (0, n);
+    if lines.iter().map(Vec::len).sum::<usize>() > room {
+        let at = now.or_else(|| task_now(r)).unwrap_or(n - 1);
+        if room < 5 {
+            from = at.saturating_sub(room / 3).min(n - room);
+            to = from + room;
+        } else {
+            // One line says how many come before, one how many after.
+            let mut show = room - 2;
+            from = at.saturating_sub(show / 3);
+            if from <= 1 {
+                (from, show) = (0, room - 1);
+            }
+            to = from + show;
+            if to + 1 >= n {
+                (from, to) = (n - (room - 1), n);
+            }
+        }
+    }
+    let more = |n: usize, what: &str| Line::new().dim(format!(" {} {n} {what}", p.sym("…", "...")));
+    let tell = room >= 5;
+    if tell && from > 0 {
+        let done = r.plan[..from].iter().all(|t| t.done);
+        out.push(more(from, if done { "done before" } else { "more above" }));
+    }
+    out.extend(
+        lines[from..to]
+            .iter()
+            .flatten()
+            .map(|l| Line::new().text(" ").join(l.clone())),
+    );
+    if tell && to < n {
+        let come = r.stage != Stage::Ended;
+        out.push(more(n - to, if come { "more to come" } else { "more" }));
+    }
+    out
+}
+
+/// The plan's tasks for its own page, each opening to its whole text.
+pub fn lay_plan(r: &Row, open: &HashSet<String>, all: bool, w: usize, p: &Paint) -> Laid {
+    let mut out = Laid::default();
+    let now = task_works(r);
+    for (i, (t, task)) in titles(&r.plan).iter().zip(&r.plan).enumerate() {
+        let from = out.lines.len();
+        let lines = task_lines(
+            t,
+            ticked(r).then_some(task.done),
+            now == Some(i),
+            w.saturating_sub(2),
+            3,
+            p,
+        );
+        out.lines
+            .extend(lines.into_iter().map(|l| Line::new().text(" ").join(l)));
+        let raw = crate::style::clean(&task.title);
+        let more = raw != t.what;
+        if more && (all || open.contains(&task.id)) {
+            // As the plan has it, without the marks for code and with what
+            // becomes of the file beside its path.
+            let text = match raw.split_once(": ") {
+                Some((path, rest)) if path == t.path => {
+                    let kind = rest.trim_start().strip_prefix('[');
+                    let (kind, rest) = kind
+                        .and_then(|r| r.split_once(']'))
+                        .map_or(("", rest), |(k, r)| (k, r.trim_start()));
+                    let l = Line::new().to(3).dim(path);
+                    out.lines.push(if kind.is_empty() {
+                        l
+                    } else {
+                        l.dim(p.dot()).dim(kind)
+                    });
+                    rest
+                }
+                _ => raw.as_str(),
+            };
+            let (_, text) = unmarked(text);
+            for l in wrap(&text, w.saturating_sub(4).clamp(12, READS)) {
+                out.lines.push(Line::new().to(3).text(l));
+            }
+            out.lines.push(Line::new());
+        }
+        out.spans.push((from, out.lines.len()));
+        out.ids.push(task.id.clone());
+        out.opens.push(more);
+    }
+    out
+}
+
+/// A run's plan on the whole screen. Answers the page and the lines the
+/// tasks have.
+pub fn plan_page(
+    g: &Page,
+    r: &Row,
+    laid: &Laid,
+    top: usize,
+    picked: Option<usize>,
+    all: bool,
+) -> (Vec<Line>, usize) {
+    let g = &Page {
+        wide: g.w.saturating_sub(1),
+        ..*g
+    };
+    let (w, p) = (g.inner(), &g.p);
+    let mut keys: Vec<Hint> = vec![("up down", "pick")];
+    if laid.opens.iter().any(|o| *o) {
+        keys.push(("enter", "open"));
+        keys.push(("e", if all { "close all" } else { "open all" }));
+    }
+    let foot = footer(g, &keys, &RUN_LAST);
+    let far = bar(r, p);
+    let title = Line::new().text(" ").bold(&r.ticket).link(&r.link);
+    let room = w.saturating_sub(width(&r.ticket) + far.width() + 12);
+    let head = vec![
+        title
+            .text("  Plan  ")
+            .dim(cut(&crate::style::clean(&r.title), room, p))
+            .right(far, w),
+        rule(w, p),
+    ];
+    let h = g.h.saturating_sub(head.len() + foot.len()).max(1);
+    let body = window(laid, Some(top), picked, h, p);
+    (assemble(g, head, body, (0, 1), foot), h)
+}
+
+// ── The picked run ─────────────────────────────────────────────────────
+
+/// A step in one line.
+fn brief(e: &Entry, plan: &[Task], w: usize, p: &Paint) -> Line {
+    let lead = |tone, m: &str| Line::new().tone(tone, m).to(2);
+    let room = w.saturating_sub(2).max(4);
+    match e.item.as_deref().map(|i| &i.what) {
+        Some(What::Said(t)) => {
+            let t = t
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("```"))
+                .map(|l| unmarked(l).1)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            lead(Tone::Text, p.sym("●", ":")).text(cut(&t, room, p))
+        }
+        Some(What::Note(s, t)) => {
+            let tone = if *s == State::Failed {
+                Tone::Bad
+            } else {
+                Tone::Dim
+            };
+            let m = if *s == State::Failed {
+                bad(p)
+            } else {
+                p.sym("·", "-")
+            };
+            lead(tone, m).tone(tone, cut(t, room, p))
+        }
+        Some(What::Tool {
+            verb,
+            on,
+            state,
+            short,
+            full,
+            ..
+        }) => {
+            let (tone, m) = step_mark(*state, p);
+            let words = if !full.is_empty() || on.is_empty() {
+                if on.is_empty() { verb } else { on }.clone()
+            } else {
+                format!("{verb} {on}")
+            };
+            let short = cut(short, room / 2, p);
+            let left = room.saturating_sub(if short.is_empty() {
+                0
+            } else {
+                width(&short) + 2
+            });
+            let l = lead(tone, m).text(cut(&words, left.max(4), p));
+            if short.is_empty() {
+                l
+            } else {
+                let t = if *state == State::Failed {
+                    Tone::Bad
+                } else {
+                    Tone::Dim
+                };
+                l.text("  ").tone(t, short)
+            }
+        }
+        None => {
+            let (mt, m, tt, words) = log_words(&e.kind, &crate::style::clean(&e.text), plan, p);
+            lead(mt, m).tone(tt, cut(&words, room, p))
+        }
+    }
+}
+
+fn step_mark(s: State, p: &Paint) -> (Tone, &'static str) {
+    match s {
+        State::Running => (Tone::Run, at_work(p)),
+        State::Done => (Tone::Good, good(p)),
+        State::Failed => (Tone::Bad, bad(p)),
+        State::Stopped => (Tone::Dim, stopped(p)),
+        State::Told => (Tone::Dim, p.sym("·", "-")),
+    }
+}
+
+/// What goes on now, and for how long. The mark only turns while there are
+/// signs of life.
+fn now_line(r: &Row, g: &Page, w: usize) -> Option<Line> {
+    let (what, secs) = g.doing?;
+    let p = &g.p;
+    // Claude is asked again after a pause: that is no work.
+    let (tone, m) = if quiet(r, g.now).is_some() || what.starts_with("Waiting") {
+        (Tone::Need, holds(p))
+    } else {
+        (Tone::Run, spin(g.tick, p))
+    };
+    // It began before the silence, so it goes on for at least as long.
+    let secs = (*secs).max(quiet(r, g.now).unwrap_or(0));
+    let t = if secs > 0 { clock(secs) } else { String::new() };
+    let room = w.saturating_sub(width(&t) + 4).max(8);
+    let l = Line::new().tone(tone, m).to(2);
+    Some(
+        l.tone(tone, cut(&crate::style::clean(what), room, p))
+            .dim(format!("  {t}")),
+    )
+}
+
+/// The newest steps on at most `n` lines, what goes on now last.
+fn latest(r: &Row, g: &Page, w: usize, n: usize) -> Vec<Line> {
+    let now = now_line(r, g, w);
+    let live = now.is_some();
+    let shown = |e: &&Entry| {
+        let (list, runs) = match e.item.as_deref().map(|i| &i.what) {
+            Some(What::Tool { verb, state, .. }) => {
+                (verb == "To do list", *state == State::Running)
+            }
+            _ => (false, false),
+        };
+        // What still goes on is the last line; a list says nothing without
+        // what is on it, and getting ready is no step of the work.
+        !list && e.kind != "prep" && !(live && runs)
+    };
+    let mut v: Vec<Line> = g
+        .steps
+        .iter()
+        .rev()
+        .filter(shown)
+        .take(n.saturating_sub(usize::from(live)))
+        .map(|e| brief(e, &r.plan, w, &g.p))
+        .collect();
+    v.reverse();
+    // Elsewhere it shows no more than its news: how old that is.
+    if r.stage == Stage::Working && r.since == 0 {
+        let at = g.steps.last().map(|e| e.at.as_str()).unwrap_or_default();
+        let ago = chrono::DateTime::parse_from_rfc3339(at)
+            .map(|t| format!("  {}", ago_words(t.timestamp(), g.now)));
+        if let (Ok(ago), Some(l)) = (ago, v.last_mut()) {
+            if l.width() + width(&ago) <= w {
+                *l = std::mem::take(l).dim(ago);
+            }
+        }
+    }
+    v.extend(now);
+    v.truncate(n);
+    v
+}
+
+/// Where it runs, on what, and what it used. The repository goes without
+/// its owner where that keeps it on one line of `w`.
+fn facts(r: &Row, g: &Page, w: usize) -> String {
+    let tokens = match r.new_tokens() {
+        t if t.is_empty() => t,
+        t => format!(
+            "{t} {}",
+            whose(g.status.map(|s| s.auth).unwrap_or_default())
+        ),
+    };
+    let mut v = vec![r.repo.clone()];
+    match r.stage {
+        Stage::Ended => {
+            v.push(ago_words(r.at, g.now));
+            v.push(match time_words(r.seconds) {
+                t if t.is_empty() => t,
+                t => format!("took {t}"),
+            });
+            if r.place != "here" {
+                v.push(place_words(&r.place));
+            }
+        }
+        // Its sentence says where already.
+        Stage::Working if r.since == 0 => {
+            if r.logged {
+                v.push(place_words(&r.works_at));
+            } else if r.seconds > 0 {
+                v.push(format!("started {} ago", time_words(r.seconds)));
+            }
+        }
+        _ => {}
+    }
+    // The model and how full its context is belong here once the runner
+    // records them for a round.
+    v.push(tokens);
+    v.push(runs_words(r.runs));
+    v.retain(|f| !f.is_empty());
+    let all = v.join(g.p.dot());
+    match r.repo.split_once('/') {
+        Some((owner, _)) if width(&all) > w => all[owner.len() + 1..].to_string(),
+        _ => all,
+    }
+}
+
+/// What the person can answer now, as keys.
+fn answers(r: &Row, g: &Page, w: usize) -> Option<Line> {
+    let keys: Vec<Hint> = keys_for(Some(r), g.asks)
+        .into_iter()
+        .take_while(|(k, _)| matches!(*k, "y" | "w" | "n" | "s" | "c" | "t" | "g"))
+        .take(3)
+        .collect();
+    let asks = matches!(r.stage, Stage::NeedsYou | Stage::WithYou);
+    // All the answers, in fewer words where there is little room.
+    let l = hints(&[], &keys, w);
+    let few: Vec<Hint> = keys
+        .iter()
+        .map(|(k, what)| match *what {
+            "allow once" => (*k, "once"),
+            "always allow" => (*k, "always"),
+            "tell it something" => (*k, "tell it"),
+            _ => (*k, *what),
+        })
+        .collect();
+    (asks && !keys.is_empty()).then(|| {
+        if l.width() <= w {
+            l
+        } else {
+            hints(&[], &few, w)
+        }
+    })
+}
+
+/// The questions a run asks the person: why each matters and the answers it
+/// found itself.
+fn asked(r: &Row, w: usize, p: &Paint) -> Vec<Line> {
+    let mut out = Vec::new();
+    if r.stage != Stage::NeedsYou {
+        return out;
+    }
+    let room = w.saturating_sub(5).clamp(8, READS);
+    let clean = |t: &str| crate::style::clean(t).trim().to_string();
+    let says = clean(&r.said.words).to_lowercase();
+    for q in &r.questions {
+        let mut lines = Vec::new();
+        let ask = clean(&q.question);
+        // A single one is the run's own sentence already.
+        if r.questions.len() > 1 || !says.contains(&ask.to_lowercase()) {
+            lines.extend(
+                wrap(&ask, room)
+                    .into_iter()
+                    .map(|l| Line::new().to(3).text(l)),
+            );
+        }
+        for t in [clean(&q.why), clean(&q.changes)] {
+            if !t.is_empty() {
+                lines.extend(wrap(&t, room).into_iter().map(|l| Line::new().to(3).dim(l)));
+            }
+        }
+        for s in &q.suggestions {
+            for (i, l) in wrap(&clean(s), room - 2).into_iter().enumerate() {
+                let m = if i == 0 { p.sym("·", "-") } else { "" };
+                lines.push(Line::new().to(3).dim(m).to(5).text(l));
+            }
+        }
+        if !lines.is_empty() {
+            out.push(Line::new());
+            out.extend(lines);
+        }
+    }
+    out
+}
+
+/// What a run waits behind while this computer has no room: the runs that
+/// have it and how far they are, and which tickets come before this one.
+fn behind(r: &Row, g: &Page, w: usize) -> Vec<Line> {
+    let slots = g.status.map_or(0, |s| s.slots as usize);
+    let have: Vec<&Row> = g.rows.iter().filter(|h| h.since > 0).collect();
+    let waits = |q: &Row| q.stage == Stage::Waiting && q.queued && q.works_at == "here";
+    // Paused, offline and the like have a sentence of their own.
+    let room = r.waits.contains("for room on");
+    if !waits(r) || !room || slots == 0 || have.len() < slots {
+        return Vec::new();
+    }
+    // Only CoderHelm knows the order: it passes over what can't start now.
+    let mut first: Vec<&Row> = g
+        .rows
+        .iter()
+        .filter(|q| waits(q) && q.turn > 0 && q.turn < r.turn)
+        .collect();
+    first.sort_by_key(|q| q.turn);
+    let line = match r.turn as usize {
+        0 => String::new(),
+        1 => "Next in line".to_string(),
+        n if first.len() == n - 1 => {
+            let names: Vec<String> = first
+                .iter()
+                .map(|q| crate::style::clean(&q.ticket))
+                .collect();
+            format!("In line after {}", names.join(", "))
+        }
+        n => format!("In line after {}", some(n - 1, "other run", "other runs")),
+    };
+    let mut out: Vec<Line> = wrap(&line, w.saturating_sub(4).max(8))
+        .into_iter()
+        .filter(|l| !l.is_empty())
+        .map(|l| Line::new().to(3).text(l))
+        .collect();
+    out.push(Line::new());
+    out.push(Line::new().bold(" Running before it"));
+    let side = &Page { w, wide: 0, ..*g };
+    let tw = have.iter().map(|h| width(&h.ticket)).max().unwrap_or(0);
+    let fold = Fold {
+        side: true,
+        more: 0,
+    };
+    for (i, h) in have.iter().enumerate() {
+        if i > 0 {
+            out.push(Line::new());
+        }
+        out.extend(active(h, false, tw, side, fold));
+    }
+    out
+}
+
+/// The picked run beside the list: how it stands, its plan, its newest
+/// steps, on at most `h` lines.
+fn detail(r: &Row, g: &Page, w: usize, h: usize) -> Vec<Line> {
+    let p = &g.p;
+    let title = crate::style::clean(&r.title);
+    let name = format!("{}  {title}", crate::style::clean(&r.ticket));
+    let mut out: Vec<Line> = wrap(name.trim(), w.saturating_sub(2).max(8))
+        .into_iter()
+        .take(3)
+        .enumerate()
+        .map(|(i, l)| {
+            let l = Line::new().text(" ").bold(l);
+            if i == 0 {
+                l.link(&r.link)
+            } else {
+                l
+            }
+        })
+        .collect();
+    out.extend(stands(r, g).lines(3, w, p));
+    if !r.reason.is_empty() && r.stage == Stage::Ended {
+        let says = r.said.words.to_lowercase();
+        if !says.contains(&r.reason.to_lowercase()) {
+            for l in wrap(&upper_first(&r.reason), w.saturating_sub(4).max(8)) {
+                out.push(Line::new().to(3).text(l));
+            }
+        }
+    }
+    for l in wrap(
+        &facts(r, g, w.saturating_sub(4)),
+        w.saturating_sub(4).max(8),
+    ) {
+        out.push(Line::new().to(3).dim(l));
+    }
+    if let Some(l) = answers(r, g, w.saturating_sub(2)) {
+        out.push(Line::new());
+        out.push(Line::new().text("  ").join(l));
+    }
+    out.extend(asked(r, w, p));
+    out.extend(behind(r, g, w));
+    let rest = h.saturating_sub(out.len() + 1);
+    // The steps get a third of what is left, or all the plan leaves.
+    let has_steps = !g.steps.is_empty() || g.doing.is_some();
+    let least = if has_steps { (rest / 3).max(4) } else { 0 };
+    let plan = plan_lines(r, w.saturating_sub(1), rest.saturating_sub(least), p);
+    if !plan.is_empty() {
+        out.push(Line::new());
+        out.extend(plan);
+    }
+    let left = h.saturating_sub(out.len() + 2);
+    if left == 0 {
+        out.truncate(h);
+        return out;
+    }
+    let steps = latest(r, g, w.saturating_sub(2), left);
+    if !steps.is_empty() {
+        out.push(Line::new());
+        out.push(Line::new().bold(if r.stage == Stage::Ended {
+            " Last steps"
+        } else {
+            " Latest steps"
+        }));
+        out.extend(steps.into_iter().map(|l| Line::new().text(" ").join(l)));
+    } else if r.since > 0 {
+        out.push(Line::new());
+        out.push(Line::new().dim(" Nothing yet. Each step shows here as it happens."));
+    }
+    out.truncate(h);
+    out
 }
 
 fn lower_first(s: &str) -> String {
+    let word = s.split(' ').next().unwrap_or_default();
     let mut c = s.chars();
     match c.next() {
         // "CoderHelm", "CI": a name keeps its capital.
-        Some(a) if !s.chars().nth(1).is_some_and(char::is_uppercase) => {
+        Some(a) if !word.chars().skip(1).any(char::is_uppercase) => {
             a.to_lowercase().chain(c).collect()
         }
         _ => s.to_string(),
     }
 }
 
-fn working(r: &Row, on: bool, tw: usize, repo: &str, g: &Page) -> Vec<Line> {
+/// How the list is laid out.
+#[derive(Clone, Copy, Default)]
+struct Fold {
+    /// The picked run stands beside the list, in full.
+    side: bool,
+    /// Lines the picked run may take under its row.
+    more: usize,
+}
+
+/// A run that goes on, waits or is with the person: what it is, how it
+/// stands, how far it is.
+fn active(r: &Row, on: bool, tw: usize, g: &Page, fold: Fold) -> Vec<Line> {
     let (w, p) = (g.inner(), &g.p);
-    let secs = if r.seconds > 0 {
-        clock(r.seconds)
-    } else {
-        String::new()
+    let s = stands(r, g);
+    let time = match r.stage {
+        Stage::Working if r.since > 0 => clock(r.seconds),
+        Stage::Working if !r.logged => time_words(r.seconds),
+        // One held here asks since it last did something.
+        Stage::NeedsYou if r.since > 0 && r.heard > 0 => ago_words(r.heard, g.now),
+        Stage::NeedsYou => ago_words(r.at, g.now),
+        _ => String::new(),
     };
-    let mut out = vec![mark(on, p)
-        .join(name(r, tw, w.saturating_sub(width(&secs) + 3), on, p))
-        .right(Line::new().text(&secs), w)];
-    let tokens = r.new_tokens();
-    let mut facts = vec![repo.to_string()];
-    if r.place != "here" {
-        facts.insert(0, crate::runs::place_words(&r.place));
-    }
-    if !tokens.is_empty() {
-        facts.push(tokens);
-    }
-    if r.runs > 1 {
-        facts.push(runs_words(r.runs));
-    }
-    let facts = Line::new().dim(facts.join(p.dot()));
-    let facts = if w >= 60 { facts } else { Line::new() };
-    let lead = mark(on, p)
-        .tone(
-            Tone::Run,
-            // It turns for work on this machine; elsewhere it only stands.
-            if r.since > 0 {
-                spin(g.tick, p)
-            } else if r.queued {
-                p.sym("○", "o")
-            } else {
-                p.sym("●", "*")
-            },
-        )
+    let row = || mark(on, p);
+    let mut out = vec![row()
+        .join(s.mark.clone())
         .text(" ")
-        .tone(r.said.tone, &r.said.words);
-    let room = w.saturating_sub(lead.width() + facts.width() + 5);
-    let act = lower_first(&r.action);
-    let lead = if act.is_empty() || room < 8 {
-        lead
+        .join(name(r, tw, w.saturating_sub(width(&time) + 5), on, p))
+        .right(Line::new().dim(&time), w)];
+    let room = w.saturating_sub(4).max(4);
+    let under = |l: Line| row().to(3).join(l);
+    if r.stage != Stage::Working {
+        // What it waits for is never cut short of its sense.
+        for l in wrap(&s.words, room).into_iter().take(3) {
+            out.push(under(Line::new().tone(s.tone, l)));
+        }
     } else {
-        lead.dim(p.dot()).dim(cut(&act, room, p))
-    };
-    out.push(lead.right(facts, w));
-    if r.tasks_total > 0 && (r.tasks_done > 0 || !r.said.words.starts_with("Planning")) {
-        let done = r.tasks_done.min(r.tasks_total);
-        let bw = (w / 5).clamp(10, 24);
-        let l = mark(on, p)
-            .join(bar(done, r.tasks_total, bw, p))
-            .text(format!("  {done} of {}", r.tasks_total))
-            .dim(" tasks");
+        // The time stands on the row above.
+        let words = if r.since > 0 { &r.said.words } else { &s.words };
+        let mut l = Line::new().tone(r.said.tone, cut(words, room, p));
+        if let Some((tone, t)) = &s.late {
+            l = l.dim(p.dot()).tone(*tone, t);
+        }
+        let act = lower_first(&crate::style::clean(&r.action));
+        // The newest step says it below, or beside.
+        let told = on && (fold.side || fold.more > 2);
+        let left = room.saturating_sub(l.width() + 3);
+        if !act.is_empty() && !told && left >= 12 {
+            l = l.dim(p.dot()).dim(cut(&act, left, p));
+        }
+        out.push(under(l.fit(room, p)));
+    }
+    if on && !fold.side {
+        if let Some(l) = answers(r, g, room) {
+            out.push(row().to(2).join(l));
+        }
+    }
+    let open = on && !fold.side && fold.more > 2;
+    if open && w >= 60 {
+        let f = facts(r, g, room);
+        if !f.is_empty() {
+            out.push(under(Line::new().dim(cut(&f, room, p))));
+        }
+    }
+    if has_bar(r) {
+        let l = bar(r, p);
+        let all = titles(&r.plan);
+        let left = room.saturating_sub(l.width() + 2);
         let l = match task_now(r) {
-            Some(t) if w > l.width() + 14 => {
-                let room = w - l.width() - 2;
-                l.text("  ").text(cut(&t.title, room, p))
+            Some(i) if !open && !(on && fold.side) && left >= 12 => {
+                l.text("  ").dim(cut(&all[i].what, left, p))
             }
             _ => l,
         };
-        out.push(l);
+        out.push(under(l));
+        if let (true, Some(i)) = (open, task_now(r)) {
+            let now = task_works(r);
+            for (n, t) in all.iter().enumerate().skip(i).take(2) {
+                let lines = task_lines(t, Some(r.plan[n].done), now == Some(n), room, 1, p);
+                out.extend(lines.into_iter().map(under));
+            }
+        }
     }
-    if on && g.h >= 20 {
-        let bar = mark(true, p);
-        out.extend(g.peek.iter().map(|l| bar.clone().join(l.clone())));
+    if open {
+        // What the row, its facts and its two tasks left.
+        let used = usize::from(w >= 60) + if has_bar(r) { 2 } else { 0 };
+        let n = fold.more.saturating_sub(used + 1).min(12);
+        let steps = latest(r, g, room, n);
+        if n > 1 && !steps.is_empty() {
+            out.push(under(Line::new().dim("Latest steps")));
+        }
+        out.extend(steps.into_iter().map(under));
     }
     out
 }
 
-/// A run the person has: what they changed, since when, and the way back in
-/// and out.
-fn with_you(r: &Row, on: bool, tw: usize, g: &Page) -> Vec<Line> {
-    let (w, p) = (g.inner(), &g.p);
-    let says = &r.said.words;
-    let head = mark(on, p)
-        .join(name(r, tw, w.saturating_sub(width(says) + 3), on, p))
-        .right(Line::new().text(says), w);
-    let since = |f: &str| {
-        chrono::DateTime::from_timestamp(r.at, 0)
-            .map(|t| t.with_timezone(&chrono::Local).format(f).to_string())
-            .unwrap_or_default()
-    };
-    let at = if g.now - r.at < 12 * 3600 {
-        since("%H:%M")
-    } else {
-        since("%b %-d, %H:%M")
-    };
-    let keys: Vec<Hint> = keys_for(Some(r), g.asks).into_iter().take(2).collect();
-    let keys = hints(&keys, &[], w / 2 + 8);
-    let lead = mark(on, p)
-        .text("  ")
-        .dim(format!("In your copy since {at}"));
-    if lead.width() + keys.width() + 2 <= w {
-        return vec![head, lead.right(keys, w)];
-    }
-    vec![head, lead, mark(on, p).text(" ").join(keys)]
-}
-
-fn waiting(r: &Row, on: bool, tw: usize, g: &Page) -> Vec<Line> {
-    let (w, p) = (g.inner(), &g.p);
-    let since = ago_words(r.at, g.now);
-    let mut out = vec![mark(on, p)
-        .join(name(r, tw, w.saturating_sub(width(&since) + 3), on, p))
-        .right(Line::new().dim(&since), w)];
-    let words = match ask_of(r, g.asks) {
-        Some(a) => ask_words(a, g.now, p),
-        None => r.said.words.clone(),
-    };
-    let keys: Vec<Hint> = keys_for(Some(r), g.asks)
-        .into_iter()
-        .take_while(|(k, _)| matches!(*k, "y" | "w" | "n" | "s" | "c"))
-        .collect();
-    let keys = hints(&keys, &[], w / 2);
-    let lead = || mark(on, p).tone(Tone::Need, "? ");
-    let room = w.saturating_sub(lead().width());
-    // One line with its keys when it fits; else its words, then its keys.
-    if width(&words) + keys.width() + 3 <= room {
-        out.push(lead().tone(Tone::Need, words).right(keys, w));
-        return out;
-    }
-    for (i, l) in wrap(&words, room).into_iter().take(3).enumerate() {
-        let lead = if i == 0 {
-            lead()
-        } else {
-            mark(on, p).text("  ")
-        };
-        out.push(lead.tone(Tone::Need, l));
-    }
-    out.push(mark(on, p).text(" ").join(keys));
-    out
-}
-
-fn sign(s: &Said, r: &Row, p: &Paint) -> Line {
+fn sign(s: &Said, p: &Paint) -> Line {
     let (tone, m) = match s.tone {
-        Tone::Good => (Tone::Good, p.sym("✓", "+")),
-        Tone::Bad => (Tone::Bad, p.sym("✗", "x")),
+        Tone::Good => (Tone::Good, good(p)),
+        Tone::Bad => (Tone::Bad, bad(p)),
         Tone::Need => (Tone::Need, "?"),
-        Tone::Run if r.group == Group::Working => (Tone::Run, p.sym("●", "*")),
-        Tone::Run => (Tone::Run, p.sym("○", "o")),
-        Tone::Text | Tone::Dim => (Tone::Dim, p.sym("–", "-")),
+        Tone::Run => (Tone::Run, p.sym("●", "*")),
+        Tone::Text | Tone::Dim => (Tone::Dim, stopped(p)),
     };
     Line::new().tone(tone, m)
 }
@@ -858,10 +1627,10 @@ fn columns(
         c.place = 0;
     }
     if c.row(want) > w {
-        c.ago = 0;
+        c.runs = 0;
     }
     if c.row(want) > w {
-        c.runs = 0;
+        c.ago = 0;
     }
     // What is left on the narrowest: the ticket and what came of it.
     let least = title.min(12);
@@ -891,7 +1660,7 @@ fn ended(
         cut("earlier run", c.title, p)
     } else {
         let t = cut(&r.ticket, c.ticket, p);
-        l = l.join(sign(&r.said, r, p)).text(" ");
+        l = l.join(sign(&r.said, p)).text(" ");
         l = if on { l.bold(t) } else { l.text(t) };
         l = l.link(&r.link).to(c.lead());
         cut(&crate::style::clean(&r.title), c.title, p)
@@ -981,15 +1750,15 @@ fn idle(g: &Page) -> Vec<Line> {
     let (w, p) = (g.inner(), &g.p);
     let ready = machine_state(g.status, g.now).0 == Tone::Good;
     let of = |f: &dyn Fn(&Row) -> bool| g.rows.iter().filter(|r| !r.earlier && f(r)).count();
-    let asks = of(&|r| r.group == Group::NeedsYou);
-    let yours = of(&|r| r.group == Group::WithYou);
-    let queued = of(&|r| r.queued);
+    let asks = of(&|r| r.stage == Stage::NeedsYou);
+    let yours = of(&|r| r.stage == Stage::WithYou);
+    let queued = of(&|r| r.stage == Stage::Waiting);
     let open: Vec<&Row> = g
         .rows
         .iter()
         .filter(|r| {
             !r.earlier
-                && r.group == Group::Recent
+                && r.stage == Stage::Ended
                 && !r.pr_url.is_empty()
                 && matches!(r.status.as_str(), "completed" | "success")
         })
@@ -1002,7 +1771,7 @@ fn idle(g: &Page) -> Vec<Line> {
         waits.push(some(asks, "ticket needs you", "tickets need you"));
     }
     if queued > 0 {
-        waits.push(some(queued, "ticket queued", "tickets queued"));
+        waits.push(some(queued, "run waits", "runs wait"));
     }
     if !open.is_empty() {
         let names: Vec<&str> = open.iter().take(3).map(|r| r.ticket.as_str()).collect();
@@ -1048,26 +1817,32 @@ fn idle(g: &Page) -> Vec<Line> {
     out
 }
 
+/// Whether a run has one line among the recent ones: it ended, or it is an
+/// earlier one of the ticket above it.
+fn over(r: &Row) -> bool {
+    r.stage == Stage::Ended || r.earlier
+}
+
 /// The runs, grouped, and where each one's lines are.
-fn list_body(g: &Page) -> (Vec<Line>, Vec<(usize, usize)>) {
+fn list_body(g: &Page, fold: Fold) -> (Vec<Line>, Vec<(usize, usize)>) {
     let (w, p) = (g.inner(), &g.p);
     let mut at: Vec<(usize, usize)> = Vec::new();
-    let works = |r: &Row| r.group == Group::Working && !r.queued;
-    let mut out = if g.rows.iter().any(works) {
+    // Something works, waits or asks: that comes first.
+    let mut out = if g.rows.iter().any(|r| !over(r)) {
         Vec::new()
     } else {
         idle(g)
     };
     let tw = ticket_width(g.rows);
     let names = repo_names(g.rows);
-    let ends: Vec<&Row> = g.rows.iter().filter(|r| r.group == Group::Recent).collect();
+    let ends: Vec<&Row> = g.rows.iter().filter(|r| over(r)).collect();
     let cols = (!ends.is_empty()).then(|| columns(&ends, tw, w, Say::Result, g.now, &names));
-    let section = |r: &Row| match r.group {
-        Group::WithYou => ("With you", Tone::Run),
-        Group::NeedsYou => ("Needs you", Tone::Need),
-        Group::Working if r.queued => ("Queued", Tone::Dim),
-        Group::Working => ("Running", Tone::Run),
-        Group::Recent => ("Recent", Tone::Text),
+    let section = |r: &Row| match r.stage {
+        _ if over(r) => ("Recent", Tone::Text),
+        Stage::WithYou => ("With you", Tone::Run),
+        Stage::NeedsYou => ("Needs you", Tone::Need),
+        Stage::Waiting => ("Waiting", Tone::Dim),
+        _ => ("Running", Tone::Run),
     };
     let mut last = "";
     for r in g.rows {
@@ -1080,32 +1855,33 @@ fn list_body(g: &Page) -> (Vec<Line>, Vec<(usize, usize)>) {
                     .rows
                     .iter()
                     .filter(|x| !x.earlier && section(x).0 == title);
-                out.push(if r.group == Group::Recent {
+                out.push(if over(r) {
                     head
                 } else {
                     head.tone(tone, format!("  {}", n.count()))
                 });
-            } else if r.group != Group::Recent {
+            } else if !over(r) {
                 out.push(Line::new());
             }
             last = title;
         }
         let on = r.run_id == g.picked;
         let from = out.len();
-        match (r.group, &cols) {
-            (Group::Working, _) => out.extend(working(r, on, tw, &names(&r.repo), g)),
-            (Group::WithYou, _) => out.extend(with_you(r, on, tw, g)),
-            (Group::NeedsYou, _) => out.extend(waiting(r, on, tw, g)),
-            (Group::Recent, Some(c)) => {
+        match &cols {
+            Some(c) if over(r) => {
                 out.push(ended(r, on, c, g.now, &names, p));
-                let why = if on { why_line(r, c) } else { String::new() };
+                let why = if on && !fold.side {
+                    why_line(r, c)
+                } else {
+                    String::new()
+                };
                 if !why.is_empty() {
                     let l = mark(true, p).to(c.lead());
                     let room = w.saturating_sub(c.lead());
                     out.push(l.dim(cut(&why, room, p)));
                 }
             }
-            (Group::Recent, None) => {}
+            _ => out.extend(active(r, on, tw, g, fold)),
         }
         at.push((from, out.len()));
     }
@@ -1114,7 +1890,7 @@ fn list_body(g: &Page) -> (Vec<Line>, Vec<(usize, usize)>) {
 
 /// The columns the list needs to show each title whole, tokens aside.
 fn list_width(g: &Page) -> usize {
-    let ends: Vec<&Row> = g.rows.iter().filter(|r| r.group == Group::Recent).collect();
+    let ends: Vec<&Row> = g.rows.iter().filter(|r| over(r)).collect();
     if ends.is_empty() {
         return 0;
     }
@@ -1124,28 +1900,96 @@ fn list_width(g: &Page) -> usize {
     c.row(c.title)
 }
 
-const LIST_LAST: [Hint; 2] = [("?", "help"), ("q", "quit")];
+const LIST_LAST: [Hint; 2] = [("?", "all keys"), ("q", "quit")];
 
-/// `coderhelm watch`: the machine, its runs and the keys that work now.
+/// How wide the list is with the picked run beside it, 0 when there is only
+/// room for the list.
+fn list_beside(w: usize, h: usize) -> usize {
+    let w = w.saturating_sub(1);
+    if w >= TWO_PANES.0 && h >= TWO_PANES.1 {
+        (w * 2 / 5).clamp(50, 80)
+    } else {
+        0
+    }
+}
+
+/// A rule that meets the line between the two sides at column `at`.
+fn rule_at(w: usize, at: usize, meets: &str, p: &Paint) -> Line {
+    let line = p.sym("─", "-");
+    Line::new().dim(format!(
+        "{}{meets}{}",
+        line.repeat(at),
+        line.repeat(w.saturating_sub(at + 1))
+    ))
+}
+
+/// `coderhelm watch`: the machine, its runs and the keys that work now. On
+/// a wide window the picked run stands beside the list.
 pub fn list_page(g: &Page) -> Vec<Line> {
+    let picked = g.rows.iter().position(|r| r.run_id == g.picked);
+    let at = match picked {
+        Some(_) => list_beside(g.w, g.h),
+        None => 0,
+    };
     let g = &Page {
-        wide: list_width(g),
+        wide: if at > 0 {
+            g.w.saturating_sub(1)
+        } else {
+            list_width(g)
+        },
         ..*g
     };
-    let picked = g.rows.iter().position(|r| r.run_id == g.picked);
-    let (body, at) = list_body(g);
     let mut keys = keys_for(picked.map(|i| &g.rows[i]), g.asks);
-    // After what the picked run needs, before what only opens a page.
-    let page = keys.iter().position(|(k, _)| *k == "o");
-    keys.insert(page.unwrap_or(keys.len()), ("tab", "tickets"));
-    let (head, foot) = (header(g), footer(g, &keys, &LIST_LAST));
+    keys.truncate(FEW);
+    keys.push(("tab", "tickets"));
+    let (mut head, mut foot) = (header(g), footer(g, &keys, &LIST_LAST));
+    let room = g.h.saturating_sub(head.len() + foot.len());
     // The first run shows with its heading above it, when both fit.
-    let first = at.first().copied().unwrap_or((0, 0));
-    let see = match picked {
-        Some(0) | None if first.1 + head.len() + foot.len() <= g.h => (0, first.1),
-        i => at.get(i.unwrap_or(0)).copied().unwrap_or((0, 0)),
+    let see = |at: &[(usize, usize)]| {
+        let first = at.first().copied().unwrap_or((0, 0));
+        match picked {
+            Some(0) | None if first.1 <= room => (0, first.1),
+            i => at.get(i.unwrap_or(0)).copied().unwrap_or((0, 0)),
+        }
     };
-    assemble(g, head, body, see, foot)
+    if let (Some(i), true) = (picked, at > 0) {
+        let left = Page {
+            // One column stays free before the line between them.
+            w: at,
+            wide: 0,
+            ..*g
+        };
+        let fold = Fold {
+            side: true,
+            more: 0,
+        };
+        let (body, spans) = list_body(&left, fold);
+        let list = scrolled(body, see(&spans), room, &g.p);
+        let (w, p) = (g.inner(), &g.p);
+        let run = detail(&g.rows[i], g, w.saturating_sub(at + 2), room);
+        let body = list
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| {
+                l.fit(at, p)
+                    .to(at)
+                    .dim(p.sym("│", "|"))
+                    .join(run.get(i).cloned().unwrap_or_default())
+            })
+            .collect();
+        if let Some(l) = head.last_mut() {
+            *l = rule_at(w, at, p.sym("┬", "+"), p);
+        }
+        foot[0] = rule_at(w, at, p.sym("┴", "+"), p);
+        return assemble(g, head, body, (0, 1), foot);
+    }
+    let (mut body, mut spans) = list_body(g, Fold::default());
+    // The picked run takes the lines the list leaves.
+    let more = room.saturating_sub(body.len());
+    if more > 2 {
+        (body, spans) = list_body(g, Fold { side: false, more });
+    }
+    assemble(g, head, body, see(&spans), foot)
 }
 
 // ── One run ────────────────────────────────────────────────────────────
@@ -1159,44 +2003,6 @@ pub fn whose(auth: AuthKind) -> &'static str {
     }
 }
 
-fn plan_lines(r: &Row, w: usize, most: usize, p: &Paint) -> Vec<Line> {
-    if r.plan.is_empty() {
-        return Vec::new();
-    }
-    let done = r.plan.iter().filter(|t| t.done).count();
-    let mut out = vec![Line::new()
-        .bold(" Plan")
-        .dim(format!("  {done} of {} done", r.plan.len()))];
-    let now = if r.since > 0 {
-        task_now(r).map(|t| t.id.clone())
-    } else {
-        None
-    };
-    let room = most.saturating_sub(1).max(1);
-    // A long plan shows the part around the task it works on.
-    let here = now
-        .as_ref()
-        .and_then(|id| r.plan.iter().position(|t| t.id == *id))
-        .unwrap_or(done.min(r.plan.len() - 1));
-    let from = if r.plan.len() > room {
-        here.saturating_sub(room / 2).min(r.plan.len() - room)
-    } else {
-        0
-    };
-    for t in r.plan.iter().skip(from).take(room) {
-        let title = cut(&crate::style::clean(&t.title), w.saturating_sub(4), p);
-        let l = Line::new().text(" ");
-        out.push(if t.done {
-            l.tone(Tone::Good, p.sym("✓ ", "+ ")).dim(title)
-        } else if now.as_deref() == Some(t.id.as_str()) {
-            l.strong(Tone::Run, p.sym("● ", "* ")).bold(title)
-        } else {
-            l.dim(p.sym("○ ", "o ")).text(title)
-        });
-    }
-    out
-}
-
 fn upper_first(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -1205,14 +2011,68 @@ fn upper_first(s: &str) -> String {
     }
 }
 
+/// "1 commit(s)" as one commit, "4 proof item(s)" as items.
+fn counted(t: &str) -> String {
+    let words: Vec<&str> = t.split(' ').collect();
+    let one = |i: usize| {
+        let before = &words[i.saturating_sub(2)..i];
+        before
+            .iter()
+            .rfind(|w| w.parse::<u64>().is_ok())
+            .is_some_and(|n| *n == "1")
+    };
+    let said = words.iter().enumerate();
+    said.map(|(i, w)| w.replace("(s)", if one(i) { "" } else { "s" }))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A word of a log line as a person says it: a moment in this computer's
+/// own time, a tool by what it is called.
+fn word_here(w: &str) -> String {
+    if let Some(r) = w.strip_prefix("mcp__") {
+        let (server, tool) = r.split_once("__").unwrap_or(("", r));
+        let tool = tool.replace('_', " ");
+        return match server {
+            "" => tool,
+            "coderhelm" => format!("CoderHelm's {tool}"),
+            s => format!("{tool} of {s}"),
+        };
+    }
+    let end = w.trim_end_matches(['.', ',', ';', ')']);
+    match chrono::DateTime::parse_from_rfc3339(end) {
+        Ok(t) => {
+            let t = t.with_timezone(&chrono::Local).format("%b %-d, %H:%M");
+            format!("{t}{}", &w[end.len()..])
+        }
+        Err(_) => w.to_string(),
+    }
+}
+
 /// A log line's words for a person: the mark beside it says whether it
 /// passed, a plan task is named by its title, and what only the runner
 /// needs (which round, the reason's code) stays in the file.
 fn plainly(text: &str, plan: &[Task]) -> String {
+    // Nothing was counted: only that it failed is known.
+    let none = ": 0 passed, 0 failed, 0 skipped (failed)";
     let mut t = text
+        .trim_start()
+        .replace(none, " failed")
         .replace(" (exit 0)", "")
         .replace(" (failed)", "")
-        .replace(", 0 skipped", "");
+        .replace(", 0 skipped", "")
+        .replace(", notallowed", "")
+        .replace(": CoderHelm answered accepted", "")
+        .replace(" 1 files", " 1 file");
+    if t.contains("(s)") {
+        t = counted(&t);
+    }
+    if t.starts_with("tests ") {
+        t = upper_first(&t);
+    }
+    if t.contains("mcp__") || t.contains("Z") {
+        t = t.split(' ').map(word_here).collect::<Vec<_>>().join(" ");
+    }
     if let Some(i) = t.rfind(" (R-") {
         if t.ends_with(')') {
             t.truncate(i);
@@ -1247,7 +2107,9 @@ fn plainly(text: &str, plan: &[Task]) -> String {
         return t;
     };
     match plan.iter().find(|p| p.id == id) {
-        Some(p) if !rest.contains(':') => format!("Task {id} {rest}: {}", p.title),
+        Some(p) if !rest.contains(':') => {
+            format!("Task {id} {rest}: {}", plain::title(&p.title).what)
+        }
         _ => format!("Task {id} {rest}"),
     }
 }
@@ -1279,10 +2141,28 @@ fn log_words(
         ),
         "ask" => (Tone::Need, "?", Tone::Need, t),
         "prep" => (Tone::Dim, dot, Tone::Dim, t),
-        "start" => (Tone::Run, p.sym("●", "*"), Tone::Text, t),
-        "end" if t.contains("failed") || t.contains("couldn't") => (Tone::Bad, bad, Tone::Bad, t),
+        "start" => (Tone::Dim, dot, Tone::Text, t),
+        "end" if t.contains("failed") || t.contains("couldn't") => {
+            (Tone::Bad, bad, Tone::Bad, upper_first(&t))
+        }
         "end" => (Tone::Good, good, Tone::Text, t),
-        "tool" => (Tone::Dim, dot, Tone::Dim, t),
+        // "run_check: It passed": the tool's name in words.
+        "tool" => {
+            let named = t.split_once(": ").filter(|(n, _)| {
+                n.contains('_') && n.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+            });
+            let t = match named {
+                Some((n, rest)) => {
+                    let name = upper_first(&n.replace('_', " "));
+                    let name = name
+                        .strip_prefix("Ci ")
+                        .map_or(name.clone(), |r| format!("CI {r}"));
+                    format!("{name}: {rest}")
+                }
+                None => t,
+            };
+            (Tone::Dim, dot, Tone::Dim, t)
+        }
         _ if text.contains("(exit 0)")
             || text.starts_with("Plan task") && text.contains(" done") =>
         {
@@ -1375,7 +2255,7 @@ pub fn log_head(r: &Row, w: usize, now: i64, p: &Paint) -> Vec<Line> {
     out.push(
         Line::new()
             .text(" ")
-            .join(sign(&r.said, r, p))
+            .join(sign(&r.said, p))
             .text(" ")
             .tone(r.said.tone, &r.said.words)
             .dim(p.dot())
@@ -1427,6 +2307,9 @@ fn secs_between(a: &str, b: &str) -> Option<u64> {
 pub fn lay(entries: &[Entry], how: &How, p: &Paint) -> Laid {
     let mut out = Laid::default();
     let mut apart = false;
+    let said = entries
+        .iter()
+        .rposition(|e| matches!(e.item.as_deref(), Some(i) if matches!(i.what, What::Said(_))));
     for (n, e) in entries.iter().enumerate() {
         let next = entries.get(n + 1);
         if e.kind == "prep" && next.is_none() && how.live {
@@ -1440,7 +2323,7 @@ pub fn lay(entries: &[Entry], how: &How, p: &Paint) -> Laid {
             Some(What::Tool { verb, .. }) if verb == "Read");
         let open = how.open.contains(&id) || (how.all && !read);
         let (lines, opens) = match &e.item {
-            Some(i) => item_lines(i, open, how, p),
+            Some(i) => item_lines(i, open, said == Some(n), how, p),
             None => {
                 let mut e = e.clone();
                 if e.kind == "prep" {
@@ -1505,7 +2388,23 @@ fn unmarked(l: &str) -> (bool, String) {
     (head, t.replace("**", "").replace('`', ""))
 }
 
-fn item_lines(i: &Item, open: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
+/// How many lines of a step that isn't opened show, by what it is.
+fn keeps(verb: &str, state: State) -> usize {
+    match (verb, state) {
+        ("To do list", _) => 12,
+        ("Edit", State::Running | State::Done) => 4,
+        ("Write", State::Running | State::Done) => 2,
+        ("Run", State::Failed) => 6,
+        // What went well is said by its result.
+        ("Run", State::Done | State::Stopped) => 0,
+        ("Run", State::Running) => 3,
+        ("Helper", _) => 3,
+        (_, State::Failed) => 3,
+        _ => 0,
+    }
+}
+
+fn item_lines(i: &Item, open: bool, newest: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
     // " ● words", or " 12:34:56 ● words" where each step says when.
     let time = if !how.times {
         String::new()
@@ -1521,11 +2420,6 @@ fn item_lines(i: &Item, open: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
         Line::new()
             .to(at)
             .dim(format!("{} {}", p.sym("…", "..."), count(n, "more line")))
-    };
-    let mark = |s: State| match s {
-        State::Running => (Tone::Run, p.sym("●", "*")),
-        State::Done => (Tone::Good, p.sym("●", "*")),
-        State::Failed => (Tone::Bad, p.sym("✗", "x")),
     };
     match &i.what {
         What::Said(t) => {
@@ -1550,7 +2444,7 @@ fn item_lines(i: &Item, open: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
                             } else {
                                 Line::new().to(at)
                             }
-                            .bold(upper_first(name)),
+                            .bold(upper_first(&name.replace('_', " "))),
                         );
                         page = true;
                     } else if of == "fix_locations" {
@@ -1603,11 +2497,13 @@ fn item_lines(i: &Item, open: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
             }
             // One empty line at most between two paragraphs.
             out.dedup_by(|a, b| a.is_empty() && b.is_empty());
-            const SHORT: usize = 24;
-            let long = out.len() > SHORT + 2;
+            // Its newest words are what a person looks for; older ones only
+            // say what they were about.
+            let short = if newest { 24 } else { 6 };
+            let long = out.len() > short + 2;
             if long && !open {
-                let n = out.len() - SHORT;
-                out.truncate(SHORT);
+                let n = out.len() - short;
+                out.truncate(short);
                 out.push(more(n));
             }
             (out, long)
@@ -1641,7 +2537,16 @@ fn item_lines(i: &Item, open: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
             cut: gone,
             full,
         } => {
-            let (tone, m) = mark(*state);
+            let (tone, m) = step_mark(*state, p);
+            // How much there is to open, where nothing else says it.
+            let count = match (verb.as_str(), *state) {
+                ("Run", State::Done) if short.is_empty() && !open && !lines.is_empty() => {
+                    count(lines.len() + gone, "line")
+                }
+                (_, State::Stopped) if short.is_empty() => "didn't finish".into(),
+                _ => String::new(),
+            };
+            let short = if short.is_empty() { &count } else { short };
             // A command Claude put in words is those words.
             let said = !full.is_empty();
             let head = if said {
@@ -1674,16 +2579,10 @@ fn item_lines(i: &Item, open: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
                     out.push(Line::new().to(at).dim(l));
                 }
             }
-            let keep = match (verb.as_str(), *state) {
-                _ if open => OPEN_LINES,
-                ("Steps", _) => 12,
-                ("Edit", State::Running | State::Done) => 8,
-                ("Write", State::Running | State::Done) => 4,
-                ("Run", State::Failed) => 8,
-                ("Run", _) => 4,
-                ("Helper", _) => 3,
-                (_, State::Failed) => 3,
-                _ => 0,
+            let keep = if open {
+                OPEN_LINES
+            } else {
+                keeps(verb, *state)
             };
             let shown: &[Under] = if lines.len() <= keep {
                 lines
@@ -1713,15 +2612,14 @@ fn item_lines(i: &Item, open: bool, how: &How, p: &Paint) -> (Vec<Line>, bool) {
                     Under::Removed(t) => {
                         out.push(l0.tone(Tone::Bad, format!("- {t}")).fit(how.w, p))
                     }
-                    Under::Todo(t, State::Done, _) => {
-                        out.push(l0.tone(Tone::Good, p.sym("✓ ", "+ ")).dim(t).fit(how.w, p))
+                    Under::Todo(t, state, now) => {
+                        let l = match (state, now) {
+                            (State::Done, _) => l0.tone(Tone::Good, good(p)).text(" ").dim(t),
+                            (_, true) => l0.strong(Tone::Run, at_work(p)).text(" ").bold(t),
+                            _ => l0.dim(to_do(p)).text(" ").text(t),
+                        };
+                        out.push(l.fit(how.w, p))
                     }
-                    Under::Todo(t, _, true) => out.push(
-                        l0.strong(Tone::Run, p.sym("● ", "* "))
-                            .bold(t)
-                            .fit(how.w, p),
-                    ),
-                    Under::Todo(t, ..) => out.push(l0.dim(p.sym("○ ", "o ")).text(t).fit(how.w, p)),
                 }
             }
             if hidden > 0 && !*tail && keep > 0 {
@@ -1736,46 +2634,22 @@ fn count(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
-/// The newest steps in one line each, for the list.
-pub fn peek(entries: &[Entry], n: usize, w: usize, p: &Paint) -> Vec<Line> {
-    let how = How {
-        w: inner(w).saturating_sub(3),
-        plan: &[],
-        open: &HashSet::new(),
-        all: false,
-        times: false,
-        live: true,
-    };
-    let from = entries.len().saturating_sub(n + 1);
-    let laid = lay(&entries[from..], &how, p);
-    let mut v: Vec<Line> = laid
-        .spans
-        .iter()
-        .rev()
-        .take(n)
-        .map(|(a, _)| laid.lines[*a].clone())
-        .collect();
-    v.reverse();
-    v
-}
-
 /// A run's steps on its page.
 pub struct Steps<'a> {
     pub laid: &'a Laid,
     /// The first line shown; `None` follows the newest.
     pub top: Option<usize>,
     pub picked: Option<usize>,
-    /// What it does now, and for how many seconds.
-    pub now: Option<(String, u64)>,
     pub all: bool,
 }
 
-const RUN_LAST: [Hint; 2] = [("esc", "back"), ("?", "help")];
+const RUN_LAST: [Hint; 2] = [("esc", "back"), ("?", "all keys")];
 
 /// Columns of the plan beside the steps, 0 when it is above them.
 fn plan_width(w: usize, r: &Row) -> usize {
-    if inner(w) >= SIDE_BY_SIDE && !r.plan.is_empty() {
-        (inner(w) / 3).min(46)
+    let w = w.saturating_sub(1);
+    if w >= SIDE_BY_SIDE && !r.plan.is_empty() {
+        (w * 2 / 5).clamp(40, 72)
     } else {
         0
     }
@@ -1783,9 +2657,10 @@ fn plan_width(w: usize, r: &Row) -> usize {
 
 /// How wide a run's steps are on its page.
 pub fn steps_width(w: usize, r: &Row) -> usize {
+    let all = w.saturating_sub(1).max(1);
     match plan_width(w, r) {
-        0 => inner(w),
-        n => inner(w) - n - 2,
+        0 => all,
+        n => all - n - 2,
     }
 }
 
@@ -1815,12 +2690,23 @@ fn window(
 /// One run: what it does, step by step, and its plan. Answers the page and
 /// how many lines its steps have.
 pub fn run_page(g: &Page, r: &Row, s: &Steps) -> (Vec<Line>, usize) {
-    let (w, p) = (g.inner(), &g.p);
-    let secs = if r.since > 0 {
-        clock(r.seconds)
-    } else {
-        time_words(r.seconds)
+    let g = &Page {
+        wide: g.w.saturating_sub(1),
+        ..*g
     };
+    let (w, p) = (g.inner(), &g.p);
+    let secs = match r.stage {
+        _ if r.seconds == 0 => String::new(),
+        Stage::Working if r.since > 0 => clock(r.seconds),
+        _ => time_words(r.seconds),
+    };
+    let facts = facts(r, g, w.saturating_sub(4));
+    let mut how = stands(r, g).lines(3, w, p);
+    // Once is enough: where its state or the facts have a time, it is that.
+    let timed = r.stage == Stage::Ended
+        || (r.stage == Stage::Working && r.since == 0 && !r.logged)
+        || how.iter().any(|l| l.plain().contains(" for "));
+    let secs = if timed { String::new() } else { secs };
     let mut head = vec![Line::new()
         .text(" ")
         .bold(&r.ticket)
@@ -1831,63 +2717,21 @@ pub fn run_page(g: &Page, r: &Row, s: &Steps) -> (Vec<Line>, usize) {
             w.saturating_sub(width(&r.ticket) + width(&secs) + 6),
             p,
         ))
-        .right(Line::new().text(if r.seconds > 0 { &secs } else { "" }), w)];
-    let ask = ask_of(r, g.asks).map(|a| ask_words(a, g.now, p));
-    let m = if r.since > 0 && r.group == Group::Working {
-        Line::new().tone(Tone::Run, spin(g.tick, p))
-    } else {
-        sign(&r.said, r, p)
-    };
-    let words = ask.as_ref().unwrap_or(&r.said.words);
-    let room = w.saturating_sub(3);
+        .right(Line::new().text(&secs), w)];
     // How it goes and, when they fit, the facts on the same line.
-    let tokens = match r.new_tokens() {
-        t if t.is_empty() => t,
-        t => format!(
-            "{t} {}",
-            whose(g.status.map(|s| s.auth).unwrap_or_default())
-        ),
-    };
-    let mut facts: Vec<String> = vec![r.repo.clone()];
-    if r.place != "here" {
-        facts.push(crate::runs::place_words(&r.place));
-    }
-    facts.push(tokens);
-    if r.tokens_reread > 0 {
-        let n = tokens_words(r.tokens_reread);
-        facts.push(n.replace(" tokens", " reread from cache"));
-    }
-    if r.since == 0 && r.group != Group::Working {
-        facts.push(ago_words(r.at, g.now));
-    }
-    facts.retain(|f| !f.is_empty());
-    let facts = facts.join(p.dot());
-    if width(words) + width(&facts) + 3 <= room {
-        head.push(
-            Line::new()
-                .text(" ")
-                .join(m)
-                .text(" ")
-                .tone(r.said.tone, words)
-                .dim(if facts.is_empty() { "" } else { p.dot() })
-                .dim(facts),
-        );
-    } else {
-        for (i, l) in wrap(words, room).into_iter().take(4).enumerate() {
-            let lead = if i == 0 {
-                Line::new().text(" ").join(m.clone()).text(" ")
-            } else {
-                Line::new().text("   ")
-            };
-            head.push(lead.tone(r.said.tone, l));
+    match how.as_slice() {
+        [one] if !facts.is_empty() && one.width() + width(&facts) + 3 <= w => {
+            head.push(how.remove(0).dim(p.dot()).dim(facts));
         }
-        for l in wrap(&facts, room) {
-            head.push(Line::new().text("   ").dim(l));
+        _ => {
+            head.append(&mut how);
+            head.extend(
+                wrap(&facts, w.saturating_sub(4).max(8))
+                    .into_iter()
+                    .take(2)
+                    .map(|l| Line::new().to(3).dim(l)),
+            );
         }
-    }
-    // Where links don't open from the terminal, the address to copy.
-    if !p.links && width(&r.link) + 3 <= w {
-        head.push(Line::new().text("   ").dim(&r.link));
     }
     head.push(rule(w, p));
 
@@ -1904,9 +2748,9 @@ pub fn run_page(g: &Page, r: &Row, s: &Steps) -> (Vec<Line>, usize) {
         .into_iter()
         .filter(|(k, _)| *k != "enter");
     let keys: Vec<Hint> = if r.group == Group::NeedsYou {
-        of_run.chain(keys).collect()
+        of_run.take(FEW).chain(keys).collect()
     } else {
-        keys.into_iter().chain(of_run).collect()
+        keys.into_iter().chain(of_run.take(FEW - 1)).collect()
     };
     let foot = footer(g, &keys, &RUN_LAST);
     let room = g.h.saturating_sub(head.len() + foot.len());
@@ -1914,7 +2758,11 @@ pub fn run_page(g: &Page, r: &Row, s: &Steps) -> (Vec<Line>, usize) {
     let plan = plan_lines(
         r,
         if pw > 0 { pw } else { w },
-        if pw > 0 { room } else { (room / 3).clamp(2, 9) },
+        if pw > 0 {
+            room
+        } else {
+            (room / 3).clamp(2, 10)
+        },
         p,
     );
     let above = if pw > 0 || plan.is_empty() {
@@ -1930,14 +2778,32 @@ pub fn run_page(g: &Page, r: &Row, s: &Steps) -> (Vec<Line>, usize) {
         s.top
             .map_or(0, |t| total.saturating_sub(t.min(total) + h.max(1)))
     };
-    let h = if s.now.is_some() || below(area) > 0 {
+    let h = if g.doing.is_some() || below(area) > 0 {
         area.saturating_sub(2)
     } else {
         area
     }
     .max(1);
-    let mut steps = window(s.laid, s.top, s.picked, h, p);
-    if steps.is_empty() && s.now.is_none() {
+    // The step that goes on is the line below, not both.
+    let twice = g.doing.is_some()
+        && s.top.is_none()
+        && s.laid.spans.last().is_some_and(|(a, b)| b - a == 1)
+        && s.picked.is_none_or(|i| i + 1 != s.laid.spans.len())
+        && matches!(
+            g.steps.last().and_then(|e| e.item.as_deref()),
+            Some(Item {
+                what: What::Tool {
+                    state: State::Running,
+                    ..
+                },
+                ..
+            })
+        );
+    let mut steps = window(s.laid, s.top, s.picked, h + usize::from(twice), p);
+    if twice {
+        steps.pop();
+    }
+    if steps.is_empty() && g.doing.is_none() {
         for l in wrap(
             if r.state == "awaiting_start" {
                 "It hasn't started."
@@ -1952,7 +2818,7 @@ pub fn run_page(g: &Page, r: &Row, s: &Steps) -> (Vec<Line>, usize) {
         }
     }
     let below = below(h);
-    if s.now.is_some() || below > 0 {
+    if g.doing.is_some() || below > 0 {
         if !steps.is_empty() {
             steps.push(Line::new());
         }
@@ -1961,15 +2827,10 @@ pub fn run_page(g: &Page, r: &Row, s: &Steps) -> (Vec<Line>, usize) {
         } else {
             Line::new()
         };
-        let mut l = Line::new().text(" ");
-        if let Some((what, secs)) = &s.now {
-            let t = clock(*secs);
-            l = l.tone(Tone::Run, spin(g.tick, p)).text(" ");
-            let room = lw.saturating_sub(l.width() + width(&t) + newer.width() + 5);
-            l = l
-                .tone(Tone::Run, cut(&crate::style::clean(what), room.max(8), p))
-                .dim(format!("  {t}"));
-        }
+        let room = lw.saturating_sub(newer.width() + 3);
+        let l = Line::new()
+            .text(" ")
+            .join(now_line(r, g, room).unwrap_or_default());
         steps.push(l.right(newer, lw));
     }
     let body: Vec<Line> = if pw > 0 {
@@ -2076,8 +2937,8 @@ pub const HELP: [(&str, &[Hint]); 3] = [
         &[
             ("s", "say something to it; it reads it at its next step"),
             (
-                "ctrl-s",
-                "while you write: it reads it now, not after this step",
+                "ctrl-s, up",
+                "while you write: it reads it now; what you sent before",
             ),
             ("i", "interrupt it: it stops where it is and waits for you"),
             ("c", "after an interrupt: go on without a message"),
@@ -2089,9 +2950,9 @@ pub const HELP: [(&str, &[Hint]); 3] = [
             ("r", "try a run again that failed or was cancelled"),
             ("d", "what it changed so far"),
             ("m", "move it before its coding starts"),
-            ("o", "open its page in the browser"),
+            ("v", "its plan, task by task; enter opens a task"),
             ("l", "its whole log, with times; / finds a word in it"),
-            ("L", "copy the link to its page"),
+            ("o, L", "open its page in the browser; copy the link to it"),
             ("p", "open its pull request"),
         ],
     ),
@@ -2260,27 +3121,37 @@ pub fn runs_page(rows: &[Row], team: Option<&Team>, w: usize, now: i64, p: &Pain
 }
 
 /// A run this machine never held, for its page (`coderhelm attach`).
-pub fn elsewhere(c: &runner_api::steer::Conversation, server: &str, now: i64) -> Row {
-    crate::runs::elsewhere(
-        &runner_api::steer::RunRow {
-            run_id: c.run_id.clone(),
-            status: c.status.clone(),
-            ticket: c.ticket.clone(),
-            title: c.title.clone(),
-            repo: c.repo.clone(),
-            pr_url: c.pr_url.clone(),
-            step: c.step.clone(),
-            mine: true,
-            ..Default::default()
+/// `says` is its row, once CoderHelm gave it: the conversation is newer, and
+/// has no time and no pull request's number.
+pub fn elsewhere(
+    c: &runner_api::steer::Conversation,
+    says: Option<&runner_api::steer::RunRow>,
+    server: &str,
+    now: i64,
+) -> Row {
+    let says = runner_api::steer::RunRow {
+        run_id: c.run_id.clone(),
+        status: c.status.clone(),
+        ticket: c.ticket.clone(),
+        title: c.title.clone(),
+        repo: c.repo.clone(),
+        pr_url: match says {
+            Some(s) if c.pr_url.is_empty() => s.pr_url.clone(),
+            _ => c.pr_url.clone(),
         },
-        server,
-        now,
-    )
+        step: c.step.clone(),
+        mine: true,
+        ..says.cloned().unwrap_or_default()
+    };
+    let mut r = crate::runs::elsewhere(&says, server, now);
+    crate::runs::stand(&mut r, Some(&says), None, now);
+    r
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::form::Key;
     use crate::runs::tests::{answered, at, entry, held, status, NOW, SERVER};
     use crate::runs::{by_ticket, rows, Known};
     use runner_api::run::RoundKind;
@@ -2468,6 +3339,8 @@ mod tests {
                 title: "Remember the last size a shopper picked".into(),
                 repo: "fernway/shop".into(),
                 started_at: at(2),
+                waits_since: at(2),
+                place: 1,
                 machine: "Priya's MacBook".into(),
                 mine: true,
                 ..Default::default()
@@ -2485,7 +3358,11 @@ mod tests {
             "deadline": chrono::DateTime::from_timestamp(NOW + 400, 0).unwrap().to_rfc3339()
         }))
         .unwrap()];
+        let own = claude();
         let page = |st: &Status, rows: &[Row], picked: &str, foot: &Foot, inside: bool| {
+            // What the picked run did and does, where it works here.
+            let live = rows.iter().any(|r| r.run_id == picked && r.since > 0);
+            let doing = live.then(|| ("Checking the types".to_string(), 12));
             let g = Page {
                 status: Some(st),
                 rows,
@@ -2498,7 +3375,8 @@ mod tests {
                 h,
                 wide: 0,
                 p,
-                peek: &[],
+                steps: if live { &own } else { &[] },
+                doing: doing.as_ref(),
             };
             if !inside {
                 return list_page(&g);
@@ -2554,7 +3432,6 @@ mod tests {
                 laid: &laid,
                 top: None,
                 picked: laid.spans.len().checked_sub(3),
-                now: (r.since > 0).then(|| ("Checking the types".to_string(), 12)),
                 all: false,
             };
             run_page(&g, r, &steps).0
@@ -2562,14 +3439,17 @@ mod tests {
         let keys = Foot::Keys;
         let typing = Foot::Input {
             ask: "To FERN-128".into(),
-            text: "Use the label from the wish list".into(),
-            at: 7,
+            text: {
+                let mut t = Field::of("Use the label from the wish list");
+                t.on_key(&Key::Home);
+                [Key::WordRight; 2].iter().for_each(|k| t.on_key(k));
+                t
+            },
             hints: vec![("enter", "send"), ("esc", "cancel")],
         };
         let find = Foot::Input {
             ask: "Find".into(),
-            text: "saved".into(),
-            at: 5,
+            text: Field::of("saved"),
             hints: vec![("enter", "find"), ("esc", "don't")],
         };
         let cancel = Foot::Confirm {
@@ -2771,17 +3651,17 @@ mod tests {
         let last = |i: usize| pages(100, 30, Paint::PLAIN)[i].1.last().unwrap().plain();
         assert_eq!(
             last(0),
-            " enter look inside   s say   i interrupt   t take over   d changes   x cancel   ? help   q quit"
+            " enter look inside   s say   i interrupt   t take over   tab tickets   ? all keys   q quit"
         );
         assert!(last(1).contains("y allow once   w always allow   n deny"));
         assert!(last(2).contains("p pull request"));
         assert!(!last(2).contains("cancel"));
         assert!(last(3).contains("e earlier runs"));
         assert!(last(4).contains("e hide earlier runs"));
-        assert_eq!(last(8), " tab tickets   ? help   q quit");
+        assert_eq!(last(8), " tab tickets   ? all keys   q quit");
         assert_eq!(
             last(9),
-            " up down pick   enter open   e open all   s say   i interrupt   t take over   esc back   ? help"
+            " up down pick   enter open   e open all   s say   i interrupt   t take over   esc back   ? all keys"
         );
     }
 
@@ -2794,7 +3674,7 @@ mod tests {
             unicode: true,
             links: false,
         };
-        let (_, quiet) = &pages(140, 40, p)[2];
+        let (_, quiet) = &pages(110, 40, p)[2];
         let bold: Vec<String> = quiet
             .iter()
             .filter(|l| l.plain().contains("FERN-") && l.render(&p).contains("\x1b[1m"))
@@ -2827,10 +3707,11 @@ mod tests {
                 foot: &Foot::Keys,
                 tick: 0,
                 w,
-                h: 24,
+                h: 15,
                 wide: 0,
                 p: Paint::PLAIN,
-                peek: &[],
+                steps: &[],
+                doing: None,
             })
             .iter()
             .map(|l| l.plain() + "\n")
@@ -2888,6 +3769,149 @@ mod tests {
         assert!(
             text.contains("https://app.coderhelm.com/runs/detail?id=r2"),
             "{text}"
+        );
+    }
+
+    /// A place in line is only said where the order is certain.
+    #[test]
+    fn a_waiting_run_says_what_is_before_it() {
+        let waits = |id: &str, turn: u32| Row {
+            run_id: id.into(),
+            ticket: id.to_uppercase(),
+            stage: Stage::Waiting,
+            queued: true,
+            works_at: "here".into(),
+            waits: "Waits for room on this Mac: 1 run going on".into(),
+            turn,
+            ..Default::default()
+        };
+        let works = Row {
+            run_id: "w".into(),
+            ticket: "FERN-1".into(),
+            title: "Keep the label".into(),
+            since: NOW - 60,
+            stage: Stage::Working,
+            ..Default::default()
+        };
+        let mut st = status(Vec::new());
+        st.slots = 1;
+        let text = |rows: &[Row], r: usize| {
+            let g = Page {
+                status: Some(&st),
+                rows,
+                asks: &[],
+                now: NOW,
+                picked: "",
+                foot: &Foot::Keys,
+                tick: 0,
+                w: 150,
+                h: 40,
+                wide: 0,
+                p: Paint::PLAIN,
+                steps: &[],
+                doing: None,
+            };
+            behind(&rows[r], &g, 80)
+                .iter()
+                .map(|l| l.plain() + "\n")
+                .collect::<String>()
+        };
+        let rows = [
+            works.clone(),
+            waits("new", 3),
+            waits("old", 2),
+            waits("fix", 1),
+        ];
+        assert!(text(&rows, 1).contains("In line after FIX, OLD"));
+        assert!(text(&rows, 1).contains("FERN-1  Keep the label"));
+        assert!(text(&rows, 2).contains("In line after FIX"));
+        assert!(text(&rows, 3).contains("Next in line"));
+        // One before it isn't in the list here: how many, not which.
+        let rows = [works.clone(), waits("new", 3), waits("old", 2)];
+        assert!(text(&rows, 1).contains("In line after 2 other runs"));
+        // CoderHelm says no place: neither does this.
+        let rows = [works, waits("new", 0), waits("old", 1)];
+        assert!(!text(&rows, 1).to_lowercase().contains("in line"));
+        assert!(text(&rows, 1).contains("Running before it"));
+        // With room there is nothing before it.
+        assert_eq!(text(&rows[1..], 0), "");
+    }
+
+    #[test]
+    fn an_ended_runs_unticked_tasks_arent_shown_as_still_to_do() {
+        let mut r = Row {
+            stage: Stage::Ended,
+            tasks_total: 2,
+            plan: vec![
+                Task {
+                    id: "1".into(),
+                    title: "src/a.ts: [modify] Keep the label".into(),
+                    done: false,
+                },
+                Task {
+                    id: "2".into(),
+                    title: "src/b.ts: [modify] Keep the icon of the wish list where the cart has one, and its own name beside it".into(),
+                    done: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let p = Paint::PLAIN;
+        let text = |r: &Row, w| {
+            plan_lines(r, w, 9, &p)
+                .iter()
+                .map(|l| l.plain() + "\n")
+                .collect::<String>()
+        };
+        r.said.tone = Tone::Good;
+        let t = text(&r, 60);
+        assert!(
+            t.starts_with(" Plan  2 tasks\n Keep the label  a.ts"),
+            "{t}"
+        );
+        // A long one keeps what there is room for.
+        assert!(text(&r, 30).contains("own name"), "{}", text(&r, 30));
+        r.said.tone = Tone::Bad;
+        let t = text(&r, 60);
+        assert!(
+            t.contains("0 of 2 tasks") && t.contains("○ Keep the label"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn what_only_a_program_says_reads_as_words() {
+        let say = |kind: &str, t: &str| log_words(kind, t, &[], &Paint::PLAIN).3;
+        assert_eq!(
+            say(
+                "step",
+                "Not allowed here: mcp__coderhelm__report_step, notallowed"
+            ),
+            "Not allowed here: CoderHelm's report step"
+        );
+        assert_eq!(
+            say("tool", "run_check: It passed."),
+            "Run check: It passed."
+        );
+        assert_eq!(
+            say("step", "Uploaded 1 commit(s): CoderHelm answered accepted"),
+            "Uploaded 1 commit"
+        );
+        assert_eq!(
+            say("step", "Sent 4 proof item(s); CoderHelm took them"),
+            "Sent 4 proof items; CoderHelm took them"
+        );
+        assert_eq!(
+            say("step", "cart tests: 0 passed, 0 failed, 0 skipped (failed)"),
+            "cart tests failed"
+        );
+        let t = say(
+            "step",
+            "The Claude plan hit its limit; it resets at 2027-01-15T17:00:00Z.",
+        );
+        assert!(
+            !t.contains("2027") && t.contains("Jan 1") && t.ends_with('.'),
+            "{t}"
         );
     }
 

@@ -642,6 +642,12 @@ impl Parser {
                     self.doing = match input["description"].as_str().map(str::trim) {
                         // Claude says what a command is for.
                         Some(d) if name == "Bash" && !d.is_empty() => d.to_string(),
+                        _ if name == "Bash" && t.class != CommandClass::Test => {
+                            match crate::plain::command(input["command"].as_str().unwrap_or("")) {
+                                Some(w) => w.doing,
+                                None => doing(&t, None),
+                            }
+                        }
                         _ => doing(&t, self.rel(&t.path)),
                     };
                     self.tools.insert(id, t);

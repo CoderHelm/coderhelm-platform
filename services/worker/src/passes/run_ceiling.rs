@@ -262,9 +262,9 @@ impl Over {
             Over::Spend => format!("it reached the limit of ${MAX_RUN_SPEND_USD:.0} of model use"),
             Over::EarnedBudget => {
                 return "CoderHelm handed this run back at its budget: it used the tokens it was \
-                        given for this work, which is a stop and not a failure. Everything it did \
-                        is on its branch and pull request, and what is left is listed there. \
-                        Retry starts a new run from there with a new budget."
+                        given for this work, which is a stop and not a failure. What it built, if \
+                        anything, is on its branch and pull request, and what is left is listed \
+                        there. Retry starts a new run with a new budget."
                     .to_string();
             }
             Over::Tokens => {
@@ -358,7 +358,11 @@ impl Totals {
                 .and_then(|v| v.as_n().ok())
                 .and_then(|n| n.parse::<f64>().ok())
                 .map(|n| n as u64)
-                .filter(|n| *n > 0),
+                .filter(|n| *n > 0)
+                .map(|budget| {
+                    let from = super::earned::BUILD_FROM;
+                    super::earned::run_limit(budget, item.get(from).map(|_| n(from) as u64))
+                }),
         }
     }
 
@@ -477,7 +481,8 @@ impl EntryGate for DynamoGate<'_> {
 /// counts (this entry guard and the run guard) asks for all of them, so none
 /// reads a day count of nothing.
 pub(crate) const TOTALS_FIELDS: &str = "ceil_passes, ceil_continuations, ceil_worked_secs, \
-     ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, ceil_day, ceil_day_tokens, earned_tokens";
+     ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, ceil_day, ceil_day_tokens, earned_tokens, \
+     earned_from";
 
 pub(crate) async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Option<Totals> {
     match state

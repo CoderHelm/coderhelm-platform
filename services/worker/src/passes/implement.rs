@@ -238,6 +238,9 @@ pub(crate) fn quick_checks_note(covered: usize, branch: usize) -> String {
 
 /// The name an owed `run_checks` call carries in [`ImplementResult::owed`].
 pub const OWED_CHECKS: &str = "run_checks (the repository's checks)";
+/// Told to a step whose round had a fix that is no longer on its branch.
+const FIX_GONE: &str = "\n\n## The fix is gone\nThe fix an earlier step made is not on this \
+     branch any more, whatever is said above: make it again.";
 const OWED_START: &str = "\n\n## Owed from the step before\n";
 
 /// A continuing round's instructions with the checks its last step was too
@@ -1064,6 +1067,8 @@ pub async fn run(
             ci_steps,
             ci_commands: ci.clone(),
             own_told: std::sync::Mutex::new(Vec::new()),
+            checks_anew: std::sync::atomic::AtomicBool::new(false),
+            trees_run: std::sync::Mutex::new(Vec::new()),
             check_results: std::sync::Mutex::new(Vec::new()),
             sandbox_record: std::sync::Mutex::new(Default::default()),
             owed: std::sync::Mutex::new(Vec::new()),
@@ -1117,14 +1122,81 @@ pub async fn run(
     // last step left waiting for a comparison it had no time to run. That
     // runs first, and a fix it clears goes to the push gate as it is, with
     // no model call.
-    let ci_fix = match run_id {
+    let mut ci_fix = match run_id {
         Some(rid) if round_for.is_ci_fix() && common::run_round::pr_branch_of(branch).is_some() => {
             let here = format!("{}/{}", msg.repo_owner, msg.repo_name);
             Some(super::held_fix::load(state, &msg.team_id, rid).await).filter(|h| h.repo == here)
         }
         _ => None,
     };
+    // A held fix has to be there: a branch that was deleted is made again at
+    // the pull request's head, with nothing on it to check, and the round has
+    // to make its fix again. A read that failed says nothing: the step goes
+    // on, and what the round changes is read again after it.
+    let mut lost = "";
+    if let Some(held) = ci_fix.as_mut().filter(|h| h.has_fix()) {
+        let from = common::run_round::pr_branch_of(branch).unwrap_or(branch);
+        let changes = github
+            .get_diff(&msg.repo_owner, &msg.repo_name, from, branch)
+            .await;
+        if changes.is_ok_and(|c| c["files"].as_array().is_some_and(Vec::is_empty)) {
+            warn!(
+                run_id,
+                "The held fix's branch has nothing on it; it is made again"
+            );
+            *held = std::mem::take(held).gone();
+            super::held_fix::save(state, &msg.team_id, run_id.unwrap_or(""), held).await;
+            lost = FIX_GONE;
+        } else if held.waiting.as_ref().is_some_and(|w| w.head.is_empty()) {
+            let head = github
+                .get_ref(&msg.repo_owner, &msg.repo_name, branch)
+                .await
+                .unwrap_or_default();
+            let rid = run_id.unwrap_or("");
+            if held.is_on(&head, &crate::clients::sandbox::source_key(rid, &head)) {
+                super::held_fix::save(state, &msg.team_id, rid, held).await;
+            }
+        }
+    }
     if let Some(held) = &ci_fix {
+        // Held on a result read an earlier way, or on a red nobody changed
+        // anything for: its checks run again first.
+        // Whatever they say now goes to the push gate, green or red. No
+        // result is none, and the step goes on as any other.
+        if let Some(notes) = &held.recheck {
+            tracing::info!(
+                run_id,
+                "The held fix's checks run again before anything else"
+            );
+            executor
+                .write_executor
+                .checks_anew
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = executor
+                .write_executor
+                .run_checks_impl(CheckScope::Branch)
+                .await;
+            let mut sandbox = executor
+                .write_executor
+                .sandbox_record
+                .lock()
+                .unwrap()
+                .clone();
+            sandbox.again = true;
+            if sandbox.failure.is_none() && !sandbox.ran.is_empty() {
+                executor
+                    .write_executor
+                    .compare_with_before(&mut sandbox, held)
+                    .await;
+                let checks = executor
+                    .write_executor
+                    .check_results
+                    .lock()
+                    .unwrap()
+                    .clone();
+                return Ok(checked_alone(notes.clone(), checks, sandbox));
+            }
+        }
         if let Some(waiting) = held.waiting.clone() {
             let head = github
                 .get_ref(&msg.repo_owner, &msg.repo_name, branch)
@@ -1139,6 +1211,10 @@ pub async fn run(
                     run_id,
                     "The fix's checks run on its last edit before the push gate"
                 );
+                executor
+                    .write_executor
+                    .checks_anew
+                    .store(held.checks_anew, std::sync::atomic::Ordering::SeqCst);
                 let _ = executor
                     .write_executor
                     .run_checks_impl(CheckScope::Branch)
@@ -1150,6 +1226,8 @@ pub async fn run(
                     .unwrap()
                     .clone();
                 sandbox = super::push_checks::after_own_step(sandbox);
+                // The second run its red was still owed.
+                sandbox.again = held.checks_anew;
                 let mut stands = false;
                 if let Some(rid) = run_id {
                     let source = crate::clients::sandbox::source_key(rid, &head);
@@ -1205,7 +1283,7 @@ pub async fn run(
 
     // Attach the ticket's design mockups as images — the implementer must SEE
     // the design, not just the plan's text rendering of it (mirrors plan.rs).
-    let prompt = format!("{prompt}{related}");
+    let prompt = format!("{prompt}{related}") + lost;
     let mut content_blocks = vec![serde_json::json!({"type": "text", "text": prompt})];
     for img in &msg.image_attachments {
         if let Some(b64) =
@@ -2490,6 +2568,11 @@ struct WriteToolExecutor<'a> {
     /// run yet ⇒ no red seen); set on every run_checks so the finish path can
     /// warn when the agent stops on a red result.
     last_checks_passed: std::sync::atomic::AtomicBool,
+    /// The checks run whatever result is kept for this code, until they gave
+    /// one (`held_fix::HeldFix::recheck`).
+    checks_anew: std::sync::atomic::AtomicBool,
+    /// The trees the checks ran on in this pass.
+    trees_run: std::sync::Mutex<Vec<String>>,
     /// Derived codegen command (None when the repo has no codegen).
     codegen_cmd: Option<String>,
     /// Public per-repo codegen env (e.g. Sanity projectId/dataset) passed to the
@@ -4254,10 +4337,20 @@ impl<'a> WriteToolExecutor<'a> {
                 self.node_version.as_deref(),
                 self.terraform_version.as_deref(),
                 crate::clients::sandbox::step_deadline(self.deadline),
+                self.checks_anew.load(std::sync::atomic::Ordering::SeqCst),
             )
             .await
         {
-            Ok(o) if o.ran => {
+            Ok((o, kept)) if o.ran => {
+                self.checks_anew
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                let kept = {
+                    let mut here = self.trees_run.lock().unwrap();
+                    if !kept {
+                        here.push(tree.clone());
+                    }
+                    kept && !here.contains(&tree)
+                };
                 crate::clients::sandbox::NoResults::clear(run_id);
                 self.unchecked
                     .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -4269,12 +4362,14 @@ impl<'a> WriteToolExecutor<'a> {
                 // check a fix round is spent on.
                 let judged = super::check_plan::judge(&plan, &steps, &changed, &o.output);
                 let codes = judged.codes.clone();
-                let lines = judged.lines(&steps);
+                let mut lines = judged.lines(&steps);
+                lines.extend(super::checks::left_to_ci(&self.ci_commands));
                 let mut record = super::proof::SandboxRecord::from_steps(&steps, &codes);
                 record.failure = judged.unchecked_reason();
                 record.steps = super::check_plan::step_runs(&steps, &judged, &o.output);
                 record.browser = browser;
                 record.on = source.clone();
+                record.kept = kept;
                 let known = self.remember(run_id, &record).await;
                 *self.sandbox_record.lock().unwrap() = record;
                 // Record the verdict so the finish path can catch a stop-on-red.
@@ -4336,7 +4431,7 @@ impl<'a> WriteToolExecutor<'a> {
                 note(checks_outcome(passed, &codes));
                 Ok(json!(report))
             }
-            Ok(o) if o.short_of_time() => {
+            Ok((o, _)) if o.short_of_time() => {
                 note(LogOutcome::soft_fail(
                     "not finished: owed to the next step, which has its full time",
                 ));
@@ -4360,7 +4455,7 @@ impl<'a> WriteToolExecutor<'a> {
                      check passed: none has finished on these changes."
                 ))
             }
-            Ok(o) => {
+            Ok((o, _)) => {
                 if let Some((mut seen, lines)) =
                     super::push_checks::red_before_stop(&plan, &steps, &changed, &o)
                 {

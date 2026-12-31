@@ -397,7 +397,8 @@ fn an_answer_that_cannot_go_says_why_and_sends_nothing() {
     assert!(r.err.contains("couldn't be reached"), "{}", r.err);
 }
 
-/// A terminal hands a paste over key by key, and its line ends are Enter.
+/// A terminal that doesn't mark a paste hands it over key by key, and its
+/// line ends are Enter. A marked one stays one answer.
 #[test]
 fn a_pasted_answer_waits_for_a_yes() {
     let w = World::new("paste", true);
@@ -413,5 +414,12 @@ fn a_pasted_answer_waits_for_a_yes() {
     assert_eq!(
         w.posted()[0].1,
         json!({"answers": [{"question_id": "q1", "answer": "Online only"}]})
+    );
+    let marked = "\u{1b}[200~Online only\r\nbut not the outlet\u{1b}[201~\r";
+    let (code, said) = w.in_a_terminal(&["answer", ONE], &[("Your answer", marked), (ask, "\r")]);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(
+        w.posted()[0].1,
+        json!({"answers": [{"question_id": "q1", "answer": "Online only but not the outlet"}]})
     );
 }

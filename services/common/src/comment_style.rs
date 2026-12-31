@@ -21,7 +21,8 @@
 //!   are written out, workflow file paths in parentheses go, a sentence
 //!   said once is not said again, collapsed sections go (details belong in
 //!   the pull request description), and the note is cut to [`MAX_LINES`]
-//!   lines of at most [`MAX_LINE_CHARS`] characters.
+//!   lines of at most [`MAX_LINE_CHARS`] characters (a line of pictures
+//!   alone is kept whole).
 //! - [`lint`] is the check: a text that still breaks a rule is never
 //!   posted; the layer keeps quiet and logs the defect.
 //!
@@ -212,6 +213,20 @@ fn pieces(line: &str) -> Vec<String> {
     out
 }
 
+/// A line of pictures and nothing else: an address is long and says
+/// nothing, so neither the cut nor the length counts it.
+fn pictures(line: &str) -> bool {
+    let mut rest = line.trim();
+    let some = !rest.is_empty();
+    while let Some(tag) = rest.strip_prefix("<img src=\"https://") {
+        let Some(end) = tag.find('>') else {
+            return false;
+        };
+        rest = tag[end + 1..].trim_start();
+    }
+    some && rest.is_empty()
+}
+
 /// A sentence long enough that saying it twice is a repeat, not a short
 /// shared phrase.
 fn counts_as_sentence(n: &str) -> bool {
@@ -226,7 +241,7 @@ pub fn lint(text: &str) -> Vec<Problem> {
         out.push(Problem::TooManyLines(lines.len()));
     }
     for (i, l) in lines.iter().enumerate() {
-        if l.chars().count() > MAX_LINE_CHARS {
+        if l.chars().count() > MAX_LINE_CHARS && !pictures(l) {
             out.push(Problem::LongLine(i + 1));
         }
     }
@@ -424,7 +439,11 @@ pub fn render_within(body: &str, markdown: bool, max_lines: usize) -> String {
         if bare_heading(l) && lines.get(i + 1).is_none_or(|n| bare_heading(n)) {
             continue;
         }
-        out.push(crate::conversation::cut_words(l, MAX_LINE_CHARS));
+        out.push(if pictures(l) {
+            l.clone()
+        } else {
+            crate::conversation::cut_words(l, MAX_LINE_CHARS)
+        });
     }
     if out.len() > max_lines {
         out.truncate(max_lines - 1);
@@ -1270,5 +1289,15 @@ mod tests {
             assert_eq!(tidy(c, &pr()), c);
             assert!(lint_on(c, &pr()).is_empty(), "{c}: {:?}", lint_on(c, &pr()));
         }
+    }
+
+    #[test]
+    fn a_line_of_pictures_is_kept_whole_and_prose_beside_one_is_not() {
+        let img = format!("<img src=\"https://example.com/{}.png\">", "a".repeat(300));
+        let two = format!("The screen.\n{img} {img}");
+        assert_eq!(render(&two, true), two);
+        assert!(lint(&two).is_empty());
+        assert!(!pictures("") && !pictures("<img src=\"http://example.com/a.png\">"));
+        assert!(!lint(&format!("{img} and words")).is_empty());
     }
 }

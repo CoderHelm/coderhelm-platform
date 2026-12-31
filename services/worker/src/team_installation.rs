@@ -1,5 +1,5 @@
-//! Every queued message that names a GitHub installation must name the one
-//! stored for its team. The worker mints installation tokens from the id in
+//! Every queued message that names a GitHub installation must name one of
+//! those stored for its team. The worker mints installation tokens from the id in
 //! the message, so a message that pairs one team with another team's
 //! installation would act on that other team's repositories. Checked once,
 //! at dispatch, for every message type.
@@ -56,44 +56,43 @@ pub fn single_team(teams: &[String]) -> Result<Option<&str>, &'static str> {
     }
 }
 
-/// Decide from the installations a message names and the one stored for its
+/// Decide from the installations a message names and those stored for its
 /// team. A message that names no installation is allowed (global sweeps and
 /// jobs that look the installation up themselves).
-pub fn decide(claimed: &[u64], team: Option<&str>, stored: Option<u64>) -> Verdict {
+pub fn decide(claimed: &[u64], team: Option<&str>, stored: &[u64]) -> Verdict {
     if claimed.is_empty() {
         return Verdict::Allow;
     }
     if team.is_none() {
         return Verdict::Refuse("names an installation but no team");
     }
-    match stored {
-        None => Verdict::Refuse("team has no GitHub installation stored"),
-        Some(own) if claimed.iter().all(|id| *id == own) => Verdict::Allow,
-        Some(_) => Verdict::Refuse("installation is not the one stored for the team"),
+    if stored.is_empty() {
+        return Verdict::Refuse("team has no GitHub installation stored");
+    }
+    if claimed.iter().all(|id| stored.contains(id)) {
+        Verdict::Allow
+    } else {
+        Verdict::Refuse("installation is not one stored for the team")
     }
 }
 
-/// The GitHub installation stored on the team's META record. A failed read is
-/// an error (the message is retried), not an absent installation.
-pub async fn stored_installation(
+/// The installations stored for the team, read as far as `claimed` needs:
+/// most teams have one, on their own record. A failed read is an error (the
+/// message is retried), not an absent installation.
+pub async fn stored_installations(
     dynamo: &aws_sdk_dynamodb::Client,
     teams_table: &str,
     team_id: &str,
-) -> Result<Option<u64>, aws_sdk_dynamodb::Error> {
-    use aws_sdk_dynamodb::types::AttributeValue;
-    let out = dynamo
-        .get_item()
-        .table_name(teams_table)
-        .key("team_id", AttributeValue::S(team_id.to_string()))
-        .key("sk", AttributeValue::S("META".to_string()))
-        .projection_expression("github_installation_id")
-        .send()
-        .await?;
-    Ok(out
-        .item()
-        .and_then(|i| i.get("github_installation_id"))
-        .and_then(|v| v.as_n().ok())
-        .and_then(|n| n.parse::<u64>().ok()))
+    claimed: &[u64],
+) -> Result<Vec<u64>, String> {
+    use common::team_installations as ti;
+    if let Some(one) = ti::first(dynamo, teams_table, team_id).await? {
+        if claimed.iter().all(|id| *id == one.id) {
+            return Ok(vec![one.id]);
+        }
+    }
+    let all = ti::all(dynamo, teams_table, team_id).await?;
+    Ok(all.into_iter().map(|i| i.id).collect())
 }
 
 #[cfg(test)]
@@ -125,29 +124,70 @@ mod tests {
     }
 
     #[test]
-    fn only_the_teams_own_installation_is_allowed() {
-        assert_eq!(decide(&[7], Some("TEAM#a"), Some(7)), Verdict::Allow);
-        assert_eq!(decide(&[7, 7], Some("TEAM#a"), Some(7)), Verdict::Allow);
+    fn only_the_teams_own_installations_are_allowed() {
+        assert_eq!(decide(&[9, 7], Some("TEAM#a"), &[7, 9]), Verdict::Allow);
         assert!(matches!(
-            decide(&[8], Some("TEAM#a"), Some(7)),
+            decide(&[7, 8], Some("TEAM#a"), &[7, 9]),
+            Verdict::Refuse(_)
+        ));
+        assert_eq!(decide(&[7], Some("TEAM#a"), &[7]), Verdict::Allow);
+        assert_eq!(decide(&[7, 7], Some("TEAM#a"), &[7]), Verdict::Allow);
+        assert!(matches!(
+            decide(&[8], Some("TEAM#a"), &[7]),
             Verdict::Refuse(_)
         ));
         assert!(matches!(
-            decide(&[7, 8], Some("TEAM#a"), Some(7)),
+            decide(&[7, 8], Some("TEAM#a"), &[7]),
             Verdict::Refuse(_)
         ));
         assert!(matches!(
-            decide(&[7], Some("TEAM#a"), None),
+            decide(&[7], Some("TEAM#a"), &[]),
             Verdict::Refuse(_)
         ));
-        assert!(matches!(decide(&[7], None, Some(7)), Verdict::Refuse(_)));
+        assert!(matches!(decide(&[7], None, &[7]), Verdict::Refuse(_)));
     }
 
     #[test]
     fn messages_without_an_installation_pass() {
-        assert_eq!(decide(&[], None, None), Verdict::Allow);
-        assert_eq!(decide(&[], Some("TEAM#a"), None), Verdict::Allow);
+        assert_eq!(decide(&[], None, &[]), Verdict::Allow);
+        assert_eq!(decide(&[], Some("TEAM#a"), &[]), Verdict::Allow);
         let (ids, teams) = claims(&json!({"type": "weekly_summary"}));
         assert!(ids.is_empty() && teams.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_teams_second_installation_is_its_own_and_another_teams_is_not() {
+        let f = crate::fake_aws::start().await;
+        let state = crate::fake_aws_state::state(&f.url);
+        for (team, sk, id) in [
+            ("TEAM#a", "META", 7),
+            ("TEAM#a", "GHINST#9", 9),
+            ("TEAM#b", "META", 8),
+        ] {
+            let row = [
+                ("team_id", json!(team)),
+                ("sk", json!(sk)),
+                ("github_installation_id", json!(id)),
+            ];
+            f.store.put("teams", &row);
+        }
+        let own = |team: &'static str, ids: &'static [u64]| {
+            let ids = json!(ids
+                .iter()
+                .map(|i| json!({"installation_id": i}))
+                .collect::<Vec<_>>());
+            let msg = json!({"type": "ticket", "team_id": team, "jobs": ids});
+            let state = &state;
+            async move { crate::installation_is_teams_own(state, &msg).await }
+        };
+        assert!(own("TEAM#a", &[7]).await.unwrap());
+        assert!(own("TEAM#a", &[9, 7]).await.unwrap());
+        assert!(!own("TEAM#a", &[8]).await.unwrap());
+        assert!(!own("TEAM#a", &[7, 8]).await.unwrap());
+        assert!(!own("TEAM#b", &[9]).await.unwrap());
+        assert!(!own("TEAM#none", &[7]).await.unwrap());
+        // Not read is not "not theirs": the message is tried again.
+        f.store.fail_reads("teams", "TEAM#a");
+        assert!(own("TEAM#a", &[7]).await.is_err());
     }
 }

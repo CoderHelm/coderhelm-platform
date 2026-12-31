@@ -288,9 +288,21 @@ pub struct RunRow {
     /// answered now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<RunQuestion>,
+    /// Since when its round waits for one of the person's machines (RFC
+    /// 3339). Empty when none waits; an older server never says it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waits_since: String,
+    /// Its place among the rounds the machine that asks takes next: 1 is the
+    /// next one. 0 when it has none there, or an older server doesn't say.
+    #[serde(default, skip_serializing_if = "is_none_there")]
+    pub place: u32,
 }
 
 fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+fn is_none_there(n: &u32) -> bool {
     *n == 0
 }
 

@@ -30,6 +30,7 @@ use runner_api::upload as up;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{Api, ApiError};
+use crate::field::Field;
 use crate::form::Key;
 use crate::give::{self, Look, Stuck};
 use crate::handover::{self, Handed};
@@ -223,7 +224,10 @@ fn seated(
         entry.title.clone()
     };
     let mut ask = String::new();
-    let mut sum = Sum::default();
+    let mut sum = Sum {
+        note: Field::most(give::NOTE_MAX),
+        ..Sum::default()
+    };
     loop {
         let mut unable = None;
         let ended = if std::mem::replace(&mut claude_first, true) {
@@ -677,7 +681,7 @@ fn ask_who(ticket: &str) -> bool {
         return false;
     };
     let mut who = Who {
-        name: home::Config::load().person_name,
+        name: Field::of(&home::Config::load().person_name),
         ..Who::default()
     };
     let up = Instant::now();
@@ -690,8 +694,7 @@ fn ask_who(ticket: &str) -> bool {
             Event::Gone => return false,
             Event::Tick => continue,
             Event::Paste(t) => {
-                let t = t.chars().filter(|c| !c.is_control());
-                who.field().extend(t);
+                who.field().put(t.trim_end_matches(['\n', '\r']));
                 continue;
             }
             Event::Key(_) if up.elapsed() < READ_FIRST => continue,
@@ -701,30 +704,25 @@ fn ask_who(ticket: &str) -> bool {
             Key::Esc | Key::Quit => return false,
             Key::Up | Key::Down | Key::Tab => who.on_email = !who.on_email,
             Key::Enter if !who.on_email => who.on_email = true,
-            Key::Enter => match give::save_who(&who.name, &who.email) {
+            Key::Enter => match give::save_who(&who.name.string(), &who.email.string()) {
                 Ok(()) => return true,
                 Err(why) => who.why = why,
             },
-            Key::Backspace => {
-                who.field().pop();
-            }
-            Key::Space => who.field().push(' '),
-            Key::Char(c) => who.field().push(c),
-            _ => {}
+            k => who.field().on_key(&k),
         }
     }
 }
 
 #[derive(Default)]
 struct Who {
-    name: String,
-    email: String,
+    name: Field,
+    email: Field,
     on_email: bool,
     why: &'static str,
 }
 
 impl Who {
-    fn field(&mut self) -> &mut String {
+    fn field(&mut self) -> &mut Field {
         if self.on_email {
             &mut self.email
         } else {
@@ -753,8 +751,12 @@ impl Who {
             ("Name: ", &self.name, !self.on_email),
             ("Email: ", &self.email, self.on_email),
         ] {
-            let l = Line::new().text(" ").dim(label).to(9).text(text);
-            v.push(if on { l.cursor(" ") } else { l }.fit(w, p));
+            let l = Line::new().text(" ").dim(label).to(9);
+            v.push(if on {
+                l.typed(text, w.saturating_sub(9), p)
+            } else {
+                l.text(text.string()).fit(w, p)
+            });
         }
         if !self.why.is_empty() {
             v.push(Line::new());
@@ -1461,8 +1463,7 @@ struct Sum {
     /// Trying again may help: the reason isn't in the copy.
     can: bool,
     at: usize,
-    note: String,
-    full: bool,
+    note: Field,
     /// The window went away before an answer.
     gone: bool,
 }
@@ -1529,25 +1530,12 @@ impl Sum {
     }
 
     fn note(&self) -> String {
-        self.note.trim().to_string()
+        self.note.string().trim().to_string()
     }
 
     /// What Claude is asked when it opens again.
     fn ask(&self) -> String {
         self.why.as_ref().map(|w| w.ask.clone()).unwrap_or_default()
-    }
-
-    fn put(&mut self, t: &str) {
-        for c in t.chars() {
-            let c = if c.is_whitespace() { ' ' } else { c };
-            self.full = self.note.chars().count() >= give::NOTE_MAX;
-            if self.full {
-                break;
-            }
-            if !c.is_control() {
-                self.note.push(c);
-            }
-        }
     }
 
     fn page(&self, w: usize, p: &Paint) -> Vec<Line> {
@@ -1619,30 +1607,14 @@ impl Sum {
         }
         v.push(Line::new());
         if self.can {
-            // The end of a long note is what is being written.
+            // The rows around the cursor of a long note.
             let head = "Note for CoderHelm (optional): ";
-            let mut rows = style::wrap(&format!("{head}{}", self.note), w.saturating_sub(1));
-            if self.note.ends_with(' ') {
-                if let Some(l) = rows.last_mut() {
-                    l.push(' ');
-                }
+            for (first, (before, at, after), on) in self.note.rows(w - 1, head.len(), 4) {
+                let l = Line::new().text(" ");
+                let l = if first { l.dim(head) } else { l }.text(before);
+                v.push(if on { l.cursor(&at).text(after) } else { l });
             }
-            let from = rows.len().saturating_sub(4);
-            let last = rows.len() - 1;
-            for (i, r) in rows.iter().enumerate().skip(from) {
-                let l = match r.strip_prefix(head.trim_end()) {
-                    Some(rest) => Line::new().text(" ").dim(head.trim_end()).text(
-                        if i == last && rest.is_empty() {
-                            " "
-                        } else {
-                            rest
-                        },
-                    ),
-                    None => Line::new().text(" ").text(r),
-                };
-                v.push(if i == last { l.cursor(" ") } else { l });
-            }
-            if self.full {
+            if self.note.full {
                 say(&mut v, Tone::Dim, "A note has at most 4,000 characters.");
             }
             v.push(Line::new());
@@ -1689,7 +1661,7 @@ fn summary(sum: &mut Sum) -> Choice {
             Event::Tick => continue,
             Event::Paste(t) => {
                 if sum.can {
-                    sum.put(&t);
+                    sum.note.put(&t);
                 }
                 continue;
             }
@@ -1707,12 +1679,7 @@ fn summary(sum: &mut Sum) -> Choice {
                 Choice::GiveBack if !sum.can => {}
                 c => return c,
             },
-            Key::Backspace => {
-                sum.note.pop();
-                sum.full = false;
-            }
-            Key::Space if sum.can => sum.put(" "),
-            Key::Char(c) if sum.can => sum.put(c.encode_utf8(&mut [0; 4])),
+            k if sum.can => sum.note.on_key(&k),
             _ => {}
         }
     }

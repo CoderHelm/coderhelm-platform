@@ -397,16 +397,19 @@ impl Screen {
     fn pasted(&mut self) -> String {
         const END: &[u8] = b"\x1b[201~";
         let mut out = Vec::new();
-        while let Some(b) = self.next() {
-            out.push(b);
-            if out.ends_with(END) {
-                out.truncate(out.len() - END.len());
-                break;
+        // The last bytes read, also of what is too much to keep.
+        let mut last = VecDeque::new();
+        while let Some(b) = self.next_within(PASTE_PAUSE) {
+            last.push_back(b);
+            if last.len() > END.len() {
+                out.extend(last.pop_front().filter(|_| out.len() < 64 * 1024));
             }
-            if out.len() > 64 * 1024 {
+            if last.iter().eq(END) {
+                last.clear();
                 break;
             }
         }
+        out.extend(last);
         String::from_utf8_lossy(&out).into_owned()
     }
 }
@@ -426,6 +429,10 @@ impl Drop for Screen {
 /// How long after Esc the rest of an arrow may take to come, over a slow
 /// line.
 const AFTER_ESC: Duration = Duration::from_millis(120);
+
+/// How long the rest of a paste may take over a slow line. What came after
+/// it would be keys, and some of them stop a run.
+const PASTE_PAUSE: Duration = Duration::from_secs(5);
 
 /// Whether `b` right after Esc is a key of its own, typed fast, and not one
 /// pressed with Alt: a second Esc, q or Ctrl-C.

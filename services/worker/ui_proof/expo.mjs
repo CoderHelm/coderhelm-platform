@@ -12,7 +12,8 @@
 //
 // Nothing is built. The pull request's EAS Update and the base branch's are
 // each opened by link on the same finished development build, in one
-// session: the pull request first, then the base. Every session is stopped
+// session: the pull request first, then the base when the team wants a
+// frame from before the change (`before`). Every session is stopped
 // when the driver ends, and has a time limit of its own should the driver be
 // cut off.
 //
@@ -489,7 +490,7 @@ async function resolveSides(env, x) {
   };
   const head = await read(x.head_branch, (l) => pickHead(l, x.head_branch, x, view));
   if (head.why) return { head, base: { why: 'the pull request has no update to compare it with' } };
-  const base = await read(x.base_branch, (l) => pickBase(l, x.base_branch, head.runtime));
+  const base = !x.before ? { skipped: true } : await read(x.base_branch, (l) => pickBase(l, x.base_branch, head.runtime));
   const builds = await eas(env, ['build:list', '--platform', 'ios', '--build-profile', x.build_profile, '--runtime-version', head.runtime, '--status', 'finished', '--limit', '5', '--json', '--non-interactive']);
   const build = builds.find((b) => b.isForIosSimulator && b.appIdentifier);
   if (!build) return { head: { why: `no finished \`${x.build_profile}\` build for the simulator runs on the runtime ${head.runtime}` }, base };
@@ -498,8 +499,9 @@ async function resolveSides(env, x) {
 
 async function startSession(env, x, build, minutes) {
   env.started = true;
-  await eas(env, ['simulator:start', '--platform', 'ios', '--type', 'agent-device', '--package-version', DEVICE_VERSION, '--build-id', build,
+  const session = await eas(env, ['simulator:start', '--platform', 'ios', '--type', 'agent-device', '--package-version', DEVICE_VERSION, '--build-id', build,
     '--name', x.session, '--tag', TAG, '--max-duration-minutes', String(minutes), '--max-idle-time-minutes', '3', '--json', '--non-interactive'], 240_000);
+  env.session = String(session.deviceRunSessionUrl || '');
   env.deviceEnv = { ...env.deviceEnv, ...parseEnv(readFileSync(join(env.project, '.env.eas-simulator'), 'utf8')) };
 }
 
@@ -571,7 +573,7 @@ export async function main() {
     deviceArgs: ['--session', 'coderhelm'],
     openArgs: ['--platform', 'ios', ...(local ? ['--udid', local] : [])],
     deviceEnv: { AGENT_DEVICE_STATE_DIR: `${media}-state` },
-    cut: [], dropped: [], started: false, prompted: false,
+    cut: [], dropped: [], session: '', started: false, prompted: false,
     // Everything ends by then, the install before this driver included.
     endsAt: x.ends_at || Infinity,
   };
@@ -585,6 +587,11 @@ export async function main() {
     const not = (side, why) => {
       results.sides[side] = { how: 'none', why: scrub(why, env.held, cfg.patterns) };
       for (const sc of results.scenarios) if (!sc.sides[side]) sc.sides[side] = { ran: false, why: results.sides[side].why, assertions: [] };
+    };
+    // Left out on purpose, which is no gap in the proof.
+    const skip = (side) => {
+      results.sides[side] = { how: 'none', why: '' };
+      for (const sc of results.scenarios) sc.sides[side] = { ran: false, skipped: true, why: '', assertions: [] };
     };
     const minutes = sessionMinutes(env.endsAt - now(), x.minutes, cfg.budget.ocr_ms);
     if (at.head.why) {
@@ -603,7 +610,8 @@ export async function main() {
       const half = now() + (total - now()) / 2;
       for (const side of ['head', 'base']) {
         if (at[side].why) { not(side, at[side].why); continue; }
-        const end = side === 'head' && !at.base.why ? half : total;
+        if (at[side].skipped) { skip(side); continue; }
+        const end = side === 'head' && at.base.group ? half : total;
         const link = updateLink(x, at[side].group);
         try {
           await openApp(env, link, Math.min(90_000, Math.max(1000, end - now())));
@@ -623,6 +631,7 @@ export async function main() {
   }
   await redact(env, results);
   results.secs = (now() - t0) / 1000;
+  results.session = env.session;
   writeFileSync(join(out, 'results.json'), JSON.stringify(results));
   const tar = spawnSync('tar', ['czf', '-', '-C', media, '.'], { maxBuffer: 512 * 1024 * 1024 });
   if (tar.status === 0) {
